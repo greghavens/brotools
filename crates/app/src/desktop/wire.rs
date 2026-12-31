@@ -1,0 +1,352 @@
+//! The local socket for scripts: one JSON object on each line, and one line back for
+//! each. Only programs of the same user get to it. What a line asks for is done by the
+//! window, which answers through the channel that came along.
+use super::*;
+use serde_json::{Value, json};
+#[cfg(windows)]
+use std::net::{Ipv4Addr, TcpListener as Listener, TcpStream as Stream};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::{DirBuilderExt, FileTypeExt, PermissionsExt},
+    net::{UnixListener as Listener, UnixStream as Stream},
+};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    sync::{
+        atomic::AtomicU8,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
+    },
+};
+
+/// What a line may ask for changes with this.
+pub(super) const VERSION: u64 = 1;
+/// Bytes in a line.
+const LINE: usize = 1 << 16;
+/// Scripts at a time.
+const CALLS: usize = 4;
+/// Lines of one script in a second. More of them wait.
+const RATE: u32 = 100;
+/// How long the window may take to begin with a line.
+const PATIENCE: Duration = Duration::from_secs(20);
+const TURN: Duration = Duration::from_millis(100);
+
+pub(super) enum Reply {
+    /// It goes on in the background, and the answer comes once that is over.
+    Later,
+    Done(std::result::Result<Value, String>),
+}
+/// A line that waits for the window.
+pub(super) struct Asked {
+    pub line: Value,
+    pub reply: SyncSender<Reply>,
+    state: Arc<AtomicU8>,
+}
+const NEW: u8 = 0;
+const TAKEN: u8 = 1;
+const GONE: u8 = 2;
+impl Asked {
+    /// Whether it is still wanted. Nobody is told afterwards that nothing was done.
+    pub fn take(&self) -> bool {
+        self.state
+            .compare_exchange(NEW, TAKEN, SeqCst, SeqCst)
+            .is_ok()
+    }
+}
+/// Where the socket is, or on Windows the file that says so.
+pub(super) fn place() -> Result<PathBuf> {
+    #[cfg(any(target_os = "macos", windows))]
+    let folder = surfaces::settings("Script")?;
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let folder = {
+        let own = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+        let own = own.filter(|p| p.is_absolute() && !p.starts_with("/tmp"));
+        own.ok_or("there is no runtime folder of this user (XDG_RUNTIME_DIR)")?
+            .join("brotools")
+    };
+    Ok(folder.join("script"))
+}
+
+pub(super) struct Server {
+    stop: Arc<AtomicBool>,
+    asked: Receiver<Asked>,
+    file: PathBuf,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Server {
+    /// `wake` has the window look for lines.
+    pub fn open(file: &Path, wake: impl Fn() + Send + Sync + 'static) -> Result<Self> {
+        let (listener, secret) = listen(file)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (send, asked) = sync_channel(CALLS);
+        let (halt, wake) = (stop.clone(), Arc::new(wake));
+        let count = Arc::new(());
+        let accept = move || {
+            while !halt.load(Relaxed) {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(TURN);
+                    continue;
+                };
+                if Arc::strong_count(&count) > CALLS {
+                    let _ = tell(&stream, &refusal(&Value::Null, "too many scripts at once"));
+                    continue;
+                }
+                let one = (count.clone(), halt.clone(), send.clone(), wake.clone());
+                let secret = secret.clone();
+                let talk = move || {
+                    let (_count, halt, send, wake) = one;
+                    // Whoever leaves in the middle of a line is not missed.
+                    let _ = serve(&stream, secret.as_deref(), &halt, &send, &*wake);
+                };
+                let _ = thread::Builder::new().name("script".into()).spawn(talk);
+            }
+        };
+        let worker = thread::Builder::new()
+            .name("scripts".into())
+            .spawn(accept)?;
+        Ok(Self {
+            stop,
+            asked,
+            file: file.into(),
+            worker: Some(worker),
+        })
+    }
+    pub fn next(&self) -> Option<Asked> {
+        self.asked.try_recv().ok()
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+/// The folder is for this user alone, and so is the socket in it.
+#[cfg(unix)]
+fn listen(file: &Path) -> Result<(Listener, Option<String>)> {
+    let folder = file.parent().ok_or("no folder for the socket")?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)?;
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    if let Ok(old) = file.symlink_metadata() {
+        if Stream::connect(file).is_ok() {
+            return Err("another running Bro Tools answers scripts already".into());
+        }
+        if !old.file_type().is_socket() {
+            return Err(format!("{} is in the way", file.display()).into());
+        }
+        // Left behind by one that did not end well.
+        std::fs::remove_file(file)?;
+    }
+    let listener = Listener::bind(file)?;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, None))
+}
+#[cfg(unix)]
+fn connect(file: &Path) -> Result<Stream> {
+    Ok(Stream::connect(file)?)
+}
+/// Any program can call a port, so it has to know what is in a file of this user.
+#[cfg(windows)]
+fn listen(file: &Path) -> Result<(Listener, Option<String>)> {
+    use std::hash::{BuildHasher, RandomState};
+    if connect(file).is_ok() {
+        return Err("another running Bro Tools answers scripts already".into());
+    }
+    let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let word = || format!("{:016x}", RandomState::new().hash_one(0));
+    let secret = [word(), word(), word(), word()].concat();
+    let port = listener.local_addr()?.port();
+    surfaces::write(
+        file,
+        json!({"port": port, "secret": secret})
+            .to_string()
+            .as_bytes(),
+    )?;
+    Ok((listener, Some(secret)))
+}
+#[cfg(windows)]
+fn connect(file: &Path) -> Result<Stream> {
+    let own: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+    let port = own["port"].as_u64().and_then(|p| u16::try_from(p).ok());
+    let stream = Stream::connect((Ipv4Addr::LOCALHOST, port.ok_or("no port")?))?;
+    tell(&stream, &json!({"secret": own["secret"]}))?;
+    Ok(stream)
+}
+fn tell(mut stream: &Stream, line: &Value) -> Result<()> {
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(format!("{line}\n").as_bytes())?;
+    Ok(())
+}
+fn refusal(id: &Value, why: &str) -> Value {
+    json!({"version": VERSION, "id": id, "ok": false, "error": why})
+}
+/// The next line, or none at the end of the script.
+fn read(from: &mut BufReader<&Stream>, halt: &AtomicBool) -> Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    loop {
+        if halt.load(Relaxed) {
+            return Ok(None);
+        }
+        let room = (LINE + 1).saturating_sub(line.len()) as u64;
+        match from.by_ref().take(room).read_until(b'\n', &mut line) {
+            Ok(_) if line.len() > LINE => return Err("a line is too long".into()),
+            Ok(0) if line.is_empty() => return Ok(None),
+            Ok(_) => return Ok(Some(line)),
+            // What has come so far stays in the line.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+use std::io::ErrorKind;
+fn serve(
+    stream: &Stream,
+    secret: Option<&str>,
+    halt: &AtomicBool,
+    send: &SyncSender<Asked>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(TURN))?;
+    let mut from = BufReader::new(stream);
+    if let Some(secret) = secret {
+        let first = read(&mut from, halt)?.ok_or("no secret")?;
+        let first: Value = serde_json::from_slice(&first)?;
+        if first["secret"] != secret {
+            return Err("the wrong secret".into());
+        }
+    }
+    let (mut since, mut count) = (Instant::now(), 0);
+    loop {
+        let line = match read(&mut from, halt) {
+            Ok(Some(line)) => line,
+            Ok(None) => return Ok(()),
+            Err(e) => return tell(stream, &refusal(&Value::Null, &e.to_string())),
+        };
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        if since.elapsed() >= Duration::from_secs(1) {
+            (since, count) = (Instant::now(), 0);
+        }
+        count += 1;
+        if count > RATE {
+            thread::sleep(Duration::from_secs(1).saturating_sub(since.elapsed()));
+        }
+        let line = match serde_json::from_slice::<Value>(&line) {
+            Ok(line) if line.is_object() => line,
+            Ok(_) => {
+                tell(
+                    stream,
+                    &refusal(&Value::Null, "a line has to be a JSON object"),
+                )?;
+                continue;
+            }
+            Err(e) => {
+                let why = format!("this is no JSON: {e}");
+                tell(stream, &refusal(&Value::Null, &why))?;
+                continue;
+            }
+        };
+        let id = line["id"].clone();
+        if !(id.is_null() || id.is_string() || id.is_number()) {
+            tell(
+                stream,
+                &refusal(&Value::Null, "an id is a number or a text"),
+            )?;
+            continue;
+        }
+        if line.get("version").is_some_and(|v| *v != VERSION) {
+            let why = format!("this Bro Tools speaks version {VERSION}");
+            tell(stream, &refusal(&id, &why))?;
+            continue;
+        }
+        match ask(line, halt, send, wake) {
+            Ok(made) => {
+                let done = json!({"version": VERSION, "id": id, "ok": true, "result": made});
+                tell(stream, &done)?;
+            }
+            Err(why) => tell(stream, &refusal(&id, &why))?,
+        }
+    }
+}
+/// Has the window do it, and waits for what it says.
+fn ask(
+    line: Value,
+    halt: &AtomicBool,
+    send: &SyncSender<Asked>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> std::result::Result<Value, String> {
+    const CLOSED: &str = "Bro Tools does not answer scripts any more";
+    let state = Arc::new(AtomicU8::new(NEW));
+    // The window never waits for a script: there is room for both replies.
+    let (reply, heard) = sync_channel(2);
+    let asked = Asked {
+        line,
+        reply,
+        state: state.clone(),
+    };
+    send.try_send(asked).map_err(|_| "Bro Tools is busy")?;
+    let since = Instant::now();
+    loop {
+        wake();
+        match heard.recv_timeout(TURN) {
+            Ok(Reply::Done(made)) => return made,
+            Ok(Reply::Later) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(CLOSED.into()),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let gives_up = halt.load(Relaxed) || since.elapsed() > PATIENCE;
+        let waits = || state.compare_exchange(NEW, GONE, SeqCst, SeqCst).is_ok();
+        if gives_up && waits() {
+            return Err("the window did not answer in time, so nothing was done".into());
+        }
+        if halt.load(Relaxed) {
+            return Err(CLOSED.into());
+        }
+    }
+}
+/// Sends lines to the Bro Tools that runs, and gives each answer to `heard`. It ends
+/// with the first line that was refused.
+pub(super) fn talk(
+    file: &Path,
+    lines: impl Iterator<Item = Result<String>>,
+    mut heard: impl FnMut(&str),
+) -> Result<()> {
+    let stream = connect(file).map_err(|e| {
+        format!(
+            "no running Bro Tools answers scripts ({e}). Turn on Preferences > Operation > {} there.",
+            scripts::NAME
+        )
+    })?;
+    let mut from = BufReader::new(&stream);
+    for line in lines {
+        let line = line?;
+        let line = line.trim();
+        // Notes in a file are not sent.
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.contains('\n') {
+            return Err("one line at a time".into());
+        }
+        (&stream).write_all(format!("{line}\n").as_bytes())?;
+        let mut answer = String::new();
+        if from.read_line(&mut answer)? == 0 {
+            return Err("Bro Tools has closed the connection".into());
+        }
+        heard(answer.trim_end());
+        if serde_json::from_str::<Value>(&answer)?["ok"] != true {
+            return Err("this line was refused, and none was sent after it".into());
+        }
+    }
+    Ok(())
+}
