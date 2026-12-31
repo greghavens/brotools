@@ -288,7 +288,8 @@ unsafe extern "C" {
 struct Held(Ref);
 impl Held {
     fn new(own: Ref) -> Option<Self> {
-        (!own.is_null()).then_some(Self(own))
+        // Made only then, as it lets go of what it has.
+        (!own.is_null()).then(|| Self(own))
     }
     fn text(text: &str) -> Option<Self> {
         let text = CString::new(text).ok()?;
@@ -636,7 +637,7 @@ impl Instance {
         unsafe { self.get(ELEMENTS, scope, 0) }.unwrap_or(0)
     }
     /// Starts it with so many channels in and out. It has to be stopped before, and is so
-    /// after an error too.
+    /// after an error too. Whether it has them then is what `plays` tells.
     pub fn begin(&self, rate: u32, channels: [u32; 2]) -> Result<()> {
         let ways = [INPUT, OUTPUT].into_iter().zip(channels);
         let ways = ways.map(|(scope, n)| (scope, Format::of(rate, n)));
@@ -648,7 +649,7 @@ impl Instance {
         // until the unit has ended.
         #[allow(unsafe_code)]
         unsafe {
-            for (scope, format) in ways.clone() {
+            for (scope, format) in ways {
                 let status = self.put(FORMAT, scope, &format);
                 good(status, "it does not play with these channels at this rate")?;
             }
@@ -657,24 +658,24 @@ impl Instance {
             good(self.put(CALLBACK, INPUT, &from), "it takes no audio")?;
             good(AudioUnitInitialize(self.unit), "it does not start")?;
         }
-        for (scope, format) in ways {
+        Ok(())
+    }
+    /// Whether it plays with so many channels in and out.
+    pub fn plays(&self, rate: u32, channels: [u32; 2]) -> bool {
+        let mut ways = [INPUT, OUTPUT].into_iter().zip(channels);
+        ways.all(|(scope, n)| {
             // SAFETY: a format.
             #[allow(unsafe_code)]
             let now = unsafe { self.get::<Format>(FORMAT, scope, 0) };
-            if !now.is_ok_and(|now| now.is_like(&format)) {
-                self.stop();
-                return Err("it plays in another format than it was told".into());
-            }
-        }
-        Ok(())
+            now.is_ok_and(|now| now.is_like(&Format::of(rate, n)))
+        })
     }
-    /// Only after `begin`.
-    pub fn stop(&self) {
+    /// Only after `begin`. After an error it may still be started.
+    pub fn stop(&self) -> Result<()> {
         // SAFETY: the unit is there, and nothing renders, as `au` waits for this.
         #[allow(unsafe_code)]
-        unsafe {
-            AudioUnitUninitialize(self.unit);
-        }
+        let status = unsafe { AudioUnitUninitialize(self.unit) };
+        good(status, "it does not stop")
     }
     /// Forgets all that it has heard.
     pub fn reset(&self) -> Result<()> {
