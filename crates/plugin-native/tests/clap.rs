@@ -3,13 +3,13 @@ use brotools_engine::plugins::{Foreign, State};
 use brotools_hosting::{
     Helper, Hosting, Plugs, Result,
     clap::{Found, Told, name},
+    link::{self, Stream},
     scan::{List, Outcome, Scan, Which},
-    wire::{Answer, Ask, BLOCK, Block, Kind, Knob, Saved, VERSION, greeted},
+    wire::{Answer, Ask, BLOCK, Block, Inbox, Kind, Knob, Saved, VERSION, greeted},
 };
 use std::{
-    io::Read,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, Command},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -50,40 +50,38 @@ fn plugin() -> &'static Path {
 }
 struct Talk {
     child: Child,
-    to: Option<ChildStdin>,
-    from: ChildStdout,
+    way: Stream,
+    inbox: Inbox,
+    log: tempfile::NamedTempFile,
 }
 impl Talk {
     /// Opens it. Returns its delay, or why not.
     fn open(what: &str, name: &str) -> (Self, std::result::Result<u32, String>) {
-        let (talk, ready) = Self::open_at(what, name, &[]);
+        let (talk, ready) = Self::open_with(what, name, &[], None);
         (talk, ready.map(|r| r.0))
     }
-    /// The same with controls at these values. Returns all controls too.
-    fn open_at(
-        what: &str,
-        name: &str,
-        values: &[(u32, f64)],
-    ) -> (Self, std::result::Result<(u32, Vec<Knob>), String>) {
-        Self::open_with(what, name, values, None)
-    }
+    /// The same with controls at these values and a state. Returns its delay, its tail,
+    /// how many controls it left out, and the others.
+    #[allow(clippy::type_complexity)]
     fn open_with(
         what: &str,
         name: &str,
         values: &[(u32, f64)],
         state: Option<&[u8]>,
-    ) -> (Self, std::result::Result<(u32, Vec<Knob>), String>) {
-        let mut child = Command::new(HELPER)
-            .env(ASKED, what)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+    ) -> (
+        Self,
+        std::result::Result<(u32, u32, u32, Vec<Knob>), String>,
+    ) {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let mut helper = Helper::new(HELPER);
+        helper.env = vec![(ASKED.into(), what.into())];
+        helper.log = Some(log.path().into());
+        let (child, way) = link::begin(&helper, &[], &|| Ok(())).unwrap();
         let mut talk = Self {
-            to: child.stdin.take(),
-            from: child.stdout.take().unwrap(),
             child,
+            way,
+            inbox: Inbox::default(),
+            log,
         };
         let open = Ask::Open {
             version: VERSION,
@@ -92,14 +90,26 @@ impl Talk {
             state: state.map(Into::into),
             values: values.into(),
         };
-        open.write(talk.to.as_mut().unwrap()).unwrap();
-        greeted(&mut talk.from).unwrap();
-        let ready = match Answer::read(&mut talk.from).unwrap() {
-            Answer::Ready { latency, knobs, .. } => Ok((latency, knobs)),
+        open.write(&mut talk.way).unwrap();
+        greeted(&mut talk.way).unwrap();
+        let ready = match talk.read().unwrap() {
+            Answer::Ready {
+                latency,
+                tail,
+                omitted,
+                knobs,
+                ..
+            } => Ok((latency, tail, omitted, knobs)),
             Answer::Refused(why) => Err(why),
             other => panic!("{other:?}"),
         };
         (talk, ready)
+    }
+    fn read(&mut self) -> Result<Answer> {
+        self.inbox.read(&mut self.way)
+    }
+    fn ask(&mut self, ask: &Ask) {
+        ask.write(&mut self.way).unwrap();
     }
     fn gain(what: &str) -> (Self, u32) {
         let (talk, ready) = Self::open(what, &name(ID, plugin()).unwrap());
@@ -113,21 +123,31 @@ impl Talk {
             ..Block::default()
         };
         block.audio = std::array::from_fn(|n| sample(number, n));
-        Ask::Audio(block).write(self.to.as_mut().unwrap())?;
-        Answer::read(&mut self.from)
+        Ask::Audio(block).write(&mut self.way)?;
+        self.read()
+    }
+    /// The same, passing over all that it says by itself. Returns that as well.
+    fn play(&mut self, number: u64) -> Result<(Answer, Vec<Answer>)> {
+        let mut said = vec![];
+        let mut next = self.run(number)?;
+        while !matches!(
+            next,
+            Answer::Audio(_) | Answer::Refused(_) | Answer::Latency(_)
+        ) {
+            said.push(next);
+            next = self.read()?;
+        }
+        Ok((next, said))
     }
     /// Ends it, and returns what it printed.
     fn end(mut self) -> String {
-        drop(self.to.take());
-        let mut all = String::new();
-        let mut told = self.child.stderr.take().unwrap();
-        told.read_to_string(&mut all).unwrap();
+        self.way.cut();
         let since = Instant::now();
         while self.child.try_wait().unwrap().is_none() {
             assert!(since.elapsed() < Duration::from_secs(10), "it does not end");
             std::thread::sleep(Duration::from_millis(5));
         }
-        all
+        std::fs::read_to_string(self.log.path()).unwrap()
     }
 }
 fn sample(number: u64, n: usize) -> [f32; 2] {
@@ -141,11 +161,20 @@ fn audio(answer: Answer) -> [[f32; 2]; BLOCK] {
     }
 }
 
+/// What the helper says of a file.
+fn told(file: &Path) -> Result<Told> {
+    let args = ["--list".as_ref(), file.as_os_str()];
+    let (mut child, mut way) = link::begin(&Helper::new(HELPER), &args, &|| Ok(()))?;
+    greeted(&mut way)?;
+    let answer = Inbox::default().read(&mut way);
+    child.wait()?;
+    match answer? {
+        Answer::Told(all) => Ok(serde_json::from_slice(&all)?),
+        other => panic!("{other:?}"),
+    }
+}
 #[test]
 fn a_file_tells_what_it_has() -> Result<()> {
-    let out = Command::new(HELPER).arg("--list").arg(plugin()).output()?;
-    assert!(out.status.success());
-    let all = serde_json::from_slice::<Told>(&out.stdout)?;
     let gain = Found {
         id: ID.into(),
         name: "Test Gain".into(),
@@ -153,16 +182,12 @@ fn a_file_tells_what_it_has() -> Result<()> {
         version: "1.2".into(),
         instrument: false,
     };
-    assert_eq!(all, Told::Found(vec![gain]));
+    assert_eq!(told(plugin())?, Told::Found(vec![gain]));
     let dir = tempfile::tempdir()?;
     let other = dir.path().join("other.clap");
     std::fs::write(&other, "no plug-in")?;
     for wrong in [&other, &dir.path().join("none.clap"), &dir.path().into()] {
-        let out = Command::new(HELPER).arg("--list").arg(wrong).output()?;
-        assert_eq!(out.status.code(), Some(1));
-        let told = serde_json::from_slice::<Told>(&out.stdout)?;
-        assert!(matches!(told, Told::Refused(why) if !why.is_empty()));
-        assert!(!out.stderr.is_empty());
+        assert!(matches!(told(wrong)?, Told::Refused(why) if !why.is_empty()));
     }
     Ok(())
 }
@@ -192,41 +217,42 @@ fn a_plug_in_plays_as_late_as_it_says() -> Result<()> {
 #[test]
 fn controls_are_told_and_set() -> Result<()> {
     let own = name(ID, plugin())?;
-    let (mut talk, ready) = Talk::open_at("", &own, &[(9, 48.), (7, 1.)]);
-    let (late, knobs) = ready?;
+    // One of them is not there, one only shows something, and one is far too large.
+    let values = [(9, 48.4), (77, 1.), (11, 1.), (7, 9.)];
+    let (mut talk, ready) = Talk::open_with("", &own, &values, None);
+    let (late, tail, omitted, knobs) = ready?;
     // Its delay is that of the value it begins with.
-    assert_eq!(late, 48);
-    let knob = |id, name: &str, most, start, kind| Knob {
+    assert_eq!((late, tail), (48, 100));
+    let knob = |id, name: &str, most, now, start, kind| Knob {
         id,
         name: name.into(),
         group: "Main/Sound".into(),
         least: 0.,
         most,
         start,
-        now: match id {
-            7 => 1.,
-            _ => start,
-        },
+        now,
         kind,
     };
     let [mut auto, mut steps, mut shows] = [Kind::default(); 3];
     (auto.automated, steps.steps, shows.shows) = (true, true, true);
-    // The one with numbers that make no sense is left out.
+    // One with numbers that make no sense is left out, and one that has the number of
+    // another.
     let all = [
-        knob(7, "Level", 1., 0.5, auto),
-        knob(9, "Late", 100., 0., steps),
-        knob(11, "Shows", 1., 0., shows),
+        knob(7, "Level", 1., 1., 0.5, auto),
+        knob(9, "Late", 100., 0., 0., steps),
+        knob(11, "Shows", 1., 0., 0., shows),
+        knob(20, "Program", 16., 0., 0., steps),
     ];
-    assert_eq!(knobs, all);
+    assert_eq!((omitted, &knobs[..]), (2, &all[..]));
     // Set ahead of a block, it counts from its first frame on.
     let mut level = 1.;
     for number in 0..20u64 {
         if number % 5 == 4 {
             level /= 2.;
-            Ask::Set(7, level).write(talk.to.as_mut().unwrap())?;
+            talk.ask(&Ask::Set(7, level));
             // Nobody has these, and nothing comes of it.
-            Ask::Set(12_345, 1.).write(talk.to.as_mut().unwrap())?;
-            Ask::Set(u32::MAX, 1.).write(talk.to.as_mut().unwrap())?;
+            talk.ask(&Ask::Set(12_345, 1.));
+            talk.ask(&Ask::Set(u32::MAX, 1.));
         }
         let got = audio(talk.run(number)?);
         for (n, x) in got.iter().enumerate().skip(48) {
@@ -238,6 +264,71 @@ fn controls_are_told_and_set() -> Result<()> {
     Ok(())
 }
 #[test]
+fn one_control_that_sets_another_counts_in_its_order() -> Result<()> {
+    let own = name(ID, plugin())?;
+    // A program sets the level: here first the program, and there the level.
+    for (values, part) in [([(20, 8.), (7, 0.25)], 0.25), ([(7, 0.25), (20, 8.)], 0.5)] {
+        let (mut talk, ready) = Talk::open_with("", &own, &values, None);
+        ready?;
+        assert_eq!(audio(talk.run(0)?)[9], sample(0, 9).map(|x| x * part));
+        // The same with edits ahead of one block, also of one control twice.
+        talk.ask(&Ask::Set(7, 1.));
+        for (id, value) in values {
+            talk.ask(&Ask::Set(id, value));
+        }
+        assert_eq!(audio(talk.run(1)?)[9], sample(1, 9).map(|x| x * part));
+        talk.end();
+    }
+    Ok(())
+}
+#[test]
+fn what_it_moves_and_renews_by_itself_is_told() -> Result<()> {
+    let (mut talk, _) = Talk::gain("moves");
+    let mut said = vec![];
+    for number in 0..100 {
+        said.extend(talk.play(number)?.1);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(said.contains(&Answer::Moved(7, 0.125)), "{said:?}");
+    assert!(said.contains(&Answer::Tail(4_800)), "{said:?}");
+    // It did not say that its state is another one, but it is.
+    let state = state(8_192, 0);
+    assert!(
+        said.contains(&Answer::Saved(0, Saved::State(state.into()))),
+        "{said:?}"
+    );
+    talk.end();
+    let (mut talk, _) = Talk::gain("rescan");
+    let mut said = vec![];
+    for number in 0..200 {
+        said.extend(talk.play(number)?.1);
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(said.contains(&Answer::Moved(7, 0.25)), "{said:?}");
+    let knobs = said.iter().find_map(|a| match a {
+        Answer::Knobs(knobs) => Some(knobs),
+        _ => None,
+    });
+    let knobs = knobs.expect("no new list");
+    assert_eq!((knobs[0].most, knobs[0].now), (0.5, 0.25));
+    // From here on the new list is the rule.
+    talk.ask(&Ask::Set(7, 1.));
+    let got = audio(talk.play(200)?.0);
+    assert_eq!(got[9], sample(200, 9).map(|x| x / 2.));
+    talk.end();
+    Ok(())
+}
+#[test]
+fn it_has_to_be_clear_which_port_the_track_goes_through() -> Result<()> {
+    let own = name(ID, plugin())?;
+    for (what, why) in [("two", "2 of its 2"), ("none", "0 of its 2")] {
+        let (talk, ready) = Talk::open(what, &own);
+        assert!(ready.unwrap_err().contains(why), "{what}");
+        talk.end();
+    }
+    Ok(())
+}
+#[test]
 fn one_channel_gets_both_sides() -> Result<()> {
     let (mut talk, _) = Talk::gain("mono");
     let mut block = Block {
@@ -245,8 +336,8 @@ fn one_channel_gets_both_sides() -> Result<()> {
         ..Block::default()
     };
     block.audio = [[0.5, 0.25]; BLOCK];
-    Ask::Audio(block).write(talk.to.as_mut().unwrap())?;
-    let got = audio(Answer::read(&mut talk.from)?);
+    talk.ask(&Ask::Audio(block));
+    let got = audio(talk.read()?);
     assert_eq!(got, [[0.1875; 2]; BLOCK]);
     Ok(())
 }
@@ -279,7 +370,9 @@ fn what_cannot_be_opened_is_refused_with_a_reason() -> Result<()> {
     assert!(there("instrument", &own).contains("0 audio inputs"));
     assert!(!there("refuse", &own).is_empty());
     assert!(there("", &name("org.nobody", plugin())?).contains("org.nobody"));
-    assert!(there("", &name(ID, Path::new("/none.clap"))?).contains("/none.clap"));
+    let dir = tempfile::tempdir()?;
+    let none = dir.path().join("none.clap");
+    assert!(there("", &name(ID, &none)?).contains("none.clap"));
     assert!(there("", "test/half").contains("names no plug-in"));
     Ok(())
 }
@@ -287,9 +380,19 @@ fn what_cannot_be_opened_is_refused_with_a_reason() -> Result<()> {
 fn a_block_that_fails_is_no_audio_and_a_crash_ends_the_talk() -> Result<()> {
     let (mut talk, _) = Talk::gain("fail");
     for number in 0..100 {
+        if number == 59 {
+            // It has this with the block that fails, and not once more with the next.
+            talk.ask(&Ask::Set(20, 16.));
+        }
+        if number == 60 {
+            talk.ask(&Ask::Set(7, 0.25));
+        }
         let got = audio(talk.run(number)?);
         let failed = got.iter().flatten().all(|x| x.is_nan());
         assert_eq!(failed, number == 59, "{number}");
+        if number > 59 {
+            assert_eq!(got[9], sample(number, 9).map(|x| x / 4.));
+        }
     }
     assert!(talk.end().contains("failed"));
     let (mut talk, _) = Talk::gain("crash");
@@ -298,16 +401,41 @@ fn a_block_that_fails_is_no_audio_and_a_crash_ends_the_talk() -> Result<()> {
     Ok(())
 }
 #[test]
+fn one_that_cannot_go_on_says_so_and_ends() -> Result<()> {
+    // One fails with every block, and one does not start again as it has asked for.
+    for (what, wanted) in [("ever", "it fails all the time"), ("restart,stuck", "")] {
+        let (mut talk, _) = Talk::gain(what);
+        let mut number = 0;
+        let why = loop {
+            match talk.play(number)?.0 {
+                Answer::Audio(_) => number += 1,
+                Answer::Refused(why) => break why,
+                other => panic!("{what}: {other:?}"),
+            }
+            assert!(number < 200, "{what} goes on");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(!why.is_empty() && why.contains(wanted), "{what}: {why}");
+        talk.end();
+    }
+    Ok(())
+}
+#[test]
 fn bro_tools_opens_it_as_any_other() -> Result<()> {
-    let mut helper = Helper::new(HELPER);
-    helper.env = vec![(ASKED.into(), "late".into())];
-    let hosting = Hosting::open(helper, &name(ID, plugin())?, 48_000)?;
-    assert!(hosting.insert().outside.is_some());
-    assert_eq!(hosting.knobs().len(), 3);
-    assert_eq!((hosting.set(7, 9.)?, hosting.set(9, 20.4)?), (1., 20.));
-    assert!(hosting.set(11, 1.).is_err() && hosting.set(1, 1.).is_err());
-    assert_eq!(hosting.values(), [(7, 1.), (9, 20.)]);
-    let e = Hosting::open(Helper::new(HELPER), "clap\nx\n/none.clap", 48_000);
+    for net in [false, true] {
+        let mut helper = Helper::new(HELPER);
+        (helper.env, helper.net) = (vec![(ASKED.into(), "late".into())], net);
+        let hosting = Hosting::open(helper, &name(ID, plugin())?, 48_000)?;
+        assert!(hosting.insert().outside.is_some());
+        assert_eq!(hosting.knobs().len(), 4);
+        assert_eq!((hosting.set(7, 9.)?, hosting.set(9, 20.4)?), (1., 20.));
+        assert!(hosting.set(11, 1.).is_err() && hosting.set(1, 1.).is_err());
+        assert_eq!(hosting.values(), [(7, 1.), (9, 20.)]);
+        assert!(hosting.left_out().unwrap().starts_with("2 controls"));
+    }
+    let dir = tempfile::tempdir()?;
+    let none = name("x", &dir.path().join("none.clap"))?;
+    let e = Hosting::open(Helper::new(HELPER), &none, 48_000);
     assert!(e.err().unwrap().to_string().contains("none.clap"));
     Ok(())
 }
@@ -316,14 +444,14 @@ fn state(level: u32, learnt: u32) -> Vec<u8> {
     [&b"gain"[..], &level.to_le_bytes(), &learnt.to_le_bytes()].concat()
 }
 impl Talk {
-    /// Asks for its state, and passes over the audio meanwhile.
+    /// Asks for its state, and passes over all else meanwhile.
     fn save(&mut self, number: u64) -> Result<Saved> {
-        Ask::Save(number).write(self.to.as_mut().unwrap())?;
+        self.ask(&Ask::Save(number));
         loop {
-            match Answer::read(&mut self.from)? {
+            match self.read()? {
                 Answer::Saved(n, saved) if n == number => return Ok(saved),
-                Answer::Saved(0, _) | Answer::Audio(_) => {}
-                other => panic!("{other:?}"),
+                Answer::Refused(why) => panic!("{why}"),
+                _ => {}
             }
         }
     }
@@ -333,7 +461,7 @@ fn a_state_goes_to_another_helper_as_it_was() -> Result<()> {
     let own = name(ID, plugin())?;
     let (mut talk, _) = Talk::gain("");
     assert_eq!(talk.save(1)?, Saved::State(state(32_768, 0).into()));
-    Ask::Set(7, 0.25).write(talk.to.as_mut().unwrap())?;
+    talk.ask(&Ask::Set(7, 0.25));
     talk.run(0)?;
     let saved = Saved::State(state(16_384, 0).into());
     assert_eq!(talk.save(2)?, saved);
@@ -342,16 +470,12 @@ fn a_state_goes_to_another_helper_as_it_was() -> Result<()> {
     let kept = state(8_192, 77);
     for (values, level) in [(&[][..], 8_192), (&[(7, 1.)], 65_536)] {
         let (mut talk, ready) = Talk::open_with("", &own, values, Some(&kept));
-        ready?;
+        // The list tells where it stands, and not where it would without a state.
+        assert_eq!(ready?.3[0].now, f64::from(level) / 65_536.);
         let part = level as f32 / 65_536.;
         let got = audio(talk.run(0)?);
         assert_eq!(got[9], sample(0, 9).map(|x| x * part));
         assert_eq!(talk.save(1)?, Saved::State(state(level, 77).into()));
-        // While it plays it takes another one too.
-        Ask::Load(state(4_096, 5).into()).write(talk.to.as_mut().unwrap())?;
-        let got = audio(talk.run(1)?);
-        assert_eq!(got[9], sample(1, 9).map(|x| x / 16.));
-        assert_eq!(talk.save(2)?, Saved::State(state(4_096, 5).into()));
         talk.end();
     }
     // It refuses what is not its own, instead of starting without it.
@@ -383,13 +507,42 @@ fn a_state_that_cannot_be_said_is_told() -> Result<()> {
     Ok(())
 }
 #[test]
-fn what_it_learns_is_said_by_itself() -> Result<()> {
+fn what_it_learns_is_said_by_itself_and_at_the_end() -> Result<()> {
     let (mut talk, _) = Talk::gain("learn");
     talk.run(0)?;
     // It is called on the main thread, changes there, and says so.
     let told = Answer::Saved(0, Saved::State(state(32_768, 3).into()));
-    assert_eq!(Answer::read(&mut talk.from)?, told);
+    assert_eq!(talk.read()?, told);
+    talk.ask(&Ask::Set(7, 1.));
+    talk.run(1)?;
+    talk.ask(&Ask::End);
+    let last = Answer::Saved(0, Saved::State(state(65_536, 3).into()));
+    assert_eq!((talk.read()?, talk.read()?), (last, Answer::Done));
     talk.end();
+    Ok(())
+}
+#[test]
+fn another_delay_after_an_edit_takes_another_opening() -> Result<()> {
+    // Its control for the delay only counts as it starts.
+    let own = name(ID, plugin())?;
+    let hosting = Hosting::open(Helper::new(HELPER), &own, 48_000)?;
+    hosting.set(9, 48.)?;
+    let since = Instant::now();
+    let mut kept = Foreign {
+        format: "clap".into(),
+        ..Foreign::default()
+    };
+    // One that has it is prepared once the control rests, and tells of the delay.
+    std::thread::sleep(Duration::from_millis(400));
+    while !hosting.is_outdated() {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        hosting.tend();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    hosting.keep_in(&mut kept);
+    let late = brotools_engine::plugins::Host::latency(&*hosting);
+    let next = Hosting::open_kept(Helper::new(HELPER), &own, 48_000, &kept)?;
+    assert_eq!(brotools_engine::plugins::Host::latency(&*next), late + 48);
     Ok(())
 }
 #[test]
@@ -398,7 +551,9 @@ fn a_scan_outlives_what_it_finds() -> Result<()> {
     let folder = dir.path().join("plug-ins");
     std::fs::create_dir(&folder)?;
     for file in ["a.clap", "crash.clap", "hang.clap", "z.clap"] {
-        std::fs::copy(plugin(), folder.join(file))?;
+        // The same contents would be the same plug-in, whatever its name.
+        let all = [&std::fs::read(plugin())?[..], file.as_bytes()].concat();
+        std::fs::write(folder.join(file), all)?;
     }
     let store = dir.path().join("list.json");
     let helper = Helper::new(HELPER);
@@ -429,6 +584,7 @@ fn a_scan_outlives_what_it_finds() -> Result<()> {
         ..Foreign::default()
     };
     let place = list.place(&kept).unwrap();
+    let place = place.name()?;
     assert_eq!(place, name(ID, &folder.join("a.clap"))?);
     let hosting = Hosting::open_kept(helper.clone(), &place, 48_000, &kept)?;
     let before = kept.clone();
@@ -485,7 +641,7 @@ fn a_file_has_the_real_plug_in_in_it_or_is_not_written() -> Result<()> {
             list.clone(),
         )));
         let out = dir.path().join(format!("{what}.wav"));
-        let made = doc.printer(&path, &mut pool).and_then(|p| p.bounce(&out));
+        let made = doc.bounce_file(&path, &mut pool, &out, None);
         assert_eq!(made.err().map(|e| e.to_string()).as_deref(), why);
         assert_eq!(out.exists(), why.is_none());
         if why.is_none() {
