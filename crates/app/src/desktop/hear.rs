@@ -125,25 +125,6 @@ impl Sound {
         self.stale = true;
         self.right.clear();
     }
-    /// Whether anything of this bus goes to an output beside the master.
-    fn leads_out(&self, bus: usize) -> bool {
-        let tracks = &self.made.tracks;
-        let (mut next, mut seen) = (vec![bus], BTreeSet::new());
-        while let Some(i) = next.pop() {
-            let Some(track) = tracks.get(i).filter(|_| seen.insert(i)) else {
-                continue;
-            };
-            let sends = track.routing.sends.iter().map(|s| &s.bus);
-            for name in sends.chain(&track.routing.output) {
-                if self.made.outputs.iter().any(|o| o.name == *name) {
-                    return true;
-                }
-                let to = |t: &brotools_engine::Track| t.routing.auxiliary && t.name == *name;
-                next.extend(tracks.iter().position(to));
-            }
-        }
-        false
-    }
     /// Whether this track or bus is still heard as it should be.
     fn holds(&self, i: usize) -> bool {
         !self.stale || self.right.contains(&i)
@@ -275,9 +256,6 @@ pub(super) struct Ears {
     untold: String,
     /// Tracks whose recordings are silent for their inputs.
     only: BTreeSet<usize>,
-    /// Whether the buses of the transport and those of a preview had the inputs at
-    /// the last look.
-    carried: [bool; 2],
     /// Read and not shown yet.
     levels: Vec<Levels>,
     #[cfg(test)]
@@ -416,8 +394,9 @@ impl Ears {
     pub fn change(&self) -> Option<stage::Change> {
         self.out.as_ref().map(|o| o.1.change())
     }
-    /// Reads the levels of all strips, and keeps those that were heard. Call it
-    /// before anything changes about that, so that each belongs to what made it.
+    /// Reads the levels of all strips. The callback itself has left out what was
+    /// not heard. Call it before anything changes about the strips, so that each
+    /// level belongs to what made it.
     fn note(&mut self) {
         let mut all = vec![];
         for sound in self.past.iter().chain(&self.sound) {
@@ -427,41 +406,22 @@ impl Ears {
                 let sends = mixer.take_send_peaks(track).collect::<Vec<_>>();
                 let mut every = strip.iter().chain(&sends).flatten();
                 let own = sound.made.tracks.get(track);
-                if let Some(made) = own.filter(|_| every.any(|x| *x > 0.)) {
-                    all.push((sound, track, strip, sends, made));
-                }
+                let Some(made) = own.filter(|_| every.any(|x| *x > 0.)) else {
+                    continue;
+                };
+                let marks = made.routing.sends.iter().map(|s| s.mark.id());
+                all.push(Levels {
+                    track,
+                    strip,
+                    sends: marks.zip(sends).collect(),
+                    made: brotools_engine::Track {
+                        clips: vec![],
+                        ..made.clone()
+                    },
+                });
             }
         }
-        // It is asked after the levels, see there.
-        let now = self.out.as_ref().map(|o| o.1.take_carried());
-        let now = now.unwrap_or_default();
-        // A block that was under way at the last look has told of it there.
-        let [played, tried] = [0, 1].map(|n| now[n] || self.carried[n]);
-        let heard = |sound: &Sound, track: usize, made: &brotools_engine::Track| {
-            if made.routing.auxiliary {
-                // A player tells of its own buses, with the inputs. What is only tried
-                // knows no outputs, so buses that lead to one sound as before.
-                return !played && (!tried || sound.leads_out(track));
-            }
-            let mut gates = sound.routes.iter().zip(sound.gates.iter());
-            gates.any(|(route, gate)| route.0 == track && gate.load(Relaxed))
-        };
-        let kept = all.into_iter().filter(|a| heard(a.0, a.1, a.4));
-        let kept = kept.map(|(_, track, strip, sends, made)| Levels {
-            track,
-            strip,
-            sends: {
-                let marks = made.routing.sends.iter().map(|s| s.mark.id());
-                marks.zip(sends).collect()
-            },
-            made: brotools_engine::Track {
-                clips: vec![],
-                ..made.clone()
-            },
-        });
-        let kept = kept.collect::<Vec<_>>();
-        self.levels.extend(kept);
-        self.carried = now;
+        self.levels.extend(all);
     }
     /// Loudest sample of each side since the last call, if an output is open.
     pub fn peak(&self) -> Option<[f32; 2]> {
