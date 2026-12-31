@@ -1021,58 +1021,64 @@ fn an_input_that_is_not_heard_leaves_no_level_behind() -> Result<()> {
     }
     Ok(())
 }
+/// An input and a recording on one bus with a send, which plays the same or the
+/// opposite, and comes later if plug-ins delay it. Also how many frames later.
+fn shared(same: bool, late: bool) -> Result<(Room, usize)> {
+    let mut room = Room::new()?;
+    // The same as the inputs, or the opposite.
+    let wav = room.studio.path.with_file_name("Steady.wav");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut file = hound::WavWriter::create(&wav, spec)?;
+    let sign = if same { 1f32 } else { -1. };
+    for n in 0..2 * 48_000 {
+        file.write_sample(sign * [0.3, 0.4][n % 2])?;
+    }
+    file.finalize()?;
+    let steady = Session::stems(&room.studio.path, &[wav])?.tracks.remove(0);
+    change(&mut room.studio, |doc| {
+        doc.tracks[0].clips = steady.clips;
+        let mut group = Track::auxiliary("Group".into());
+        group.routing.sends = vec![BusSend {
+            bus: "Verb".into(),
+            gain: 2.8,
+            ..Default::default()
+        }];
+        doc.tracks.extend([group, Track::auxiliary("Verb".into())]);
+        for i in [0, 2] {
+            doc.tracks[i].routing.output = Some("Group".into());
+        }
+        // These let everything through, much later.
+        for n in 0..if late { 4 } else { 0 } {
+            let mut gate = brotools_engine::plugins::Insert::new("gate");
+            let set = [("look_ahead".into(), 1.), ("range".into(), 0.)];
+            gate.params.extend(set);
+            let mut wait = Track::auxiliary(format!("Late {n}"));
+            // Not in whole blocks.
+            wait.inserts = vec![gate; if n == 3 { 9 } else { 10 }];
+            wait.routing.output = doc.tracks[0].routing.output.take();
+            doc.tracks[0].routing.output = Some(wait.name.clone());
+            doc.tracks.push(wait);
+        }
+    })?;
+    let doc = room.studio.doc.clone().unwrap();
+    let player = doc.metered(&room.studio.path, &mut Default::default())?;
+    Ok((room, player.latency()))
+}
 #[test]
 fn a_shared_bus_tells_only_of_what_is_heard() -> Result<()> {
     for (same, late) in [(false, false), (true, false), (false, true)] {
-        let mut room = Room::new()?;
-        // The same as the inputs, or the opposite.
-        let wav = room.studio.path.with_file_name("Steady.wav");
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: 48_000,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        };
-        let mut file = hound::WavWriter::create(&wav, spec)?;
-        let sign = if same { 1f32 } else { -1. };
-        for n in 0..2 * 48_000 {
-            file.write_sample(sign * [0.3, 0.4][n % 2])?;
-        }
-        file.finalize()?;
-        let steady = Session::stems(&room.studio.path, &[wav])?.tracks.remove(0);
-        change(&mut room.studio, |doc| {
-            doc.tracks[0].clips = steady.clips;
-            let mut group = Track::auxiliary("Group".into());
-            group.routing.sends = vec![BusSend {
-                bus: "Verb".into(),
-                gain: 2.8,
-                ..Default::default()
-            }];
-            doc.tracks.extend([group, Track::auxiliary("Verb".into())]);
-            for i in [0, 2] {
-                doc.tracks[i].routing.output = Some("Group".into());
-            }
-            // These let everything through, much later.
-            for n in 0..if late { 4 } else { 0 } {
-                let mut gate = brotools_engine::plugins::Insert::new("gate");
-                let set = [("look_ahead".into(), 1.), ("range".into(), 0.)];
-                gate.params.extend(set);
-                let mut wait = Track::auxiliary(format!("Late {n}"));
-                wait.inserts = vec![gate; 10];
-                wait.routing.output = doc.tracks[0].routing.output.take();
-                doc.tracks[0].routing.output = Some(wait.name.clone());
-                doc.tracks.push(wait);
-            }
-        })?;
+        let (mut room, delay) = shared(same, late)?;
         room.press(2, super::super::super::arm::Press::Input);
         room.step(12);
         // Alone, the input clips on its right side.
         let meter = |room: &Room| room.studio.meters.sends[3][0];
         assert!(meter(&room).clipped);
         room.play()?;
-        let doc = room.studio.doc.clone().unwrap();
-        let delay = doc.metered(&room.studio.path, &mut Default::default())?;
-        let delay = delay.latency();
         assert_eq!(delay > 3_500, late, "{delay}");
         room.step(4);
         room.studio.meters.darken();
@@ -1409,4 +1415,38 @@ fn a_click_by_the_keyboard_goes_by_the_keys_of_the_frame() {
         panic!("{} answers, or every track is muted", asked.len())
     };
     assert!(next.mute);
+}
+/// The window looks only after the player has taken over the bus.
+#[test]
+fn a_peak_right_before_playback_takes_the_bus_is_shown() -> Result<()> {
+    // Before the block of the change, and in it.
+    for ahead in [1, 0] {
+        let (mut room, delay) = shared(false, true)?;
+        // The input alone is loud enough.
+        change(&mut room.studio, |doc| doc.tracks[0].gain = 0.)?;
+        let turn = |room: &mut Room, gain: f32| {
+            let send = room.studio.doc.as_ref().unwrap().tracks[3].routing.sends[0].clone();
+            room.studio
+                .answer(3, Ask::Send(0, BusSend { gain, ..send }));
+            room.studio.rest_mix();
+        };
+        turn(&mut room, 0.);
+        room.press(2, super::super::super::arm::Press::Input);
+        room.step(20);
+        room.play()?;
+        room.step(4);
+        assert!(!room.studio.meters.sends[3][0].clipped);
+        let change = delay / 256;
+        // Frames of the block of the change that come ahead of it.
+        assert_eq!(delay % 256, 160);
+        room.stall(change - 4 - ahead);
+        turn(&mut room, 4.);
+        room.stall(1);
+        turn(&mut room, 0.);
+        room.stall(4);
+        room.step(1);
+        let meter = room.studio.meters.sends[3][0];
+        assert!(meter.clipped, "{ahead} {:?}", meter.level);
+    }
+    Ok(())
 }
