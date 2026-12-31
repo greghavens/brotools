@@ -10,43 +10,13 @@ pub use audio::Clap;
 pub use host::{Door, Main};
 pub use output::keep_output;
 
-use brotools_hosting::Result;
+use brotools_hosting::{
+    Result,
+    clap::{Found, LONG, MOST},
+};
 use clack_host::prelude::PluginEntry;
-use serde::{Deserialize, Serialize};
 use std::{ffi::CStr, path::Path};
 
-/// Names begin with this. The id and the file follow, each behind a line break.
-const KIND: &str = "clap";
-/// The most plug-ins that are read from one file.
-const MOST: usize = 1024;
-/// The longest name of anything, in characters.
-const LONG: usize = 200;
-
-/// What `helper::serve` opens it by.
-pub fn name(id: &str, file: &Path) -> Result<String> {
-    let file = file.to_str().ok_or("the path of the plug-in is no text")?;
-    if [id, file].iter().any(|s| s.is_empty() || s.contains('\n')) {
-        return Err("a plug-in needs an id and a file, each in one line".into());
-    }
-    Ok(format!("{KIND}\n{id}\n{file}"))
-}
-/// The id and the file in such a name.
-fn parts(name: &str) -> Option<(&str, &str)> {
-    let mut all = name.split('\n');
-    match (all.next()?, all.next()?, all.next()?, all.next()) {
-        (KIND, id, file, None) => Some((id, file)),
-        _ => None,
-    }
-}
-/// A plug-in that a file has.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Found {
-    pub id: String,
-    pub name: String,
-    pub vendor: String,
-    pub version: String,
-    pub instrument: bool,
-}
 fn load(file: &Path) -> Result<PluginEntry> {
     // On a Mac it is a folder, and elsewhere a file.
     let there = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -86,27 +56,4 @@ pub fn list(file: &Path) -> Result<Vec<Found>> {
         })
     });
     Ok(all.collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_name_is_taken_apart_as_it_was_made() {
-        let made = name("org.a.b", Path::new("/a b/ä.clap")).unwrap();
-        assert_eq!(parts(&made), Some(("org.a.b", "/a b/ä.clap")));
-        for wrong in [
-            "",
-            "clap",
-            "clap\na",
-            "test/half",
-            "clap\na\nb\nc",
-            "vst\na\nb",
-        ] {
-            assert_eq!(parts(wrong), None, "{wrong}");
-        }
-        assert!(name("a\nb", Path::new("/c")).is_err());
-        assert!(name("", Path::new("/c")).is_err());
-    }
 }
