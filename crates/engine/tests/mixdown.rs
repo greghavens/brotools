@@ -13,6 +13,7 @@ fn output(name: &str, first: u16) -> HardwareOutput {
         name,
         first,
         stereo: true,
+        ..Default::default()
     }
 }
 fn send(bus: &str, gain: f32, pre_fader: bool) -> Send {
