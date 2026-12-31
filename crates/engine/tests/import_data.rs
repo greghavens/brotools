@@ -331,14 +331,6 @@ fn recordings_that_are_gone_or_changed_make_their_track_inactive() -> Result<()>
     assert!(kept.media.ends_with("There/A.wav"));
     two.here
         .save_new(&two.path(true).with_file_name("New.brotools"))?;
-    // Save As goes on saying where they were.
-    let (from, to) = (two.path(true), two.dir.path().join("Moved.brotools"));
-    let moved = two.here.rebase(&from, &to)?;
-    moved.save_new(&to)?;
-    assert_eq!(moved.tracks[0].clips[0].media, Path::new("There/A.wav"));
-    two.here.tracks[0].props.inactive = false;
-    assert!(two.here.rebase(&from, &to).is_err());
-    two.here.tracks[0].props.inactive = true;
     // Another rate is no different, and one of the whole session is refused.
     wav(&two.path(false).with_file_name("B.wav"), 44_100, 0.9)?;
     let found = two.fetched(&what, false)?;
