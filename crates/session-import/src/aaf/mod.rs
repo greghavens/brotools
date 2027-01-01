@@ -1,11 +1,11 @@
-//! AAF audio assembly for a single composition at a common sample edit rate.
+//! AAF audio assembly for one audio composition at a common sample edit rate.
 mod media;
 mod storage;
 
 use brotools_engine::{Clip, Result, Session, Track};
 use media::Materializer;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io,
     path::{Path, PathBuf},
@@ -59,7 +59,7 @@ struct Catalog {
     streams: BTreeMap<Id, PathBuf>,
 }
 impl Catalog {
-    fn read(file: &mut Container) -> Result<(Self, Mob)> {
+    fn read(file: &mut Container, warnings: &mut Vec<String>) -> Result<(Self, Mob)> {
         let root = Object::read(file, PathBuf::from("/"))?;
         let content = root.child(file, 2)?.child(file, 0x3b03)?;
         let mut data = Self::default();
@@ -67,10 +67,25 @@ impl Catalog {
         for path in content.children(file, 0x1901)? {
             let info = Object::read(file, path)?;
             let id = info.id(0x4401)?;
-            if info.kind == 0x35 && composition.replace(id).is_some() {
-                return Err("multiple AAF compositions, export a single composition".into());
+            let mob = Mob::read(file, info)?;
+            if mob.info.kind == 0x35 {
+                let mut sound = false;
+                for slot in &mob.slots {
+                    sound |= slot.segment.audio()?;
+                }
+                if !sound {
+                    let name = mob.info.name(0x4402)?;
+                    let label = if name.trim().is_empty() {
+                        mob.info.path.display().to_string()
+                    } else {
+                        name
+                    };
+                    warnings.push(format!("Omitted non-audio composition {label}"));
+                } else if composition.replace(id).is_some() {
+                    return Err("multiple AAF audio compositions, export one audio timeline".into());
+                }
             }
-            if data.mobs.insert(id, Mob::read(file, info)?).is_some() {
+            if data.mobs.insert(id, mob).is_some() {
                 return Err("duplicate AAF mob ID".into());
             }
         }
@@ -88,7 +103,7 @@ impl Catalog {
         }
         let composition = data
             .mobs
-            .remove(&composition.ok_or("missing AAF composition")?)
+            .remove(&composition.ok_or("missing AAF audio composition")?)
             .ok_or("unknown composition")?;
         Ok((data, composition))
     }
@@ -98,7 +113,10 @@ impl Catalog {
     fn resolve(&self, clip: &Object, hz: u32, frames: u64) -> Result<(&Object, u64)> {
         let mut reference = clip;
         let mut offset = 0u64;
-        for level in 0..=1 {
+        // A master can refer to a different slot of the same mob. Bound the
+        // work per edit even for long acyclic chains shared by many edits.
+        let mut visited = BTreeSet::new();
+        for _ in 0..64 {
             if reference.kind != 0x11 {
                 return Err(format!(
                     "unsupported AAF audio operation at {}",
@@ -120,14 +138,13 @@ impl Catalog {
                     .checked_add(reference.frames(0x1201)?)
                     .ok_or("AAF source position overflow")?;
             }
-            let mob = self
-                .mobs
-                .get(&reference.id(0x1101)?)
-                .ok_or("missing AAF source mob")?;
-            let slot = &mob.slots[*mob
-                .indices
-                .get(&reference.number(0x1102)?)
-                .ok_or("missing AAF source slot")?];
+            let id = reference.id(0x1101)?;
+            let index = reference.number(0x1102)?;
+            if !visited.insert((id, index)) {
+                return Err("cyclic AAF source reference".into());
+            }
+            let mob = self.mobs.get(&id).ok_or("missing AAF source mob")?;
+            let slot = &mob.slots[*mob.indices.get(&index).ok_or("missing AAF source slot")?];
             if slot.rate()? != hz {
                 return Err("AAF rate conversion required".into());
             }
@@ -149,11 +166,11 @@ impl Catalog {
                     }
                     return Ok((&mob.info, offset));
                 }
-                0x36 if level == 0 => reference = &slot.segment,
+                0x36 => reference = &slot.segment,
                 _ => return Err("unsupported nested AAF reference".into()),
             }
         }
-        Err("missing AAF file source".into())
+        Err("AAF source chain exceeds 64 references".into())
     }
 }
 
@@ -164,7 +181,8 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
     copy.sync_all()?;
     drop(copy);
     let mut file = cfb::open(&source)?;
-    let (catalog, composition) = Catalog::read(&mut file)?;
+    let mut warnings = vec![];
+    let (catalog, composition) = Catalog::read(&mut file, &mut warnings)?;
     let mut files = Materializer {
         root,
         media,
@@ -173,7 +191,6 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
     };
     let mut resolved = BTreeMap::new();
     let mut tracks = vec![];
-    let mut warnings = vec![];
     let mut rate = None;
     let mut end = 0;
     for slot in composition.slots {
