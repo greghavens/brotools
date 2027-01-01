@@ -595,11 +595,6 @@ struct Renderer {
     transition: monitor::Transition,
     beside: monitor::Beside,
     retiring: bool,
-    /// So many frames go by until its first one is through the plug-ins. The one before
-    /// `stays` for them, and nobody hears this one.
-    behind: u64,
-    hushed: bool,
-    stays: bool,
     /// Its frames are not those of the session.
     aside: bool,
     /// See `stage::Stage::coded`.
@@ -648,9 +643,6 @@ impl Renderer {
             transition: monitor::Transition::default(),
             beside,
             retiring: false,
-            behind: 0,
-            hushed: false,
-            stays: false,
             aside: false,
             coded: 0,
             playing: true,
@@ -765,16 +757,6 @@ impl Renderer {
                 clock.moved();
             }
             clock.playing(count, now, time.playback.duration_since(time.callback));
-        }
-        let was = self.hushed;
-        self.hushed = self.behind > 0 && commands == [0; 2];
-        self.behind = match self.hushed {
-            true => self.behind.saturating_sub(count as u64),
-            false => 0,
-        };
-        if was && !self.hushed {
-            // It comes in as the other one goes.
-            self.change();
         }
         if commands != [0; 2] {
             // Whatever is asked for now takes the place of a start in time.
@@ -917,10 +899,6 @@ impl Renderer {
         }
         if let Some(cue) = self.cue.as_mut().filter(|_| self.playing) {
             cue.gone += frames.len() as u64;
-        }
-        if self.hushed {
-            frames.fill([0.; 2]);
-            self.player.rest_outputs(frames.len());
         }
         self.transition.apply(frames);
         self.beside.apply(&mut self.player);
