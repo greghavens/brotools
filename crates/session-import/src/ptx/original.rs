@@ -197,6 +197,8 @@ struct Note {
     #[serde(default)]
     comments: bool,
     #[serde(default)]
+    folders: bool,
+    #[serde(default)]
     next: u64,
 }
 
@@ -611,6 +613,7 @@ impl Original {
             mutes_apart: !self.folded,
             controllers: !self.bare.controllers,
             comments: !self.bare.comments,
+            folders: !self.bare.folders,
             next: self.next,
         };
         publish(
@@ -649,6 +652,7 @@ impl Original {
             bare: Unread {
                 controllers: !about.controllers,
                 comments: !about.comments,
+                folders: !about.folders,
             },
             next: about.next,
             ours: false,

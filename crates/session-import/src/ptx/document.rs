@@ -118,6 +118,7 @@ pub(super) struct Control {
 pub(crate) struct Unread {
     pub controllers: bool,
     pub comments: bool,
+    pub folders: bool,
 }
 /// The moves of a chunk of notes in time, and what is left out: other controllers by their
 /// numbers, and None for anything else.
@@ -219,11 +220,14 @@ impl Document {
         if unread.controllers {
             self.controls.fill(Controls::default());
         }
-        if let Ok(Some(mixer)) = &mut self.mixer
-            && unread.comments
-        {
-            let looks = mixer.strips.iter_mut().map(|s| &mut s.look);
-            looks.for_each(|l| l.comments.clear());
+        if let Ok(Some(mixer)) = &mut self.mixer {
+            if unread.comments {
+                let looks = mixer.strips.iter_mut().map(|s| &mut s.look);
+                looks.for_each(|l| l.comments.clear());
+            }
+            if unread.folders {
+                mixer.folders.clear();
+            }
         }
         self
     }
