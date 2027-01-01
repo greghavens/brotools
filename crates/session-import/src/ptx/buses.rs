@@ -334,7 +334,8 @@ pub(super) fn places(
         // ending in 5A xx makes those nine bytes look like a block header.
         // Keep the original ID when possible. Only new buses get IDs here.
         let seed = format!("{opened} bus {name}");
-        let alternatives = (1..=32).map(|n| hashed::<8>(&format!("{seed} {n}")));
+        let alternatives =
+            (1..=32).map(|n| hashed::<8>(&format!("{opened} alternate bus {n} {name}")));
         let id = std::iter::once(hashed(&seed))
             .chain(alternatives)
             .find(|id| id[6] != 0x5a && used.insert(*id))
