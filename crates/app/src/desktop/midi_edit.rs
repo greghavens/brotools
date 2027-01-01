@@ -592,13 +592,13 @@ impl Studio {
         }
     }
     pub(super) fn scrub_notes(&mut self, ids: &[Id]) {
+        self.editors.hush();
         if self.playback.is_some() && !self.paused
             || self.tape.live.is_some()
             || self.recording.is_some()
         {
             return;
         }
-        self.editors.hush();
         if ids.is_empty() || self.editors.silent {
             return;
         }
