@@ -335,6 +335,14 @@ impl Session {
     /// The same tracks in the same places, with only this one going to the
     /// master and nothing playing that does not reach it.
     fn alone(&self, job: &Job, later: i64) -> Result<Self> {
+        let mut reached = self.feeding(job, true).into_iter().chain([job.track]);
+        if let Some(bus) = reached.find(|&i| self.tracks[i].routing.wide.is_some()) {
+            return Err(format!(
+                "{} is a surround bus, which cannot be frozen or committed, nor can what it plays into",
+                self.tracks[bus].name
+            )
+            .into());
+        }
         let mut doc = self.heard()?.into_owned();
         // What a track prints does not depend on where it goes.
         doc.tracks.truncate(self.tracks.len());
@@ -873,7 +881,7 @@ struct Id {
 /// What tells a file from others while nobody has it open: when it was made, and
 /// where the disk has it, if the system says so.
 type Mark = (Option<SystemTime>, Option<(u64, u64)>);
-fn mark(now: &std::fs::Metadata, path: &Path) -> Mark {
+pub(super) fn mark(now: &std::fs::Metadata, path: &Path) -> Mark {
     #[cfg(unix)]
     let place = Some({
         use std::os::unix::fs::MetadataExt;

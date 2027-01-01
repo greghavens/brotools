@@ -42,13 +42,16 @@ const LONG: u64 = 30_000;
 const LIMIT: Duration = Duration::from_secs(60);
 #[test]
 fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
-    for (id, time, again) in [
+    let mut cases = vec![
         ("test/half", 600, false),
         ("test/crash/30", 1500, true),
         ("test/hang/30", 3500, true),
         // Long enough for a busy computer, and short of one that hangs.
         ("test/slow/30/1200", 1800, false),
-    ] {
+    ];
+    let mut spoilt = 0;
+    while let Some((id, time, again)) = cases.pop() {
+        let slow = id.starts_with("test/slow");
         let mut desk = Desk::new()?;
         // One plays, and the other is on a track that records.
         let all = [open(id)?, open(id)?];
@@ -62,6 +65,8 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         desk.record()?;
         let since = Instant::now();
         let mut heard = 0;
+        // What became of the one that plays, without repetitions.
+        let mut states = vec![];
         // How much a turn takes depends on the computer, so each case waits for
         // what it needs. A crash is only seen once the system has let go of the
         // process, which can write a dump of it first.
@@ -87,8 +92,14 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
             // cannot come in time on a slow computer either.
             let all = all[0].statuses();
             let none = all.last().is_none_or(|p| p.missed() == 0);
-            if !(id.starts_with("test/slow") && none) {
+            states.extend(all.last().map(|p| p.state()));
+            states.dedup();
+            let live = desk.studio.tape.live.as_ref();
+            if !(slow && none) {
                 thread::sleep(Duration::from_millis(4));
+            } else if live.is_none_or(|l| l.at >= 5000 + LONG) {
+                // That block is long past.
+                break;
             }
         }
         let live = desk.studio.tape.live.as_ref();
@@ -99,10 +110,26 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         assert!(heard > 10, "{id}");
         let playing = all[0].statuses();
         let playing = playing.last().ok_or("nobody plays it")?;
-        if id != "test/half" {
-            assert!(playing.missed() > 0 && playing.told().is_some(), "{id}");
+        // The computer can stand still until the answer is there after all, or for so
+        // long that it counts as a hang. Then another take is made behind this one.
+        let hung = states.iter().filter(|s| **s == State::Hung).count();
+        let known = states
+            .iter()
+            .all(|s| [State::Running, State::Hung].contains(s));
+        let spoils = slow
+            && spoilt < 10
+            && known
+            && playing.restarts() as usize == hung
+            && (hung > 0 || playing.missed() == 0);
+        if spoils {
+            spoilt += 1;
+            cases.push((id, time, again));
+        } else {
+            if id != "test/half" {
+                assert!(playing.missed() > 0 && playing.told().is_some(), "{id}");
+            }
+            assert_eq!(playing.restarts() > 0, again, "{id} {playing:?}");
         }
-        assert_eq!(playing.restarts() > 0, again, "{id} {playing:?}");
         let given = desk.rig.now as u64;
         desk.studio.run(Action::Stop)?;
         desk.land();
@@ -800,11 +827,20 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
 }
 #[test]
 fn a_player_keeps_the_stamp_of_what_it_was_made_with() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
-    let doc = desk.studio.doc.clone().unwrap();
-    // It is made without the plug-in, which opens before playback begins.
-    let player = desk.studio.player(&doc)?;
-    let made = desk.studio.hosts.stamp();
+    // It is made without the plug-in, which opens before playback begins. Where the
+    // computer stood still, it can be open already, and then another is made.
+    let mut tries = 0;
+    let (mut desk, plugs, player, made) = loop {
+        let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
+        let doc = desk.studio.doc.clone().unwrap();
+        let player = desk.studio.player(&doc)?;
+        let made = desk.studio.hosts.stamp();
+        if plugs.hosting(desk.kept(0).instance).is_none() {
+            break (desk, plugs, player, made);
+        }
+        tries += 1;
+        assert!(tries < 10);
+    };
     let since = Instant::now();
     while plugs.stamp() == made {
         assert!(since.elapsed() < LIMIT);

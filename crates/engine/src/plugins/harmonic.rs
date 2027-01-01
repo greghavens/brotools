@@ -13,6 +13,10 @@ impl Noise {
     pub const fn new(seed: u32) -> Self {
         Self(seed)
     }
+    /// Another one for each number, and the same for zero.
+    pub fn apart(self, number: u32) -> Self {
+        Self((self.0 ^ number.wrapping_mul(0x85eb_ca6b)).max(1))
+    }
     /// Evenly spread between minus one and one.
     #[inline]
     pub fn next(&mut self) -> f64 {

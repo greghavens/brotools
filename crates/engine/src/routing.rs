@@ -1,7 +1,7 @@
 //! Feed-forward stereo graph. All storage and scheduling are prepared before playback.
 use super::{
     Frame, GainPoint, Mixer, MutePoint, Pan, PanPoint, Result, Session, Still, Track,
-    automation::{Curve, Drawn, Lane, Lanes, MAX_GAIN, Moving, Path, Tail, Trim, Trims},
+    automation::{Curve, Drawn, Lane, Lanes, Levels, MAX_GAIN, Moving, Path, Tail, Trim, Trims},
     delays::{Lag, Timing, Waits, later, wait},
     keys,
     pan::place,
@@ -22,6 +22,20 @@ pub struct Routing {
     /// None is the stereo master. Other names address unique auxiliary tracks.
     pub output: Option<String>,
     pub sends: Vec<Send>,
+    /// A bus with these channels in place of two, and all that plays into it stands
+    /// among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wide: Option<crate::Layout>,
+    /// It is two more channels of this strip, and goes by the controls of that. Only
+    /// set for playback.
+    #[serde(skip)]
+    pub(super) led_by: Option<usize>,
+    /// It brings this wide bus to the master or to a narrower one. Only set for playback.
+    #[serde(skip)]
+    pub(super) folds: Option<usize>,
+    /// Where one that is led plays if there are two channels. Only set for playback.
+    #[serde(skip)]
+    pub(super) fold: [Frame; 2],
     /// Plays audio of its own and takes no input. Only set for playback.
     #[serde(skip)]
     pub(super) frozen: bool,
@@ -96,6 +110,10 @@ pub struct Send {
     /// Moves the pan over time, in place of its positions.
     #[serde(default, skip_serializing_if = "<[PanPoint]>::is_empty")]
     pub pan_points: Arc<[PanPoint]>,
+    /// Where it stands among the speakers of a bus or an output with more than two, in
+    /// place of its pan. Without that it plays on the front pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surround: Option<Box<crate::Surround>>,
     /// Where it is while the automation of its track is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<Still>,
@@ -265,6 +283,12 @@ struct Node {
     /// From this frame on its fader lets nothing through, by what is written.
     shut: u64,
     edges: Vec<Edge>,
+    /// The strips of a wide bus from this one on, all of which it leads.
+    group: Vec<usize>,
+    /// It is led by another one, and plays like this where there are two channels.
+    fold: Option<[Frame; 2]>,
+    /// What the mixer said for the last tile, if nobody reads it for a block.
+    read: Levels,
 }
 /// Where an edge goes, whether to a key input, and how long it waits.
 #[derive(Clone, Copy, PartialEq)]
@@ -399,6 +423,8 @@ pub(super) struct Graph {
     pub offsets: Vec<i64>,
     nodes: Vec<Node>,
     order: Vec<usize>,
+    /// Each strip that another one leads, and that one, which comes before it.
+    led: Vec<[usize; 2]>,
     racks: Vec<Rack>,
     keys: Vec<[Frame; TILE]>,
     /// What live strips let a listener have of each key.
@@ -408,6 +434,8 @@ pub(super) struct Graph {
     pub buffers: Vec<[Frame; TILE]>,
     /// Where soloed tracks go in the modes AFL and PFL.
     pub listen: Option<Box<crate::listen::Path>>,
+    /// What all strips of a wide bus have ahead of a plug-in, for its detector.
+    spare: Vec<[Frame; TILE]>,
     /// The outputs beside the master, in the order of their strips.
     pub exits: Vec<crate::outputs::Exit>,
     /// Of each strip.
@@ -438,9 +466,9 @@ impl Feed {
         let mut outs = vec![None; crate::outputs::MOST_OUTPUTS];
         let there = tracks.iter().filter(|&&i| i < all.len());
         for (n, &i) in there.enumerate() {
-            let place = match all[i].routing.exit {
-                Some(output) => outs.get_mut(output),
-                None => places.get_mut(i),
+            let place = match Address::of(i, &all[i]) {
+                Address::Output(output) => outs.get_mut(output),
+                Address::Track(i) => places.get_mut(i),
             };
             if let Some(place) = place {
                 *place = Some(n);
@@ -497,6 +525,13 @@ impl Feed {
 pub(super) enum Address {
     Track(usize),
     Output(usize),
+}
+impl Address {
+    /// The strips that lead to the channels of a wide output are known by their places.
+    fn of(i: usize, t: &Track) -> Self {
+        let output = t.routing.exit.filter(|o| *o < crate::outputs::MOST_OUTPUTS);
+        output.map_or(Self::Track(i), Self::Output)
+    }
 }
 /// How live inputs come into a graph that was silent. They enter each bus along
 /// with the first local audio, so all of them reach the output together.
@@ -696,7 +731,21 @@ impl Graph {
                     true => (Rack::default(), vec![None; t.inserts.len()]),
                     false => Rack::build(&t.inserts, rate, &mut keys, late),
                 });
-            let (racks, live): (Vec<_>, Vec<_>) = built.unzip();
+            let (mut racks, mut live): (Vec<_>, Vec<_>) = built.unzip();
+            for (i, t) in tracks.iter().enumerate() {
+                if let Some(lead) = t.routing.led_by {
+                    live[i] = live[lead].clone();
+                    racks[i].share(&live[lead]);
+                }
+                let lead = t.routing.led_by.unwrap_or(i);
+                if tracks[lead].routing.wide.is_some() {
+                    let others = tracks.iter().enumerate();
+                    let others = others.filter(|(_, t)| t.routing.led_by == Some(lead));
+                    let before = others.clone().filter(|o| o.0 < i).count();
+                    let own = before + usize::from(lead != i);
+                    racks[i].link(others.count(), own);
+                }
+            }
             (racks, Controls::new(live))
         };
         let direct = !processed && tracks.iter().all(|t| t.routing.direct() && t.pan.is_none());
@@ -786,6 +835,9 @@ impl Graph {
                 noted: t.routing.noted.map(|n| (leave(n), Pad::new(0))),
                 shut: u64::MAX,
                 edges,
+                group: vec![],
+                fold: t.routing.led_by.map(|_| t.routing.fold),
+                read: Default::default(),
             });
         }
         let mut ahead = vec![0; key_count];
@@ -811,21 +863,37 @@ impl Graph {
                 ..Edge::new(target)
             });
         }
+        // All strips of a wide bus run together, so each of them waits for the others.
+        let lead = |i: usize| tracks[i].routing.led_by.unwrap_or(i);
+        for (i, node) in nodes.iter_mut().enumerate() {
+            let led = |n: &usize| tracks[*n].routing.led_by == Some(i);
+            if tracks[i].routing.wide.is_some() {
+                node.group = std::iter::once(i)
+                    .chain((0..tracks.len()).filter(led))
+                    .collect();
+            }
+        }
+        for i in (0..tracks.len()).filter(|&i| lead(i) != i) {
+            incoming[lead(i)] += std::mem::take(&mut incoming[i]);
+        }
         // A stand-in goes right ahead of its bus, so that all others are still added
         // up in the same order.
         let place = |i: usize| match nodes[i].edges.first() {
             Some(bus) if tracks[i].routing.stand_in => (bus.target, 0, i),
             _ => (i, 1, i),
         };
-        let first = (0..tracks.len()).filter(|&i| incoming[i] == 0);
+        let first = (0..tracks.len()).filter(|&i| incoming[lead(i)] == 0);
         let mut ready: BTreeSet<_> = first.map(place).collect();
         let mut order = Vec::with_capacity(tracks.len());
         while let Some((.., i)) = ready.pop_first() {
             order.push(i);
             for edge in &nodes[i].edges {
-                incoming[edge.target] -= 1;
-                if incoming[edge.target] == 0 {
-                    ready.insert(place(edge.target));
+                let target = lead(edge.target);
+                incoming[target] -= 1;
+                if incoming[target] == 0 {
+                    ready.insert(place(target));
+                    let group = nodes[target].group.iter().skip(1);
+                    ready.extend(group.map(|n| place(*n)));
                 }
             }
         }
@@ -925,6 +993,7 @@ impl Graph {
             return Ok(None);
         }
         let (racks, controls) = build(&arrive);
+        let widest = nodes.iter().map(|n| n.group.len()).max().unwrap_or(0);
         for (i, (node, &late)) in nodes.iter_mut().zip(&late).enumerate() {
             node.arrive = arrive[i];
             node.over = lags[i].over as f64 / f64::from(rate);
@@ -970,15 +1039,19 @@ impl Graph {
                 offsets: lags.iter().map(|l| l.offset).collect(),
                 nodes,
                 order,
+                led: (tracks.iter().enumerate())
+                    .filter_map(|(i, t)| Some([i, t.routing.led_by?]))
+                    .collect(),
                 racks,
                 keys: vec![[[0.; 2]; TILE]; key_count],
                 own: vec![[[0.; 2]; TILE]; key_count],
                 buffers: vec![[[0.; 2]; TILE]; tracks.len()],
                 gates: [1.; TILE],
                 listen: None,
+                spare: vec![[[0.; 2]; TILE]; widest],
                 exits,
                 addresses: (tracks.iter().enumerate())
-                    .map(|(i, t)| t.routing.exit.map_or(Address::Track(i), Address::Output))
+                    .map(|(i, t)| Address::of(i, t))
                     .collect(),
                 reach: vec![0.; tracks.len()],
                 end: None,
@@ -988,7 +1061,22 @@ impl Graph {
     }
     /// Read the controls of all plug-ins, for all of the next block.
     pub fn aim(&mut self) {
-        self.racks.iter_mut().for_each(Rack::aim);
+        for (rack, node) in self.racks.iter_mut().zip(&self.nodes) {
+            if node.fold.is_none() {
+                rack.aim();
+            }
+        }
+        // One reading for all channels of a wide bus.
+        for &[i, lead] in &self.led {
+            let (before, after) = self.racks.split_at_mut(i);
+            after[0].follow(&before[lead]);
+        }
+    }
+    /// Has all channels of a wide bus take the levels of the one that leads them.
+    pub fn align(&self, trims: &mut [Trims]) {
+        for &[i, lead] in &self.led {
+            trims[i] = trims[lead];
+        }
     }
     /// Take what another graph of the same tracks has read.
     pub fn follow(&mut self, other: &Self) {
@@ -1014,7 +1102,8 @@ impl Graph {
     }
     /// Has all sends go to these levels and places, at once without a `length`.
     pub fn draw(&mut self, length: Option<u32>, read: impl Fn(usize) -> Drawn) {
-        for edge in self.nodes.iter_mut().flat_map(|n| &mut n.edges) {
+        let own = self.nodes.iter_mut().filter(|n| n.fold.is_none());
+        for edge in own.flat_map(|n| &mut n.edges) {
             let Some(to) = edge.send.map(&read) else {
                 continue;
             };
@@ -1025,6 +1114,15 @@ impl Graph {
                     let all = edge.drawn.iter_mut().zip(to);
                     all.for_each(|(trim, to)| trim.retarget(to, length));
                 }
+            }
+        }
+        for &[i, lead] in &self.led {
+            let (before, after) = self.nodes.split_at_mut(i);
+            let sends = |n: &&Edge| n.send.is_some();
+            let from = before[lead].edges.iter().filter(sends);
+            let to = after[0].edges.iter_mut().filter(|e| e.send.is_some());
+            for (to, from) in to.zip(from) {
+                (to.drawn, to.turned) = (from.drawn, false);
             }
         }
     }
@@ -1409,6 +1507,7 @@ impl Graph {
             listen,
             exits,
             addresses,
+            spare,
             nodes,
             order,
             racks,
@@ -1450,18 +1549,38 @@ impl Graph {
                 Link::Give(..) => &heard[..],
                 _ => &[],
             };
-            if let Some((n, pad)) = &mut nodes[i].noted {
-                let to = exits.get_mut(*n).and_then(|e| e.audio.get_mut(first..));
-                for (to, x) in to
-                    .unwrap_or_default()
-                    .iter_mut()
-                    .zip(&buffers[i][..out.len()])
-                {
-                    *to = pad.step(*x);
+            let mut note = |node: &mut Node, input: &[Frame]| {
+                if let Some((n, pad)) = &mut node.noted {
+                    let to = exits.get_mut(*n).and_then(|e| e.audio.get_mut(first..));
+                    for (to, x) in to.unwrap_or_default().iter_mut().zip(input) {
+                        *to = pad.step(*x);
+                    }
+                }
+            };
+            let from = (timeline.start, moving.places);
+            if nodes[i].group.is_empty() {
+                // One that is led has run with its leader.
+                if nodes[i].fold.is_none() {
+                    note(&mut nodes[i], &buffers[i][..out.len()]);
+                    racks[i].run(&mut buffers[i][..out.len()], detectors, own, from);
+                }
+            } else {
+                let group = std::mem::take(&mut nodes[i].group);
+                for &n in &group {
+                    note(&mut nodes[n], &buffers[n][..out.len()]);
+                }
+                let sound = (&mut buffers[..], out.len());
+                Rack::run_group(racks, &group, sound, spare, (detectors, own), from);
+                nodes[i].group = group;
+            }
+            if monitor.is_none() && nodes[i].fold.is_none() {
+                let read = mixer.read(i);
+                nodes[i].read = read;
+                for k in 1..nodes[i].group.len() {
+                    let n = nodes[i].group[k];
+                    nodes[n].read = read;
                 }
             }
-            let from = (timeline.start, moving.places);
-            racks[i].run(&mut buffers[i][..out.len()], detectors, own, from);
             let node = &mut nodes[i];
             let [mut before, mut after] = [[0.; 2]; 2];
             // Peaks tell only of what is heard.
@@ -1478,7 +1597,7 @@ impl Graph {
             // `open` holds the gate of sends ahead of the fader, and the fader
             // without the balance. Keys have a gate of their own.
             let [post, open, left, right, keyed] =
-                monitor.map_or_else(|| mixer.read(i).map(Trim::fixed), |m| m[i]);
+                monitor.map_or_else(|| node.read.map(Trim::fixed), |m| m[i]);
             // One reading for all that listen to it, on either way.
             let gated = !node.gate.is_empty();
             let ear = listen.as_mut().filter(|_| node.exit.is_none());
@@ -1556,7 +1675,8 @@ impl Graph {
                     let spot = spot.filter(|_| !*pre);
                     for (n, x) in buffers[i][..out.len()].iter().enumerate() {
                         let x = spot.map_or(*x, |spot| place(*x, spot));
-                        path.put(i, bus, n, [x[0] * gain[0], x[1] * gain[1]]);
+                        let x = [x[0] * gain[0], x[1] * gain[1]];
+                        path.put(i, bus, n, node.fold.map_or(x, |spot| place(x, spot)));
                     }
                 }
                 if node.master.is_some() {
@@ -1678,7 +1798,7 @@ impl Graph {
                 if let Some((pre, path)) = &mut ear {
                     let gate = open.at(at)[0];
                     let x = if *pre { src.map(|x| x * gate) } else { mixed };
-                    path.put(i, bus, n, x);
+                    path.put(i, bus, n, node.fold.map_or(x, |spot| place(x, spot)));
                 }
                 if let Some(pad) = &mut node.master {
                     let mixed = pad.step(mixed);

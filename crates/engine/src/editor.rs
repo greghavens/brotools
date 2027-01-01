@@ -11,7 +11,17 @@ use std::{
 
 /// One publication per stereo pair, no lock or pointer exchange.
 #[derive(Clone)]
-pub struct Mixer(Arc<[Arc<Strip>]>, Arc<[(usize, usize)]>, Arc<Ears>);
+pub struct Mixer(
+    Arc<[Arc<Strip>]>,
+    Arc<[(usize, usize)]>,
+    Arc<Ears>,
+    Arc<[Option<Side>]>,
+);
+/// The strips of a wide bus share one fader. This is what each has for itself.
+struct Side {
+    lead: usize,
+    peaks: [AtomicU32; 2],
+}
 /// Which strips play into the AFL/PFL path.
 #[derive(Default)]
 struct Ears {
@@ -103,16 +113,27 @@ impl Mixer {
                 taken: Default::default(),
             })
         };
+        let strips = tracks.iter().zip(asleep).map(strip).collect::<Vec<_>>();
+        let lead = |i: usize| tracks[i].routing.led_by.unwrap_or(i);
+        let strips = (0..strips.len()).map(|i| strips[lead(i)].clone());
+        let side = |(i, t): (usize, &Track)| {
+            let wide = t.routing.wide.is_some() || t.routing.led_by.is_some();
+            wide.then(|| Side {
+                lead: lead(i),
+                peaks: Default::default(),
+            })
+        };
         let sends = tracks.iter().enumerate();
         let sends = sends.flat_map(|(i, t)| (0..t.routing.sends.len()).map(move |n| (i, n)));
         let m = Self(
-            tracks.iter().zip(asleep).map(strip).collect(),
+            strips.collect(),
             sends.collect(),
             Arc::new(Ears {
                 changes: Default::default(),
                 how: Default::default(),
                 on: tracks.iter().map(|_| AtomicBool::new(false)).collect(),
             }),
+            tracks.iter().enumerate().map(side).collect(),
         );
         for (i, t) in tracks.iter().enumerate() {
             m.set(i, t);
@@ -141,6 +162,11 @@ impl Mixer {
             (s.placed, s.asleep, taps.collect::<Vec<_>>())
         };
         let pick = |(i, own): (usize, &Arc<Strip>)| {
+            // All of a wide bus go by the one strip that its leader gets.
+            let (i, own) = match self.lead(i) {
+                lead if lead != i => (lead, &self.0[lead]),
+                _ => (i, own),
+            };
             let theirs = other.0.get(i).filter(|_| strips.contains(&i));
             theirs
                 .filter(|t| kinds(t) == kinds(own))
@@ -151,6 +177,7 @@ impl Mixer {
             self.0.iter().enumerate().map(pick).collect(),
             self.1.clone(),
             self.2.clone(),
+            self.3.clone(),
         )
     }
     /// Has these strips play into the AFL/PFL path, if it was prepared with one. While
@@ -185,6 +212,7 @@ impl Mixer {
         }
     }
     pub(super) fn is_listened(&self, i: usize) -> bool {
+        let i = self.lead(i);
         self.2.on.get(i).is_some_and(|on| on.load(Relaxed))
     }
     /// The sends of all strips, one after the other.
@@ -198,10 +226,32 @@ impl Mixer {
         let [left, right] = tap.places.each_ref().map(|p| unpack(p.load(Relaxed)));
         [unpack(tap.level.load(Relaxed)), left, right]
     }
+    fn side(&self, i: usize) -> Option<&Side> {
+        self.3.get(i)?.as_ref()
+    }
+    /// The strip whose controls this one goes by.
+    pub(super) fn lead(&self, i: usize) -> usize {
+        self.side(i).map_or(i, |s| s.lead)
+    }
+    fn is_led(&self, i: usize) -> bool {
+        self.lead(i) != i
+    }
+    /// The loudest samples behind the fader since the last call, on the two channels
+    /// that this strip has of a wide bus or output.
+    pub fn take_channels(&self, i: usize) -> Frame {
+        let Some(side) = self.side(i) else {
+            return self.take_peaks(i)[1];
+        };
+        let take = |p: &AtomicU32| f32::from_bits(p.swap(0, Relaxed));
+        side.peaks.each_ref().map(take)
+    }
     /// Returns false and changes nothing when the strip does not fit.
     pub fn set(&self, i: usize, t: &Track) -> bool {
         if !self.fits(i, t) {
             return false;
+        }
+        if self.is_led(i) {
+            return true;
         }
         let strip = &self.0[i];
         let spread = t.pan.map_or(pan::THROUGH, Pan::spread);
@@ -217,14 +267,16 @@ impl Mixer {
     /// Lets nothing out of a strip until it is set again. Its pan and sends stay as they
     /// were prepared.
     pub fn mute(&self, i: usize) {
-        if let Some(strip) = self.0.get(i) {
+        if let Some(strip) = self.0.get(i).filter(|_| !self.is_led(i)) {
             strip.level.store(MUTED, Relaxed);
         }
     }
     /// Sets fader, balance and mute alone, also of a strip that does not fit this track any
     /// more. Its pan and the levels of its sends stay as they are.
     pub fn fade(&self, i: usize, t: &Track) {
-        let Some(strip) = self.0.get(i) else { return };
+        let Some(strip) = self.0.get(i).filter(|_| !self.is_led(i)) else {
+            return;
+        };
         let fine = t.gain.is_finite() && t.gain >= 0. && (-1.0..=1.0).contains(&t.balance);
         let level = if t.routing.shut || strip.asleep || !fine {
             MUTED
@@ -262,6 +314,10 @@ impl Mixer {
     /// those sort like the numbers.
     pub(super) fn meter(&self, i: usize, peaks: [Frame; 2]) {
         for (kept, peak) in self.0[i].peaks.iter().flatten().zip(peaks.iter().flatten()) {
+            kept.fetch_max(peak.to_bits(), Relaxed);
+        }
+        let own = self.side(i).into_iter().flat_map(|s| &s.peaks);
+        for (kept, peak) in own.zip(peaks[1]) {
             kept.fetch_max(peak.to_bits(), Relaxed);
         }
     }

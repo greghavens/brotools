@@ -66,6 +66,41 @@ pub struct Spec {
     pub(super) storage: f64,
     pub(super) make: fn(f64, &[f32]) -> Box<dyn Process>,
 }
+/// Those that treat each channel by itself, or go by the loudest of all, so that any
+/// number of them can go through.
+const WIDE: &[&str] = &[
+    "eq7",
+    "eq1",
+    "program",
+    "trim",
+    "comp",
+    "procomp",
+    "fet",
+    "opto",
+    "gate",
+    "expander",
+    "limiter",
+    "bus",
+    "chorus",
+    "flanger",
+    "phaser",
+    "ensemble",
+    "shifter",
+    "pitch",
+    "drive",
+    "lofi",
+    "preamp",
+    "warmth",
+    "rectifier",
+    "adjuster",
+    "dither",
+];
+impl Spec {
+    /// Whether it can play on a bus with more than two channels.
+    pub fn plays_wide(&self) -> bool {
+        WIDE.contains(&self.id)
+    }
+}
 /// Goes by the tempo and the meter of the session. Off in sessions of before.
 const FOLLOW: Param = Param {
     structural: true,

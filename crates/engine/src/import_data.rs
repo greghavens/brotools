@@ -287,6 +287,13 @@ macro_rules! hand_over {
     };
 }
 
+/// Says that this bus or output has other channels here than in the source.
+fn other_format(name: &str, there: Option<Layout>, here: Option<Layout>) -> Option<String> {
+    let title = |wide: Option<Layout>| wide.map_or("stereo", Layout::name);
+    let (there, here) = (title(there), title(here));
+    (there != here).then(|| format!("{name} is {here} here, and {there} in the source session"))
+}
+
 /// What tells one kind of plug-in from another.
 fn identity(i: &plugins::Insert) -> impl PartialEq {
     let foreign = i.foreign.as_ref();
@@ -1010,6 +1017,17 @@ impl<'a> Import<'a> {
         let (there, here) = (output(&self.src)?, output(self.doc)?);
         (there.stereo == here.stereo).then(|| name.to_owned())
     }
+    /// Says that the bus or output by this name has other channels here, as `here`.
+    fn format(&self, label: &str, name: &str, here: &str) -> Option<String> {
+        let format = |doc: &Session, name: &str| {
+            let own = |t: &&Track| t.routing.auxiliary && t.name == name;
+            let bus = doc.tracks.iter().find(own).map(|t| t.routing.wide);
+            let output = || doc.outputs.iter().find(|o| o.name == name).map(|o| o.wide);
+            bus.or_else(output)
+        };
+        let (there, here) = (format(&self.src, name)?, format(self.doc, here)?);
+        other_format(name, there, here).map(|told| format!("{label}: {told}"))
+    }
     /// Says that an output of this name plays on other channels here.
     fn channels(&self, label: &str, name: &str) -> Option<String> {
         let first = |doc: &Session| {
@@ -1074,7 +1092,7 @@ impl<'a> Import<'a> {
             }
             return Ok(t);
         }
-        t.routing.auxiliary = from.routing.auxiliary;
+        (t.routing.auxiliary, t.routing.wide) = (from.routing.auxiliary, from.routing.wide);
         t.props.vca = from.props.vca.map(|_| Vca::default());
         t.props.playlist = from.props.playlist;
         if let Some(f) = from.props.folder {
@@ -1153,6 +1171,9 @@ impl<'a> Import<'a> {
         } else {
             t.name.clone()
         };
+        if !new {
+            lost.extend(other_format(&label, from.routing.wide, t.routing.wide));
+        }
         // The source goes by the automation of the strip that takes it.
         match (from.is_automation_off(), t.is_automation_off()) {
             (true, false) => {
@@ -1200,6 +1221,7 @@ impl<'a> Import<'a> {
         );
         if pan {
             t.balance = from.balance;
+            t.props.surround.clone_from(&from.props.surround);
         }
         if has(TrackData::Input) {
             (t.input, t.props.listen) = (from.input, from.props.listen.clone());
@@ -1311,6 +1333,8 @@ impl<'a> Import<'a> {
             match bus.filter(|_| here.is_none()) {
                 None => {
                     lost.extend(bus.and_then(|b| self.channels(&label, b)));
+                    let both = bus.zip(here.as_ref());
+                    lost.extend(both.and_then(|(b, h)| self.format(&label, b, h)));
                     t.routing.output = here;
                 }
                 Some(bus) if new => {
@@ -1389,6 +1413,7 @@ impl<'a> Import<'a> {
                 old
             } else if let Some(here) = self.bus(bus) {
                 lost.extend(self.channels(label, bus));
+                lost.extend(self.format(label, bus, &here));
                 let mut send = old.unwrap_or_else(|| Send {
                     still: off.then_some(Still {
                         gain: 0.,
@@ -1397,7 +1422,8 @@ impl<'a> Import<'a> {
                     ..Default::default()
                 });
                 if send.bus != here {
-                    send.mark = Mark::default();
+                    // It stood among the speakers of another one.
+                    (send.mark, send.surround) = Default::default();
                 }
                 (send.bus, send.pre_fader) = (here, source.pre_fader);
                 Some(send)
@@ -1416,6 +1442,9 @@ impl<'a> Import<'a> {
             };
             if let Some(mut send) = made {
                 hand_over!(&mut send, source, still, volume, pan, mute);
+                if pan {
+                    send.surround.clone_from(&source.surround);
+                }
                 applied.push((n, true));
                 t.routing.sends.push(send);
             }

@@ -396,7 +396,11 @@ impl Session {
             Cow::Owned(doc) => Cow::Owned(doc.heard_tracks()?.into_owned()),
         };
         // Ways are laid out for the outputs, so they have to be sound before.
-        let odd = |t: &&Track| t.props.surround.as_ref().is_some_and(|s| !s.valid());
+        let odd = |t: &&Track| {
+            let sends = t.routing.sends.iter().map(|s| &s.surround);
+            let mut all = sends.chain([&t.props.surround]).flatten();
+            all.any(|s| !s.valid())
+        };
         if let Some(track) = doc.tracks.iter().find(odd) {
             return Err(format!("invalid surround position on {}", track.name).into());
         }

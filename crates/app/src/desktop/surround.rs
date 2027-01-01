@@ -1,8 +1,9 @@
-//! The Surround window: the meters of an output that is wider than stereo, the panner of
-//! the tracks that play into it, and its ADM file.
+//! The Surround window: the meters of an output or a bus that is wider than stereo, the
+//! panner of the tracks and sends that play into it, and the ADM file of an output.
 use super::*;
 use brotools_engine::{
     Committed, Depth, Format, Layout, MixSource, Mixdown, Position, Surround, SurroundPoint,
+    WideStrips,
 };
 use skin::*;
 use std::collections::BTreeMap;
@@ -13,24 +14,26 @@ const PANEL: [&str; 14] = [
     "L", "C", "R", "Ls", "Rs", "Lss", "Rss", "Lsr", "Rsr", "LFE", "Ltf", "Rtf", "Ltr", "Rtr",
 ];
 
+/// A track by its mark, whatever its place is by now, or one of its sends by the same.
+type Source = (u64, Option<u64>);
+
 #[derive(Default)]
 pub(super) struct Window {
     pub open: bool,
-    output: usize,
-    /// The track by its mark, whatever its place is by now.
-    track: Option<u64>,
+    chosen: Option<WideStrips>,
+    source: Option<Source>,
     /// What is being changed on it, until the mouse lets go.
-    draft: Option<(u64, Surround)>,
-    /// The strips of each output while it plays, a pair of channels in each.
-    pub strips: BTreeMap<usize, Vec<usize>>,
-    levels: BTreeMap<usize, Vec<f32>>,
+    draft: Option<(Source, Surround)>,
+    /// The strips of each output and bus while it plays, a pair of channels in each.
+    pub strips: BTreeMap<WideStrips, Vec<usize>>,
+    levels: BTreeMap<WideStrips, Vec<f32>>,
     /// How many channels the last player was made for, if that matters.
     pub made: Option<usize>,
 }
 impl Window {
     /// Another session has other tracks, also where they have the same marks.
     pub fn forget(&mut self) {
-        (self.track, self.draft) = (None, None);
+        (self.source, self.draft) = (None, None);
     }
     pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>) {
         for (output, strips) in &self.strips {
@@ -38,7 +41,7 @@ impl Window {
             levels.resize(strips.len() * 2, 0.);
             let fresh = strips
                 .iter()
-                .flat_map(|i| mixer.map(|m| m.take_peaks(*i)[1]).unwrap_or_default());
+                .flat_map(|i| mixer.map(|m| m.take_channels(*i)).unwrap_or_default());
             for (bar, peak) in levels.iter_mut().zip(fresh) {
                 *bar = (*bar * 0.9).max(peak);
                 if *bar < 1e-4 {
@@ -66,7 +69,7 @@ impl Studio {
             least: SIZE,
         };
         let mut own = std::mem::take(&mut self.surround);
-        let (mut done, mut export) = (None, false);
+        let (mut done, mut export) = (None, None);
         let (open, key) = window::show(ctx, &shell, |ui| {
             ui.add_enabled_ui(free, |ui| {
                 egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
@@ -77,10 +80,9 @@ impl Studio {
             });
         });
         own.open = open;
-        let output = own.output;
         self.surround = own;
         let mut told = Ok(());
-        if let Some((id, new)) = done {
+        if let Some(((id, send), new)) = done {
             told = self.arrange("Surround panner", |doc| {
                 let own = |t: &brotools_engine::Track| t.props.mark.id() == Some(id);
                 let t = doc
@@ -88,12 +90,33 @@ impl Studio {
                     .iter()
                     .position(own)
                     .ok_or("this track is gone")?;
-                for side in doc.linked([t]) {
-                    doc.tracks[side].props.surround = Some(Box::new(new.clone()));
+                // The other side has a send of its own to the same bus, in the same order.
+                let way = send.map(|id| {
+                    let sends = &doc.tracks[t].routing.sends;
+                    let n = sends.iter().position(|s| s.mark.id() == Some(id));
+                    let n = n.ok_or("this send is gone")?;
+                    let bus = sends[n].bus.clone();
+                    let before = sends[..n].iter().filter(|s| s.bus == bus).count();
+                    Ok::<_, &str>((bus, before))
+                });
+                let way = way.transpose()?;
+                for side in doc.sides(t) {
+                    let track = &mut doc.tracks[side];
+                    let to = match &way {
+                        None => Some(&mut track.props.surround),
+                        Some((bus, before)) => {
+                            let mut sends = track.routing.sends.iter_mut();
+                            let same = sends.by_ref().filter(|s| s.bus == *bus);
+                            same.map(|s| &mut s.surround).nth(*before)
+                        }
+                    };
+                    if let Some(to) = to {
+                        *to = Some(Box::new(new.clone()));
+                    }
                 }
                 Ok(())
             });
-        } else if export {
+        } else if let Some(output) = export {
             told = self.export_adm(output);
         }
         if let Err(e) = told {
@@ -129,38 +152,48 @@ impl Studio {
     }
 }
 impl Window {
-    /// Returns a track with another place, and whether the ADM file is asked for.
+    /// Returns what has another place, and the output whose ADM file is asked for.
     fn face(
         &mut self,
         ui: &mut egui::Ui,
         doc: &Session,
         cursor: u64,
         device: Option<usize>,
-    ) -> (Option<(u64, Surround)>, bool) {
-        let wide = |i: usize| Some((i, doc.outputs.get(i)?.wide?));
-        let all = (0..doc.outputs.len()).filter_map(wide).collect::<Vec<_>>();
-        let chosen = all.iter().find(|o| o.0 == self.output).or(all.first());
-        let Some(&(output, layout)) = chosen else {
+    ) -> (Option<(Source, Surround)>, Option<usize>) {
+        let outputs = doc.outputs.iter().enumerate();
+        let outputs = outputs.filter_map(|(i, o)| Some((WideStrips::Output(i), &o.name, o.wide?)));
+        let buses = doc.tracks.iter().enumerate();
+        let buses = buses.filter_map(|(i, t)| Some((WideStrips::Bus(i), &t.name, t.routing.wide?)));
+        let all = outputs.chain(buses).collect::<Vec<_>>();
+        let chosen = all.iter().find(|o| Some(o.0) == self.chosen);
+        let Some(&(place, name, layout)) = chosen.or(all.first()) else {
             self.forget();
-            ui.label("No output is wider than stereo yet. Choose 5.1, 7.1 or 7.1.4 as the format of a path on the Output page of Setup > I/O.");
-            return (None, false);
+            ui.label("No output and no bus is wider than stereo yet. Choose 5.1, 7.1 or 7.1.4 as the format of a path on the Output page or of an auxiliary on the Bus page of Setup > I/O.");
+            return (None, None);
         };
-        self.output = output;
-        let own = &doc.outputs[output];
-        let (mut done, mut export) = (None, false);
+        self.chosen = Some(place);
+        let (mut done, mut export) = (None, None);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(270.);
                 egui::ComboBox::from_id_salt("surround output")
-                    .selected_text(format!("{} · {}", own.name, layout.name()))
+                    .selected_text(format!("{name} · {}", layout.name()))
                     .show_ui(ui, |ui| {
-                        for (i, layout) in &all {
-                            let name = format!("{} · {}", doc.outputs[*i].name, layout.name());
-                            ui.selectable_value(&mut self.output, *i, name);
+                        for (place, name, layout) in &all {
+                            let name = format!("{name} · {}", layout.name());
+                            ui.selectable_value(&mut self.chosen, Some(*place), name);
                         }
                     });
-                self.meters(ui, output, layout);
+                self.meters(ui, place, layout);
                 let wide = layout.speakers().len();
+                let own = match place {
+                    WideStrips::Output(i) => &doc.outputs[i],
+                    WideStrips::Bus(i) => {
+                        let to = doc.tracks[i].routing.output.as_deref();
+                        ui.label(format!("Plays into {}", to.unwrap_or("Master")));
+                        return;
+                    }
+                };
                 let first = usize::from(own.first);
                 ui.label(match device {
                     Some(n) if first + wide <= n => {
@@ -169,22 +202,24 @@ impl Window {
                     Some(_) => format!("Folded down to outputs {} and {}", first + 1, first + 2),
                     None => "How it plays shows once the interface is in use.".into(),
                 });
-                export = ui
+                let adm = ui
                     .button("Export ADM BWF…")
-                    .on_hover_text("The bed, and every object with its positions, beside the session in Bounced Files")
-                    .clicked();
+                    .on_hover_text("The bed, and every object with its positions, beside the session in Bounced Files");
+                if let WideStrips::Output(i) = place {
+                    export = adm.clicked().then_some(i);
+                }
             });
             ui.separator();
-            ui.vertical(|ui| done = self.panner(ui, doc, output, cursor));
+            ui.vertical(|ui| done = self.panner(ui, doc, name, cursor));
         });
         (done, export)
     }
-    fn meters(&self, ui: &mut egui::Ui, output: usize, layout: Layout) {
+    fn meters(&self, ui: &mut egui::Ui, place: WideStrips, layout: Layout) {
         let (all, _) = ui.allocate_exact_size(vec2(260., 180.), egui::Sense::hover());
         let speakers = layout.speakers();
-        let place = |name: &&str| speakers.iter().position(|s| s.name == *name);
-        let order = PANEL.iter().filter_map(place).collect::<Vec<_>>();
-        let levels = self.levels.get(&output);
+        let column = |name: &&str| speakers.iter().position(|s| s.name == *name);
+        let order = PANEL.iter().filter_map(column).collect::<Vec<_>>();
+        let levels = self.levels.get(&place);
         for (column, n) in order.into_iter().enumerate() {
             let left = all.left() + column as f32 * 21.;
             let bar = Rect::from_min_size(pos2(left, all.top()), vec2(15., 160.));
@@ -204,40 +239,48 @@ impl Window {
         &mut self,
         ui: &mut egui::Ui,
         doc: &Session,
-        output: usize,
+        name: &str,
         cursor: u64,
-    ) -> Option<(u64, Surround)> {
-        let name = &doc.outputs[output].name;
-        let plays = |t: &usize| {
-            let own = doc.tracks[*t].routing.output.as_ref() == Some(name);
-            // One side of a pair stands for both.
-            own && doc.linked([*t]).first() == Some(t)
-        };
-        let tracks = (0..doc.tracks.len()).filter(plays).collect::<Vec<_>>();
-        let id = |t: usize| doc.tracks[t].props.mark.id();
-        let known = tracks
-            .iter()
-            .find(|t| self.track.is_some() && id(**t) == self.track);
-        let Some(&t) = known.or(tracks.first()) else {
+    ) -> Option<(Source, Surround)> {
+        // One side of a pair stands for both.
+        let tracks = (0..doc.tracks.len())
+            .filter(|t| doc.tracks[*t].has_place() && doc.is_active(*t))
+            .filter(|t| doc.sides(*t).first() == Some(t));
+        let ways = tracks.flat_map(|t| {
+            let (own, id) = (&doc.tracks[t], doc.tracks[t].props.mark.id());
+            let plays = own.routing.output.as_deref() == Some(name);
+            let sends = own.routing.sends.iter().enumerate();
+            let sends = sends.filter(|(_, s)| s.bus == name);
+            let sends = sends.filter_map(move |(n, s)| {
+                let title = format!("{} · Send {}", own.name, n + 1);
+                Some(((id?, Some(s.mark.id()?)), title, s.surround.as_deref()))
+            });
+            let place = own.props.surround.as_deref();
+            let track = id.filter(|_| plays);
+            let track = track.map(|id| ((id, None), own.name.clone(), place));
+            track.into_iter().chain(sends)
+        });
+        let ways = ways.collect::<Vec<_>>();
+        let known = ways.iter().find(|w| Some(w.0) == self.source);
+        let Some((own_id, title, now)) = known.or(ways.first()) else {
             self.forget();
-            ui.label("No track plays into this output.");
+            ui.label("No track plays or sends into it.");
             return None;
         };
-        self.track = id(t);
-        let own_id = self.track?;
+        let own_id = *own_id;
+        self.source = Some(own_id);
         egui::ComboBox::from_id_salt("surround track")
             .width(200.)
-            .selected_text(&doc.tracks[t].name)
+            .selected_text(title)
             .show_ui(ui, |ui| {
-                for t in &tracks {
-                    ui.selectable_value(&mut self.track, id(*t), &doc.tracks[*t].name);
+                for (id, title, _) in &ways {
+                    ui.selectable_value(&mut self.source, Some(*id), title);
                 }
             });
         // Without its track, or a place there, what was begun is over.
         let draft = self.draft.take().filter(|d| d.0 == own_id);
-        let now = doc.tracks[t].props.surround.as_deref();
-        let Some(now) = now else {
-            ui.label("This track plays on the front pair.");
+        let Some(now) = *now else {
+            ui.label("This plays on the front pair.");
             let place = ui.button("Place It");
             return place.clicked().then(|| (own_id, Surround::default()));
         };
@@ -287,7 +330,10 @@ impl Window {
             put(&mut own, cursor, at);
         }
         ui.horizontal(|ui| {
-            settled |= ui.checkbox(&mut own.object, "Object").changed();
+            // Only what plays into an output can be one in its file.
+            if own_id.1.is_none() && matches!(self.chosen, Some(WideStrips::Output(_))) {
+                settled |= ui.checkbox(&mut own.object, "Object").changed();
+            }
             let point = ui.button("Set Point").on_hover_text(
                 "Keeps this place at the cursor. From the first point on, moves count at the cursor",
             );
