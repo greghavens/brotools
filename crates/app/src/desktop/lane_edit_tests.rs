@@ -800,6 +800,7 @@ fn for_clips() -> Vec<Action> {
     use brotools_engine::{LoopTo, Snap, Unloop};
     use edits::{Command, Cut, Paint};
     let crossfade = Action::Crossfade {
+        outgoing: None,
         batch: true,
         shape: brotools_engine::FadeShape::EqualPower,
     };
