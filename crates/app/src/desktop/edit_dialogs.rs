@@ -11,6 +11,7 @@ pub(super) enum Dialog {
     Locked(Box<edits::Waiting>),
     NewAux(usize, Option<usize>, String),
     CopySend(sends::CopyMix),
+    Crossfade(FadeShape, bool),
     Space(u64),
     Repeat(u32),
     Shift(Shift),
@@ -43,6 +44,7 @@ impl Dialog {
             Self::Locked(_) => "Bro Tools",
             Self::NewAux(..) => "New Track",
             Self::CopySend(_) => "Copy to Send",
+            Self::Crossfade(..) => "Crossfade",
             Self::Space(_) => "Space Clips",
             Self::Repeat(_) => "Repeat",
             Self::Shift(_) => "Shift",
@@ -261,6 +263,9 @@ impl Studio {
             automation: false,
         }));
     }
+    pub(super) fn ask_crossfade(&mut self) {
+        self.open_edit(Dialog::Crossfade(self.preferences.usual.fades[2], false));
+    }
     pub(super) fn ask_space(&mut self) {
         self.open_edit(Dialog::Space(0));
     }
@@ -354,6 +359,7 @@ impl Studio {
         let mut done = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut ok = ctx.input(|i| i.key_pressed(Key::Enter));
         let mut flatten = false;
+        let mut save_crossfade = None;
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         let bars = Bars::new(doc, &self.score);
@@ -437,6 +443,26 @@ impl Studio {
                     done |= press(ui, at(ui, 157., 135., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 157., 219., 17., 78.), "Copy", true);
                 }),
+                Dialog::Crossfade(shape, batch) => {
+                    ui.set_width(310.);
+                    if let Some((i, save)) = preferences::preset_buttons(
+                        ui,
+                        self.preferences.crossfades.map(|v| v.is_some()),
+                    ) {
+                        if save {
+                            save_crossfade = Some((i, (*shape, *batch)));
+                        } else if let Some(saved) = self.preferences.crossfades[i] {
+                            (*shape, *batch) = saved;
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for (curve, name) in usual::SHAPES {
+                            skin::radio_value(ui, shape, curve, name);
+                        }
+                    });
+                    ui.checkbox(batch, "Every overlap on the selected track");
+                    dialogs::buttons(ui, "Apply", &mut ok, &mut done);
+                }
                 Dialog::Space(gap) => sized(ui, 87., 210., |ui| {
                     label(
                         ui,
@@ -623,6 +649,10 @@ impl Studio {
                 }),
             }
         });
+        if let Some((i, slot)) = save_crossfade {
+            self.preferences.crossfades[i] = Some(slot);
+            self.keep_preference("crossfades", &(i + 1).to_string(), serde_json::json!(slot));
+        }
         if done {
             return;
         }
@@ -652,6 +682,9 @@ impl Studio {
                     self.editing.dialog = Some(Dialog::CopySend(options));
                 }
                 return;
+            }
+            Dialog::Crossfade(shape, batch) => {
+                return self.action(Action::Crossfade { batch, shape });
             }
             Dialog::Space(gap) => Command::Space(gap),
             Dialog::Repeat(times) => Command::Repeat(times),
