@@ -18,6 +18,11 @@ pub(super) const TILE: usize = 128;
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Routing {
+    /// Transient flags on playback copies only. These never enter a session file.
+    #[serde(skip)]
+    pub(super) raw_keys: bool,
+    #[serde(skip)]
+    pub(super) raw_input: bool,
     pub auxiliary: bool,
     /// None is the stereo master. Other names address unique auxiliary tracks.
     pub output: Option<String>,
@@ -714,7 +719,7 @@ pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<Passage>> 
                 .position(|t| t.routing.auxiliary && t.name == *bus);
             edges.extend(found.map(|to| (i, to, true)));
         }
-        for (key, ..) in &plans[i].keys {
+        for (key, ..) in plans[i].keys.iter().filter(|_| !t.routing.raw_keys) {
             let found = tracks.iter().position(|t| t.answers_to(key));
             edges.extend(found.map(|from| (from, i, false)));
         }
@@ -949,7 +954,9 @@ impl Graph {
                 )
                 .into());
             };
-            ahead[key] = before;
+            if !tracks[target].routing.raw_keys {
+                ahead[key] = before;
+            }
             incoming[target] += 1;
             nodes[source].edges.push(Edge {
                 pre: true,
@@ -1010,7 +1017,9 @@ impl Graph {
         for &i in &order {
             late[i] = arrive[i] + lags[i].told;
             for edge in &nodes[i].edges {
-                arrive[edge.target] = later(arrive[edge.target], lags[i].leaves(late[i]));
+                if edge.key.is_none() || !tracks[edge.target].routing.raw_keys {
+                    arrive[edge.target] = later(arrive[edge.target], lags[i].leaves(late[i]));
+                }
             }
         }
         let leaves = lags.iter().zip(&late).map(|(l, &late)| l.leaves(late));
@@ -1025,11 +1034,26 @@ impl Graph {
             )
             .max()
             .unwrap_or(0);
-        let waits = leaves.iter().map(|&l| wait(latency, l));
+        // Disable only the extra alignment delay. Keep the edge itself for
+        // signal delivery, feedback detection and processing order.
+        let pad = |i: usize, e: &Edge| {
+            if tracks[i].routing.raw_input || e.key.is_some() && tracks[e.target].routing.raw_keys {
+                0
+            } else {
+                wait(arrive[e.target], leaves[i])
+            }
+        };
+        let waits = leaves.iter().enumerate().map(|(i, &l)| {
+            if tracks[i].routing.raw_input {
+                0
+            } else {
+                wait(latency, l)
+            }
+        });
         let waits = waits.collect::<Vec<_>>();
         timing.system = latency;
         let held = |(i, n): (usize, &Node)| match n.edges.iter().find(|e| e.key.is_none()) {
-            Some(e) if n.master.is_none() => wait(arrive[e.target], leaves[i]),
+            Some(e) if n.master.is_none() => pad(i, e),
             _ if n.master.is_none() => 0,
             _ => waits[i],
         };
@@ -1037,11 +1061,15 @@ impl Graph {
         let held = held.map(|held| Waits { own: 0, held });
         timing.tracks = held.collect();
         // Automation of a send counts from the audio that it comes with.
-        let due = |i: usize, e: &Edge| late[i] + wait(arrive[e.target], leaves[i]);
+        let due = |i: usize, e: &Edge| late[i] + pad(i, e);
         // What frozen audio is read later by does not wait again.
         let enters = |i: usize, arrive: usize| {
             let own = &tracks[i].routing;
-            wait(arrive + lags[i].printed - own.lead, own.shift)
+            if own.raw_input {
+                0
+            } else {
+                wait(arrive + lags[i].printed - own.lead, own.shift)
+            }
         };
         // Add up every delay line before allocating the first one.
         let mut frames = 0f64;
@@ -1075,7 +1103,7 @@ impl Graph {
                 let extra = edge.key.map_or(0, |k| ahead[k]);
                 // A key has a second line, for what is played into it.
                 let lines = 1 + usize::from(edge.key.is_some());
-                frames += (lines * (wait(arrive[edge.target], leaves[i]) + extra)) as f64;
+                frames += (lines * (pad(i, edge) + extra)) as f64;
             }
         }
         let lines = plans.iter().map(|p| p.bytes).sum::<f64>();
@@ -1108,7 +1136,7 @@ impl Graph {
             node.path.delay(late);
             node.gate.delay(late);
             for edge in &mut node.edges {
-                let wait = wait(arrive[edge.target], leaves[i]);
+                let wait = pad(i, edge);
                 edge.due = late + wait;
                 edge.level.delay(edge.due);
                 edge.path.delay(late);
