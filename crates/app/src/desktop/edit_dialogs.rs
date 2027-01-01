@@ -226,6 +226,11 @@ fn curved_fade_commands_and_loop_default() -> Result<()> {
     let linked = FadePreset(FadeShape::Fast, true, None);
     assert_eq!(s.preferences.crossfades[0], Some(linked));
     assert_eq!(serde_json::to_string(&linked)?, r#"["fast",true]"#);
+    let bent = FadePreset(FadeShape::Bent(128), true, Some(FadeShape::BentS(-942)));
+    assert_eq!(
+        serde_json::from_str::<FadePreset>(&serde_json::to_string(&bent)?)?,
+        bent
+    );
     let pair = FadePreset(FadeShape::Fast, true, Some(FadeShape::Slow));
     assert_eq!(
         serde_json::from_str::<FadePreset>(&serde_json::to_string(&pair)?)?,
@@ -278,6 +283,18 @@ fn curved_fade_commands_and_loop_default() -> Result<()> {
         s.run(Action::Undo(false))?;
         s.selection = Some((0, 0));
     }
+    s.run(Action::Crossfade {
+        batch: bent.1,
+        shape: bent.0,
+        outgoing: bent.2,
+    })?;
+    for pair in s.doc.as_ref().unwrap().tracks[0].clips.windows(2) {
+        assert_eq!(pair[0].fades.unwrap().out_shape, bent.2.unwrap());
+        assert_eq!(pair[1].fades.unwrap().in_shape, bent.0);
+        assert!(pair[0].crossfades(&pair[1]));
+    }
+    s.run(Action::Undo(false))?;
+    assert_eq!(s.doc, before);
     Ok(())
 }
 impl Studio {
@@ -544,11 +561,34 @@ impl Studio {
                         *outgoing = (!linked).then_some(*shape);
                     }
                     let curves = |ui: &mut egui::Ui, value: &mut FadeShape| {
+                        let (mut base, mut slope) = match *value {
+                            FadeShape::Bent(n) => (FadeShape::Linear, n),
+                            FadeShape::BentS(n) => (FadeShape::SCurve, n),
+                            other => (other, 0),
+                        };
+                        let initial = base;
                         ui.horizontal_wrapped(|ui| {
                             for (curve, name) in usual::SHAPES {
-                                skin::radio_value(ui, value, curve, name);
+                                skin::radio_value(ui, &mut base, curve, name);
                             }
                         });
+                        if base != initial {
+                            slope = 0;
+                        }
+                        if matches!(base, FadeShape::Linear | FadeShape::SCurve) {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Slider::new(&mut slope, -1000..=1000).text("Slope"));
+                                if ui.button("Reset").clicked() {
+                                    slope = 0;
+                                }
+                            });
+                        }
+                        *value = match (base, slope) {
+                            (_, 0) => base,
+                            (FadeShape::Linear, n) => FadeShape::Bent(n),
+                            (FadeShape::SCurve, n) => FadeShape::BentS(n),
+                            _ => base,
+                        };
                     };
                     if let Some(out) = outgoing {
                         ui.label("Outgoing");
