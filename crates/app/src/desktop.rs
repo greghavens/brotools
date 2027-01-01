@@ -3197,6 +3197,8 @@ impl Studio {
             || self.show.timecode
             || self.show.samples
             || self.show.tempo
+            || self.show.keys
+            || self.show.chords
             || self.show.meter
             || self.show.markers);
         if self.show.bars || none {
@@ -3259,6 +3261,24 @@ impl Studio {
                 .collect::<Vec<_>>();
             let back = C::from_rgb(0, 96, 116);
             ruler("Meter", back, C::from_rgb(120, 186, 202), &marks);
+        }
+        for (enabled, chords, name) in [
+            (self.show.keys, false, "Keys"),
+            (self.show.chords, true, "Chords"),
+        ] {
+            if enabled {
+                let marks = doc
+                    .harmony(chords)
+                    .into_iter()
+                    .map(|(tick, value)| (bars.frame(tick), value.label()))
+                    .collect::<Vec<_>>();
+                ruler(
+                    name,
+                    C::from_rgb(73, 58, 110),
+                    C::from_rgb(221, 211, 255),
+                    &marks,
+                );
+            }
         }
         if self.show.markers {
             let row = ruler("Markers", C::from_gray(38), plain.1, &[]);
