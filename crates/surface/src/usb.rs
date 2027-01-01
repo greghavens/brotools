@@ -199,7 +199,7 @@ mod tests {
         assert_eq!(packed(&ring), packets);
         assert_eq!(packed(&[0xf0, 1, 0xf7]), [7, 0xf0, 1, 0xf7]);
         assert_eq!(packed(&[0xf0, 0xf7]), [6, 0xf0, 0xf7, 0]);
-        assert_eq!(packed(&[]), []);
+        assert!(packed(&[]).is_empty());
         let mut back = vec![];
         unpack(&packets, &mut back);
         assert_eq!(back, ring);
