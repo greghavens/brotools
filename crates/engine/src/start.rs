@@ -203,7 +203,11 @@ impl Track {
         let pans = |all: &[PanPoint]| all.iter().any(|p| own(p.frame));
         let mutes = |all: &[crate::MutePoint]| all.iter().any(|p| own(p.frame));
         let mut sends = self.routing.sends.iter();
+        let places = self.routing.sends.iter().map(|s| &s.surround);
+        let places = places.chain([&self.props.surround]).flatten();
+        let moves = |s: &crate::Surround| crate::Axis::ALL.iter().any(|a| gains(&s.line(*a)));
         gains(&self.gain_points)
+            || places.into_iter().any(|s| moves(s))
             || pans(&self.pan_points)
             || mutes(&self.mute_points)
             || sends.any(|s| gains(&s.gain_points) || pans(&s.pan_points) || mutes(&s.mute_points))
