@@ -160,10 +160,10 @@ pub(super) struct Ready {
     /// Controls that make no sense.
     pub omitted: u32,
 }
-/// Sets a control, from the first frame of the next block on.
-pub(super) fn turn(id: u32, value: f64) -> Option<ParamValueEvent> {
+/// Sets a control, from this frame of the next block on.
+pub(super) fn turn(id: u32, at: usize, value: f64) -> Option<ParamValueEvent> {
     Some(ParamValueEvent::new(
-        0,
+        at as u32,
         ClapId::from_raw(id)?,
         Pckn::match_all(),
         value,
@@ -334,7 +334,7 @@ impl One {
     fn set(&mut self, values: &[(u32, f64)]) {
         let values = accepted(&self.knobs().0, values);
         let mut events = EventBuffer::new();
-        for event in values.iter().filter_map(|&(id, value)| turn(id, value)) {
+        for event in values.iter().filter_map(|&(id, value)| turn(id, 0, value)) {
             events.push(&event);
         }
         let Some(mut plugin) = self.instance.inactive_plugin_handle() else {

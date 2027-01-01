@@ -244,9 +244,12 @@ impl Unit for Clap {
         self.omitted
     }
     fn set(&mut self, id: u32, value: f64) {
+        self.ride(id, 0, value);
+    }
+    fn ride(&mut self, id: u32, at: usize, value: f64) {
         // By the list as it is now, which Bro Tools may not have seen yet.
         for (id, value) in accepted(&self.knobs, &[(id, value)]) {
-            if let Some(event) = turn(id, value) {
+            if let Some(event) = turn(id, at, value) {
                 self.events.push(&event);
             }
             let knob = self.knobs.iter_mut().find(|k| k.id == id);
