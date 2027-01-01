@@ -1,5 +1,6 @@
 mod audio_io;
 mod desktop;
+mod gear;
 mod listen;
 mod ltc;
 mod monitor;
