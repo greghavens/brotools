@@ -34,8 +34,24 @@ const EDIT: usize = SET + 8;
 /// The longest unit of one and the longest name of a step, in bytes, and the most bytes
 /// for the steps of all controls together. What is beyond that has no name.
 const UNIT: usize = 32;
-const STEP: usize = 64;
+pub const STEP: usize = 64;
 const NAMED: usize = 1 << 20;
+/// What is left of these bytes. Whoever makes, writes or reads names goes by it.
+pub struct Room(usize);
+impl Default for Room {
+    fn default() -> Self {
+        Self(NAMED)
+    }
+}
+impl Room {
+    /// Whether another name of so many bytes fits, which then counts.
+    pub fn takes(&mut self, long: usize) -> bool {
+        // Its value and its length go along.
+        let left = self.0.checked_sub(10 + long);
+        self.0 = left.unwrap_or(0);
+        left.is_some()
+    }
+}
 /// The most that all controls take, with their names.
 const LIST: usize = KNOBS * (41 + 2 * (2 + NAME) + UNIT) + NAMED;
 /// The most that a plug-in may want to be given back, in bytes.
@@ -76,8 +92,26 @@ impl Words {
     /// The name of a value, if it has one.
     pub fn name(&self, value: f64) -> Option<&str> {
         // A control has its values in single precision.
-        let same = |n: &&(f64, String)| (n.0 - value).abs() <= 1e-6 * n.0.abs().max(1.);
-        self.names.iter().find(same).map(|n| &*n.1)
+        let same = |n: &&(f64, String)| n.0 as f32 == value as f32;
+        let away = |n: &(f64, String)| (n.0 - value).abs();
+        let near = || {
+            let all = self.names.iter();
+            let one = all.min_by(|a, b| away(a).total_cmp(&away(b)))?;
+            let others = self.names.iter().filter(|n| n.0 != one.0);
+            let next = others.map(|n| (n.0 - one.0).abs()).fold(f64::MAX, f64::min);
+            (away(one) <= (1e-6 * value.abs()).min(next / 2.)).then_some(one)
+        };
+        let one = self.names.iter().find(same).or_else(near);
+        one.map(|n| &*n.1)
+    }
+    /// The value that only one name belongs to, or only one if its letters may be small or
+    /// large.
+    pub fn value(&self, text: &str) -> Option<f64> {
+        let one = |same: &dyn Fn(&str) -> bool| {
+            let mut all = self.names.iter().filter(|n| same(&n.1));
+            all.next().filter(|_| all.next().is_none()).map(|n| n.0)
+        };
+        one(&|n| n == text).or_else(|| one(&|n| n.to_lowercase() == text.to_lowercase()))
     }
 }
 /// What can be done with a control.
@@ -350,6 +384,7 @@ impl Body {
     }
     fn knobs(&self, mut at: usize) -> Result<Vec<Knob>> {
         let mut all = Vec::<Knob>::new();
+        let mut room = Room::default();
         while at < self.0.len() {
             if all.len() == KNOBS {
                 return Err("a plug-in has too many controls".into());
@@ -367,6 +402,9 @@ impl Body {
             for _ in 0..count {
                 let value = self.part(next).map(f64::from_le_bytes)?;
                 let (name, end) = self.name(next + 8, STEP)?;
+                if !room.takes(name.len()) {
+                    return Err("a plug-in names too many steps".into());
+                }
                 words.names.push((value, name));
                 next = end;
             }
@@ -398,7 +436,7 @@ impl Body {
     }
 }
 fn put_knobs(all: &mut Vec<u8>, knobs: &[Knob]) {
-    let mut left = NAMED;
+    let mut room = Room::default();
     for knob in knobs {
         all.extend(knob.id.to_le_bytes());
         all.push(knob.kind.bits());
@@ -407,11 +445,7 @@ fn put_knobs(all: &mut Vec<u8>, knobs: &[Knob]) {
         put_name(all, &knob.name, NAME);
         put_name(all, &knob.group, NAME);
         put_name(all, &knob.words.unit, UNIT);
-        let fits = |_: &&_| {
-            let room = left.checked_sub(10 + STEP);
-            left = room.unwrap_or(left);
-            room.is_some()
-        };
+        let fits = |n: &&(f64, String)| room.takes(n.1.floor_char_boundary(STEP));
         let names = knob.words.names.iter().take(usize::from(u16::MAX));
         let names = names.take_while(fits).collect::<Vec<_>>();
         all.extend((names.len() as u16).to_le_bytes());
