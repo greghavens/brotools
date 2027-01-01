@@ -2176,9 +2176,12 @@ impl Studio {
             track.mute = !on;
             track.routing.sends.iter_mut().for_each(|s| s.mute = !on);
         }
+        reach.grouping.suspended |= self.riding.isolated;
         set(&mut reach)?;
         let mut next = before.clone();
+        next.grouping.suspended |= self.riding.isolated;
         set(&mut next)?;
+        next.grouping.suspended = before.grouping.suspended;
         let mut choice = next.chosen();
         let (mut held, mut kept, mut stays) = (vec![], None, false);
         for (i, track) in reach.tracks.iter().enumerate() {
