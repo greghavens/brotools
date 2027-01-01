@@ -95,8 +95,35 @@ impl<P: Ports> Driver<P> {
         self.lose(unit, Duration::ZERO, None);
     }
 
+    /// What the units send while the user teaches them, and what ends with that. None of
+    /// it does anything.
+    pub fn listen(&mut self, now: Duration) -> (Vec<u8>, Vec<Event>) {
+        let mut heard = vec![];
+        for unit in 0..self.lines.len() {
+            self.surface.disconnect(unit);
+        }
+        let events = self.take(now, Some(&mut heard));
+        (heard, events)
+    }
+    /// Goes on with what the units were taught. Their ports stay open.
+    pub fn take_up(&mut self, profile: &crate::Profile, now: Duration) -> Result<(), String> {
+        let surface = Surface::new(profile)?;
+        if surface.units() != self.lines.len() {
+            return Err("the number of units has changed".into());
+        }
+        self.surface = surface;
+        for unit in 0..self.lines.len() {
+            if self.lines[unit].port.is_some() {
+                self.surface.connect(unit, now);
+            }
+        }
+        Ok(())
+    }
     /// Opens missing ports and collects what the units have done.
     pub fn poll(&mut self, now: Duration) -> Vec<Event> {
+        self.take(now, None)
+    }
+    fn take(&mut self, now: Duration, mut heard: Option<&mut Vec<u8>>) -> Vec<Event> {
         for unit in 0..self.lines.len() {
             let line = &mut self.lines[unit];
             if line.port.is_none() && now >= line.next {
@@ -121,7 +148,10 @@ impl<P: Ports> Driver<P> {
                 state = port.check();
             }
             // What arrived before a fault still counts.
-            self.surface.receive(unit, &bytes, now);
+            match &mut heard {
+                Some(heard) => heard.extend(&bytes),
+                None => self.surface.receive(unit, &bytes, now),
+            }
             if self.surface.answered(unit) {
                 line.answered = now;
             } else if self.reopen && now.saturating_sub(line.answered) >= REOPEN {
