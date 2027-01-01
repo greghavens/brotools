@@ -99,8 +99,8 @@ impl Session {
                     let to = from.and_then(|f| f.checked_add(end - start));
                     let (from, to) = from.zip(to).ok_or("source range overflow")?;
                     let mut files = Vec::new();
-                    for (media, sha256) in clip.files() {
-                        let audio = self.recording(project, pool, media, sha256)?;
+                    for audio in self.sound_of(project, pool, clip)? {
+                        let audio = audio.whole()?;
                         if to > audio.len() as u64 {
                             return Err(format!("{} exceeds its recording", clip.title()).into());
                         }
@@ -260,6 +260,21 @@ impl Session {
         self.recording(project, pool, media, sha256)?;
         let full = parent(project).join(media).canonicalize()?;
         pool.is_wide(full, self.sample_rate)
+    }
+    /// What a clip plays, for each of its files.
+    pub(super) fn sound_of(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        clip: &Clip,
+    ) -> Result<Vec<disk::Media>> {
+        let rate = self.sample_rate;
+        pool.sound_of(clip, rate, &mut |pool, media, sha256| {
+            let path = parent(project).join(media);
+            let full = path.canonicalize();
+            let full = full.map_err(|e| format!("{}: {e}", path.display()))?;
+            pool.open(full, rate, sha256, true)
+        })
     }
     /// The decoded file behind a clip.
     pub(super) fn recording(
