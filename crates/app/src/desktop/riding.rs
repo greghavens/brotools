@@ -1641,7 +1641,7 @@ impl Studio {
         let group = doc.followers(i, what.attribute()).into_iter();
         let group = group.filter_map(|n| {
             let track = &doc.tracks[n];
-            let own = what.on(&doc.tracks[i], track)?;
+            let own = what.led(&doc.tracks[i], track)?;
             (!own.is_spot() || !own.is_frozen(track)).then_some((n, own))
         });
         let group = group.collect::<BTreeMap<_, _>>();
