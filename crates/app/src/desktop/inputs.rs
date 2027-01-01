@@ -31,6 +31,8 @@ struct Panel {
 #[derive(Default)]
 pub(super) struct Inputs {
     keys: Option<Keyboards>,
+    pub keyboard: computer_keys::Keyboard,
+    pending: Vec<brotools_surface::keys::Message>,
     latest: Option<brotools_surface::keys::Message>,
     held: std::collections::BTreeMap<Arc<str>, [u128; 16]>,
     on: Vec<String>,
@@ -106,11 +108,27 @@ impl Inputs {
             unsaved: false,
         });
     }
+    pub fn perform(&mut self, ctx: &egui::Context, free: bool) {
+        for bytes in self.keyboard.frame(ctx, free) {
+            if let Some(message) =
+                brotools_surface::keys::Message::new(computer_keys::PORT, Instant::now(), &bytes)
+            {
+                self.thru.play(&message.port, Some(bytes));
+                self.mouth.play(&message.port, Some(bytes));
+                self.pending.push(message);
+            }
+        }
+    }
+    pub fn has_keyboard(&self) -> bool {
+        self.keyboard.open || !self.on.is_empty()
+    }
     /// Takes what was played, so the keyboards never wait for a reader.
     pub fn hear(&mut self) -> Vec<brotools_surface::keys::Message> {
         let played = self.keys.as_ref().map(Keyboards::hear).unwrap_or_default();
         #[cfg(test)]
         let played = [std::mem::take(&mut self.fake), played].concat();
+        let mut played = played;
+        played.append(&mut self.pending);
         if let Some(last) = played.last() {
             self.latest = Some(last.clone());
         }
@@ -135,10 +153,11 @@ impl Inputs {
         }
         self.held.retain(|port, channels| {
             channels.iter().any(|v| *v != 0)
-                && self
-                    .keys
-                    .as_ref()
-                    .is_none_or(|k| matches!(k.status(port), Some(Status::Open)))
+                && (port.as_ref() == computer_keys::PORT
+                    || self
+                        .keys
+                        .as_ref()
+                        .is_none_or(|k| matches!(k.status(port), Some(Status::Open))))
         });
         self.take.hear(&played);
         played
