@@ -725,6 +725,30 @@ fn listen(w: &Window, i: usize) -> &Listen {
     &w.studio.doc.as_ref().unwrap().tracks[i].props.listen
 }
 #[test]
+fn monitoring_alignment_follows_the_track_and_keeps_input_on() -> Result<()> {
+    for view in BOTH {
+        let mut w = with_notes(view)?;
+        let both = Modifiers::COMMAND | Modifiers::MAC_CMD | start::START;
+        w.press("Input Monitor", 4, Modifiers::NONE);
+        w.press("Input Monitor", 4, both);
+        let a = &w.studio.arm;
+        assert!(a.lamp(4, None).input);
+        assert_eq!(a.aligned, [4].into());
+        assert!(a.keys.is_empty());
+        w.studio.press_arm(0, Press::Timing(Reach::Every))?;
+        assert_eq!(w.studio.arm.aligned, [0, 1, 2, 4].into());
+        assert!(w.studio.arm.only().is_empty());
+        let doc = w.studio.doc.as_ref().unwrap();
+        let mut moved = w.studio.arm.clone();
+        moved.follow(&[Some(1), None, None, None, Some(5), None], doc);
+        assert_eq!(moved.aligned, [1, 5].into());
+        w.press("Input Monitor", 4, both);
+        assert!(w.studio.arm.lamp(4, None).input);
+        assert_eq!(w.studio.arm.aligned, [0, 1, 2].into());
+    }
+    Ok(())
+}
+#[test]
 fn tracks_of_notes_arm_beside_the_others() -> Result<()> {
     for view in BOTH {
         let mut w = with_notes(view)?;
