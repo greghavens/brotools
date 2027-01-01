@@ -368,10 +368,12 @@ fn compact_makes_new_media_and_keeps_the_original_and_undo() -> Result<()> {
     let mut stereo = before.clone();
     stereo.loose[1].offset = 123;
     stereo.loose[1].frames = 500;
+    stereo.loose[1].props.events.insert(171);
     let selected = [stereo.loose[1].row()].into();
     stereo.compact_listed(&w.studio.path, &selected, &Default::default())?;
     let mut copied = hound::WavReader::open(home.join(&stereo.loose[1].media))?;
     assert_eq!(copied.duration(), 500);
+    assert_eq!(stereo.loose[1].props.events, [48].into());
     assert_eq!(
         copied.samples::<i16>().collect::<hound::Result<Vec<_>>>()?,
         [4000, 9000].repeat(500)
