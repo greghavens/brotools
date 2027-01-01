@@ -266,6 +266,10 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let memory = |port: &lv2::Port| match port.kind {
         Kind::Audio | Kind::Voltage => Memory::new(BLOCK * 4),
         Kind::Control => Memory::new(8),
+        // With room for all notes of a block and its places.
+        Kind::Events(room) if port.notes && room > 0 => {
+            Memory::events(room.max(ROOM * 24 + (1 << 16)), true)
+        }
         Kind::Events(room) => Memory::events(room, port.input),
     };
     let line = Line::new(&main);
