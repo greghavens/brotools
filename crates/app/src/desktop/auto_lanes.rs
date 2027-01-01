@@ -201,6 +201,18 @@ impl Lanes {
         };
         self.before = all.filter_map(place).collect();
     }
+    pub fn initial_views(&mut self, doc: &Session) {
+        use brotools_engine::Kind;
+        for (i, track) in doc.tracks.iter().enumerate() {
+            if matches!(track.kind(), Kind::Auxiliary | Kind::Vca)
+                && !self.views.contains_key(&i)
+                && !self.before.contains_key(&i)
+            {
+                let lane = self.lane(What::Volume, USUAL);
+                self.views.insert(i, lane);
+            }
+        }
+    }
     fn lane(&mut self, what: What, high: f32) -> Lane {
         self.next += 1;
         let id = self.next;
@@ -713,6 +725,37 @@ impl Studio {
         self.editors.edit.let_go();
         self.selection = None;
         self.span = None;
+    }
+    pub(super) fn choose_track_view(&mut self, i: usize, view: Option<What>) {
+        let Some(doc) = &self.doc else { return };
+        let Some(source) = doc.tracks.get(i) else {
+            return;
+        };
+        let mut rows = doc.edit_tracks(&[i].into());
+        rows.retain(|&j| {
+            let track = &doc.tracks[j];
+            if track.kind() == brotools_engine::Kind::Folder {
+                return false;
+            }
+            view.is_none_or(|what| {
+                if let What::Plugin(slot, _) = what {
+                    let slot = usize::from(slot);
+                    let Some((a, b)) = source.inserts.get(slot).zip(track.inserts.get(slot)) else {
+                        return false;
+                    };
+                    let kind = |p: &brotools_engine::plugins::Insert| {
+                        p.foreign.as_ref().map(|f| (f.format.clone(), f.id.clone()))
+                    };
+                    if a.plugin != b.plugin || kind(a) != kind(b) {
+                        return false;
+                    }
+                }
+                What::lanes(track).contains(&what)
+            })
+        });
+        for row in rows {
+            self.do_lanes(row, Do::View(view));
+        }
     }
     pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
         let drawn = self.span.as_ref().map(tools::Span::range);
