@@ -764,6 +764,8 @@ fn a_group_added_later_starts_as_by_default() {
     .concat();
     assert_eq!(ids(bars.edit.written()), json!(new));
     midi.insert(1, "quantize");
+    midi.push("input");
+    assert!(!bars.midi.shows(midi_editor::Part::Input));
     assert_eq!(ids(bars.midi.written()), json!(midi));
     assert!(bars.edit.shows(toolbar::Part::Quantize));
     assert!(!bars.edit.shows(toolbar::Part::Zoom));
