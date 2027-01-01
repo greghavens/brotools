@@ -156,6 +156,7 @@ pub(super) fn tell(ctx: &egui::Context, input: &mut egui::RawInput) {
 pub(super) fn tell_window(ctx: &egui::Context) {
     let (mut events, mut now) = ctx.input_mut(|i| (std::mem::take(&mut i.events), i.modifiers));
     add(ctx, ctx.viewport_id(), &mut events, &mut now);
+    key_table::translate(ctx, ctx.viewport_id(), &mut events, false);
     ctx.input_mut(|i| (i.events, i.modifiers) = (events, now));
 }
 /// Takes keys with Start out of the input that nothing has a use for, before they do what
