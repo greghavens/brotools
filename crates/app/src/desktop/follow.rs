@@ -11,12 +11,19 @@ pub(super) const NAME: &str = "Automation Follows Edit";
 /// Stands between what was done and what was left out.
 pub(super) const APART: &str = " · ";
 /// What to say of automation that there was no place for.
-pub(super) fn left_out(missing: Missing) -> &'static str {
-    match (missing.sends, missing.plugins) {
-        (false, false) => "",
-        (true, false) => " · Automation left out for sends missing here",
-        (false, true) => " · Automation left out for plug-ins missing or frozen here",
-        (true, true) => " · Automation left out for sends and plug-ins missing or frozen here",
+pub(super) fn left_out(missing: Missing) -> String {
+    let all = [
+        (missing.sends, "sends missing"),
+        (
+            missing.plugins,
+            "plug-ins or enabled controls missing or frozen",
+        ),
+        (missing.rooms, "surround panners missing"),
+    ];
+    let all = all.iter().filter(|a| a.0).map(|a| a.1);
+    match all.collect::<Vec<_>>().join(", ") {
+        none if none.is_empty() => none,
+        all => format!("{APART}Automation left out for {all} here"),
     }
 }
 

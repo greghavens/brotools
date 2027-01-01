@@ -2,7 +2,11 @@
 //! another one. Values are those that are seen, with the fader, so a level is
 //! the same on every track.
 use super::*;
-use crate::stretch::{FULL, MOST, Point};
+use crate::{
+    Axis, Surround,
+    plugins::{BYPASS, Insert, Role, spec},
+    stretch::{FULL, MOST, Point},
+};
 use std::collections::{BTreeMap, btree_map::Entry};
 
 /// One curve of a track, which an automation lane can show.
@@ -11,6 +15,23 @@ pub enum CurveOf {
     Control(Control),
     Mute,
     SendMute(u8),
+    /// The control at this place of the plug-in in this slot, or the one with this id of a
+    /// plug-in of others. The bypass is at `BYPASS_PLACE`.
+    Plugin(u8, u32),
+    /// A control of the surround panner of the track, or of the send in this slot.
+    Room(Option<u8>, Axis),
+}
+/// Behind all controls of a plug-in.
+pub const BYPASS_PLACE: u32 = u32::MAX;
+impl CurveOf {
+    /// The same control on a track that follows this one. That of a plug-in is found by
+    /// its plug-in, which of those on the track it is, and its id.
+    pub fn on(self, lead: &Track, track: &Track) -> Option<Self> {
+        match self {
+            Self::Plugin(..) => Home::of(lead, self)?.find(track),
+            _ => Some(self),
+        }
+    }
 }
 impl From<Control> for CurveOf {
     fn from(control: Control) -> Self {
@@ -24,6 +45,8 @@ impl CurveOf {
             Self::Control(Control::Volume | Control::Left | Control::Right) | Self::Mute => None,
             Self::Control(Control::SendLevel(n) | Control::SendLeft(n) | Control::SendRight(n))
             | Self::SendMute(n) => Some(n.into()),
+            Self::Plugin(..) => None,
+            Self::Room(place, _) => place.map(usize::from),
         }
     }
     fn part(self) -> Part {
@@ -32,6 +55,8 @@ impl CurveOf {
             Self::Control(Control::Left | Control::SendLeft(_)) => Part::Side(PanSide::Left),
             Self::Control(Control::Right | Control::SendRight(_)) => Part::Side(PanSide::Right),
             Self::Mute | Self::SendMute(_) => Part::Mute,
+            Self::Plugin(..) => Part::Plugin,
+            Self::Room(_, axis) => Part::Room(axis),
         }
     }
 }
@@ -40,6 +65,84 @@ enum Part {
     Level,
     Side(PanSide),
     Mute,
+    Plugin,
+    Room(Axis),
+}
+/// What the values of a control mean that stands somewhere on its way. Only between two
+/// that are alike in this they can be exchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Scale {
+    least: f64,
+    most: f64,
+    unit: String,
+    log: bool,
+    /// It goes from step to step, and which values of these have which names.
+    pub steps: Option<BTreeMap<String, String>>,
+}
+/// A control of a plug-in by its place.
+pub(super) struct Knob {
+    pub id: String,
+    pub rest: Option<f32>,
+    pub scale: Scale,
+}
+pub(super) fn knob(insert: &Insert, place: u32) -> Option<Knob> {
+    let id = match (&insert.foreign, place) {
+        (_, BYPASS_PLACE) => {
+            let scale = Scale {
+                least: 0.,
+                most: 1.,
+                unit: BYPASS.into(),
+                log: false,
+                steps: Some(BTreeMap::new()),
+            };
+            return Some(Knob {
+                id: BYPASS.into(),
+                rest: insert.resting(BYPASS),
+                scale,
+            });
+        }
+        (Some(own), id) => {
+            let c = own.automated.get(&id)?;
+            let scale = Scale {
+                least: c.least,
+                most: c.most,
+                unit: c.unit.clone(),
+                log: false,
+                steps: c.steps.then(|| c.names.clone()),
+            };
+            return Some(Knob {
+                id: id.to_string(),
+                rest: insert.resting(&id.to_string()),
+                scale,
+            });
+        }
+        (None, n) => n as usize,
+    };
+    // Notes are changed before playback, where nothing can move.
+    let spec = spec(&insert.plugin).filter(|s| s.role != Role::Notes)?;
+    let p = spec.params.get(id).filter(|p| p.moves())?;
+    let names = p.choices.iter().enumerate();
+    let names = names.map(|(n, name)| (n.to_string(), (*name).to_owned()));
+    Some(Knob {
+        id: p.id.into(),
+        rest: insert.resting(p.id),
+        scale: Scale {
+            least: p.min.into(),
+            most: p.max.into(),
+            unit: p.unit.into(),
+            log: p.log,
+            steps: (!p.choices.is_empty()).then(|| names.collect()),
+        },
+    })
+}
+pub(super) fn surround(track: &Track, place: Option<u8>) -> Option<&Surround> {
+    match place {
+        None => track.props.surround.as_deref(),
+        Some(n) => {
+            let send = track.routing.sends.get(usize::from(n))?;
+            send.surround.as_deref()
+        }
+    }
 }
 /// The curve that a piece was taken from, as another track can have it too.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +152,9 @@ struct Home {
     wide: bool,
     /// The bus of its send, and which of the sends there it is.
     send: Option<(String, usize)>,
+    /// Its plug-in, which of those on the track it is, and the control.
+    plug: Option<(String, usize, String)>,
+    scale: Option<Scale>,
 }
 impl Home {
     fn of(track: &Track, curve: CurveOf) -> Option<Self> {
@@ -62,11 +168,77 @@ impl Home {
             let ahead = &track.routing.sends[..curve.slot().unwrap_or(0)];
             ahead.iter().filter(|o| o.bus == s.bus).count()
         };
+        let (mut plug, mut scale) = (None, None);
+        match curve {
+            CurveOf::Plugin(slot, place) => {
+                let insert = track.inserts.get(usize::from(slot))?;
+                let own = knob(insert, place)?;
+                let ahead = track.inserts[..usize::from(slot)].iter();
+                let nth = ahead.filter(|i| i.kind() == insert.kind()).count();
+                (plug, scale) = (Some((insert.kind(), nth, own.id)), Some(own.scale));
+            }
+            CurveOf::Room(place, axis) => {
+                surround(track, place)?;
+                scale = Some(Scale {
+                    least: match axis {
+                        Axis::Front | Axis::Depth => -1.,
+                        Axis::Height | Axis::Center | Axis::Lfe => 0.,
+                    },
+                    most: 1.,
+                    unit: String::new(),
+                    log: false,
+                    steps: None,
+                });
+            }
+            _ => {}
+        }
         Some(Self {
+            plug,
+            scale,
             part,
             wide: matches!(part, Part::Side(_)) && pan?.right.is_some(),
             send: send.map(|s| (s.bus.clone(), nth(s))),
         })
+    }
+    /// The curve of the same kind on this track, if it has one.
+    fn find(&self, track: &Track) -> Option<CurveOf> {
+        let own = match &self.send {
+            None => None,
+            Some((bus, nth)) => {
+                let all = track.routing.sends.iter().enumerate();
+                let (n, _) = all.filter(|(_, s)| s.bus == *bus).nth(*nth)?;
+                Some(u8::try_from(n).ok()?)
+            }
+        };
+        let curve = match (self.part, own) {
+            (Part::Level, None) => Control::Volume.into(),
+            (Part::Level, Some(n)) => Control::SendLevel(n).into(),
+            (Part::Side(PanSide::Left), None) => Control::Left.into(),
+            (Part::Side(PanSide::Left), Some(n)) => Control::SendLeft(n).into(),
+            (Part::Side(PanSide::Right), None) => Control::Right.into(),
+            (Part::Side(PanSide::Right), Some(n)) => Control::SendRight(n).into(),
+            (Part::Mute, None) => CurveOf::Mute,
+            (Part::Mute, Some(n)) => CurveOf::SendMute(n),
+            (Part::Room(axis), own) => CurveOf::Room(own, axis),
+            (Part::Plugin, _) => {
+                let (kind, nth, id) = self.plug.as_ref()?;
+                let all = track.inserts.iter().enumerate();
+                let (slot, insert) = all.filter(|(_, i)| i.kind() == *kind).nth(*nth)?;
+                let place = match (&insert.foreign, id.as_str()) {
+                    (_, BYPASS) => BYPASS_PLACE,
+                    (Some(_), id) => id.parse().ok()?,
+                    (None, id) => {
+                        let all = spec(&insert.plugin)?.params.iter();
+                        u32::try_from(all.take_while(|p| p.id != id).count()).ok()?
+                    }
+                };
+                CurveOf::Plugin(u8::try_from(slot).ok()?, place)
+            }
+        };
+        let mut home = Home::of(track, curve)?;
+        // Another version of a plug-in can have given the same control another range.
+        home.scale.clone_from(&self.scale);
+        (home == *self).then_some(curve)
     }
 }
 /// A stretch of a curve, counted from its start.
@@ -82,25 +254,17 @@ impl Piece {
     }
     /// The curve of the same kind on this track, if it has one.
     pub fn place(&self, track: &Track) -> Option<CurveOf> {
-        let own = match &self.home.send {
-            None => None,
-            Some((bus, nth)) => {
-                let all = track.routing.sends.iter().enumerate();
-                let (n, _) = all.filter(|(_, s)| s.bus == *bus).nth(*nth)?;
-                Some(u8::try_from(n).ok()?)
-            }
-        };
-        let curve = match (self.home.part, own) {
-            (Part::Level, None) => Control::Volume.into(),
-            (Part::Level, Some(n)) => Control::SendLevel(n).into(),
-            (Part::Side(PanSide::Left), None) => Control::Left.into(),
-            (Part::Side(PanSide::Left), Some(n)) => Control::SendLeft(n).into(),
-            (Part::Side(PanSide::Right), None) => Control::Right.into(),
-            (Part::Side(PanSide::Right), Some(n)) => Control::SendRight(n).into(),
-            (Part::Mute, None) => CurveOf::Mute,
-            (Part::Mute, Some(n)) => CurveOf::SendMute(n),
-        };
-        (Home::of(track, curve)? == self.home).then_some(curve)
+        self.home.find(track)
+    }
+    /// For another control of a plug-in or of a surround panner. None if its values mean
+    /// something else.
+    pub fn exchanged(&self, to: CurveOf, track: &Track) -> Option<Self> {
+        let home = Home::of(track, to)?;
+        let same = home.scale.is_some() && home.scale == self.home.scale;
+        same.then(|| Self {
+            home,
+            ..self.clone()
+        })
     }
     /// For a curve of any kind, with each value turned into one of that kind if
     /// it is another. None between a switch and what moves gradually.
@@ -123,7 +287,7 @@ impl Piece {
             | (Part::Mute, Part::Mute) => {}
             (Part::Level, Part::Side(_)) => each(&level_to_pan),
             (Part::Side(_), Part::Level) => each(&pan_to_level),
-            (Part::Mute, _) | (_, Part::Mute) => return None,
+            _ => return None,
         }
         Some(new)
     }
@@ -185,6 +349,10 @@ impl Own {
             Self::Switch((_, points), _) => {
                 let on = |mute| f32::from(u8::from(mute));
                 let point = |p: &MutePoint| ((p.frame, [on(p.mute); 2]), true);
+                points.iter().map(point).collect()
+            }
+            Self::Spot(Spot { points, .. }) => {
+                let point = |p: &GainPoint| ((p.frame, [p.gain; 2]), p.step);
                 points.iter().map(point).collect()
             }
         }
@@ -270,27 +438,37 @@ impl Session {
         range: &Range<u64>,
         cut: bool,
     ) -> Result<usize> {
+        let rows = tracks.iter().map(|&i| (i, curve)).collect::<Vec<_>>();
+        self.clear_curves(&rows, range, cut)
+    }
+    /// The same with a curve for each track.
+    pub fn clear_curves(
+        &mut self,
+        rows: &[(usize, CurveOf)],
+        range: &Range<u64>,
+        cut: bool,
+    ) -> Result<usize> {
         check(range)?;
         let place = match cut {
             true => Place::Cut(range.clone()),
             false => Place::Delete(range.start, range.end),
         };
         let mut done = Vec::new();
-        for &i in tracks {
+        for &(i, curve) in rows {
             let own = Own::of(self.tracks.get(i).ok_or("unknown track")?, curve);
             let own = own.filter(|own| match cut {
                 true => own.has_any(0, u64::MAX),
                 false => own.has_any(range.start, range.end),
             });
             if let Some(own) = own {
-                done.push((i, own.turned(&place, Turn::Same)?));
+                done.push((i, curve, own.turned(&place, Turn::Same)?));
             }
         }
         if done.is_empty() {
             return Err(NONE.into());
         }
-        let apart = tracks.len() - done.len();
-        for (i, own) in done {
+        let apart = rows.len() - done.len();
+        for (i, curve, own) in done {
             own.put(&mut self.tracks[i], curve);
         }
         Ok(apart)
@@ -326,7 +504,11 @@ impl Session {
                 }
             };
             let own = Own::of(track, curve).ok_or("this track has no such control")?;
-            if curve.part() != piece.home.part {
+            let home = Home::of(track, curve);
+            let same = home
+                .as_ref()
+                .is_some_and(|home| home.plug == piece.home.plug || home.scale == piece.home.scale);
+            if curve.part() != piece.home.part || !same {
                 return Err("this automation is of another kind".into());
             }
             let all = |p: &[Placed]| stretch::tiles(p, piece.frames, length);

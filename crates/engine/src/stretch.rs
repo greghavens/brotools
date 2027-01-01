@@ -51,13 +51,16 @@ pub struct Automation {
     sends: Vec<Lanes>,
     /// By the plug-in, which of those in the chain it is, and the control.
     plugins: Vec<Knob>,
+    /// Of surround panners, of the track or of a send as above.
+    rooms: Vec<Room>,
 }
+type Room = (Option<(String, usize)>, Axis, Vec<GainPoint>);
 type Knob = (String, usize, String, Vec<GainPoint>);
 type Lanes = (String, usize, Vec<GainPoint>, Vec<PanPoint>, Vec<MutePoint>);
 impl Automation {
     pub fn is_empty(&self) -> bool {
         let own = self.volume.is_empty() && self.pan.is_empty() && self.mute.is_empty();
-        own && self.sends.is_empty() && self.plugins.is_empty()
+        own && self.sends.is_empty() && self.plugins.is_empty() && self.rooms.is_empty()
     }
 }
 
@@ -211,7 +214,9 @@ impl<'a> Fit<'a> {
         let knob = |(plugin, nth, id, points): &Knob| {
             Ok((plugin.clone(), *nth, id.clone(), self.points(points)?))
         };
+        let room = |(send, axis, points): &Room| Ok((send.clone(), *axis, self.points(points)?));
         Ok(Automation {
+            rooms: old.rooms.iter().map(room).collect::<Result<_>>()?,
             plugins: old.plugins.iter().map(knob).collect::<Result<_>>()?,
             frames,
             volume: self.points(&old.volume)?,
@@ -263,7 +268,8 @@ impl Automation {
         let sends = sends.map(|s| s.2.len() + s.3.len() + s.4.len() + 3);
         let plugins = self.plugins.iter().map(|k| k.3.len() + 1);
         let own = self.volume.len() + self.pan.len() + self.mute.len() + 3;
-        (own + sends.sum::<usize>() + plugins.sum::<usize>()) as u64
+        let rooms = self.rooms.iter().map(|r| r.2.len() + 1);
+        (own + sends.sum::<usize>() + plugins.chain(rooms).sum::<usize>()) as u64
     }
     fn append(&mut self, new: &Self) {
         let at = self.frames;
@@ -278,6 +284,9 @@ impl Automation {
         for (all, new_lane) in self.plugins.iter_mut().zip(&new.plugins) {
             follow_on(&mut all.3, at, &new_lane.3, new.frames);
         }
+        for (all, new_lane) in self.rooms.iter_mut().zip(&new.rooms) {
+            follow_on(&mut all.2, at, &new_lane.2, new.frames);
+        }
         self.frames += new.frames;
     }
     /// What of it cannot go to this track.
@@ -288,6 +297,16 @@ impl Automation {
                 own.count() <= *nth
             }),
             plugins: self.plugins.iter().any(|k| track.slot_for(k).is_none()),
+            rooms: self.rooms.iter().any(|(send, ..)| {
+                let own = match send {
+                    None => track.props.surround.as_ref(),
+                    Some((bus, nth)) => {
+                        let mut all = track.routing.sends.iter().filter(|s| s.bus == *bus);
+                        all.nth(*nth).and_then(|s| s.surround.as_ref())
+                    }
+                };
+                own.is_none()
+            }),
         }
     }
 }
@@ -296,6 +315,7 @@ impl Automation {
 pub struct Missing {
     pub sends: bool,
     pub plugins: bool,
+    pub rooms: bool,
 }
 impl std::ops::BitOr for Missing {
     type Output = Self;
@@ -303,6 +323,7 @@ impl std::ops::BitOr for Missing {
         Self {
             sends: self.sends || other.sends,
             plugins: self.plugins || other.plugins,
+            rooms: self.rooms || other.rooms,
         }
     }
 }
@@ -342,7 +363,9 @@ pub(super) fn repeated(
             let sends = old.sends.iter().map(bare).collect();
             let bare = |k: &Knob| (k.0.clone(), k.1, k.2.clone(), vec![]);
             let plugins = old.plugins.iter().map(bare).collect();
+            let bare = |r: &Room| (r.0.clone(), r.1, vec![]);
             let new = Automation {
+                rooms: old.rooms.iter().map(bare).collect(),
                 sends,
                 plugins,
                 ..Default::default()
@@ -925,6 +948,22 @@ impl Session {
                     .push((bus.clone(), nth.count(), parts.0, parts.1, mutes));
             }
         }
+        let mut room = |own: &Option<Box<Surround>>, send: Option<(String, usize)>| {
+            for axis in Axis::ALL {
+                let points = own.as_ref().map(|s| s.line(axis)).unwrap_or_default();
+                if !points.is_empty() {
+                    out.rooms.push((send.clone(), axis, part(&points, &range)));
+                }
+            }
+        };
+        if what.pan() {
+            room(&track.props.surround, None);
+            for (n, send) in track.routing.sends.iter().enumerate() {
+                let ahead = track.routing.sends[..n].iter();
+                let nth = ahead.filter(|s| s.bus == send.bus).count();
+                room(&send.surround, Some((send.bus.clone(), nth)));
+            }
+        }
         for (n, insert) in track.inserts.iter().enumerate().filter(|_| what.plugins()) {
             let same = track.inserts[..n]
                 .iter()
@@ -1002,11 +1041,34 @@ impl Session {
             }
             let button = |mute| MutePoint { frame: 0, mute };
             fill(&mut t.mute_points, all, |new| &new.mute, button(t.mute));
+            let room = |own: &mut Option<Box<Surround>>, key: Option<(&str, usize)>| {
+                let Some(own) = own else { return };
+                for axis in Axis::ALL {
+                    let lane = |new: &'_ Automation| {
+                        let same = |r: &&Room| {
+                            r.1 == axis && r.0.as_ref().map(|s| (s.0.as_str(), s.1)) == key
+                        };
+                        new.rooms
+                            .iter()
+                            .find(same)
+                            .map(|r| r.2.clone())
+                            .unwrap_or_default()
+                    };
+                    if all.iter().any(|(_, new)| !lane(new).is_empty()) {
+                        let gain = own.spot(axis);
+                        let mut points = own.line(axis);
+                        fill(&mut points, all, lane, GainPoint { gain, ..unity });
+                        own.set_line(axis, points);
+                    }
+                }
+            };
+            room(&mut t.props.surround, None);
             let mut nth = BTreeMap::new();
             for send in t.routing.sends.iter_mut() {
                 let count = nth.entry(send.bus.clone()).or_insert(0);
                 let key = (send.bus.as_str(), *count);
                 *count += 1;
+                room(&mut send.surround, Some(key));
                 let lane = |new: &'_ Automation| {
                     let mut lanes = new.sends.iter();
                     lanes.position(|s| (s.0.as_str(), s.1) == key)

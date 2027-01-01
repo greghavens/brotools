@@ -1056,3 +1056,106 @@ fn the_end_of_a_range_in_a_lane_goes_on_with_every_nudge() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn curves_of_plug_ins_and_of_surround_places_go_where_they_belong() -> Result<()> {
+    use brotools_engine::{Axis, Surround, plugins::Insert};
+    let mut w = window(&[])?;
+    let place = |name| {
+        let all = brotools_engine::plugins::spec("verb").unwrap().params;
+        u32::try_from(all.iter().position(|p| p.id == name).unwrap()).unwrap()
+    };
+    let point = |&(frame, gain): &(u64, f32)| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    let line = |all: &[(u64, f32)]| all.iter().map(point).collect::<std::sync::Arc<[_]>>();
+    let curve = line(&[(0, 0.2), (10_000, 0.8), (20_000, 0.4)]);
+    let doc_now = w.studio.doc.as_mut().unwrap();
+    doc_now.tracks[0].inserts = vec![Insert::new("verb"), Insert::new("verb")];
+    doc_now.tracks[0].inserts[1]
+        .moves
+        .insert("mix".into(), curve.clone());
+    // The second copy is in another slot here, and its control is not enabled.
+    doc_now.tracks[1].inserts = ["moddelay", "verb", "verb"].map(Insert::new).to_vec();
+    for track in &mut doc_now.tracks[..2] {
+        track.props.surround = Some(Box::new(Surround::default()));
+    }
+    let own = doc_now.tracks[0].props.surround.as_mut().unwrap();
+    own.set_line(Axis::Depth, curve.clone());
+    let first = doc(&w).clone();
+    let at = |doc: &Session, i: usize, slot: usize, frame| {
+        brotools_engine::level_at((1., &doc.tracks[i].inserts[slot].moves["mix"]), frame)
+    };
+    let depth = |doc: &Session, i: usize, frame| {
+        let own = doc.tracks[i].props.surround.as_ref().unwrap();
+        brotools_engine::level_at((1., &own.line(Axis::Depth)), frame)
+    };
+
+    let mix = What::Plugin(1, place("mix"));
+    w.studio.do_lanes(0, auto_lanes::Do::Only(mix));
+    w.frame(vec![]);
+    choose(&mut w, 0, mix, 5_000..15_000);
+    act(&mut w, Action::Copy(true));
+    fine(&w, "Cut automation");
+    near(at(doc(&w), 0, 1, 4_000), at(&first, 0, 1, 4_000));
+    near(at(doc(&w), 0, 1, 16_000), at(&first, 0, 1, 16_000));
+    on_track(&mut w, 1, 30_000..30_500);
+    act(&mut w, Action::Paste);
+    fine(&w, "Pasted automation");
+    let inserts = &doc(&w).tracks[1].inserts;
+    assert!(inserts[0].moves.is_empty() && inserts[1].moves.is_empty());
+    near(at(doc(&w), 1, 2, 35_000), 0.8);
+    // Where nothing was pasted it is as it was: the mix stands at 100 %.
+    near(at(doc(&w), 1, 2, 29_999), 1.);
+    near(at(doc(&w), 1, 2, 40_000), 1.);
+    // One step back for each.
+    act(&mut w, Action::Undo(false));
+    act(&mut w, Action::Undo(false));
+    assert_eq!(doc(&w), &first);
+
+    // No such plug-in, and a control that means something else.
+    w.studio.do_lanes(0, auto_lanes::Do::Only(mix));
+    w.frame(vec![]);
+    on_track(&mut w, 2, 0..500);
+    refused(&mut w, Action::Paste, "");
+    let room = What::Room(None, Axis::Depth);
+    w.studio.do_lanes(0, auto_lanes::Do::Only(room));
+    w.frame(vec![]);
+    choose(&mut w, 0, room, 5_000..15_000);
+    refused(&mut w, current(), "another range or meaning");
+    act(&mut w, Action::Copy(false));
+    on_track(&mut w, 1, 30_000..30_500);
+    act(&mut w, Action::Paste);
+    near(depth(doc(&w), 1, 35_000), 0.8);
+
+    // In a group each has the second copy changed, whatever slot it is in.
+    w.studio.doc = Some(first.clone());
+    let inserts = &mut w.studio.doc.as_mut().unwrap().tracks[1].inserts;
+    for insert in &mut inserts[1..] {
+        insert.moves.insert("mix".into(), curve.clone());
+    }
+    group(&mut w, 2);
+    w.studio.do_lanes(0, auto_lanes::Do::Only(mix));
+    w.frame(vec![]);
+    choose(&mut w, 0, mix, 5_000..15_000);
+    act(&mut w, Action::Copy(true));
+    near(at(doc(&w), 1, 1, 10_000), 0.8);
+    near(at(doc(&w), 1, 2, 10_000), 0.55);
+    w.studio.paste_target = Some(0);
+    act(&mut w, Action::Paste);
+    near(at(doc(&w), 1, 1, 10_000), 0.8);
+    near(at(doc(&w), 1, 2, 10_000), 0.8);
+
+    // A range of the track takes both along.
+    let held = first.copy_automation(0, 5_000..15_000, brotools_engine::Moves::All)?;
+    let mut next = first.clone();
+    let missing = held.missing(&next.tracks[1]);
+    next.paste_automation(&[(1, &held)], 30_000..40_000)?;
+    assert!(!missing.plugins && !missing.rooms);
+    near(at(&next, 1, 2, 35_000), 0.8);
+    near(depth(&next, 1, 35_000), 0.8);
+    let missing = held.missing(&next.tracks[2]);
+    assert!(missing.plugins && missing.rooms);
+    Ok(())
+}

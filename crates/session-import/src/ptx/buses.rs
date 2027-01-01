@@ -488,7 +488,9 @@ fn lead(raw: &[u8], leads: &[Lead], buses: &[Bus]) -> Result<Vec<u8>> {
             return Err("a strip has an unknown layout".into());
         }
         let mut parts = vec![bytes(u16::try_from(lead.sends.len())?.to_le_bytes())];
-        for send in &lead.sends {
+        for (slot, send) in (0u16..).zip(&lead.sends) {
+            // Ahead of each is the number of its slot.
+            parts.push(bytes(slot.to_le_bytes()));
             let way = Way {
                 post: !send.pre_fader,
                 follows: follows(send),

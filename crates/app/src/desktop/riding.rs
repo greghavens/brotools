@@ -175,6 +175,10 @@ impl What {
     pub fn has_lane(self, track: &Track) -> bool {
         Self::lanes(track).contains(&self)
     }
+    /// The same control on a track that follows this one.
+    pub fn on(self, lead: &Track, track: &Track) -> Option<Self> {
+        self.playlist().on(lead, track).map(Self::from)
+    }
     /// Whether some lane of this track is of the same kind, for any of its sends.
     pub fn has_kind(self, track: &Track) -> bool {
         let same = |other: &Self| match (self, *other) {
