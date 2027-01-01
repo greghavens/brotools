@@ -75,9 +75,9 @@
 <p>Four buttons above the tracks set how clips move.</p>
 <figure class="shot"><img src="img/edit-modes-966.webp" srcset="img/edit-modes-966.webp 966w" sizes="(max-width: 860px) 92vw, 720px" width="966" height="166" alt="The Edit modes with Grid on, the zoom buttons and the edit tools with the Smart Tool on." loading="lazy"></figure>
 <ul>
-  <li><p><strong>Shuffle</strong> (<kbd>F1</kbd>) closes the gap after Cut or Delete, and moves what follows later when you paste, duplicate or repeat. Pasting into a selection replaces it, and what follows slides to fit. A clip that overlaps another cannot be deleted in this mode.</p></li>
+  <li><p><strong>Shuffle</strong> (<kbd>F1</kbd>) closes the gap after Cut or Delete, and moves what follows later when you paste, duplicate or repeat. A clip you drag goes to the nearest edge of another and makes room there. Pasting into a selection replaces it, and what follows slides to fit. A clip that overlaps another cannot be deleted in this mode.</p></li>
   <li><p><strong>Slip</strong> (<kbd>F2</kbd>) moves clips freely.</p></li>
-  <li><p><strong>Spot</strong> (<kbd>F3</kbd>) asks for the exact position of a clip you click.</p></li>
+  <li><p><strong>Spot</strong> (<kbd>F3</kbd>) asks for the exact position of a clip you click or drag.</p></li>
   <li><p><strong>Grid</strong> (<kbd>F4</kbd>) snaps to the value in the menu beside it, from quarters to thirty-seconds, eighth-note triplets or a number of samples. Hold <kbd>Shift</kbd> to move freely.</p></li>
 </ul>
 <p>Musical positions follow the tempo map. Sessions without one use 120 BPM. Markers stay where they are.</p>
@@ -132,12 +132,20 @@
 <figure class="shot"><img src="img/smart-tool-1780.webp" srcset="img/smart-tool-1000.webp 1000w, img/smart-tool-1780.webp 1780w" sizes="(max-width: 860px) 92vw, 720px" width="1780" height="940" alt="The Trim tool, the Selector and the Grabber are lit together as the Smart Tool, and a fade is being drawn over the start of a vocal clip." loading="lazy"></figure>
 <ul>
   <li><p><strong>Upper half.</strong> Click to place the cursor, or drag to select a range. Drag across tracks to include them, or along the ruler for all of them.</p></li>
-  <li><p><strong>Lower half.</strong> Drag to move the clip.</p></li>
+  <li><p><strong>Lower half.</strong> Drag to <a href="#move-clips">move the clip</a>, also to another track.</p></li>
   <li><p><strong>Either end.</strong> Drag to trim.</p></li>
   <li><p><strong>Upper corners.</strong> Drag to fade.</p></li>
 </ul>
 <p><strong>Zoom</strong>, <strong>Trim</strong>, <strong>Select</strong> and <strong>Grab</strong> (<kbd>F5</kbd> to <kbd>F8</kbd>) do one thing everywhere.</p>
 <p>Start, End and Length show the selected range. <kbd>Delete</kbd> clears it, <kbd>B</kbd> separates the clips at both ends, and Cut, Copy, Paste and Duplicate work on all its tracks. A pasted range replaces what it lands on. <strong>Loop selection</strong> plays it round and round.</p>
+<h2 id="move-clips">Move clips to other tracks</h2>
+<p>Drag a clip with the Grabber, or by its lower half with the Smart Tool, to where you want it. An outline shows where it will lie. Near the edge of the window the tracks scroll along.</p>
+<ul>
+  <li>Select a range over several clips and drag one of them to move all that lie wholly inside it. They stay as far apart as they are, in time and in tracks. Clip groups and linked sides stay together.</li>
+  <li>Hold <kbd>Alt</kbd> as you let go for a copy (<kbd>Option</kbd> on a Mac). Hold the <kbd>Windows</kbd> key (<kbd>Control</kbd> on a Mac) to change the track and not the time.</li>
+  <li>Press <kbd>Esc</kbd> to give up the drag.</li>
+</ul>
+<p>Mono clips go to mono tracks, stereo clips to stereo tracks and MIDI clips to tracks that show MIDI clips. If one of them does not fit, or its track is frozen, the outline turns red, nothing moves and the status line says why. To put a stereo clip on two mono tracks, drag it from the Clip List. The edit modes count as always. In Shuffle the clips have to be from one track. Automation goes along if <strong>Options &rsaquo; Automation Follows Edit</strong> is on.</p>
 <h2 id="toolbar">Toolbar</h2>
 <p>Ctrl-drag a group of controls to move it to another place in the toolbar (Command on a Mac). Press <kbd>Esc</kbd> while dragging to leave it where it was. The round button in the upper right corner, or a right-click between the controls, opens a menu that hides and shows the Zoom Controls, the Quantize Controls and the Transport. Modes, tools, counters and the grid are always there.</p>
 <figure class="shot"><img src="img/toolbar-menu-1420.webp" srcset="img/toolbar-menu-1000.webp 1000w, img/toolbar-menu-1420.webp 1420w" sizes="(max-width: 860px) 92vw, 720px" width="1420" height="780" alt="The menu of the toolbar with Zoom Controls, Quantize Controls and Transport ticked." loading="lazy"></figure>
@@ -148,7 +156,7 @@
 <p>To look at several folders at once, press Alt+I for another browser. Ctrl-double-click a folder to open it in a browser of its own.</p>
 <p>To search the folder and everything below it, choose a column and how it is to match, type what you look for and press Enter. Click <strong>+</strong> for another row, up to eight. <strong>Match All</strong> finds files that fit every row, <strong>Match Any</strong> those that fit at least one. A length is typed as <kbd>1:30</kbd>, a sample rate as <kbd>48</kbd> or <kbd>48000</kbd>, and a date as <kbd>2026-12</kbd>.</p>
 <p>Click the triangle beside a waveform to hear the file, and again to stop. <strong>Preview</strong> plays the selected file, and the fader beside it sets how loud. Right-click <strong>Preview</strong> to hear each file as soon as you select it, or to play files with the space bar while a browser is in front.</p>
-<p>Drag files onto a track, below the tracks for new ones, or onto the Clip List. They stay where they are on the disk, as with Import. Hold <kbd>Alt</kbd> as you let go to copy them into the <code>Audio Files</code> folder of the session, or choose <strong>Setup &gt; Preferences &gt; Processing &gt; Automatically Copy Files on Import</strong> to do so every time. The originals are never moved or changed. Their sample rate must be that of the session. Double-click a session to open it. If the open one has changes, Bro Tools asks first.</p>
+<p>Drag files onto a track, below the tracks for new ones, or onto the Clip List. They stay where they are on the disk, as with Import. Hold <kbd>Alt</kbd> as you let go to copy them into the <code>Audio Files</code> folder of the session, or choose <strong>Setup &gt; Preferences &gt; Processing &gt; Automatically Copy Files on Import</strong> to do so every time. The originals are never moved or changed. Files at another sample rate than the session get a <a href="#sample-rates">converted copy</a> there. Double-click a session to open it. If the open one has changes, Bro Tools asks first.</p>
 <p>These keys work while a browser is in front. On a Mac use Command for Ctrl and Option for Alt.</p>
 <ul>
   <li><kbd>&uarr;</kbd> and <kbd>&darr;</kbd> select a file, <kbd>Home</kbd> and <kbd>End</kbd> go to the first and last. <kbd>Ctrl</kbd>+<kbd>&darr;</kbd> opens the selected folder, <kbd>Alt</kbd>+<kbd>&darr;</kbd> in a new browser, and <kbd>Ctrl</kbd>+<kbd>&uarr;</kbd> goes up.</li>
@@ -157,6 +165,10 @@
   <li><kbd>Ctrl</kbd>+<kbd>&larr;</kbd> and <kbd>Ctrl</kbd>+<kbd>&rarr;</kbd> go from browser to browser.</li>
 </ul>
 <p>At any time, <kbd>Alt</kbd>+<kbd>O</kbd> opens a browser at the folder of the session, <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>J</kbd> puts all browsers away and <kbd>Alt</kbd>+<kbd>J</kbd> brings them back.</p>
+<h2 id="sample-rates">Audio at another sample rate</h2>
+<p>A 44.1 kHz file plays at the right speed and pitch in a 48 kHz session, and so does any other. Choose it with <strong>File → Import → Audio</strong>, drop it on the window or drag it in from the Workspace. Bro Tools converts it into a copy in the <code>Audio Files</code> folder of the session and leaves your file as it is. Save the session first, so that it has such a folder.</p>
+<p><strong>Import → Audio</strong> lists the files with their rates and ticks <strong>Convert</strong> for those that need it. Take a tick away to leave that file out. <strong>Conversion Quality</strong> goes from <strong>Low</strong>, the fastest, to <strong>Tweak Head</strong>, the slowest. For files that you drag in, choose it under <strong>Setup → Preferences → Processing</strong>. <strong>Better</strong> is set already. It changes nothing you can hear up to 20 kHz, and whatever does not belong to the sound stays more than 120 dB below it. <strong>Low</strong> and <strong>Good</strong> take some of the highest treble away.</p>
+<p>The copy lasts as long as the original, to the sample. Its time stamp, markers and loops stay at their times, so <strong>Import → Audio at Original Time</strong> puts it where it was recorded. It has 24 bits, or 32-bit float if the original has or if a peak would not fit otherwise. What plays goes on while it converts, and you can cancel at any time.</p>
 <h2 id="clip-list">Clip List</h2>
 <p>The Clip List on the right names every recording in the session. Whole files are in bold, and those that cannot be found are dimmed and slanted. A clip stays in the list when you delete it from its track. Parts of one recording that share a name show which part they are.</p>
 <p>Click a name to go to its first clip. Hold <kbd>Shift</kbd> to select everything up to another name, or Ctrl to add and take away single ones (Command on a Mac). Alt-click a name to hear the clip by itself while playback is stopped, and again to end that.</p>
@@ -469,8 +481,10 @@
       <a href="#video">Work to picture</a>
       <a href="#scrubber">Scrubber</a>
       <a href="#smart-tool">Smart Tool</a>
+      <a href="#move-clips">Move clips to other tracks</a>
       <a href="#toolbar">Toolbar</a>
       <a href="#workspace">Workspace</a>
+      <a href="#sample-rates">Other sample rates</a>
       <a href="#clip-list">Clip List</a>
       <a href="#timeline-selection">Timeline selection</a>
       <a href="#keyboard-focus">Keyboard Focus</a>

@@ -211,6 +211,8 @@ pub(super) struct Editing {
     pub steady: bool,
     /// The edit under way lets the session play on.
     pub carry: bool,
+    /// The clips that the mouse holds.
+    pub dragged: carry::Dragged,
     /// What comes next is no edit, but the session as it is in a file.
     pub replaces: bool,
     /// Something was copied, which the clipboard of the system has to show, or

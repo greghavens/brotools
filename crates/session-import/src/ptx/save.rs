@@ -5,7 +5,7 @@ use super::{
     Clock, Placed, Position,
     clips::{self, Changes, Heard, Unit, Written},
     desk::level,
-    document, lanes,
+    document, grouped, lanes,
     listed::List,
     looks, markers, marks,
     mixer::{Feed, Mixer, Strip},
@@ -17,7 +17,7 @@ use super::{
     tree::{Document, Node},
 };
 use brotools_engine::{
-    Clip, Pan, Result, Send, Session, Track, TrackProps,
+    Clip, Group, Pan, Result, Send, Session, Track, TrackProps,
     midi::{self, MidiTrack},
 };
 use std::{
@@ -412,6 +412,13 @@ pub(super) fn rewrite(
     }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
+    if let Ok(Some(mixer)) = &doc.mixer {
+        // One wish that cannot be written is named like any other edit, and a table that
+        // cannot be written at all is told.
+        if grouped::write(&mut tree, mixer, homes, now, &tracks).is_err() {
+            refused.push(GROUPS.into());
+        }
+    }
     let changes = Changes::between(lanes, before, &tracks, locked);
     let units = changes.units();
     let mut new = changes.recordings(&units, before);
@@ -697,6 +704,8 @@ impl std::fmt::Display for Lost {
         }
     }
 }
+/// All groups of the session.
+pub(super) const GROUPS: &str = "Groups";
 /// What a track has beside its sound, and whether two tracks agree in it. Every
 /// part has a name of its own, so that the user reads exactly what gets lost.
 /// The mark only lives while the program runs.
@@ -1116,8 +1125,28 @@ pub(super) fn unwritten(now: &Session, (reopened, list): (&Session, &List), was:
     if now.minimum_frames != reopened.minimum_frames {
         out.push("Session length".into());
     }
-    if now.grouping.uncolored() != reopened.grouping.uncolored() {
-        out.push("Groups".into());
+    let named = |s: &Session| {
+        let mut all = s.grouping.uncolored();
+        let rows = all.groups.iter_mut();
+        rows.for_each(|g| *g = Group::new(g.id, &g.name));
+        all
+    };
+    if named(now) != named(reopened) {
+        out.push(GROUPS.into());
+    }
+    // Nobody knows where the file has this, so a new group is without it too.
+    let odd = |g: &&Group| {
+        let there = reopened.group(g.id).filter(|_| g.id > 0);
+        let new = before.group(g.id).is_none();
+        there.is_some_and(|t| {
+            new || Group {
+                name: t.name.clone(),
+                ..(*g).clone()
+            } != t
+        })
+    };
+    if now.grouping.groups.iter().any(|g| odd(&g)) {
+        out.push("What groups are for and link, and whether they are on".into());
     }
     if now.grouping.coding != reopened.grouping.coding {
         out.push("Color coding of tracks and clips".into());

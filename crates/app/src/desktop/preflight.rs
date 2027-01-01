@@ -63,10 +63,10 @@ impl Studio {
             let errors = batch.files.iter().filter(|f| f.audio_error.is_some()).count();
             let timed = batch.files.iter().filter(|f| f.spot_frame.is_some()).count();
             ui.label(format!("Files   {}     ·     Header issues   {errors}     ·     Usable timestamps   {timed}", batch.files.len()));
-            if batch.rates.len() > 1 {
-                ui.colored_label(C::LIGHT_RED, "Mixed rates. Import each rate into a separate session.");
-            } else if let Some(hz) = rate && !batch.rates.contains(&hz) {
-                ui.colored_label(C::LIGHT_RED, format!("Session requires {hz} Hz media."));
+            if let Some(hz) = rate && batch.rates.iter().any(|r| *r != hz) {
+                ui.label(format!("Files at another rate are converted to {hz} Hz as they are imported."));
+            } else if batch.rates.len() > 1 {
+                ui.colored_label(C::LIGHT_RED, "Mixed rates. Open or create a session first, and they are converted to its rate.");
             }
             egui::ScrollArea::both().max_height(ctx.content_rect().height() * 0.45).show(ui, |ui| {
                 egui::Grid::new("wav headers").striped(true).show(ui, |ui| {
@@ -107,7 +107,7 @@ impl Studio {
         } else if let Some(spot) = placement {
             let files = batch.files.iter().map(|f| f.path.clone()).collect();
             self.preflight = None;
-            self.action(Action::Import(files, spot));
+            self.offer_files(files, spot);
         }
     }
 }

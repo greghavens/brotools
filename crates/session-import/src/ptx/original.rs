@@ -201,6 +201,12 @@ struct Note {
     /// And for the numbers of colors.
     #[serde(default)]
     colors: bool,
+    /// For groups of tracks.
+    #[serde(default)]
+    groups: bool,
+    /// And for the moves of a bypass.
+    #[serde(default)]
+    bypasses: bool,
     #[serde(default)]
     next: u64,
 }
@@ -618,6 +624,8 @@ impl Original {
             comments: !self.bare.comments,
             folders: !self.bare.folders,
             colors: !self.bare.colors,
+            groups: !self.bare.groups,
+            bypasses: !self.bare.bypasses,
             next: self.next,
         };
         publish(
@@ -658,6 +666,8 @@ impl Original {
                 comments: !about.comments,
                 folders: !about.folders,
                 colors: !about.colors,
+                groups: !about.groups,
+                bypasses: !about.bypasses,
             },
             next: about.next,
             ours: false,

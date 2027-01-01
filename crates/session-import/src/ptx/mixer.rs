@@ -2,6 +2,7 @@
 use super::{
     container::{Block, Container, Cursor},
     document::{Position, musical},
+    grouped,
     looks::{self, Look},
     order,
 };
@@ -12,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) type Id = [u8; 8];
 /// Marks an identifier.
 pub(super) const TAG: u32 = 0x2a;
+/// The control of a plug-in that bypasses it.
+pub(super) const BYPASS: &str = "MasterBypassID";
 const NO_PATH: u16 = u16::MAX;
 /// Lanes repeat across hundreds of plug-in controls, but stay far below this.
 const MAX_POINTS: usize = 4_000_000;
@@ -113,6 +116,10 @@ pub(super) struct Mixer {
     pub folders: Vec<order::Folder>,
     /// Otherwise the names of them and of what is in them, as far as there are some.
     pub unfolded: Vec<String>,
+    /// Groups of tracks. None if they cannot be read, or an earlier version did not.
+    pub groups: Option<Vec<grouped::Row>>,
+    /// The names of those that cannot be read, as far as there are some.
+    pub ungrouped: Option<Vec<String>>,
     /// The numbers that the session calls them by, for their identifiers.
     pub numbers: BTreeMap<Id, u32>,
 }
@@ -182,11 +189,15 @@ impl Mixer {
         };
         let folders = folders.unwrap_or_default();
         let numbers = numbers(folders.iter().map(|f| ids[f.0]).collect());
+        let groups = grouped::read(c, count).ok();
+        let ungrouped = groups.is_none().then(|| grouped::names(c));
         Ok(Some(Self {
             paths,
             strips,
             folders,
             unfolded,
+            groups,
+            ungrouped,
             numbers,
         }))
     }

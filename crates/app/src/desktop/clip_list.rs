@@ -125,6 +125,8 @@ pub(super) struct Held {
     pub files: bool,
     /// The session is to have copies of these.
     pub copies: bool,
+    /// Some of them are at another sample rate, and get converted copies.
+    pub converts: bool,
     /// How these files were as they were taken up.
     pub seen: Arc<[Noted]>,
     from: Revision,
@@ -144,6 +146,7 @@ impl Held {
             clips: self.clips.clone(),
             files: self.files,
             copies: false,
+            converts: self.converts,
             seen: self.seen.clone(),
             from: self.from,
             outline: None,
@@ -652,6 +655,7 @@ impl Studio {
             clips: clips.into_iter().map(with_width).collect::<Result<_>>()?,
             files: false,
             copies: false,
+            converts: false,
             seen: Default::default(),
             from: self.revision(),
             outline: None,
@@ -1359,7 +1363,7 @@ impl Studio {
         if !self.is_current(held) {
             return Err(CHANGED.into());
         }
-        if held.copies {
+        if held.copies || held.converts {
             return self.copy_files(held, None);
         }
         let clips = self.bound(held)?.clips;
@@ -1385,7 +1389,7 @@ impl Studio {
                 return Err(format!("the audio file of {} was changed", title(clip)).into());
             }
         }
-        if held.copies {
+        if held.copies || held.converts {
             return self.copy_files(held, Some((onto, at)));
         }
         self.lay_clips(&self.bound(held)?.clips, onto, at)

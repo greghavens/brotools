@@ -219,6 +219,66 @@ fn folders_keep_their_tracks() {
 }
 
 #[test]
+fn groups_come_in_and_go_back_with_their_names_and_tracks() {
+    let numbered = |name: &str, number: u32, tracks: &[u16]| {
+        let mut out = group(name, tracks);
+        let at = 14 + name.len();
+        out[at..at + 4].copy_from_slice(&number.to_le_bytes());
+        out
+    };
+    let mut blocks = tables(&[]);
+    *blocks.iter_mut().find(|b| b[7..9] == [0x2b, 0x20]).unwrap() = table(&[
+        numbered("<ALL>", u32::MAX, &[0, 1, 2, 3, 4, 5]),
+        numbered("Drums", 2, &[1, 2, 4]),
+        numbered("Keys", 5, &[3, 4]),
+    ]);
+    let (song, raw) = song(&blocks);
+    let (mut now, original) = song.open();
+    let all = |s: &Session| {
+        let groups = s.grouping.groups.iter();
+        let groups = groups.map(|g| {
+            let members = s.group_members(g.id);
+            let names = members.iter().map(|&t| s.tracks[t].name.clone());
+            (g.letter(), g.name.clone(), names.collect::<Vec<_>>())
+        });
+        groups.collect::<Vec<_>>()
+    };
+    let group = |letter: &str, name: &str, tracks: &[&str]| {
+        let tracks = tracks.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        (letter.to_owned(), name.to_owned(), tracks)
+    };
+    let drums = group("b", "Drums", &["Mono", "Wide", "Keys"]);
+    assert_eq!(all(&now), [drums, group("e", "Keys", &["Room", "Keys"])]);
+    let same = original.rewrite(&now).unwrap();
+    assert!(same.bytes == raw && same.missing.is_empty());
+
+    // One gets another name and another track, one goes, and one is new.
+    now.grouping.groups.remove(1);
+    now.grouping.groups[0].name = "Kit".into();
+    let mut new = brotools_engine::Group::new(3, "Low");
+    new.edit_on = false;
+    now.grouping.groups.push(new);
+    for t in &mut now.tracks {
+        t.props.groups = match t.name.as_str() {
+            "Hall" | "Mono" => [2].into(),
+            "Wide" => [2, 3].into(),
+            _ => BTreeSet::new(),
+        };
+    }
+    put(
+        &mut now,
+        &["Wide", "Hall", "Mono", "Room", "Keys", "Master Fader"],
+    );
+    let out = original.rewrite(&now).unwrap();
+    let unknown = "What groups are for and link, and whether they are on";
+    assert_eq!(out.missing, [unknown]);
+    assert!(indexed(&out.bytes) == out.bytes);
+    let (opened, _) = Song::new(&out.bytes).open();
+    let kit = group("b", "Kit", &["Wide", "Hall", "Mono"]);
+    assert_eq!(all(&opened), [kit, group("c", "Low", &["Wide"])]);
+}
+
+#[test]
 fn a_held_row_is_no_reason_if_a_folder_is_one() {
     // Hall holds Mono and Room, and stays in its row.
     let mut blocks = tables(&[folder(1, &[2, 3, 4]), folder(4, &[5])]);

@@ -558,7 +558,7 @@ impl Studio {
             Action::AudioSuite(_) => true,
             Action::Pick(..) => !in_editor(),
             // These name their clip or track, or are about none.
-            Action::Move(..) | Action::Edge(..) => false,
+            Action::Move(..) | Action::Carry(..) | Action::Edge(..) => false,
             Action::DuplicateTake(_) | Action::ChooseTake(_) => false,
             Action::Open(_) | Action::Import(..) | Action::Save(_) => false,
             Action::RecoveryCopy | Action::Bounce => false,

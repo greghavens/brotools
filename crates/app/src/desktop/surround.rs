@@ -167,6 +167,7 @@ impl Studio {
             format: Format::Interleaved,
             depth: Depth::Int24,
             stems: false,
+            rate: None,
         };
         self.render("ADM BWF", move |doc, path, pool, reserved, watch| {
             Ok(Committed {
