@@ -459,9 +459,10 @@ fn the_003_follows_its_printed_map() {
 
 #[test]
 fn every_mackie_and_hui_profile_drives_a_surface() {
-    // Avid S1, S3, Dock and Artist arrive here through Avid's own software.
-    let avid = |p: &&Profile| p.name.starts_with("Avid");
-    assert_eq!(built_in().iter().filter(avid).count(), 4);
+    // These four models use the EuControl bridge.
+    let eucontrol =
+        |p: &&Profile| matches!(p.name.as_str(), "Artist series" | "S1" | "S3" | "Dock");
+    assert_eq!(built_in().iter().filter(eucontrol).count(), 4);
     for p in built_in() {
         let (touch, fader): (&[u8], &[u8]) = match p.protocol {
             Protocol::MackieControl => (&[0x90, 0x68, 0x7f], &[0xe0, 0x7f, 0x7f]),
