@@ -1327,7 +1327,12 @@ impl Studio {
             length: ed.entry.length(Some(ed.grid)),
             velocity: ed.entry.velocity,
         };
-        let press = ui.interact(notes, ui.id().with("notes"), egui::Sense::click_and_drag());
+        let editable = notes.with_min_x(left.max(x(0)));
+        let press = ui.interact(
+            editable,
+            ui.id().with("notes"),
+            egui::Sense::click_and_drag(),
+        );
         pane.paint(&p, &ed.hand, &tint, &label);
         let mut audition = None;
         if ed.kit == Kit::Scrub {
@@ -1738,7 +1743,7 @@ impl Studio {
                 );
             }
         }
-        let field = area.with_min_x(left);
+        let field = area.with_min_x(left.max(x(0)));
         // Of the Timeline, which notes have for themselves while it is linked.
         let (span, now) = match &self.split {
             Some(split) => {
