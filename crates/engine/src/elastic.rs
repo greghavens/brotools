@@ -64,7 +64,11 @@ pub struct Warp {
     pub marks: Vec<WarpMark>,
     /// Editable anchors after a marker-only drag. Playback keeps using marks
     /// until an actual timing edit consumes the new positions.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "read_handles"
+    )]
     handles: Vec<WarpMark>,
     /// How much higher it sounds, in hundredths of a semitone.
     #[serde(default, skip_serializing_if = "is_unshifted")]
@@ -77,6 +81,17 @@ pub struct Warp {
     /// them have a say in where that is, also once a clip plays only one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cuts: Vec<Side>,
+}
+fn read_handles<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Vec<WarpMark>, D::Error> {
+    use serde::de::Error;
+    let handles = Vec::<WarpMark>::deserialize(input)?;
+    if handles.iter().any(|m| m.source > 1 << 40 || m.at > 1 << 40) {
+        return Err(D::Error::custom("warp marker beyond the recording"));
+    }
+    Map::of(&handles).check().map_err(D::Error::custom)?;
+    Ok(handles)
 }
 /// A file that is made while it plays.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
