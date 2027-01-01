@@ -135,41 +135,86 @@ type Entries = BTreeMap<String, Option<i128>>;
 /// So many lists can be in each other.
 const DEEP: usize = 64;
 
+const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+/// Whether this has nothing but these attributes, each at most once and in this order.
+fn has_only(mut own: &str, names: &[&str]) -> Option<()> {
+    for name in names {
+        let Some(rest) = own.trim_start_matches(SPACE).strip_prefix(name) else {
+            continue;
+        };
+        own.strip_prefix(SPACE)?;
+        let rest = rest.trim_start_matches(SPACE).strip_prefix('=')?;
+        let rest = rest.trim_start_matches(SPACE);
+        let mark = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, more) = rest[1..].split_once(mark)?;
+        if value.contains(['<', '&']) {
+            return None;
+        }
+        own = more;
+    }
+    own.trim_matches(SPACE).is_empty().then_some(())
+}
 struct Text<'a>(&'a str);
 impl<'a> Text<'a> {
-    /// The next one, and whether it is empty. Nothing but space and notes is ahead of it.
-    fn tag(&mut self) -> Option<(&'a str, bool)> {
+    /// Goes on behind space and notes.
+    fn skip(&mut self) -> Option<()> {
         loop {
-            let rest = self.0.trim_start().strip_prefix('<')?;
-            if let Some(note) = rest.strip_prefix("!--") {
-                self.0 = note.split_once("-->")?.1;
-                continue;
-            }
-            let (tag, more) = rest.split_once('>')?;
-            self.0 = more;
-            if tag.starts_with('?') || tag.starts_with("!DOCTYPE") && !tag.contains('[') {
-                continue;
-            }
-            let name = tag.trim_end_matches('/').split_whitespace().next()?;
-            return Some((name, tag.ends_with('/')));
+            self.0 = self.0.trim_start_matches(SPACE);
+            let Some(note) = self.0.strip_prefix("<!--") else {
+                return Some(());
+            };
+            self.0 = note.split_once("-->")?.1;
         }
+    }
+    /// All of the next one but space at its end, and whether it is empty. With anything else
+    /// in it, it is none that anybody knows.
+    fn tag(&mut self) -> Option<(&'a str, bool)> {
+        self.skip()?;
+        let (tag, more) = self.0.strip_prefix('<')?.split_once('>')?;
+        self.0 = more;
+        let own = tag.strip_suffix('/');
+        Some((own.unwrap_or(tag).trim_end_matches(SPACE), own.is_some()))
     }
     fn entries(mut self) -> Option<Entries> {
         self.0 = self.0.trim_start_matches('\u{feff}');
-        if self.tag()? != ("plist", false) {
-            return None;
+        if let Some(own) = self.0.strip_prefix("<?xml") {
+            let (own, more) = own.split_once("?>")?;
+            has_only(own, &["version", "encoding", "standalone"])?;
+            self.0 = more;
         }
+        self.skip()?;
+        if let Some(own) = self.0.strip_prefix("<!DOCTYPE") {
+            let (own, more) = own.split_once('>')?;
+            self.0 = more;
+            let parts = own.split('"').collect::<Vec<_>>();
+            let words = parts[0].split_whitespace().collect::<Vec<_>>();
+            let known = match parts.len() {
+                3 => words == ["plist", "SYSTEM"],
+                5 => words == ["plist", "PUBLIC"],
+                _ => false,
+            };
+            let blank = |p: &&str| p.trim_matches(SPACE).is_empty();
+            if !known || !parts.iter().skip(2).step_by(2).all(blank) {
+                return None;
+            }
+        }
+        let (tag, false) = self.tag()? else {
+            return None;
+        };
+        has_only(tag.strip_prefix("plist")?, &["version"])?;
         let all = match self.tag()? {
             ("dict", false) => self.dict(0)?,
             _ => return None,
         };
-        (self.tag()? == ("/plist", false) && self.0.trim().is_empty()).then_some(all)
+        let ends = self.tag()? == ("/plist", false);
+        self.skip()?;
+        (ends && self.0.is_empty()).then_some(all)
     }
     fn dict(&mut self, deep: usize) -> Option<Entries> {
         let mut all = Entries::new();
         loop {
             let key = match self.tag()? {
-                ("/dict", _) => return Some(all),
+                ("/dict", false) => return Some(all),
                 ("key", false) => self.words("key")?,
                 _ => return None,
             };
@@ -180,8 +225,8 @@ impl<'a> Text<'a> {
         }
     }
     fn words(&mut self, name: &str) -> Option<String> {
-        let (own, more) = self.0.split_once(&format!("</{name}>"))?;
-        self.0 = more;
+        let (own, more) = self.0.split_once(&format!("</{name}"))?;
+        self.0 = more.trim_start_matches(SPACE).strip_prefix('>')?;
         words(own)
     }
     fn value(&mut self, (name, empty): (&str, bool), deep: usize) -> Option<Option<i128>> {
@@ -194,7 +239,7 @@ impl<'a> Text<'a> {
             ("dict", _) => return self.dict(deep + 1).map(|_| None),
             ("array", _) => loop {
                 match self.tag()? {
-                    ("/array", _) => return Some(None),
+                    ("/array", false) => return Some(None),
                     tag => self.value(tag, deep + 1)?,
                 };
             },
