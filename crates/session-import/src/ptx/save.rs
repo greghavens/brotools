@@ -413,8 +413,11 @@ pub(super) fn rewrite(
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
     if let Ok(Some(mixer)) = &doc.mixer {
-        // Whatever cannot be written is named like any other edit.
-        _ = grouped::write(&mut tree, mixer, homes, now, &tracks);
+        // One wish that cannot be written is named like any other edit, and a table that
+        // cannot be written at all is told.
+        if grouped::write(&mut tree, mixer, homes, now, &tracks).is_err() {
+            refused.push(GROUPS.into());
+        }
     }
     let changes = Changes::between(lanes, before, &tracks, locked);
     let units = changes.units();
@@ -701,6 +704,8 @@ impl std::fmt::Display for Lost {
         }
     }
 }
+/// All groups of the session.
+pub(super) const GROUPS: &str = "Groups";
 /// What a track has beside its sound, and whether two tracks agree in it. Every
 /// part has a name of its own, so that the user reads exactly what gets lost.
 /// The mark only lives while the program runs.
@@ -1121,7 +1126,7 @@ pub(super) fn unwritten(now: &Session, (reopened, list): (&Session, &List), was:
         all
     };
     if named(now) != named(reopened) {
-        out.push("Groups".into());
+        out.push(GROUPS.into());
     }
     // Nobody knows where the file has this, so a new group is without it too.
     let odd = |g: &&Group| {
