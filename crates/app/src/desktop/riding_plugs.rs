@@ -152,6 +152,60 @@ impl What {
             _ => None,
         }
     }
+    /// A lane belongs to the control, wherever the window shows it.
+    pub(in crate::desktop) fn suspended(self, track: &Track) -> bool {
+        if let Some((room, axis)) = self.room(track) {
+            return room.suspended.contains(&axis);
+        }
+        if let Some((insert, p)) = self.plug(track) {
+            return !insert.suspended.is_empty() && insert.suspended.contains(&p.id());
+        }
+        let mut state = match self.slot() {
+            Some(slot) => match track.routing.sends.get(slot) {
+                Some(send) => send.suspended,
+                None => return false,
+            },
+            None => track.suspended(),
+        };
+        self.flag(&mut state).is_some_and(|flag| *flag)
+    }
+    fn flag(self, state: &mut brotools_engine::Suspended) -> Option<&mut bool> {
+        match self {
+            Self::Volume | Self::Send(_) => Some(&mut state.volume),
+            Self::Mute | Self::SendMute(_) => Some(&mut state.mute),
+            Self::Pan(PanSide::Left) | Self::SendPan(_, PanSide::Left) => Some(&mut state.left),
+            Self::Pan(PanSide::Right) | Self::SendPan(_, PanSide::Right) => Some(&mut state.right),
+            _ => None,
+        }
+    }
+    pub(in crate::desktop) fn set_suspended(self, track: &mut Track, on: bool) {
+        if let Some((room, axis)) = self.room_mut(track) {
+            if on {
+                room.suspended.insert(axis);
+            } else {
+                room.suspended.remove(&axis);
+            }
+        } else if let Self::Plugin(slot, _) = self {
+            let Some((_, p)) = self.plug(track) else {
+                return;
+            };
+            let id = p.id();
+            let paused = &mut track.inserts[usize::from(slot)].suspended;
+            if on {
+                paused.insert(id);
+            } else {
+                paused.remove(&id);
+            }
+        } else {
+            let state = match self.slot() {
+                None => &mut track.props.automation.suspended,
+                Some(slot) => &mut track.routing.sends[slot].suspended,
+            };
+            if let Some(flag) = self.flag(state) {
+                *flag = on;
+            }
+        }
+    }
     /// The same control after an edit of the session, on the track `i` until then.
     pub(in crate::desktop) fn moved(
         self,
@@ -402,7 +456,18 @@ impl Riding {
         let held = |h: &Hold| h.what.is_plugin();
         let differs = |(track, made): (&Track, &Vec<Paths>)| {
             let mut pairs = track.inserts.iter().zip(made);
-            pairs.any(|(i, m)| i.is_ridden() && i.moves != *m)
+            pairs.any(|(insert, known)| {
+                if insert.suspended.is_empty() {
+                    return insert.is_ridden() && insert.moves != *known;
+                }
+                // The player has empty paths for suspended controls. Compare
+                // the paths it actually reads without cloning the plug-in.
+                insert.moves.iter().any(|(id, points)| {
+                    !points.is_empty()
+                        && !insert.suspended.contains(id)
+                        && known.get(id) != Some(points)
+                })
+            })
         };
         self.holds.iter().any(held) || doc.tracks.iter().zip(&self.made).any(differs)
     }
@@ -429,7 +494,7 @@ impl Riding {
                 .is_some_and(|m| *m == line.points);
             let spot = match self.open(i, what).map(|h| h.level) {
                 Some(At::Spot(spot)) => spot,
-                _ if known || track.is_automation_off() => continue,
+                _ if known || track.is_automation_off() || what.suspended(track) => continue,
                 _ => line.at(at),
             };
             out.inserts[slot] = own;
@@ -501,7 +566,10 @@ impl Studio {
                 let id = place.to_string();
                 match on {
                     true => _ = insert.moves.entry(id).or_default(),
-                    false => _ = insert.moves.remove(&id),
+                    false => {
+                        insert.suspended.remove(&id);
+                        insert.moves.remove(&id);
+                    }
                 }
                 continue;
             }
@@ -509,10 +577,14 @@ impl Studio {
                 continue;
             };
             let id = p.id();
-            let moves = &mut track.inserts[usize::from(slot)].moves;
+            let insert = &mut track.inserts[usize::from(slot)];
+            let moves = &mut insert.moves;
             match on {
                 true => _ = moves.entry(id).or_default(),
-                false => _ = moves.remove(&id),
+                false => {
+                    insert.suspended.remove(&id);
+                    moves.remove(&id);
+                }
             }
         }
         if self.put_curves(next)? {

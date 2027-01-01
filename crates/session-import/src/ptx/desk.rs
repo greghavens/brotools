@@ -720,6 +720,7 @@ impl<'a> Desk<'a> {
                     let along = feed.follows && feed.post && carried && target.fit == Fit::Same;
                     let own_path = !along && target.fit == Fit::Same;
                     track.routing.sends.push(Send {
+                        suspended: Default::default(),
                         surround: None,
                         mute_points: mute_points.clone(),
                         mark: Default::default(),

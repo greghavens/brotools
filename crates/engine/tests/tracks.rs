@@ -1189,6 +1189,7 @@ fn commands_refuse_what_a_session_cannot_hold() -> Result<()> {
 
     for track in &mut b.doc.tracks[..2] {
         track.inserts.push(brotools_engine::plugins::Insert {
+            suspended: Default::default(),
             plugin: "strip".into(),
             bypass: false,
             params: Default::default(),
@@ -1350,6 +1351,7 @@ fn copies_keep_the_sound_files_of_their_plug_ins() -> Result<()> {
     b.doc.tracks[0]
         .inserts
         .push(brotools_engine::plugins::Insert {
+            suspended: Default::default(),
             plugin: plugin.id.into(),
             bypass: false,
             params: Default::default(),
@@ -1386,6 +1388,7 @@ fn copies_keep_the_sound_files_of_their_plug_ins() -> Result<()> {
 }
 fn insert(plugin: &str) -> brotools_engine::plugins::Insert {
     brotools_engine::plugins::Insert {
+        suspended: Default::default(),
         plugin: plugin.into(),
         bypass: false,
         params: Default::default(),

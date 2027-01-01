@@ -196,10 +196,6 @@ pub(super) fn put_back(control: Control, from: &Send, to: &mut Send) -> bool {
     }
     true
 }
-/// The pan of a send moves by itself. While automation is off it rests.
-pub(super) fn is_panned(send: &Send) -> bool {
-    send.still.is_none() && !send.pan_points.is_empty()
-}
 /// The same for a send.
 pub(super) fn set_send(doc: &mut Session, i: usize, n: usize, next: Send) -> Result<()> {
     let slot = u8::try_from(n)?;

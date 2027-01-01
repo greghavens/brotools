@@ -65,10 +65,12 @@ impl Control {
     fn is_led(self, track: &Track) -> bool {
         match self {
             Self::Volume | Self::SendLevel(_) => false,
-            Self::Left | Self::Right => track.is_panned(),
+            Self::Left => track.moving_sides()[0],
+            Self::Right => track.moving_sides()[1],
             Self::SendLeft(n) | Self::SendRight(n) => {
                 let send = track.routing.sends.get(usize::from(n));
-                send.is_some_and(|s| s.still.is_none() && !s.pan_points.is_empty())
+                let side = usize::from(self == Self::SendRight(n));
+                send.is_some_and(|s| s.moving_sides()[side])
             }
         }
     }

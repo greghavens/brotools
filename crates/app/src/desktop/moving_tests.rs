@@ -47,6 +47,28 @@ fn a_plug_in_goes_off_and_on_with_the_automation_of_its_track() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_suspended_plug_in_control_needs_no_updates_from_the_window() -> Result<()> {
+    let mut room = Room::new()?;
+    let trim = trim(&[(0, -20.)]);
+    room.studio.doc.as_mut().unwrap().tracks[0].inserts = vec![trim.clone()];
+    room.play()?;
+    let low = level(&mut room, 0);
+    let toggle = |room: &mut Room| {
+        room.studio.answer(
+            0,
+            tracks::Ask::Suspend(What::Plugin(0, 0), egui::Modifiers::COMMAND),
+        )
+    };
+    toggle(&mut room);
+    near(level(&mut room, 0), low * 10.);
+    let doc = room.studio.doc.as_ref().unwrap();
+    assert_eq!(doc.tracks[0].inserts[0].moves, trim.moves);
+    assert!(!room.studio.riding.leads(doc));
+    toggle(&mut room);
+    near(level(&mut room, 0), low);
+    Ok(())
+}
+#[test]
 fn an_input_goes_through_plug_ins_as_they_are_at_the_cursor() -> Result<()> {
     let mut room = Room::new()?;
     let half = -20. * 2f32.log10();

@@ -649,6 +649,7 @@ impl Studio {
                 }
             }
             Ask::View(what) => self.choose_track_view(i, what),
+            Ask::Suspend(what, keys) => self.do_lanes(i, auto_lanes::Do::Suspend(what, keys)),
             Ask::PlugAutomation => {
                 if let Err(e) = self.ask_automation(i) {
                     self.status = format!("Error · {e}");
