@@ -1,4 +1,4 @@
-//! A Bro Tools session as a new Pro Tools session. The writer needs a document to put
+//! A Bro Tools session as a new PTX session. The writer needs a document to put
 //! its edits into. That is a generated one with a mono and a stereo audio track and
 //! nothing else of note, whose tracks go again.
 use super::{
@@ -321,7 +321,7 @@ fn collect(
 }
 
 /// Write the session into a hidden folder next to `to`, which must not exist. All that a
-/// Pro Tools session of ours cannot hold is named.
+/// PTX session of ours cannot hold is named.
 pub fn export(
     session: &Session,
     (project, pool): (&Path, &MediaPool),
