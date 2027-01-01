@@ -4,7 +4,7 @@ use regex::{Captures, Regex, escape};
 use std::collections::BTreeSet;
 
 /// Text of the names to replace. With `clear` nothing of the old name stays.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Replace {
     pub on: bool,
     pub find: String,
@@ -14,7 +14,7 @@ pub struct Replace {
 }
 /// Characters to take off, or with `range` the ones to keep, from the first
 /// to the last, where 1 is the character at the counted end.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Shorten {
     pub on: bool,
     pub start: usize,
@@ -38,7 +38,7 @@ impl Default for Shorten {
     }
 }
 /// Text to add. `at` is the character that the inserted text comes behind.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Extend {
     pub on: bool,
     pub prefix: Option<String>,
@@ -46,14 +46,14 @@ pub struct Extend {
     pub at: usize,
     pub suffix: Option<String>,
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Spot {
     Beginning,
     #[default]
     End,
     Index,
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Numbers {
     pub on: bool,
     pub spot: Spot,
@@ -80,7 +80,7 @@ impl Default for Numbers {
     }
 }
 /// The steps of a batch rename, in the order they are applied.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct BatchRename {
     pub replace: Replace,
     pub shorten: Shorten,
