@@ -583,10 +583,7 @@ impl Studio {
             && !self.paused
             && !self.aside
             && self.tape.live.is_none()
-            && self
-                .playback
-                .as_ref()
-                .is_some_and(|p| p.latency == 0 && p.clock().is_none())
+            && self.playback.as_ref().is_some_and(|p| p.clock().is_none())
             && self.doc.as_ref().is_some_and(Self::native_chain);
         self.editing.carry = self.rack.editing_chain || matches!(change, Change::Steps(..));
         let before = self.reshape(track, change);
@@ -2019,6 +2016,22 @@ mod tests {
         assert!(Studio::native_chain(doc));
         doc.tracks[0].inserts[0].hardware = Some("Desk".into());
         assert!(!Studio::native_chain(doc));
+        Ok(())
+    }
+    #[test]
+    fn lookahead_inserts_keep_the_audible_place_when_added_and_removed() -> Result<()> {
+        use super::super::hear::tests::Room;
+        let mut room = Room::new()?;
+        room.play()?;
+        room.step(8);
+        let heard = |room: &Room| room.studio.playback.as_ref().unwrap().ctrl.reached();
+        let start = heard(&room);
+        room.studio.change_chain(0, Change::Add("limiter"))?;
+        let block = room.step(8).len() as u64 / 2;
+        assert!(heard(&room) > start + 8 * block);
+        room.studio.change_chain(0, Change::Remove(0))?;
+        room.step(8);
+        assert_eq!(heard(&room), start + 16 * block);
         Ok(())
     }
     #[test]

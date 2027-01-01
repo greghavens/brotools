@@ -1410,6 +1410,143 @@ fn each_output_plays_on_its_own_channels() -> Result<()> {
     }
     Ok(())
 }
+fn delayed_player(desk: &Desk, inserts: usize, repeat: bool) -> Result<Player> {
+    let path = desk.dir.path().join("Backing.brotools");
+    let mut doc = Session::stems(&path, &[desk.dir.path().join("Backing.wav")])?;
+    let mut quiet = listen(Inputs::Mono(0), 1.).1;
+    quiet.name = "Quiet".into();
+    let mut gate = brotools_engine::plugins::Insert::new("gate");
+    gate.params
+        .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+    quiet.inserts = vec![gate; inserts];
+    doc.tracks.push(quiet);
+    let mut p = doc.prepare(&path)?;
+    assert_eq!(p.latency(), 96 * inserts);
+    if repeat {
+        p.set_loop(Some(0..773))?;
+    }
+    Ok(p)
+}
+#[test]
+fn compensated_insert_changes_do_not_repeat_or_skip_audio() -> Result<()> {
+    for (before, after, block, repeat) in [
+        (0, 1, 64, false),
+        (1, 0, 127, false),
+        (2, 1, 32, true),
+        (1, 3, 127, true),
+        (1, 1, 255, false),
+    ] {
+        let mut desk = Desk::new(2, 0, block, &[])?;
+        drop(backing(desk.dir.path(), 48_000, 48_000)?);
+        let mut reference = delayed_player(&desk, 0, repeat)?;
+        reference.play();
+        let mut target = vec![[0.; 2]; 12_000];
+        reference.render(&mut target);
+        let old = delayed_player(&desk, before, repeat)?;
+        let new = delayed_player(&desk, after, repeat)?;
+        let mut prior = desk.out.play(old, None)?;
+        let elapsed = desk.steps(18).len() / 2;
+        let next = desk.out.following(new, &mut prior, true)?;
+        let actual = desk.steps(16);
+        let start = elapsed - before * 96;
+        for (n, frame) in actual.chunks_exact(2).enumerate() {
+            let wanted = target[start + n];
+            assert!(
+                frame.iter().zip(wanted).all(|(x, y)| (x - y).abs() < 1e-5),
+                "{before}->{after} ({block}) at {n}: {frame:?} expected {wanted:?}"
+            );
+        }
+        let at = start + actual.len() / 2 + after * 96;
+        let pass = next.ctrl.moment().unwrap();
+        assert_eq!(pass.at, if repeat { at as u64 % 773 } else { at as u64 });
+        assert_eq!(pass.turns, if repeat { at as u64 / 773 } else { 0 });
+    }
+    Ok(())
+}
+#[test]
+fn compensated_insert_warmup_feeds_live_buses_once_and_stops_both_players() -> Result<()> {
+    for stop in [true, false] {
+        let (mut desk, mut doc) = bused()?;
+        desk.rig.late[1] = 0;
+        let path = desk.dir.path().join("Live.brotools");
+        doc.tracks[0].mute = true;
+        desk.constant = Some(0.5);
+        desk.steps(24);
+        let mut pool = MediaPool::default();
+        let mut prior = desk.out.play(doc.metered(&path, &mut pool)?, None)?;
+        desk.steps(12);
+        let mut gate = brotools_engine::plugins::Insert::new("gate");
+        gate.params
+            .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+        doc.tracks[1].inserts = vec![gate; 3];
+        let player = doc.metered(&path, &mut pool)?;
+        assert_eq!(player.latency(), 288);
+        let next = desk.out.following(player, &mut prior, true)?;
+        let mut heard = desk.steps(2);
+        assert!(!next.ctrl.begun.load(Acquire));
+        if stop {
+            next.ctrl.end();
+        }
+        heard.extend(desk.steps(16));
+        for (n, x) in heard.into_iter().enumerate() {
+            assert!((x - 0.5).abs() < 1e-4, "{stop} {n}: {x}");
+        }
+        assert!(prior.ctrl.done.load(Acquire));
+        assert_eq!(next.ctrl.done.load(Acquire), stop);
+    }
+    Ok(())
+}
+#[test]
+fn compensated_insert_warmup_keeps_alignment_when_resumed() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 32, &[])?;
+    drop(backing(desk.dir.path(), 48_000, 48_000)?);
+    let mut prior = desk.out.play(delayed_player(&desk, 0, false)?, None)?;
+    desk.steps(10);
+    let next = desk
+        .out
+        .following(delayed_player(&desk, 3, false)?, &mut prior, true)?;
+    desk.steps(2);
+    next.ctrl.command.store(PAUSE, SeqCst);
+    desk.steps(5);
+    assert_eq!(next.ctrl.reached(), 12 * 32);
+    next.ctrl.command.store(PLAY, SeqCst);
+    desk.steps(24);
+    assert!(next.ctrl.begun.load(Acquire));
+    assert_eq!(next.ctrl.reached(), 36 * 32 + 288);
+    Ok(())
+}
+#[test]
+fn compensated_insert_warmup_tracks_pause_seek_and_replacement() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 32, &[])?;
+    drop(backing(desk.dir.path(), 48_000, 48_000)?);
+    let old = delayed_player(&desk, 0, false)?;
+    let mut prior = desk.out.play(old, None)?;
+    desk.steps(12);
+    let mut next = desk
+        .out
+        .following(delayed_player(&desk, 3, false)?, &mut prior, true)?;
+    desk.steps(2);
+    let at = next.ctrl.reached();
+    assert_eq!(at, prior.ctrl.reached());
+    assert!(!next.ctrl.begun.load(Acquire));
+    next.ctrl.command.store(PAUSE, SeqCst);
+    desk.steps(3);
+    assert_eq!(next.ctrl.reached(), at);
+    next.ctrl.seek(2300);
+    desk.step();
+    assert_eq!(prior.ctrl.reached(), 2300);
+    assert_eq!(next.ctrl.pending_seek(), Ok(None));
+    next.ctrl.command.store(PLAY, SeqCst);
+    desk.steps(10);
+    let last = desk
+        .out
+        .following(delayed_player(&desk, 1, false)?, &mut next, true)?;
+    desk.steps(15);
+    assert!(last.ctrl.begun.load(Acquire));
+    assert_eq!(last.ctrl.reached(), 2300 + 25 * 32 + 96);
+    assert!(next.ctrl.done.load(Acquire));
+    Ok(())
+}
 #[test]
 fn insert_changes_fade_both_running_programs_on_every_output() -> Result<()> {
     for block in [32, 64, 480] {

@@ -404,6 +404,15 @@ pub struct Stage {
 impl Stage {
     /// Between two blocks. What is new is taken in, but does not start yet.
     fn turn(&mut self) {
+        // If the session ends before the overlap is possible, the waiting
+        // replacement must not start a new pass after the last tail.
+        if self.now.as_ref().is_some_and(|p| p.ctrl.done.load(Relaxed))
+            && let Some(p) = self.coming.take_if(|p| p.priming)
+        {
+            p.ctrl.done.store(true, Release);
+            self.programs.give_back(p);
+            self.held[0] = 0;
+        }
         for place in [&mut self.now, &mut self.leaving] {
             let done = |p: &mut Box<Renderer>| p.ctrl.done.load(Relaxed);
             if let Some(old) = place.take_if(done) {
@@ -459,10 +468,11 @@ impl Stage {
     /// Whether what plays goes on for now, as plug-ins of the next player cannot be heard
     /// yet. Not for ever, and not once anybody wants something of that one.
     fn holds(&mut self) -> bool {
+        let coded = self.coded();
         let plays = self.now.as_ref().is_some_and(|p| !p.retiring);
         let Some(new) = self
             .coming
-            .as_ref()
+            .as_mut()
             .filter(|p| plays && p.follows.is_some())
         else {
             return false;
@@ -470,6 +480,25 @@ impl Stage {
         let ctrl = &new.ctrl;
         let asked = ctrl.command.load(Relaxed) != 0 || ctrl.pending_seek() != Ok(None);
         let ends = ctrl.retire.load(Relaxed) || ctrl.halt.load(Relaxed);
+        if new.edit
+            && !ends
+            && new.coded <= coded
+            && let Some(old) = self.now.as_ref()
+            && old.clock.is_none()
+            && !old.aside
+            && new
+                .follows
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &old.ctrl))
+            && (old.player.latency() != 0 || new.player.latency() != 0)
+        {
+            new.priming = true;
+            ctrl.heartbeat.fetch_add(1, Relaxed);
+            self.held[0] = self.held[0].saturating_add(self.block.max(1));
+            return true;
+        }
+        new.priming = false;
+        new.warm = None;
         let aligning = new.edit
             && self.now.as_ref().is_some_and(|old| {
                 old.playing
@@ -498,28 +527,51 @@ impl Stage {
         self.held[1] += self.block;
         self.held[1] < PATIENCE * u64::from(new.strips.sample_rate())
     }
+    fn install(&mut self, new: Box<Renderer>) {
+        self.held[0] = 0;
+        if let Some(longer) = self.longer.take_if(|c| c.0 <= new.coded)
+            && let Some(old) = self.coder.replace(longer)
+        {
+            self.codes.give_back(old);
+        }
+        if let Some(old) = self.leaving.take() {
+            old.ctrl.done.store(true, Relaxed);
+            self.programs.give_back(old);
+        }
+        self.leaving = self.now.replace(new);
+        if let (Some(new), Some(old)) = (&mut self.now, &mut self.leaving) {
+            new.take_over(old);
+            old.ctrl.retire.store(true, Relaxed);
+        }
+    }
+    /// The window controls the incoming player. Until it is audible the
+    /// outgoing player executes those commands and supplies the clock.
+    fn relay(&mut self, seen: Option<u64>) {
+        if let Some(new) = self.coming.as_mut().filter(|p| p.priming)
+            && let Some(old) = self.now.as_mut()
+            && old.ctrl.pending_seek() == Ok(None)
+            && old.ctrl.command.load(Relaxed) == 0
+        {
+            let (command, seek) = new
+                .ctrl
+                .collect_if(|_| (), || seen.is_some_and(|s| self.line.settled(s)));
+            if seek.is_some() || !matches!(command, 0 | PLAY | PAUSE) {
+                new.warm = None;
+            }
+            if seek.is_some() || command != 0 {
+                old.forwarded = Some([command, seek.map_or(0, |s| s.1 + 1)]);
+                new.applied = seek.map(|s| s.0);
+            }
+        }
+    }
     /// Changes over to what is new.
     fn start(&mut self) {
         let coded = self.coded();
         if !self.holds()
             && let Some(mut new) = self.coming.take_if(|p| p.coded <= coded)
         {
-            self.held[0] = 0;
-            if let Some(longer) = self.longer.take_if(|c| c.0 <= new.coded)
-                && let Some(old) = self.coder.replace(longer)
-            {
-                self.codes.give_back(old);
-            }
             new.catch_up();
-            if let Some(old) = self.leaving.take() {
-                old.ctrl.done.store(true, Relaxed);
-                self.programs.give_back(old);
-            }
-            self.leaving = self.now.replace(new);
-            if let (Some(new), Some(old)) = (&mut self.now, &mut self.leaving) {
-                new.take_over(old);
-                old.ctrl.retire.store(true, Relaxed);
-            }
+            self.install(new);
         }
         if !self.holds_voice()
             && let Some(mut new) = self.fresh.take_if(|v| v.coded <= coded)
@@ -668,6 +720,7 @@ impl Stage {
             meddle();
         }
         let count = out.len() / self.channels;
+        self.relay(seen);
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             let line = &self.line;
             let settled = || seen.is_some_and(|s| line.settled(s));
@@ -700,12 +753,39 @@ impl Stage {
         }
         let late = time.playback.duration_since(time.callback);
         self.gear.block(now, late, count, self.heard.as_ref());
-        let gear = &self.gear.gear;
+        let mut warming = match (&mut self.coming, &self.now) {
+            (Some(new), Some(old)) if new.priming => new.prime(old),
+            _ => false,
+        };
         let mut peak = [0f32; 2];
-        let [mix, other, live, buses, one, two] = &mut *self.scratch;
         let mut rest = out;
         while !rest.is_empty() {
-            let run = self.now.as_ref().map_or(CHUNK, |p| p.run().min(CHUNK));
+            let left = rest.len() / self.channels;
+            if warming
+                && self.coming.as_ref().is_some_and(|p| p.warm == Some(0))
+                && seen.is_some()
+                && let Some(old) = self.now.as_ref()
+                && old.transition.finished()
+                && let Some(mut new) = self.coming.take()
+            {
+                new.enter(old);
+                let elapsed = Duration::from_secs_f64(
+                    (count - left) as f64 / f64::from(new.player.sample_rate()),
+                );
+                // Commands arriving during this callback wait for the next block.
+                new.begin_if(left, time, now + elapsed, || false, None);
+                self.install(new);
+                warming = false;
+            }
+            let gear = &self.gear.gear;
+            let [mix, other, live, buses, one, two] = &mut *self.scratch;
+            let mut run = self.now.as_ref().map_or(CHUNK, |p| p.run().min(CHUNK));
+            if warming
+                && let Some(n) = self.coming.as_ref().and_then(|p| p.warm)
+                && n > 0
+            {
+                run = run.min(n);
+            }
             let size = rest.len().min(run * self.channels);
             let (chunk, others) = rest.split_at_mut(size);
             rest = others;
@@ -780,6 +860,9 @@ impl Stage {
                 [Some(a), None] | [None, Some(a)] => &[a],
                 _ => &[],
             };
+            if warming && let Some(new) = &mut self.coming {
+                new.warm_up(&mut other[..count], feeds);
+            }
             // Voice mixing has finished with both scratch buffers.
             let mut routes = [None; 2];
             match &mut self.now {
@@ -887,6 +970,12 @@ impl Stage {
         }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
+        }
+        if let Some(new) = self.coming.as_mut().filter(|p| p.priming)
+            && let Some(old) = &self.now
+        {
+            new.ctrl
+                .publish_position(old.ctrl.reached(), new.applied.take());
         }
         for (shared, peak) in self.line.peak.iter().zip(peak) {
             shared.fetch_max(peak.to_bits(), Relaxed);
@@ -1125,7 +1214,6 @@ impl Out {
         };
         let playback = Playback {
             ctrl: Arc::new(ctrl),
-            latency: player.latency(),
             mixer: player.mixer(),
             inserts: player.controls(),
             line: self.line.clone(),
@@ -1275,7 +1363,6 @@ fn stream<T: SizedSample + FromSample<f32>>(
 
 /// One player on an open output. It fades out when this is dropped.
 pub struct Playback {
-    pub latency: usize,
     pub ctrl: Arc<Control>,
     pub mixer: Mixer,
     pub inserts: brotools_engine::plugins::Controls,
