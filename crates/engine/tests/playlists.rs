@@ -428,8 +428,75 @@ fn deleting_a_playlist_leaves_what_others_use() -> Result<()> {
     Ok(())
 }
 
+fn matching_alternates() -> Result<()> {
+    use brotools_engine::{MatchCriteria, MatchTime};
+    let mut b = bench()?;
+    let doc = &mut b.doc;
+    doc.tracks[0].name = "Gtr.L".into();
+    let guide = &mut doc.tracks[0].clips[0];
+    guide.props.name = Some("Gtr.L_01".into());
+    guide.props.rating = Some(4);
+    guide.muted = true;
+    guide.props.layer = 2;
+    doc.duplicate_take(0)?;
+    let take = at(doc, "Gtr.L · Take 1");
+    let mut alt = clip("S.wav", 0, 20, 600);
+    alt.props.name = Some("Gtr.L_02-01".into());
+    alt.props.rating = Some(4);
+    doc.tracks[take].clips = vec![alt.clone()];
+    let mut listed = alt.clone();
+    listed.props.name = Some("Gtr.L_03".into());
+    listed.props.user_stamp = Some(doc.timecode.origin(doc.sample_rate));
+    listed.props.rating = Some(3);
+    listed.frames = 400;
+    doc.loose.push(listed);
+    let mut unknown = alt.clone();
+    unknown.props.name = Some("Guitar.L_01".into());
+    doc.loose.push(unknown);
+    let mut rule = MatchCriteria {
+        family: true,
+        name: true,
+        rating: true,
+        time: MatchTime::StartEnd,
+    };
+    let choices = doc.matching_alternates((0, 0), rule)?;
+    assert_eq!(choices.len(), 1);
+    let chosen = choices[0].replacement(&b.path)?;
+    assert_eq!((chosen.start, chosen.offset, chosen.frames), (0, 20, 600));
+    assert_eq!(chosen.props.layer, 2);
+    assert!(chosen.muted);
+    assert_eq!(doc.tracks[take].clips[0], alt);
+    rule.family = false;
+    rule.rating = false;
+    let count = |r| -> Result<usize> { Ok(doc.matching_alternates((0, 0), r)?.len()) };
+    assert_eq!(count(rule)?, 1);
+    rule.time = MatchTime::Within;
+    assert_eq!(count(rule)?, 2);
+    rule.time = MatchTime::Start;
+    assert_eq!(count(rule)?, 1);
+    rule.time = MatchTime::Any;
+    assert_eq!(count(rule)?, 2);
+    rule.name = false;
+    assert_eq!(count(rule)?, 4);
+    rule.time = MatchTime::Overlap;
+    assert_eq!(count(rule)?, 3);
+    rule.rating = true;
+    assert_eq!(count(rule)?, 1);
+    doc.tracks[0].clips.push(clip("K.wav", 600, 600, 50));
+    doc.tracks[take].clips[0].frames = 601;
+    assert!(
+        doc.matching_alternates((0, 0), rule)?[0]
+            .replacement(&b.path)
+            .is_err()
+    );
+    doc.tracks[0].clips[0].props.lock.edit = true;
+    assert!(doc.matching_alternates((0, 0), rule).is_err());
+    Ok(())
+}
+
 #[test]
 fn takes_that_show_are_playlists_as_well() -> Result<()> {
+    matching_alternates()?;
     let mut b = bench()?;
     b.doc.duplicate_take(0)?;
     let take = at(&b.doc, "Kick · Take 1");
