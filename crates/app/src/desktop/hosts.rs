@@ -565,9 +565,18 @@ fn named<'a>(slider: egui::Slider<'a>, knob: &'a Knob) -> egui::Slider<'a> {
 /// The controls of one as plain sliders. Returns nothing, since the insert itself
 /// is changed.
 pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plugs>) {
-    let Some(kept) = &mut insert.foreign else {
-        return;
-    };
+    slider_controls(ui, insert, plugs, false);
+}
+pub(super) fn slider_controls(
+    ui: &mut egui::Ui,
+    insert: &mut Insert,
+    plugs: Option<&Plugs>,
+    automation: bool,
+) -> Option<(u32, bool)> {
+    let kept = insert.foreign.as_mut()?;
+    let mut picked = None;
+    let clicked = automation.then(|| plugins::automation_click(ui)).flatten();
+    let held=automation && ui.input(|i| i.events.iter().any(|e|matches!(e,egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:true,modifiers,..} if plugins::automation_keys(*modifiers).is_some())));
     let hosting = plugs.and_then(|p| p.hosting(kept.instance));
     egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.;
@@ -609,7 +618,16 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             row.spacing_mut().slider_width = 170.;
-            let set = row.add_enabled_ui(!knob.kind.shows, |ui| {
+            // Sliders change on press. Reserve the press too, even if the shortcut
+            // is cancelled before the pointer comes up.
+            let reserved = (held || clicked.is_some()) && ui.rect_contains_pointer(place);
+            if reserved
+                && riding::plugs::offers(knob)
+                && let Some(enable) = clicked
+            {
+                picked = Some((knob.id, enable));
+            }
+            let set = row.add_enabled_ui(!reserved && !knob.kind.shows, |ui| {
                 let slider = egui::Slider::new(&mut value, knob.least..=knob.most);
                 let slider = match knob.kind.steps {
                     true => slider.step_by(1.),
@@ -651,6 +669,7 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
             set.labelled_by(part.add(text).id);
         }
     });
+    picked
 }
 
 impl Studio {
