@@ -5,8 +5,9 @@ use super::{
     units,
     wire::{Answer, Ask, GREETING, Knob, Long, Saved, VERSION, accepted},
 };
+use brotools_engine::plugins::value_at;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
     sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel},
     thread,
@@ -86,6 +87,8 @@ struct Desk {
     blocks: u32,
     /// The last edit that the plug-in has.
     edit: u64,
+    /// Its controls are others.
+    others: bool,
 }
 impl Desk {
     fn ask(&mut self, unit: &mut dyn Unit, number: u64) {
@@ -114,7 +117,10 @@ impl Desk {
                     self.changed = true;
                     Answer::Moved(id, value, self.edit).write(to)?;
                 }
-                News::Knobs(knobs) => self.queue(&Answer::Knobs(knobs))?,
+                News::Knobs(knobs) => {
+                    self.others = true;
+                    self.queue(&Answer::Knobs(knobs))?;
+                }
             }
         }
         Ok(())
@@ -248,6 +254,12 @@ pub fn serve(
         knobs: unit.knobs(),
     }
     .write(&mut to)?;
+    // Where the moves of a block lead to, by the controls as they are.
+    let ranges = |knobs: &[Knob]| {
+        let all = knobs.iter().filter(|k| k.kind.automated && !k.kind.shows);
+        all.map(|k| (k.id, k.clone())).collect::<HashMap<_, _>>()
+    };
+    let mut knobs = ranges(&unit.knobs());
     let mut last = None;
     let mut desk = Desk::default();
     let mut played = false;
@@ -297,6 +309,16 @@ pub fn serve(
         if last.replace(next).is_some_and(|l| !follows(l)) {
             unit.reset();
         }
+        if std::mem::take(&mut desk.others) {
+            knobs = ranges(&unit.knobs());
+        }
+        for &(id, at, spot) in block.rides.all() {
+            if let Some(knob) = knobs.get(&id) {
+                let [least, most] = knob.range();
+                let value = value_at(least, most, knob.kind.steps, spot);
+                unit.ride(id, at.into(), knob.fits(value));
+            }
+        }
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
             return refuse(&mut to, e.to_string());
@@ -327,6 +349,7 @@ mod tests {
             number,
             turn,
             audio: [[(number + 1) as f32; 2]; BLOCK],
+            ..Block::default()
         })
     }
     /// Hands out all that is asked, and then waits a moment before it ends.
