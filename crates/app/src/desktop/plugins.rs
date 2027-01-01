@@ -1067,7 +1067,7 @@ struct Look<'a> {
     copied: bool,
 }
 /// Plug-ins by what they do, as the families come in the catalog.
-fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {
+pub(super) fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {
     let mut kinds: Vec<&str> = Vec::new();
     for s in CATALOG {
         if !kinds.contains(&s.family) {
