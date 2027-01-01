@@ -105,6 +105,21 @@ impl Session {
             if t.midi.is_none() {
                 return Err("choose an instrument track".into());
             }
+            if t.has_clip_properties() {
+                for (clip, parts) in t.clips.iter().zip(t.audible_parts()) {
+                    if clip
+                        .props
+                        .notes
+                        .as_ref()
+                        .is_some_and(|n| n.properties.is_some())
+                        && (parts.len() != 1 || parts[0] != (clip.start..clip.end()))
+                    {
+                        return Err(
+                            "Reveal the entire MIDI clip before writing its override".into()
+                        );
+                    }
+                }
+            }
             let settings = std::mem::take(&mut t.props.midi_properties);
             for clip in &mut t.clips {
                 if clip.props.notes.is_some() {
