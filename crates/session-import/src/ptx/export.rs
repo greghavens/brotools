@@ -529,6 +529,13 @@ pub fn export(
         }
         None => (vec![], vec![]),
     };
+    // Bus identities depend on the bytes of the starting document.
+    let mut tree = tree::Document::read(&raw)?;
+    // All five reference sessions place the version 1 gain list between
+    // 0x2511 and 0x2632. Start empty so the ordinary writer can append a
+    // level for each distinct gain instead of moving it to the fader.
+    tree.behind(0x2511, vec![tree::Node::new(0x2637, 1, vec![0; 4])])?;
+    raw = tree.anew()?;
     let all_buses = all.clone();
     let own = own.into_iter().map(|strip| origin(Origin::Strip, strip));
     let own = own.collect::<Vec<_>>();
