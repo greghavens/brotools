@@ -63,6 +63,11 @@ fn running_status_pair_edits_and_opaque_payloads() -> Result<()> {
     let original = doc.clone();
     let score = Score::compile(&doc)?;
     assert_eq!(score.end, 2000);
+    let mut preview = original.clone();
+    preview.tracks[0].props.midi_properties.transpose = 1;
+    let preview_path = root.path().join("preview.mid");
+    assert!(export_midi(&preview, &preview_path).is_err());
+    assert!(!preview_path.exists());
     let mut muted = original.clone();
     muted.mute_notes(&[(0, 2)].into(), true)?;
     let out = root.path().join("muted.mid");
