@@ -146,6 +146,23 @@ enum Scrolling {
     #[default]
     Page,
     Continuous,
+    Center,
+    Follow,
+}
+impl Scrolling {
+    fn resolve(self, mode: scrolling::Mode) -> Self {
+        use scrolling::Mode;
+        if self != Self::Follow {
+            return self;
+        }
+        match mode {
+            Mode::Still => Self::No,
+            Mode::After => Self::After,
+            Mode::Page => Self::Page,
+            Mode::Continuous => Self::Continuous,
+            Mode::Center => Self::Center,
+        }
+    }
 }
 
 /// One group of controls in its toolbar.
@@ -1105,6 +1122,10 @@ impl Studio {
             ed.top = row as f32 - notes.height() / ed.high / 2.;
         }
         let ppq = bars.ppq() as f32;
+        let scrolling = ed.scrolling.resolve(self.scrolling.mode);
+        let center = scrolling == Scrolling::Center;
+        let live = self.tape.live.is_some();
+        let movable = center && self.playback.is_none() && !live && !self.aside;
         let was = ed.from;
         // Follow the Edit window's view, once it moves.
         if ed.target && self.end > 0 {
@@ -1134,7 +1155,14 @@ impl Studio {
                 ed.wide = (ed.wide * by).clamp(0.5, 20_000.);
                 ed.from = tick - f64::from(at / ed.wide * ppq);
             } else if !m.alt {
-                ed.from -= f64::from(scroll.x / ed.wide * ppq);
+                let by = f64::from(scroll.x / ed.wide * ppq);
+                if movable && by != 0. {
+                    self.cursor = bars
+                        .frame((bars.tick(self.cursor) as f64 - by).round() as u64)
+                        .min(self.end);
+                } else if !center {
+                    ed.from -= by;
+                }
                 if over(notes.with_min_x(area.left())) {
                     ed.top -= scroll.y / ed.high;
                 }
@@ -1145,12 +1173,17 @@ impl Studio {
         let end = ends.map(|e| e.tick).max().unwrap_or(0);
         let span = f64::from(wide / ed.wide * ppq);
         // There is always room behind the last note to write more.
-        let whole = (end as f64 + span * 0.75).max(ed.from + span).max(span);
+        let whole = if center {
+            bars.tick(self.end) as f64 + span
+        } else {
+            (end as f64 + span * 0.75).max(ed.from + span).max(span)
+        };
         let playing = self.playback.is_some() && !self.paused;
         let now = bars.tick(self.cursor) as f64;
         let was = ed.from;
         let mut jumps = false;
-        match ed.scrolling {
+        match scrolling {
+            Scrolling::Center => ed.from = now - span / 2.,
             Scrolling::Page if playing && !(ed.from..ed.from + span).contains(&now) => {
                 ed.from = now;
                 jumps = true;
@@ -1170,7 +1203,9 @@ impl Studio {
             ed.lanes.iter_mut().for_each(|lane| _ = lane.cancel());
         }
         ed.played = playing;
-        ed.from = ed.from.max(0.);
+        if !center {
+            ed.from = ed.from.max(0.);
+        }
         let rows_in = notes.height() / ed.high;
         ed.top = ed.top.clamp(0., (keys.len() as f32 - rows_in).max(0.));
 
@@ -1336,8 +1371,19 @@ impl Studio {
             }
             did.extend(ed.hand.touch(ui, &press, &pane, ed.mode == Mode::Spot));
         }
-        let play = x(self.editors.insertion(self.shown_place(), &bars));
-        let line = Stroke::new(1_f32, C::WHITE);
+        let (play, line) = if center {
+            let ink = if live {
+                C::from_rgb(254, 60, 60)
+            } else {
+                C::from_rgb(82, 150, 255)
+            };
+            (x(bars.tick(self.cursor)), Stroke::new(1., ink))
+        } else {
+            (
+                x(self.editors.insertion(self.shown_place(), &bars)),
+                Stroke::new(1., C::WHITE),
+            )
+        };
         ui.painter_at(below).vline(play, below.y_range(), line);
         ed.hover = pointer
             .filter(|p| notes.contains(*p))
@@ -1473,8 +1519,14 @@ impl Studio {
         }
         let level = Rect::from_min_max(pos2(left, foot), pos2(right - 30., area.bottom()));
         let part = (span / whole) as f32;
-        if let Some(to) = slider(ui, level, "time", (ed.from / whole) as f32, part) {
-            ed.from = f64::from(to) * whole;
+        let start = if center { now } else { ed.from };
+        if let Some(to) = slider(ui, level, "time", (start / whole) as f32, part) {
+            let tick = f64::from(to) * whole;
+            if movable {
+                self.cursor = bars.frame(tick.round() as u64).min(self.end);
+            } else if !center {
+                ed.from = tick;
+            }
         }
 
         // The toolkit ends a drag on Escape as if the button had been let go.
@@ -1703,9 +1755,15 @@ impl Studio {
             ui.painter_at(field)
                 .rect_filled(place, 0., C::from_white_alpha(40));
         }
-        let red = C::from_rgb(254, 60, 60);
+        let center = ed.scrolling.resolve(self.scrolling.mode) == Scrolling::Center;
+        let ink = if center && self.tape.live.is_none() {
+            C::from_rgb(82, 150, 255)
+        } else {
+            C::from_rgb(254, 60, 60)
+        };
+        let at = if center { bars.tick(self.cursor) } else { now };
         ui.painter_at(field)
-            .vline(x(now), field.y_range(), (1., red));
+            .vline(x(at), field.y_range(), (1., ink));
         let press = ui.interact(field, ui.id().with("ruler"), egui::Sense::click_and_drag());
         let (origin, now) = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
         let now = now.map(|p| p.x.clamp(field.left(), field.right()));
@@ -2468,11 +2526,10 @@ fn window_menu(ui: &mut egui::Ui, ed: &mut Editor, layout: &mut Layout) -> bool 
             (Scrolling::After, "After Playback"),
             (Scrolling::Page, "Page"),
             (Scrolling::Continuous, "Continuous"),
+            (Scrolling::Center, "Center Playhead"),
+            (Scrolling::Follow, "Follow Edit Window"),
         ] {
             skin::radio_value(ui, &mut ed.scrolling, value, name);
-        }
-        for name in ["Center Playhead", "Follow Edit Window"] {
-            ui.add_enabled(false, skin::Radio::new(false, name));
         }
     });
     ui.separator();
