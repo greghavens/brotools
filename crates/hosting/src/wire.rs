@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -24,6 +24,8 @@ pub const TEXT: usize = 1024;
 /// Longest delay a plug-in may have, in frames.
 pub const LATEST: u32 = 1 << 20;
 const AUDIO: usize = 12 + BLOCK * 8;
+/// The sound of a key input, behind all else of a block that has one.
+const KEY: usize = BLOCK * 8;
 /// A place in the session: where in the block it counts from, and all that is told of it.
 const SPOT: usize = 72;
 /// So many can be told of in one block. Of more the last ones count.
@@ -220,6 +222,8 @@ pub struct Block {
     /// Counts the jumps of playback. Nothing sounds across one.
     pub turn: u32,
     pub audio: [Frame; BLOCK],
+    /// What its key input gets at the same samples. Only on the way there.
+    pub key: Option<[Frame; BLOCK]>,
     pub places: Places,
     pub rides: Rides,
 }
@@ -295,6 +299,7 @@ impl Default for Block {
             number: u64::MAX,
             turn: 0,
             audio: [[0.; 2]; BLOCK],
+            key: None,
             places: Places::default(),
             rides: Rides::default(),
         }
@@ -342,6 +347,8 @@ pub enum Ask {
         rate: u32,
         /// For a file, where nobody waits for the audio.
         offline: bool,
+        /// Its key input has a source.
+        keyed: bool,
         id: String,
         /// What it said earlier that it wants to be given back.
         state: Option<Arc<[u8]>>,
@@ -384,6 +391,8 @@ pub enum Answer {
         tail: u32,
         /// Controls that were left out, as they make no sense.
         omitted: u32,
+        /// What its key input is called, if it has one.
+        key: Option<String>,
         knobs: Vec<Knob>,
     },
     /// It cannot be opened, or cannot go on, and this is why.
@@ -411,7 +420,7 @@ pub enum Answer {
 
 /// Writes a message at once, through a buffer that is used again.
 fn send(to: &mut impl Write, kind: u8, fill: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
-    let mut all = Vec::with_capacity(5 + (AUDIO + PLACES + RIDES).max(HEAD + PART));
+    let mut all = Vec::with_capacity(5 + (AUDIO + PLACES + RIDES + KEY).max(HEAD + PART));
     all.extend([kind, 0, 0, 0, 0]);
     fill(&mut all);
     let length = u32::try_from(all.len() - 5)?;
@@ -499,14 +508,27 @@ impl Body {
             turn: u32::from_le_bytes(self.part(8)?),
             ..Block::default()
         };
-        for (n, x) in block.audio.iter_mut().flatten().enumerate() {
-            *x = f32::from_le_bytes(self.part(12 + n * 4)?);
+        self.samples(12, &mut block.audio)?;
+        Ok(block)
+    }
+    fn samples(&self, from: usize, to: &mut [Frame; BLOCK]) -> Result<()> {
+        for (n, x) in to.iter_mut().flatten().enumerate() {
+            *x = f32::from_le_bytes(self.part(from + n * 4)?);
             // So small that nobody hears it, and slow to reckon with.
             if x.is_subnormal() {
                 *x = 0.;
             }
         }
-        Ok(block)
+        Ok(())
+    }
+    /// The sound of a key input, if there is any behind here.
+    fn key(&self, from: usize) -> Result<Option<[Frame; BLOCK]>> {
+        if self.0.len() == from {
+            return Ok(None);
+        }
+        let mut key = [[0.; 2]; BLOCK];
+        self.samples(from, &mut key)?;
+        Ok(Some(key))
     }
     fn rides(&self, from: usize) -> Result<Rides> {
         let [count] = self.part(from)?;
@@ -696,6 +718,7 @@ impl Ask {
                 version,
                 rate,
                 offline,
+                keyed,
                 id,
                 state,
                 values,
@@ -704,7 +727,7 @@ impl Ask {
                 send(to, 1, |all| {
                     all.extend(version.to_le_bytes());
                     all.extend(rate.to_le_bytes());
-                    all.push((*offline).into());
+                    all.push(u8::from(*offline) | u8::from(*keyed) << 1);
                     put_name(all, id, TEXT);
                     all.push(state.is_some().into());
                     if let Some(state) = state {
@@ -718,6 +741,8 @@ impl Ask {
                 put_audio(all, block);
                 put_places(all, &block.places);
                 put_rides(all, &block.rides);
+                let key = block.key.iter().flatten().flatten();
+                all.extend(key.flat_map(|x| x.to_le_bytes()));
             }),
             Self::Set(id, value, edit) => send(to, 3, |all| {
                 put_value(all, (*id, *value));
@@ -739,7 +764,7 @@ impl Ask {
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
             1 => (10..=14 + TEXT + STATE + KNOBS * SET).contains(&length),
-            2 => length == AUDIO + PLACES + RIDES,
+            2 => [0, KEY].contains(&length.wrapping_sub(AUDIO + PLACES + RIDES)),
             3 => length == EDIT,
             4 => length == 8,
             5 | 8 => length == 0,
@@ -761,13 +786,15 @@ impl Ask {
                 Self::Open {
                     version: u16::from_le_bytes(body.part(0)?),
                     rate: u32::from_le_bytes(body.part(2)?),
-                    offline: body.part::<1>(6)? != [0],
+                    offline: body.part::<1>(6)?[0] & 1 != 0,
+                    keyed: body.part::<1>(6)?[0] & 2 != 0,
                     id,
                     state,
                     values: values.map(|at| body.value(at)).collect::<Result<_>>()?,
                 }
             }
             2 => Self::Audio(Block {
+                key: body.key(AUDIO + PLACES + RIDES)?,
                 places: body.places()?,
                 rides: body.rides(AUDIO + PLACES)?,
                 ..body.audio()?
@@ -877,6 +904,7 @@ impl Answer {
                 latency,
                 tail,
                 omitted,
+                key,
                 knobs,
             } => {
                 if !are_sound(knobs) {
@@ -887,6 +915,7 @@ impl Answer {
                     for n in [latency, tail, omitted] {
                         all.extend(n.to_le_bytes());
                     }
+                    put_name(all, key.as_deref().unwrap_or_default(), TEXT);
                     put_knobs(all, knobs);
                 })
             }
@@ -930,7 +959,7 @@ impl Inbox {
     pub fn read(&mut self, from: &mut impl Read) -> Result<Answer> {
         loop {
             let fits = |kind, length| match kind {
-                1 => (14..=14 + LIST).contains(&length),
+                1 => (16..=16 + TEXT + LIST).contains(&length),
                 2 => length <= TEXT,
                 3 => length == AUDIO,
                 4 | 6 => length == 4,
@@ -943,13 +972,17 @@ impl Inbox {
             };
             let (kind, body) = Body::read(from, fits)?;
             return Ok(match kind {
-                1 => Answer::Ready {
-                    version: u16::from_le_bytes(body.part(0)?),
-                    latency: body.latency(2)?,
-                    tail: u32::from_le_bytes(body.part(6)?),
-                    omitted: u32::from_le_bytes(body.part(10)?),
-                    knobs: body.knobs(14)?,
-                },
+                1 => {
+                    let (key, end) = body.name(14, TEXT)?;
+                    Answer::Ready {
+                        version: u16::from_le_bytes(body.part(0)?),
+                        latency: body.latency(2)?,
+                        tail: u32::from_le_bytes(body.part(6)?),
+                        omitted: u32::from_le_bytes(body.part(10)?),
+                        key: Some(key).filter(|k| !k.is_empty()),
+                        knobs: body.knobs(end)?,
+                    }
+                }
                 2 => Answer::Refused(body.text(0)?),
                 3 => Answer::Audio(body.audio()?),
                 4 => Answer::Latency(body.latency(0)?),
@@ -1064,6 +1097,7 @@ mod tests {
             latency: LATEST,
             tail: u32::MAX,
             omitted: 3,
+            key: Some("Side Chain".into()),
             knobs,
         }
     }
@@ -1072,6 +1106,7 @@ mod tests {
             version: VERSION,
             rate: 48_000,
             offline: true,
+            keyed: true,
             id: id.into(),
             state: state.map(|n| vec![7; n].into()),
             values: (0..values as u32).map(|n| (n, -0.25)).collect(),
