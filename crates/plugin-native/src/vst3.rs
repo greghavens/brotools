@@ -207,6 +207,8 @@ struct Core {
     /// Its key input has a source.
     keyed: bool,
     stage: Mutex<Stage>,
+    /// How many states it has taken back while it played.
+    laid: AtomicU64,
 }
 impl Core {
     fn open(id: &str, file: &Path, (rate, keyed): (u32, bool)) -> Result<Self> {
@@ -233,6 +235,7 @@ impl Core {
             rate,
             keyed,
             stage: Mutex::default(),
+            laid: AtomicU64::new(0),
         };
         if own.controller.is_none()
             && let Some(class) = own.component.controller()
@@ -449,9 +452,11 @@ struct Kit {
     /// Where each was moved to, for the controller, until the main thread looks.
     rode: Box<[(AtomicU64, AtomicBool)]>,
     any: AtomicBool,
+    /// `Core::laid` when it was made.
+    laid: u64,
 }
 impl Kit {
-    fn new((knobs, omitted): (Vec<Knob>, u32), stamp: Stamp) -> Self {
+    fn new((knobs, omitted): (Vec<Knob>, u32), stamp: Stamp, laid: u64) -> Self {
         let changes = || Ours::new(Changes::new(knobs.iter().map(|k| k.id)));
         let [changes, part, said] = [(); 3].map(|()| changes());
         let rode = knobs
@@ -463,6 +468,7 @@ impl Kit {
             said,
             rode: rode.collect(),
             any: AtomicBool::new(false),
+            laid,
             table: Arc::new(Table::new(knobs, omitted, stamp)),
         }
     }
@@ -504,7 +510,7 @@ fn attend(
 ) -> Result<(Arc<Kit>, Consumer<Arc<Kit>>)> {
     let (mut maker, kits) = Maker::new(had);
     let stamp = maker.stamp();
-    let first = maker.keep(Kit::new(knobs, stamp));
+    let first = maker.keep(Kit::new(knobs, stamp, 0));
     let core = Arc::downgrade(core);
     let look = Box::new(move || {
         let Some(core) = core.upgrade() else {
@@ -518,7 +524,7 @@ fn attend(
         pass(&core, &talk);
         let again = &core.handler.again;
         if again.fetch_and(!VALUES, Relaxed) & VALUES != 0
-            && !maker.give(|| Kit::new(core.knobs(), stamp))
+            && !maker.give(|| Kit::new(core.knobs(), stamp, core.laid.load(Relaxed)))
         {
             again.fetch_or(VALUES, Relaxed);
         }
@@ -629,6 +635,10 @@ struct Audio {
     broken: Option<String>,
     news: Vec<News>,
     saved: Option<Receiver<Saved>>,
+    /// What comes of a state that it takes back, and which one that is. Its controls come
+    /// behind that.
+    laying: Option<Receiver<Result<u64>>>,
+    takes: Option<u64>,
 }
 fn buses(sides: &[Side; 2]) -> [Buses; 2] {
     [0, 1].map(|n| Buses::new(&sides[n].channels, BLOCK))
@@ -690,6 +700,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         broken: None,
         news: Vec::with_capacity(KNOBS),
         saved: None,
+        laying: None,
+        takes: None,
     };
     own.settle(&values)?;
     Ok(Box::new(own))
@@ -982,8 +994,51 @@ impl Unit for Audio {
         self.saved = None;
         Some(saved)
     }
-    fn news(&mut self, to: &mut Vec<News>) {
+    fn lay(&mut self, state: Arc<[u8]>) {
+        self.kit.changes.clear();
+        let (answer, answered) = sync_channel(1);
+        let (core, kit) = (self.core(), self.kit.clone());
+        // VST3 lets the main thread do that while it plays.
+        let call = Box::new(move || {
+            kit.pass(&core);
+            let done = core.load(&state).map(|()| {
+                let laid = core.laid.fetch_add(1, Relaxed) + 1;
+                core.handler.again.fetch_or(VALUES, Relaxed);
+                laid
+            });
+            let _ = answer.send(done);
+        });
+        // If it has ended, `laid` tells.
+        let _ = self.main.send(Word::Call(call));
+        self.laying = Some(answered);
+    }
+    fn laid(&mut self) -> Option<Result<()>> {
+        if let Some(laying) = &self.laying {
+            match laying.try_recv() {
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => return Some(Err(ENDED.into())),
+                Ok(Err(e)) => return Some(Err(e)),
+                Ok(Ok(laid)) => (self.laying, self.takes) = (None, Some(laid)),
+            }
+        }
+        let laid = self.takes?;
         while let Ok(kit) = self.kits.pop() {
+            if kit.laid < laid {
+                continue;
+            }
+            self.takes = None;
+            self.news.push(News::Knobs(kit.table.clone()));
+            self.kit = kit;
+            return Some(Ok(()));
+        }
+        None
+    }
+    fn news(&mut self, to: &mut Vec<News>) {
+        // What it says of its controls meanwhile waits for `laid`.
+        while self.laying.is_none()
+            && self.takes.is_none()
+            && let Ok(kit) = self.kits.pop()
+        {
             self.renew(kit);
         }
         let mut room = TAKES;
