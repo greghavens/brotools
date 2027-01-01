@@ -1,6 +1,0 @@
-schema = 1
-name = "Avid Artist series"
-status = "unverified"
-note = "Needs Avid EuControl on Mac or Windows, set to present the unit as Mackie Control."
-protocol = "mackie_control"
-units = 1
