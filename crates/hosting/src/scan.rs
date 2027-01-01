@@ -346,6 +346,9 @@ pub struct Entry {
     /// It was there the last time, and could be read. Only then it is offered.
     pub here: bool,
     pub outcome: Outcome,
+    /// What the scan that looked into it could open, see `ABLE`.
+    #[serde(default)]
+    able: u32,
 }
 impl Entry {
     fn is(&self, own: &Identity) -> bool {
@@ -362,9 +365,6 @@ impl Entry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct List {
     version: u32,
-    /// See `ABLE`.
-    #[serde(default)]
-    able: u32,
     pub entries: Vec<Entry>,
     /// There were more files or folders than are searched, some could not be read, or
     /// the search ended early.
@@ -419,10 +419,10 @@ impl List {
             sha256: format!("{BEFORE}{}", o.sha256),
             here: o.here,
             outcome: o.outcome,
+            able: 0,
         });
         Some(Self {
             version: VERSION,
-            able: 0,
             entries: bad.collect(),
             cut: true,
         })
@@ -573,8 +573,6 @@ struct Known {
     /// Those that are not among them, and may still be there.
     rest: Vec<String>,
     cut: bool,
-    /// What the scan that it all comes from could open.
-    able: u32,
 }
 impl Known {
     /// `gone` are the entries that are not there any more.
@@ -601,14 +599,12 @@ impl Known {
             order,
             rest,
             cut: walk.cut,
-            able: old.able,
         }
     }
     fn list(&self) -> List {
         let all = self.order.iter().chain(&self.rest);
         List {
             version: VERSION,
-            able: self.able,
             entries: all.filter_map(|p| self.all.get(p).cloned()).collect(),
             cut: self.cut,
         }
@@ -681,11 +677,9 @@ impl Scan<'_> {
             }
         }
         let mut known = Known::new(old, &walk, &gone);
-        let mut ended = false;
         for (n, (file, place)) in walk.files.iter().enumerate() {
             if !each(file, n, walk.files.len()) {
                 known.cut = true;
-                ended = true;
                 break;
             }
             let bad = known.all.get(place).is_some_and(|e| e.outcome.is_bad());
@@ -700,9 +694,6 @@ impl Scan<'_> {
                 known.all.insert(place.clone(), entry);
                 known.list().save(self.store)?;
             }
-        }
-        if !ended {
-            known.able = ABLE;
         }
         let list = known.list();
         list.save(self.store)?;
@@ -719,6 +710,7 @@ impl Scan<'_> {
             sha256: own.sha256,
             here: true,
             outcome,
+            able: ABLE,
         };
         // Nothing is known of it now, which is no news of what was.
         let unread = |why: String| match old {
@@ -745,12 +737,15 @@ impl Scan<'_> {
             let same = same.or_else(|| known.bad(&own));
             let again = |s: &Entry| match &s.outcome {
                 Outcome::Refused(_) => true,
-                Outcome::Foreign => known.able < ABLE,
-                Outcome::Found(all) => known.able < ABLE && all.iter().any(|f| f.not.is_some()),
+                Outcome::Foreign => s.able < ABLE,
+                Outcome::Found(all) => s.able < ABLE && all.iter().any(|f| f.not.is_some()),
                 _ => false,
             };
             if let Some(same) = same.filter(|s| !again(s)) {
-                return Ok(entry(own, same.outcome.clone()));
+                return Ok(Entry {
+                    able: same.able,
+                    ..entry(own, same.outcome.clone())
+                });
             }
         }
         // One that cannot be named to a helper later is of no use now.
@@ -964,11 +959,11 @@ mod tests {
             file: "/a".into(),
             size: 1,
             sha256: String::new(),
+            able: ABLE,
             here: true,
             outcome: Outcome::Refused("x".repeat(size)),
         };
         let list = |size| List {
-            able: ABLE,
             version: VERSION,
             entries: vec![entry(size)],
             cut: false,
