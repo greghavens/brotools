@@ -113,7 +113,7 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     let whole = fs::read(&file)?;
     fs::write(&file, &whole[..whole.len() / 2])?;
     let half = Reader::default().read(&shared)?;
-    assert!(half.waits[0].starts_with(&late.file()) && half.tracks[&track].lost.is_empty());
+    assert!(half.held[0].0 == late && half.tracks[&track].lost.is_empty());
     fs::write(&file, whole)?;
     let mut version = board.version(&late).unwrap().clone();
     version.tracks[0].clips[0].media = "../../secret.wav".into();
@@ -165,17 +165,26 @@ fn a_shared_session_goes_on_without_what_is_lost() -> Result<()> {
     fs::remove_file(shared.join(POSTS).join(lost.file()))?;
     let board = his.read(&shared)?;
     assert_eq!(said(&board), "three");
-    assert!(board.held.contains(&lost) && board.held.contains(&id));
+    let held = |board: &Board| {
+        let all = board.held.iter().map(|h| h.0.clone());
+        all.collect::<Vec<_>>()
+    };
+    assert!(held(&board).contains(&lost) && held(&board).contains(&id));
     assert!(say(me, &mut hers, "four").is_err());
     ben.send(&mut his, What::Without { post: lost.clone() })?;
     say(me, &mut hers, "four")?;
     let board = his.read(&shared)?;
     assert_eq!(board, hers.read(&shared)?);
     assert_eq!(said(&board), "two three four");
-    assert_eq!(
-        (&board.without[&lost], &board.held[..]),
-        (&ben.id, &[id][..])
-    );
+    assert_eq!((&board.without[&lost], held(&board)), (&ben.id, vec![id]));
+    // Two whose posts are gone on both sides do not wait for each other.
+    let (a, b) = (say(me, &mut hers, "five")?, say(&ben, &mut his, "six")?);
+    ben.send(&mut his, What::Without { post: a.clone() })?;
+    me.send(&mut hers, What::Without { post: b.clone() })?;
+    for gone in [a, b] {
+        fs::remove_file(shared.join(POSTS).join(gone.file()))?;
+    }
+    assert_eq!(held(&his.read(&shared)?).len(), 1);
     // One who leaves owns nothing any more, and the session stays as it was.
     assert_eq!(board.tracks[&track].owner.as_ref(), Some(&me.id));
     me.send(&mut hers, What::Leave)?;
