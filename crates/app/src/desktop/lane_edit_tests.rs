@@ -270,6 +270,14 @@ fn an_edit_group_goes_along() -> Result<()> {
     for track in &mut session.tracks[..2] {
         track.props.groups.insert(1);
     }
+    w.studio.answer(0, tracks::Ask::View(Some(What::Mute)));
+    assert_eq!(w.studio.auto_lanes.view(1), Some(What::Mute));
+    w.studio.doc.as_mut().unwrap().grouping.suspended = true;
+    w.studio.answer(0, tracks::Ask::View(None));
+    assert_eq!(w.studio.auto_lanes.view(1), Some(What::Mute));
+    w.studio.doc.as_mut().unwrap().grouping.suspended = false;
+    w.studio.answer(0, tracks::Ask::View(None));
+    assert_eq!(w.studio.auto_lanes.view(1), None);
     for i in 0..2 {
         curve(&mut w, i, &[(24_000, 1.)]);
     }
