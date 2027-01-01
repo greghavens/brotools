@@ -622,6 +622,9 @@ impl Session {
         if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
             let beats = self.beats(&score, end)?;
             graph.attach(&parts, &plugins::beats(&beats));
+            if self.follows_tempo() {
+                graph.attach_tempo(&Arc::new(score.tempo_map(self)));
+            }
             for (i, t) in self.tracks.iter().enumerate() {
                 let files = t.inserts.iter().filter(|i| i.convolves());
                 let files = files
@@ -694,6 +697,11 @@ impl Session {
     fn has_clicks(&self) -> bool {
         let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
         self.tracks.iter().flat_map(|t| &t.inserts).any(beating)
+    }
+    /// Whether any plug-in goes by the tempo and the meter.
+    fn follows_tempo(&self) -> bool {
+        let mut all = self.tracks.iter().flat_map(|t| &t.inserts);
+        all.any(plugins::Insert::follows_tempo)
     }
     /// What clicks follow, where there are any.
     fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
