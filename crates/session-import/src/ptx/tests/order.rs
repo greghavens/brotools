@@ -639,10 +639,10 @@ fn tracks_with_one_identifier_stay() {
 }
 
 pub(super) const PORTS: &str = "Tracks that a list of MIDI inputs or outputs names cannot be \
-                                removed yet in a Pro Tools file";
+                                removed yet in a PTX file";
 pub(super) const PATHS: &str = "Tracks that own paths of the session cannot be removed yet in \
-                                a Pro Tools file";
-pub(super) const MASTER: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
+                                a PTX file";
+pub(super) const MASTER: &str = "Tracks cannot be moved or removed in this PTX file, because \
                                  its VCA master does not match its groups";
 /// A row with a MIDI input or output, as real sessions have it.
 pub(super) fn port(output: bool, number: u32, id: &[u8; 16]) -> Vec<u8> {
@@ -685,9 +685,9 @@ fn outputs(rows: &[Vec<u8>]) -> Vec<u8> {
     let body = [ahead.concat(), rows.concat(), vec![0, 1, 1, 1]].concat();
     block(0x2023, 1, &body)
 }
-pub(super) const LISTS: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
+pub(super) const LISTS: &str = "Tracks cannot be moved or removed in this PTX file, because \
                                 its lists of MIDI inputs and outputs have an unknown layout";
-pub(super) const GROUPS: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
+pub(super) const GROUPS: &str = "Tracks cannot be moved or removed in this PTX file, because \
                                  its groups have an unknown layout";
 /// Where the strip in this row starts in the table of the mixer, and where it ends.
 pub(super) fn strip(mixer: &[u8], row: usize) -> (usize, usize) {
@@ -718,7 +718,7 @@ pub(super) fn linked(table: u16) -> Vec<Vec<u8>> {
     blocks.push(super::list(table, &[&none[..], &rows].concat()));
     blocks
 }
-pub(super) const HELD: &str = "Some tracks have to keep their place in this Pro Tools file, \
+pub(super) const HELD: &str = "Some tracks have to keep their place in this PTX file, \
                                because it may name them by their number";
 /// Two instruments, where Bass has to stay in its row.
 fn held_in_place() -> Vec<Vec<u8>> {
