@@ -17,6 +17,7 @@ const RULER: f32 = tracks::RULER;
 pub(super) struct Editors {
     pub open: Vec<Editor>,
     last_dock: BTreeSet<usize>,
+    pub properties: Option<usize>,
     next: u64,
     /// What is chosen on the tracks of the Edit window.
     pub edit: Hand,
@@ -89,6 +90,7 @@ impl Editors {
     pub fn reset(&mut self) {
         self.open.clear();
         self.last_dock.clear();
+        self.properties = None;
         self.edit.let_go();
         self.recent = None;
         self.changed.take();
@@ -120,6 +122,7 @@ impl Editors {
         }
         let to = |i: &usize| places.get(*i).copied().flatten();
         self.last_dock = self.last_dock.iter().filter_map(to).collect();
+        self.properties = self.properties.as_ref().and_then(to);
         for ed in &mut self.open {
             ed.shown = ed.shown.iter().filter_map(to).collect();
             ed.pencil = ed.pencil.iter().filter_map(to).collect();
@@ -378,6 +381,7 @@ enum Insert {
 enum Ask {
     Insert(Insert),
     Operations,
+    Properties,
     Events,
     Score,
     Notation,
@@ -1012,6 +1016,9 @@ impl Studio {
         ed.hand = hand;
         match asked {
             Some(Ask::Insert(kind)) => self.insert_from_notes(ed, kind),
+            Some(Ask::Properties) => {
+                self.editors.properties = ed.pencil.first().or(ed.shown.first()).copied()
+            }
             Some(Ask::Operations) => self.operations(ui.ctx(), None),
             Some(Ask::Events) => self.open_event_list(ed.pencil.first().copied()),
             Some(Ask::Dock) => self.dock_midi(ed.shown.clone()),
@@ -2848,7 +2855,16 @@ fn notes_menu(
             ui.close();
         }
     }
-    ui.add_enabled(false, egui::Button::new("MIDI Real-Time Properties"));
+    if ui
+        .add_enabled(
+            !ed.shown.is_empty(),
+            egui::Button::new("MIDI Real-Time Properties"),
+        )
+        .clicked()
+    {
+        *asked = Some(Ask::Properties);
+        ui.close();
+    }
     if ui.button("MIDI Operations").clicked() {
         *asked = Some(Ask::Operations);
         ui.close();
