@@ -579,6 +579,10 @@ fn a_mix_group_can_share_the_buttons() -> Result<()> {
     let mut group = Group::new(1, "Kit");
     group.attributes = Some([Attribute::Record].into());
     doc.put_group(group, &[0, 1].into(), None, false)?;
+    w.press("Record Enable", 0, start::START);
+    assert_eq!(w.armed(), [0]);
+    w.press("Record Enable", 0, start::START);
+    assert!(w.armed().is_empty());
     w.press("Record Enable", 0, Modifiers::NONE);
     assert_eq!(w.armed(), [0, 1]);
     // Input was not among what they share.
