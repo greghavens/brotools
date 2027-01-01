@@ -225,6 +225,7 @@ impl Session {
                 .as_ref()
                 .unwrap_or(&t.props.midi_properties)
                 .clone();
+            let original = doc.clone();
             let before = doc.heard()?.tracks[track].midi.clone();
             let range = super::note_clips::heard_ticks(&Score::compile(doc)?, &t.clips)?
                 .into_iter()
@@ -238,7 +239,22 @@ impl Session {
                 MidiProperties::default(),
                 &vec![(range, controls)],
             )?;
-            if doc.heard()?.tracks[track].midi != before {
+            doc.settle_note_clips(Some(&original))?;
+            let after = doc.heard()?;
+            let same = before
+                .as_ref()
+                .zip(after.tracks[track].midi.as_ref())
+                .is_some_and(|(left, right)| {
+                    left.events.len() == right.events.len()
+                        && left.events.iter().zip(right.events.iter()).all(|(a, b)| {
+                            a.tick == b.tick
+                                && a.status == b.status
+                                && a.data == b.data
+                                && a.meta == b.meta
+                                && a.muted() == b.muted()
+                        })
+                });
+            if !same {
                 return Err(
                     "Writing just this clip would change playback. Write to Track instead".into(),
                 );
