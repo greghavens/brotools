@@ -4,15 +4,17 @@
 //! once.
 use super::{
     auc::{self, ASYNC, About, CONTROLS, Code, FIGURES, INPUT, Instance, OUTPUT},
-    host::{ENDED, Word},
+    host::{ENDED, Maker, Word},
     vst3::there,
 };
 use brotools_hosting::{
     Frame, Result, Unit,
     clap::{AU, Found, LONG, parts_of},
     helper::{News, Opening},
+    table::Table,
     wire::{BLOCK, KNOBS, Kind, Knob, LATEST, MOVES, Places, STATE, Saved, accepted},
 };
+use rtrb::Consumer;
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -232,10 +234,11 @@ struct Audio {
     channels: [u32; 2],
     latency: u32,
     tail: u32,
-    knobs: Vec<Knob>,
-    /// Controls that move later in the next block: which, where and to what.
-    moves: Vec<(usize, usize, f64)>,
-    omitted: u32,
+    table: Arc<Table>,
+    /// Later ones, made by the main thread.
+    tables: Consumer<Arc<Table>>,
+    /// Controls that move later in the next block, by their numbers: where and to what.
+    moves: Vec<(u32, usize, f64)>,
     fails: u32,
     places: Places,
     /// The frame that follows the last block.
@@ -267,25 +270,47 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         }
         let channels = core.start()?;
         // All that it has told of until now is in what follows.
-        core.unit.heard();
+        core.unit.heard(u32::MAX);
         let (figures, knobs) = (core.figures()?, core.knobs());
         Ok((Arc::new(core), channels, figures, knobs))
     })?;
     let (core, channels, [latency, tail], (knobs, omitted)) = made?;
+    let (mut maker, tables) = Maker::new();
+    let table = maker.keep(Table::new(knobs, omitted));
+    let own = Arc::downgrade(&core);
+    // Whenever its controls are others or stand elsewhere, the main thread reads them.
+    let look = Box::new(move || {
+        let Some(core) = own.upgrade() else {
+            return false;
+        };
+        let changed = core.unit.heard(CONTROLS) != 0;
+        if changed
+            && !maker.give(|| {
+                let (knobs, omitted) = core.knobs();
+                Table::new(knobs, omitted)
+            })
+        {
+            core.unit.tell(CONTROLS);
+        }
+        maker.sweep(|_| true);
+        true
+    });
+    main.send(Word::Watch(look)).map_err(|_| ENDED)?;
     Ok(Box::new(Audio {
         core: Some(core),
         main,
         channels,
         latency,
         tail,
-        knobs,
-        moves: Vec::with_capacity(MOVES),
-        omitted,
+        table,
+        tables,
+        // Those that are set again come at the start of a block.
+        moves: Vec::with_capacity(KNOBS + MOVES),
         fails: 0,
         places: Places::default(),
         next: None,
         broken: None,
-        news: vec![],
+        news: Vec::with_capacity(KNOBS),
         saved: None,
     }))
 }
@@ -304,26 +329,6 @@ impl Audio {
         }
         Ok(())
     }
-    /// It stands somewhere else by now, or has other controls.
-    fn renew(&mut self) -> Result<()> {
-        let core = self.core();
-        let (knobs, omitted) = there(&self.main, move || core.knobs())?;
-        for new in &knobs {
-            if let Some(old) = self.knobs.iter_mut().find(|k| k.id == new.id)
-                && old.now != new.now
-            {
-                old.now = new.now;
-                self.news.push(News::Moved(new.id, new.now));
-            }
-        }
-        if self.knobs != knobs {
-            self.news.push(News::Knobs(knobs.clone()));
-            self.knobs = knobs;
-        }
-        self.omitted = omitted;
-        self.news.push(News::State);
-        Ok(())
-    }
 }
 impl Unit for Audio {
     fn latency(&self) -> u32 {
@@ -333,33 +338,25 @@ impl Unit for Audio {
         self.tail
     }
     fn knobs(&self) -> Vec<Knob> {
-        self.knobs.clone()
+        self.table.all()
     }
     fn omitted(&self) -> u32 {
-        self.omitted
+        self.table.omitted
     }
     fn set(&mut self, id: u32, value: f64) {
-        let core = self.core();
-        for (id, value) in accepted(&self.knobs, &[(id, value)]) {
-            if let Err(e) = core.unit.set(id, value as f32, 0) {
-                eprintln!("brotools-plugin-helper: {e}");
-                continue;
+        if let Some((place, value)) = self.table.accepts(id, value) {
+            match self.core().unit.set(id, value as f32, 0) {
+                Ok(()) => self.table.stand(place, value),
+                Err(e) => eprintln!("brotools-plugin-helper: {e}"),
             }
-            let knob = self.knobs.iter_mut().find(|k| k.id == id);
-            knob.into_iter().for_each(|k| k.now = value);
         }
     }
-    fn ride(&mut self, knob: usize, at: usize, value: f64) {
-        if at > 0 {
-            // It counts from the piece that it falls into.
-            return self.moves.push((knob, at, value));
-        }
-        let Some(knob) = self.knobs.get_mut(knob) else {
-            return;
-        };
-        let unit = self.core.as_ref().map(|c| &c.unit);
-        if unit.is_some_and(|u| u.set(knob.id, value as f32, 0).is_ok()) {
-            knob.now = value;
+    fn ride(&mut self, place: usize, at: usize, value: f64) {
+        // It counts from the piece of the block that it falls into.
+        if let Some(knob) = self.table.get(place)
+            && self.moves.len() < self.moves.capacity()
+        {
+            self.moves.push((knob.id, at, value));
         }
     }
     fn place(&mut self, places: &Places) {
@@ -370,22 +367,19 @@ impl Unit for Audio {
             return Err(why.into());
         }
         let core = self.core();
-        let heard = core.unit.heard();
-        if heard & FIGURES != 0 {
+        if core.unit.heard(FIGURES) != 0 {
             self.measure()?;
-        }
-        if heard & CONTROLS != 0 {
-            self.renew()?;
         }
         let mut done = Ok(());
         // It can only be told of one place at a time.
         for (part, spot) in self.places.pieces() {
             let frame = spot.map(|s| s.frame);
-            for &(place, at, value) in self.moves.iter().filter(|m| part.contains(&m.1)) {
-                if let Some(knob) = self.knobs.get_mut(place) {
+            for &(id, at, value) in self.moves.iter().filter(|m| part.contains(&m.1)) {
+                if let Some(place) = self.table.place(id) {
                     let at = (at - part.start) as u32;
-                    done = done.and(core.unit.set(knob.id, value as f32, at));
-                    knob.now = value;
+                    if core.unit.set(id, value as f32, at).is_ok() {
+                        self.table.stand(place, value);
+                    }
                 }
             }
             core.unit
@@ -433,6 +427,11 @@ impl Unit for Audio {
         Some(saved)
     }
     fn news(&mut self, to: &mut Vec<News>) {
+        while let Ok(table) = self.tables.pop() {
+            let old = std::mem::replace(&mut self.table, table);
+            self.table.follow(&old, &mut self.news);
+            self.news.push(News::State);
+        }
         to.append(&mut self.news);
     }
 }
