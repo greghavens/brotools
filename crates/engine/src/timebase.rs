@@ -12,7 +12,7 @@ use midi::{Clock, Event, Score};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ops::Range,
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,6 +405,9 @@ impl Session {
         stop: &AtomicBool,
     ) -> Result<()> {
         for (path, hash) in self.to_stretch() {
+            if stop.load(Relaxed) {
+                return Err(Cancelled.into());
+            }
             let full = parent(project).join(path);
             let full = full
                 .canonicalize()
@@ -589,8 +592,18 @@ impl Session {
         for &(t, part) in &parts {
             homes.insert((t, part), self.go_home(t, part, &known, &last)?);
         }
+        // Each tempo that is a home is read once.
+        let bends = homes.keys().any(|h| h.1 == Part::Stretched);
+        let mut ways = Ways::new();
+        for (_, tempo) in homes.values() {
+            if let Entry::Vacant(own) = ways.entry(Arc::as_ptr(tempo)) {
+                let back = **tempo == now;
+                own.insert(Course::new(tempo.clock()?, &to, back, bends)?);
+            }
+        }
+        let way = |tempo: &Arc<Tempo>| &ways[&Arc::as_ptr(tempo)];
         for (&(t, _), (_, tempo)) in homes.iter().filter(|h| h.0.1 == Part::Notes) {
-            let own = Score::timed(self, tempo.clock()?, t..t + 1)?;
+            let own = Score::timed(self, way(tempo).from.clone(), t..t + 1)?;
             self.hold_sheet(t, &own, new)?;
             self.tracks[t].props.sheet_rules = true;
         }
@@ -598,8 +611,8 @@ impl Session {
         // Where clips of audio are at home.
         let mut first = BTreeMap::new();
         for (&(t, part), (home, tempo)) in homes.iter().filter(|h| h.0.1 != Part::Notes) {
-            let from = tempo.clock()?;
-            let go = |frame: u64| there(&from, &to, frame);
+            let from = &way(tempo).from;
+            let go = |frame: u64| there(from, &to, frame);
             let track = &mut self.tracks[t];
             home.places.put(track)?;
             if part != Part::Automation {
@@ -611,34 +624,28 @@ impl Session {
                 _ => track.each_line(&mut |line| shift_line(line, &go))?,
             }
         }
-        // Once all sides are at home. Where the tempo changes, before or after, as frames
-        // of each home.
-        let mut ways = BTreeMap::new();
+        // Once all sides are at home.
         let mut done = BTreeSet::new();
         for (&(t, _), (_, tempo)) in homes.iter().filter(|h| h.0.1 == Part::Stretched) {
             for c in 0..self.tracks[t].clips.len() {
-                if **tempo == now || done.contains(&(t, c)) {
+                if way(tempo).back || done.contains(&(t, c)) {
                     continue;
                 }
-                let way = match ways.entry(Arc::as_ptr(tempo)) {
-                    Entry::Occupied(own) => own.into_mut(),
-                    Entry::Vacant(own) => own.insert(Course::new(tempo.clock()?, &to)?),
-                };
                 let media = media.as_mut().map(|(path, pool)| (*path, &mut **pool));
-                done.extend(self.bend((t, c), way, media)?);
+                done.extend(self.bend((t, c), way(tempo), media)?);
             }
         }
-        for (&(t, _), (home, _)) in homes.iter().filter(|h| *h.1.1 == now) {
+        for (&(t, _), (home, _)) in homes.iter().filter(|h| way(&h.1.1).back) {
             // It is back, with the clips of its notes as they were too.
             home.places.put(&mut self.tracks[t])?;
         }
-        self.place_groups(&was, &first, &homes, &now)?;
+        self.place_groups(&was, &first, &homes, &ways)?;
         let mut kept = false;
         for ((t, part), (mut home, tempo)) in homes {
             let track = &mut self.tracks[t];
-            if *tempo != now && !home.places.is_empty() {
+            if !way(&tempo).back && !home.places.is_empty() {
                 home.made = Places::of(track, part)?.seal()?;
-                kept |= tempo == last;
+                kept |= Arc::ptr_eq(&tempo, &last);
                 *track.home(part) = Some(Box::new(home));
             }
         }
@@ -682,7 +689,7 @@ impl Session {
         was: &Around,
         first: &BTreeMap<usize, Vec<Vec<[i128; 4]>>>,
         homes: &Homes,
-        now: &Tempo,
+        ways: &Ways,
     ) -> Result<()> {
         struct Member {
             at: (usize, usize),
@@ -707,7 +714,6 @@ impl Session {
                 }
             }
         }
-        let to = now.clock()?;
         let mut places = BTreeMap::<(usize, usize), Vec<[i128; 4]>>::new();
         for ((depth, _), mut members) in all {
             members.sort_by_key(|m| m.old[0]);
@@ -723,18 +729,18 @@ impl Session {
                         .or(homes.get(&(t, Part::Stretched)))
                 };
                 let (_, tempo) = clips(t).ok_or("unknown track")?;
-                let from = tempo.clock()?;
+                let way = &ways[&Arc::as_ptr(tempo)];
                 let home = first[&t][c][depth];
                 let mut place = home;
                 let back = own.iter().all(|m| {
                     let notes = homes.get(&(m.at.0, Part::Notes));
                     let mut homes = clips(m.at.0).into_iter().chain(notes);
-                    homes.all(|(_, tempo)| **tempo == *now)
+                    homes.all(|(_, tempo)| ways[&Arc::as_ptr(tempo)].back)
                 });
                 if !back {
                     for at in &mut place {
                         if let Ok(frame) = u64::try_from(*at) {
-                            *at = there(&from, &to, frame)?.into();
+                            *at = there(&way.from, way.to, frame)?.into();
                         }
                     }
                     // Audio keeps its length, so a group reaches from its first clip to
@@ -825,10 +831,15 @@ impl Session {
 struct Course<'a> {
     from: Clock,
     to: &'a Clock,
+    /// None where nothing is stretched.
     turns: Vec<u64>,
+    /// Both are the same tempo.
+    back: bool,
 }
+/// Those of all homes.
+type Ways<'a> = BTreeMap<*const Tempo, Course<'a>>;
 impl<'a> Course<'a> {
-    fn new(from: Clock, to: &'a Clock) -> Result<Self> {
+    fn new(from: Clock, to: &'a Clock, back: bool, bends: bool) -> Result<Self> {
         let frames = |clock: &Clock| {
             let ticks = clock.segments.iter().map(|s| i128::from(s.0) * 2);
             let frames = ticks.map(|tick| clock.frame_at(tick, 2));
@@ -836,13 +847,21 @@ impl<'a> Course<'a> {
                 .filter_map(Result::transpose)
                 .collect::<Result<Vec<_>>>()
         };
-        let mut turns = frames(&from)?;
-        for frame in frames(to)? {
-            turns.push(there(to, &from, frame)?);
+        let mut turns = Vec::new();
+        if bends && !back {
+            turns = frames(&from)?;
+            for frame in frames(to)? {
+                turns.push(there(to, &from, frame)?);
+            }
         }
         turns.sort_unstable();
         turns.dedup();
-        Ok(Self { from, to, turns })
+        Ok(Self {
+            from,
+            to,
+            turns,
+            back,
+        })
     }
 }
 /// No two points may come to one frame that were apart.
