@@ -21,7 +21,7 @@ pub const TEMPO: &str = "00000000000000000000000000000001";
 pub const MARKERS: &str = "00000000000000000000000000000002";
 pub const GROUPS: &str = "00000000000000000000000000000003";
 pub const VIDEO: &str = "00000000000000000000000000000004";
-const MOVIES: &str = "Shared Video";
+pub(super) const MOVIES: &str = "Shared Video";
 const MOVIE_TYPES: [&str; 4] = ["mov", "mp4", "m4v", "avi"];
 pub const THINGS: [(&str, &str); 4] = [
     (TEMPO, "Tempo and meter"),
@@ -886,11 +886,11 @@ impl Version {
         let listed = self
             .media
             .iter()
-            .map(|m| PathBuf::from(m.file()))
+            .map(|m| std::ffi::OsString::from(m.file()))
             .collect::<BTreeSet<_>>();
         let used = video
             .into_iter()
-            .flat_map(|v| v.clips.iter().map(|s| s.media.clone()))
+            .flat_map(|v| v.clips.iter().map(|s| s.media.as_os_str().to_owned()))
             .collect::<BTreeSet<_>>();
         listed.len() == self.media.len() && listed == used
     }
@@ -1473,13 +1473,12 @@ impl Session {
     }
     fn fetch_shared(&self, project: &Path, version: &Version) -> Result<BTreeMap<PathBuf, String>> {
         let member = self.member().ok_or("this session is not shared")?;
-        let name = if version.track == VIDEO {
-            MOVIES
-        } else {
-            LOADED
-        };
-        fs::create_dir_all(parent(project).join(name))?;
-        let folder = inside(parent(project), name)?;
+        let movie = version.track == VIDEO;
+        let folder = parent(project).join(if movie { MOVIES } else { LOADED });
+        fs::create_dir_all(&folder)?;
+        if movie {
+            inside(parent(project), MOVIES)?;
+        }
         let mut known = BTreeMap::new();
         for media in &version.media {
             let name = media.file();
@@ -1489,7 +1488,9 @@ impl Session {
                 size(&from)?;
                 put(&folder, &name, |f| copied(&from, media, f))?;
             }
-            size(&to)?;
+            if movie {
+                size(&to)?;
+            }
             copied(&to, media, &mut std::io::sink())?;
             known.insert(PathBuf::from(&name), media.sha256.clone());
         }
