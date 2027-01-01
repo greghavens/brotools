@@ -27,6 +27,10 @@ pub struct Song {
     /// end on its sample.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spread: Vec<u64>,
+    /// Earlier tempos that tracks still have their places from, each once. They change
+    /// nothing that is heard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub was: Vec<Arc<timebase::Tempo>>,
 }
 #[cfg(debug_assertions)]
 thread_local! {
@@ -44,6 +48,7 @@ impl PartialEq for Song {
             ppq,
             events,
             spread,
+            was: _,
         } = self;
         (start, ppq) == (&other.start, &other.ppq)
             && *events == other.events
@@ -281,6 +286,7 @@ impl Session {
             ppq: self.ppq().unwrap_or(960),
             events,
             spread: own.map_or(vec![], |s| s.spread.clone()),
+            was: own.map_or(vec![], |s| s.was.clone()),
         }
     }
     /// The meters as clicks follow them. Each one begins a bar, even if it is
@@ -334,7 +340,7 @@ impl Session {
             let song = doc.gathered();
             doc.put_song(song.clone())?;
             let old = Score::compile(doc)?;
-            let heard = doc.lasting(&(0..0))?;
+            let heard = doc.lasting(&(0..0), &BTreeSet::new())?;
             let mut after = meter;
             for (tick, own) in meters(&song) {
                 if old.frame_at_tick(tick)? == last.0 {
