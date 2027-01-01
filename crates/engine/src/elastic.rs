@@ -73,6 +73,10 @@ pub struct Warp {
     /// How much higher it sounds, in hundredths of a semitone.
     #[serde(default, skip_serializing_if = "is_unshifted")]
     pub cents: i32,
+    /// Target spectral envelope relative to the recording, in cents.
+    /// None follows the pitch. Zero holds the original formant positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formants: Option<i32>,
     /// It is stretched while it plays. The clip then has its recording where it would
     /// have its file, and all of its places are those of the file that is not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +111,7 @@ pub struct Stretched {
     how: Elastic,
     marks: Vec<WarpMark>,
     cents: i32,
+    formants: Option<i32>,
     frames: u64,
     cuts: Vec<PathBuf>,
 }
@@ -131,6 +136,7 @@ impl Clip {
             how: warp.how,
             marks: warp.marks.clone(),
             cents: warp.cents,
+            formants: warp.formants,
             frames: live.frames,
             cuts: warp.cuts.iter().map(|c| c.media.clone()).collect(),
         })
@@ -142,13 +148,18 @@ impl Clip {
             return Ok(shortest);
         };
         let far = |m: &WarpMark| m.source > 1 << 40 || m.at > live.frames;
-        let tape = warp.how == Elastic::Varispeed && warp.cents != 0;
+        let tape = warp.how == Elastic::Varispeed && (warp.cents != 0 || warp.formants.is_some());
         let odd = warp.marks.is_empty() || warp.marks.iter().any(far);
         let long = (1..=u64::from(u32::MAX)).contains(&live.frames);
         let map = Map::of(&warp.marks);
         // So far a place can be off once it is rounded.
         let inside = |at: u64| (-FAR..=shortest as f64 + FAR).contains(&map.source(at as f64));
-        let fits = !tape && !odd && long && is_shift(warp.cents) && map.check().is_ok();
+        let fits = !tape
+            && !odd
+            && long
+            && is_shift(warp.cents)
+            && warp.formants.is_none_or(is_shift)
+            && map.check().is_ok();
         match fits && inside(0) && inside(live.frames) {
             true => Ok(live.frames),
             false => Err(format!("{}: damaged warp markers", self.title()).into()),
@@ -172,6 +183,10 @@ impl Clip {
     /// How much higher it sounds than its recording, in hundredths of a semitone.
     pub fn cents(&self) -> i32 {
         self.props.warp.as_ref().map_or(0, |w| w.cents)
+    }
+    /// Formant shift relative to the recording. None follows pitch.
+    pub fn formants(&self) -> Option<i32> {
+        self.props.warp.as_ref().and_then(|w| w.formants)
     }
     /// How many frames of its recording it plays.
     pub fn recorded(&self) -> f64 {
@@ -252,6 +267,8 @@ pub enum WarpEdit {
     /// It sounds so many hundredths of a semitone higher than its recording, and has
     /// this many frames.
     Tune(i32, u64),
+    /// Tune and set a separate formant shift, or let it follow pitch again.
+    Envelope(i32, u64, Option<i32>),
     /// No marker is left, and nothing is stretched or shifted.
     Clear,
     /// All of it is made again like this.
@@ -440,15 +457,24 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
         .as_ref()
         .map_or(&[][..], |w| if apply { w.handles() } else { &w.marks });
     let cents = match change {
-        Change::Edit(WarpEdit::Tune(cents, _)) => cents,
+        Change::Edit(WarpEdit::Tune(cents, _) | WarpEdit::Envelope(cents, _, _)) => cents,
         Change::Edit(WarpEdit::Clear) => 0,
         _ => clip.cents(),
     };
+    let formants = match change {
+        Change::Edit(WarpEdit::Envelope(_, _, target)) => target,
+        Change::Edit(WarpEdit::Clear) => None,
+        _ => clip.formants(),
+    }
+    .filter(|&target| cents != 0 || target != 0);
+    if !formants.is_none_or(is_shift) {
+        return Err("the formant shift is limited to two octaves".into());
+    }
     if !is_shift(cents) {
         return Err("the pitch goes up or down by two octaves at most".into());
     }
-    if cents != 0 && how == Elastic::Varispeed {
-        let why = "with Varispeed the pitch follows the length. Set the pitch to 0, \
+    if (cents != 0 || formants.is_some()) && how == Elastic::Varispeed {
+        let why = "with Varispeed the pitch follows the length. Reset pitch and formants, \
                    or choose another kind of Elastic Audio";
         return Err(why.into());
     }
@@ -504,12 +530,15 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
             }
             map = old.moved([first, last], &all);
         }
-        Some(WarpEdit::Tune(_, frames)) if frames == clip.frames => {}
-        Some(edit @ (WarpEdit::Stretch(..) | WarpEdit::Tune(..))) => {
+        Some(WarpEdit::Tune(_, frames) | WarpEdit::Envelope(_, frames, _))
+            if frames == clip.frames => {}
+        Some(edit @ (WarpEdit::Stretch(..) | WarpEdit::Tune(..) | WarpEdit::Envelope(..))) => {
             let end = clip.start + clip.frames;
             let (ahead, to) = match edit {
                 WarpEdit::Stretch(ahead, to) => (ahead, to),
-                WarpEdit::Tune(_, frames) => (false, clip.start.saturating_add(frames)),
+                WarpEdit::Tune(_, frames) | WarpEdit::Envelope(_, frames, _) => {
+                    (false, clip.start.saturating_add(frames))
+                }
                 _ => (false, end),
             };
             let frames = match ahead {
@@ -539,7 +568,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
         map = old.bent([first, last], bend, (length, more));
     }
     map.check()?;
-    if cents != 0 && map.0.is_empty() {
+    if (cents != 0 || formants.is_some()) && map.0.is_empty() {
         // It says where the file begins.
         mark(&mut map, first);
     }
@@ -550,7 +579,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
             .iter()
             .any(|w| w.media != clip.media || w.live.is_some());
     let quiet = matches!(edit, Some(WarpEdit::Add(_))) && stretched;
-    let plain = map.plain() && !quiet && cents == 0;
+    let plain = map.plain() && !quiet && cents == 0 && formants.is_none();
     // Where anything of a clip goes that is heard with a moment of the recording.
     let along = |at: i64| match edit {
         _ if bent.is_some() => bent.map_or(at, |bend| (bend.goes)(at)),
@@ -633,6 +662,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
             marks: vec![],
             handles: vec![],
             cents,
+            formants,
             live: None,
             cuts: vec![],
         });
@@ -643,6 +673,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
                 handle.at = settle(handle.at);
             }
         }
+        warp.formants = formants;
         (warp.how, warp.marks, warp.cents) = (how, marks.clone(), cents);
         (new.start, new.offset, new.frames) = (start, first, last - first);
         new.fades = side.fades.map(|f| {
@@ -742,7 +773,7 @@ impl Session {
             c.props
                 .warp
                 .as_ref()
-                .map(|w| (w.marks.clone(), w.handles.clone(), w.cents))
+                .map(|w| (w.marks.clone(), w.handles.clone(), w.cents, w.formants))
         };
         let mut all = vec![(t, c)];
         for other in self.paired([t]).into_iter().filter(|o| *o != t) {
@@ -1133,7 +1164,11 @@ impl Session {
             }
             let audio = heard.iter().map(|h| h.audio.clone()).collect();
             let long = usize::try_from(length)?;
-            let how = (how, clips.first().map_or(0, Clip::cents));
+            let how = (
+                how,
+                clips.first().map_or(0, Clip::cents),
+                clips.first().and_then(Clip::formants),
+            );
             let sounds = Sounds::new(audio, &map, long, how, rate, &mut Default::default());
             let made = sounds.whole(watch)?;
             for (h, audio) in heard.iter().zip(made).filter(|(h, _)| !h.used.is_empty()) {
