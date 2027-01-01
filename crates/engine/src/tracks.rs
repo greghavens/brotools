@@ -41,6 +41,10 @@ pub struct TrackProps {
     /// Red, green and blue, once one was chosen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
+    /// The number of its color in the Pro Tools file it came from. What that looks like is
+    /// not known, so it is only kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_color: Option<i16>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comments: String,
     /// How its notes are shown in the Score Editor.
