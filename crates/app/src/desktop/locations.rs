@@ -282,6 +282,48 @@ mod tests {
         assert_eq!(studio.doc.as_ref().unwrap().locations.len(), 1);
         studio.run(Action::Undo(true))?;
         assert_eq!(studio.doc.as_ref().unwrap().locations[1], range);
+        let temp = tempfile::tempdir()?;
+        let first = temp.path().join("First.brotools");
+        let next = temp.path().join("Next.brotools");
+        let doc = studio.doc.as_mut().unwrap();
+        doc.tracks[0].props.comments = "Track only".into();
+        doc.save_new(&first)?;
+        assert!(!std::fs::read_to_string(&first)?.contains("project_notes"));
+        let ctx = egui::Context::default();
+        studio.open_project_notes();
+        let notes = "Vocal down 1 dB\nCafé ☕";
+        words(&mut studio, &ctx, vec![]);
+        words(&mut studio, &ctx, vec![egui::Event::Paste(notes.into())]);
+        assert!(studio.notes_changed());
+        click(&mut studio, &ctx, "Apply");
+        assert!(studio.project_notes.is_none());
+        let saved = studio.doc.as_ref().unwrap();
+        assert_eq!(saved.grouping.project_notes.as_ref(), notes);
+        saved.save_new(&next)?;
+        studio.run(Action::Undo(false))?;
+        assert!(
+            studio
+                .doc
+                .as_ref()
+                .unwrap()
+                .grouping
+                .project_notes
+                .is_empty()
+        );
+        studio.run(Action::Undo(true))?;
+        studio.open_project_notes();
+        assert_eq!(studio.project_notes.as_deref(), Some(notes));
+        studio.project_notes.as_mut().unwrap().clear();
+        click(&mut studio, &ctx, "Cancel");
+        assert!(studio.project_notes.is_none());
+        let back = Session::load(&next)?;
+        assert_eq!(back.grouping.project_notes.as_ref(), notes);
+        assert_eq!(back.tracks[0].props.comments, "Track only");
+        assert_eq!(
+            back.grouping.project_notes,
+            studio.doc.as_ref().unwrap().grouping.project_notes
+        );
+        assert!(Session::load(&first)?.grouping.project_notes.is_empty());
         Ok(())
     }
     /// What a frame of both windows writes, and where.
@@ -306,6 +348,7 @@ mod tests {
             ..Default::default()
         };
         let out = ctx.run(input, |ctx| {
+            studio.project_notes_dialog(ctx);
             studio.location_editor(ctx);
             studio.edit_tempo(ctx);
         });
