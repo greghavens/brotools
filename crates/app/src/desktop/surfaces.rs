@@ -22,12 +22,20 @@ const HOLD: Duration = Duration::from_millis(400);
 /// Without an answer from the session for this long, the last state is shown.
 const PATIENCE: Duration = Duration::from_millis(500);
 
+#[path = "teaching.rs"]
+mod teaching;
+
 #[derive(Default)]
 struct Board {
     /// Batches of events the state already includes.
     applied: u64,
     state: Arc<State>,
     errors: Vec<Option<String>>,
+    /// The user teaches it, so it controls nothing. What it has sent since is for that.
+    learns: bool,
+    bytes: Vec<u8>,
+    /// What it was taught, to go on with.
+    fresh: Option<Profile>,
 }
 fn open(board: &Mutex<Board>) -> MutexGuard<'_, Board> {
     board.lock().unwrap_or_else(PoisonError::into_inner)
@@ -86,7 +94,21 @@ fn run<P: Ports>(
     let (mut sent, mut level) = (0, Duration::ZERO);
     while !stop.load(Relaxed) {
         let now = start.elapsed();
-        let events = driver.poll(now);
+        let (learns, fresh) = {
+            let mut board = open(board);
+            (board.learns, board.fresh.take())
+        };
+        if let Some(Err(e)) = fresh.map(|p| driver.take_up(&p, now)) {
+            eprintln!("Control surface: {e}");
+        }
+        let (bytes, events) = match learns {
+            true => driver.listen(now),
+            false => (vec![], driver.poll(now)),
+        };
+        if !bytes.is_empty() {
+            open(board).bytes.extend(bytes);
+            ctx.request_repaint();
+        }
         if !events.is_empty() {
             sent += 1;
             if send.send(events).is_err() {
@@ -106,6 +128,10 @@ fn run<P: Ports>(
         if applied == sent {
             level = now;
         }
+        if learns {
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        }
         if now.saturating_sub(level) < PATIENCE && applied != sent {
             std::thread::sleep(Duration::from_millis(2));
             continue;
@@ -118,6 +144,8 @@ fn run<P: Ports>(
 /// A surface the user has set up, kept for the next start.
 struct Desk {
     profile: String,
+    /// Of one that the user has taught, as in a profile file.
+    own: Option<String>,
     /// The unit from the left with the transport.
     main: u8,
     pairs: Vec<Pair>,
@@ -140,6 +168,7 @@ impl Desk {
         };
         Self {
             profile,
+            own: None,
             main,
             pairs,
             worker,
@@ -152,6 +181,9 @@ fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<
         .find(|p| p.name == name)
         .ok_or("this surface is no longer known")?;
     (profile.main, profile.units) = (main, u8::try_from(pairs.len())?);
+    begin(profile, pairs, ctx)
+}
+fn begin(profile: Profile, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
     let (pairs, ctx) = (pairs.to_vec(), ctx.clone());
     if profile.protocol != Protocol::Osc {
         return Worker::start(Midi::default(), &profile, pairs, ctx);
@@ -185,17 +217,19 @@ struct Panel {
     pairs: Vec<Pair>,
     names: Names,
     error: String,
+    lesson: Option<teaching::Lesson>,
 }
 impl Panel {
     fn new() -> Self {
         let mut panel = Self {
             page: Page::default(),
-            profiles: built_in(),
+            profiles: teaching::profiles(),
             picked: 0,
             main: 0,
             pairs: vec![],
             names: Names::default(),
             error: String::new(),
+            lesson: None,
         };
         panel.fit();
         panel
@@ -346,6 +380,7 @@ impl Surfaces {
         };
         self.desks.push(Desk {
             profile: profile.into(),
+            own: None,
             main: 0,
             pairs: vec![pair],
             worker: Err("not started".into()),
@@ -363,8 +398,11 @@ impl Surfaces {
         };
         let read = serde_json::from_slice::<Value>(&bytes).unwrap_or_default();
         self.desks.clear();
-        for (profile, main, pairs) in understood(&read) {
-            let desk = Desk::new(profile, main, pairs, &self.desks, ctx);
+        for (profile, main, pairs, own) in understood(&read) {
+            let desk = match own {
+                Some(own) => Desk::taught(profile, own, pairs, &self.desks, ctx),
+                None => Desk::new(profile, main, pairs, &self.desks, ctx),
+            };
             self.desks.push(desk);
         }
     }
@@ -375,7 +413,11 @@ impl Surfaces {
         let pair = |p: &Pair| json!([p.input, p.output]);
         let desk = |d: &Desk| {
             let pairs: Vec<_> = d.pairs.iter().map(pair).collect();
-            json!({"profile": d.profile, "main": d.main, "ports": pairs})
+            let mut all = json!({"profile": d.profile, "main": d.main, "ports": pairs});
+            if let Some(own) = &d.own {
+                all["own"] = json!(own);
+            }
+            all
         };
         self.desks.iter().map(desk).collect()
     }
@@ -396,7 +438,9 @@ pub(super) fn write(file: &Path, bytes: &[u8]) -> Result<()> {
     temp.persist(file)?;
     Ok(())
 }
-fn understood(file: &Value) -> Vec<(String, u8, Vec<Pair>)> {
+/// The profile, the main unit, the ports, and what the user has taught.
+type Kept = (String, u8, Vec<Pair>, Option<String>);
+fn understood(file: &Value) -> Vec<Kept> {
     let word = |v: &Value| v.as_str().map(str::to_owned);
     let pair = |v: &Value| {
         Some(Pair {
@@ -407,7 +451,8 @@ fn understood(file: &Value) -> Vec<(String, u8, Vec<Pair>)> {
     let desk = |v: &Value| {
         let pairs = v["ports"].as_array()?.iter().map(pair);
         let main = v["main"].as_u64().unwrap_or(0).try_into().ok()?;
-        Some((word(&v["profile"])?, main, pairs.collect::<Option<_>>()?))
+        let pairs = pairs.collect::<Option<_>>()?;
+        Some((word(&v["profile"])?, main, pairs, word(&v["own"])))
     };
     let all = file.as_array().into_iter().flatten();
     all.filter_map(desk).take(MOST).collect()
@@ -899,6 +944,10 @@ impl Studio {
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let (mut remove, mut add) = (None, false);
         egui::Modal::new("peripherals".into()).show(ctx, |ui| {
+            if panel.lesson.is_some() {
+                self.surfaces.lesson(ui, &mut panel);
+                return;
+            }
             ui.set_width(560.);
             ui.heading("Peripherals");
             ui.horizontal(|ui| {
@@ -931,6 +980,7 @@ impl Studio {
                         remove = Some(n);
                     }
                     ui.strong(&desk.profile);
+                    teaching::offer(ui, n, desk, &mut panel.lesson);
                     let troubles = match &desk.worker {
                         Ok(worker) => open(&worker.board)
                             .errors
@@ -966,7 +1016,11 @@ impl Studio {
                 if let Some(note) = profile.map(|p| &p.note).filter(|n| !n.is_empty()) {
                     ui.label(note);
                 }
-                if !network {
+                let own = panel.picked + 1 == panel.profiles.len();
+                if own && let Err(e) = teaching::import(ui, &mut panel.profiles) {
+                    panel.error = e;
+                }
+                if !network && !own {
                     ui.horizontal(|ui| {
                         let mut units = panel.pairs.len();
                         let before = units;
@@ -1003,7 +1057,8 @@ impl Studio {
                 if network {
                     ui.label("Bro Tools listens to this device only.");
                 }
-                let ready = |p: &Pair| !p.input.is_empty() && (network || !p.output.is_empty());
+                let free = network || own;
+                let ready = |p: &Pair| !p.input.is_empty() && (free || !p.output.is_empty());
                 let clash = clash(&panel.pairs, &self.surfaces.desks, network)
                     .or_else(|| played(&panel.pairs, self.inputs.on()));
                 if let Some(e) = &clash {
@@ -1037,8 +1092,16 @@ impl Studio {
         }
         if add && let Some(profile) = panel.profiles.get(panel.picked) {
             let (name, pairs) = (profile.name.clone(), panel.pairs.clone());
-            let desk = Desk::new(name, panel.main, pairs, &self.surfaces.desks, ctx);
+            let own = panel.picked + 1 == panel.profiles.len();
+            let desk = match own.then(|| profile.to_toml()) {
+                Some(Ok(text)) => Desk::taught(name, text, pairs, &self.surfaces.desks, ctx),
+                _ => Desk::new(name, panel.main, pairs, &self.surfaces.desks, ctx),
+            };
+            if own && profile.controls.is_empty() {
+                panel.lesson = teaching::Lesson::new(self.surfaces.desks.len(), &desk);
+            }
             self.surfaces.desks.push(desk);
+            panel.profiles = teaching::profiles();
             panel.fit();
         }
         if (add || remove.is_some())
@@ -1494,6 +1557,7 @@ mod tests {
             let mut studio = studio();
             studio.surfaces.desks.push(Desk {
                 profile: "HUI".into(),
+                own: None,
                 main: 0,
                 pairs: vec![],
                 worker: Err("not started".into()),
@@ -1521,6 +1585,7 @@ mod tests {
         let mut studio = studio();
         let desk = Desk {
             profile: "HUI".into(),
+            own: None,
             main: 0,
             pairs: vec![],
             worker: Err("not started".into()),
@@ -1598,6 +1663,7 @@ mod tests {
         assert_eq!(clash(&[Pair::default(), Pair::default()], &[], false), None);
         let desk = Desk {
             profile: "HUI".into(),
+            own: None,
             main: 0,
             pairs: one.to_vec(),
             worker: Err("not started".into()),
@@ -1619,12 +1685,13 @@ mod tests {
         let mut surfaces = Surfaces::default();
         surfaces.desks.push(Desk {
             profile: "HUI".into(),
+            own: None,
             main: 2,
             pairs: pairs.clone(),
             worker: Err("not started".into()),
         });
         let read = understood(&surfaces.written());
-        assert_eq!(read, [("HUI".to_owned(), 2, pairs)]);
+        assert_eq!(read, [("HUI".to_owned(), 2, pairs, None)]);
         assert!(understood(&json!({"profile": 1})).is_empty());
         assert!(understood(&json!([{"profile": "HUI", "ports": [["one"]]}])).is_empty());
     }
