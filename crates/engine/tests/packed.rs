@@ -63,6 +63,49 @@ fn heard(path: &Path) -> Result<Vec<f32>> {
     })
 }
 #[test]
+fn multichannel_flac_becomes_ordered_mono_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for channels in 3..=8u16 {
+        let path = dir.path().join(format!("Wide{channels}.flac"));
+        let file = BufWriter::new(File::create(&path)?);
+        let mut out = FlacTake::new(file, channels, 48000, Depth::Int24, "Wide")?;
+        let signal = |frame: usize, ch: usize| (ch * 256 + frame % 251) as f32 / 4096.;
+        for frame in 0..17001 {
+            for ch in 0..usize::from(channels) {
+                out.write_sample(signal(frame, ch))?;
+            }
+        }
+        out.finalize()?;
+        drop(out);
+        for rate in [48000, 44100] {
+            let parts = brotools_engine::convert_tracks(
+                &path,
+                (rate, Quality::Low),
+                dir.path(),
+                &Default::default(),
+                (&Watch::default(), [0., 1.]),
+            )?;
+            assert_eq!(parts.len(), usize::from(channels));
+            for (ch, part) in parts.iter().enumerate() {
+                let values = heard(&part.file)?;
+                assert_eq!(
+                    values.len() as u64,
+                    brotools_engine::frames_at(17001, 48000, rate)
+                );
+                assert!(part.file.ends_with(format!(
+                    "Wide{channels}-ch{:02}{}.wav",
+                    ch + 1,
+                    if rate == 48000 { "" } else { "-02" }
+                )));
+                if rate == 48000 {
+                    assert!(values.iter().enumerate().all(|(i, x)| *x == signal(i, ch)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+#[test]
 fn packed_files_become_the_audio_they_hold() -> Result<()> {
     let dir = tempfile::tempdir()?;
     // What is written as FLAC comes back as it was, and a wrong bit is noticed.
