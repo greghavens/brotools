@@ -170,8 +170,7 @@ impl What {
     pub(super) fn plug_reads(self, track: &Track, spot: f32) -> String {
         match self.plug(track) {
             Some((_, Own::Ours(p))) => faces::written(p, p.at(spot)),
-            Some((_, Own::Theirs(_, c))) if c.steps => c.at(spot).to_string(),
-            Some((_, Own::Theirs(_, c))) => format!("{:.2}", c.at(spot)),
+            Some((_, Own::Theirs(_, c))) => c.reads(spot),
             Some((_, Own::Bypass)) if spot > 0.5 => "bypassed".into(),
             _ => "on".into(),
         }
@@ -436,6 +435,10 @@ impl Studio {
                         least,
                         most,
                         steps: knob.kind.steps,
+                        unit: knob.words.unit.clone(),
+                        names: (knob.words.names.iter())
+                            .map(|(value, name)| (value.to_string(), name.clone()))
+                            .collect(),
                     };
                     own.automated.insert(place, control);
                 }
