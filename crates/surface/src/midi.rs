@@ -1,6 +1,6 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
 use crate::{
-    Names, Pair, Port, Ports,
+    Names, Pair, Port, Ports, Protocol, console,
     identity::{Called, Identity, Port as Listed},
     inputs::Inputs,
     keys::{Found, Gate as Keys, Line, Source, Watch},
@@ -26,7 +26,8 @@ const WAITING: usize = 2048;
 const REUSED: bool = cfg!(target_os = "linux");
 const CLIENT: &str = "Bro Tools";
 
-/// The MIDI ports of this computer.
+/// The MIDI ports of this computer, and those of Digi 002 and 003 consoles. These have
+/// the same name for both directions.
 #[derive(Default)]
 pub struct Midi {
     /// Inputs and outputs. Open ports keep watch on them.
@@ -148,6 +149,10 @@ fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
 }
 
 impl Ports for Midi {
+    fn carries(&self, protocol: Protocol, pair: &Pair) -> bool {
+        let console = matches!(protocol, Protocol::Digi002 | Protocol::Digi003);
+        console == console::owns(&pair.input) && console == console::owns(&pair.output)
+    }
     fn expect(&mut self, pairs: &[Pair]) {
         *lock(&self.known) = (
             Identity::new(pairs.iter().map(|p| &*p.input), REUSED),
@@ -159,12 +164,23 @@ impl Ports for Midi {
     }
     fn names(&mut self) -> Result<Names, String> {
         let _turn = turn();
-        Ok(Names {
+        let mut names = Names {
             inputs: inputs(&input()?, Inputs::look).1,
             outputs: outputs(&output()?).1,
-        })
+        };
+        for name in console::names() {
+            names.inputs.push(name.clone());
+            names.outputs.push(name);
+        }
+        Ok(names)
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
+        if console::owns(&pair.input) {
+            return match pair.input == pair.output {
+                true => console::open(&pair.input),
+                false => Err("a console needs the same port for both directions".into()),
+            };
+        }
         let turn = turn_soon()?;
         let (from, to) = (input()?, output()?);
         let (sources, inputs) = inputs(&from, Inputs::look);
