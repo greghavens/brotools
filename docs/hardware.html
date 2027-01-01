@@ -200,12 +200,21 @@
 <figure class="shot"><img src="img/machine-control-1160.webp" srcset="img/machine-control-1000.webp 1000w, img/machine-control-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="590" alt="The Machine Control page: Bro Tools runs the machine on the chosen port." loading="lazy"></figure>
 <h2 id="not-working">What does not work, and why</h2>
 <ul>
-  <li><strong>EUCON.</strong> The language of the boards by Avid is closed. S1, S3, Dock and the Artist series can be used on Mac and Windows, as Avid's EuControl translates for them. There is no EuControl for Linux.</li>
-  <li><strong>The network of the Digidesign desks.</strong> See <a href="#digidesign">above</a>. A D-Control and a second Fader Module of a D-Command work with Pro Tools only.</li>
-  <li><strong>Digi 002 as a board on Mac and Windows.</strong> Bro Tools reaches the controls of the Digi 002 and 003 <a href="#boards">on Linux</a> only. A Digi 002 Rack has none. Its inputs and outputs work wherever your system has a driver.</li>
-  <li><strong>The signal processors on HDX, HD Accel and Carbon.</strong> Avid does not open them to other programs. The inputs and outputs of such a card can be used where Avid's driver offers them as an audio device. We know of no such driver for Linux.</li>
-  <li><strong>Preamps, phantom power and the mixer inside an interface.</strong> Set them in the program or on the front of the interface.</li>
-  <li><strong>Dante and other sound over the network</strong> work only as an audio device of your system, for example with a virtual sound card by the maker.</li>
+  <li><strong>EUCON.</strong> Bro Tools does not speak this language of the boards by Avid. On Mac and Windows, S1, S3, Dock and the Artist series can be used all the same, as Avid's EuControl translates for them. We know of no EuControl for Linux. S4 and S6 use other software by Avid, and we do not know whether they work.</li>
+  <li><strong>The network of the Digidesign desks.</strong> Bro Tools does not speak it. See <a href="#digidesign">above</a> for the way through V-Control Pro. That program takes a D-Control with Pro Tools only, and its guide describes a second Fader Module of a D-Command with Pro Tools only. This is a limit of V-Control Pro and not of the desks.</li>
+  <li><strong>Digi 002 and 003 as boards on Mac and Windows.</strong> Bro Tools reaches their controls <a href="#boards">on Linux</a> only. Elsewhere a 003 can be used in its MIDI mode or through V-Control Pro, and a Digi 002 cannot. A Digi 002 Rack has no faders anywhere. The inputs and outputs of all of them work wherever your system has a driver.</li>
+  <li><strong>The signal processors on HDX, HD Accel and Carbon.</strong> They run plug-ins for Avid's own programs. We know of no way that Avid gives other programs to use them. In Bro Tools your computer does that work.</li>
+  <li><p><strong>The inputs and outputs of Avid's cards and of Carbon.</strong> These depend on a driver:</p>
+    <p>On a Mac, Avid's driver offers HDX, HD Native and Carbon to every program through Core Audio, so also to Bro Tools. We know of no current driver for HD Accel.</p>
+    <p>On Windows, Avid's driver for HDX and HD Native is an ASIO driver. Bro Tools as you download it has no ASIO, so it cannot use these cards there. Carbon came out for the Mac only, and we know of no Windows driver for it.</p>
+    <p>On Linux, others have made an experimental driver for HD Native. For HDX, HD Accel and Carbon we know of none.</p>
+  </li>
+  <li><strong>Preamps, phantom power and the mixer inside an interface.</strong> Bro Tools cannot set them. This is a limit of Bro Tools, as many interfaces let other programs do so. Use the maker's program or the controls on the interface.</li>
+  <li><p><strong>Dante, AVB and AES67.</strong> Bro Tools has no network sound of its own. It uses what your system shows as an audio device:</p>
+    <p>Dante Virtual Soundcard makes one for Dante. It is for Mac and Windows.</p>
+    <p>A Mac takes AVB interfaces without another program. Choose them in Audio MIDI Setup, in the Network Device Browser.</p>
+    <p>On Linux, AES67 and AVB streams can be PipeWire devices, as the projects that make this possible say. We have not tried it.</p>
+  </li>
 </ul>
 <nav class="next" aria-label="More documentation"><a rel="prev" href="midi.html"><span>Previous</span>MIDI</a><a rel="next" href="open.html"><span>Next</span>Opening sessions</a></nav>
     </main>
