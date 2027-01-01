@@ -1,8 +1,9 @@
 //! The Workspace browser: folders with their audio files and sessions, searched on a
-//! thread of its own. It only reads.
+//! thread of its own. It only reads, but for copies of files that a session takes in.
 use super::*;
 use crate::desktop::tracks::{list_head, row};
-use brotools_engine::Clip;
+use brotools_engine::{Clip, Fetched, Mixer, Session, Track, Watch, discard};
+use egui::{Key, Modifiers};
 use skin::*;
 use std::{
     cmp::Ordering,
@@ -21,6 +22,9 @@ const COLUMNS: usize = 80;
 /// The longest file that is played, which takes a gigabyte of memory.
 const LONGEST: u64 = 1 << 27;
 const PLACES: f32 = 130.;
+const ROW: f32 = 16.;
+/// A search has so many rows at most.
+const LINES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -208,6 +212,45 @@ impl Sought {
         })
     }
 }
+/// One row of a search, as it is typed.
+#[derive(Clone, PartialEq, Debug, Default)]
+struct Line {
+    field: Field,
+    how: How,
+    word: String,
+}
+/// What the rows ask for that have a word: all of it, or any.
+#[derive(Clone, PartialEq, Debug)]
+struct Search {
+    lines: Vec<Sought>,
+    any: bool,
+}
+impl Search {
+    fn new(lines: &[Line], any: bool) -> Option<Self> {
+        let sought = |l: &Line| Sought {
+            field: l.field,
+            how: l.how,
+            word: l.word.trim().to_lowercase(),
+        };
+        let lines = lines.iter().map(sought).filter(|s| !s.word.is_empty());
+        let lines = lines.collect::<Vec<_>>();
+        (!lines.is_empty()).then_some(Self { lines, any })
+    }
+    fn holds(&self, entry: &Entry) -> bool {
+        match self.any {
+            true => self.lines.iter().any(|l| l.holds(entry)),
+            false => self.lines.iter().all(|l| l.holds(entry)),
+        }
+    }
+    /// Whether it is out already by what needs no look into the file.
+    fn rules_out(&self, entry: &Entry) -> bool {
+        let early = |s: &&Sought| matches!(s.field, Field::Name | Field::Kind | Field::Date);
+        match self.any {
+            true => self.lines.iter().all(|l| early(&l) && !l.holds(entry)),
+            false => self.lines.iter().filter(early).any(|l| !l.holds(entry)),
+        }
+    }
+}
 enum Found {
     Some(Vec<Entry>),
     /// Nothing more comes. Tells what is missing.
@@ -215,7 +258,7 @@ enum Found {
 }
 /// Lists a folder, or looks for files in it and below it. Links to folders are not
 /// followed below it, so nothing goes in circles.
-fn scan(folder: PathBuf, sought: Option<Sought>, stop: &AtomicBool, out: &mpsc::Sender<Found>) {
+fn scan(folder: PathBuf, sought: Option<Search>, stop: &AtomicBool, out: &mpsc::Sender<Found>) {
     let (mut found, mut count, mut visits) = (Vec::new(), 0, 0);
     let mut sent = Instant::now();
     let mut told = String::new();
@@ -265,13 +308,7 @@ fn scan(folder: PathBuf, sought: Option<Sought>, stop: &AtomicBool, out: &mpsc::
                 },
             };
             let mut entry = Entry::new(path, kind, &meta);
-            let early = |s: &&Sought| matches!(s.field, Field::Name | Field::Kind | Field::Date);
-            // What needs no look into the file comes first.
-            if sought
-                .as_ref()
-                .filter(early)
-                .is_some_and(|s| !s.holds(&entry))
-            {
+            if sought.as_ref().is_some_and(|s| s.rules_out(&entry)) {
                 continue;
             }
             if let Kind::Audio(_) = kind {
@@ -351,17 +388,81 @@ impl<T> Drop for Job<T> {
     }
 }
 type Outline = Vec<[f32; 2]>;
-/// What plays one file, and for how many seconds.
-type Loaded = std::result::Result<(Player, f64), String>;
+/// What plays one file, for how many seconds, and its strip.
+type Loaded = std::result::Result<(Player, f64, Track), String>;
 
+/// How files are played from here.
+struct Preview {
+    gain: f32,
+    /// One is heard as soon as it is selected.
+    auto: bool,
+    /// The space bar is for the files while a browser is in front.
+    space: bool,
+}
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            gain: 1.,
+            auto: false,
+            space: false,
+        }
+    }
+}
+/// One that is heard, with the fader that it goes through.
+struct Heard {
+    path: PathBuf,
+    ctrl: Arc<Control>,
+    mixer: Mixer,
+    strip: Track,
+}
+impl Heard {
+    fn fade(&mut self, gain: f32) {
+        self.strip.gain = gain;
+        self.mixer.fade(0, &self.strip);
+    }
+}
+/// Files on their way into the folder of the session, and where their clips go then: on
+/// this track, or on new ones, at a time, or to the Clip List alone.
+struct Copying {
+    job: thread::JoinHandle<std::result::Result<Fetched, String>>,
+    watch: Arc<Watch>,
+    held: clip_list::Held,
+    to: Landing,
+}
+pub(super) type Landing = Option<(Option<usize>, u64)>;
 #[derive(Default)]
 pub(super) struct Workspace {
     pub open: bool,
+    /// They are open and do not show.
+    behind: bool,
+    all: Vec<Browser>,
+    /// How many there have been.
+    count: u64,
+    /// The one that had the keys last, which lies on top of the others.
+    last: Option<u64>,
+    places: Vec<(String, PathBuf)>,
+    finding: Option<Job<Vec<(String, PathBuf)>>>,
+    preview: Preview,
+    /// A file on its way to be heard, and the one that was asked for since. There is
+    /// never another one on its way, also while the window is closed. One that was
+    /// told to stop is no longer heard.
+    load: Option<(PathBuf, Job<Loaded>)>,
+    next: Option<PathBuf>,
+    heard: Option<Heard>,
+    /// A session that waits for the answer what becomes of the changes.
+    pub leaving: Option<PathBuf>,
+    /// The next session may be opened over them.
+    pub discard: bool,
+    copying: Option<Copying>,
+}
+/// One window.
+#[derive(Default)]
+struct Browser {
+    id: u64,
     folder: PathBuf,
-    word: String,
-    field: Field,
-    how: How,
-    sought: Option<Sought>,
+    lines: Vec<Line>,
+    any: bool,
+    sought: Option<Search>,
     rows: Vec<Entry>,
     chosen: HashSet<PathBuf>,
     anchor: Option<PathBuf>,
@@ -371,30 +472,26 @@ pub(super) struct Workspace {
     descending: bool,
     scan: Option<Job<Found>>,
     told: String,
-    places: Vec<(String, PathBuf)>,
-    finding: Option<Job<Vec<(String, PathBuf)>>>,
     waves: HashMap<PathBuf, Option<Outline>>,
     /// One is drawn after the other.
     wave: Option<(PathBuf, Job<Option<Outline>>)>,
-    /// A file on its way to be heard, and the one that was asked for since. There is
-    /// never another one on its way, also while the window is closed. One that was
-    /// told to stop is no longer heard.
-    load: Option<(PathBuf, Job<Loaded>)>,
-    next: Option<PathBuf>,
-    heard: Option<(PathBuf, Arc<Control>)>,
     /// Where the window is.
     area: Option<Rect>,
+    layer: Option<egui::LayerId>,
     /// Whether it has the keys, while it is open.
     front: Option<bool>,
-    /// A session that waits for the answer what becomes of the changes.
-    pub leaving: Option<PathBuf>,
-    /// The next session may be opened over them.
-    pub discard: bool,
+    /// The first row of the search is to have them.
+    types: bool,
+    /// What the list shows, from where and how high, and the row that it is to go to.
+    seen: (f32, f32),
+    reveal: Option<usize>,
 }
 enum Ask {
     Open(PathBuf),
     Hear(PathBuf),
     Take(Vec<PathBuf>),
+    /// Another browser for this folder.
+    New(PathBuf),
 }
 impl Workspace {
     /// Whatever is on its way to be heard comes too late.
@@ -405,28 +502,76 @@ impl Workspace {
         }
     }
     pub fn asks(&self) -> bool {
-        self.leaving.is_some()
+        self.leaving.is_some() || self.copies()
     }
-    /// Whether the window lies over this place.
+    /// Files are being copied.
+    pub fn copies(&self) -> bool {
+        self.copying.is_some()
+    }
+    /// Whether a window lies over this place.
     pub fn covers(&self, at: egui::Pos2) -> bool {
-        self.area.is_some_and(|area| area.contains(at))
+        let mut areas = self.all.iter().filter_map(|b| b.area);
+        areas.any(|area| area.contains(at))
     }
+    /// The one that has the keys.
+    fn front(&mut self) -> Option<&mut Browser> {
+        let shown = self.open && !self.behind;
+        let mut all = self.all.iter_mut().filter(|_| shown);
+        all.find(|b| b.front == Some(true))
+    }
+    fn lead(&mut self, id: Option<u64>) {
+        for own in &mut self.all {
+            own.front = Some(Some(own.id) == id);
+        }
+    }
+    fn add(&mut self, folder: PathBuf) {
+        self.count += 1;
+        self.lead(None);
+        let mut new = Browser {
+            id: self.count,
+            lines: vec![Line::default()],
+            front: Some(true),
+            ..Browser::default()
+        };
+        new.go(folder);
+        self.all.push(new);
+        (self.open, self.behind) = (true, false);
+        let job = Job::new(|_, out| _ = out.send(volumes()));
+        self.finding = job.ok();
+    }
+    fn follow(&mut self) {
+        if let Some(Ok(all)) = self.finding.as_ref().map(|f| f.from.try_recv()) {
+            (self.places, self.finding) = (all, None);
+        }
+        self.all.iter_mut().for_each(Browser::follow);
+    }
+    /// They stay open and show no more, and the keys are for the session.
+    fn hide(&mut self) {
+        self.behind = true;
+        for own in &mut self.all {
+            (own.area, own.front) = (None, Some(false));
+        }
+    }
+    fn show(&mut self, ctx: &egui::Context) {
+        self.behind = false;
+        self.lead(self.last);
+        for layer in self.all.iter().filter_map(|b| b.layer) {
+            ctx.move_to_top(layer);
+        }
+    }
+}
+impl Browser {
     fn go(&mut self, folder: PathBuf) {
         self.folder = folder;
-        self.word.clear();
+        self.lines.iter_mut().for_each(|l| l.word.clear());
         self.search();
     }
     /// Lists the folder anew, or what is sought in it.
     fn search(&mut self) {
-        let word = self.word.trim().to_lowercase();
-        self.sought = (!word.is_empty()).then_some(Sought {
-            field: self.field,
-            how: self.how,
-            word,
-        });
+        self.sought = Search::new(&self.lines, self.any);
         (self.rows, self.waves, self.wave) = Default::default();
         self.chosen.clear();
-        (self.anchor, self.clicked) = (None, None);
+        (self.anchor, self.clicked, self.reveal) = (None, None, None);
         self.told.clear();
         let (folder, sought) = (self.folder.clone(), self.sought.clone());
         // The old one ends with this.
@@ -448,9 +593,6 @@ impl Workspace {
             if over {
                 self.scan = None;
             }
-        }
-        if let Some(Ok(all)) = self.finding.as_ref().map(|f| f.from.try_recv()) {
-            (self.places, self.finding) = (all, None);
         }
         if let Some((path, job)) = &self.wave {
             match job.from.try_recv() {
@@ -479,7 +621,7 @@ impl Workspace {
         });
     }
     fn busy(&self) -> bool {
-        self.scan.is_some() || self.finding.is_some() || self.wave.is_some()
+        self.scan.is_some() || self.wave.is_some()
     }
     /// Every audio file that comes along with this one.
     fn along(&self, n: usize) -> Vec<PathBuf> {
@@ -515,9 +657,100 @@ impl Workspace {
         }
         self.anchor = Some(path);
     }
-    fn tools(&mut self, ui: &mut egui::Ui) {
+    /// The file that a preview is for.
+    fn target(&self) -> Option<&Path> {
+        let audio = |e: &&Entry| self.chosen.contains(&e.path) && matches!(e.kind, Kind::Audio(_));
+        let mut all = self.rows.iter().filter(audio);
+        let last = all.clone().find(|e| Some(&e.path) == self.anchor.as_ref());
+        last.or_else(|| all.next()).map(|e| e.path.as_path())
+    }
+    /// The folder that is selected.
+    fn chosen_folder(&self) -> Option<PathBuf> {
+        let on = |e: &&Entry| self.chosen.contains(&e.path) && e.kind == Kind::Folder;
+        self.rows.iter().find(on).map(|e| e.path.clone())
+    }
+    /// Selects the row that is so many further down, and shows it.
+    fn step(&mut self, by: isize, keys: Modifiers) {
+        let Some(last) = self.rows.len().checked_sub(1) else {
+            return;
+        };
+        let now = self.clicked.as_ref().or(self.anchor.as_ref());
+        let now = now.and_then(|own| self.rows.iter().position(|e| e.path == *own));
+        let to = match now {
+            Some(n) => n.saturating_add_signed(by).min(last),
+            None if by < 0 => last,
+            None => 0,
+        };
+        if keys.shift {
+            self.chosen.clear();
+        }
+        self.press(to, keys);
+        self.reveal = Some(to);
+    }
+    /// From one row of a search to two, or back to the first.
+    fn turn_search(&mut self) {
+        match self.lines.len() {
+            1 => self.lines.push(Line::default()),
+            _ => {
+                self.lines.truncate(1);
+                self.search();
+            }
+        }
+        self.types = true;
+    }
+    fn add_line(&mut self) {
+        if self.lines.len() < LINES {
+            self.lines.push(Line::default());
+        }
+    }
+    fn drop_line(&mut self, n: usize) {
+        if self.lines.len() > 1 && !self.lines.remove(n).word.trim().is_empty() {
+            self.search();
+        }
+    }
+    /// Starts and ends the preview of what is selected, and sets how loud it is.
+    fn preview(&self, ui: &mut egui::Ui, own: &mut Preview, playing: Option<&Path>) -> Option<Ask> {
+        let mut ask = None;
+        let file = playing.or(self.target()).map(Path::to_owned);
+        let sign = if playing.is_some() { "⏹" } else { "⏵" };
+        let word = format!("{sign} Preview");
+        let press = ui.add(egui::Button::new(word).selected(own.auto));
+        let keys = zooming::clicked_with(ui.ctx());
+        if press.clicked() && keys.command {
+            own.auto ^= true;
+        } else if press.clicked() {
+            ask = file.map(Ask::Hear);
+        }
+        egui::Popup::context_menu(&press).show(|ui| {
+            menus::later(ui, &["Loop Preview"]);
+            ui.checkbox(&mut own.auto, "Auto-Preview");
+            ui.checkbox(&mut own.space, "Spacebar Toggles File Preview");
+        });
+        let mut at = mix::throw(own.gain);
+        ui.spacing_mut().slider_width = 90.;
+        let fader = ui.add(egui::Slider::new(&mut at, 0. ..=1.).show_value(false));
+        let fader = fader.on_hover_text("Preview Volume");
+        fader.widget_info(|| {
+            egui::WidgetInfo::slider(true, f64::from(mix::throw(own.gain)), "Preview Volume")
+        });
+        if fader.clicked() && window::mouse_keys_of(ui.ctx()).alt {
+            own.gain = 1.;
+        } else if fader.changed() {
+            own.gain = mix::gain_at(at);
+        }
+        let reads = format!("{} dB", mix::written(own.gain));
+        ui.label(RichText::new(reads).size(11.).color(LABEL));
+        ask
+    }
+    fn tools(
+        &mut self,
+        ui: &mut egui::Ui,
+        preview: &mut Preview,
+        playing: Option<&Path>,
+    ) -> Option<Ask> {
+        let mut ask = None;
         let mut go = None;
-        let mut again = false;
+        let (mut again, mut clear) = (false, false);
         ui.horizontal(|ui| {
             let up = self.folder.parent().map(Path::to_owned);
             if ui
@@ -526,52 +759,93 @@ impl Workspace {
             {
                 go = up;
             }
-            let shown = self.folder.display().to_string();
-            ui.add(egui::Label::new(RichText::new(shown).size(11.)).truncate());
-        });
-        ui.horizontal(|ui| {
-            let was = (self.field, self.how);
-            let name = FIELDS[self.field as usize].1;
-            egui::ComboBox::from_id_salt("workspace field")
-                .width(104.)
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for (field, name, _) in FIELDS {
-                        ui.selectable_value(&mut self.field, field, name);
-                    }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Its parts are read from the left.
+                let size = vec2(270., ui.available_height());
+                let row = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(size, row, |ui| {
+                    ask = self.preview(ui, preview, playing);
                 });
-            egui::ComboBox::from_id_salt("workspace how")
-                .width(120.)
-                .selected_text(HOWS[self.how as usize].1)
-                .show_ui(ui, |ui| {
-                    for (how, name) in HOWS {
-                        ui.selectable_value(&mut self.how, how, name);
-                    }
+                ui.with_layout(row, |ui| {
+                    let shown = self.folder.display().to_string();
+                    ui.add(egui::Label::new(RichText::new(shown).size(11.)).truncate());
                 });
-            let word = egui::TextEdit::singleline(&mut self.word)
-                .hint_text("Search this folder and those in it")
-                .desired_width(200.);
-            let word = ui.add(word);
-            let enter = word.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            again |= enter || (was != (self.field, self.how) && self.sought.is_some());
-            if ui.button("Search").clicked() {
-                again = true;
-            }
-            let on = self.sought.is_some();
-            if ui.add_enabled(on, egui::Button::new("Clear")).clicked() {
-                self.word.clear();
-                again = true;
-            }
-            if self.scan.is_some() {
-                ui.spinner();
-            }
-            let count = self.rows.len();
-            ui.label(
-                RichText::new(audio_io::counted(count, "item"))
-                    .size(11.)
-                    .color(LABEL),
-            );
+            });
         });
+        let (mut more, mut less) = (false, None);
+        let many = self.lines.len();
+        for (n, line) in self.lines.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let was = (line.field, line.how);
+                let name = FIELDS[line.field as usize].1;
+                egui::ComboBox::from_id_salt(("workspace field", n))
+                    .width(104.)
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for (field, name, _) in FIELDS {
+                            ui.selectable_value(&mut line.field, field, name);
+                        }
+                    });
+                egui::ComboBox::from_id_salt(("workspace how", n))
+                    .width(120.)
+                    .selected_text(HOWS[line.how as usize].1)
+                    .show_ui(ui, |ui| {
+                        for (how, name) in HOWS {
+                            ui.selectable_value(&mut line.how, how, name);
+                        }
+                    });
+                let word = egui::TextEdit::singleline(&mut line.word)
+                    .id_salt(("workspace word", n))
+                    .hint_text("Search this folder and those in it")
+                    .desired_width(200.);
+                let word = ui.add(word);
+                if n == 0 && std::mem::take(&mut self.types) {
+                    word.request_focus();
+                }
+                let enter = word.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let turned = was != (line.field, line.how) && !line.word.trim().is_empty();
+                again |= enter || turned && self.sought.is_some();
+                let add = ui.add_enabled(many < LINES, egui::Button::new("+"));
+                more |= add.on_hover_text("Add a row to the search").clicked();
+                let drop = ui.add_enabled(many > 1, egui::Button::new("−"));
+                if drop.on_hover_text("Remove this row").clicked() {
+                    less = Some(n);
+                }
+                if n > 0 {
+                    return;
+                }
+                if many > 1 {
+                    let name = |any| if any { "Match Any" } else { "Match All" };
+                    egui::ComboBox::from_id_salt("workspace any")
+                        .width(80.)
+                        .selected_text(name(self.any))
+                        .show_ui(ui, |ui| {
+                            for any in [false, true] {
+                                let one = ui.selectable_value(&mut self.any, any, name(any));
+                                again |= one.changed() && self.sought.is_some();
+                            }
+                        });
+                }
+                again |= ui.button("Search").clicked();
+                let on = self.sought.is_some();
+                clear = ui.add_enabled(on, egui::Button::new("Clear")).clicked();
+                if self.scan.is_some() {
+                    ui.spinner();
+                }
+                let count = audio_io::counted(self.rows.len(), "item");
+                ui.label(RichText::new(count).size(11.).color(LABEL));
+            });
+        }
+        if clear {
+            self.lines.iter_mut().for_each(|l| l.word.clear());
+            again = true;
+        }
+        if more {
+            self.add_line();
+        }
+        if let Some(n) = less {
+            self.drop_line(n);
+        }
         if !self.told.is_empty() {
             ui.label(RichText::new(&self.told).size(11.).color(RED));
         }
@@ -580,24 +854,33 @@ impl Workspace {
             None if again => self.search(),
             None => {}
         }
+        ask
     }
-    fn locations(&mut self, ui: &mut egui::Ui, session: Option<&Path>) {
+    fn locations(
+        &mut self,
+        ui: &mut egui::Ui,
+        session: Option<&Path>,
+        places: &[(String, PathBuf)],
+    ) -> Option<Ask> {
         list_head(ui, "LOCATIONS");
         let own = session.map(|p| ("Session Folder".to_owned(), p.to_owned()));
-        let mut go = None;
+        let (mut go, mut new) = (None, None);
         egui::ScrollArea::vertical()
             .id_salt("workspace places")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                for (n, (name, path)) in own.iter().chain(&self.places).enumerate() {
+                for (n, (name, path)) in own.iter().chain(places).enumerate() {
                     let on = *path == self.folder;
                     let (at, press) = row(ui, ("place", n), on);
                     name_in(ui, at, name);
                     press.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
                     });
-                    if press.clicked() {
+                    let apart = zooming::clicked_with(ui.ctx()).command;
+                    if apart && press.double_clicked() {
+                        new = Some(Ask::New(path.clone()));
+                    } else if press.clicked() && !apart {
                         go = Some(path.clone());
                     }
                 }
@@ -605,8 +888,9 @@ impl Workspace {
         if let Some(folder) = go {
             self.go(folder);
         }
+        new
     }
-    fn list(&mut self, ui: &mut egui::Ui, playing: Option<&Path>) -> Option<Ask> {
+    fn list(&mut self, ui: &mut egui::Ui, playing: Option<&Path>, auto: bool) -> Option<Ask> {
         ui.spacing_mut().item_spacing.y = 0.;
         let (head, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), 18.), egui::Sense::hover());
@@ -633,10 +917,15 @@ impl Workspace {
         }
         let (mut ask, mut go, mut pressed) = (None, None, None);
         let mut missing = None;
-        let area = egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt("workspace files")
             .auto_shrink([false, false]);
-        area.show_rows(ui, 16., self.rows.len(), |ui, seen| {
+        if let Some(n) = self.reveal.take() {
+            let (top, high) = (n as f32 * ROW, self.seen.1);
+            let to = self.seen.0.clamp((top + ROW - high).max(0.).min(top), top);
+            area = area.vertical_scroll_offset(to);
+        }
+        let shown = area.show_rows(ui, ROW, self.rows.len(), |ui, seen| {
             for n in seen {
                 let own = &self.rows[n];
                 let on = self.chosen.contains(&own.path);
@@ -684,6 +973,9 @@ impl Workspace {
                 // Both clicks were on this one, wherever it lay.
                 if press.double_clicked() && self.clicked.as_ref() == Some(&own.path) {
                     match own.kind {
+                        Kind::Folder if zooming::clicked_with(ui.ctx()).command => {
+                            ask = Some(Ask::New(own.path.clone()));
+                        }
                         Kind::Folder => go = Some(own.path.clone()),
                         Kind::Session(_) => ask = Some(Ask::Open(own.path.clone())),
                         Kind::Audio(_) => {}
@@ -699,6 +991,7 @@ impl Workspace {
                 }
             }
         });
+        self.seen = (shown.state.offset.y, shown.inner_rect.height());
         if let (Some(path), None) = (missing, &self.wave) {
             let file = path.clone();
             let job = Job::new(move |stop, out| {
@@ -712,6 +1005,9 @@ impl Workspace {
         }
         if let Some(n) = pressed {
             self.press(n, zooming::clicked_with(ui.ctx()));
+            let file = self.target().filter(|_| auto && ask.is_none());
+            let new = file.filter(|file| playing != Some(file) && *file == self.rows[n].path);
+            ask = new.map(|file| Ask::Hear(file.to_owned())).or(ask);
         }
         if let Some(folder) = go {
             self.go(folder);
@@ -753,29 +1049,170 @@ fn draw(ui: &egui::Ui, at: Rect, wave: &Outline) {
 impl Studio {
     /// Alt and ;, or the Window menu.
     pub(super) fn turn_workspace(&mut self) {
-        self.workspace.open ^= true;
-        if self.workspace.open {
-            let job = Job::new(|_, out| _ = out.send(volumes()));
-            self.workspace.finding = job.ok();
-            if self.workspace.folder.as_os_str().is_empty() {
-                let own = self.path.parent().filter(|p| p.is_absolute());
-                let home = || std::env::home_dir().unwrap_or_default();
-                let folder = own.map_or_else(home, Path::to_owned);
-                self.workspace.go(folder);
-            } else {
-                self.workspace.search();
-            }
-        } else {
-            self.close_workspace();
+        let own = &mut self.workspace;
+        if own.open && !own.behind {
+            return self.close_workspace();
         }
+        if own.all.is_empty() {
+            return self.add_browser(None);
+        }
+        (own.open, own.behind) = (true, false);
+        own.lead(own.last);
+        own.all.iter_mut().for_each(Browser::search);
+        let job = Job::new(|_, out| _ = out.send(volumes()));
+        own.finding = job.ok();
+    }
+    /// Another browser for this folder, or else for that of the session.
+    fn add_browser(&mut self, folder: Option<PathBuf>) {
+        let own = self.path.parent().filter(|p| p.is_absolute());
+        let home = || std::env::home_dir().unwrap_or_default();
+        let folder = folder.unwrap_or_else(|| own.map_or_else(home, Path::to_owned));
+        self.workspace.add(folder);
+    }
+    /// The keys of the browsers, most of them for the one in front. In a field that is
+    /// typed in only a few count. Returns whether there was one.
+    pub(super) fn workspace_keys(&mut self, ctx: &egui::Context) -> bool {
+        const ALT: Modifiers = Modifiers::ALT;
+        const SHIFT: Modifiers = Modifiers::SHIFT;
+        const ALL: Modifiers = Modifiers::COMMAND;
+        let typing = ctx.wants_keyboard_input();
+        let took = |held: Modifiers, key: Key| {
+            ctx.input_mut(|i| {
+                let count = i.events.len();
+                i.events.retain(|e| {
+                    !matches!(e, egui::Event::Key { key: own, pressed: true, modifiers, .. }
+                        if *own == key && start::exact(*modifiers, held))
+                });
+                i.events.len() != count
+            })
+        };
+        if !typing {
+            if took(ALT, Key::I) {
+                let front = self.workspace.front().map(|b| b.folder.clone());
+                self.add_browser(front);
+                return true;
+            }
+            if took(ALT, Key::O) {
+                self.add_browser(None);
+                return true;
+            }
+            let own = &mut self.workspace;
+            if own.open && took(ALT, Key::J) {
+                own.show(ctx);
+                return true;
+            }
+            if own.open && took(ALT | SHIFT, Key::J) {
+                own.hide();
+                return true;
+            }
+        }
+        let playing = self.file_heard().map(Path::to_owned);
+        let space = self.workspace.preview.space;
+        let count = self.workspace.all.len();
+        let Some(own) = self.workspace.front() else {
+            return false;
+        };
+        if took(ALL, Key::F) {
+            own.types = true;
+            return true;
+        }
+        if took(ALL | SHIFT, Key::F) {
+            own.turn_search();
+            return true;
+        }
+        let hears = took(ALL, Key::P) || !typing && space && took(Modifiers::NONE, Key::Space);
+        if hears {
+            if let Some(file) = playing.or(own.target().map(Path::to_owned)) {
+                self.hear_file(file);
+            }
+            return true;
+        }
+        if typing {
+            return false;
+        }
+        if (playing.is_some() || self.workspace.load.is_some())
+            && took(Modifiers::NONE, Key::Escape)
+        {
+            self.hush_file();
+            return true;
+        }
+        let Some(own) = self.workspace.front() else {
+            return false;
+        };
+        let page = (own.seen.1 / ROW).max(1.) as isize;
+        for (key, by) in [
+            (Key::ArrowUp, -1),
+            (Key::ArrowDown, 1),
+            (Key::PageUp, -page),
+            (Key::PageDown, page),
+            (Key::Home, -(MOST as isize)),
+            (Key::End, MOST as isize),
+        ] {
+            for held in [Modifiers::NONE, SHIFT] {
+                if took(held, key) {
+                    own.step(by, held);
+                    return true;
+                }
+            }
+        }
+        if took(ALL, Key::ArrowUp) {
+            if let Some(up) = own.folder.parent().map(Path::to_owned) {
+                own.go(up);
+            }
+            return true;
+        }
+        if took(ALL, Key::ArrowDown) {
+            if let Some(folder) = own.chosen_folder() {
+                own.go(folder);
+            }
+            return true;
+        }
+        if took(ALL | ALT, Key::ArrowDown) || took(ALT, Key::ArrowDown) {
+            if let Some(folder) = own.chosen_folder() {
+                self.add_browser(Some(folder));
+            }
+            return true;
+        }
+        if took(SHIFT, Key::Plus) || took(SHIFT, Key::Equals) {
+            own.add_line();
+            return true;
+        }
+        if took(SHIFT, Key::Minus) {
+            own.drop_line(own.lines.len() - 1);
+            return true;
+        }
+        for (key, by) in [(Key::ArrowLeft, count - 1), (Key::ArrowRight, 1)] {
+            if took(ALL, key) {
+                let id = own.id;
+                let all = &self.workspace.all;
+                let now = all.iter().position(|b| b.id == id).unwrap_or(0);
+                let next = &all[(now + by) % count];
+                let (id, layer) = (next.id, next.layer);
+                self.workspace.lead(Some(id));
+                if let Some(layer) = layer {
+                    ctx.move_to_top(layer);
+                }
+                return true;
+            }
+        }
+        // They would change files there, and must not reach the clips of the session.
+        let gone = [Key::Delete, Key::Backspace].into_iter().any(|key| {
+            let held = [Modifiers::NONE, ALL, ALT];
+            held.into_iter().any(|held| took(held, key))
+        });
+        if gone || took(ALL, Key::D) {
+            self.status = "The Workspace deletes and duplicates no files".into();
+            return true;
+        }
+        false
     }
     /// Letters that are typed while it is in front are no commands of the session.
-    pub(super) fn claim_letters(&self, ctx: &egui::Context) {
-        if self.workspace.front == Some(true) {
+    pub(super) fn claim_letters(&mut self, ctx: &egui::Context) {
+        if self.workspace.front().is_some() {
             let letter = |e: &egui::Event| match e {
                 egui::Event::Key { key, modifiers, .. } => {
                     let plain = !modifiers.command && !modifiers.ctrl && !modifiers.alt;
-                    plain && (egui::Key::A..=egui::Key::Z).contains(key)
+                    plain && (Key::A..=Key::Z).contains(key)
                 }
                 _ => false,
             };
@@ -783,13 +1220,15 @@ impl Studio {
         }
     }
     fn close_workspace(&mut self) {
-        let own = &mut self.workspace;
-        own.open = false;
-        (own.scan, own.finding, own.wave) = (None, None, None);
-        (own.area, own.front) = (None, None);
+        let all = &mut self.workspace;
+        (all.open, all.behind, all.finding) = (false, false, None);
+        for own in &mut all.all {
+            (own.scan, own.wave) = (None, None);
+            (own.area, own.front) = (None, None);
+        }
         self.hush_file();
     }
-    /// It lies in the main window, as files are dragged from it to the tracks.
+    /// They lie in the main window, as files are dragged from them to the tracks.
     pub(super) fn workspace_window(&mut self, ctx: &egui::Context, free: bool) {
         self.follow_file();
         if self.workspace.load.is_some() {
@@ -800,48 +1239,98 @@ impl Studio {
         }
         self.workspace.follow();
         let playing = self.file_heard().map(Path::to_owned);
+        if self.workspace.behind {
+            return;
+        }
         let session = self.path.parent().filter(|p| p.is_absolute());
         let session = session.map(Path::to_owned);
-        let own = &mut self.workspace;
-        let (mut open, mut ask) = (true, None);
-        let shown = egui::Window::new("Workspace")
-            .open(&mut open)
-            .collapsible(false)
-            // The tracks stay in sight.
-            .default_pos([150., 440.])
-            .default_size([860., 300.])
-            .min_size([640., 200.])
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(free, |ui| {
-                    own.tools(ui);
-                    let all = ui.available_rect_before_wrap();
-                    let (left, right) = all.split_left_right_at_x(all.left() + PLACES);
-                    let mut part = |at, salt: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
-                        let part = egui::UiBuilder::new().max_rect(at).id_salt(salt);
-                        ui.scope_builder(part, |ui| add(ui));
-                    };
-                    part(left, "locations", &mut |ui| {
-                        own.locations(ui, session.as_deref())
+        let Workspace {
+            all,
+            places,
+            preview,
+            finding,
+            last,
+            ..
+        } = &mut self.workspace;
+        let (mut closed, mut asked) = (None, None);
+        let was = preview.gain;
+        let several = all.len() > 1;
+        let mut busy = finding.is_some();
+        for own in all.iter_mut() {
+            let mut open = true;
+            let mut ask = None;
+            let name = own.folder.file_name().unwrap_or_default();
+            let title = match several {
+                true => format!("Workspace · {}", name.to_string_lossy()),
+                false => "Workspace".into(),
+            };
+            let apart = ((own.id - 1) % 8) as f32 * 24.;
+            let shown = egui::Window::new(title)
+                .id(egui::Id::new(("workspace", own.id)))
+                .open(&mut open)
+                .collapsible(false)
+                // The tracks stay in sight.
+                .default_pos([150. + apart, 440. - apart])
+                .default_size([860., 300.])
+                .min_size([760., 200.])
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(free, |ui| {
+                        ask = own.tools(ui, preview, playing.as_deref());
+                        let all = ui.available_rect_before_wrap();
+                        let (left, right) = all.split_left_right_at_x(all.left() + PLACES);
+                        let mut part = |at, salt: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+                            let part = egui::UiBuilder::new().max_rect(at).id_salt(salt);
+                            ui.scope_builder(part, |ui| add(ui));
+                        };
+                        part(left, "locations", &mut |ui| {
+                            let new = own.locations(ui, session.as_deref(), places);
+                            ask = new.or(ask.take());
+                        });
+                        let right = right.with_min_x(right.left() + 6.);
+                        part(right, "files", &mut |ui| {
+                            let new = own.list(ui, playing.as_deref(), preview.auto);
+                            ask = new.or(ask.take());
+                        });
+                        ui.allocate_rect(all, egui::Sense::hover());
                     });
-                    let right = right.with_min_x(right.left() + 6.);
-                    part(right, "files", &mut |ui| {
-                        ask = own.list(ui, playing.as_deref())
-                    });
-                    ui.allocate_rect(all, egui::Sense::hover());
                 });
-            });
-        let layer = shown.as_ref().map(|s| s.response.layer_id);
-        window::leads(ctx, layer, &mut own.front);
-        own.area = shown.map(|s| s.response.rect);
-        if own.busy() || playing.is_some() {
+            if own.front == Some(true) {
+                *last = Some(own.id);
+            }
+            own.layer = shown.as_ref().map(|s| s.response.layer_id);
+            window::leads(ctx, own.layer, &mut own.front);
+            own.area = shown.map(|s| s.response.rect);
+            busy |= own.busy();
+            asked = ask.or(asked);
+            if !open {
+                closed = Some(own.id);
+            }
+        }
+        if busy || playing.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        if !open {
-            return self.close_workspace();
+        let gain = preview.gain;
+        if let Some(heard) = self.workspace.heard.as_mut().filter(|_| gain != was) {
+            heard.fade(gain);
         }
-        match ask {
+        if let Some(id) = closed {
+            if !several {
+                return self.close_workspace();
+            }
+            let own = &mut self.workspace;
+            own.all.retain(|b| b.id != id);
+            if own.front().is_none()
+                && let Some((id, layer)) = own.all.last().map(|b| (b.id, b.layer))
+            {
+                own.lead(Some(id));
+                own.last = Some(id);
+                layer.into_iter().for_each(|layer| ctx.move_to_top(layer));
+            }
+        }
+        match asked {
             Some(Ask::Open(path)) => self.open_browsed(path),
             Some(Ask::Hear(path)) => self.hear_file(path),
+            Some(Ask::New(folder)) => self.add_browser(Some(folder)),
             Some(Ask::Take(files)) => {
                 self.commit_pending_mix();
                 match self.grip_files(&files) {
@@ -853,7 +1342,7 @@ impl Studio {
         }
     }
     /// Files on their way to the tracks or the Clip List, each as one clip. They are
-    /// referred to where they are, as Import does.
+    /// referred to where they are, as Import does, unless they are copied in the end.
     fn grip_files(&self, files: &[PathBuf]) -> Result<clip_list::Held> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let new = Session::stems(&self.path, files)?;
@@ -865,6 +1354,72 @@ impl Studio {
         held.files = true;
         Ok(held)
     }
+    /// Copies files into the folder of the session. Their clips then go where they were let
+    /// go. Files that are there already, and the same, are not copied again.
+    pub(super) fn copy_files(&mut self, held: &clip_list::Held, to: Landing) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let home = self.path.parent().filter(|p| p.is_absolute());
+        let folder = home.ok_or("save the session first")?.join("Audio Files");
+        let one = Session {
+            loose: held.clips.iter().map(|c| c.0.clone()).collect(),
+            sample_rate: doc.sample_rate,
+            ..blank()
+        };
+        let wanted = one.loose.iter().map(|c| c.media.clone()).collect();
+        let reserved = self.history.reserved(&self.path, doc);
+        let (path, watch) = (self.path.clone(), Arc::new(Watch::default()));
+        let seen = watch.clone();
+        let job = move || {
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            one.fetch_media((&path, &path), &wanted, Some(&folder), (&reserved, &seen))
+                .map_err(|e| e.to_string())
+        };
+        let worker = thread::Builder::new().name("workspace-copy".into());
+        self.workspace.copying = Some(Copying {
+            job: worker.spawn(job)?,
+            watch,
+            held: held.linked(),
+            to,
+        });
+        Ok(())
+    }
+    /// Lays the clips once their files are there. Copies go again if nothing comes of it.
+    fn follow_copies(&mut self) -> Result<()> {
+        let done = self.workspace.copying.take_if(|c| c.job.is_finished());
+        let Some(mut own) = done else { return Ok(()) };
+        let made = own.job.join().map_err(|_| "the copy failed")??;
+        let laid = own.watch.go_on().and_then(|()| {
+            if let Some((file, why)) = made.missing.iter().next() {
+                return Err(format!("{}: {why}", file.display()).into());
+            }
+            for (clip, new) in own.held.clips.iter_mut().zip(&made.session.loose) {
+                clip.0 = new.clone();
+            }
+            match own.to {
+                Some((onto, at)) => self.put_listed(&own.held, onto, at),
+                None => self.list_files(&own.held),
+            }
+        });
+        laid.map_err(|e| discard(&made.files, e))
+    }
+    fn copy_window(&mut self, ctx: &egui::Context) {
+        if let Some(own) = &self.workspace.copying {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            egui::Modal::new("workspace copy".into()).show(ctx, |ui| {
+                ui.set_width(360.);
+                ui.heading("Import");
+                ui.label("Copying the files into the Audio Files folder of the session");
+                ui.add(egui::ProgressBar::new(own.watch.share()));
+                let escape = ui.input(|i| i.key_pressed(Key::Escape));
+                if ui.button("Cancel").clicked() || escape {
+                    own.watch.cancel();
+                }
+            });
+        }
+        if let Err(e) = self.follow_copies() {
+            self.status = format!("Error · {e}");
+        }
+    }
     fn open_browsed(&mut self, path: PathBuf) {
         // What the window has not seen yet counts too.
         self.follow_ride();
@@ -875,6 +1430,9 @@ impl Studio {
         }
     }
     pub(super) fn leave_window(&mut self, ctx: &egui::Context) {
+        if self.workspace.copies() {
+            return self.copy_window(ctx);
+        }
         let Some(path) = self.workspace.leaving.clone() else {
             return;
         };
@@ -914,14 +1472,14 @@ impl Studio {
         }
     }
     fn file_heard(&self) -> Option<&Path> {
-        let (path, ctrl) = self.workspace.heard.as_ref()?;
+        let Heard { path, ctrl, .. } = self.workspace.heard.as_ref()?;
         let sounds = !ctrl.done.load(Relaxed) && !ctrl.retire.load(Relaxed);
         sounds.then_some(path.as_path())
     }
     pub(super) fn hush_file(&mut self) {
         self.workspace.void();
-        if let Some((_, ctrl)) = self.workspace.heard.take() {
-            ctrl.retire.store(true, Relaxed);
+        if let Some(heard) = self.workspace.heard.take() {
+            heard.ctrl.retire.store(true, Relaxed);
         }
     }
     /// Plays a file by itself, or ends that.
@@ -954,7 +1512,8 @@ impl Studio {
                 (clip.frames, clip.sha256) = (frames, Some(digest));
                 let one = clip_list::alone(&one, &project, &clip)?;
                 let player = one.audition(&project, &mut pool)?;
-                Ok((player, frames as f64 / f64::from(rate)))
+                let strip = one.tracks.into_iter().next().ok_or("no audio")?;
+                Ok((player, frames as f64 / f64::from(rate), strip))
             };
             let _ = out.send(load().map_err(|e| e.to_string()));
         });
@@ -981,12 +1540,23 @@ impl Studio {
         if late {
             return;
         }
-        let done = loaded.map_err(Into::into);
-        let done = done.and_then(|(player, length)| self.play_alone(player, length));
+        let done = loaded.map_err(Box::<dyn std::error::Error>::from);
+        let done = done.and_then(|(player, length, strip)| {
+            let mixer = player.mixer();
+            let mut heard = (mixer, strip);
+            heard.1.gain = self.workspace.preview.gain;
+            heard.0.fade(0, &heard.1);
+            Ok((self.play_alone(player, length)?, heard))
+        });
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.status = match done {
-            Ok(ctrl) => {
-                self.workspace.heard = ctrl.map(|ctrl| (path.clone(), ctrl));
+            Ok((ctrl, (mixer, strip))) => {
+                self.workspace.heard = ctrl.map(|ctrl| Heard {
+                    path: path.clone(),
+                    ctrl,
+                    mixer,
+                    strip,
+                });
                 format!("Playing {name}")
             }
             Err(e) => format!("Error · {name}: {e}"),
@@ -999,16 +1569,19 @@ mod tests {
     use super::super::tools::tests::Window;
     use super::*;
 
+    fn own(w: &mut Window) -> &mut Browser {
+        w.studio.workspace.front().unwrap()
+    }
     fn wait(w: &mut Window) {
         let end = Instant::now() + Duration::from_secs(20);
-        while w.studio.workspace.scan.is_some() && Instant::now() < end {
+        while own(w).scan.is_some() && Instant::now() < end {
             thread::sleep(Duration::from_millis(5));
             w.studio.workspace.follow();
         }
-        assert!(w.studio.workspace.scan.is_none());
+        assert!(own(w).scan.is_none());
     }
-    fn names(w: &Window) -> Vec<String> {
-        let rows = &w.studio.workspace.rows;
+    fn names(w: &mut Window) -> Vec<String> {
+        let rows = &own(w).rows;
         rows.iter().map(|e| e.name.clone()).collect()
     }
     /// Files below a folder are found, come to the tracks and the Clip List, and a
@@ -1036,26 +1609,34 @@ mod tests {
 
         w.studio.turn_workspace();
         wait(&mut w);
-        assert_eq!(names(&w), ["Drums", "one.wav", "tools.brotools", "two.wav"]);
-        let own = &mut w.studio.workspace;
-        (own.sort, own.descending) = (Field::Length, false);
-        (own.field, own.how, own.word) = (Field::Channels, How::AtLeast, "2".into());
-        own.search();
+        assert_eq!(
+            names(&mut w),
+            ["Drums", "one.wav", "tools.brotools", "two.wav"]
+        );
+        let front = own(&mut w);
+        (front.sort, front.descending) = (Field::Length, false);
+        let line = |field, how, word: &str| Line {
+            field,
+            how,
+            word: word.into(),
+        };
+        front.lines = vec![line(Field::Channels, How::AtLeast, "2")];
+        front.search();
         wait(&mut w);
-        assert_eq!(names(&w), ["Snare.wav"]);
-        let own = &mut w.studio.workspace;
-        (own.field, own.how, own.word) = (Field::Name, How::Contains, "SNARE".into());
-        own.search();
+        assert_eq!(names(&mut w), ["Snare.wav"]);
+        let front = own(&mut w);
+        front.lines = vec![line(Field::Name, How::Contains, "SNARE")];
+        front.search();
         wait(&mut w);
-        assert_eq!(names(&w), ["Snare.wav"]);
-        let snare = w.studio.workspace.rows[0].clone();
+        assert_eq!(names(&mut w), ["Snare.wav"]);
+        let snare = own(&mut w).rows[0].clone();
         let shown = FIELDS.map(|f| snare.text(f.0));
         let wanted = ["Snare.wav", "WAV File", "0:02", "48000", "24", "2"];
         assert_eq!(shown[..6], wanted);
         let wave = brotools_engine::outline(&snare.path, 4, || false)?;
         assert_eq!(wave, [[0., 0.], [0., 0.], [0.5, 0.5], [0.5, 0.5]]);
 
-        let along = w.studio.workspace.along(0);
+        let along = own(&mut w).along(0);
         let held = w.studio.grip_files(&along)?;
         w.studio.list_files(&held)?;
         let doc = w.studio.doc.as_ref().unwrap();
@@ -1075,6 +1656,68 @@ mod tests {
         w.studio.open_browsed(path);
         w.studio.leave_for(true);
         assert!(!w.studio.dirty(), "{}", w.studio.status);
+        Ok(())
+    }
+    /// Two browsers search by several rows, and what comes from one is copied.
+    #[test]
+    fn several_browsers_search_by_rows_and_files_are_copied() -> Result<()> {
+        let mut w = Window::new()?;
+        let home = w.studio.path.parent().unwrap().to_owned();
+        let away = home.join("Library");
+        std::fs::create_dir_all(&away)?;
+        for name in ["Kick soft.wav", "Kick hard.wav", "Snare hard.wav"] {
+            std::fs::copy(home.join("one.wav"), away.join(name))?;
+        }
+        let key = |w: &mut Window, key, modifiers| {
+            w.frame(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+        };
+        w.studio.turn_workspace();
+        wait(&mut w);
+        let first = own(&mut w).id;
+        own(&mut w).chosen = [away.clone()].into();
+        key(&mut w, Key::ArrowDown, Modifiers::ALT);
+        assert_eq!(w.studio.workspace.all.len(), 2);
+        assert!(own(&mut w).id != first && own(&mut w).folder == away);
+        let line = |word: &str| Line {
+            word: word.into(),
+            ..Line::default()
+        };
+        own(&mut w).lines = vec![line("kick"), line("hard")];
+        own(&mut w).search();
+        wait(&mut w);
+        assert_eq!(names(&mut w), ["Kick hard.wav"]);
+        own(&mut w).any = true;
+        own(&mut w).search();
+        wait(&mut w);
+        assert_eq!(names(&mut w).len(), 3);
+        key(&mut w, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(
+            own(&mut w).target(),
+            Some(away.join("Kick hard.wav").as_path())
+        );
+
+        let along = own(&mut w).along(0);
+        let mut held = w.studio.grip_files(&along)?;
+        held.copies = true;
+        let count = w.studio.doc.as_ref().unwrap().tracks.len();
+        w.studio.put_listed(&held, None, 1_000)?;
+        let end = Instant::now() + Duration::from_secs(20);
+        while w.studio.workspace.copies() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+            w.studio.follow_copies()?;
+        }
+        let clip = &w.studio.doc.as_ref().unwrap().tracks[count].clips[0];
+        assert_eq!(clip.media, Path::new("Audio Files/Kick hard.wav"));
+        assert_eq!(clip.start, 1_000);
+        assert!(home.join(&clip.media).is_file() && along[0].is_file());
+        key(&mut w, Key::ArrowLeft, Modifiers::COMMAND);
+        assert_eq!(own(&mut w).id, first);
         Ok(())
     }
 }

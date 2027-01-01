@@ -123,6 +123,8 @@ pub(super) struct Held {
     pub clips: Vec<(Clip, bool)>,
     /// They are files that the session does not have yet.
     pub files: bool,
+    /// The session is to have copies of these.
+    pub copies: bool,
     from: Revision,
     /// Where they would go, for one place of the mouse.
     outline: Option<(Goal, Outline)>,
@@ -133,6 +135,16 @@ impl Held {
     }
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+    /// The same to refer to where it is.
+    pub fn linked(&self) -> Self {
+        Self {
+            clips: self.clips.clone(),
+            files: self.files,
+            copies: false,
+            from: self.from,
+            outline: None,
+        }
     }
 }
 pub(super) enum Dialog {
@@ -636,6 +648,7 @@ impl Studio {
         Ok(Held {
             clips: clips.into_iter().map(with_width).collect::<Result<_>>()?,
             files: false,
+            copies: false,
             from: self.revision(),
             outline: None,
         })
@@ -663,7 +676,7 @@ impl Studio {
         if self.held_clips.files
             && let_go.is_some_and(|at| whole.contains(at) && !self.workspace.covers(at))
         {
-            let held = std::mem::take(&mut self.held_clips);
+            let held = self.put_down(ui.ctx());
             if let Err(e) = self.list_files(&held) {
                 self.status = format!("Error · {e}");
             }
@@ -1246,7 +1259,7 @@ impl Studio {
         if ui.input(|i| zooming::released(i).is_none()) {
             return;
         }
-        let held = std::mem::take(&mut self.held_clips);
+        let held = self.put_down(ui.ctx());
         self.let_go_of(held, onto, to.1);
     }
     /// Escape gives up a drag, and so does an edit that took place meanwhile.
@@ -1289,9 +1302,16 @@ impl Studio {
             && !self.workspace.covers(at)
             && !self.held_clips.is_empty()
         {
-            let held = std::mem::take(&mut self.held_clips);
+            let held = self.put_down(ui.ctx());
             self.let_go_of(held, None, 0);
         }
+    }
+    /// What was dragged until now. Files are copied if that is preferred, or with Alt.
+    fn put_down(&mut self, ctx: &egui::Context) -> Held {
+        let mut held = std::mem::take(&mut self.held_clips);
+        let alt = ctx.input(zooming::released).is_some_and(|r| r.1.alt);
+        held.copies = held.files && (alt || self.preferences.usual.copies);
+        held
     }
     fn let_go_of(&mut self, held: Held, onto: Option<usize>, at: u64) {
         if self.mode == tools::Mode::Spot
@@ -1326,9 +1346,7 @@ impl Studio {
         }
         Ok(Held {
             clips,
-            files: held.files,
-            from: held.from,
-            outline: None,
+            ..held.linked()
         })
     }
     /// New files come to the list alone.
@@ -1336,6 +1354,9 @@ impl Studio {
         self.may_change_list()?;
         if !self.is_current(held) {
             return Err(CHANGED.into());
+        }
+        if held.copies {
+            return self.copy_files(held, None);
         }
         let clips = self.bound(held)?.clips;
         let done = match clips.len() {
@@ -1356,6 +1377,9 @@ impl Studio {
             if clip.is_wide(&self.path)? != *wide {
                 return Err(format!("the audio file of {} was changed", title(clip)).into());
             }
+        }
+        if held.copies {
+            return self.copy_files(held, Some((onto, at)));
         }
         let bound = self.bound(held)?;
         let held = &bound;

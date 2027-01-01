@@ -63,6 +63,7 @@ pub(super) enum Page {
     Editing,
     Mixing,
     Metering,
+    Processing,
     Midi,
 }
 /// The settings as they are being changed.
@@ -421,7 +422,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
         ("Editing", Some(Page::Editing)),
         ("Mixing", Some(Page::Mixing)),
         ("Metering", Some(Page::Metering)),
-        ("Processing", None),
+        ("Processing", Some(Page::Processing)),
         ("MIDI", Some(Page::Midi)),
     ]
     .into_iter()
@@ -511,6 +512,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             let place = at(64., 14., 20., 420.);
             check(ui, place, &mut draft.send_meters, SEND_METERS);
         }
+        Page::Processing => {}
         Page::Midi => {
             let name = "MIDI Input Monitoring Follows Selected Track";
             check(ui, at(44., 14., 20., 420.), &mut draft.monitor, name);

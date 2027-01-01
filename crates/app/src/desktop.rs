@@ -2440,6 +2440,9 @@ impl Studio {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         self.catch_up();
         self.show_copied(ctx);
+        if self.workspace_keys(ctx) {
+            return;
+        }
         if !ctx.wants_keyboard_input() {
             self.claim_letters(ctx);
             if self.edit_window_notes(ctx) {
