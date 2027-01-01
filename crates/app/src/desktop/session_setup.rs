@@ -1,6 +1,6 @@
 //! The Session Setup window: how the session counts time and stores audio.
 use super::*;
-use brotools_engine::timecode::{Rate, Timecode};
+use brotools_engine::timecode::{Film, Rate, Timecode};
 use brotools_engine::{Container, Depth, PanDepth};
 use edits::Command;
 use skin::*;
@@ -46,6 +46,22 @@ impl Setup {
 }
 
 impl Studio {
+    /// Only the film scale changes. Nothing playing needs to stop.
+    pub(super) fn set_film(&mut self, film: Film) {
+        self.commit_pending_mix();
+        if let Some(doc) = &mut self.doc
+            && doc.grouping.film != film
+        {
+            self.history.record(doc.clone());
+            doc.grouping.film = film;
+            self.recovery.changed();
+            self.status = format!(
+                "Feet+Frames · {} fps · session begins at {}",
+                film.rate.name(),
+                Film::label(film.offset.into())
+            );
+        }
+    }
     /// Draw the window. Returns a key meant for the session and a change to it.
     pub(super) fn setup_window(
         &mut self,
@@ -114,7 +130,7 @@ impl Studio {
                 spot,
                 17.,
                 if broad {
-                    531.
+                    309.
                 } else if left > 400. {
                     93.
                 } else {
@@ -193,6 +209,30 @@ impl Studio {
             }
         });
 
+        name(ui, 108., 415., 110., "Feet+Frames Rate:");
+        let film = doc.grouping.film;
+        let face = Key::new(
+            "Feet+Frames Rate",
+            "Film projector speed, independent of timecode",
+        );
+        let press = window::plate(
+            ui,
+            at(108., 529., 17., 93.),
+            face,
+            &format!("{} fps", film.rate.name()),
+        );
+        let mut projector = None;
+        window::choices(&press, |ui| {
+            for (rate, name) in Rate::ALL.into_iter().filter(|(r, _)| !r.drops()) {
+                if ui
+                    .selectable_label(rate == film.rate, format!("{name} fps"))
+                    .clicked()
+                {
+                    projector = Some(Film { rate, ..film });
+                    ui.close();
+                }
+            }
+        });
         name(ui, 36., 415., 110., "Session Start:");
         let shown = code.rate.show(code.start);
         let typed = self.setup.typed.clone();
@@ -241,6 +281,9 @@ impl Studio {
             if done || modal.should_close() {
                 self.setup.ask = None;
             }
+        }
+        if let Some(film) = projector {
+            self.set_film(film);
         }
         act.map(Action::Command)
     }
@@ -329,6 +372,76 @@ mod tests {
             doc.timecode.rate.name(),
             doc.timecode.show(0, 48_000)
         )
+    }
+
+    #[test]
+    fn film_can_have_its_own_rate_and_zero() -> Result<()> {
+        use edit_dialogs::Dialog;
+        let (mut studio, dir) = studio()?;
+        let ctx = egui::Context::default();
+        click(&ctx, &mut studio, "24 fps");
+        click(&ctx, &mut studio, "23.976 fps");
+        assert_eq!(
+            studio.doc.as_ref().unwrap().grouping.film.rate.name(),
+            "23.976"
+        );
+        studio.setup.open = false;
+        studio.cursor = 200;
+        studio.span = Some(tools::Span::over(0..=0, &(3500..8000)));
+        studio.ask_film_position();
+        let submit = |studio: &mut Studio, key| {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| studio.edit_dialog(ctx),
+            );
+        };
+        let Some(Dialog::FilmPosition { sample, text }) = &mut studio.editing.dialog else {
+            panic!()
+        };
+        assert_eq!((*sample, text.as_str()), (4004, "0+02"));
+        *text = "0+16".into();
+        submit(&mut studio, egui::Key::Enter);
+        assert_eq!(studio.doc.as_ref().unwrap().grouping.film.offset, 0);
+        let Some(Dialog::FilmPosition { text, .. }) = &mut studio.editing.dialog else {
+            panic!()
+        };
+        *text = "-0+01".into();
+        submit(&mut studio, egui::Key::Enter);
+        let doc = studio.doc.as_ref().unwrap();
+        assert_eq!(doc.grouping.film.offset, -3);
+        let path = dir.path().join("reel.brotools");
+        doc.save_new(&path)?;
+        let restored = Session::load(&path)?;
+        assert_eq!(restored.grouping.film, doc.grouping.film);
+        assert_eq!(doc.tracks[0].clips[0].start, 0);
+        assert_eq!(code(&studio), "30 00:00:00:00");
+        assert_eq!(studio.cursor, 200);
+        assert_eq!(studio.timeline_range(), Some(3500..8000));
+        studio.span = None;
+        studio.ask_film_position();
+        let Some(Dialog::FilmPosition { sample, text }) = &mut studio.editing.dialog else {
+            panic!()
+        };
+        assert_eq!((*sample, text.as_str()), (0, "-0+03"));
+        *text = "0+00".into();
+        submit(&mut studio, egui::Key::Escape);
+        assert!(studio.editing.dialog.is_none());
+        assert_eq!(studio.doc.as_ref().unwrap().grouping.film.offset, -3);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.doc.as_ref().unwrap().grouping.film.offset, 0);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.doc.as_ref().unwrap().grouping.film, Film::default());
+        Ok(())
     }
 
     #[test]

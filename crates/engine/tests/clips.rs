@@ -533,11 +533,18 @@ fn timecode_loops_last_as_many_frames_wherever_they_start() -> Result<()> {
     for (n, start, end) in [(0, 3_204, 4_805), (1, 4_805, 6_407)] {
         let mut doc = b.doc.clone();
         doc.loop_clips(&at(&[n]), LoopTo::Timecode(1), None)?;
+        let mut reel = b.doc.clone();
+        reel.grouping.film.rate = b.doc.timecode.rate;
+        reel.grouping.film.offset = -16;
+        reel.timecode = Default::default();
+        reel.loop_clips(&at(&[n]), LoopTo::Film(1), None)?;
+        assert_eq!(sorted(&reel), sorted(&doc));
         let last = sorted(&doc).into_iter().filter(|c| c.0 == start + 1_000);
         assert_eq!(last.map(|c| c.0 + c.2).collect::<Vec<_>>(), [end]);
     }
     let kept = b.doc.clone();
     for n in [0, u64::MAX] {
+        assert!(b.doc.loop_clips(&at(&[0]), LoopTo::Film(n), None).is_err());
         assert!(
             b.doc
                 .loop_clips(&at(&[0]), LoopTo::Timecode(n), None)

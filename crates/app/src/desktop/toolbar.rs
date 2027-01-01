@@ -1119,7 +1119,7 @@ impl Studio {
         }
         false
     }
-    /// One step of the main time scale away: a bar, a frame or else a second.
+    /// One step of the main time scale away: a bar, frame, foot or second.
     pub(super) fn nudged(&self, at: u64, forward: bool) -> u64 {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
@@ -1127,6 +1127,13 @@ impl Studio {
             return Bars::new(doc, &self.score).turned(at, forward);
         }
         let hz = doc.sample_rate.max(1);
+        if self.units == Units::Feet {
+            return doc
+                .grouping
+                .film
+                .step(at, if forward { 16 } else { -16 }, hz)
+                .unwrap_or(if forward { at } else { 0 });
+        }
         if self.units == Units::Timecode {
             let n = doc.timecode.at(at, hz);
             let to = if forward { n + 1 } else { n.saturating_sub(1) };

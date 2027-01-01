@@ -78,12 +78,17 @@ fn a_session_becomes_a_new_ptx_session() {
     let to = dir.path().join("Song v1.2");
     let mut annotated = now.clone();
     annotated.grouping.project_notes = "Keep this in the native session".into();
+    annotated.grouping.film.offset = -16;
     let staged = as_built(|| export(&annotated, (&project, &MediaPool::default()), &to)).unwrap();
     assert_eq!(
         staged.missing,
-        vec![("Session".into(), vec!["Project Notes".into()])]
+        vec![(
+            "Session".into(),
+            vec!["Project Notes".into(), "Feet+Frames rate and offset".into()]
+        )]
     );
     drop(staged);
+    assert_eq!(annotated.grouping.film.offset, -16);
     assert!(!to.exists());
     assert_eq!(
         &*annotated.grouping.project_notes,

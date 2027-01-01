@@ -227,6 +227,9 @@ pub struct Grouping {
     /// Free-form notes for this version of the session.
     #[serde(skip_serializing_if = "str::is_empty")]
     pub project_notes: Arc<str>,
+    /// Position and pace of the Feet+Frames ruler.
+    #[serde(skip_serializing_if = "crate::timecode::Film::is_plain")]
+    pub film: crate::timecode::Film,
 }
 /// What colors a track that was given none by hand.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -279,6 +282,7 @@ impl Default for Grouping {
             hardware: Hardware::default(),
             beat_collection: None,
             project_notes: Default::default(),
+            film: Default::default(),
             configurations: vec![],
         }
     }
@@ -298,6 +302,9 @@ impl Grouping {
     pub(super) fn validate(&self) -> Result<()> {
         if let Some(saved) = &self.beat_collection {
             saved.validate()?;
+        }
+        if self.film.rate.drops() {
+            return Err("Feet+Frames needs a continuous count of film frames".into());
         }
         self.hardware.validate()?;
         Configuration::validate(&self.configurations)?;

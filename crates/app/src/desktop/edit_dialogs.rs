@@ -1,5 +1,6 @@
 //! Dialogs that commands of the Edit and Clip menus open.
 use super::*;
+use brotools_engine::timecode::Film;
 use brotools_engine::{Clips, FadeShape, LoopTo, Meter, Place, Unloop};
 use edits::Command;
 use egui::Key;
@@ -29,6 +30,10 @@ pub(super) enum Dialog {
     Beat(beats::Ask),
     /// The number of a bar and its new one.
     Number(i64, i64),
+    FilmPosition {
+        sample: u64,
+        text: String,
+    },
     /// The bar and beat of a line of Beat Detective.
     Trigger {
         at: u64,
@@ -55,6 +60,7 @@ impl Dialog {
             Self::Rename { .. } => "Name",
             Self::Grid(_) | Self::Transients(_) => "Pre-Separate Amount",
             Self::Beat(_) => "Bar|Beat Markers",
+            Self::FilmPosition { .. } => "Redefine Current Feet+Frames Position",
             Self::Number(..) => "Renumber Bars",
             Self::Trigger { .. } => "Identify Trigger",
             Self::Realign(..) => "Realign Session",
@@ -108,6 +114,13 @@ pub(super) fn read_length(
     };
     match units {
         Units::Samples => text.parse().ok(),
+        Units::Feet => {
+            let by = i64::try_from(Film::read(text)?).ok().filter(|n| *n >= 0)?;
+            let to = bars
+                .film
+                .step(from, if later { by } else { -by }, bars.rate())?;
+            Some(to.abs_diff(from))
+        }
         Units::Timecode => {
             let by = i64::try_from(bars.code.rate.read(text)?).ok()?;
             let to = bars
@@ -401,6 +414,19 @@ impl Studio {
         left.iter().chain(named).any(new)
     }
 
+    pub(super) fn ask_film_position(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let here = self
+            .timeline_range()
+            .map_or(self.insertion(), |range| range.start);
+        let film = doc.grouping.film;
+        let sample = film.nearest(here, doc.sample_rate);
+        self.editing.dialog = Some(Dialog::FilmPosition {
+            sample,
+            text: Film::label(film.at(sample, doc.sample_rate)),
+        });
+    }
+
     pub(super) fn edit_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.editing.dialog.take() else {
             return;
@@ -579,6 +605,39 @@ impl Studio {
                     done |= press(ui, at(ui, 58., 32., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 58., 116., 17., 78.), "OK", true);
                 }),
+                Dialog::FilmPosition { sample, text } => sized(ui, 137., 320., |ui| {
+                    let code = bars.code.show(*sample, bars.rate());
+                    label(
+                        ui,
+                        at(ui, 14., 16., 18., 288.),
+                        Align2::LEFT_CENTER,
+                        &format!("Timecode  {code}     Film  {} fps", bars.film.rate.name()),
+                    );
+                    label(
+                        ui,
+                        at(ui, 40., 16., 18., 132.),
+                        Align2::LEFT_CENTER,
+                        "Feet+Frames:",
+                    );
+                    let valid = Film::read(text)
+                        .and_then(|v| bars.film.redefined(*sample, bars.rate(), v))
+                        .is_some();
+                    let edit = egui::TextEdit::singleline(text).text_color(if valid {
+                        NUMBER
+                    } else {
+                        RED
+                    });
+                    let edit = ui.put(at(ui, 40., 151., 18., 153.), edit);
+                    first(ui, &edit);
+                    label(
+                        ui,
+                        at(ui, 66., 16., 18., 288.),
+                        Align2::LEFT_CENTER,
+                        "Use frames 00–15, e.g. 12+04 or -0+01.",
+                    );
+                    done |= press(ui, at(ui, 102., 140., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 102., 226., 17., 78.), "OK", true);
+                }),
                 Dialog::Number(from, to) => sized(ui, 114., 188., |ui| {
                     let rows = [("Renumber bar:", from), ("To bar:", to)];
                     for (n, (name, value)) in rows.into_iter().enumerate() {
@@ -742,6 +801,17 @@ impl Studio {
         let command = match dialog {
             Dialog::Locked(edit) => return self.allow(*edit),
             Dialog::Beat(ask) => return self.identify(ask),
+            Dialog::FilmPosition { sample, text } => {
+                if let Some(film) =
+                    Film::read(&text).and_then(|v| bars.film.redefined(sample, bars.rate(), v))
+                {
+                    self.set_film(film);
+                } else {
+                    self.editing.dialog = Some(Dialog::FilmPosition { sample, text });
+                    self.status = "Error · Enter feet and frames from 00 to 15".into();
+                }
+                return;
+            }
             Dialog::Number(from, to) => Command::Renumber(from, to),
             Dialog::Trigger { at, place } => return self.set_trigger(at, place),
             Dialog::NewAux(i, slot, name) => {
@@ -850,6 +920,9 @@ fn rename_fields(ui: &mut egui::Ui, name: &mut String, clip: (usize, usize)) {
 }
 fn loop_length(l: &Loop, bars: &Bars) -> Option<LoopTo> {
     // Frames can differ by a sample, so each clip counts its own.
+    if l.units == Units::Feet {
+        return u64::try_from(Film::read(&l.length)?).ok().map(LoopTo::Film);
+    }
     if l.units == Units::Timecode {
         return bars.code.rate.read(&l.length).map(LoopTo::Timecode);
     }
@@ -896,20 +969,11 @@ fn shift_fields(ui: &mut egui::Ui, shift: &mut Shift, bars: &Bars) {
     }
     let place = at(ui, 28., 118., 16., 39.);
     label(ui, place, Align2::LEFT_CENTER, "By:");
-    for (top, units, name) in [
-        (68., Some(Units::Bars), "Bars|Beats"),
-        (92., Some(Units::Minutes), "Min:Secs"),
-        (116., Some(Units::Timecode), "Timecode"),
-        (140., None, "Feet+Frames"),
-        (164., Some(Units::Samples), "Samples"),
-    ] {
+    for (n, (units, name)) in Units::ALL.into_iter().enumerate() {
+        let top = 68. + 24. * n as f32;
         let place = at(ui, top, 7., 20., 118.);
         label(ui, place, Align2::RIGHT_CENTER, name);
         let place = at(ui, top, 130., 17., 96.);
-        let Some(units) = units else {
-            well(ui, place);
-            continue;
-        };
         let held = shift.typed.as_ref().filter(|t| t.0 == units);
         let mut text = held.map_or_else(|| shift.written(units, bars), |t| t.1.clone());
         let readable =
@@ -983,13 +1047,20 @@ mod tests {
                     };
                     let text = rulers::show_length(units, a, b, &bars);
                     let read = read_length(units, &text, from, later, &bars).unwrap();
-                    // A tick is 25 samples, a millisecond 48 and a frame 1600.
-                    let most = if units == Units::Timecode { 1_600 } else { 50 };
+                    // The default clocks run at 30 fps and 24 film frames per second.
+                    let most = match units {
+                        Units::Timecode => 1_600,
+                        Units::Feet => 2_000,
+                        _ => 50,
+                    };
                     assert!(read.abs_diff(frames) < most, "{text}: {read} for {frames}");
                 }
             }
         }
         let read = |units, text| read_length(units, text, 0, true, &bars);
+        assert_eq!(read(Units::Feet, "1+01"), Some(34_000));
+        assert_eq!(read(Units::Feet, "-0+01"), None);
+        assert_eq!(read(Units::Feet, "0+16"), None);
         assert_eq!(read(Units::Bars, "1"), Some(96_000));
         assert_eq!(read(Units::Minutes, "1:00.5"), Some(60 * 48_000 + 24_000));
         assert_eq!(read(Units::Minutes, "2"), Some(96_000));

@@ -1168,6 +1168,16 @@ impl Studio {
                     frames,
                 }
             }
+            rulers::Units::Feet => {
+                let value = doc.grouping.film.at(self.cursor, rate);
+                match u32::try_from(value.div_euclid(16)) {
+                    Ok(feet) => Counter::Feet {
+                        feet,
+                        frames: value.rem_euclid(16) as u32,
+                    },
+                    Err(_) => Counter::Blank,
+                }
+            }
             rulers::Units::Samples => Counter::Samples(self.cursor),
         };
         if let Some(i) = doc.master_of(&brotools_engine::MasterPath::Main) {
