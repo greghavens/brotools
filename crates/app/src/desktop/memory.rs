@@ -2,7 +2,7 @@
 //! its place: zoom, pre- and post-roll, shown tracks, track heights, groups and a window
 //! configuration.
 use super::*;
-use brotools_engine::{General, Location, Zoom};
+use brotools_engine::{General, HEIGHTS, Location, Zoom};
 use skin::*;
 
 /// What a location is, or has.
@@ -84,6 +84,8 @@ pub(super) struct Draft {
     /// The place and the rest are taken from the session as it is now.
     place: bool,
     general: bool,
+    /// Said to be replaced in the last picture.
+    warned: Option<u32>,
     error: String,
 }
 #[cfg(test)]
@@ -121,6 +123,7 @@ impl Studio {
             windows: doc.grouping.configurations.first().map(|c| c.number),
             place: true,
             general: true,
+            warned: None,
             error: String::new(),
         });
     }
@@ -141,6 +144,7 @@ impl Studio {
             windows: own.general.windows.or(first),
             place: false,
             general: false,
+            warned: None,
             error: String::new(),
         });
     }
@@ -165,7 +169,11 @@ impl Studio {
         let timeless = draft.time == Has::Nothing;
         let range = self.time_range();
         let at = range.as_ref().map_or(self.insertion(), |r| r.start);
-        let held = old.filter(|l| !draft.place && !l.general.timeless);
+        // A range comes from one place, be it the old one or the selection.
+        let held = old.filter(|l| {
+            let whole = draft.time != Has::Selection || l.end.is_some();
+            !draft.place && !l.general.timeless && whole
+        });
         let start = held.map_or(at, |l| l.start);
         let end = match draft.time {
             Has::Selection => {
@@ -194,43 +202,35 @@ impl Studio {
     }
     /// All that a location could recall of the session as it is now.
     fn general_now(&self, doc: &Session) -> General {
-        let rows = || doc.rows().map(|i| (i, &doc.tracks[i]));
-        let high = |i| self.heights.get(&i).copied().unwrap_or(tracks::MEDIUM);
+        let high = |i| {
+            let own = self.heights.get(&i).copied().unwrap_or(tracks::MEDIUM);
+            own.clamp(*HEIGHTS.start(), *HEIGHTS.end())
+        };
+        let rows = doc.rows().map(|i| (doc.tracks[i].name.clone(), high(i)));
         General {
-            timeless: false,
             zoom: Some(Zoom {
                 frames: self.density(),
                 tall: self.zooming.tall,
             }),
             rolls: Some(self.rolls.amounts),
-            hidden: Some(
-                rows()
-                    .filter(|t| t.1.props.hidden)
-                    .map(|t| t.1.name.clone())
-                    .collect(),
-            ),
-            heights: Some(rows().map(|(i, t)| (t.name.clone(), high(i))).collect()),
-            groups: Some(doc.enabled_groups()),
-            windows: None,
+            heights: Some(rows.collect()),
+            ..doc.general_now()
         }
     }
     /// All but the place. Playback goes on.
     pub(super) fn recall_general(&mut self, general: &General) -> Result<()> {
-        if let Some(names) = &general.hidden {
-            let shows = |t: &brotools_engine::Track| {
-                !t.props.aside && t.props.hidden != names.contains(&t.name)
-            };
-            if self.doc.iter().any(|d| d.tracks.iter().any(shows)) {
-                self.hide(|d| {
-                    d.hide_named(names);
-                    Ok(())
-                })?;
-            }
+        if let Some(n) = general.windows.filter(|n| self.stored(*n).is_none()) {
+            return Err(format!("there is no window configuration {n}").into());
         }
-        if let Some(on) = &general.groups
-            && self.doc.as_ref().is_some_and(|d| d.enabled_groups() != *on)
-        {
-            self.arrange("Recalled groups", |d| d.enable_groups(on))?;
+        self.commit_pending_mix();
+        let mut next = self.doc.clone().ok_or("open a session")?;
+        next.recall_general(general)?;
+        if self.doc.as_ref() != Some(&next) {
+            self.hide(|d| {
+                *d = next;
+                Ok(())
+            })?;
+            self.status = "Recalled a memory location".into();
         }
         if let (Some(heights), Some(doc)) = (&general.heights, &self.doc) {
             for i in doc.rows() {
@@ -266,6 +266,9 @@ impl Studio {
     }
     /// A click on a marker, with what was held.
     pub(super) fn press_location(&mut self, number: u32, press: Press) {
+        if self.holds_back(true) {
+            return;
+        }
         let Some(doc) = &self.doc else { return };
         let own = doc.locations.iter().find(|l| l.number == number).cloned();
         match (press, own) {
@@ -290,8 +293,11 @@ impl Studio {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         let configurations = &doc.grouping.configurations;
-        let other = doc.locations.iter().find(|l| l.number == draft.number);
-        let other = other.filter(|l| Some(l.number) != draft.old);
+        let other = |draft: &Draft| {
+            let mut all = doc.locations.iter();
+            let other = all.find(|l| l.number == draft.number);
+            other.filter(|l| Some(l.number) != draft.old)
+        };
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut done = ctx.input(|i| i.key_pressed(egui::Key::Enter));
         egui::Modal::new("memory location".into()).show(ctx, |ui| {
@@ -308,7 +314,7 @@ impl Studio {
                 let edit = ui.add(edit);
                 edit_dialogs::first(ui, &edit);
             });
-            if let Some(other) = other {
+            if let Some(other) = other(&draft) {
                 ui.colored_label(YELLOW, format!("It takes the place of {}", other.name));
             }
             ui.separator();
@@ -381,7 +387,13 @@ impl Studio {
         if cancel {
             return;
         }
-        if done {
+        // Nothing goes that was not named before OK.
+        let gone = other(&draft).map(|l| l.number);
+        let named = gone == draft.warned || gone.is_none();
+        draft.warned = gone;
+        if done && !named {
+            draft.error = "Press OK again to replace it".into();
+        } else if done {
             let made = self.made(&draft).and_then(|made| {
                 let doc = self.doc.as_ref().ok_or("open a session")?;
                 let mut all = doc.locations.clone();
