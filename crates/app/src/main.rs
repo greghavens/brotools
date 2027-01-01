@@ -1,6 +1,7 @@
 mod audio_io;
 mod desktop;
 mod listen;
+mod ltc;
 mod monitor;
 mod movie;
 mod multitrack;
@@ -596,6 +597,8 @@ struct Renderer {
     retiring: bool,
     /// Its frames are not those of the session.
     aside: bool,
+    /// See `stage::Stage::coded`.
+    coded: u64,
     playing: bool,
     applied: Option<u64>,
     /// Live inputs sound through its buses in this block.
@@ -641,6 +644,7 @@ impl Renderer {
             beside,
             retiring: false,
             aside: false,
+            coded: 0,
             playing: true,
             applied: None,
             carries: false,
@@ -782,9 +786,16 @@ impl Renderer {
             // Whatever the device needs to start, its first frame comes in time, or
             // those that are too late are left out.
             let heard = now + late;
-            self.wait = (due.saturating_duration_since(heard).as_secs_f64() * rate) as u64;
+            self.wait = (due.saturating_duration_since(heard).as_secs_f64() * rate).round() as u64;
             self.ctrl.waits.store(self.wait, Relaxed);
-            let gone = (heard.saturating_duration_since(due).as_secs_f64() * rate) as u64;
+            let gone = (heard.saturating_duration_since(due).as_secs_f64() * rate).round() as u64;
+            if let Some(clock) = &self.clock {
+                // What a take has missed can still wait in its input.
+                clock.wait(self.wait as i64 - gone as i64);
+                if let Some(cue) = &mut self.cue {
+                    cue.wait = self.wait;
+                }
+            }
             if gone > 0 {
                 self.player
                     .seek(self.player.position().saturating_add(gone));

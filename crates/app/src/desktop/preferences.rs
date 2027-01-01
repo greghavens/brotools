@@ -21,6 +21,7 @@ const DISARMS: &str = "disable_input_when_disarming_track";
 const MUTES: &str = "mute_record_armed_tracks_while_stopped";
 const POINTS: &str = "double_click_selects_automation_breakpoints";
 const DELAY_MODE: &str = "delay_compensation_time_mode";
+const INSERTION: &str = "record_online_at_insertion";
 const MONITOR: &str = "input_monitoring_follows_selected_track";
 
 /// An object with its values as they are written, which may be more than can be
@@ -81,6 +82,8 @@ pub(super) struct Draft {
     pub send_meters: bool,
     /// Double-Click Selects Automation Breakpoints.
     pub points: bool,
+    /// Record Online at Insertion/Selection.
+    pub insertion: bool,
     /// Delays are shown in milliseconds, not samples.
     pub delay_ms: bool,
     pub zoom: Choices,
@@ -105,6 +108,8 @@ pub(super) struct Preferences {
     pub bare_sends: bool,
     /// A double-click in a lane selects a clip, and not between two points.
     pub whole_clips: bool,
+    /// An online recording begins at the insertion, and not once the code is there.
+    pub insertion: bool,
     /// Delays are shown in milliseconds, not samples.
     pub delay_ms: bool,
     pub usual: Usual,
@@ -155,6 +160,8 @@ impl Preferences {
         let meters = &saved["metering"][SENDS];
         self.bare_sends = !meters.as_bool().unwrap_or(!self.bare_sends);
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
+        let insertion = &saved["operation"][INSERTION];
+        self.insertion = insertion.as_bool().unwrap_or(self.insertion);
         let points = &saved["editing"][POINTS];
         self.whole_clips = !points.as_bool().unwrap_or(!self.whole_clips);
         match saved["mixing"][DELAY_MODE].as_str() {
@@ -246,6 +253,7 @@ impl Studio {
             monitor: self.preferences.monitor,
             send_meters: !self.preferences.bare_sends,
             points: !self.preferences.whole_clips,
+            insertion: self.preferences.insertion,
             delay_ms: self.preferences.delay_ms,
             zoom: self.zooming.toggle.choices,
             usual: self.preferences.usual,
@@ -287,6 +295,10 @@ impl Studio {
         }
         if now.send_meters != was.send_meters {
             self.meter_sends(now.send_meters);
+        }
+        if now.insertion != was.insertion {
+            self.preferences.insertion = now.insertion;
+            self.keep_preference("operation", INSERTION, now.insertion.into());
         }
         if now.points != was.points {
             self.preferences.whole_clips = !now.points;
@@ -388,6 +400,21 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             check(ui, at(252., 14., 20., 400.), &mut draft.mutes, name);
             let place = at(286., 14., 20., 400.);
             check(ui, place, &mut draft.scripts, scripts::NAME);
+            let head = at(186., 318., 16., 200.).left_center();
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Online Options");
+            for (n, (name, on)) in [
+                ("Record Online at Timecode Lock", false),
+                ("Record Online at Insertion/Selection", true),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let place = at(208. + 22. * n as f32, 318., 20., 240.);
+                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(place));
+                if ui.radio(draft.insertion == on, name).clicked() {
+                    draft.insertion = on;
+                }
+            }
         }
         Page::Editing => {
             zoom_toggle::page(ui, all, &mut draft.zoom);

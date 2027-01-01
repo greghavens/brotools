@@ -28,7 +28,7 @@ impl Warp {
         (self.origin / self.step).round() as i64
     }
     /// The first captured frame read for the one `ahead` after `lead`.
-    pub fn first(&self, ahead: u64) -> i64 {
+    pub fn first(&self, ahead: i64) -> i64 {
         let at = self.origin + ahead as f64 * self.step;
         at.floor() as i64 - (TAPS / 2 - 1) as i64
     }

@@ -114,6 +114,21 @@ impl Room {
         }
         out
     }
+    /// Both callbacks at a moment that is told, as an interface with one converter has
+    /// them. What goes out then is heard 5 ms later.
+    pub fn block_at(&mut self, at: Instant, data: &[f32]) -> Vec<f32> {
+        let mut out = vec![0f32; data.len() / 2];
+        if let Some(input) = &mut *self.hardware.input.borrow_mut() {
+            input.push(data, at, Duration::ZERO);
+        }
+        if let Some(output) = &mut *self.hardware.output.borrow_mut() {
+            let callback = StreamInstant::ZERO + self.now;
+            let playback = callback + Duration::from_millis(5);
+            output.render(&mut out, OutputStreamTimestamp { callback, playback }, at);
+        }
+        self.now += Duration::from_secs_f64(out.len() as f64 / 2. / f64::from(RATE));
+        out
+    }
     /// The next seek is followed by a block at once, whatever else belongs to it.
     pub fn play_into_seek(&self) {
         SOUGHT.set(Some(self.block()));
