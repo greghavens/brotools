@@ -86,6 +86,7 @@ mod plugins;
 mod preferences;
 mod preflight;
 mod presets;
+mod project_notes;
 mod ptx;
 mod quantize_bar;
 mod rates;
@@ -318,6 +319,7 @@ struct Studio {
     preflight: Option<brotools_engine::WavBatch>,
     locations: Option<locations::Editor>,
     memory: memory::Memory,
+    project_notes: Option<String>,
     configurations: configurations::Configurations,
     routes: Option<routes::Editor>,
     recovery: recovery::Recovery,
@@ -1302,6 +1304,7 @@ impl Studio {
         if replaces {
             self.videos.reset();
             self.memory.reset();
+            self.project_notes = None;
             self.configurations.reset();
         }
         self.videos.let_go();
@@ -5260,6 +5263,8 @@ impl eframe::App for Studio {
             self.clip_list_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
+        } else if self.project_notes.is_some() {
+            self.project_notes_dialog(ctx);
         } else if self.memory.dialog.is_some() {
             self.memory_dialog(ctx);
         } else if self.configurations.dialog.is_some() {
@@ -5453,6 +5458,7 @@ impl Studio {
             || self.workspace.asks()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
+            || self.project_notes.is_some()
             || self.memory.dialog.is_some()
             || self.configurations.dialog.is_some()
             || self.solo.fader
@@ -5491,6 +5497,7 @@ impl Studio {
             || self.routes_changed()
             || self.patch_dirty()
             || self.tempo.is_some()
+            || self.notes_changed()
             || self.locations_changed()
             || self.renaming()
             || self.unwritten.is_some();
