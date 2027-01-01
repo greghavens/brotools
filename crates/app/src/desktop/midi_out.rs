@@ -278,8 +278,12 @@ fn serve(name: &str, tube: &Tube, said: &Receiver<Say>, wall: &Wall) {
                 return;
             }
         }
-        let mut say = said.recv_timeout(wait).ok();
-        for _ in 0..BATCH {
+        for n in 0..BATCH {
+            let say = if n == 0 {
+                said.recv_timeout(wait).ok()
+            } else {
+                said.try_recv().ok()
+            };
             let Some(what) = say else { break };
             let done = match what {
                 Say::Wake => Ok(()),
@@ -292,7 +296,6 @@ fn serve(name: &str, tube: &Tube, said: &Receiver<Say>, wall: &Wall) {
                 next = Instant::now() + AGAIN;
                 tube.want().error = Some(e);
             }
-            say = said.try_recv().ok();
         }
     }
 }
@@ -380,13 +383,19 @@ impl MidiOut {
     }
     /// The keyboard that is the same device as this output. It sounds by itself, unless the
     /// user has said otherwise. Where the system cannot tell, its name has to do.
-    fn echo(&self, name: &str) -> Option<Arc<str>> {
+    fn echo(&self, name: &str) -> Vec<Arc<str>> {
         if self.setup.get(name).is_some_and(|s| s.silent) {
-            return None;
+            return vec![];
         }
         let twin = self.known().iter().find(|s| s.name == name);
-        let twin = twin.and_then(|s| s.twin.as_deref());
-        Some(twin.unwrap_or(name).into())
+        match twin {
+            Some(s) if s.twin.is_none() => s
+                .possible_inputs
+                .iter()
+                .map(|n| Arc::from(n.as_str()))
+                .collect(),
+            _ => vec![twin.and_then(|s| s.twin.as_deref()).unwrap_or(name).into()],
+        }
     }
     fn tube(&mut self, name: &str) -> Option<Arc<Tube>> {
         let mut tubes = self.mouth.tubes();
