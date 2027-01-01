@@ -172,12 +172,16 @@ impl Clock {
     fn new(doc: &Session) -> Result<Option<Self>> {
         let mut division = None;
         let mut count = 0;
-        let mut changes = BTreeMap::from([(0, 500_000)]);
+        doc.grouping.manual_tempo.validate()?;
+        let fixed = doc.manual_tempo();
+        let mut changes = BTreeMap::from([(0, fixed.unwrap_or(500_000))]);
         if let Some(song) = &doc.song {
             song.validate()?;
             division = Some((1, song.ppq));
-            for event in song.events.iter().filter(|e| e.meta == Some(0x51)) {
-                changes.insert(event.tick, event.tempo());
+            if fixed.is_none() {
+                for event in song.events.iter().filter(|e| e.meta == Some(0x51)) {
+                    changes.insert(event.tick, event.tempo());
+                }
             }
         }
         for track in &doc.tracks {
@@ -201,7 +205,7 @@ impl Clock {
                     return Err(format!("invalid MIDI event {} in {}", i + 1, track.name).into());
                 }
                 previous = event.tick;
-                if event.meta == Some(0x51) {
+                if fixed.is_none() && event.meta == Some(0x51) {
                     changes.insert(event.tick, event.tempo());
                 }
             }
@@ -209,11 +213,8 @@ impl Clock {
                 return Err("MIDI track lacks end event".into());
             }
         }
-        // Validate the original events even when ignoring them for playback.
-        doc.grouping.manual_tempo.validate()?;
-        if let Some(micros) = doc.manual_tempo() {
-            changes.clear();
-            changes.insert(0, micros);
+        // Audio-only sessions can also use a manual clock.
+        if fixed.is_some() {
             division.get_or_insert((1, 960));
         }
         let Some((format, ppq)) = division else {
@@ -941,6 +942,10 @@ impl ManualTempo {
     }
 }
 impl Session {
+    /// Explicit conductor events, including those ignored in manual mode.
+    pub fn has_tempo_events(&self) -> bool {
+        events(self).any(|e| e.meta == Some(0x51))
+    }
     /// Microseconds per quarter note when the conductor is off.
     pub fn manual_tempo(&self) -> Option<u32> {
         let manual = self.grouping.manual_tempo;
