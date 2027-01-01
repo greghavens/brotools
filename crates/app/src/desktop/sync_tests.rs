@@ -147,3 +147,97 @@ fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<(
     }
     Ok(())
 }
+
+/// A machine in the place of a real one: it does what it is told, and its code comes back.
+#[test]
+fn a_machine_does_what_the_transport_says_and_the_session_follows_it() -> Result<()> {
+    let mut room = Room::new()?;
+    let ctx = egui::Context::default();
+    let rate = Rate::ALL[1].0;
+    let hour = rate.frame([1, 0, 0, 0]).unwrap();
+    let code = Timecode { rate, start: hour };
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.timecode = code;
+    let hz = doc.sample_rate;
+    let (say, said) = sync_channel(64);
+    let sync = &mut room.studio.sync;
+    (sync.setup.reader, sync.setup.master_port) = ("Made up".into(), "Made up".into());
+    (sync.setup.master, sync.setup.preroll) = (true, 12);
+    sync.worker = Some(Worker {
+        heard: sync_channel(1).1,
+        say,
+        board: Default::default(),
+        stop: Default::default(),
+    });
+    let told = || {
+        let all = said.try_iter().filter_map(|s| match s {
+            Say::Machine(message) => Reader::default().read(&message),
+            Say::Code(_) => None,
+        });
+        let all = all.map(|h| match h {
+            Heard::Machine(ALL, what) => what,
+            other => panic!("{other:?}"),
+        });
+        all.collect::<Vec<_>>()
+    };
+    let at = |frames: u64| Machine::Locate(rate.label(hour + frames));
+    let count = u64::from(rate.count());
+    let second = u64::from(hz);
+
+    // It rolls from ahead of the place, and records once its code is there.
+    room.studio.drive_machine(true);
+    room.studio.turn_online();
+    room.studio.action(Action::Seek(second));
+    assert_eq!(told(), [at(count)]);
+    room.studio.press_record()?;
+    room.studio.action(Action::Play);
+    assert_eq!(told(), [at(count - 12), Machine::Deferred]);
+    assert!(room.studio.playback.is_none() && !room.studio.tape.ready);
+    let began = Instant::now();
+    let all = stream(rate, hour + count - 12, began, 0..400);
+    let mut sent = 0;
+    while told().is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(2), "no Record");
+        room.stall(1);
+        let now = Instant::now();
+        let new = all[sent..].iter().take_while(|m| m.0 <= now).cloned();
+        room.studio.sync.fake = new.collect();
+        sent += room.studio.sync.fake.len();
+        room.studio.poll_sync(&ctx, true);
+    }
+    let late = began.elapsed().as_secs_f64() - 12. / count as f64;
+    assert!((0. ..0.25).contains(&late), "{late}");
+    assert!(room.studio.follows_code() && room.studio.sync.reel.records);
+
+    // The session ends because the machine does.
+    room.studio.action(Action::Stop);
+    assert_eq!(told(), [Machine::RecordEnd, Machine::Stop]);
+    assert!(room.studio.playback.is_some());
+    room.studio.sync.chase.as_mut().unwrap().at = began;
+    room.studio.poll_sync(&ctx, true);
+    assert!(room.studio.playback.is_none() && room.studio.sync.online);
+
+    // By itself the session waits for the machine in silence.
+    room.studio.drive_machine(false);
+    room.studio.turn_online();
+    room.studio.action(Action::Seek(second / 2));
+    room.studio.poll_sync(&ctx, true);
+    assert_eq!(told(), [at(count / 2 - 12)]);
+    room.studio.action(Action::Play);
+    room.stall(1);
+    room.studio.poll_sync(&ctx, true);
+    assert_eq!(told(), [at(count / 2 - 12), Machine::Deferred]);
+    let ctrl = &room.studio.playback.as_ref().unwrap().ctrl;
+    let heard = ctrl.heard_at(Instant::now(), hz).unwrap();
+    let waits = (second / 2) as f64 - heard;
+    assert!((0.4..0.6).contains(&(waits / f64::from(hz))), "{waits}");
+    room.studio.action(Action::Stop);
+    told();
+
+    // Nothing goes out while it is off.
+    room.studio.sync.setup.master = false;
+    room.studio.action(Action::Seek(0));
+    room.studio.poll_sync(&ctx, true);
+    assert_eq!(told(), []);
+    Ok(())
+}
