@@ -261,7 +261,9 @@ impl Session {
             })
         };
         let gone = gone.into_iter().map(|(_, had)| had);
-        let gone = gone.filter(|had| !had.places().all(there));
+        // What only stands in until its file is there was never in the list.
+        let waits = before.to_render().into_iter().collect::<BTreeSet<_>>();
+        let gone = gone.filter(|had| !had.places().all(|at| there(at) || waits.contains(at)));
         let gone = gone.map(|had| had.clip.off_track()).collect::<Vec<_>>();
         self.loose.extend(gone);
     }
