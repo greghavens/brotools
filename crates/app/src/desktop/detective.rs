@@ -47,6 +47,10 @@ type Tape = (
 /// is cut into. Ones that play at the same time stand each for itself.
 type Stretch = (Range<u64>, Tape);
 
+struct BeatArea {
+    tracks: BTreeSet<usize>,
+    range: Range<u64>,
+}
 /// What an analysis goes by.
 #[derive(Clone, PartialEq)]
 struct Source {
@@ -348,7 +352,22 @@ impl Studio {
         }
     }
     /// Whether this range of this session is selected.
-    fn aims(&self, source: &Source, area: &edits::Area) -> bool {
+    fn beat_area(&self, midi: bool) -> Result<BeatArea> {
+        if midi {
+            let (tracks, range) = self.note_area()?;
+            if tracks.is_empty() {
+                return Err("Select a range on MIDI tracks".into());
+            }
+            Ok(BeatArea { tracks, range })
+        } else {
+            let area = self.work()?;
+            Ok(BeatArea {
+                tracks: area.tracks,
+                range: area.range,
+            })
+        }
+    }
+    fn aims(&self, source: &Source, area: &BeatArea) -> bool {
         (&source.path, &source.range) == (&self.path, &area.range)
     }
     fn passage(&self, d: &Detective, range: Range<u64>) -> Result<Passage> {
@@ -363,7 +382,7 @@ impl Studio {
     }
     /// Takes the bars and beats of the selection from the tempo map.
     fn capture(&self, d: &mut Detective) -> Result<()> {
-        let range = self.work()?.range;
+        let range = self.beat_area(d.midi)?.range;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let bars = Bars::new(doc, &self.score);
         (d.start, d.end) = (bars.written(range.start), bars.written(range.end));
@@ -377,7 +396,7 @@ impl Studio {
     }
     /// Begins to look for sounds, on a thread of its own.
     fn analyze(&self, d: &mut Detective) -> Result<()> {
-        let area = self.work()?;
+        let area = self.beat_area(d.midi)?;
         self.passage(d, area.range.clone())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let mut source = Source {
@@ -396,9 +415,6 @@ impl Studio {
                 heard(track, &source.range)
             };
             for ((at, tape), clip) in &own {
-                if track.sounding()[*clip].holds_notes() {
-                    continue;
-                }
                 let sounds = self.peaks.get(t).and_then(|p| p.get(*clip));
                 let sounds = sounds.into_iter().flatten();
                 let clip = &track.clips[*clip];
@@ -456,7 +472,7 @@ impl Studio {
     /// Keeps what shows in step with the search, the selection and the session.
     /// Returns whether something else shows now.
     fn follow_beats(&self, d: &mut Detective) -> bool {
-        let area = self.work().ok();
+        let area = self.beat_area(d.midi).ok();
         let revision = self.history.revision();
         let (how, doc) = (d.how, self.doc.as_ref());
         let holds = |source: &Source, seen: &mut u64| {
@@ -466,16 +482,15 @@ impl Studio {
         };
         // A search is for this very selection.
         let same = d.job.as_mut().is_none_or(|j| {
-            let ids = |a: &edits::Area| {
+            let ids = |a: &BeatArea| {
                 let all = doc.into_iter().flat_map(|d| {
                     let own = d.linked(a.tracks.iter().copied()).into_iter();
                     own.filter_map(|t| d.tracks[t].props.mark.id())
                 });
                 all.collect::<BTreeSet<_>>()
             };
-            let own = |a: &edits::Area| {
-                self.aims(&j.source, a) && ids(a).iter().eq(j.source.tracks.keys())
-            };
+            let own =
+                |a: &BeatArea| self.aims(&j.source, a) && ids(a).iter().eq(j.source.tracks.keys());
             area.as_ref().is_some_and(own) && holds(&j.source, &mut j.seen)
         });
         // What it found goes with its own tracks, whichever are selected.
@@ -546,7 +561,7 @@ impl Studio {
             d.taps.clear();
         }
         d.taps.push(at);
-        let range = self.work()?.range;
+        let range = self.beat_area(d.midi)?.range;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let bars = Bars::new(doc, &self.score);
         let start = beats::place(&d.start, &bars)?;
@@ -648,7 +663,7 @@ impl Studio {
     }
     fn save_collection(&mut self, d: &Detective) -> Result<()> {
         let own = d.collected.as_ref().ok_or("collect beats first")?;
-        if own.path != self.path || own.range != self.work()?.range {
+        if own.path != self.path || own.range != self.beat_area(d.midi)?.range {
             return Err(CHANGED.into());
         }
         own.beats.pinned(&self.passage(d, own.range.clone())?)?;
@@ -670,7 +685,7 @@ impl Studio {
         if saved.sample_rate != doc.sample_rate {
             return Err("collection has a different sample rate".into());
         }
-        if self.work()?.range != saved.range {
+        if self.beat_area(d.midi)?.range != saved.range {
             return Err(format!(
                 "select frames {} to {} to recall this collection",
                 saved.range.start, saved.range.end
@@ -694,7 +709,7 @@ impl Studio {
         let found = d.found.as_ref().ok_or("Analyze a track in Normal first")?;
         let source = &found.source;
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let fits = self.aims(source, &self.work()?) && source.how == d.how;
+        let fits = self.aims(source, &self.beat_area(d.midi)?) && source.how == d.how;
         if !fits || !source.holds(doc) {
             return Err(CHANGED.into());
         }
