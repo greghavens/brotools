@@ -2,9 +2,11 @@
 use super::{
     container::{Block, Container, Cursor},
     document::{Position, musical},
+    looks::{self, Look},
+    order,
 };
 use brotools_engine::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Identifies tracks and signal paths across tables.
 pub(super) type Id = [u8; 8];
@@ -100,12 +102,19 @@ pub(super) struct Strip {
     pub inserts: Vec<Slot>,
     pub main: Option<Feed>,
     pub sends: Vec<Feed>,
+    pub look: Look,
 }
 #[derive(Clone, Debug, Default)]
 pub(super) struct Mixer {
     pub paths: BTreeMap<Id, Path>,
     /// In the order of the mixer window.
     pub strips: Vec<Strip>,
+    /// Folders and the strips right inside, if all of them can be told.
+    pub folders: Vec<order::Folder>,
+    /// Otherwise the names of them and of what is in them, as far as there are some.
+    pub unfolded: Vec<String>,
+    /// The numbers that the session calls them by, for their identifiers.
+    pub numbers: BTreeMap<Id, u32>,
 }
 
 impl Mixer {
@@ -145,11 +154,59 @@ impl Mixer {
                 strip(c, block, name.clone(), id, &mut budget)
                     .map_err(|e| format!("{name}: {e}").into())
             })
-            .collect::<Result<_>>()?;
-        Ok(Some(Self { paths, strips }))
+            .collect::<Result<Vec<_>>>()?;
+        // The list says the colors twice. One that is not the same there is not known.
+        let mut strips: Vec<Strip> = strips;
+        if count == 0 && names.of(0x251a).next().is_some() {
+            return Err("track list and mixer have different sizes".into());
+        }
+        for (n, row) in names.of(0x251a).enumerate() {
+            let look = &mut strips[n % count].look;
+            look.color = look.color.filter(|_| looks::agrees(c, row, look.color));
+        }
+        let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
+        let folders = order::folders(c, &ids).ok().filter(|all| {
+            let is = |n: &usize, kinds: &[Kind]| kinds.contains(&strips[*n].kind);
+            let held = |n: usize| all.iter().any(|f| f.0 == n);
+            let mut basic = (0..count).filter(|n| is(n, &[Kind::Folder]));
+            ids.iter().collect::<BTreeSet<_>>().len() == count
+                && order::nested(count, all).is_some()
+                && all
+                    .iter()
+                    .all(|f| is(&f.0, &[Kind::Folder, Kind::Auxiliary]))
+                && basic.all(held)
+        });
+        let unfolded = match folders {
+            Some(_) => vec![],
+            None => order::in_folders(c, &strips),
+        };
+        let folders = folders.unwrap_or_default();
+        let numbers = numbers(folders.iter().map(|f| ids[f.0]).collect());
+        Ok(Some(Self {
+            paths,
+            strips,
+            folders,
+            unfolded,
+            numbers,
+        }))
     }
 }
 
+/// Numbers that fit into a session. They are made from the identifiers, so that they are
+/// the same in every file with the same ones, and no two are the same.
+fn numbers(mut ids: Vec<Id>) -> BTreeMap<Id, u32> {
+    ids.sort_unstable();
+    let mut taken = BTreeSet::new();
+    let number = |id: Id| {
+        let hash = u64::from_le_bytes(id).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut number = (hash >> 33) as u32;
+        while number == 0 || !taken.insert(number) {
+            number = (number + 1) & 0x7fff_ffff;
+        }
+        (id, number)
+    };
+    ids.into_iter().map(number).collect()
+}
 fn tagged(r: &mut Cursor) -> Result<Id> {
     if r.u32()? != TAG {
         return Err("missing identifier in the mixer".into());
@@ -206,6 +263,7 @@ fn strip(c: &Container, block: &Block, name: String, id: Id, budget: &mut usize)
         inserts: vec![],
         main: None,
         sends: vec![],
+        look: looks::read(c, block),
     };
     if matches!(kind, Kind::Folder | Kind::Vca) {
         return Ok(out);

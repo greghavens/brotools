@@ -29,7 +29,22 @@ fn document_with(change: impl Fn(&mut Vec<Vec<u8>>)) -> Vec<u8> {
         *all.iter_mut().find(|b| b[7..9] == kind).unwrap() = own.clone();
     }
     change(&mut all);
-    one_sided(&sending(&document(&all, 0xc5), false))
+    viewed(&one_sided(&sending(&document(&all, 0xc5), false)))
+}
+/// Views that begin with no comments and no color, like those of real sessions.
+fn viewed(raw: &[u8]) -> Vec<u8> {
+    use super::super::tree::{Document, Node, Part};
+    fn all(node: &mut Node) {
+        if node.kind == 0x2015 {
+            let head = [&[0; 23][..], &[0xfe, 0xff]].concat();
+            let first = Part::Node(Node::new(0x2037, 1, vec![]));
+            node.parts.splice(0..0, [first, Part::Bytes(head)]);
+        }
+        node.nodes().for_each(all);
+    }
+    let mut tree = Document::read(raw).unwrap();
+    tree.table(0x2624).unwrap().nodes().for_each(all);
+    tree.write().unwrap()
 }
 /// Mono strips have no panner for a right side.
 pub(super) fn one_sided(raw: &[u8]) -> Vec<u8> {

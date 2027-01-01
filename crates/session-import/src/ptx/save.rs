@@ -7,7 +7,7 @@ use super::{
     desk::level,
     document, lanes,
     listed::List,
-    markers, marks,
+    looks, markers, marks,
     mixer::{Feed, Mixer, Strip},
     names,
     order::{self, Arranged, Order},
@@ -390,6 +390,26 @@ pub(super) fn rewrite(
             faders(&mut tree, mixer, below, homes, clock, before, now)
         }?;
     }
+    if let Ok(Some(mixer)) = &doc.mixer {
+        for home in homes {
+            let old = find(&before.tracks, home.origin);
+            let (Some(a), Some(b)) = (old, tracks.get(home.origin)) else {
+                continue;
+            };
+            let strip = mixer.strips.get(home.strip).ok_or("unknown strip")?;
+            let comments = (a.props.comments != b.props.comments).then_some(&*b.props.comments);
+            let color = b
+                .props
+                .file_color
+                .filter(|_| a.props.file_color != b.props.file_color);
+            // What nobody could read is not replaced. Whatever a strip cannot take is
+            // named like any other edit.
+            let known = comments.is_none() || strip.look.unread.is_none();
+            if known && (comments.is_some() || color.is_some()) {
+                _ = looks::write(&mut tree, (home.strip, strip), (comments, color));
+            }
+        }
+    }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
     let changes = Changes::between(lanes, before, &tracks, locked);
@@ -402,7 +422,7 @@ pub(super) fn rewrite(
         // The new rows count like those that were there.
         let longer = match added.is_empty() {
             true => None,
-            false => Some(document::Document::decode(&trial.write()?)?),
+            false => Some(document::Document::decode(&trial.write()?)?.read_before(shelf.bare)),
         };
         let doc = longer.as_ref().unwrap_or(doc);
         let from = (lanes, before);
@@ -620,10 +640,10 @@ pub(super) fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
     };
     a == b
         || a.len() == b.len()
-            && heard(a)
-                .iter()
-                .zip(heard(b))
-                .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && like(&a.2, &b.2))
+            && heard(a).iter().zip(heard(b)).all(|(a, b)| {
+                let color = a.3.props.file_color == b.3.props.file_color;
+                a.3 == b.3 || color && source(a.3, b.3) && like(&a.2, &b.2)
+            })
 }
 
 /// Said of a track that the file does not have.
@@ -680,7 +700,7 @@ impl std::fmt::Display for Lost {
 /// What a track has beside its sound, and whether two tracks agree in it. Every
 /// part has a name of its own, so that the user reads exactly what gets lost.
 /// The mark only lives while the program runs.
-fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 16] {
+fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 17] {
     let TrackProps {
         folder,
         within,
@@ -690,7 +710,10 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 16] {
         hidden,
         over,
         color,
+        file_color,
         comments,
+        // They are still in the file.
+        comments_unread: _,
         delay,
         listen,
         automation,
@@ -727,6 +750,7 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 16] {
         ("shown or hidden", *hidden == b.hidden),
         ("grouped controls beyond their ends", *over == b.over),
         ("color", *color == b.color),
+        ("number of a color", *file_color == b.file_color),
         ("comments", *comments == b.comments),
         ("delay compensation", *delay == b.delay),
         ("MIDI input", *listen == b.listen),

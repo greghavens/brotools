@@ -103,6 +103,7 @@ impl Track {
             playlist: props.playlist,
             within: props.within,
             color: props.color,
+            file_color: props.file_color,
             hidden: props.hidden,
             inactive: props.inactive,
             clips_home: props.clips_home.clone(),
