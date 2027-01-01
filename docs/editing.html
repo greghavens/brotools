@@ -176,7 +176,7 @@
 <h2 id="flac-and-mp3">FLAC and MP3 files</h2>
 <p>FLAC and MP3 files come in the same ways: with <strong>File → Import → Audio</strong>, dropped on the window, or from the Workspace, which shows and plays them too. What they hold goes into a WAV file in the <code>Audio Files</code> folder, at the sample rate of the session, and your file stays as it is. Save the session first.</p>
 <ul>
-  <li><strong>FLAC</strong>, mono or stereo with up to 24 bits, comes in without any loss. With 32 bits it becomes 32-bit float. Bro Tools checks the audio against the checksum in the file and refuses one that is damaged.</li>
+  <li><strong>FLAC</strong>, with up to 24 bits, comes in without any loss at the same sample rate. Import Audio puts a file with three to eight channels on separate mono tracks in file order, numbered <code>-ch01</code>, <code>-ch02</code> and so on. The whole import takes one Undo step. With 32 bits it becomes 32-bit float. Bro Tools checks the audio against the checksum in the file and refuses one that is damaged.</li>
   <li><strong>MP3</strong> comes in at any bit rate, constant or variable. If the program that made the file noted the silence it added at both ends, that is taken off again. Damaged passages may be silent. Import stops with an error if the file ends partway through a recognized MP3 frame.</li>
 </ul>
 <h2 id="clip-list">Clip List</h2>
