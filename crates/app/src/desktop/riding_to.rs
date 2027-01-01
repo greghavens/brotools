@@ -87,7 +87,7 @@ impl Studio {
         };
     }
     fn try_write_to(&mut self, to: To, chosen: bool) -> Result<()> {
-        const NONE: &str = "nothing is being written here now, or only in trim mode";
+        const NONE: &str = "nothing is being written here now";
         if !self.rides() {
             return Err(NONE.into());
         }
@@ -133,7 +133,7 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let goes = |h: &Hold| {
             let own = only.as_ref().is_none_or(|all| all.contains(&h.track));
-            h.open && !h.fresh && own && !matches!(h.heard, At::Trim(_))
+            h.open && !h.fresh && own && self.riding.bar(doc, h.track, h.what).is_none()
         };
         let all = (0..self.riding.holds.len()).filter(|&n| goes(&self.riding.holds[n]));
         let all = all.collect::<Vec<_>>();
@@ -164,6 +164,9 @@ impl Studio {
                 self.riding.note_passed(doc, n);
             }
             let hold = &mut self.riding.holds[n];
+            // From here on the held value is absolute on the Trim playlist.
+            // After Every Pass merges it when the hold ends.
+            hold.separate |= matches!(hold.heard, At::Trim(_));
             hold.ride = Moves::new(at, hold.heard);
             hold.rest = hold.ride.clone();
             hold.wrote = Some((line.clone(), line));
@@ -186,7 +189,9 @@ impl Studio {
         (punch, at): (u64, u64),
     ) -> Result<Option<(Session, Line, BTreeSet<u64>)>> {
         let (i, what) = (hold.track, hold.what);
-        let now = what.line(&doc.tracks[i]).ok_or("the control is gone")?;
+        let now = what
+            .pass_line(&doc.tracks[i], hold.separate)
+            .ok_or("the control is gone")?;
         // The curve under what this pass has written.
         let under = hold.wrote.as_ref().map_or(&now, |w| &w.0);
         let own = self.stretch_of(i);
@@ -202,7 +207,13 @@ impl Studio {
             }
             To::Next => {
                 // The points of its own way back were not there.
-                let next = under.ahead(at + 1).find(|f| !hold.way.contains(f));
+                let next = if hold.separate && self.riding.usual.coalesce == usual::Coalesce::Pass {
+                    // A preceding Start or Punch can have moved this pass to
+                    // temporary Trim points. Look ahead on the main playlist.
+                    what.line(&doc.tracks[i]).and_then(|line| line.next(at + 1))
+                } else {
+                    under.ahead(at + 1).find(|f| !hold.way.contains(f))
+                };
                 (at..next.unwrap_or(at + 1), next.is_none())
             }
         };
@@ -210,6 +221,35 @@ impl Studio {
             return Ok(None);
         }
         let mut next = doc.clone();
+        if let (At::Trim(factor), Moves::Trim(ride)) = (hold.heard, &hold.ride) {
+            let track = &mut next.tracks[i];
+            // The immediate policy has already written into the main line.
+            // Restore its pre-pass shape and extend the delta on its own line.
+            let base = if hold.separate {
+                let Line::Volume(base) = under else {
+                    return Err("Trim requires a level".into());
+                };
+                base.clone()
+            } else {
+                what.give(track, under.clone());
+                (1., Points::default())
+            };
+            let (_, bare) = write(&base, ride, 1)?;
+            let mut way = hold.way.clone();
+            way.extend(
+                bare.iter()
+                    .filter(|p| p.frame > at && !under.has(p.frame))
+                    .map(|p| p.frame),
+            );
+            let points = brotools_engine::lay_trim(&bare, (range, open), factor)?;
+            what.give_pass(track, Line::Volume((1., points)), true);
+            // A write across louder parts of the main curve must still fit.
+            let mut check = track.clone();
+            owner!(what,&mut check,get_mut,own=>own.coalesce_level_trim())
+                .ok_or("the control is gone")??;
+            let line = what.pass_line(track, true).ok_or("the control is gone")?;
+            return Ok(Some((next, line, way)));
+        }
         // Without the way back to what was there, which begins here.
         let bare = under.write(&now, &hold.ride, 1)?;
         let mut way = hold.way.clone();
