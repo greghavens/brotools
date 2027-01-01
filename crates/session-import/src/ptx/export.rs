@@ -318,7 +318,13 @@ pub fn export(
         let what = match t.kind() {
             Kind::Audio => {
                 // Other takes are tracks of their own there.
-                t.mute |= t.take.is_some() && !heard[n - 1];
+                if t.take.is_some() && !heard[n - 1] {
+                    // Nothing that moves may open it there.
+                    if !t.mute_points.is_empty() {
+                        missing.push(Notice::detail(n - 1, &t.name, "mute automation"));
+                    }
+                    t.stand_mute(true);
+                }
                 (t.take, t.origin) = (None, None);
                 (t.props.chosen, t.props.playlist) = (false, None);
                 rows.push(n - 1);
@@ -386,7 +392,7 @@ pub fn export(
     let project = path.with_extension("brotools");
     let mut raw = skeleton(depths, rate)?;
     if !tempos.is_empty() {
-        match fresh::write_tempos(&raw, &tempos) {
+        match fresh::write_tempos(&raw, &tempos, (&home, &project)) {
             Ok(bytes) => raw = bytes,
             Err(e) => missing.push(format!("Tempo map, because {e}").into()),
         }
