@@ -1295,6 +1295,85 @@ fn instrument_tracks_go_along_in_an_export() {
     now.tracks.insert(0, keys);
     now.tracks.push(Track::auxiliary("Hall".into()));
     now.bind_media(&project).unwrap();
+    // The file can keep the wheel after a pedal clip. They cannot share
+    // a chunk, even when only a final pedal-up would land beside the wheel.
+    for (label, split, held, rings) in [
+        ("Separate controllers", true, false, false),
+        ("One controller list", false, false, false),
+        ("Held pedal", true, true, false),
+        ("Joined controllers", true, false, true),
+    ] {
+        let mut both = now.clone();
+        let events = Arc::make_mut(&mut both.tracks[0].midi.as_mut().unwrap().events);
+        events.insert(7, event(2400, 0xb0, &[1, 32]));
+        if rings {
+            let mut off = events.remove(5);
+            off.tick = 2160;
+            events.insert(6, off);
+        }
+        if held {
+            events.remove(4);
+        }
+        if split {
+            both.show_note_clips(0, true).unwrap();
+            both.settle(None).unwrap();
+            let before = both.clone();
+            both.split(0, 0, 96_000).unwrap();
+            both.settle(Some(&before)).unwrap();
+            let (_, ranges) = both.as_played().unwrap();
+            assert_eq!(ranges[0][0].1.end, 1920);
+            assert_eq!(ranges[0][1].1.start, 1920);
+        }
+        let original = both.clone();
+        let selected = dir.path().join(label);
+        let made = export(&both, (&project, &MediaPool::default()), &selected).unwrap();
+        let warnings = made.missing.iter().flat_map(|(_, messages)| messages);
+        let wheel = split && !held && !rings;
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("edges between MIDI clips")),
+            rings
+        );
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("modulation wheel for the track")),
+            !wheel,
+            "{:?}",
+            made.missing
+        );
+        assert!(!warnings.clone().any(|s| s.contains("moves of controllers")));
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("sustain pedal, which goes up")),
+            held
+        );
+        let path = made.finish().unwrap();
+        let raw = fs::read(&path).unwrap();
+        check::indexed(&raw).unwrap();
+        let doc = Document::decode(&raw).unwrap();
+        assert!(
+            doc.controls.iter().all(|list| list.odd.is_empty()
+                && list.moves.windows(2).all(|w| w[0].number == w[1].number))
+        );
+        let again = open(&path, &Choices::default()).unwrap().session;
+        let midi = again.tracks[0].midi.as_ref().unwrap();
+        let changes = midi
+            .events
+            .iter()
+            .filter(|e| e.status == 0xb0)
+            .map(|e| (e.tick, e.data[0], e.data[1]))
+            .collect::<Vec<_>>();
+        let release = if held { 256_000 } else { 80_000 };
+        let mut expected = vec![(0, 64, 127), (release, 64, 0)];
+        if wheel {
+            expected.push((160_000, 1, 32));
+        }
+        assert_eq!(changes, expected, "{label}");
+        assert_eq!(both, original);
+    }
     // Never expose a separately muted note by copying its parent as a plain clip.
     let mut hidden = now.clone();
     let events = &mut hidden.tracks[0].midi.as_mut().unwrap().events;

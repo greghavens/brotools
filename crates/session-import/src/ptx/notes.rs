@@ -144,10 +144,8 @@ fn streams(session: &Session, track: usize) -> Result<(Moves, Vec<String>)> {
     let midi = midi.ok_or("the track has no notes")?;
     let ppq = u64::from(session.ppq().unwrap_or(midi.ppq));
     let (wheel, apart) = stream(midi, WHEEL, ppq)?;
-    let (pedal, others) = stream(midi, PEDAL, ppq)?;
-    let both = !pedal.is_empty() && !wheel.is_empty();
+    let (mut pedal, others) = stream(midi, PEDAL, ppq)?;
     let lost = [
-        (both, "modulation wheel, as the sustain pedal has its place"),
         (
             others,
             "sustain pedal of some MIDI channels, which is not that of all",
@@ -158,8 +156,11 @@ fn streams(session: &Session, track: usize) -> Result<(Moves, Vec<String>)> {
         ),
     ];
     let lost = lost.into_iter().filter(|l| l.0).map(|l| l.1.to_owned());
-    let own = if pedal.is_empty() { wheel } else { pedal };
-    Ok((own, lost.collect()))
+    // A track may have several clips. Decide what fits only after notes
+    // that ring across boundaries have joined their playback clips.
+    pedal.extend(wheel);
+    pedal.sort_by_key(|m| m.1.at);
+    Ok((pedal, lost.collect()))
 }
 
 /// A muted clip can be stored without placing it on a playlist. Read its
@@ -319,8 +320,10 @@ pub(super) fn part(
     }
     // Opening ends a track with its last move, and a pedal holds its notes to the end.
     let tail = controls
-        .last()
-        .filter(|c| c.number == PEDAL && c.value >= 64);
+        .iter()
+        .rev()
+        .find(|c| c.number == PEDAL)
+        .filter(|c| c.value >= 64);
     let tail = tail.copied().zip(phrases.last_mut());
     let tail = match tail.zip(midi.events.last()) {
         Some(((down, last), end)) => {
@@ -337,6 +340,20 @@ pub(super) fn part(
         }
         None => false,
     };
+    // Only one controller list per chunk has been verified. Keep the pedal
+    // if they collide, including a final generated pedal-up. Dropping just
+    // part of the wheel stream could leave it raised through later clips.
+    let mixed = |p: &Phrase| p.controls.windows(2).any(|w| w[0].number != w[1].number);
+    let conflict = phrases.iter().any(mixed);
+    if conflict {
+        controls.retain(|c| c.number == PEDAL);
+        for phrase in &mut phrases {
+            phrase.controls.retain(|c| c.number == PEDAL);
+        }
+        for copy in unplaced_clips.iter_mut().filter(|p| mixed(p)) {
+            copy.controls.retain(|c| c.number == PEDAL);
+        }
+    }
     for (n, p) in phrases.iter_mut().enumerate() {
         p.notes.sort_by_key(|n| n.at);
         p.controls.sort_by_key(|c| c.at);
@@ -370,6 +387,10 @@ pub(super) fn part(
         (
             tail,
             "sustain pedal, which goes up there where the track ends",
+        ),
+        (
+            conflict,
+            "modulation wheel for the track, as one playback clip also needs the sustain pedal",
         ),
         (kinds(&[14]), "pitch bend"),
         (kinds(&[12]), "program changes"),
@@ -545,6 +566,9 @@ fn chunk(phrase: &Phrase, id: &Id) -> Result<Vec<u8>> {
     let moves = match phrase.controls.first() {
         None => vec![0; 4],
         Some(c) => {
+            if phrase.controls.iter().any(|other| other.number != c.number) {
+                return Err("a MIDI clip has more than one controller type".into());
+            }
             let kind = framed(b"Mdss", 1, vec![2, c.number, 0, 0, 0])?;
             let list = [kind, framed(b"MdCD", 1, rows)?].concat();
             [vec![1, 0, 0, 0], framed(b"MdCDS", 2, list)?].concat()
