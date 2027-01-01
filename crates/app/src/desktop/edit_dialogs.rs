@@ -283,6 +283,18 @@ fn curved_fade_commands_and_loop_default() -> Result<()> {
         s.run(Action::Undo(false))?;
         s.selection = Some((0, 0));
     }
+    s.run(Action::Crossfade {
+        batch: bent.1,
+        shape: bent.0,
+        outgoing: bent.2,
+    })?;
+    for pair in s.doc.as_ref().unwrap().tracks[0].clips.windows(2) {
+        assert_eq!(pair[0].fades.unwrap().out_shape, bent.2.unwrap());
+        assert_eq!(pair[1].fades.unwrap().in_shape, bent.0);
+        assert!(pair[0].crossfades(&pair[1]));
+    }
+    s.run(Action::Undo(false))?;
+    assert_eq!(s.doc, before);
     Ok(())
 }
 impl Studio {
