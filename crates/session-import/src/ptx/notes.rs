@@ -88,21 +88,20 @@ fn stream(midi: &MidiTrack, number: u8, ppq: u64) -> Result<(Moves, bool)> {
     let all = midi.events.iter().filter(|e| e.meta.is_none());
     let all = all.collect::<Vec<_>>();
     let (mut own, mut notes) = (BTreeMap::<u8, Moves>::new(), BTreeSet::new());
+    let mut early = Vec::new();
     for (n, e) in all.iter().enumerate() {
         let channel = e.status & 15;
         match e.status >> 4 {
             9 if e.data[1] > 0 => _ = notes.insert(channel),
             11 if e.data[0] == number => {
-                let mut at = i64::try_from(fine(e.tick, ppq)?)?;
-                // Opening lets go of keys ahead of all moves at the same tick. A pedal that
-                // was there before the key went up gets there one tick earlier.
+                let at = i64::try_from(fine(e.tick, ppq)?)?;
                 let mut later = all[n + 1..].iter().take_while(|l| l.tick == e.tick);
                 let held = later.any(|l| {
                     let up = l.status >> 4 == 8 || l.status >> 4 == 9 && l.data[1] == 0;
                     up && l.status & 15 == channel
                 });
-                if number == PEDAL && held && at >= super::REDUCE as i64 {
-                    at -= super::REDUCE as i64;
+                if number == PEDAL && held {
+                    early.push((e.tick, channel));
                 }
                 let value = e.data[1];
                 let own = own.entry(channel).or_default();
@@ -119,8 +118,19 @@ fn stream(midi: &MidiTrack, number: u8, ppq: u64) -> Result<(Moves, bool)> {
         .map(|c| own.get(c).cloned().unwrap_or_default());
     let first = all.next().unwrap_or_default();
     let same = all.all(|o| o == first);
-    let first = if same { first } else { vec![] };
+    let mut first = if same { first } else { vec![] };
     let left = own.values().any(|o| *o != first);
+    // Opening lets go of keys ahead of all moves at the same tick. A pedal that was there
+    // before a key went up gets there one tick earlier, on all channels.
+    let early = early.into_iter().filter(|e| notes.contains(&e.1));
+    let early = early.map(|e| e.0).collect::<BTreeSet<_>>();
+    let one = super::REDUCE as i64;
+    for (_, c) in first
+        .iter_mut()
+        .filter(|m| m.1.at >= one && early.contains(&m.0))
+    {
+        c.at -= one;
+    }
     Ok((first, left))
 }
 /// What the file has of the controllers of a track, and what not.
