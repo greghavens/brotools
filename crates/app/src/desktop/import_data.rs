@@ -84,6 +84,23 @@ struct Ready {
     /// The list was there to be read before a key answers it.
     shown: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioMedia {
+    Link,
+    Copy,
+    Force,
+}
+
+impl AudioMedia {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Link => "Link to source media (where possible)",
+            Self::Copy => "Copy from source media",
+            Self::Force => "Force to target session format",
+        }
+    }
+}
+
 pub(super) struct Window {
     source: Source,
     rows: Vec<SessionRow>,
@@ -91,7 +108,7 @@ pub(super) struct Window {
     tracks: Vec<String>,
     own: Vec<SessionRow>,
     what: SessionData,
-    copy: bool,
+    audio: AudioMedia,
     quality: Quality,
     /// What became too short at the rate of this session.
     gone: Vec<String>,
@@ -151,7 +168,7 @@ impl Window {
             source,
             rows,
             what,
-            copy: false,
+            audio: AudioMedia::Link,
             quality: Quality::default(),
             gone: vec![],
             unlink: false,
@@ -334,20 +351,11 @@ impl Window {
         });
         cluster(ui, "Media Options", |ui| {
             ui.label("Audio Media Options:");
-            let names = [
-                "Link to source media (where possible)",
-                "Copy from source media",
-            ];
-            combo(ui, "audio media", names[usize::from(self.copy)]).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.copy, false, names[0]);
-                ui.selectable_value(&mut self.copy, true, names[1]);
-                menus::later(
-                    ui,
-                    &[
-                        "Consolidate from source media",
-                        "Force to target session format",
-                    ],
-                );
+            combo(ui, "audio media", self.audio.label()).show_ui(ui, |ui| {
+                for choice in [AudioMedia::Link, AudioMedia::Copy, AudioMedia::Force] {
+                    ui.selectable_value(&mut self.audio, choice, choice.label());
+                }
+                menus::later(ui, &["Consolidate from source media"]);
             });
         });
         let (from, to) = (self.source.session.sample_rate, doc.sample_rate);
@@ -745,7 +753,7 @@ impl Studio {
         if let Some(window) = &mut self.session_data {
             window.what.to.fill(Destination::New);
             window.what.map = TimeMap::Relative;
-            window.copy = true;
+            window.audio = AudioMedia::Copy;
         }
         Ok(())
     }
@@ -809,7 +817,23 @@ impl Studio {
         w.gone = gone;
         doc.clone().import_session(&source, &w.what)?;
         let wanted = source.session_media(&w.what);
-        let folder = if w.copy && !wanted.is_empty() {
+        let target = (w.audio == AudioMedia::Force && !wanted.is_empty())
+            .then_some((doc.container, doc.bit_depth));
+        if let Some((container, depth)) = target {
+            let format = match container {
+                brotools_engine::Container::Wav => "WAV",
+                brotools_engine::Container::Aiff => "AIFF",
+            };
+            let depth = match depth {
+                brotools_engine::Depth::Int16 => "16-bit",
+                brotools_engine::Depth::Int24 => "24-bit",
+                brotools_engine::Depth::Float => "32-bit float",
+            };
+            w.gone.push(format!(
+                "Convert to {format}, {depth}, {} Hz. Matching files are copied unchanged. Conversion can round samples and leave unsupported metadata in the originals. Changing between WAV and AIFF keeps the time reference but leaves markers, loops and other file metadata behind.",doc.sample_rate
+            ));
+        }
+        let folder = if w.audio != AudioMedia::Link && !wanted.is_empty() {
             let home = self.path.parent().unwrap_or(Path::new("."));
             let dialog = FileDialog::new().set_directory(home);
             let title = "Choose a location for the audio files";
@@ -824,7 +848,7 @@ impl Studio {
         } else {
             None
         };
-        let convert = converts.then_some((Some(from_rate), w.quality));
+        let convert = (converts || target.is_some()).then_some((Some(from_rate), w.quality));
         let reserved = self.history.reserved(&self.path, doc);
         let from = w.source.project.clone();
         let (to, watch) = (self.path.clone(), Arc::new(Watch::default()));
@@ -832,7 +856,14 @@ impl Studio {
         let job = move || {
             let rest = (&reserved, &*seen);
             source
-                .fetch_converted((&from, &to), &wanted, folder.as_deref(), rest, convert)
+                .fetch_in_format(
+                    (&from, &to),
+                    &wanted,
+                    folder.as_deref(),
+                    rest,
+                    convert,
+                    target,
+                )
                 .map_err(|e| e.to_string())
         };
         let worker = thread::Builder::new().name("session-data".into());
