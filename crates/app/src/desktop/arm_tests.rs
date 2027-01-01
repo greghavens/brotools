@@ -587,6 +587,13 @@ fn vca_input_limits_alt_to_its_audio_members_in_both_windows() -> Result<()> {
         doc.assign_vca(vca, Some(1), false)?;
         w.studio
             .refresh(doc, w.studio.path.clone(), w.studio.pool.clone())?;
+        w.press("Input Monitor", 0, Modifiers::NONE);
+        assert!(w.studio.arm.only().is_empty());
+        w.press("Input Monitor", 0, Modifiers::ALT);
+        assert_eq!(w.studio.arm.only(), &[1, 2].into());
+        assert!(w.armed().is_empty());
+        w.press("Input Monitor", 0, Modifiers::ALT);
+        assert!(w.studio.arm.only().is_empty());
         w.studio.arm.on.insert(1);
         w.studio.preferences.usual.direct_style = true;
         w.press("Input Monitor", 0, Modifiers::NONE);
