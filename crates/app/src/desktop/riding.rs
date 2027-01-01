@@ -8,9 +8,9 @@
 //! a dialog or a render has the session to itself.
 use super::*;
 use brotools_engine::{
-    Attribute, AutomationMode, Control as Knob, GainPoint, Kind, MuteRide, Mutes, Pan, PanPath,
-    PanPoint, PanRide, PanSide, Points, Ride, Send as BusSend, Track, Volume, level_at, muted_at,
-    pan_at, trim, write, write_mutes, write_pan,
+    Attribute, AutomationMode, Axis, Control as Knob, GainPoint, Kind, MuteRide, Mutes, Pan,
+    PanPath, PanPoint, PanRide, PanSide, Points, Ride, Send as BusSend, Track, Volume, level_at,
+    muted_at, pan_at, trim, write, write_mutes, write_pan,
 };
 use std::{
     borrow::Cow,
@@ -56,6 +56,8 @@ pub(super) enum What {
     SendMute(u8),
     /// The control at this place of the plug-in in this slot.
     Plugin(u8, u8),
+    /// A control of the surround panner of the track, or of the send in this slot.
+    Room(Option<u8>, Axis),
 }
 /// Does the same with a track or with its send, whichever has the control.
 macro_rules! owner {
@@ -82,6 +84,10 @@ impl What {
             all.extend([Self::Send(n), Self::SendMute(n)]);
             all.extend(sides.map(|side| Self::SendPan(n, side)));
         }
+        let places = std::iter::once(None).chain((0..=u8::MAX).map(Some));
+        for place in places.take(1 + track.routing.sends.len()) {
+            all.extend(Axis::ALL.map(|axis| Self::Room(place, axis)));
+        }
         all.extend(Self::plugs(track));
         all
     }
@@ -104,7 +110,7 @@ impl What {
             Self::Send(n) => Knob::SendLevel(n),
             Self::SendPan(n, PanSide::Left) => Knob::SendLeft(n),
             Self::SendPan(n, PanSide::Right) => Knob::SendRight(n),
-            Self::Mute | Self::SendMute(_) | Self::Plugin(..) => return None,
+            Self::Mute | Self::SendMute(_) | Self::Plugin(..) | Self::Room(..) => return None,
         })
     }
     pub fn attribute(self) -> Attribute {
@@ -115,6 +121,8 @@ impl What {
             Self::SendPan(n, _) => Attribute::SendPan(n),
             Self::Mute => Attribute::Mute,
             Self::SendMute(n) => Attribute::SendMute(n),
+            Self::Room(None, _) => Attribute::Pan,
+            Self::Room(Some(n), _) => Attribute::SendPan(n),
             Self::Plugin(n, plugs::BYPASSED) => Attribute::Bypass(n),
             Self::Plugin(n, _) => Attribute::Plugin(n),
         }
@@ -126,6 +134,7 @@ impl What {
     pub fn slot(self) -> Option<usize> {
         match self {
             Self::Volume | Self::Pan(_) | Self::Mute | Self::Plugin(..) => None,
+            Self::Room(place, _) => place.map(usize::from),
             Self::Send(n) | Self::SendPan(n, _) | Self::SendMute(n) => Some(n.into()),
         }
     }
@@ -143,6 +152,7 @@ impl What {
         Some(match self {
             Self::SendPan(_, side) => Self::SendPan(n, side),
             Self::SendMute(_) => Self::SendMute(n),
+            Self::Room(_, axis) => Self::Room(Some(n), axis),
             _ => Self::Send(n),
         })
     }
@@ -167,6 +177,7 @@ impl What {
         let same = |other: &Self| match (self, *other) {
             (Self::Send(_), Self::Send(_)) | (Self::SendMute(_), Self::SendMute(_)) => true,
             (Self::SendPan(_, a), Self::SendPan(_, b)) => a == b,
+            (Self::Room(Some(_), a), Self::Room(Some(_), b)) => a == b,
             (a, b) => a == b,
         };
         Self::lanes(track).iter().any(same)
@@ -180,6 +191,7 @@ impl What {
             Self::Volume => return "volume".into(),
             Self::Mute => return "mute".into(),
             Self::Plugin(..) => return self.plug_name(track),
+            Self::Room(_, axis) => axis.name(),
             Self::Send(_) => "level",
             Self::SendMute(_) => "mute",
             // A mono strip has only one.
@@ -206,20 +218,20 @@ impl What {
             .is_some_and(|line| line.moves(&sums.of(&line), within))
     }
     pub fn is_level(self) -> bool {
-        self.side().is_none() && !self.is_mute() && !self.is_plugin()
+        self.side().is_none() && !self.is_mute() && !self.is_spot()
     }
     /// The value at a height of its lane, from 0 to 1.
     pub fn value_at(self, part: f32) -> f32 {
         match self.is_level() {
             true => mix::gain_at(part),
-            false if self.is_plugin() => part,
+            false if self.is_spot() => part,
             false => 1. - 2. * part,
         }
     }
     /// A value in words.
     pub fn reads(self, track: &Track, value: f32) -> String {
         match self.is_level() {
-            false if self.is_plugin() => self.plug_reads(track, value),
+            false if self.is_spot() => self.plug_reads(track, value),
             true => format!("{} dB", mix::written(value)),
             false => tracks::pan_text(value),
         }
@@ -227,7 +239,7 @@ impl What {
     fn side(self) -> Option<PanSide> {
         match self {
             Self::Volume | Self::Send(_) | Self::Mute | Self::SendMute(_) => None,
-            Self::Plugin(..) => None,
+            Self::Plugin(..) | Self::Room(..) => None,
             Self::Pan(side) | Self::SendPan(_, side) => Some(side),
         }
     }
@@ -243,7 +255,7 @@ impl What {
     }
     /// The control moves by itself.
     fn moves(self, track: &Track) -> bool {
-        if self.is_plugin() {
+        if self.is_spot() {
             let line = self.plug_line(track).filter(|l| l.len() > 0);
             return line.is_some() && !track.is_automation_off();
         }
@@ -266,7 +278,7 @@ impl What {
     }
     /// Where the control stands without its automation.
     fn rest(self, track: &Track) -> Option<At> {
-        if self.is_plugin() {
+        if self.is_spot() {
             return self.plug_rest(track).map(At::Spot);
         }
         owner!(self, track, get, own => match self.side() {
@@ -277,7 +289,7 @@ impl What {
     }
     /// Where its automation has it at this frame.
     fn at(self, track: &Track, frame: u64) -> Option<At> {
-        if self.is_plugin() {
+        if self.is_spot() {
             return match track.is_automation_off() {
                 true => self.rest(track),
                 false => self.plug_line(track)?.at(frame),
@@ -290,7 +302,7 @@ impl What {
         })?
     }
     fn line(self, track: &Track) -> Option<Line> {
-        if self.is_plugin() {
+        if self.is_spot() {
             return self.plug_line(track);
         }
         owner!(self, track, get, own => match self.side() {
@@ -1613,7 +1625,7 @@ impl Studio {
         }
         let mut kept = None;
         let mut group = doc.followers(i, what.attribute());
-        if what.is_plugin() {
+        if what.is_spot() {
             let own = |&n: &usize| {
                 let track = &doc.tracks[n];
                 what.is_alike(&doc.tracks[i], track) && !what.is_frozen(track)
@@ -1746,6 +1758,7 @@ impl Studio {
             What::Mute => "mute",
             What::SendMute(_) => "send mute",
             What::Plugin(..) => "plug-in",
+            What::Room(..) => "surround pan",
         };
         let name = &doc.tracks[i].name;
         self.status = format!("{name} follows its {what} automation · {how}");
