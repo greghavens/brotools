@@ -4,10 +4,10 @@
 use super::{
     newcomers,
     original::{Original, publish},
-    recordings, tree,
+    recordings, simple, tree,
 };
 use brotools_engine::{
-    Clip, Kind, MediaPool, Pan, Result, Session, file_sha256, inspect_wav, publish_folder,
+    Clip, Kind, MediaPool, Result, Session, file_sha256, inspect_wav, publish_folder,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -291,8 +291,8 @@ pub fn export(
         if t.props.within.take().is_some() {
             missing.push(format!("{}: its folder", t.name));
         }
-        if t.pan.is_none() {
-            place(t, &home, now.pan_depth.decibels(), &mut missing);
+        if simple::place(t, &home, now.pan_depth.decibels()) {
+            missing.push(format!("{}: balance", t.name));
         }
     }
 
@@ -328,25 +328,4 @@ pub fn export(
         to: to.to_owned(),
         missing,
     })
-}
-/// A track without a pan plays its recordings as they are. Here it gets one that sounds
-/// the same.
-fn place(t: &mut brotools_engine::Track, home: &Path, center: f32, missing: &mut Vec<String>) {
-    let wide = |c: &Clip| {
-        let two = || inspect_wav(&home.join(&c.media)).is_ok_and(|(s, _)| s.channels == 2);
-        c.right.is_some() || c.props.channel.is_none() && two()
-    };
-    let stereo = t.clips.iter().any(wide);
-    if std::mem::take(&mut t.balance) != 0. {
-        missing.push(format!("{}: balance", t.name));
-    }
-    t.pan = Some(Pan {
-        left: if stereo { -1. } else { 0. },
-        right: stereo.then_some(1.),
-        center,
-    });
-    if !stereo {
-        // The center of a pan is quieter than no pan.
-        t.gain *= 10f32.powf(-center / 20.);
-    }
 }
