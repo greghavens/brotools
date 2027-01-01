@@ -97,6 +97,8 @@ pub struct Insert {
     /// Controls that move over time, by their ids.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub moves: Paths,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub suspended: std::collections::BTreeSet<String>,
     /// No automation mode writes its controls.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub safe: bool,
