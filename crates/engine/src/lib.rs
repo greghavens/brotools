@@ -631,7 +631,7 @@ impl Session {
         if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
             let beats = self.beats(&score, end)?;
             graph.attach(&parts, &plugins::beats(&beats));
-            if self.follows_tempo() {
+            if self.follows_tempo() || self.hosts_others() {
                 graph.attach_tempo(&Arc::new(score.tempo_map(self)));
             }
             for (i, t) in self.tracks.iter().enumerate() {
@@ -666,6 +666,7 @@ impl Session {
             end,
             pos: 0,
             playing: false,
+            records: false,
             rate: self.sample_rate,
             fed: false,
             live: false,
@@ -711,6 +712,11 @@ impl Session {
     fn follows_tempo(&self) -> bool {
         let mut all = self.tracks.iter().flat_map(|t| &t.inserts);
         all.any(plugins::Insert::follows_tempo)
+    }
+    /// Whether any plug-in of others plays in it.
+    fn hosts_others(&self) -> bool {
+        let mut all = self.tracks.iter().flat_map(|t| &t.inserts);
+        all.any(|i| i.outside.is_some())
     }
     /// What clicks follow, where there are any.
     fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
@@ -1022,6 +1028,8 @@ pub struct Player {
     end: u64,
     pos: u64,
     playing: bool,
+    /// What it plays is recorded to, for plug-ins that want to know.
+    records: bool,
     rate: u32,
     /// Audio has entered the plug-ins since they were last silenced.
     fed: bool,
@@ -1627,6 +1635,13 @@ impl Player {
         self.seek(self.pos);
         Ok(())
     }
+    /// Whether something is recorded from the next block on. For the audio thread too.
+    pub fn record(&mut self, on: bool) {
+        self.records = on;
+        if let Some(keys) = &mut self.keys {
+            keys.player_mut().records = on;
+        }
+    }
     /// Continue from the current position. Echoes in flight carry on.
     pub fn play(&mut self) {
         let at = self.locate(self.pos);
@@ -1895,6 +1910,10 @@ impl Player {
         if let Some(graph) = &mut self.graph {
             self.fed |= graph.processed;
             graph.clear(master.len());
+            // A player for a file never rolls.
+            let plays = self.playing || !self.live;
+            let cycle = self.repeat.as_ref().map(|r| (r.start, r.end));
+            graph.stand((plays, self.records), cycle, self.pos);
         }
         let out = &mut *master;
         let next = self.pos + out.len() as u64;

@@ -33,6 +33,8 @@ pub struct Map {
     pub rate: u32,
     pub ppq: u16,
     pub all: Vec<Stretch>,
+    /// The frame of the session that is counted as zero here.
+    pub zero: i64,
 }
 impl PartialEq for Map {
     /// Everything lies where it does in the other, however fine the ticks of either are.
@@ -90,6 +92,7 @@ impl Map {
     pub fn from(&self, frame: i64) -> Self {
         Self {
             start: self.start - frame,
+            zero: self.zero + frame,
             ..self.clone()
         }
     }
@@ -112,6 +115,97 @@ pub enum Unit {
     Parts(u8),
     Beats(u8),
     Bars(u8),
+}
+/// Where the session is as a plug-in of others gets a sample, and what goes on there.
+#[derive(Clone, Copy, Debug)]
+pub struct Now {
+    place: Place,
+    ppq: u16,
+    frame: i64,
+    plays: bool,
+    records: bool,
+    /// Where a loop begins and ends, in frames and in quarter notes.
+    cycle: Option<[(i64, f64); 2]>,
+}
+/// The same in the numbers that plug-ins go by.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spot {
+    /// Frames since the session begins, below zero ahead of that.
+    pub frame: i64,
+    /// Quarter notes since the first bar begins.
+    pub quarter: f64,
+    /// Quarter notes in a minute.
+    pub tempo: f64,
+    /// Where the bar begins, in quarter notes, and how many were before it.
+    pub bar: f64,
+    pub bars: i64,
+    /// So many of these parts of a whole note make a bar.
+    pub count: u8,
+    pub unit: u32,
+    pub plays: bool,
+    pub records: bool,
+    pub cycle: Option<[(i64, f64); 2]>,
+}
+impl Map {
+    /// Quarter notes up to a frame.
+    fn quarters(&self, frame: i64) -> f64 {
+        self.place(frame, 1).quarters(self.ppq, 0)
+    }
+    pub fn bounds(&self, (from, to): (u64, u64)) -> [(i64, f64); 2] {
+        [from, to].map(|f| (f as i64 + self.zero, self.quarters(f as i64)))
+    }
+    pub fn now(
+        &self,
+        (frame, place): (i64, Place),
+        (plays, records): (bool, bool),
+        cycle: Option<[(i64, f64); 2]>,
+    ) -> Now {
+        Now {
+            place,
+            ppq: self.ppq,
+            frame: frame + self.zero,
+            plays,
+            records,
+            cycle,
+        }
+    }
+}
+/// A hand can move the sound that far in one sample. What goes further is a jump.
+const HAND: u64 = 16;
+impl Now {
+    /// Whether `next` is about where this has come to by so many samples. What is a little
+    /// beside that, as under a hand, is put right with the next block.
+    pub fn leads_to(&self, next: &Self, after: u32) -> bool {
+        let (a, b) = (&self.place.on, &next.place.on);
+        self.later(after).abs_diff(next.frame) <= HAND
+            && (a.tick, a.tempo, a.meter) == (b.tick, b.tempo, b.meter)
+            && (self.plays, self.records, self.cycle) == (next.plays, next.records, next.cycle)
+    }
+    fn later(&self, after: u32) -> i64 {
+        self.frame + i64::from(after) * self.place.step.signum() as i64
+    }
+    /// So many samples later, in the same stretch.
+    pub fn spot(&self, after: u32) -> Spot {
+        let (on, place) = (&self.place.on, &self.place);
+        let meter = &on.meter;
+        let whole = place.quarter * 4;
+        let at = (place.at + place.step * i128::from(after)) << meter.unit;
+        let bars = at.div_euclid(whole * i128::from(meter.count));
+        let long = 4. * f64::from(meter.count) / f64::from(1u32 << meter.unit);
+        let begins = meter.tick as f64 / f64::from(self.ppq);
+        Spot {
+            frame: self.later(after),
+            quarter: place.quarters(self.ppq, after),
+            tempo: 60e6 / f64::from(on.tempo),
+            bar: begins + bars as f64 * long,
+            bars: meter.bars as i64 + bars as i64,
+            count: meter.count,
+            unit: 1 << meter.unit,
+            plays: self.plays,
+            records: self.records,
+            cycle: self.cycle,
+        }
+    }
 }
 /// How far something has gone around that takes so long.
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +234,10 @@ impl Wave {
     }
 }
 impl Place {
+    fn quarters(&self, ppq: u16, after: u32) -> f64 {
+        let at = self.at + self.step * i128::from(after);
+        self.on.meter.tick as f64 / f64::from(ppq) + at as f64 / self.quarter as f64
+    }
     pub fn wave(&self, unit: Unit) -> Wave {
         let meter = &self.on.meter;
         // Parts of a whole note can be shorter than a tick.
@@ -180,6 +278,10 @@ impl Insert {
     pub(crate) fn follows_tempo(&self) -> bool {
         let sync = |s: &Spec| s.params.iter().any(|p| p.id == SYNC && self.value(p) > 0.5);
         self.foreign.is_none() && self.spec().is_some_and(sync)
+    }
+    /// It is played elsewhere, where nobody knows what it goes by. So it is always told.
+    pub(crate) fn is_told(&self) -> bool {
+        self.foreign.is_some()
     }
     /// Another control has taken the place of this one for now.
     pub fn rests(&self, p: &Param) -> bool {
