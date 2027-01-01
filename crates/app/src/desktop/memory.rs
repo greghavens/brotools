@@ -79,6 +79,7 @@ pub(super) struct Draft {
     comments: String,
     time: Has,
     marker_folder: Option<String>,
+    marker_track: Option<String>,
     /// In the order of `Has::ALL`, without the first three.
     keeps: [bool; 6],
     windows: Option<u8>,
@@ -121,6 +122,7 @@ impl Studio {
             name: format!("Marker {number}"),
             comments: String::new(),
             marker_folder: None,
+            marker_track: None,
             time: if range { Has::Selection } else { Has::Marker },
             keeps: [false; 6],
             windows: doc.grouping.configurations.first().map(|c| c.number),
@@ -143,6 +145,7 @@ impl Studio {
             name: own.name.clone(),
             comments: own.comments.clone(),
             marker_folder: own.general.marker_folder.clone(),
+            marker_track: own.general.marker_track.clone(),
             time: Has::ALL[all.iter().position(|on| *on).unwrap_or(0)].0,
             keeps: std::array::from_fn(|n| all[n + Has::GENERAL]),
             windows: own.general.windows.or(first),
@@ -195,6 +198,11 @@ impl Studio {
             comments: draft.comments.clone(),
             general: Box::new(General {
                 timeless,
+                marker_track: if draft.time == Has::Marker {
+                    draft.marker_track.clone()
+                } else {
+                    None
+                },
                 marker_folder: if draft.time == Has::Marker {
                     draft.marker_folder.clone()
                 } else {
@@ -341,23 +349,34 @@ impl Studio {
                 let name = if *has == Has::Nothing { "None" } else { name };
                 radio_value(ui, &mut draft.time, *has, name);
             }
-            let mut folders = doc
-                .tracks
-                .iter()
-                .filter(|t| t.props.folder.is_some())
-                .peekable();
-            if draft.time == Has::Marker && folders.peek().is_some() {
+            let folders = doc.tracks.iter().filter(|t| t.props.folder.is_some());
+            if draft.time == Has::Marker && !doc.tracks.is_empty() {
                 egui::ComboBox::from_label("Marker line")
-                    .selected_text(draft.marker_folder.as_deref().unwrap_or("Ruler"))
+                    .selected_text(
+                        draft
+                            .marker_track
+                            .as_deref()
+                            .or(draft.marker_folder.as_deref())
+                            .unwrap_or("Ruler"),
+                    )
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.marker_folder, None, "Ruler");
+                        let mut scope = (draft.marker_folder.clone(), draft.marker_track.clone());
+                        ui.selectable_value(&mut scope, (None, None), "Ruler");
                         for folder in folders {
                             ui.selectable_value(
-                                &mut draft.marker_folder,
-                                Some(folder.name.clone()),
+                                &mut scope,
+                                (Some(folder.name.clone()), None),
                                 format!("Folder · {}", folder.name),
                             );
                         }
+                        for track in doc.tracks.iter().filter(|t| !t.props.aside) {
+                            ui.selectable_value(
+                                &mut scope,
+                                (None, Some(track.name.clone())),
+                                format!("Track · {}", track.name),
+                            );
+                        }
+                        (draft.marker_folder, draft.marker_track) = scope;
                     });
             }
             if draft.old.is_some() && draft.time != Has::Nothing {
