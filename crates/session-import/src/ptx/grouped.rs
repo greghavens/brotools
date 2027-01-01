@@ -90,9 +90,9 @@ pub(super) fn read(c: &Container, count: usize) -> Result<Vec<Row>> {
 /// The first names of the groups in a table that cannot be read, as far as there are some.
 pub(super) fn names(c: &Container) -> Vec<String> {
     let list = c.top(TABLE).ok().flatten();
-    let rows = list.into_iter().flat_map(|l| &l.children);
+    let rows = list.map_or(&[][..], |l| &l.children);
     let mut out = BTreeSet::new();
-    for row in rows.take(MOST) {
+    for row in rows.iter().take(MOST) {
         let mut r = c.read(row);
         let Ok(name) = r.text() else { continue };
         let every = r.skip(1).and_then(|()| r.u32()).ok() == Some(EVERY);
@@ -100,7 +100,11 @@ pub(super) fn names(c: &Container) -> Vec<String> {
             out.insert(name.chars().take(80).collect());
         }
     }
-    out.into_iter().collect()
+    let mut out = out.into_iter().collect::<Vec<_>>();
+    if rows.len() > MOST {
+        out.push(format!("{} more rows", rows.len() - MOST));
+    }
+    out
 }
 
 /// The name of a group and the tracks in it, of those that are in the other session too.
@@ -136,10 +140,11 @@ pub(super) fn fall_back(now: &mut Session, last: &Session, written: &Session, mu
             }
         }
         now.grouping.groups.sort_by_key(|g| g.id);
-        // A last name can be one that another group has now.
-        let names = now.grouping.groups.iter().map(|g| &g.name);
-        let names = names.collect::<BTreeSet<_>>().len();
-        if all || names == now.grouping.groups.len() {
+        // A last name can be one that another group has now. The one of all tracks is none
+        // that a file has.
+        let own = now.grouping.groups.iter().filter(|g| g.id != 0);
+        let names = own.clone().map(|g| &g.name).collect::<BTreeSet<_>>();
+        if all || names.len() == own.count() {
             return;
         }
         all = true;
