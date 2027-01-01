@@ -3276,6 +3276,7 @@ fn equipment_in_an_insert_is_heard_in_time() -> Result<()> {
     let dir = room._dir.path().to_path_buf();
     let doc = room.studio.doc.clone().unwrap();
     let mix = Mixdown {
+        flac: false,
         sources: vec![brotools_engine::MixSource::Master],
         range: None,
         name: "Mix".into(),
