@@ -325,8 +325,22 @@ impl Desk {
         if self.asked.is_some() {
             self.next = self.next.max(Some(number));
         } else {
+            // First of all it stands where the session has it.
+            let mut held = std::mem::take(&mut self.hands.held);
+            held.keys().for_each(|id| self.lay(unit, *id));
+            held.retain(|_, h| h.off.is_none());
+            self.hands.held = held;
             unit.save();
             (self.asked, self.changed) = (Some(number), false);
+        }
+    }
+    /// Puts a control where the session has it, or its automation.
+    fn lay(&self, unit: &mut dyn Unit, id: u32) {
+        let aim = self.driven.all.get(&id);
+        if let Some((place, value)) = aim.and_then(|a| aimed(&self.driven.knobs, id, a.spot)) {
+            unit.ride(place, 0, value);
+        } else if let Some(value) = self.hands.kept.get(&id) {
+            unit.set(id, *value);
         }
     }
     fn queue(&mut self, answer: &Answer) -> Result<()> {
@@ -374,12 +388,7 @@ impl Desk {
         self.news = all;
         while let Some(id) = self.hands.late() {
             self.changed = true;
-            match self.hands.kept.get(&id) {
-                // The next block has it follow its automation again.
-                _ if self.driven.all.contains_key(&id) => self.driven.was_set(id),
-                Some(value) => unit.set(id, *value),
-                None => {}
-            }
+            self.lay(unit, id);
         }
         Ok(())
     }
@@ -396,6 +405,8 @@ impl Desk {
             }
         }
         let rested = self.last.is_none_or(|t| t.elapsed() >= rest);
+        // What a hand does is not settled yet.
+        let rested = rested && self.hands.held.is_empty();
         // The one before has to be on its way first, or they would pile up.
         if self.changed && self.asked.is_none() && self.long.is_empty() && rested {
             self.ask(unit, 0);
@@ -635,6 +646,12 @@ fn play(
                 if !door {
                     unit.hide(number);
                 }
+                continue;
+            }
+            Ask::Fix(id) => {
+                desk.hands.held.remove(&id);
+                desk.lay(&mut *unit, id);
+                desk.changed = true;
                 continue;
             }
             Ask::Anew => {
