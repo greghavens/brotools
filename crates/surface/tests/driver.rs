@@ -232,6 +232,24 @@ fn a_digi_002_and_a_003_are_read_and_drawn_on() {
     assert_eq!(out, [0xb0, 0, 0x40, 0x20, 0x10]);
     drawn(&mut driver, &state, 15_200);
     assert_eq!(hear(&mut driver, &[], 15_201), [touch(false)]);
+    let switches = [
+        (2, 11, Button::ChannelInsert),
+        (3, 11, Button::ChannelPanSend),
+        (1, 13, Button::MasterFaders),
+        (0, 14, Button::PluginWindow),
+    ];
+    for (number, bank, key) in switches {
+        let bytes = [0x90, number, bank | 0x40, number, bank];
+        assert_eq!(
+            hear(&mut driver, &bytes, 15_220),
+            [button(key, true), button(key, false)]
+        );
+        state.lights.insert(key);
+    }
+    let out = drawn(&mut driver, &state, 15_225);
+    for (number, bank, _) in switches {
+        assert!(has(&out, &[0x90, number, bank | 0x40]));
+    }
     // Halves that do not belong together are no position.
     let halves = [0x90, 5, 0x40, 0xb0, 0, 0x7f, 0xf6, 0xb0, 0x20, 0x70];
     assert_eq!(hear(&mut driver, &halves, 15_300), [touch(true)]);
@@ -248,6 +266,9 @@ fn a_digi_002_and_a_003_are_read_and_drawn_on() {
         &[0x90, 10, 0x2e],
     ] {
         assert!(has(&out, bytes), "{bytes:x?} in {out:x?}");
+    }
+    for (number, bank, _) in switches {
+        assert!(has(&out, &[0x90, number, bank | 0x20]));
     }
     // A fader, Play, and the sprung ring to the right and back, with Fast Forward
     // pressed and let go meanwhile.
@@ -268,4 +289,12 @@ fn a_digi_002_and_a_003_are_read_and_drawn_on() {
         button(Button::Forward, false),
     ];
     assert_eq!(events, wanted);
+    for (number, bank, key) in switches {
+        devices[0]
+            .lock()
+            .unwrap()
+            .to_host
+            .extend([0x90, number, bank | 0x40, number, bank]);
+        assert_eq!(driver.poll(ms(2)), [button(key, true), button(key, false)]);
+    }
 }
