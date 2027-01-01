@@ -27,6 +27,9 @@ const FULL: usize = MOST - 1_000;
 const ALL: u64 = 1 << 30;
 /// No clock that is counted by hand gets here.
 const LATEST: u64 = 1 << 53;
+/// How far a clock can be ahead of the number of posts. Each post moves it on by one, so
+/// this is room for posts that are gone.
+const AHEAD: u64 = 1_000;
 const LANES: usize = 64;
 const FILES: usize = 10_000;
 /// Letters of a name and of what is said.
@@ -87,6 +90,12 @@ pub enum What {
     Request {
         track: String,
     },
+    /// The others go on without this post, which is lost. It never counts again.
+    Without {
+        post: PostId,
+    },
+    /// The session of this one is not shared any more.
+    Leave,
     Track(Box<Version>),
     Say {
         text: String,
@@ -116,6 +125,13 @@ pub struct Root {
     format: u32,
     pub name: String,
     pub sample_rate: u32,
+}
+impl Stake {
+    /// The post that it was like is lost, so what is here has to be posted again.
+    pub fn lose(&mut self) {
+        self.base = None;
+        self.digest.clear();
+    }
 }
 /// A post that was fetched, on its way into the session.
 #[derive(Debug, Clone)]
@@ -167,12 +183,22 @@ pub struct Board {
     pub refused: Vec<(PostId, String)>,
     /// What has not arrived whole, in words.
     pub waits: Vec<String>,
+    /// The first post of each author that what comes behind it waits for.
+    pub held: Vec<PostId>,
+    /// Posts that everybody goes on without, and who said so.
+    pub without: BTreeMap<PostId, String>,
+    /// Those who have left.
+    pub left: BTreeSet<String>,
     pub posts: BTreeMap<PostId, Arc<Post>>,
 }
 
 fn fresh_id() -> String {
     let word = || format!("{:016x}", RandomState::new().hash_one(SystemTime::now()));
     word() + &word()
+}
+/// Whether a file is called by the hash of what it holds.
+pub(super) fn is_hash(stem: &str) -> bool {
+    is_hex(stem, 64)
 }
 fn is_hex(text: &str, long: usize) -> bool {
     let plain = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
@@ -230,7 +256,7 @@ impl Media {
     }
 }
 impl PostId {
-    fn file(&self) -> String {
+    pub fn file(&self) -> String {
         format!("{}-{:08}.json", self.author, self.number)
     }
     fn read(name: &str) -> Option<Self> {
@@ -249,7 +275,7 @@ impl What {
                 Some(track)
             }
             Self::Track(version) => Some(&version.track),
-            Self::Join | Self::Say { .. } => None,
+            Self::Join | Self::Say { .. } | Self::Without { .. } | Self::Leave => None,
         }
     }
 }
@@ -291,12 +317,14 @@ impl Post {
     /// What the engine itself does not check later on.
     fn valid(&self) -> bool {
         let track = self.what.track().is_none_or(|t| is_hex(t, 32));
-        let What::Track(version) = &self.what else {
-            return track;
+        let id = |id: &PostId| is_hex(&id.author, 32) && id.number > 0;
+        let version = match &self.what {
+            What::Track(version) => version,
+            What::Without { post } => return id(post),
+            _ => return track,
         };
         let count = (1..=LANES).contains(&version.tracks.len()) && version.media.len() <= FILES;
-        let base = version.base.as_ref();
-        let base = base.is_none_or(|b| is_hex(&b.author, 32) && b.number > 0);
+        let base = version.base.as_ref().is_none_or(id);
         let kind = |t: &Track| matches!(t.kind(), Kind::Audio | Kind::Instrument | Kind::Auxiliary);
         let own = |t: &Track| {
             let props = &t.props;
@@ -380,27 +408,24 @@ impl Member {
         };
         // Another copy of this session can have posted under the same number.
         for _ in 0..8 {
-            reader.read(&self.folder)?;
+            let board = reader.read(&self.folder)?;
             if reader.known.len() >= FULL {
                 return Err("this folder is full. Share the session anew".into());
             }
-            let own = reader.known.iter().filter(|(p, _)| p.author == self.id);
-            let mut number = 0;
-            for (id, post) in own {
-                number += 1;
-                // What comes next has to follow all that this one has said before.
-                if id.number != number || post.is_none() {
-                    let one = PostId {
-                        author: self.id.clone(),
-                        number,
-                    };
-                    let name = one.file();
-                    return Err(format!("your own post {name} is not here whole yet").into());
-                }
+            // What comes next has to follow all that this one has said before.
+            if let Some(id) = board.held.iter().find(|p| p.author == self.id) {
+                let name = id.file();
+                return Err(format!(
+                    "your own post {name} is not here whole yet. If it is lost, one of the \
+                     others can go on without it"
+                )
+                .into());
             }
+            let own = reader.known.keys().chain(board.without.keys());
+            let own = own.filter(|p| p.author == self.id).map(|p| p.number);
             let id = PostId {
                 author: self.id.clone(),
-                number: number + 1,
+                number: own.max().unwrap_or(0) + 1,
             };
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
             let post = Post {
@@ -440,10 +465,16 @@ pub struct Reader {
     sizes: BTreeMap<PostId, u64>,
 }
 impl Reader {
-    /// The latest of all that can be seen, also of those that have to wait.
+    /// The latest of all that can be seen, also of those that have to wait, but of none
+    /// that is out of reach.
     fn clock(&self) -> u64 {
         let all = self.known.values().flatten().map(|p| p.clock);
-        all.max().unwrap_or(0)
+        all.filter(|c| *c <= self.reach()).max().unwrap_or(0)
+    }
+    /// The latest clock that as many posts can have come to. One beyond it is wrong, or
+    /// most posts are not here yet.
+    fn reach(&self) -> u64 {
+        self.known.len() as u64 + AHEAD
     }
     pub fn read(&mut self, folder: &Path) -> Result<Board> {
         root(folder)?;
@@ -508,39 +539,72 @@ impl Reader {
         }
         Ok(board)
     }
-    /// Goes through all posts in the one order that everybody has.
-    fn settle(&self, waits: &mut Vec<String>) -> Board {
-        let mut board = Board::default();
+    /// The posts that count, but for those that everybody goes on `without`. Also the first
+    /// one of each author that is not here, and why it is waited for.
+    fn whole(&self, without: &BTreeMap<PostId, String>) -> (Vec<&Arc<Post>>, Vec<(PostId, &str)>) {
         // What lies behind a gap has to wait for what is missing.
         let mut next = BTreeMap::<&str, u64>::new();
         let mut clocks = BTreeMap::<&str, u64>::new();
-        let mut whole = Vec::new();
+        let (mut whole, mut held) = (Vec::new(), Vec::new());
         for (id, post) in &self.known {
             let next = next.entry(&id.author).or_insert(1);
-            match post {
-                Some(post) if *next == id.number => {
-                    // An author's clock only goes on.
-                    let last = clocks.insert(&id.author, post.clock).unwrap_or(0);
-                    if post.clock > last {
-                        *next += 1;
-                        whole.push(post);
-                    } else {
-                        waits.push(format!("{}: it is damaged", id.file()));
-                        *next = u64::MAX;
-                    }
+            let this = |number| PostId {
+                author: id.author.clone(),
+                number,
+            };
+            while *next < id.number && without.contains_key(&this(*next)) {
+                *next += 1;
+            }
+            // An author's clock only goes on.
+            let last = clocks.get(&*id.author).copied().unwrap_or(0);
+            let wrong = match post {
+                _ if *next > id.number => continue,
+                _ if *next < id.number => Some("it has not arrived yet"),
+                _ if without.contains_key(id) => None,
+                None => Some("it is not whole"),
+                Some(post) if post.clock <= last => Some("it is damaged"),
+                Some(post) if post.clock > self.reach() => {
+                    Some("it follows many posts that are not here")
                 }
-                _ if *next < id.number || post.is_none() => {
-                    if *next < id.number && *next != u64::MAX {
-                        let name = PostId {
-                            author: id.author.clone(),
-                            number: *next,
-                        };
-                        waits.push(format!("{}: it has not arrived yet", name.file()));
-                    }
+                Some(post) => {
+                    clocks.insert(&id.author, post.clock);
+                    whole.push(post);
+                    None
+                }
+            };
+            match wrong {
+                None => *next += 1,
+                Some(why) => {
+                    held.push((this(*next), why));
                     *next = u64::MAX;
                 }
-                _ => {}
             }
+        }
+        (whole, held)
+    }
+    /// Goes through all posts in the one order that everybody has.
+    fn settle(&self, waits: &mut Vec<String>) -> Board {
+        let mut board = Board::default();
+        let (mut whole, held) = loop {
+            let (whole, held) = self.whole(&board.without);
+            let count = board.without.len();
+            for post in &whole {
+                if let What::Without { post: lost } = &post.what {
+                    let who = || post.id.author.clone();
+                    board.without.entry(lost.clone()).or_insert_with(who);
+                }
+            }
+            if board.without.len() == count {
+                break (whole, held);
+            }
+        };
+        for (id, why) in held {
+            let told = format!("{}: ", id.file());
+            // Why it could not be read is told already.
+            if waits.iter().all(|w| !w.starts_with(&told)) {
+                waits.push(told + why);
+            }
+            board.held.push(id);
         }
         whole.sort_by_key(|p| (p.clock, &p.id));
         let all = whole.iter().map(|p| &p.id).collect::<BTreeSet<_>>();
@@ -550,6 +614,15 @@ impl Reader {
             if let What::Say { text } = &post.what {
                 let name = plain(&post.name, NAME);
                 board.said.push((name, post.time, plain(text, TEXT)));
+            }
+            // One who says anything after that is back.
+            board.left.remove(author);
+            if matches!(post.what, What::Leave) {
+                board.left.insert(author.clone());
+                for own in board.tracks.values_mut() {
+                    own.owner.take_if(|o| o == author);
+                    own.asked.retain(|a| a != author);
+                }
             }
             let Some(track) = post.what.track() else {
                 continue;
@@ -567,12 +640,16 @@ impl Reader {
                     own.asked.push(author.clone());
                 }
                 What::Track(version) => {
-                    if let Some(base) = version.base.as_ref().filter(|b| !all.contains(b)) {
+                    let lost = |b: &&PostId| board.without.contains_key(b);
+                    let base = version.base.as_ref().filter(|b| !all.contains(b));
+                    if let Some(base) = base.filter(|b| !lost(b)) {
                         let name = plain(&version.name, NAME);
                         waits.push(format!("{name}: it follows {}", base.file()));
                         continue;
                     }
-                    if mine && version.base == own.latest {
+                    // The first one of a track can be lost as well.
+                    let first = base.is_some() && own.latest.is_none();
+                    if mine && (version.base == own.latest || first) {
                         own.latest = Some(id.clone());
                         own.won.insert(id.clone());
                         own.name = plain(&version.name, NAME);
@@ -669,6 +746,11 @@ impl Session {
         let now = self.unit_digest(unit).ok();
         self.stake(unit)
             .is_none_or(|s| now.as_ref() != Some(&s.digest))
+    }
+    /// None of these tracks is shared any more, and the session itself is not.
+    pub fn leave_shared(&mut self) {
+        self.set_member(None);
+        self.tracks.iter_mut().for_each(|t| t.props.shared = None);
     }
     fn set_stake(&mut self, unit: &[usize], track: &str, base: Option<PostId>) -> Result<()> {
         let stake = Stake {
