@@ -69,7 +69,7 @@ pub struct Far {
     rate: u32,
     rests: bool,
     drive: Drive,
-    /// The helper that was told where the controls are.
+    /// Which request for the places of all controls it has heard last.
     helper: u64,
     /// The sound for its key input goes along.
     pub keyed: bool,
@@ -184,6 +184,8 @@ impl Outside for Far {
                 self.fill.key = self.keyed.then_some([[0.; 2]; BLOCK]);
                 self.turn_over();
                 self.drive.begin(&mut self.fill.rides);
+                let through = self.drive.is_through();
+                self.fill.told = if through { self.helper } else { 0 };
             }
             self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;
@@ -213,7 +215,6 @@ impl Outside for Far {
     }
     fn drive(&mut self, ids: &[u32]) {
         self.drive = Drive::new(ids);
-        self.status.rides.store(ids.len() as u32, Relaxed);
     }
     fn ride(&mut self, n: usize, spot: f32) {
         self.drive.ride(&mut self.fill.rides, n, self.at, spot);
