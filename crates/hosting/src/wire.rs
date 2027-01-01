@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -31,8 +31,13 @@ pub const NAME: usize = 256;
 const SET: usize = 12;
 /// The same with the number of an edit.
 const EDIT: usize = SET + 8;
+/// The longest unit of one and the longest name of a step, in bytes, and the most bytes
+/// for the steps of all controls together. What is beyond that has no name.
+const UNIT: usize = 32;
+const STEP: usize = 64;
+const NAMED: usize = 1 << 20;
 /// The most that all controls take, with their names.
-const LIST: usize = KNOBS * (37 + 2 * (2 + NAME));
+const LIST: usize = KNOBS * (41 + 2 * (2 + NAME) + UNIT) + NAMED;
 /// The most that a plug-in may want to be given back, in bytes.
 pub const STATE: usize = 16 << 20;
 /// The most that is told of a file.
@@ -57,6 +62,23 @@ pub struct Knob {
     /// Where it stood when the plug-in had been opened.
     pub now: f64,
     pub kind: Kind,
+    pub words: Words,
+}
+/// How a control says where it stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Words {
+    /// Behind its numbers, such as dB.
+    pub unit: String,
+    /// What some of its values are called.
+    pub names: Vec<(f64, String)>,
+}
+impl Words {
+    /// The name of a value, if it has one.
+    pub fn name(&self, value: f64) -> Option<&str> {
+        // A control has its values in single precision.
+        let same = |n: &&(f64, String)| (n.0 - value).abs() <= 1e-6 * n.0.abs().max(1.);
+        self.names.iter().find(same).map(|n| &*n.1)
+    }
 }
 /// What can be done with a control.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,6 +110,14 @@ impl Kind {
     }
 }
 impl Knob {
+    /// A value as it is shown.
+    pub fn text(&self, value: f64) -> String {
+        match (self.words.name(value), &*self.words.unit) {
+            (Some(name), _) => name.into(),
+            (None, "") => format!("{value:.2}"),
+            (None, unit) => format!("{value:.2} {unit}"),
+        }
+    }
     /// The least and the most that it can be set to.
     pub fn range(&self) -> [f64; 2] {
         match self.kind.steps {
@@ -117,6 +147,7 @@ impl Knob {
             && least <= most
             && place(self.start)
             && place(self.now)
+            && self.words.names.iter().all(|n| n.0.is_finite())
     }
 }
 /// Whether each of these makes sense, and no two have the same number.
@@ -159,6 +190,8 @@ pub enum Ask {
     Open {
         version: u16,
         rate: u32,
+        /// For a file, where nobody waits for the audio.
+        offline: bool,
         id: String,
         /// What it said earlier that it wants to be given back.
         state: Option<Arc<[u8]>>,
@@ -324,6 +357,19 @@ impl Body {
             let number = |n: usize| self.part(at + 5 + 8 * n).map(f64::from_le_bytes);
             let (name, next) = self.name(at + 37, NAME)?;
             let (group, next) = self.name(next, NAME)?;
+            let (unit, next) = self.name(next, UNIT)?;
+            let mut words = Words {
+                unit,
+                names: vec![],
+            };
+            let count = u16::from_le_bytes(self.part(next)?);
+            let mut next = next + 2;
+            for _ in 0..count {
+                let value = self.part(next).map(f64::from_le_bytes)?;
+                let (name, end) = self.name(next + 8, STEP)?;
+                words.names.push((value, name));
+                next = end;
+            }
             let knob = Knob {
                 id: u32::from_le_bytes(self.part(at)?),
                 name,
@@ -333,6 +379,7 @@ impl Body {
                 start: number(2)?,
                 now: number(3)?,
                 kind: Kind::of(self.part::<1>(at + 4)?[0])?,
+                words,
             };
             all.push(knob);
             at = next;
@@ -351,6 +398,7 @@ impl Body {
     }
 }
 fn put_knobs(all: &mut Vec<u8>, knobs: &[Knob]) {
+    let mut left = NAMED;
     for knob in knobs {
         all.extend(knob.id.to_le_bytes());
         all.push(knob.kind.bits());
@@ -358,6 +406,19 @@ fn put_knobs(all: &mut Vec<u8>, knobs: &[Knob]) {
         all.extend(numbers.iter().flat_map(|x| x.to_le_bytes()));
         put_name(all, &knob.name, NAME);
         put_name(all, &knob.group, NAME);
+        put_name(all, &knob.words.unit, UNIT);
+        let fits = |_: &&_| {
+            let room = left.checked_sub(10 + STEP);
+            left = room.unwrap_or(left);
+            room.is_some()
+        };
+        let names = knob.words.names.iter().take(usize::from(u16::MAX));
+        let names = names.take_while(fits).collect::<Vec<_>>();
+        all.extend((names.len() as u16).to_le_bytes());
+        for (value, name) in names {
+            all.extend(value.to_le_bytes());
+            put_name(all, name, STEP);
+        }
     }
 }
 impl Ask {
@@ -379,6 +440,7 @@ impl Ask {
             Self::Open {
                 version,
                 rate,
+                offline,
                 id,
                 state,
                 values,
@@ -387,6 +449,7 @@ impl Ask {
                 send(to, 1, |all| {
                     all.extend(version.to_le_bytes());
                     all.extend(rate.to_le_bytes());
+                    all.push((*offline).into());
                     put_name(all, id, TEXT);
                     all.push(state.is_some().into());
                     if let Some(state) = state {
@@ -407,7 +470,7 @@ impl Ask {
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
-            1 => (9..=13 + TEXT + STATE + KNOBS * SET).contains(&length),
+            1 => (10..=14 + TEXT + STATE + KNOBS * SET).contains(&length),
             2 => length == AUDIO,
             3 => length == EDIT,
             4 => length == 8,
@@ -417,7 +480,7 @@ impl Ask {
         let (kind, body) = Body::read(from, fits)?;
         Ok(match kind {
             1 => {
-                let (id, end) = body.name(6, TEXT)?;
+                let (id, end) = body.name(7, TEXT)?;
                 let (state, end) = body.state(end)?;
                 let rest = body.0.len() - end;
                 if !rest.is_multiple_of(SET) || rest / SET > KNOBS {
@@ -427,6 +490,7 @@ impl Ask {
                 Self::Open {
                     version: u16::from_le_bytes(body.part(0)?),
                     rate: u32::from_le_bytes(body.part(2)?),
+                    offline: body.part::<1>(6)? != [0],
                     id,
                     state,
                     values: values.map(|at| body.value(at)).collect::<Result<_>>()?,
@@ -640,6 +704,10 @@ mod tests {
                 automated: true,
                 ..Kind::default()
             },
+            words: Words {
+                unit: "dB".into(),
+                names: vec![(0., "Nähe".into())],
+            },
         }
     }
     fn ready(knobs: Vec<Knob>) -> Answer {
@@ -655,6 +723,7 @@ mod tests {
         Ask::Open {
             version: VERSION,
             rate: 48_000,
+            offline: true,
             id: id.into(),
             state: state.map(|n| vec![7; n].into()),
             values: (0..values as u32).map(|n| (n, -0.25)).collect(),
