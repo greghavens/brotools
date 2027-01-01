@@ -17,7 +17,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 15;
+pub const VERSION: u16 = 16;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -416,6 +416,7 @@ pub enum Answer {
         /// Controls that were left out, as they make no sense.
         omitted: u32,
         /// What its key input is called, if it has one.
+        accepts_notes: bool,
         key: Option<String>,
         knobs: Vec<Knob>,
     },
@@ -960,6 +961,7 @@ impl Answer {
                 latency,
                 tail,
                 omitted,
+                accepts_notes,
                 key,
                 knobs,
             } => {
@@ -971,6 +973,7 @@ impl Answer {
                     for n in [latency, tail, omitted] {
                         all.extend(n.to_le_bytes());
                     }
+                    all.push(u8::from(*accepts_notes));
                     put_name(all, key.as_deref().unwrap_or_default(), TEXT);
                     put_knobs(all, knobs);
                 })
@@ -1018,7 +1021,7 @@ impl Inbox {
     pub fn read(&mut self, from: &mut impl Read) -> Result<Answer> {
         loop {
             let fits = |kind, length| match kind {
-                1 => (16..=16 + TEXT + LIST).contains(&length),
+                1 => (17..=17 + TEXT + LIST).contains(&length),
                 2 => length <= TEXT,
                 3 => length == AUDIO,
                 4 | 6 => length == 4,
@@ -1033,12 +1036,17 @@ impl Inbox {
             let (kind, body) = Body::read(from, fits)?;
             return Ok(match kind {
                 1 => {
-                    let (key, end) = body.name(14, TEXT)?;
+                    let (key, end) = body.name(15, TEXT)?;
                     Answer::Ready {
                         version: u16::from_le_bytes(body.part(0)?),
                         latency: body.latency(2)?,
                         tail: u32::from_le_bytes(body.part(6)?),
                         omitted: u32::from_le_bytes(body.part(10)?),
+                        accepts_notes: match body.part::<1>(14)? {
+                            [0] => false,
+                            [1] => true,
+                            _ => return Err("invalid note input flag".into()),
+                        },
                         key: Some(key).filter(|k| !k.is_empty()),
                         knobs: body.knobs(end)?,
                     }
@@ -1158,6 +1166,7 @@ mod tests {
             latency: LATEST,
             tail: u32::MAX,
             omitted: 3,
+            accepts_notes: true,
             key: Some("Side Chain".into()),
             knobs,
         }
