@@ -133,14 +133,14 @@ impl Studio {
                 return true;
             }
         }
+        if self.board.focus == Focus::Commands {
+            self.command_keys(ctx, Modifiers::NONE);
+        }
+        self.command_keys(ctx, start::START);
         match self.board.focus {
-            Focus::Off => self.command_keys(ctx, start::START),
-            Focus::Commands => {
-                self.command_keys(ctx, Modifiers::NONE);
-                self.command_keys(ctx, start::START);
-            }
             Focus::Clips => self.clip_keys(ctx),
             Focus::Groups => self.group_keys(ctx),
+            _ => {}
         }
         false
     }
@@ -156,6 +156,12 @@ impl Studio {
                     repeat,
                     modifiers,
                 } => {
+                    // A list keeps its plain number keys and other commands.
+                    if matches!(self.board.focus, Focus::Clips | Focus::Groups)
+                        && !matches!(press(*key, false), Some(Press::Preset(_)))
+                    {
+                        return None;
+                    }
                     // That of the keypad nudges.
                     if *key == Key::Minus && *physical_key == Some(Key::Minus) {
                         let all = start::exact(*modifiers, held | Modifiers::ALT);
