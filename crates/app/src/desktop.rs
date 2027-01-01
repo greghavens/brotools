@@ -2606,7 +2606,10 @@ impl Studio {
                 let Some(key) = key else { continue };
                 // The same key goes through the kinds of a tool.
                 for _ in 0..ctx.input(|i| window::presses(i, key)) {
-                    if tool == tools::Tool::Pencil && self.tool == tool {
+                    if tool == tools::Tool::Pencil
+                        && self.tool == tool
+                        && !self.preferences.tool_lock
+                    {
                         self.editors.shape = self.editors.shape.next();
                     }
                     self.tool = tool;
