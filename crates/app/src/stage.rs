@@ -1,7 +1,7 @@
 //! One open output. Players come and go on it, and the inputs heard beside
 //! them never stop for that.
 use super::*;
-use brotools_engine::Strips;
+use brotools_engine::{Printing, Strips};
 use overdub::{CHUNK, Clock, MonitorIn, MonitorOut};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{
@@ -347,6 +347,9 @@ pub struct Stage {
     leaving: Option<Box<Renderer>>,
     /// Starts once its faders were read together with all others.
     coming: Option<Box<Renderer>>,
+    /// A bounce that is heard. It begins once nothing else plays.
+    passes: Slot<Box<Printing>>,
+    pass: Option<Box<Printing>>,
     curves: Slot<Turning>,
     /// Taken in, but their players are not there yet, or some strips still have
     /// older ones to finish. Each player has at most one.
@@ -389,6 +392,13 @@ impl Stage {
             if let Some(old) = place.take_if(done) {
                 self.programs.give_back(old);
             }
+        }
+        if let Some(old) = self.pass.take_if(|p| p.is_over()) {
+            self.passes.give_back(old);
+        }
+        let plays = self.now.is_some() || self.leaving.is_some() || self.coming.is_some();
+        if !plays && self.pass.is_none() {
+            self.pass = self.passes.next();
         }
         let room = self.leaving.as_ref().is_none_or(|p| p.faded());
         if room && self.coming.is_none() {
@@ -558,6 +568,14 @@ impl Stage {
         }
         whole
     }
+    /// A block that took longer than it lasts was not there in time, whatever the system
+    /// says of it.
+    fn look_late(&self, spent: Duration, samples: u64, second: u64) {
+        let late = spent.as_micros() * u128::from(second) > u128::from(samples) * 1_000_000;
+        if let Some(p) = self.pass.as_ref().filter(|_| late) {
+            p.skip(1);
+        }
+    }
     pub fn render<T: SizedSample + FromSample<f32>>(
         &mut self,
         out: &mut [T],
@@ -569,6 +587,11 @@ impl Stage {
         self.line.trouble.take(|kind, count| {
             if let Some(p) = now_playing {
                 p.trouble(kind, count);
+            }
+            if let Some(p) = &self.pass
+                && kind == cpal::ErrorKind::Xrun
+            {
+                p.skip(count);
             }
         });
         self.block = (out.len() / self.channels) as u64;
@@ -676,6 +699,12 @@ impl Stage {
                     *x += old;
                 }
             }
+            if let Some(p) = &mut self.pass {
+                p.fill(count);
+                for (x, own) in frames.iter_mut().flatten().zip(p.master().iter().flatten()) {
+                    *x += own;
+                }
+            }
             let taken = held.iter().zip(fading.iter());
             let both = live.iter().zip(buses.iter()).zip(taken.clone());
             for (x, ((live, bus), (held, fading))) in frames.iter_mut().zip(both) {
@@ -685,9 +714,17 @@ impl Stage {
             }
             let players = [&self.now, &self.leaving].into_iter().flatten();
             let voices = [&self.voice, &self.before].into_iter().flatten();
+            if let Some(p) = &mut self.pass {
+                // With the inputs that are heard beside it, as the device gets them.
+                for (output, _, own) in voices.clone().flat_map(|v| v.strips.placed()) {
+                    p.add(output, own);
+                }
+                p.keep(frames);
+            }
             let fresh = audio_io::place(chunk, self.channels, self.first, frames);
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
             let plain = players.clone().all(|p| p.placed().next().is_none());
+            let plain = plain && self.pass.iter().all(|p| p.placed().next().is_none());
             if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
                 continue;
             }
@@ -701,6 +738,9 @@ impl Stage {
             let pick = |(first, stereo)| audio_io::Pick { first, stereo };
             for (to, from, own) in players.flat_map(|p| p.placed()) {
                 let wide = &mut wide[from * self.channels..];
+                audio_io::add(wide, self.channels, pick(to), own.iter().copied());
+            }
+            for (to, own) in self.pass.iter().flat_map(|p| p.placed()) {
                 audio_io::add(wide, self.channels, pick(to), own.iter().copied());
             }
             // The players hold the rest, as with the buses, but only of outputs that
@@ -734,6 +774,7 @@ pub struct Out {
     pub channels: usize,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
+    passes: Feed<Box<Printing>>,
     curves: Feed<Turning>,
     /// How many of them were sent.
     numbers: u64,
@@ -783,6 +824,7 @@ impl Out {
     pub fn prepare(id: String, channels: usize, first: usize) -> (Self, Stage) {
         let line = Arc::<Line>::default();
         let (programs, next) = slot();
+        let (passes, pass) = slot();
         let (inputs, heard) = slot();
         let (curves, turning) = slot_for(CURVES, PLAYERS);
         let (voices, voice) = slot();
@@ -792,6 +834,8 @@ impl Out {
             now: None,
             leaving: None,
             coming: None,
+            passes: pass,
+            pass: None,
             curves: turning,
             turning: Default::default(),
             inputs: heard,
@@ -820,6 +864,7 @@ impl Out {
             channels,
             line,
             programs,
+            passes,
             curves,
             numbers: 0,
             inputs,
@@ -844,6 +889,10 @@ impl Out {
         count: Count,
     ) -> Result<Playback> {
         self.take_on(player, clock, cue, None, count, false)
+    }
+    /// Has a bounce heard at the pace of the device.
+    pub fn bounce(&mut self, pass: Printing) -> Result<()> {
+        self.passes.send(Box::new(pass))
     }
     /// Something to try, which is not on the timeline.
     pub fn audition(&mut self, player: Player) -> Result<Playback> {
@@ -980,6 +1029,7 @@ impl Out {
     /// Frees players that have ended. Call it now and then.
     pub fn sweep(&mut self) {
         self.programs.sweep();
+        self.passes.sweep();
         self.curves.sweep();
         self.inputs.sweep();
         self.voices.sweep();
@@ -1015,6 +1065,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
             if let Some(load) = gauge.add(begun.elapsed(), out.len(), second) {
                 stage.line.load.fetch_max(load, Relaxed);
             }
+            stage.look_late(begun.elapsed(), out.len() as u64, second);
         },
         move |error| line.report(error.kind()),
         None,
