@@ -792,6 +792,11 @@ impl Studio {
         let Some(&own) = table.rows.get(row) else {
             return;
         };
+        if event_rows::kind(&table.events[own.at]) == Some(Kind::Exclusive) {
+            let edit = self.edit_exclusive(table.events.clone(), own.at);
+            self.told(edit);
+            return;
+        }
         let note = own.note.and_then(|n| self.score.notes[track].get(n));
         let all = event_rows::fields(&table.events, own.at, note);
         if !all.contains(&field) {
@@ -2175,10 +2180,21 @@ impl Studio {
             ui.separator();
             ui.horizontal(|ui| {
                 close |= ui.button("Cancel").clicked();
-                done |= ui.button("OK").clicked();
+                let editing = matches!(&dialog,Dialog::Message(m) if m.editing());
+                done |= ui.button(if editing { "Apply" } else { "OK" }).clicked();
             });
         });
         if close {
+            return;
+        }
+        if let Dialog::Message(message) = &mut dialog
+            && std::mem::take(&mut message.send)
+        {
+            message.error.clear();
+            if let Err(e) = self.send_exclusive(track, message) {
+                message.error = e.to_string();
+            }
+            self.event_list.dialog = Some(dialog);
             return;
         }
         if done {
