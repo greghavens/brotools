@@ -1510,6 +1510,7 @@ impl Studio {
         let meters = bars.meters.iter();
         let meters = meters.map(|m| (bars.start(m), format!("{}/{}", m.beats, m.unit)));
         let markers = self.doc.iter().flat_map(|d| &d.locations);
+        let markers = markers.filter(|l| !l.general.timeless);
         let cues = self.score.cues.iter().map(|c| (c.frame, c.name.clone()));
         let markers = cues.chain(markers.map(|l| (l.start, l.name.clone())));
         type Marks = Vec<(u64, String)>;
