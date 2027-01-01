@@ -508,8 +508,11 @@ pub fn export(
     let project = path.with_extension("brotools");
     let mut raw = skeleton(depths, rate)?;
     if !tempos.is_empty() {
-        match fresh::write_tempos(&raw, &tempos, (&home, &project)) {
-            Ok(bytes) => raw = bytes,
+        match fresh::write_tempos(&raw, &tempos, score.start(), (&home, &project)) {
+            Ok(bytes) => {
+                raw = bytes;
+                now.song = super::song_origin(score.start());
+            }
             // The notes would be somewhere else.
             Err(e) if !played.is_empty() => return Err(e),
             Err(e) => missing.push(format!("Tempo map, because {e}").into()),
@@ -705,6 +708,9 @@ pub fn export(
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
     let opened = crate::open(&path, &Default::default())?;
+    if now.song.is_some() && Score::compile(&opened.session)?.start() != score.start() {
+        return Err("the song start changed while assembling the session".into());
+    }
     for (name, part) in &instruments {
         let mut there = opened.session.tracks.iter();
         let there = there.position(|t| t.midi.is_some() && t.name == *name);
