@@ -89,7 +89,7 @@ impl Kind {
 }
 impl Knob {
     /// The least and the most that it can be set to.
-    fn range(&self) -> [f64; 2] {
+    pub fn range(&self) -> [f64; 2] {
         match self.kind.steps {
             true => [self.least.ceil(), self.most.floor()],
             false => [self.least, self.most],
