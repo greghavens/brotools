@@ -13,6 +13,8 @@ pub struct Intake {
     channels: usize,
     takes: Slot<Box<Capture>>,
     take: Option<Box<Capture>>,
+    codes: Slot<Box<ltc::Tap>>,
+    code: Option<Box<ltc::Tap>>,
     line: Arc<Line>,
 }
 impl Intake {
@@ -40,6 +42,14 @@ impl Intake {
         if let Some(take) = &mut self.take {
             take.push(data, now, latency);
         }
+        if let Some(new) = self.codes.next()
+            && let Some(old) = self.code.replace(new)
+        {
+            self.codes.give_back(old);
+        }
+        if let Some(code) = &mut self.code {
+            code.push(data, self.channels, now, latency);
+        }
     }
 }
 /// An open input. Tracks hear it, and takes are recorded from it.
@@ -56,6 +66,7 @@ pub struct Ear {
     /// The way on which it is heard.
     pub way: u64,
     takes: Feed<Box<Capture>>,
+    codes: Feed<Box<ltc::Tap>>,
     line: Arc<Line>,
 }
 impl Ear {
@@ -98,6 +109,7 @@ impl Ear {
     ) -> Result<(Self, Intake)> {
         let (heard, way) = out.hear(rate, channels)?;
         let (takes, slot) = stage::slot();
+        let (codes, tap) = stage::slot();
         let line = Arc::<Line>::default();
         let ear = Self {
             stream: None,
@@ -107,6 +119,7 @@ impl Ear {
             runs: false,
             way,
             takes,
+            codes,
             line: line.clone(),
         };
         let intake = Intake {
@@ -114,6 +127,8 @@ impl Ear {
             channels,
             takes: slot,
             take: None,
+            codes: tap,
+            code: None,
             line,
         };
         Ok((ear, intake))
@@ -133,12 +148,17 @@ impl Ear {
         self.takes.send(Box::new(take))?;
         Ok(self.line.clone())
     }
+    /// Copies a channel for whoever reads timecode from it, in place of the last one.
+    pub fn tap(&mut self, tap: ltc::Tap) -> Result<()> {
+        self.codes.send(Box::new(tap))
+    }
     pub fn failed(&self) -> bool {
         self.line.failed.load(Relaxed)
     }
     /// Frees takes that have ended. Call it now and then.
     pub fn sweep(&mut self) {
         self.takes.sweep();
+        self.codes.sweep();
     }
     #[cfg(test)]
     pub fn unplug(&self) {
