@@ -154,7 +154,6 @@
 <p>Have a recording begin with the first thing you play on a <a href="#midi-keyboards">MIDI keyboard</a>.</p>
 <ul>
   <li><p>Turn on your keyboard in <strong>Setup → MIDI → Input Devices…</strong>.</p></li>
-  <li>In <strong>Setup → MIDI → Input Filter</strong>, record All channel messages, Only the selected types, or All Except those types. Control Changes can be limited to one controller number. The filter is saved for the next take. MIDI Thru, step entry and Wait for Note still hear the keyboard.</li>
   <li><p>Click <strong>Wait for Note</strong> in the MIDI controls of the transport, or press <kbd>F11</kbd>. This turns <strong>Count Off</strong> off, as only one of them can be on.</p></li>
   <li><p>Record-enable an audio or instrument track, press <strong>Record</strong> and then <strong>Play</strong>. <strong>Record</strong>, <strong>Play</strong> and <strong>Wait for Note</strong> flash until you play.</p></li>
   <li><p>A note, a pedal, a controller, pitch bend, pressure or a program change starts the recording. Letting go of a key or a pedal does not. <strong>Stop</strong> always gives up the wait. Another record mode or session does too, and so does any change to where the recording would start, how far it would go, or whether it would repeat.</p></li>
@@ -168,6 +167,7 @@
 <p>The current mode is input only. Monitor through the interface if appropriate. The app checks that the planned recording fits one file.</p>
 <p>Keep the shared file with the project.</p>
 <h2 id="midi-keyboards">MIDI keyboards</h2>
+<p>In <strong>Setup → MIDI → Input Filter</strong>, record All channel messages, Only the selected types, or All Except those types. Control Changes can be limited to one controller number. The filter is saved for the next take. MIDI Thru, step entry and Wait for Note still hear the keyboard.</p>
 <p>Choose <strong>Setup → MIDI → Input Devices…</strong> and tick the keyboards you want to play. Several can be on at once, and Bro Tools remembers them. A keyboard that you unplug lets go of its notes, and it is found again when you plug it back in. If a cable is out for less than a quarter of a second, that can go unnoticed. If a note still sounds then, untick the keyboard, click <strong>OK</strong>, and tick it again.</p>
 <figure class="shot"><img src="img/midi-input-1440.webp" srcset="img/midi-input-1000.webp 1000w, img/midi-input-1440.webp 1440w" sizes="(max-width: 860px) 92vw, 720px" width="1440" height="420" alt="The MIDI Input Enable window with a keyboard ticked." loading="lazy"></figure>
 <p>Two keyboards of the same model are called, for example, Keys and Keys #2. If you unplug one of them, Bro Tools may not be able to tell which one comes back. It does not guess. The window asks you to choose the keyboard again. Untick it, click <strong>OK</strong>, open the window again and tick it. If you unplugged both, do this with both. This also applies if the second one was only connected and never ticked.</p>
