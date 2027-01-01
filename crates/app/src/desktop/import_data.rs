@@ -93,6 +93,8 @@ pub(super) struct Window {
     what: SessionData,
     copy: bool,
     quality: Quality,
+    /// What became too short at the rate of this session.
+    gone: Vec<String>,
     start: String,
     /// Selecting a row does not give it a destination.
     unlink: bool,
@@ -151,6 +153,7 @@ impl Window {
             what,
             copy: false,
             quality: Quality::default(),
+            gone: vec![],
             unlink: false,
             exact: false,
             picked: BTreeSet::new(),
@@ -771,10 +774,11 @@ impl Studio {
         w.what.missing.clear();
         let from_rate = w.source.session.sample_rate;
         let converts = from_rate != doc.sample_rate;
-        let source = match converts {
+        let (source, gone) = match converts {
             true => w.source.session.at_rate(doc.sample_rate, &w.what)?,
-            false => w.source.session.clone(),
+            false => (w.source.session.clone(), vec![]),
         };
+        w.gone = gone;
         doc.clone().import_session(&source, &w.what)?;
         let wanted = source.session_media(&w.what);
         let folder = if w.copy && !wanted.is_empty() {
@@ -816,7 +820,7 @@ impl Studio {
         let mut notes = done.notes;
         let gone = made.missing.iter();
         notes.extend(gone.map(|(path, why)| format!("{}: {why}", path.display())));
-        notes.extend(w.source.left_out.iter().cloned());
+        notes.extend(w.source.left_out.iter().chain(&w.gone).cloned());
         let ready = Ready {
             made,
             notes,
