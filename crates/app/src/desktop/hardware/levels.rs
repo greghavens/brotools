@@ -13,6 +13,9 @@ pub(super) struct Panel {
     message: String,
 }
 impl Panel {
+    pub(super) fn busy(&self) -> bool {
+        self.pending.as_ref().is_some_and(|j| !j.is_finished())
+    }
     fn begin(&mut self, change: Option<Level>) {
         let endpoint = self.endpoint.clone();
         let value = self.value;
@@ -33,7 +36,7 @@ impl Panel {
         }
     }
     pub(super) fn show(&mut self, ui: &mut egui::Ui, id: &str, idle: bool) {
-        if self.pending.as_ref().is_some_and(|j| !j.is_finished()) {
+        if self.busy() {
             ui.spinner();
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
