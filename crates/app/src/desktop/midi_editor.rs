@@ -226,6 +226,8 @@ pub(super) fn places(layout: &Layout, wide: f32, expanded: bool) -> arrange::Pla
 }
 pub(super) struct Editor {
     pub id: u64,
+    docked: bool,
+    dock_focus: bool,
     /// Follows the Edit window. Only one window does.
     pub target: bool,
     pub shown: BTreeSet<usize>,
@@ -293,6 +295,8 @@ impl Editor {
     pub(super) fn new(id: u64, track: usize) -> Self {
         Self {
             id,
+            docked: false,
+            dock_focus: false,
             target: true,
             shown: BTreeSet::from([track]),
             pencil: BTreeSet::from([track]),
@@ -374,6 +378,7 @@ enum Ask {
     Events,
     Score,
     Notation,
+    Dock,
     Twin,
     Target,
     Command(Do),
@@ -397,6 +402,113 @@ impl Studio {
             }
         } else {
             self.status = "Error · Choose a MIDI or instrument track first.".into();
+        }
+    }
+    pub(super) fn toggle_dock(&mut self) {
+        if let Some(n) = self.editors.open.iter().position(|ed| ed.docked) {
+            let ed = self.editors.open.remove(n);
+            if self
+                .editors
+                .spot
+                .as_ref()
+                .is_some_and(|s| s.owner == Some(ed.id))
+            {
+                self.editors.spot = None;
+            }
+        } else if let Some(t) = self.midi_track() {
+            self.dock_midi([t].into());
+        }
+    }
+    pub(super) fn dock_open(&self) -> bool {
+        self.editors.open.iter().any(|e| e.docked)
+    }
+    pub(super) fn dock_midi(&mut self, shown: BTreeSet<usize>) {
+        let Some(doc) = &self.doc else { return };
+        let shown = shown
+            .into_iter()
+            .filter(|&t| doc.tracks.get(t).is_some_and(|t| t.midi.is_some()))
+            .collect::<BTreeSet<_>>();
+        let Some(&first) = shown.first() else { return };
+        self.view = mix::View::Edit;
+        if let Some(ed) = self.editors.open.iter_mut().find(|e| e.docked) {
+            if ed.shown != shown {
+                ed.hand.let_go();
+                ed.shown = shown;
+                ed.pencil = [first].into();
+                ed.fresh = true;
+            }
+            return;
+        }
+        let mut ed = Editor::new(self.editors.fresh_id(), first);
+        ed.docked = true;
+        ed.target = false;
+        ed.shown = shown;
+        self.editors.open.push(ed);
+    }
+    pub(super) fn dock_focused(&self) -> bool {
+        self.view == mix::View::Edit
+            && self
+                .editors
+                .open
+                .iter()
+                .any(|ed| ed.docked && ed.dock_focus)
+    }
+    pub(super) fn dock_panel(&mut self, ctx: &egui::Context, free: bool) {
+        let Some(n) = self.editors.open.iter().position(|e| e.docked) else {
+            return;
+        };
+        let mut ed = self.editors.open.remove(n);
+        let mut close = false;
+        self.editors.away = true;
+        let max = (ctx.available_rect().height() * 0.75).max(50.);
+        let panel = egui::TopBottomPanel::bottom("docked MIDI editor")
+            .frame(egui::Frame::NONE.fill(LIST))
+            .resizable(true)
+            .default_height(300_f32.min(max))
+            .height_range(150_f32.min(max)..=max)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("MIDI Editor");
+                    close = ui.small_button("Close").clicked();
+                });
+                if ui.available_height() >= 140. && ui.available_width() >= 340. {
+                    ui.add_enabled_ui(free, |ui| self.midi_editor(ui, &mut ed));
+                } else {
+                    ui.label("Enlarge this panel to edit notes.");
+                    ed.dock_focus = false;
+                }
+            });
+        if let Some(p) = ctx.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed()))
+        {
+            ed.dock_focus = panel.response.rect.contains(p);
+        }
+        if free && ed.dock_focus && !ctx.wants_keyboard_input() {
+            if let Some(action) = ctx.input_mut(window::tape_key) {
+                self.editors.pending = Some(action);
+            } else if ctx.input(|i| {
+                window::struck(i, egui::Key::Equals).is_some_and(|m| start::exact(m, start::START))
+            }) {
+                close = true;
+            } else {
+                self.midi_editor_keys(ctx, &mut ed);
+            }
+        }
+        self.editors.away = false;
+        self.note_turn(&mut ed);
+        if close {
+            if self
+                .editors
+                .spot
+                .as_ref()
+                .is_some_and(|s| s.owner == Some(ed.id))
+            {
+                self.editors.spot = None;
+            }
+        } else if self.doc.is_some() {
+            self.editors.open.insert(n.min(self.editors.open.len()), ed);
+        }
+        if let Some(action) = self.editors.pending.take() {
+            self.window_key(action, free);
         }
     }
     pub(super) fn open_midi_editor(&mut self, track: usize) {
@@ -543,6 +655,10 @@ impl Studio {
         self.note_choice();
         let mut n = 0;
         while n < self.editors.open.len() {
+            if self.editors.open[n].docked {
+                n += 1;
+                continue;
+            }
             let mut ed = self.editors.open.remove(n);
             let id = ed.id;
             self.editors.away = true;
@@ -872,6 +988,7 @@ impl Studio {
             Some(Ask::Insert(kind)) => self.insert_from_notes(ed, kind),
             Some(Ask::Operations) => self.operations(ui.ctx(), None),
             Some(Ask::Events) => self.open_event_list(ed.pencil.first().copied()),
+            Some(Ask::Dock) => self.dock_midi(ed.shown.clone()),
             Some(Ask::Notation) => {
                 if !ed.score {
                     if let Some(wide) = ed.roll_width.take() {
@@ -892,6 +1009,7 @@ impl Studio {
                 self.editors.open.push(twin);
             }
             // The Score Editor shows its own tracks.
+            Some(Ask::Target) if ed.docked => {}
             Some(Ask::Target | Ask::Score) if ed.score => {}
             Some(Ask::Score) => {
                 let shown = ed.pencil.first().copied();
@@ -2046,7 +2164,7 @@ impl Studio {
             place,
             Key::new("Target", help)
                 .lit(ed.target, RED.gamma_multiply(0.75))
-                .enabled(!ed.score),
+                .enabled(!ed.score && !ed.docked),
         );
         for size in [6., 3.] {
             let line = Stroke::new(1.2_f32, C::WHITE);
@@ -2710,7 +2828,16 @@ fn notes_menu(
         ui.close();
     }
     ui.separator();
-    ui.add_enabled(false, egui::Button::new("Open In Docked MIDI Editor"));
+    if ui
+        .add_enabled(
+            !ed.docked && !ed.shown.is_empty(),
+            egui::Button::new("Open In Docked MIDI Editor"),
+        )
+        .clicked()
+    {
+        *asked = Some(Ask::Dock);
+        ui.close();
+    }
     if ui.button("Open In Untargeted MIDI Editor").clicked() {
         *asked = Some(Ask::Twin);
         ui.close();
