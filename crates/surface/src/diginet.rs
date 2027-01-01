@@ -495,7 +495,7 @@ impl DigiNet {
         }
     }
     fn message(&mut self, message: Message, now: Duration, io: &mut Io) {
-        let strips = self.desk.strips;
+        let strips = self.desk.strips.min(self.grips.len());
         let high = self.high.take();
         let input = match message {
             Message::Cut(..) | Message::Reset => {
@@ -746,7 +746,10 @@ impl Codec for DigiNet {
         }
         let (number, zone) = NUDGE;
         put(Slot::Light(number, zone), &light(number, zone, self.nudge));
-        for (n, strip) in (0u8..).zip(&face.strips) {
+        for (n, strip) in (0u8..)
+            .zip(&face.strips)
+            .take(self.desk.strips.min(self.grips.len()))
+        {
             self.strip(n, strip, now, &mut put);
         }
         self.counter(face.counter, &mut put);
