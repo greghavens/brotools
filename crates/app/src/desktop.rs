@@ -1030,6 +1030,30 @@ impl Studio {
         self.take_in(doc, path, pool, bound)
     }
     /// Another session, or an earlier state of this one.
+    fn reset_session_windows(&mut self) {
+        self.give_up_wait();
+        self.arm.end_monitor();
+        self.editing = Default::default();
+        self.forget_searches();
+        self.setup.forget();
+        self.unwritten = None;
+        self.rack.clear();
+        self.sends.clear();
+        self.board.hidden = None;
+        self.clipboard = None;
+        self.meters.clear();
+        self.cycle = cycle::Cycle::default();
+        self.cycle.resize(self.end);
+        self.playback_warning.clear();
+        self.transport_status.clear();
+        self.history = History::default();
+        self.cursor = 0;
+        self.split = self.split.take().map(|_| linking::Split::default());
+        self.dynamic.reset(0);
+        self.zoom = 1.;
+        self.scroll = 0.;
+        self.forget_zoom();
+    }
     fn take_up(&mut self, doc: Session, path: PathBuf, pool: MediaPool) -> Result<()> {
         self.take_in(doc, path, pool, false)
     }
@@ -1701,7 +1725,11 @@ impl Studio {
                 let original;
                 let mut read = None;
                 if foreign {
-                    let opened = open_foreign(&p)?;
+                    let opened = if self.scripts.quiet {
+                        brotools_session_import::open(&p, &Default::default())?
+                    } else {
+                        open_foreign(&p)?
+                    };
                     original = opened.original;
                     unsaved = !opened.saved && original.is_none();
                     note = opened.note;
@@ -1720,26 +1748,12 @@ impl Studio {
                     self.editing.replaces = true;
                     self.take_up(doc, p.clone(), MediaPool::default())?;
                 }
-                self.give_up_wait();
-                self.arm.end_monitor();
-                self.editing = Default::default();
-                self.forget_searches();
-                self.setup.forget();
+                self.reset_session_windows();
                 self.unsaved = unsaved;
                 self.original = original;
-                self.unwritten = None;
-                self.rack.clear();
-                self.sends.clear();
-                self.board.hidden = None;
                 // Tempo rounding alone does not warrant an interruption.
                 self.left_out_open = left_out.iter().any(|l| !l.starts_with("MIDI can sit"));
                 self.left_out = left_out;
-                self.clipboard = None;
-                self.meters.clear();
-                self.cycle = cycle::Cycle::default();
-                self.cycle.resize(self.end);
-                self.playback_warning.clear();
-                self.transport_status.clear();
                 self.saved = if snapshot { None } else { self.doc.clone() };
                 self.disk = read
                     .filter(|_| !snapshot)
@@ -1747,13 +1761,6 @@ impl Studio {
                 if !snapshot {
                     self.recovery.clean();
                 }
-                self.history = History::default();
-                self.cursor = 0;
-                self.split = self.split.take().map(|_| linking::Split::default());
-                self.dynamic.reset(0);
-                self.zoom = 1.;
-                self.scroll = 0.;
-                self.forget_zoom();
                 self.status = if snapshot {
                     note
                 } else if foreign {
