@@ -77,7 +77,10 @@ struct Entry {
     fresh: bool,
     wrong: Option<usize>,
 }
+#[path = "event_insert.rs"]
+mod insert;
 enum Dialog {
+    Message(insert::Message),
     Go(Go),
     Filter(Filter),
 }
@@ -176,6 +179,7 @@ pub(super) struct EventList {
     page: bool,
     sub: bool,
     ends: bool,
+    location: insert::Location,
     filter: Filter,
     table: Option<Arc<Table>>,
     /// Selected lines that are no notes. Notes are selected in the Edit window.
@@ -232,6 +236,7 @@ impl Default for EventList {
             page: true,
             sub: false,
             ends: false,
+            location: insert::Location::Edit,
             filter: Filter::default(),
             table: None,
             others: BTreeSet::new(),
@@ -336,7 +341,7 @@ impl EventList {
     fn field(&self) -> Option<egui::Id> {
         match &self.dialog {
             Some(Dialog::Go(_)) => return Some(place_id()),
-            Some(Dialog::Filter(_)) => return None,
+            Some(Dialog::Filter(_) | Dialog::Message(_)) => return None,
             None => {}
         }
         let entry = self.entry.as_ref().map(|e| entry_id(e.focus));
@@ -1072,7 +1077,7 @@ impl Studio {
         }
         let Some(doc) = &self.doc else { return };
         let bars = self.event_bars(doc);
-        let at = self.event_insertion(&bars);
+        let at = self.entry_tick(&bars);
         let tick = at.unwrap_or(0);
         let usual = || {
             let entry = &self.editors.entry;
@@ -1318,6 +1323,14 @@ impl Studio {
                     self.choose_events(track, &table.rows, false, None);
                 }
             }
+            Press::Message(kind) => {
+                if !entry && self.finish_value(track) {
+                    let result = self.begin_message(kind);
+                    self.told(result);
+                } else if entry {
+                    self.status = "Finish entering the note first".into();
+                }
+            }
             Press::Insert(again) => self.enter_note(again),
             Press::Go => self.ask_event_place(),
             Press::Filter => {
@@ -1393,7 +1406,10 @@ impl Studio {
         self.follow_events(track);
         track = self.event_track().unwrap_or(track);
         if ui.is_enabled() {
-            if !matches!(self.event_list.dialog, Some(Dialog::Filter(_))) {
+            if !matches!(
+                self.event_list.dialog,
+                Some(Dialog::Filter(_) | Dialog::Message(_))
+            ) {
                 // Arrows and Tab go through the events, not through the buttons.
                 let none = egui::FocusDirection::None;
                 ui.ctx().memory_mut(|m| m.move_focus(none));
@@ -1510,7 +1526,7 @@ impl Studio {
             let elsewhere = match &self.event_list.dialog {
                 None => false,
                 Some(Dialog::Go(_)) => focused.is_some_and(|f| f != place_id()),
-                Some(Dialog::Filter(_)) => true,
+                Some(Dialog::Filter(_) | Dialog::Message(_)) => true,
             };
             let field = self.event_list.field().is_some();
             let writes = field || elsewhere;
@@ -1823,29 +1839,29 @@ impl Studio {
         ui.separator();
         ui.menu_button("Insert", |ui| {
             item(ui, "Note", "Ctrl+N", Press::Insert(false));
-            menus::later(
-                ui,
-                &[
-                    "Pitch Bend",
-                    "Program Change",
-                    "Controller",
-                    "Mono Aftertouch",
-                    "Polyphonic Aftertouch",
-                    "System Exclusive",
-                ],
-            );
+            for (kind, name) in [
+                (Kind::Bend, "Pitch Bend"),
+                (Kind::Program, "Program Change"),
+                (Kind::Control(1), "Controller"),
+                (Kind::Mono, "Mono Aftertouch"),
+                (Kind::Poly, "Polyphonic Aftertouch"),
+                (Kind::Exclusive, "System Exclusive"),
+            ] {
+                item(ui, name, "", Press::Message(kind));
+            }
             ui.separator();
             item(ui, "Another Note", "Ctrl+M", Press::Insert(true));
         });
-        let mut on = true;
-        skin::radio_value(ui, &mut on, true, "Insert At Edit Location");
-        menus::later(
-            ui,
-            &[
-                "Insert At Playback Location",
+        for (location, name) in [
+            (insert::Location::Edit, "Insert At Edit Location"),
+            (insert::Location::Playback, "Insert At Playback Location"),
+            (
+                insert::Location::Grid,
                 "Insert At Playback Location With Grid",
-            ],
-        );
+            ),
+        ] {
+            skin::radio_value(ui, &mut list.location, location, name);
+        }
         ui.separator();
         item(ui, "View Filter…", "Ctrl+F", Press::Filter);
         asked
@@ -2099,7 +2115,7 @@ impl Studio {
         };
         // The keys of Go To were heard before, unless a button has them.
         let (mut done, mut close) = (false, false);
-        let mut asks = matches!(dialog, Dialog::Filter(_));
+        let mut asks = matches!(dialog, Dialog::Filter(_) | Dialog::Message(_));
         if let Dialog::Go(go) = &mut dialog
             && free
         {
@@ -2149,6 +2165,7 @@ impl Studio {
                         ui.colored_label(RED, go.error.as_str());
                     }
                 }
+                Dialog::Message(message) => message.show(ui),
                 Dialog::Filter(filter) => {
                     ui.set_width(360.);
                     ui.heading("MIDI Event List View Filter");
@@ -2170,6 +2187,10 @@ impl Studio {
                     self.event_list.dialog = Some(dialog);
                     return self.finish_go(track);
                 }
+                Dialog::Message(message) => match self.insert_message(track, message) {
+                    Ok(()) => return,
+                    Err(e) => message.error = e.to_string(),
+                },
                 Dialog::Filter(filter) => {
                     self.event_list.filter = filter.clone();
                     return self.scroll_to_events(track);
