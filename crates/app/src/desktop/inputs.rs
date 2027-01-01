@@ -38,6 +38,7 @@ pub(super) struct Inputs {
     /// Where the choice is kept.
     file: Option<PathBuf>,
     pub take: keytake::KeyTake,
+    pub filter_dialog: Option<input_filter::Filter>,
     /// Leads what is played to the tracks that are heard live.
     pub thru: thru::Thru,
     /// The same for equipment outside.
