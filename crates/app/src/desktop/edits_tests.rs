@@ -314,6 +314,25 @@ fn repeat_shift_and_silence_move_what_the_dialogs_say() -> Result<()> {
     Ok(())
 }
 #[test]
+fn spacing_clips_keeps_the_first_and_is_one_edit() -> Result<()> {
+    let mut w = Window::new()?;
+    w.span(12000..24000, (0, 0));
+    w.studio.run(Action::ClearRange)?;
+    let old = w.doc().clone();
+    w.span(0..48000, (0, 0));
+    w.command(Command::Space(250));
+    assert_eq!(w.sorted(0), [(0, 0, 12000), (12250, 24000, 24000)]);
+    assert_eq!(w.range(), 0..36250);
+    w.undo();
+    assert_eq!(w.doc(), &old);
+    w.span(0..48000, (0, 0));
+    assert!(w.studio.command(Command::Space(u64::MAX)).is_err());
+    assert_eq!(w.doc(), &old);
+    w.command(Command::Space(0));
+    assert_eq!(w.sorted(0)[1].0, 12000);
+    Ok(())
+}
+#[test]
 fn snapping_closes_the_gap_on_either_side() -> Result<()> {
     let mut window = Window::new()?;
     window.span(12_000..24_000, (0, 0));
