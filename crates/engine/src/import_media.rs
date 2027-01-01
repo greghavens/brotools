@@ -45,7 +45,7 @@ impl Session {
         };
         let mut found = BTreeMap::<PathBuf, (PathBuf, Option<String>)>::new();
         // Two names can lead to one file, which is copied once.
-        let mut copied = BTreeMap::<String, PathBuf>::new();
+        let mut copied = BTreeMap::<String, (PathBuf, String)>::new();
         for (n, media) in wanted.iter().enumerate() {
             let part = |n: usize| n as f32 / wanted.len().max(1) as f32;
             let step = watch.reach(part(n));
@@ -71,20 +71,18 @@ impl Session {
                         (path, identity)
                     }
                     Ok(hash) => {
-                        let path = match folder {
-                            None => full,
+                        let (path, hash) = match folder {
+                            None => (full, hash),
                             Some(folder) => match copied.get(&hash) {
-                                Some(path) => path.clone(),
+                                Some(made) => made.clone(),
                                 None if quality.is_some() => {
                                     let how = (self.sample_rate, quality.unwrap_or_default());
                                     let span = (watch, [part(n), part(n + 1)]);
                                     let made = convert_file(&full, how, folder, reserved, span)?;
-                                    let path = made.file.to_path_buf();
+                                    let new = (made.file.to_path_buf(), made.sha256);
                                     out.files.push(made.file);
-                                    copied.insert(hash, path.clone());
-                                    let path = portable_path(&path, &root);
-                                    found.insert(media.clone(), (path, Some(made.sha256)));
-                                    return Ok(());
+                                    copied.insert(hash, new.clone());
+                                    new
                                 }
                                 None => {
                                     let made = copy(&full, &hash, folder, (reserved, watch))?;
@@ -96,8 +94,8 @@ impl Session {
                                             path
                                         }
                                     };
-                                    copied.insert(hash.clone(), path.clone());
-                                    path
+                                    copied.insert(hash.clone(), (path.clone(), hash.clone()));
+                                    (path, hash)
                                 }
                             },
                         };
