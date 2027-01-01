@@ -110,6 +110,28 @@ fn copy_mix_to_send_preserves_routing_and_refuses_partial_batches() -> Result<()
     Ok(())
 }
 #[test]
+fn named_send_track_keeps_mix_settings_and_is_one_edit() -> Result<()> {
+    let mut w = window()?;
+    let before = w.studio.doc.clone().unwrap();
+    let old = sent(&w, 0, 0);
+    let make = |slot, name: &str| mix::Wire::NewAux(0, slot, Some(name.into()));
+    assert!(w.studio.rewire(make(None, &old.bus)).is_err());
+    assert_eq!(w.studio.doc.as_ref(), Some(&before));
+    w.studio.rewire(make(Some(0), "Vocal return"))?;
+    let mut wanted = old.clone();
+    wanted.bus = "Vocal return".into();
+    assert_eq!(sent(&w, 0, 0), wanted);
+    let new = w.studio.doc.as_ref().unwrap().tracks.last().unwrap();
+    assert!(new.routing.auxiliary);
+    assert_eq!(new.name, wanted.bus);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(w.studio.doc.as_ref(), Some(&before));
+    w.studio.rewire(make(None, "Another return"))?;
+    assert_eq!(sent(&w, 0, 2).bus, "Another return");
+    assert_eq!(sent(&w, 0, 0), old);
+    Ok(())
+}
+#[test]
 fn the_target_takes_the_next_send() {
     let mut sends = Sends::default();
     sends.show(0, 0);
