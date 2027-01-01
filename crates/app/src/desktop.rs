@@ -313,6 +313,7 @@ type Prepared = (
 );
 #[derive(Default)]
 struct Studio {
+    last_width: Option<(bool, Option<brotools_engine::Layout>)>,
     scan: Option<preflight::Scan>,
     preflight: Option<brotools_engine::WavBatch>,
     locations: Option<locations::Editor>,
@@ -1032,6 +1033,7 @@ impl Studio {
     }
     /// Another session, or an earlier state of this one.
     fn reset_session_windows(&mut self) {
+        self.last_width = None;
         self.give_up_wait();
         self.arm.end_monitor();
         self.editing = Default::default();
@@ -4565,6 +4567,9 @@ impl Studio {
                 let ink = Stroke::new(1_f32, C::from_rgb(254, 60, 60));
                 floor.vline(at, r.bottom()..=bottom, ink);
             }
+        }
+        if self.aux_in_space(ui, pane.inner_rect, bottom, "edit") {
+            return;
         }
         self.drop_tracks(ui, names, &drops, false);
         if !ui.input(|i| i.pointer.primary_down()) {
