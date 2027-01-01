@@ -124,6 +124,7 @@ mod tempo;
 mod times;
 mod toolbar;
 mod tools;
+mod track_presets;
 mod tracks;
 mod universe;
 mod usage;
@@ -318,6 +319,7 @@ type Prepared = (
 #[derive(Default)]
 struct Studio {
     dashboard: dashboard::Dashboard,
+    track_presets: Option<track_presets::Presets>,
     last_width: Option<(bool, Option<brotools_engine::Layout>)>,
     scan: Option<preflight::Scan>,
     preflight: Option<brotools_engine::WavBatch>,
@@ -1043,6 +1045,7 @@ impl Studio {
     }
     /// Another session, or an earlier state of this one.
     fn reset_session_windows(&mut self) {
+        self.track_presets = None;
         self.last_width = None;
         self.give_up_wait();
         self.arm.end_monitor();
@@ -5363,6 +5366,7 @@ impl eframe::App for Studio {
             self.times_window(ctx);
             self.midi_ops_window(ctx);
             self.properties_window(ctx);
+            self.track_presets_window(ctx);
             if self.doc.is_some() {
                 self.dashboard_window(ctx);
             }
