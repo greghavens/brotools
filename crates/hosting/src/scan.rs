@@ -9,7 +9,7 @@ use super::{
     Helper, Result,
     clap::{AU, CLAP, COMPONENT, LONG, LV2, MOST, System, Told, VST3, fits, format, name, program},
     keep::Line,
-    link,
+    link, lv2,
     wire::{Answer, Inbox, TEXT, greeted},
 };
 use brotools_engine::plugins::Foreign;
@@ -727,7 +727,15 @@ impl Scan<'_> {
             let as_before = |o: &Entry| o.before().is_some() && o.size == own.size;
             let same = old.filter(|o| o.is(&own) || as_before(o));
             let same = same.or_else(|| known.bad(&own));
-            if let Some(same) = same.filter(|s| !matches!(s.outcome, Outcome::Refused(_))) {
+            // What one needed can be there by now.
+            let again = |s: &Entry| match &s.outcome {
+                Outcome::Refused(_) => true,
+                Outcome::Found(all) => all
+                    .iter()
+                    .any(|f| f.not.as_ref().is_some_and(|n| n.contains(lv2::WORKER))),
+                _ => false,
+            };
+            if let Some(same) = same.filter(|s| !again(s)) {
                 return Ok(entry(own, same.outcome.clone()));
             }
         }
