@@ -84,7 +84,16 @@ impl<T: Copy + PartialEq> Arrangement<T> {
         let Some((n, (name, _))) = found.and_then(|n| Some((n, self.all[n].choice?))) else {
             return false;
         };
-        ui.checkbox(&mut self.shown[n], name).changed()
+        let press = ui.checkbox(&mut self.shown[n], name);
+        if menus::all(&press) {
+            let on = self.shown[n];
+            for (g, shown) in self.all.iter().zip(&mut self.shown) {
+                if g.choice.is_some() {
+                    *shown = on;
+                }
+            }
+        }
+        press.changed()
     }
     /// Rows of groups in so much room. `corner` is what a group at the end of
     /// the first row leaves free there.
