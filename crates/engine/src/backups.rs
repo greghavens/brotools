@@ -94,6 +94,105 @@ fn write(list: &Path, all: &[Made]) -> Result<()> {
     next.persist(list)?;
     Ok(())
 }
+// A history entry gives no permission to remove its file. In particular, a
+// backup made under unlimited retention never enters the pruning list here.
+const HISTORY: &str = ".brotools-history";
+
+fn index(project: &Path, suffix: &str) -> Result<PathBuf> {
+    let file = project
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or("Missing project name")?;
+    Ok(parent(project).join(format!(".{file}{suffix}")))
+}
+
+pub(super) fn remember(project: &Path, backup: &Path, bytes: &[u8]) -> Result<()> {
+    let list = index(project, HISTORY)?;
+    let mut all: Vec<Made> = match list.symlink_metadata() {
+        Ok(now) if now.is_file() => serde_json::from_slice(&std::fs::read(&list)?)?,
+        Ok(_) => return Err("Invalid revision history".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => read(&index(project, LIST)?)?,
+        Err(e) => return Err(e.into()),
+    };
+    let newest = Made::new(backup, bytes).ok_or("Cannot index this backup")?;
+    all.retain(|old| old.file != newest.file && old.place(parent(project)).is_some());
+    all.push(newest);
+    write(&list, &all)
+}
+
+pub struct Revision {
+    home: PathBuf,
+    entry: Made,
+}
+impl Revision {
+    pub fn file(&self) -> &str {
+        &self.entry.file
+    }
+    fn bytes(&self) -> Result<Vec<u8>> {
+        let path = self
+            .entry
+            .place(&self.home)
+            .ok_or("Revision is unavailable")?;
+        let bytes = std::fs::read(path)?;
+        if sha256(&bytes) != self.entry.hash {
+            return Err("Revision changed on disk".into());
+        }
+        Ok(bytes)
+    }
+    pub fn inspect(&self) -> Result<super::Session> {
+        let doc: super::Session = serde_json::from_slice(&self.bytes()?)?;
+        if doc.version != 1 {
+            return Err("Unsupported session version".into());
+        }
+        Ok(doc)
+    }
+    /// A sibling keeps the paths of all referenced media intact.
+    pub fn restore_copy(&self, name: &str) -> Result<PathBuf> {
+        let name = name.trim();
+        if name.is_empty()
+            || name.contains(['/', '\\', ':'])
+            || name.chars().any(char::is_control)
+            || matches!(name, "." | "..")
+        {
+            return Err("Enter a new session name without a path".into());
+        }
+        let path = self.home.join(format!("{name}.brotools"));
+        let bytes = self.bytes()?;
+        let doc: super::Session = serde_json::from_slice(&bytes)?;
+        if doc.version != 1 {
+            return Err("Unsupported session version".into());
+        }
+        let mut temp = tempfile::Builder::new()
+            .prefix(".restoring-")
+            .tempfile_in(&self.home)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&path)?;
+        Ok(path)
+    }
+}
+impl super::Session {
+    pub fn revisions(project: &Path) -> Result<Vec<Revision>> {
+        let home = parent(project);
+        let list = index(project, HISTORY)?;
+        let entries = match list.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => read(&index(project, LIST)?)?,
+            Err(e) => return Err(e.into()),
+            Ok(now) if now.is_file() => serde_json::from_slice(&std::fs::read(&list)?)?,
+            Ok(_) => return Err("Invalid revision history".into()),
+        };
+        Ok(entries
+            .into_iter()
+            .rev()
+            .filter(|entry| entry.place(home).is_some())
+            .map(|entry| Revision {
+                home: home.to_owned(),
+                entry,
+            })
+            .collect())
+    }
+}
+
 const LIST: &str = ".brotools-backups";
 /// A backup that is saved as a session is one of its own from now on. Call it before
 /// the file itself is locked, as this locks the one that it was a backup of.
