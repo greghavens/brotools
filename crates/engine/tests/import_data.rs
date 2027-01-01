@@ -712,6 +712,11 @@ fn buses_and_outputs_that_are_not_here_are_named() -> Result<()> {
 fn only_what_was_asked_for_reaches_a_track_that_is_here() -> Result<()> {
     let mut from = track("New", vec![clip("B.wav", 100, 0, 200)]);
     from.clips[0].gain = 0.5;
+    let effects = Some(Box::new(brotools_engine::ClipEffects {
+        bypass: true,
+        controls: Default::default(),
+    }));
+    from.clips[0].props.effects = effects.clone();
     (from.gain, from.mute) = (0.25, true);
     from.gain_points = line(&[(5, 0.5)]);
     from.pan.as_mut().unwrap().left = -1.;
@@ -765,6 +770,11 @@ fn only_what_was_asked_for_reaches_a_track_that_is_here() -> Result<()> {
     let clips = &two.here.tracks[0].clips;
     assert_eq!((clips.len(), clips[0].gain), (1, 1.));
 
+    assert_eq!(clips[0].props.effects, effects);
+    what.data.remove(&TrackData::ClipEffects);
+    two.import(&what, false)?;
+    assert!(two.here.tracks[0].clips[0].props.effects.is_none());
+
     // Only the recordings, for the Clip List.
     two.here = start.clone();
     what.main = MainPlaylist::Leave;
@@ -772,6 +782,11 @@ fn only_what_was_asked_for_reaches_a_track_that_is_here() -> Result<()> {
     two.import(&what, false)?;
     assert_eq!(two.here.tracks, start.tracks);
     assert_eq!(two.here.loose.len(), 1);
+    assert!(two.here.loose[0].props.effects.is_none());
+    two.here = start.clone();
+    what.data.insert(TrackData::ClipEffects);
+    two.import(&what, false)?;
+    assert_eq!(two.here.loose[0].props.effects, effects);
     // Automation that is off stays off, with the new values behind it.
     two.here = start.clone();
     two.here.set_automation(0, AutomationMode::Off, 0)?;

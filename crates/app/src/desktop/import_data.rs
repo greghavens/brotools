@@ -17,8 +17,9 @@ const NEW: C = C::from_rgb(138, 196, 254);
 const SAME: C = C::from_rgb(146, 255, 183);
 const OTHER: C = C::from_rgb(255, 191, 117);
 const ON_COLOR: C = C::from_rgb(3, 3, 3);
-const UNREAD: &str = "Of PTX sessions the start time, meters, key signatures, track groups, \
-    VCA masters, folders, comments, colors and plug-in automation are not read";
+const UNREAD: &str = "PTX session start timecode, meters, key signatures and VCA masters are not read. \
+    Groups, folders, comments and colors depend on the mixer data available. \
+    Plug-in automation is limited to supported bypass and mapped continuous controls.";
 
 type Job = thread::JoinHandle<std::result::Result<Fetched, String>>;
 /// A session file as it was read.
