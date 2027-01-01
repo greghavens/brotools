@@ -28,8 +28,9 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::Ordering::Relaxed,
-        mpsc::{Receiver, RecvTimeoutError, SyncSender},
+        mpsc::{Receiver, SyncSender, TryRecvError},
     },
+    thread,
     time::Duration,
 };
 
@@ -128,15 +129,12 @@ impl Giver {
     /// Until nobody has a word for it any more.
     pub fn run(mut self, words: &Receiver<Word>) {
         loop {
-            match words.recv_timeout(LOOK) {
-                Ok(word) => {
-                    self.heed(word);
-                    while let Ok(word) = words.try_recv() {
-                        self.heed(word);
-                    }
+            loop {
+                match words.try_recv() {
+                    Ok(word) => self.heed(word),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
             }
             while self.plays.is_some()
                 && let Ok(block) = self.to.pop()
@@ -144,6 +142,9 @@ impl Giver {
                 self.give(block);
             }
             self.look();
+            // Windows wakes a thread that waits for a word with a limit only every 15 ms, and
+            // one that sleeps in time.
+            thread::sleep(LOOK);
         }
     }
     /// Drops what cannot be back in time any more, and nothing else.
