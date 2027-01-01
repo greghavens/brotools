@@ -510,6 +510,9 @@ impl Heart {
             (self.line, self.cursors) = (None, BTreeMap::new());
             return Ok(());
         }
+        if self.view.beat != old.beat {
+            self.stop_clock()?;
+        }
         // Who has the same events goes on where it was.
         let before = std::mem::take(&mut self.cursors);
         self.aim();
@@ -721,6 +724,9 @@ impl Heart {
         };
         // The nearest frame counts.
         let now = (heard + 0.5).floor() as i64;
+        if self.line.as_ref().is_some_and(|old| !old.goes_on(&line)) {
+            self.stop_clock()?;
+        }
         self.beat_clock(&line, now)?;
         match &self.line {
             Some(old) if old.goes_on(&line) => self.line = Some(line),
@@ -739,7 +745,7 @@ impl Heart {
     }
     /// Whether a track has anything left to send or to end.
     pub fn is_through(&self) -> bool {
-        self.next().is_none()
+        self.next().is_none() && self.pulse.is_none()
     }
 
     /// Something was played on a keyboard. None says that the keyboard is gone.
