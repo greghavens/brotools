@@ -1120,6 +1120,7 @@ fn curved_fade_presets_are_complementary_and_survive_a_session() -> Result<()> {
             ..first
         };
         assert_eq!(first.level(25), quarter);
+        assert_eq!(last.level(25), 1. - quarter);
         for frame in 0..=100 {
             let x = first.level(frame);
             assert!((0.0..=1.0).contains(&x));
