@@ -87,10 +87,21 @@ impl Insert {
         let own = self.foreign.iter().flat_map(|_| self.moves.keys());
         own.filter_map(|id| id.parse().ok()).collect()
     }
+    pub(crate) fn rest_suspended(&mut self) {
+        for id in std::mem::take(&mut self.suspended) {
+            if let Some(points) = self.moves.get_mut(&id) {
+                // Empty paths keep the control enabled for automation.
+                *points = Default::default();
+            }
+        }
+    }
     /// Sets what moves to where it is at this frame. The points stay.
     pub fn settle(&mut self, frame: u64) {
         if let Some(own) = &mut self.foreign {
             for (id, points) in self.moves.iter().filter(|m| !m.1.is_empty()) {
+                if self.suspended.contains(id) {
+                    continue;
+                }
                 let spot = Curve::new(points, frame).sample();
                 if id == BYPASS {
                     self.bypass = spot > 0.5;
@@ -107,6 +118,9 @@ impl Insert {
         };
         let moves = std::mem::take(&mut self.moves);
         for (id, points) in moves.iter().filter(|m| !m.1.is_empty()) {
+            if self.suspended.contains(id) {
+                continue;
+            }
             let spot = Curve::new(points, frame).sample();
             if id == BYPASS {
                 self.bypass = spot > 0.5;
@@ -185,7 +199,12 @@ impl Track {
     pub fn insert_heard<'a>(&self, insert: &'a Insert) -> Cow<'a, Insert> {
         match self.is_automation_off() {
             true => insert.still(),
-            false => Cow::Borrowed(insert),
+            false if insert.suspended.is_empty() => Cow::Borrowed(insert),
+            false => {
+                let mut own = insert.clone();
+                own.rest_suspended();
+                Cow::Owned(own)
+            }
         }
     }
     /// The same, standing where it is at this frame.
