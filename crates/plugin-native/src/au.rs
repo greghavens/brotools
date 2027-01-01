@@ -331,17 +331,23 @@ impl Unit for Audio {
         self.omitted
     }
     fn set(&mut self, id: u32, value: f64) {
-        self.ride(id, 0, value);
-    }
-    fn ride(&mut self, id: u32, at: usize, value: f64) {
         let core = self.core();
         for (id, value) in accepted(&self.knobs, &[(id, value)]) {
-            if let Err(e) = core.unit.set(id, value as f32, at as u32) {
+            if let Err(e) = core.unit.set(id, value as f32, 0) {
                 eprintln!("brotools-plugin-helper: {e}");
                 continue;
             }
             let knob = self.knobs.iter_mut().find(|k| k.id == id);
             knob.into_iter().for_each(|k| k.now = value);
+        }
+    }
+    fn ride(&mut self, knob: usize, at: usize, value: f64) {
+        let Some(knob) = self.knobs.get_mut(knob) else {
+            return;
+        };
+        let unit = self.core.as_ref().map(|c| &c.unit);
+        if unit.is_some_and(|u| u.set(knob.id, value as f32, at as u32).is_ok()) {
+            knob.now = value;
         }
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
@@ -392,8 +398,8 @@ impl Unit for Audio {
         self.saved = None;
         Some(saved)
     }
-    fn news(&mut self) -> Vec<News> {
-        std::mem::take(&mut self.news)
+    fn news(&mut self, to: &mut Vec<News>) {
+        to.append(&mut self.news);
     }
 }
 impl Drop for Audio {
