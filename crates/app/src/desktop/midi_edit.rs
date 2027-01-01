@@ -104,9 +104,8 @@ pub(super) fn key_command(i: &egui::InputState, any: bool) -> Option<Do> {
         }
     }
     let down = |key| i.key_pressed(key);
-    // Only a Mac tells Control and Command apart.
-    let start = m.ctrl && !m.command;
-    if m.command && !m.alt && !m.shift {
+    let start = start::is_held(m);
+    if m.command && !m.alt && !m.shift && !start {
         for (key, act, needs) in [
             (Key::C, Do::Copy, true),
             (Key::X, Do::Cut, true),
@@ -143,13 +142,13 @@ pub(super) fn key_command(i: &egui::InputState, any: bool) -> Option<Do> {
         (_, true) => false,
         _ => return None,
     };
-    match (m.alt, m.command) {
-        (true, false) => Some(Do::Trim {
+    match (m.alt ^ start, m.command, m.alt && start) {
+        (true, false, _) => Some(Do::Trim {
             end: !start,
             later,
             large: m.shift,
         }),
-        (false, false) => Some(Do::Step(later, m.shift)),
+        (_, false, false) => Some(Do::Step(later, m.shift)),
         _ => None,
     }
 }
