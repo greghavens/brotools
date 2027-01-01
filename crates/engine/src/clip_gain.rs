@@ -513,20 +513,57 @@ impl Session {
         clips: &Clips,
         reserved: &Reserved,
     ) -> Result<Vec<PathBuf>> {
+        self.print_clips(project, pool, clips, reserved, false)
+    }
+
+    /// Print active effects before gain. Retain the prefix so clip gain lines,
+    /// fades and sync points still refer to the same source positions.
+    pub fn render_clip_effects(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        clips: &Clips,
+        reserved: &Reserved,
+    ) -> Result<Vec<PathBuf>> {
+        self.print_clips(project, pool, clips, reserved, true)
+    }
+
+    fn print_clips(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        clips: &Clips,
+        reserved: &Reserved,
+        effects: bool,
+    ) -> Result<Vec<PathBuf>> {
         let whole = self.whole_clips(clips)?;
         let root = parent(project).canonicalize()?;
         let mut files = Vec::new();
         let done = self.staged(|doc| {
             for (t, c) in whole {
                 let clip = doc.clip((t, c))?.clone();
-                if !clip.has_gain() || clip.props.bypassed.is_some() {
-                    continue;
+                if effects {
+                    if clip.props.effects.as_ref().is_none_or(|fx| fx.bypass) {
+                        continue;
+                    }
+                } else {
+                    if !clip.has_gain() || clip.props.bypassed.is_some() {
+                        continue;
+                    }
+                    if clip.props.effects.is_some() {
+                        return Err(
+                            "render or clear Clip Effects before rendering clip gain".into()
+                        );
+                    }
                 }
                 clip.editable()?;
                 // As much of the recording as the fades count from.
                 let (mut from, mut to) = (clip.offset, clip.offset + clip.frames);
                 if let Some(f) = clip.fades {
                     (from, to) = (from.min(f.first), to.max(f.end));
+                }
+                if effects {
+                    from = 0;
                 }
                 let mut lone = Track::blank(&doc.tracks[t].name);
                 lone.clips = vec![Clip {
@@ -535,8 +572,15 @@ impl Session {
                     frames: to - from,
                     muted: false,
                     fades: None,
+                    gain: if effects { 1. } else { clip.gain },
                     props: Box::new(ClipProps {
-                        line: clip.props.line.clone(),
+                        effects: clip.props.effects.clone(),
+                        warp: clip.props.warp.clone(),
+                        line: if effects {
+                            Default::default()
+                        } else {
+                            clip.props.line.clone()
+                        },
                         channel: clip.props.channel,
                         ..Default::default()
                     }),
@@ -548,6 +592,10 @@ impl Session {
                 let clip = &mut doc.tracks[t].clips[c];
                 clip.media = portable_path(&file, &root);
                 (clip.sha256, clip.right) = (Some(sha256), None);
+                if effects {
+                    (clip.props.effects, clip.props.channel, clip.props.warp) = Default::default();
+                    continue;
+                }
                 clip.offset -= from;
                 clip.gain = 1.;
                 if let Some(f) = &mut clip.fades {
