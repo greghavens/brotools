@@ -7,7 +7,7 @@ import shutil
 import struct
 import tempfile
 import xml.etree.ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 MAX_TRACKS = 512
 MAX_TOTAL = 64 << 30
@@ -45,6 +45,11 @@ def audio(stream, size):
 def unique(name, names):
     require(name.strip() and not any(ord(c) < 32 for c in name), "invalid track name")
     require(name.casefold() not in names, "duplicate track name")
+    require(not any(x in name for x in r'<>:"/\|?*') and len(name.encode()) <= 200,
+            "track needs a portable file name")
+    require(name.split(".")[0].upper() not in {"CON", "PRN", "AUX", "NUL"} and
+            not (name.split(".")[0][:3].upper() in {"COM", "LPT"} and
+                 name.split(".")[0][3:].isdigit()), "reserved track name")
     names.add(name.casefold())
 
 
@@ -154,8 +159,6 @@ def unpack(src, dest):
                 require(not len(link) and entry in entries, "expected unique embedded WAVs")
                 entries.remove(entry)
                 name = t["name"]
-                require(not any(x in name for x in r'<>:"/\|?*') and len(name.encode()) <= 200,
-                        "track needs a portable file name")
                 path = Path(work) / (name + ".wav")
                 require(not getattr(os.path, "isreserved", lambda _: False)(path.name),
                         "reserved file name")
@@ -203,5 +206,5 @@ if __name__ == "__main__":
         else:
             for file in unpack(args.project, args.folder):
                 print(file)
-    except (OSError, ValueError, KeyError, ET.ParseError, struct.error) as error:
+    except (OSError, ValueError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
