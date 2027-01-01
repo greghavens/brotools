@@ -6,7 +6,7 @@
 use super::{
     frame::Frame,
     lv2c::{Feature, leaked, number_of, options},
-    pane::{Opened, Size, View},
+    pane::{Opened, Said, Size, Talk, View},
 };
 use brotools_hosting::{
     Result,
@@ -14,9 +14,8 @@ use brotools_hosting::{
     lv2::{Face, OPTIONS, UI, URID_MAP, URID_UNMAP},
     wire::{HandMove, Show},
 };
-use rtrb::Producer;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     ffi::{CStr, CString, c_char, c_void},
     path::PathBuf,
     ptr::{NonNull, null, null_mut},
@@ -62,21 +61,18 @@ struct Touch {
 }
 /// The values of all ports as the audio has them, by their bits.
 pub type Values = Arc<[AtomicU32]>;
-/// What the audio is told: a port in place of the number of a control.
-pub type Hands = Producer<HandMove>;
 
 /// What the plug-in comes back to. It stays where it is while the window is there.
 struct Ours {
-    hands: RefCell<Hands>,
+    talk: Talk,
     wanted: Cell<Option<Size>>,
     /// What was last said to the window of each port, or by it.
     known: Vec<Cell<Option<u32>>>,
 }
 impl Ours {
+    /// With a port in place of the number of a control.
     fn push(&self, hand: HandMove) {
-        if let Ok(mut hands) = self.hands.try_borrow_mut() {
-            let _ = hands.push(hand);
-        }
+        self.talk.say(Said::Hand(hand));
     }
 }
 // SAFETY: the window calls it with what came with it, and a number where it says so.
@@ -121,7 +117,7 @@ pub struct Window {
     rate: u32,
     scale: f32,
     values: Values,
-    hands: Option<Hands>,
+    talk: Talk,
     open: Option<Open>,
     gone: bool,
 }
@@ -140,7 +136,7 @@ impl Window {
         (plugin, bundle): (String, PathBuf),
         rate: u32,
         values: Values,
-        hands: Hands,
+        talk: Talk,
     ) -> Self {
         Self {
             face,
@@ -149,7 +145,7 @@ impl Window {
             rate,
             scale: 1.,
             values,
-            hands: Some(hands),
+            talk,
             open: None,
             gone: false,
         }
@@ -228,11 +224,14 @@ impl View for Window {
             floats: false,
         })
     }
+    fn scale(&mut self, by: f32) {
+        // It is only told that as it is made.
+        self.scale = by;
+    }
     fn attach(&mut self, frame: &Frame) -> Result<()> {
         let found = self.find()?;
-        let hands = self.hands.take().ok_or("it was open before")?;
         let ours = Box::new(Ours {
-            hands: RefCell::new(hands),
+            talk: self.talk.clone(),
             wanted: Cell::new(None),
             known: self.values.iter().map(|_| Cell::new(None)).collect(),
         });
@@ -317,8 +316,10 @@ impl View for Window {
         self.tell();
         Ok(())
     }
-    fn fit(&mut self, size: Size) -> Size {
-        if let Some(open) = &self.open
+    fn fit(&mut self, size: Size, asked: bool) -> Size {
+        // What it has asked for it has done already.
+        if !asked
+            && let Some(open) = &self.open
             && let Some(resize) = open.resize
         {
             // SAFETY: it has said that it takes that.
