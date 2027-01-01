@@ -88,7 +88,7 @@ fn audio_at_another_rate_is_converted() -> Result<()> {
     assert_eq!((&*track.name, track.clips[0].frames), ("Fiddle", 48_000));
     let copy = home.join(&track.clips[0].media);
     assert_eq!(copy, home.join("Audio Files").join("Fiddle.wav"));
-    let (spec, frames) = inspect_wav(&copy)?;
+    let (spec, frames) = brotools_engine::inspect_wav(&copy)?;
     assert_eq!(
         (spec.sample_rate, spec.bits_per_sample, frames),
         (48_000, 24, 48_000)

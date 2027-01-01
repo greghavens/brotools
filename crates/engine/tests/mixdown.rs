@@ -94,6 +94,7 @@ fn options(dir: &Path, name: &str, sources: Vec<MixSource>) -> Mixdown {
         folder: dir.join("out"),
         format: Format::Interleaved,
         depth: Depth::Float,
+        flac: false,
         stems: false,
         rate: None,
     }
@@ -144,6 +145,14 @@ fn files_hold_what_the_master_and_the_outputs_play() -> Result<()> {
             "{name}"
         );
     }
+    let side = dir.path().join("out/Single.L.wav");
+    std::fs::write(&side, b"reserved side")?;
+    bounce(
+        &doc,
+        &path,
+        &options(dir.path(), "Single", vec![MixSource::Master]),
+    )?;
+    assert_eq!(std::fs::read(side)?, b"reserved side");
     let names = doc.mix_sources().into_iter().map(|s| s.1);
     assert_eq!(
         names.collect::<Vec<_>>(),
@@ -198,6 +207,7 @@ fn master_faders_set_the_level_of_their_paths_ahead_of_their_plug_ins() -> Resul
     near(&frames(&file[0])[..4_800], &expected);
     let (reserved, watch) = (Reserved::default(), Watch::default());
     let own = brotools_engine::Bounce {
+        flac: false,
         tracks: [3].into(),
         range: Some(0..4_800),
         volume: true,

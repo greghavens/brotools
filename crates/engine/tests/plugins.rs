@@ -2309,6 +2309,7 @@ fn a_plug_in_that_is_missing_here_keeps_all_it_had() -> Result<()> {
     let path = path.with_extension("brotools");
     let mut doc = plain.clone();
     let foreign = Foreign {
+        instrument: false,
         format: "clap".into(),
         id: "org.nobody.echo".into(),
         name: "Echo".into(),

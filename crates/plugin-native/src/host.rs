@@ -22,6 +22,7 @@ use clack_extensions::{
     gui::{GuiSize, HostGui, HostGuiImpl, PluginGui},
     latency::{HostLatency, HostLatencyImpl, PluginLatency},
     log::{HostLog, HostLogImpl, LogSeverity},
+    note_ports::{NoteDialect, NotePortInfoBuffer, PluginNotePorts},
     params::{
         HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags,
         ParamInfoBuffer, ParamInfoFlags, ParamRescanFlags, PluginParams,
@@ -264,11 +265,18 @@ pub(super) struct Ports {
     /// The first that is beside the way of the track, and what it is called.
     pub key: Option<(usize, String)>,
 }
+/// How one takes notes. CLAP has a way of its own beside MIDI.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Hears {
+    pub clap: bool,
+    pub midi: bool,
+}
 /// A plug-in that is ready to play.
 pub(super) struct Ready {
     pub audio: Stopped,
     pub latency: u32,
     pub ports: [Ports; 2],
+    pub hears: Hears,
     pub table: Arc<Table>,
 }
 /// What a key input is called, which is never nothing.
@@ -624,7 +632,8 @@ impl One {
     /// Starts it, and reads all that may only change while it is stopped.
     fn ready(&mut self) -> Result<Ready> {
         self.wishes.restart.store(false, Relaxed);
-        let ports = [self.ports(true)?, self.ports(false)?];
+        let hears = self.hears();
+        let ports = [self.ports(true, hears)?, self.ports(false, hears)?];
         let block = BLOCK as u32;
         let how = PluginAudioConfiguration {
             sample_rate: f64::from(self.rate),
@@ -646,18 +655,39 @@ impl One {
             audio,
             latency,
             ports,
+            hears,
             table: self.maker.keep(Table::new(knobs, omitted, stamp)),
+        })
+    }
+    /// How its first input for notes takes them.
+    fn hears(&mut self) -> Hears {
+        let plugin = self.instance.plugin_handle();
+        let all = plugin.get_extension::<PluginNotePorts>();
+        let mut room = NotePortInfoBuffer::new();
+        let all = all.filter(|a| a.count(&plugin, true) > 0);
+        let port = all.and_then(|a| a.get(&plugin, 0, true, &mut room));
+        port.map_or(Hears::default(), |port| {
+            let has = |own| port.supported_dialects.supports(own);
+            let midi = has(NoteDialect::Midi) || has(NoteDialect::MidiMpe);
+            let clap = has(NoteDialect::Clap);
+            // What it likes best.
+            let other = midi && port.preferred_dialect != Some(NoteDialect::Clap);
+            Hears {
+                clap: clap && !other,
+                midi,
+            }
         })
     }
     /// Its ports, one of which is the main one. Which that is has to be clear, or the
     /// track would go through a side chain.
-    fn ports(&mut self, input: bool) -> Result<Ports> {
+    fn ports(&mut self, input: bool, hears: Hears) -> Result<Ports> {
         let plugin = self.instance.plugin_handle();
         let way = if input { "input" } else { "output" };
         let all = plugin.get_extension::<PluginAudioPorts>();
         let all = all.ok_or("it processes no audio")?;
         let count = all.count(&plugin, input);
-        if count == 0 || count > PORTS {
+        let plays = hears != Hears::default();
+        if count == 0 && !(plays && input) || count > PORTS {
             return Err(format!("it has {count} audio {way}s").into());
         }
         let mut ports = Ports::default();
@@ -679,6 +709,14 @@ impl One {
             ([one], _) => *one,
             // There is no other.
             ([], 1) => 0,
+            // One that sounds its notes needs no sound, and the first of its outputs is heard.
+            ([], _) if plays => {
+                if input {
+                    ports.main = usize::MAX;
+                    return Ok(ports);
+                }
+                0
+            }
             (all, _) => {
                 let many = all.len();
                 return Err(format!("{many} of its {count} audio {way}s are the main one").into());

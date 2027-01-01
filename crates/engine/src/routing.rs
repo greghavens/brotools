@@ -5,7 +5,7 @@ use super::{
     delays::{Lag, Timing, Waits, later, wait},
     keys,
     pan::place,
-    plugins::{self, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
+    plugins::{self, Both, Controls, Cues, MAX_TAIL, Pad, Plan, Rack},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1324,7 +1324,7 @@ impl Graph {
         }
     }
     /// Notes of each strip and the beats of the session.
-    pub fn attach(&mut self, notes: &[Cues], beats: &Cues) {
+    pub fn attach(&mut self, notes: &[Both], beats: &Cues) {
         for (rack, notes) in self.racks.iter_mut().zip(notes) {
             rack.attach(notes, beats);
         }
@@ -1382,8 +1382,8 @@ impl Graph {
         std::mem::swap(&mut own.played, &mut its.played);
     }
     /// Something is played by hand on this strip.
-    pub fn cue(&mut self, strip: usize, act: plugins::Act) {
-        self.racks[strip].cue(act);
+    pub fn cue(&mut self, strip: usize, others: bool, act: plugins::Act) {
+        self.racks[strip].cue(others, act);
     }
     pub fn hush(&mut self, strip: usize) {
         self.racks[strip].hush();

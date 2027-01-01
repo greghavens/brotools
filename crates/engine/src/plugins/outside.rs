@@ -1,6 +1,6 @@
 //! Plug-ins that run elsewhere, as in a process of their own. The engine only
 //! knows how late they are and hands them audio.
-use super::{Foreign, Frame, Now, PLAIN, Process, Spec};
+use super::{Act, Foreign, Frame, Now, PLAIN, Process, Spec};
 use crate::{MediaPool, Result, Session, Watch};
 use std::{borrow::Cow, fmt, sync::Arc};
 
@@ -17,6 +17,10 @@ pub trait Outside: Send {
     /// Has this one of them go to this place between its least and its most value, from the
     /// next sample on, and stay there until it is told another.
     fn ride(&mut self, _n: usize, _spot: f32) {}
+    /// Something of the notes of its track happens at the next sample.
+    fn cue(&mut self, _: Act) {}
+    /// Every note ends there, and what its controllers have moved goes back.
+    fn hush(&mut self) {}
     /// Where the samples of the next `run` lie in the session, one after the other in the
     /// same tempo. Nothing if they come from nowhere in it.
     fn tell(&mut self, _: Option<&Now>) {}
@@ -54,6 +58,9 @@ pub trait Outside: Send {
 }
 /// Prepares them, on any thread but that of the audio.
 pub trait Host: Send + Sync {
+    fn accepts_notes(&self) -> bool {
+        false
+    }
     /// Frames of delay. It never changes, so another one takes another host.
     fn latency(&self) -> usize;
     fn start(&self, rate: u32) -> Box<dyn Outside>;
@@ -251,6 +258,12 @@ impl Process for Far {
     }
     fn tell(&mut self, now: Option<&Now>) {
         self.own.tell(now);
+    }
+    fn cue(&mut self, act: Act) {
+        self.own.cue(act);
+    }
+    fn hush(&mut self) {
+        self.own.hush();
     }
     fn reset(&mut self) {
         self.own.reset();

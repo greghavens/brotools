@@ -509,6 +509,13 @@ impl Surfaces {
         let desk = |d: &&Desk| d.way == Way::Midi && d.pairs.iter().any(|p| p.input == input);
         self.desks.iter().find(desk).map(|d| &*d.profile)
     }
+    /// The MIDI outputs that surfaces have, each with what has it.
+    pub fn outputs(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        let desks = self.desks.iter().filter(|d| d.way == Way::Midi);
+        let all = desks.flat_map(|d| d.pairs.iter().map(|p| (&p.output, &d.profile)));
+        let all = all.filter(|(name, _)| !name.is_empty());
+        all.map(|(name, user)| (name.clone(), user.clone()))
+    }
     /// Reconnects what was set up before.
     pub fn load(&mut self, ctx: &egui::Context) {
         let Ok(bytes) = settings("surfaces.json").and_then(|f| Ok(std::fs::read(f)?)) else {
@@ -1021,7 +1028,7 @@ impl Studio {
                 return;
             }
             Button::Marker => return self.drop_marker(),
-            Button::MemoryLocations => return self.open_locations(),
+            Button::MemoryLocations => return self.turn_memory(),
             Button::ShowMix => return self.view = mix::View::Mix,
             Button::ShowEdit => return self.view = mix::View::Edit,
             Button::ShowTransport => {

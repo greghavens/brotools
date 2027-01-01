@@ -10,15 +10,23 @@ use std::{
 type Reader = hound::WavReader<BufReader<Box<dyn Read>>>;
 
 pub fn open(path: &Path) -> Result<Reader> {
-    stream(File::open(path)?)
+    opened(File::open(path)?, Some(path))
 }
 
 /// Give Hound a compact view of fmt and data on the original open handle.
 /// Its unknown-chunk skip does not consume the padding byte after odd lengths.
 /// Only the header is synthesized. Audio is streamed unchanged.
-pub(super) fn stream(mut f: impl Read + Seek + 'static) -> Result<Reader> {
+pub(super) fn stream(f: impl Read + Seek + 'static) -> Result<Reader> {
+    opened(f, None)
+}
+fn opened(mut f: impl Read + Seek + 'static, path: Option<&Path>) -> Result<Reader> {
     if aiff(&mut f)? {
         let audio = super::aiff::stream(f)?;
+        return Ok(hound::WavReader::new(BufReader::new(audio))?);
+    }
+    if !riff(&mut f)? {
+        let audio =
+            super::packed::stream(f, path)?.ok_or("this is no WAV, AIFF, FLAC or MP3 file")?;
         return Ok(hound::WavReader::new(BufReader::new(audio))?);
     }
     let mut chunks = Chunks::new(&mut f)?;
@@ -74,7 +82,7 @@ pub(super) struct Layout {
 }
 /// None for whatever has to be read from its beginning on.
 pub(super) fn layout(mut f: impl Read + Seek + 'static) -> Result<Option<Layout>> {
-    if aiff(&mut f)? {
+    if aiff(&mut f)? || !riff(&mut f)? {
         return Ok(None);
     }
     let mut chunks = Chunks::new(&mut f)?;
@@ -115,6 +123,15 @@ fn aiff(file: &mut (impl Read + Seek)) -> Result<bool> {
     file.take(12).read_to_end(&mut head)?;
     file.seek(SeekFrom::Start(0))?;
     Ok(head.try_into().is_ok_and(|h| super::aiff::begins(&h)))
+}
+
+/// Whether it begins as a WAV does. One that is too short is left to its reader.
+fn riff(file: &mut (impl Read + Seek)) -> Result<bool> {
+    let mut head = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.take(4).read_to_end(&mut head)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(head.len() < 4 || head == b"RIFF")
 }
 
 /// Whether a file is an AIFF, whatever it is called.
@@ -510,6 +527,7 @@ pub fn inspect(path: &Path) -> Result<(hound::WavSpec, u64)> {
 /// The lowest and highest sample in each of so many parts of a file, over all of its
 /// channels. A reader that is no longer wanted can `stop` it.
 pub fn outline(path: &Path, parts: usize, stop: impl Fn() -> bool) -> Result<Vec<[f32; 2]>> {
+    super::packed::learn(path, &stop)?;
     let mut reader = open(path)?;
     let spec = reader.spec();
     let (frames, channels) = (u64::from(reader.duration()), u64::from(spec.channels));

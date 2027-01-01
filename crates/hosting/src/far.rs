@@ -4,10 +4,11 @@ use super::{
     Frame,
     drive::Drive,
     keep::{Status, seconds},
+    notes::Player,
     told::Tale,
     wire::{BLOCK, Block},
 };
-use brotools_engine::plugins::{Now, Outside};
+use brotools_engine::plugins::{Act, Now, Outside};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
@@ -69,6 +70,7 @@ pub struct Far {
     rate: u32,
     rests: bool,
     drive: Drive,
+    notes: Player,
     /// Which request for the places of all controls it has heard last.
     helper: u64,
     /// The sound for its key input goes along.
@@ -111,6 +113,7 @@ impl Far {
             rate,
             rests: false,
             drive: Drive::default(),
+            notes: Player::default(),
             helper: 0,
             keyed: false,
             old: false,
@@ -129,6 +132,7 @@ impl Far {
         // Whatever was on its way may be lost.
         self.drive.end(&mut self.fill.rides, false);
         self.drive.forget();
+        self.notes.reset(&mut self.fill.notes, self.first);
         (self.at, self.heard) = (0, None);
         (self.apart, self.fade) = ([0.; 2], 0.);
     }
@@ -138,9 +142,13 @@ impl Far {
         let helper = self.status.helper.load(Relaxed);
         if std::mem::replace(&mut self.helper, helper) != helper {
             self.drive.forget();
+            self.notes.again();
         }
         for _ in 0..ROOM {
             let Ok(back) = self.from.pop() else { break };
+            if back.block.turn == self.fill.turn {
+                self.notes.heard(back.from);
+            }
             self.back[(back.block.number % ROOM as u64) as usize] = back;
         }
         let was = self.heard.is_some();
@@ -184,7 +192,8 @@ impl Outside for Far {
                 self.fill.key = self.keyed.then_some([[0.; 2]; BLOCK]);
                 self.turn_over();
                 self.drive.begin(&mut self.fill.rides);
-                let through = self.drive.is_through();
+                self.notes.begin(&mut self.fill.notes, self.fill.number);
+                let through = self.drive.is_through() && self.notes.is_through();
                 self.fill.told = if through { self.helper } else { 0 };
             }
             self.tale.step(self.at, &mut self.fill.places);
@@ -209,6 +218,7 @@ impl Outside for Far {
                 // Without room it counts as late when its time comes.
                 let taken = self.to.push(self.fill).is_ok();
                 self.drive.end(&mut self.fill.rides, taken);
+                self.notes.end(&mut self.fill.notes, taken);
                 self.fill.number += 1;
             }
         }
@@ -218,6 +228,12 @@ impl Outside for Far {
     }
     fn ride(&mut self, n: usize, spot: f32) {
         self.drive.ride(&mut self.fill.rides, n, self.at, spot);
+    }
+    fn cue(&mut self, act: Act) {
+        self.notes.cue(act, self.at, &mut self.fill.notes);
+    }
+    fn hush(&mut self) {
+        self.notes.hush(self.at, &mut self.fill.notes);
     }
     fn tell(&mut self, now: Option<&Now>) {
         self.tale.tell(now, self.at, &mut self.fill.places);

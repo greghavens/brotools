@@ -376,6 +376,7 @@ impl Session {
                 key.clone_from(name);
             }
         }
+        self.carry_names(&keys);
         for (i, name) in names {
             self.tracks[i].name = name;
         }

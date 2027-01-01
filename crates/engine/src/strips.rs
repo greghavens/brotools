@@ -511,7 +511,9 @@ impl Strips {
         };
         for hand in self.hands.iter_mut().filter(|h| h.track == track) {
             let before = hand.work;
-            hand.play(port, bytes, now, scales, |act| graph.cue(track, act));
+            hand.play(port, bytes, now, scales, |others, act| {
+                graph.cue(track, others, act)
+            });
             work += hand.work - before;
         }
         work
@@ -525,7 +527,7 @@ impl Strips {
         };
         for hand in self.hands.iter_mut().filter(|h| h.track == track) {
             let before = hand.work;
-            hand.leave(port, |act| graph.cue(track, act));
+            hand.leave(port, |others, act| graph.cue(track, others, act));
             work += hand.work - before;
         }
         work

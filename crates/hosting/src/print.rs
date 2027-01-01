@@ -5,6 +5,7 @@ use super::{
     drive::Drive,
     far::heed,
     keep::{Ear, Line, Ready, seconds, start},
+    notes::Player,
     plugs::Finder,
     settings::{Base, lock},
     told::Tale,
@@ -12,7 +13,7 @@ use super::{
 };
 use brotools_engine::{
     Watch,
-    plugins::{Absent, Foreign, Host, Hosted, Now, Outside, Place},
+    plugins::{Absent, Act, Foreign, Host, Hosted, Now, Outside, Place},
 };
 use std::{
     sync::{
@@ -144,6 +145,7 @@ impl Print {
                 ..Block::default()
             },
             drive: Drive::default(),
+            notes: Player::default(),
             at: 0,
             tale: Tale::default(),
             made: [[0.; 2]; BLOCK],
@@ -212,6 +214,7 @@ struct Near {
     /// The sound for its key input goes along.
     keyed: bool,
     drive: Drive,
+    notes: Player,
     at: usize,
     tale: Tale,
     /// What came back for the block before.
@@ -268,6 +271,7 @@ impl Outside for Near {
             if self.at == 0 {
                 self.fill.key = self.keyed.then_some([[0.; 2]; BLOCK]);
                 self.drive.begin(&mut self.fill.rides);
+                self.notes.begin(&mut self.fill.notes, self.fill.number);
             }
             self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;
@@ -287,6 +291,7 @@ impl Outside for Near {
             }
             self.fill.number += 1;
             self.drive.end(&mut self.fill.rides, true);
+            self.notes.end(&mut self.fill.notes, true);
         }
     }
     fn drive(&mut self, ids: &[u32]) {
@@ -294,6 +299,12 @@ impl Outside for Near {
     }
     fn ride(&mut self, n: usize, spot: f32) {
         self.drive.ride(&mut self.fill.rides, n, self.at, spot);
+    }
+    fn cue(&mut self, act: Act) {
+        self.notes.cue(act, self.at, &mut self.fill.notes);
+    }
+    fn hush(&mut self) {
+        self.notes.hush(self.at, &mut self.fill.notes);
     }
     fn tell(&mut self, now: Option<&Now>) {
         self.tale.tell(now, self.at, &mut self.fill.places);
@@ -303,6 +314,7 @@ impl Outside for Near {
         self.fill.number += 1;
         self.drive.end(&mut self.fill.rides, false);
         self.drive.forget();
+        self.notes.reset(&mut self.fill.notes, self.fill.number);
         (self.at, self.made) = (0, [[0.; 2]; BLOCK]);
     }
     fn failed(&self) -> Option<String> {

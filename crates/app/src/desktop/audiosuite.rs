@@ -166,7 +166,7 @@ pub(super) fn choose(ui: &mut egui::Ui) -> Option<Choice> {
             }
         });
     }
-    let other = hosts::menu(ui).map(|i| Choice::Other(Box::new(i)));
+    let other = hosts::menu(ui, false).map(|i| Choice::Other(Box::new(i)));
     other.or(chosen)
 }
 

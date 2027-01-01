@@ -846,18 +846,23 @@ impl Piece {
     }
 }
 
-/// The files that a bounce under this name may write: all of it, or its sides. None of
-/// them is there yet.
-pub(super) fn claim(folder: &Path, name: &str, reserved: &Reserved) -> Result<[PathBuf; 3]> {
-    let paths = [".wav", ".L.wav", ".R.wav"].map(|end| folder.join(format!("{name}{end}")));
-    if let Some(path) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
+pub(super) fn ending(flac: bool) -> &'static str {
+    if flac { "flac" } else { "wav" }
+}
+pub(super) fn paths(folder: &Path, name: &str, ending: &str) -> [PathBuf; 3] {
+    ["", ".L", ".R"].map(|side| folder.join(format!("{name}{side}.{ending}")))
+}
+pub(super) fn claim(path: &Path, reserved: &Reserved) -> Result<()> {
+    if path.file_name().is_some_and(|n| n.len() > 255) {
+        return Err(LONG.into());
+    }
+    if path.symlink_metadata().is_ok() {
         return Err(format!("{} already exists", path.display()).into());
     }
-    let needed = |p: &&PathBuf| reserved.contains(&editor::whole(p));
-    if let Some(path) = paths.iter().find(needed) {
+    if reserved.contains(&editor::whole(path)) {
         return Err(format!("{} is still needed by this session", path.display()).into());
     }
-    Ok(paths)
+    Ok(())
 }
 /// A name that a user chose for files.
 pub fn base(name: &str) -> Result<&str> {

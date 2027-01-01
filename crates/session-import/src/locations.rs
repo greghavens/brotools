@@ -68,6 +68,7 @@ pub(super) fn parse(text: &str) -> (Vec<Location>, Vec<String>) {
                 name: name.into(),
                 end: None,
                 comments: get("COMMENTS").unwrap_or_default().into(),
+                general: Default::default(),
             })
         };
         if let Some(loc) = row()

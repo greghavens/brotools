@@ -326,6 +326,7 @@ impl Session {
                 }
             }
         }
+        self.carry_names(&keys);
         for (i, name) in new {
             self.tracks[i].name = name;
         }

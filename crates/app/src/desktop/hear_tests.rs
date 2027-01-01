@@ -2853,6 +2853,7 @@ fn a_location_keeps_a_pause() -> Result<()> {
         name: "Verse".into(),
         start: 20_000,
         end: Some(30_000),
+        general: Default::default(),
     };
     room.studio.recall(&place);
     assert!(room.studio.aside && room.studio.cursor == 20_000);

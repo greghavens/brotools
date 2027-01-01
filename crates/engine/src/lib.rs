@@ -66,10 +66,14 @@ pub use note_clips::{HeardClip, NoteClip, NotePass, NoteRange};
 pub use notes::{Controller, NoteChange, NoteWrite, Past, Release};
 mod naming;
 mod outputs;
+mod packed;
 pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 pub use outputs::{HardwareOutput, MOST_OUTPUTS};
+pub use packed::{FlacTake, Packing, glance, is_learned, learn, told};
 mod groove;
 mod pan;
+mod places;
+pub use places::{Configuration, Enabled, General, HEIGHTS, MOST_CONFIGURATIONS, Zoom};
 mod printing;
 pub use printing::{Device, Pace, Printing};
 mod performance;
@@ -90,6 +94,7 @@ mod render;
 mod resample;
 pub use render::{Cancelled, Depth, NewFile, Noted, Watch, base as file_base, discard};
 pub use resample::{Converted, Quality, Resampler, convert_file, frames_at};
+pub use speak::{MOST_OUTLETS, Outlet, Program, Spoken, What};
 mod routing;
 pub use routing::{Routing, Send};
 mod restore;
@@ -104,6 +109,7 @@ pub use silence::{Naming, Quiet, Silence, Strip};
 mod smooth;
 mod sound;
 pub use sound::Sound;
+mod speak;
 mod start;
 pub use start::Along;
 mod stems;
@@ -222,7 +228,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<Box<Video>>,
 }
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub number: u32,
@@ -232,6 +238,9 @@ pub struct Location {
     pub end: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    /// What it recalls beside its place.
+    #[serde(default, skip_serializing_if = "General::is_plain")]
+    pub general: Box<General>,
 }
 
 impl Location {
@@ -242,6 +251,8 @@ impl Location {
                 || !numbers.insert(loc.number)
                 || loc.name.trim().is_empty()
                 || loc.end.is_some_and(|end| end <= loc.start)
+                || !loc.general.valid()
+                || loc.general.timeless && (loc.start, loc.end) != (0, None)
             {
                 return Err(format!("invalid or duplicate memory location {}", loc.number).into());
             }
@@ -446,7 +457,11 @@ impl Session {
         if is("ptx") {
             return Err("This is not a Bro Tools project. Open it from the app.".into());
         }
-        let session: Self = serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
+        let session: Self =
+            match serde_json::from_reader(std::io::BufReader::new(File::open(path)?)) {
+                Ok(s) => s,
+                Err(err) => places::legacy(path)?.ok_or(err)?,
+            };
         if session.version != 1 {
             return Err("unsupported session version".into());
         }
@@ -541,6 +556,10 @@ impl Session {
         end: u64,
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
+        let long = |l: &&Location| !l.general.fits(self.sample_rate);
+        if let Some(l) = self.locations.iter().find(long) {
+            return Err(format!("memory location {} has too long a roll", l.number).into());
+        }
         self.check_number()?;
         self.timecode.validate()?;
         self.check_strips()?;
@@ -846,16 +865,32 @@ impl Session {
         scales: &[(u64, u16)],
         room: &mut usize,
         later: i64,
-    ) -> Result<(Vec<midi::Note>, plugins::Cues)> {
+    ) -> Result<(Vec<midi::Note>, plugins::Both)> {
         if !self.is_active(track) {
             return Ok(Default::default());
         }
         let inserts = &self.tracks[track].inserts;
         let notes = self.played_notes(track, score, scales, room)?;
-        if inserts.iter().any(plugins::Insert::plays) {
-            return Ok((vec![], plugins::cues(self, track, &notes, score, later)?));
-        }
-        Ok((notes, Default::default()))
+        let both = [false, true].map(|others| {
+            let mut own = inserts.iter().filter(|i| i.hears_all() == others);
+            let plays = own.clone().any(plugins::Insert::plays);
+            if own.next().is_none() || !others && !plays {
+                return Ok(Default::default());
+            }
+            match plugins::cues(self, track, &notes, score, later, others) {
+                // What an effect of others may go by does not keep the track from playing.
+                Err(_) if !plays => Ok(Default::default()),
+                cues => cues,
+            }
+        });
+        let [ours, others] = both;
+        let plays = inserts.iter().any(plugins::Insert::plays);
+        let notes = if plays || self.tracks[track].speaks_alone() {
+            vec![]
+        } else {
+            notes
+        };
+        Ok((notes, [ours?, others?]))
     }
     /// After edits that take something away. That can ask for more as well, but
     /// a session that was too much already may only get lighter.
@@ -867,6 +902,13 @@ impl Session {
     }
     /// After edits that can put more to work than fits. Opens no files.
     fn check_mix(&self) -> Result<()> {
+        if let Some(l) = self
+            .locations
+            .iter()
+            .find(|l| !l.general.fits(self.sample_rate))
+        {
+            return Err(format!("memory location {} has too long a roll", l.number).into());
+        }
         self.check_tracks()?;
         let heard = self.heard()?;
         heard.check_strips()?;
@@ -1392,6 +1434,10 @@ impl Player {
         if let Some(keys) = &mut self.keys {
             keys.player_mut().settle();
         }
+    }
+    /// The loop that it plays.
+    pub fn repeats(&self) -> Option<std::ops::Range<u64>> {
+        self.repeat.clone()
     }
     /// How often the loop has come round since the player was made.
     pub fn turns(&self) -> u64 {

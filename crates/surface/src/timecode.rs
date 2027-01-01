@@ -159,9 +159,20 @@ impl Input {
 pub struct Output(Said);
 impl Output {
     pub fn open(name: &str) -> Result<Self, String> {
-        say(name).map(Self)
+        say(name, false).map(Self)
+    }
+    /// One that gets notes, and then nothing but notes.
+    pub fn for_notes(name: &str) -> Result<Self, String> {
+        say(name, true).map(Self)
+    }
+    /// What the system calls it.
+    pub fn since(&self) -> Option<u64> {
+        self.0.since
+    }
+    pub fn port(&self) -> &(String, String) {
+        &self.0.port
     }
     pub fn send(&mut self, message: &[u8]) -> Result<(), String> {
-        self.0.send(message).map_err(|e| e.to_string())
+        self.0.send(message)
     }
 }

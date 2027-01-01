@@ -3,6 +3,7 @@
 use super::{
     Frame, Result,
     helper::News,
+    notes::Strike,
     table::{Stamp, Table},
     wire::{Ask, BLOCK, HandMove, Kind, Knob, Pane, Places, STATE, Saved, Show},
 };
@@ -17,6 +18,9 @@ pub type Door = Box<dyn FnMut(Ask) + Send>;
 
 /// A plug-in inside the helper.
 pub trait Unit: Send {
+    fn accepts_notes(&self) -> bool {
+        false
+    }
     fn latency(&self) -> u32 {
         0
     }
@@ -60,6 +64,12 @@ pub trait Unit: Send {
     }
     /// What the key input gets with the next `run`. Nothing is silence.
     fn hear(&mut self, _: Option<&[Frame; BLOCK]>) {}
+    /// A note or a controller, for the next `run`. They come in the order of their samples.
+    fn strike(&mut self, _: &Strike) {}
+    /// Whether it gets the pedal of this channel, and knows what that does.
+    fn knows_pedal(&self, _channel: u8) -> bool {
+        true
+    }
     /// Why it cannot go on, whether it plays or not. It is asked again and again.
     fn check(&self) -> Result<()> {
         Ok(())

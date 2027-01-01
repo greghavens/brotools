@@ -60,7 +60,12 @@ impl Session {
                 let name = &track.name;
                 return Err(format!("{what} on {name} would lie before the session").into());
             }
-            if samples && doc.locations.iter().any(|l| l.start < lost) {
+            if samples
+                && doc
+                    .locations
+                    .iter()
+                    .any(|l| l.start < lost && !l.general.timeless)
+            {
                 return Err("a memory location would lie before the session".into());
             }
             doc.take_frames(0..lost, &tracks, samples)

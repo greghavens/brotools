@@ -575,6 +575,7 @@ fn a_bounced_track_has_the_mutes_that_move() -> Result<()> {
             folder: b.dir.path().join("out"),
             format: Default::default(),
             depth: Depth::Float,
+            flac: false,
         };
         let path = b.dir.path().join("song.brotools");
         let mut pool = MediaPool::default();
@@ -617,6 +618,7 @@ fn a_bounced_track_has_the_moves_of_all_its_masters() -> Result<()> {
             folder: b.dir.path().join("out"),
             format: Default::default(),
             depth: Depth::Float,
+            flac: false,
         };
         let path = b.dir.path().join("song.brotools");
         let mut pool = MediaPool::default();

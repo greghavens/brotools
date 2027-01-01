@@ -169,6 +169,12 @@
 <p>A 44.1 kHz file plays at the right speed and pitch in a 48 kHz session, and so does any other. Choose it with <strong>File → Import → Audio</strong>, drop it on the window or drag it in from the Workspace. Bro Tools converts it into a copy in the <code>Audio Files</code> folder of the session and leaves your file as it is. Save the session first, so that it has such a folder.</p>
 <p><strong>Import → Audio</strong> lists the files with their rates and ticks <strong>Convert</strong> for those that need it. Take a tick away to leave that file out. <strong>Conversion Quality</strong> goes from <strong>Low</strong>, the fastest, to <strong>Tweak Head</strong>, the slowest. For files that you drag in, choose it under <strong>Setup → Preferences → Processing</strong>. <strong>Better</strong> is set already. It changes nothing you can hear up to 20 kHz, and whatever does not belong to the sound stays more than 120 dB below it. <strong>Low</strong> and <strong>Good</strong> take some of the highest treble away.</p>
 <p>The copy lasts as long as the original, to the sample. Its time stamp, markers and loops stay at their times, so <strong>Import → Audio at Original Time</strong> puts it where it was recorded. It has 24 bits, or 32-bit float if the original has or if a peak would not fit otherwise. What plays goes on while it converts, and you can cancel at any time.</p>
+<h2 id="flac-and-mp3">FLAC and MP3 files</h2>
+<p>FLAC and MP3 files come in the same ways: with <strong>File → Import → Audio</strong>, dropped on the window, or from the Workspace, which shows and plays them too. What they hold goes into a WAV file in the <code>Audio Files</code> folder, at the sample rate of the session, and your file stays as it is. Save the session first.</p>
+<ul>
+  <li><strong>FLAC</strong>, mono or stereo with up to 24 bits, comes in without any loss. With 32 bits it becomes 32-bit float. Bro Tools checks the audio against the checksum in the file and refuses one that is damaged.</li>
+  <li><strong>MP3</strong> comes in at any bit rate, constant or variable. If the program that made the file noted the silence it added at both ends, that is taken off again. Damaged passages may be silent. Import stops with an error if the file ends partway through a recognized MP3 frame.</li>
+</ul>
 <h2 id="clip-list">Clip List</h2>
 <p>The Clip List on the right names every recording in the session. Whole files are in bold, and those that cannot be found are dimmed and slanted. A clip stays in the list when you delete it from its track. Parts of one recording that share a name show which part they are.</p>
 <p>Click a name to go to its first clip. Hold <kbd>Shift</kbd> to select everything up to another name, or Ctrl to add and take away single ones (Command on a Mac). Alt-click a name to hear the clip by itself while playback is stopped, and again to end that.</p>
@@ -467,10 +473,28 @@
 <p>Crossfades replace the two inner ramps and keep the outer fades and source positions.</p>
 <p>One-frame, nested and three-way overlaps are rejected. Reduce an overlapping outer ramp before retrying.</p>
 <h2 id="markers-and-memory-locations">Markers and memory locations</h2>
-<p>Press <kbd>M</kbd> at the cursor or during playback to drop a numbered marker. Press <kbd>L</kbd> or choose <strong>Window → Memory Locations</strong> to rename markers, enter comments or edit their <strong>Start</strong> and <strong>End</strong>. Both are shown and typed in the main time scale.</p>
+<p>Press <kbd>M</kbd> at the cursor or during playback to drop a numbered marker. Press <kbd>L</kbd> to rename markers, enter comments or edit their <strong>Start</strong> and <strong>End</strong>. Both are shown and typed in the main time scale.</p>
 <figure class="shot"><img src="img/memory-locations-1200.webp" srcset="img/memory-locations-1000.webp 1000w, img/memory-locations-1200.webp 1200w" sizes="(max-width: 860px) 92vw, 720px" width="1200" height="730" alt="The Memory locations window with the five parts of a song and where they start and end in bars and beats." loading="lazy"></figure>
 <p>With Loop enabled choose <strong>+ From loop</strong> to save the range. <strong>Go</strong> commits the list, recalls the cursor, and enables the saved range if present.</p>
 <p>Recalling a range stops playback. Use <strong>Apply</strong> to commit the list without seeking.</p>
+<h3 id="memory-locations-window">What a memory location brings back</h3>
+<p>Choose <strong>Window → Memory Locations</strong> for a list that stays open while you work, also during playback. Click a name to go there. Double-click it to edit it, and <kbd>Alt</kbd>-click it to clear it. Its <strong>Options</strong> menu has <strong>New Memory Location…</strong>, what the list shows and how it is sorted. The letters beside it show only those that have something, such as <strong>Z</strong> for zoom, and the field beside them looks for a number, a name or a comment.</p>
+<ul>
+  <li><strong>Marker</strong> goes to a place, <strong>Selection</strong> brings back a range, and <strong>None</strong> changes only what follows.</li>
+  <li>Tick what it is to store: <strong>Zoom Settings</strong>, <strong>Pre/Post Roll Times</strong>, <strong>Track Show/Hide</strong>, <strong>Track Heights</strong>, <strong>Group Enables</strong> and a <strong>Window Configuration</strong>. It takes them as they are as you press <strong>OK</strong>. Hold <kbd>Alt</kbd> to tick all.</li>
+  <li>When you edit one, what it stored stays. Tick <strong>Update General Properties</strong> or <strong>Update Position</strong> to take the session as it is now.</li>
+  <li>In the ruler, double-click a marker to edit it, or hold <kbd>Ctrl</kbd> and click. <kbd>Alt</kbd>-click clears it.</li>
+  <li>On the keypad, press <kbd>.</kbd>, the number and <kbd>.</kbd> again. <kbd>.</kbd> and <kbd>+</kbd> or <kbd>-</kbd> go to the next one or the one before, and <kbd>.</kbd> <kbd>.</kbd> once more to the last one.</li>
+</ul>
+<p>It knows the tracks and groups that were there, and follows when you rename a track or show another playlist. Later ones stay as they are. In a shared session others get its place, zoom and roll times, and what it says about tracks, groups and windows stays with you. All markers are on one ruler and keep their place in time when the tempo changes. Files for Pro Tools get the markers without the rest, and the list of what is left out says so.</p>
+<h3 id="window-configurations">Window configurations</h3>
+<p>Put your windows where you like them and choose <strong>Window → Configurations → New Configuration…</strong>. It stores whether the Mix or the Edit window shows, which floating windows are open and where, and what the Edit, Mix and Transport windows show. You can have up to 99, and they are saved with the session.</p>
+<ul>
+  <li><strong>Window Configuration List</strong> (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>J</kbd>) has all of them. Click one to bring it back.</li>
+  <li>On the keypad, press <kbd>.</kbd>, the number and <kbd>*</kbd>. With <kbd>/</kbd> in place of <kbd>*</kbd> you store the windows as they are under that number. <kbd>.</kbd> <kbd>0</kbd> <kbd>*</kbd> goes back to how the windows were before.</li>
+  <li><strong>Update Active Configuration</strong> stores the windows again in the one you brought back last.</li>
+</ul>
+<p>Plug-in, Send and MIDI Editor windows are not part of it. On Linux under Wayland, no program may say where its windows are, so only which of them are open comes back there.</p>
 <p>Markers inside a MIDI file are not listed in this window. A marker dropped during playback uses the most recent device cursor reported to the editor.</p>
 <nav class="next" aria-label="More documentation"><a rel="prev" href="recording.html"><span>Previous</span>Recording</a><a rel="next" href="mixing.html"><span>Next</span>Mixing</a></nav>
     </main>
@@ -485,6 +509,7 @@
       <a href="#toolbar">Toolbar</a>
       <a href="#workspace">Workspace</a>
       <a href="#sample-rates">Other sample rates</a>
+      <a href="#flac-and-mp3">FLAC and MP3 files</a>
       <a href="#clip-list">Clip List</a>
       <a href="#timeline-selection">Timeline selection</a>
       <a href="#keyboard-focus">Keyboard Focus</a>

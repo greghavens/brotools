@@ -487,7 +487,7 @@ fn found_effects_are_offered_and_a_search_holds_nothing_up() -> Result<()> {
             };
             let out = desk.ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    chosen = hosts::menu(ui).or(chosen.take());
+                    chosen = hosts::menu(ui, true).or(chosen.take());
                 });
             });
             for shape in &out.shapes {

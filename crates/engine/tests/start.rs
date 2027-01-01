@@ -60,6 +60,7 @@ fn session(rate: u32) -> Session {
             start: second,
             end: None,
             comments: String::new(),
+            general: Default::default(),
         }],
         minimum_frames: None,
         tracks: vec![audio, keys],

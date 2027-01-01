@@ -2,6 +2,7 @@
 //! A compatibility identity records which Pro Tools plug-in an insert stands for.
 mod beats;
 mod catalog;
+mod channels;
 mod dynamics;
 mod eq;
 mod feed;
@@ -26,12 +27,15 @@ pub(crate) use beats::sequenced;
 pub use beats::{CHOICE, PATTERNS, Row, STEPS, Sequence};
 use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
-pub(super) use feed::{Act, Cues, beats, cues};
+pub use channels::{Act, BEND, Channels, Key, MIDDLE, PRESSURE, SET};
+pub use feed::RELEASE;
+pub(super) use feed::{Both, Cues, beats, cues};
 use feed::{Feed, NONE, Times};
 pub use foreign::{Control, Foreign, Settings, State, Values, at as value_at};
 use moves::Lines;
 pub use moves::{BYPASS, Paths};
-pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
+pub use notes::TOGETHER;
+pub(super) use notes::{ROOM, Touch, perform};
 pub use outside::{Absent, Host, Hosted, Hosts, Outside, Place, Use};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -215,7 +219,17 @@ impl Insert {
         }
     }
     pub fn role(&self) -> Option<Role> {
-        self.spec().map(|s| s.role)
+        match &self.foreign {
+            Some(own) if own.instrument => Some(Role::Instrument),
+            _ => self.spec().map(|s| s.role),
+        }
+    }
+    /// Those of others get the notes of their track as they are written, effects too, as some
+    /// go by them.
+    pub(super) fn hears_all(&self) -> bool {
+        self.foreign.as_ref().is_some_and(|f| {
+            f.instrument || self.outside.as_ref().is_some_and(|o| o.0.accepts_notes())
+        })
     }
     /// Sounds the notes of its track, even while bypassed.
     pub(super) fn plays(&self) -> bool {
@@ -776,6 +790,9 @@ struct Slot {
     /// Where it comes from, if from outside.
     own: Option<u64>,
     spec: &'static Spec,
+    role: Role,
+    /// See `Insert::hears_all`.
+    hears_all: bool,
     live: Arc<Live>,
     /// What the controls were at the start of the block.
     want: Vec<f32>,
@@ -857,10 +874,14 @@ impl Rack {
             let own = process.latency();
             debug_assert_eq!(own, insert.latency(spec, rate));
             let from = insert.outside.as_ref();
+            let role = insert.role().unwrap_or(spec.role);
+            let hears_all = insert.hears_all();
             rack.slots.push(Slot {
                 process,
                 own: from.map(|o| Arc::as_ptr(&o.0).cast::<()>() as usize as u64),
                 spec,
+                role,
+                hears_all,
                 live,
                 want: values.clone(),
                 on: !insert.bypass,
@@ -887,7 +908,7 @@ impl Rack {
                 },
                 key,
                 linked: false,
-                feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
+                feed: (role != Role::Audio || hears_all).then(|| Box::new(Feed::new(late))),
                 dry: Pad::new(own),
                 held: [[0.; 2]; TILE],
                 blend: if insert.bypass { 0. } else { 1. },
@@ -939,14 +960,15 @@ impl Rack {
         }
     }
     /// Hand over what the session plays.
-    pub fn attach(&mut self, notes: &Cues, beats: &Cues) {
+    pub fn attach(&mut self, [notes, all]: &Both, beats: &Cues) {
         for slot in &mut self.slots {
-            let cues = match slot.spec.role {
+            let cues = match slot.role {
+                _ if slot.hears_all => all,
                 Role::Beats => beats,
                 _ => notes,
             };
             if let Some(feed) = &mut slot.feed {
-                feed.cues = cues.clone();
+                feed.attach(cues);
             }
         }
     }
@@ -1038,9 +1060,10 @@ impl Rack {
             std::mem::swap(&mut a.until, &mut b.until);
         }
     }
-    /// Something is played by hand, now.
-    pub fn cue(&mut self, act: Act) {
-        self.players().for_each(|s| s.process.cue(act));
+    /// Something is played by hand, now: for ours, or for those of others.
+    pub fn cue(&mut self, others: bool, act: Act) {
+        let all = self.players().filter(|s| s.hears_all == others);
+        all.for_each(|s| s.process.cue(act));
     }
     /// Lets go of every note.
     pub fn hush(&mut self) {
@@ -1048,7 +1071,7 @@ impl Rack {
     }
     fn players(&mut self) -> impl Iterator<Item = &mut Slot> {
         let all = self.slots.iter_mut();
-        all.filter(|s| s.spec.role == Role::Instrument)
+        all.filter(|s| s.role == Role::Instrument || s.hears_all)
     }
     /// No note or beat starts from this frame on, and generators are silent.
     pub fn end_at(&mut self, frame: u64) {
@@ -1061,7 +1084,7 @@ impl Rack {
     }
     /// The same for all but the beats, unless they end before.
     pub fn rest_at(&mut self, frame: u64) {
-        let rests = |s: &&mut Slot| s.spec.role != Role::Beats;
+        let rests = |s: &&mut Slot| s.role != Role::Beats;
         for slot in self.slots.iter_mut().filter(rests) {
             slot.until = slot.until.min(frame);
             if let Some(feed) = &mut slot.feed {

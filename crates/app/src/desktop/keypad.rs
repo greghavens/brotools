@@ -12,6 +12,11 @@ pub(super) enum Pad {
     Digit(u8),
     Point,
     Enter,
+    /// These count only behind its point.
+    Plus,
+    Minus,
+    Star,
+    Slash,
 }
 /// What the keys mean, as `start` places them.
 const PADS: [(Key, Pad); 12] = [
@@ -28,6 +33,47 @@ const PADS: [(Key, Pad); 12] = [
     (Key::F30, Pad::Point),
     (Key::F31, Pad::Enter),
 ];
+/// The others, which are commands as long as no number waits for them.
+const SIGNS: [(Key, Pad); 4] = [
+    (Key::Plus, Pad::Plus),
+    (Key::F32, Pad::Minus),
+    (Key::F17, Pad::Star),
+    (Key::F18, Pad::Slash),
+];
+/// What the next key belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Way {
+    #[default]
+    Idle,
+    /// The number of a location, without a point ahead of it.
+    Digits,
+    Point,
+    /// The same with a point.
+    Number,
+    /// From one location to the next.
+    Walk,
+}
+impl Way {
+    /// Whether this sign goes on with it.
+    fn takes(self, pad: Pad) -> bool {
+        match pad {
+            Pad::Plus | Pad::Minus => matches!(self, Self::Point | Self::Number | Self::Walk),
+            Pad::Star | Pad::Slash => matches!(self, Self::Point | Self::Number),
+            _ => true,
+        }
+    }
+    /// Behind this key. A second point ends it if a location was `recalled` before.
+    fn after(self, pad: Pad, mode: Mode, recalled: bool) -> Self {
+        match (self, pad) {
+            (Self::Point | Self::Number, Pad::Digit(_)) => Self::Number,
+            (_, Pad::Digit(_)) if mode == Mode::Classic => Self::Digits,
+            (Self::Idle | Self::Walk, Pad::Point) => Self::Point,
+            (Self::Point, Pad::Point) if !recalled => Self::Point,
+            (own, Pad::Plus | Pad::Minus) if own.takes(pad) => Self::Walk,
+            _ => Self::Idle,
+        }
+    }
+}
 const DIGITS: [Key; 10] = [
     Key::Num0,
     Key::Num1,
@@ -61,6 +107,10 @@ pub(super) struct Keypad {
     pub choices: Choices,
     /// The number of a location as far as it is typed, and when that was.
     typed: Option<(String, f64)>,
+    /// What the keys so far have begun.
+    way: Way,
+    /// Plus and Minus were the last, and go on from there.
+    walks: Option<f64>,
     /// A dialog was open as this frame began, or as the key at hand went down.
     /// What answers it is not for us, and it holds back a recording until the next
     /// frame. So was a take, which can land before its keys are heard.
@@ -71,6 +121,11 @@ impl Keypad {
     pub fn pointed(&self, now: f64) -> bool {
         let open = self.typed.as_ref().filter(|t| now - t.1 <= REST);
         open.is_some_and(|t| t.0.is_empty())
+    }
+    fn way_at(&self, now: f64) -> Way {
+        let typed = self.typed.as_ref().map(|t| t.1);
+        let waits = typed.or(self.walks).is_some_and(|at| now - at <= REST);
+        if waits { self.way } else { Way::Idle }
     }
     pub fn point_done(&mut self) {
         self.typed = None;
@@ -98,8 +153,28 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
         // Which can be a comma.
         Pad::Point => *key != Key::Delete,
         Pad::Enter => true,
+        Pad::Plus | Pad::Minus | Pad::Star | Pad::Slash => false,
     };
     (means && modifiers.is_none()).then_some((pad, *repeat))
+}
+/// One of the other keys there.
+fn sign(event: &egui::Event) -> Option<(Pad, bool)> {
+    let egui::Event::Key {
+        physical_key: Some(place),
+        pressed: true,
+        repeat,
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let pad = SIGNS.iter().find(|p| p.0 == *place)?.1;
+    modifiers.is_none().then_some((pad, *repeat))
+}
+/// Star and Slash, which the window would take for those beside the letters.
+pub(super) fn is_sign(place: Option<Key>, modifiers: egui::Modifiers) -> bool {
+    modifiers.is_none() && matches!(place, Some(Key::F17 | Key::F18))
 }
 fn pressed_id() -> egui::Id {
     egui::Id::new("keys of the keypad")
@@ -376,6 +451,12 @@ pub(super) fn wait(ctx: &egui::Context, own: impl Fn(&egui::Event) -> bool) {
         ctx.request_repaint();
     }
 }
+/// What the keypad has begun, for the windows that take its keys: that, its mode, whether
+/// a location was recalled before, and the sign that was taken last.
+type Begun = (Way, Mode, bool, Option<Pad>);
+fn begun_id() -> egui::Id {
+    egui::Id::new("what the keypad has begun")
+}
 fn take(ctx: &egui::Context, enter: bool) {
     let window = ctx.input_mut(|i| {
         let new = |e: &egui::Event| matches!(e, egui::Event::Key { repeat: false, .. });
@@ -393,7 +474,7 @@ fn take(ctx: &egui::Context, enter: bool) {
     take_strokes(ctx);
     let [before, now] = focus(ctx);
     if is_unsure(ctx) {
-        wait(ctx, |_| false);
+        wait(ctx, |e| sign(e).is_some());
         return;
     }
     // A button that has the focus is pressed with it.
@@ -401,18 +482,43 @@ fn take(ctx: &egui::Context, enter: bool) {
     let mut guards = Guards::new(ctx);
     let mut new = vec![];
     untype(ctx);
+    // A number can begin and end in one frame.
+    let begun = ctx.data(|d| d.get_temp::<Begun>(begun_id()));
+    let (mut way, mode, recalled, mut last) = begun.unwrap_or_default();
+    let mut typed = false;
     ctx.input_mut(|i| {
         i.events.retain(|e| match pad(e) {
+            // What it types goes with the key that was taken.
+            _ if std::mem::take(&mut typed) && matches!(e, egui::Event::Text(_)) => false,
             Some((Pad::Enter, _)) if !enter => true,
             Some((pad, repeat)) => {
                 if !repeat {
+                    (way, last) = (way.after(pad, mode, recalled), None);
                     new.push((pad, guards.of(e)));
                 }
                 false
             }
-            None => true,
+            None => match sign(e) {
+                // It is still held down.
+                Some((pad, true)) if last == Some(pad) => {
+                    typed = true;
+                    false
+                }
+                Some((pad, false)) if way.takes(pad) => {
+                    (way, last) = (way.after(pad, mode, recalled), Some(pad));
+                    typed = true;
+                    new.push((pad, guards.of(e)));
+                    false
+                }
+                Some((_, false)) => {
+                    last = None;
+                    true
+                }
+                _ => true,
+            },
         });
     });
+    ctx.data_mut(|d| d.insert_temp(begun_id(), (way, mode, recalled, last)));
     if !new.is_empty() {
         ctx.data_mut(|d| {
             d.get_temp_mut_or_default::<Vec<(Pad, Held)>>(pressed_id())
@@ -431,6 +537,13 @@ impl Studio {
         };
         ctx.data_mut(|d| d.insert_temp(held_id(), self.keypad.held));
         tell_lock(ctx, self.locked().is_some());
+        let now = ctx.input(|i| i.time);
+        let way = self.keypad.way_at(now);
+        let (mode, recalled) = (self.keypad.choices.mode, self.memory.current.is_some());
+        ctx.data_mut(|d| {
+            let own = d.get_temp_mut_or_default::<Begun>(begun_id());
+            *own = (way, mode, recalled, own.3);
+        });
     }
     fn records_now(&self) -> bool {
         self.recording.is_some() || self.tape.live.is_some()
@@ -459,9 +572,15 @@ impl Studio {
     }
     fn run_pad(&mut self, pad: Pad, now: f64, free: bool) -> bool {
         let Choices { mode, apart } = self.keypad.choices;
+        let way = self.keypad.way_at(now);
+        if !way.takes(pad) {
+            return false;
+        }
+        self.keypad.way = way.after(pad, mode, self.memory.current.is_some());
         let typed = self.keypad.typed.take();
         // Also where it leads nowhere, or its digits would do something else.
         let typed = typed.filter(|t| now - t.1 <= REST).map(|t| t.0);
+        let walks = self.keypad.walks.take().is_some_and(|at| now - at <= REST);
         match (mode, pad, typed) {
             (Mode::Classic, Pad::Digit(n), typed) => {
                 self.keep_typing(typed.unwrap_or_default(), n, now);
@@ -471,10 +590,37 @@ impl Studio {
             (_, Pad::Point, Some(typed)) if !typed.is_empty() => {
                 self.recall_number(&typed, free);
             }
-            (Mode::Transport, Pad::Point, _) => {
+            // Once more for the one that was recalled last.
+            (_, Pad::Point, Some(_)) if self.memory.current.is_some() => {
+                let number = self.memory.current.unwrap_or_default();
+                self.recall_number(&number.to_string(), free);
+            }
+            (_, Pad::Point, _) => {
                 self.keypad.typed = Some((String::new(), now));
             }
-            (Mode::Classic, Pad::Point, _) => {}
+            (_, Pad::Plus | Pad::Minus, typed) => {
+                if let Some(typed) = &typed
+                    && let Ok(number) = typed.parse()
+                {
+                    self.memory.current = Some(number);
+                }
+                if walks || typed.is_some() {
+                    self.recall_beside(pad == Pad::Minus, free);
+                    self.keypad.walks = Some(now);
+                }
+            }
+            (_, Pad::Star | Pad::Slash, Some(typed)) if !typed.is_empty() => {
+                // None of them has a longer number.
+                let number = typed.parse::<u8>().unwrap_or(u8::MAX);
+                if free {
+                    self.configure(match (pad, number) {
+                        (Pad::Slash, n) => configurations::Ask::Store(n),
+                        (_, 0) => configurations::Ask::Undo,
+                        (_, n) => configurations::Ask::Recall(n),
+                    });
+                }
+            }
+            (_, Pad::Star | Pad::Slash, _) => {}
             // A number was begun, and is given up.
             (_, Pad::Enter, Some(typed)) if !typed.is_empty() => {}
             (Mode::Transport, Pad::Enter, None) if apart => self.play_key(free),
@@ -490,13 +636,18 @@ impl Studio {
         typed.push(char::from(b'0' + digit));
         self.keypad.typed = Some((typed, now));
     }
+    /// Says why if a dialog or a recording holds back memory locations.
+    pub(super) fn holds_back(&mut self, free: bool) -> bool {
+        let why = match self.records_now() {
+            true => live::BUSY,
+            false if free => return false,
+            false => live::DIALOG,
+        };
+        self.status = format!("Error · {why}");
+        true
+    }
     pub(super) fn recall_number(&mut self, typed: &str, free: bool) {
-        if !free || self.records_now() {
-            let why = match self.records_now() {
-                true => live::BUSY,
-                false => live::DIALOG,
-            };
-            self.status = format!("Error · {why}");
+        if self.holds_back(free) {
             return;
         }
         let Some(doc) = &self.doc else { return };

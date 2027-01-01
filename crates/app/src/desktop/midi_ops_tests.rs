@@ -694,6 +694,7 @@ fn a_flag_on_the_ruler_and_a_memory_location_are_choices() -> Result<()> {
         start: 24_000,
         end: None,
         comments: String::new(),
+        general: Default::default(),
     };
     for flag in [true, false] {
         let mut w = window()?;

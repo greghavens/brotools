@@ -947,7 +947,7 @@ impl Studio {
                 let sound = match ask {
                     sounds::Ask::Clear => None,
                     sounds::Ask::Choose => {
-                        let dialog = FileDialog::new().add_filter("Audio files", &AUDIO);
+                        let dialog = FileDialog::new().add_filter("Audio files", &AUDIO[..5]);
                         let Some(file) = dialog.set_title("Sound File").pick_file() else {
                             return Ok(true);
                         };
@@ -1240,7 +1240,7 @@ impl Look<'_> {
                     false => Change::Replace(slot, id),
                 }));
             }
-            if let Some(new) = hosts::menu(ui) {
+            if let Some(new) = hosts::menu(ui, track.kind() == brotools_engine::Kind::Instrument) {
                 let at = (!empty).then_some(slot);
                 wish = Some(Wish::Chain(Change::Found(at, Box::new(new))));
             }

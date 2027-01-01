@@ -241,6 +241,7 @@ mod tests {
             start,
             end: None,
             comments: String::new(),
+            general: Default::default(),
         };
         let check = |old: &[Location], new: &[Location]| Location::check_latest(old, new).is_ok();
         assert!(check(&[], &[at(LATEST)]) && !check(&[], &[at(LATEST + 1)]));
