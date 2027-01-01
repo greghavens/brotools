@@ -8,6 +8,7 @@ use std::{
         fence,
     },
 };
+use warped::Sounds;
 
 /// One publication per stereo pair, no lock or pointer exchange.
 #[derive(Clone)]
@@ -427,12 +428,30 @@ struct Cached {
     audio: Media,
     summary: std::sync::OnceLock<Arc<sound::Summary>>,
 }
+/// Finds a recording of this identity.
+pub(super) type Opening<'a> = dyn FnMut(&mut MediaPool, &Path, Option<&str>) -> Result<Media> + 'a;
+/// Recordings, and how they are stretched.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Warping {
+    sides: Vec<usize>,
+    marks: Vec<WarpMark>,
+    frames: u64,
+    how: (Elastic, i32),
+    rate: u32,
+}
+/// So many players later what none of them played is forgotten.
+const TURNS: u64 = 16;
 #[derive(Default, Clone)]
 pub struct MediaPool {
     /// Bytes for recordings that are held, if it is not what `hold_recordings` said.
     pub limit: Option<u64>,
     cache: Arc<disk::Cache>,
     files: HashMap<(PathBuf, u32), Cached>,
+    /// What is stretched while it plays, with the last turn it was asked for. Parts
+    /// that a change leaves alone are not made again.
+    warped: HashMap<Warping, (Arc<Sounds>, Vec<Media>, u64)>,
+    parts: warped::Parts,
+    turn: u64,
     /// Where the plug-ins of others come from, and what players are made for.
     pub hosts: Option<Arc<dyn plugins::Hosts>>,
     pub how: plugins::Use,
@@ -461,6 +480,7 @@ impl MediaPool {
             keep.insert(full);
         }
         self.files.retain(|(path, _), _| keep.contains(path));
+        self.warped.clear();
     }
 
     /// Takes in one file ahead of a player for it, which then reads it no more. It can
@@ -594,6 +614,67 @@ impl MediaPool {
                 .clone())
             }
         }
+    }
+    /// A new player is made. What none needed for long goes.
+    pub(super) fn turn(&mut self) {
+        self.turn += 1;
+        let now = self.turn;
+        self.warped.retain(|_, own| now - own.2 <= TURNS);
+        self.parts.retain(|_, own| own.strong_count() > 0);
+    }
+    /// What a clip plays, for each of its files. `open` finds a recording.
+    pub(super) fn sound_of(
+        &mut self,
+        clip: &Clip,
+        rate: u32,
+        open: &mut Opening,
+    ) -> Result<Vec<Media>> {
+        let files = clip.files().map(|(path, hash)| open(self, path, hash));
+        let files = files.collect::<Result<Vec<_>>>()?;
+        let Some((warp, live)) = clip.live() else {
+            return Ok(files);
+        };
+        let wrong = || format!("{}: damaged warp markers", clip.title());
+        let mut cuts = clip.files().take(1).collect::<Vec<_>>();
+        if !live.cuts.is_empty() {
+            cuts = live.files().collect();
+        }
+        let sides = cuts.iter().map(|(path, hash)| open(self, path, *hash));
+        let sides = sides.collect::<Result<Vec<_>>>()?;
+        let owns = clip.files().map(|f| cuts.iter().position(|c| c.0 == f.0));
+        let owns = owns.collect::<Option<Vec<_>>>().ok_or_else(wrong)?;
+        let key = Warping {
+            sides: sides
+                .iter()
+                .map(|m| Arc::as_ptr(&m.mark) as usize)
+                .collect(),
+            marks: warp.marks.clone(),
+            frames: live.frames,
+            how: (warp.how, warp.cents),
+            rate,
+        };
+        let turn = self.turn;
+        if !self.warped.contains_key(&key) {
+            // No longer than a file could be, and than its recordings are.
+            let map = elastic::Map::of(&warp.marks);
+            let least = sides.iter().map(Media::len).min().unwrap_or(0);
+            let end = map.place(least as f64).round() + 1.;
+            let (long, tape) = (u32::try_from(live.frames), warp.how == Elastic::Varispeed);
+            let long = long.ok().filter(|n| *n > 0 && f64::from(*n) <= end);
+            let fits = map.check().is_ok() && elastic::is_shift(warp.cents);
+            let fits = fits && !map.0.is_empty() && !(tape && warp.cents != 0);
+            let long = long.filter(|_| fits).ok_or_else(wrong)?;
+            let how = key.how;
+            let sounds = Sounds::new(sides, &map, long as usize, how, rate, &mut self.parts);
+            let sounds = Arc::new(sounds);
+            let cache = &self.cache;
+            let all = (0..cuts.len()).map(|n| disk::Recording::warped(&sounds, n, cache));
+            let all = all.collect();
+            self.warped.insert(key.clone(), (sounds, all, turn));
+        }
+        let own = self.warped.get_mut(&key).ok_or_else(wrong)?;
+        own.2 = turn;
+        Ok(owns.into_iter().map(|n| own.1[n].clone()).collect())
     }
     pub(super) fn is_wide(&self, path: PathBuf, rate: u32) -> Result<bool> {
         let held = self.files.get(&(path, rate));
@@ -737,6 +818,9 @@ impl MediaPool {
     pub fn length(&self, project: &Path, hz: u32, clip: &Clip) -> Option<u64> {
         if clip.holds_notes() {
             return Some(Clip::OPEN);
+        }
+        if let Some((_, live)) = clip.live() {
+            return Some(live.frames);
         }
         let length = |media| {
             let full = parent(project).join(media).canonicalize().ok()?;
