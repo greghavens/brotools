@@ -10,10 +10,12 @@ pub(super) struct Window {
     selected: Option<usize>,
     details: String,
     name: String,
+    label: String,
     message: String,
 }
 impl Window {
     fn select(&mut self, i: usize) {
+        self.label = self.files[i].label().to_owned();
         self.selected = None;
         self.message.clear();
         self.details.clear();
@@ -55,6 +57,7 @@ impl Studio {
             selected: None,
             details: String::new(),
             name: String::new(),
+            label: String::new(),
             message: String::new(),
         });
     }
@@ -96,7 +99,7 @@ impl Studio {
                 ui.columns(2, |columns|{
                     egui::ScrollArea::vertical().id_salt("versions").max_height(high).show(&mut columns[0],|ui|{
                         for (i,file) in w.files.iter().enumerate(){
-                            let label=format!("{} · {}",w.files.len()-i,file.file());
+                            let label=format!("{} · {}",w.files.len()-i,if file.label().is_empty(){file.file()}else{file.label()});
                             if ui.selectable_label(w.selected==Some(i),label).clicked(){select=Some(i);}
                         }
                     });
@@ -106,6 +109,23 @@ impl Studio {
                     });
                 });
                 if let Some(i)=select {w.select(i);}
+                if let Some(i)=w.selected {
+                    ui.horizontal_wrapped(|ui|{
+                        ui.add(egui::TextEdit::singleline(&mut w.label).hint_text("Version label").char_limit(128));
+                        if ui.button("Save Label").clicked() {
+                            w.message=match w.files[i].set_label(&w.label) {
+                                Ok(())=>"Label saved".into(),
+                                Err(e)=>e.to_string(),
+                            };
+                        }
+                        if ui.button("Import Session Data…").clicked(){
+                            match self.import_revision(&w.files[i]) {
+                                Ok(())=>done=true,
+                                Err(error)=>w.message=error.to_string(),
+                            }
+                        }
+                    });
+                }
                 ui.add(egui::TextEdit::singleline(&mut w.name).hint_text("New session name"));
                 if let Some(i)=w.selected && ui.add_enabled(!w.name.trim().is_empty(),egui::Button::new("Restore as Copy")).clicked(){
                     match w.files[i].restore_copy(&w.name){
@@ -115,7 +135,7 @@ impl Studio {
                 }
             }
             if !w.message.is_empty(){ui.label(&w.message);}
-            done=ui.button("Done").clicked();
+            done |= ui.button("Done").clicked();
         });
         if !done {
             self.revisions = Some(w);
@@ -139,7 +159,16 @@ mod tests {
             doc.grouping.project_notes = name.into();
             doc.save_revision(&path, &before, &mut pool)?;
         }
-        let files = Session::revisions(&path)?;
+        let mut files = Session::revisions(&path)?;
+        let mut stale = Session::revisions(&path)?;
+        files[0].set_label("Rough mix")?;
+        assert!(stale[0].set_label("Stale change").is_err());
+        assert_eq!(Session::revisions(&path)?[0].label(), "Rough mix");
+        let before = studio.doc.clone();
+        studio.import_revision(&files[0])?;
+        assert!(studio.session_data.is_some());
+        studio.session_data = None;
+        assert_eq!(studio.doc, before);
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].inspect()?.grouping.project_notes.as_ref(), "first");
         assert!(files[1].inspect()?.grouping.project_notes.is_empty());
@@ -156,6 +185,8 @@ mod tests {
         );
         std::fs::write(path.with_file_name(files[0].file()), b"changed")?;
         assert!(files[0].restore_copy("Changed").is_err());
+        assert!(studio.import_revision(&files[0]).is_err());
+        assert!(studio.session_data.is_none());
         assert_eq!(Session::revisions(&path)?.len(), 1);
         Ok(())
     }
