@@ -144,23 +144,22 @@ pub(super) fn menu(ui: &mut egui::Ui, doc: &Session, track: usize) -> Option<boa
     }
     what.map(board::Do::Playlist)
 }
-/// The keys of the official list. Those with Start exist where it is reported.
+/// The keys of the official list.
 pub(super) fn keys() -> Vec<(Modifiers, Key, board::Do)> {
     let (all, alt, shift) = (Modifiers::COMMAND, Modifiers::ALT, Modifiers::SHIFT);
     let mut keys = vec![
         (shift, Key::ArrowDown, Act::Step(true)),
         (shift, Key::ArrowUp, Act::Step(false)),
     ];
-    if let Some(start) = edit_menus::START {
-        for copy in [false, true] {
-            let held = if copy { start | all } else { start };
-            let fresh = |every| Act::Fresh { copy, every };
-            keys.extend([
-                (held, Key::Backslash, Act::Name { copy }),
-                (held | alt, Key::Backslash, fresh(true)),
-                (held | alt | shift, Key::Backslash, fresh(false)),
-            ]);
-        }
+    let start = start::START;
+    for copy in [false, true] {
+        let held = if copy { start | all } else { start };
+        let fresh = |every| Act::Fresh { copy, every };
+        keys.extend([
+            (held, Key::Backslash, Act::Name { copy }),
+            (held | alt, Key::Backslash, fresh(true)),
+            (held | alt | shift, Key::Backslash, fresh(false)),
+        ]);
     }
     let keys = keys.into_iter();
     keys.map(|(held, key, act)| (held, key, board::Do::Playlist(act)))
