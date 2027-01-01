@@ -138,6 +138,15 @@ fn prepared(
     let others = now.tracks.iter().enumerate();
     let others = others.filter(|(n, _)| !coming.contains(n));
     let mut taken = others.map(|(_, t)| t.name.clone()).collect::<BTreeSet<_>>();
+    // Reserve each usable spelling once before assigning suffixes. If a
+    // second "Lead" comes before "Lead 2", only the duplicate needs a change.
+    let mut reserved = BTreeSet::new();
+    for &at in &coming {
+        let name = &now.tracks[at].name;
+        if name.len() <= names::LONGEST && taken.insert(name.clone()) {
+            reserved.insert(name.as_str());
+        }
+    }
     let mut files = BTreeMap::new();
     for &at in &coming {
         let track = &mut out.tracks[at];
@@ -145,7 +154,10 @@ fn prepared(
         if refusals > 0 {
             // Its name can be that of a track that the file still has.
             let strips = doc.mixer.iter().flatten().flat_map(|m| &m.strips);
-            taken.extend(strips.map(|s| s.name.clone()));
+            for strip in strips {
+                reserved.remove(strip.name.as_str());
+                taken.insert(strip.name.clone());
+            }
             let mut all = std::mem::take(&mut track.clips);
             let mut kept = Ok(());
             all.retain(|clip| {
@@ -198,6 +210,9 @@ fn prepared(
             };
             lost.push(Notice::detail(at, &track.name, what));
         }
+        if reserved.remove(track.name.as_str()) {
+            taken.remove(&track.name);
+        }
         let name = simple::name(&track.name, names::LONGEST, &mut taken);
         if name != track.name {
             let what = format!("name, which is {name} there");
@@ -231,7 +246,10 @@ fn models(
     };
     // The track it plays into can have another name by now.
     let leads = |to: &String| {
-        let there = now.tracks.iter().find(|t| t.name == *to);
+        let there = now
+            .tracks
+            .iter()
+            .find(|t| t.routing.auxiliary && t.name == *to);
         let old = there.and_then(|t| save::find(&before.session.tracks, t.origin?));
         old.map_or_else(|| to.clone(), |t| t.name.clone())
     };
