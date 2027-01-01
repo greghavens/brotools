@@ -121,3 +121,40 @@ fn a_click_turned_on_while_it_plays_goes_by_its_automation() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn a_group_writes_the_same_copy_of_a_plug_in_in_any_slot() -> Result<()> {
+    let mut room = Room::new()?;
+    let doc = room.studio.doc.as_mut().unwrap();
+    let own = || trim(&[(0, 0.)]);
+    doc.tracks[0].inserts = vec![own(), own()];
+    doc.tracks[1].inserts = vec![Insert::new("verb"), own(), own()];
+    let mut group = brotools_engine::Group::new(1, "Band");
+    group.attributes = Some([brotools_engine::Attribute::Plugin(1)].into());
+    doc.grouping.groups.push(group);
+    for track in &mut doc.tracks[..2] {
+        track.props.groups.insert(1);
+        track.props.automation.mode = AutomationMode::Touch;
+    }
+    let all = brotools_engine::plugins::spec(&doc.tracks[0].inserts[0].plugin).unwrap();
+    let id = doc.tracks[0].inserts[0]
+        .moves
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let place = all.params.iter().position(|p| p.id == id).unwrap();
+    let before = doc.clone();
+    room.play()?;
+    room.step(10);
+    let what = riding::What::Plugin(1, place.try_into()?);
+    room.studio.turn_control(0, what, 0.25)?;
+    room.step(10);
+    room.studio.let_go(|_, _| true);
+    room.step(10);
+    let doc = room.studio.doc.as_ref().unwrap();
+    for (i, slot, moves) in [(0, 0, false), (0, 1, true), (1, 1, false), (1, 2, true)] {
+        let moved = |d: &Session| d.tracks[i].inserts[slot].moves[&id].clone();
+        assert_eq!(moved(doc) != moved(&before), moves, "{i} {slot}");
+    }
+    Ok(())
+}
