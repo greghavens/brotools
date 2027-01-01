@@ -52,15 +52,20 @@ impl From<fn(&mut Studio)> for Do {
 }
 
 /// What the keys of clip gain do with Start and Shift.
-fn gain_keys() -> [(Key, Do); 12] {
-    let gain = |how| Do::from(Command::Gain(how));
+fn gain_keys() -> [(Key, Do); 6] {
     [
         (Key::B, Command::ClearGain.into()),
         (Key::X, Do::Ask(|s| s.copy_gain(true))),
         (Key::C, Do::Ask(|s| s.copy_gain(false))),
         (Key::Minus, Do::Ask(|s| s.clip_show.gain_line ^= true)),
         (Key::Equals, Do::Ask(|s| s.clip_show.gain_info ^= true)),
-        (Key::E, gain(Gain::Point)),
+        (Key::E, Command::Gain(Gain::Point).into()),
+    ]
+}
+/// Those that go on while they are held.
+fn gain_steps() -> [(Key, Do); 6] {
+    let gain = |how| Do::from(Command::Gain(how));
+    [
         (Key::ArrowUp, gain(Gain::Nudge(true))),
         (Key::ArrowDown, gain(Gain::Nudge(false))),
         // The guide has Minus and Plus for these as well, which show and hide.
@@ -436,8 +441,6 @@ impl Studio {
             (far | shift, Key::Quote, Select::Double.into()),
             (far | shift, Key::L, Select::Halve.into()),
             (far | shift, Key::D, Do::Act(Action::Extend)),
-            (far, Key::Quote, Select::Right.into()),
-            (far, Key::L, Select::Left.into()),
             (far, Key::K, ask(Self::point_rolls)),
             (alt | start, Key::P, Select::RemoveTop.into()),
             (alt | start, Key::Semicolon, Select::RemoveBottom.into()),
@@ -463,10 +466,6 @@ impl Studio {
                 Key::T,
                 Command::Trim(Cut::File(true, true)).into(),
             ),
-            (start | shift, Key::P, Select::ExtendUp.into()),
-            (start | shift, Key::Semicolon, Select::ExtendDown.into()),
-            (start, Key::P, Select::Up.into()),
-            (start, Key::Semicolon, Select::Down.into()),
             (all | start, Key::P, ask(Self::turn_dynamic)),
             (all | start, Key::S, Do::Act(Action::Save(true))),
             (all | start, Key::F, Command::Crossfade.into()),
@@ -478,9 +477,27 @@ impl Studio {
                 ask(|s| s.on_clips(Command::Silence.into())),
             ),
             (alt | start, Key::V, Command::ToMain.into()),
+            (all | start, Key::C, ask(|s| s.copy_whole(false))),
+            (all | start, Key::X, ask(|s| s.copy_whole(true))),
+            (
+                all | start,
+                Key::V,
+                Command::Special(Special::ToCurrent).into(),
+            ),
             (start, Key::Equals, ask(|s| s.turn_midi_editor(false))),
             (alt | start, Key::Equals, ask(|s| s.turn_midi_editor(true))),
             (start, Key::Enter, ask(Self::go_to_song_start)),
+        ]);
+        keys.extend(gain_keys().map(|(key, what)| (start | shift, key, what)));
+        // Held down, only the steps and nudges from here on go on.
+        let once = keys.len();
+        keys.extend([
+            (far, Key::Quote, Select::Right.into()),
+            (far, Key::L, Select::Left.into()),
+            (start | shift, Key::P, Select::ExtendUp.into()),
+            (start | shift, Key::Semicolon, Select::ExtendDown.into()),
+            (start, Key::P, Select::Up.into()),
+            (start, Key::Semicolon, Select::Down.into()),
             (start, Key::ArrowUp, ask(|s| s.step_heights(true))),
             (start, Key::ArrowDown, ask(|s| s.step_heights(false))),
             (
@@ -496,7 +513,7 @@ impl Studio {
             (far, Key::ArrowRight, ask(|s| s.step_views(true, true))),
             (far, Key::ArrowLeft, ask(|s| s.step_views(false, true))),
         ]);
-        keys.extend(gain_keys().map(|(key, what)| (start | shift, key, what)));
+        keys.extend(gain_steps().map(|(key, what)| (start | shift, key, what)));
         // A quick press can be over before the frame is, so what counts is what
         // was held with the key. Exact, or a longer combination matches too.
         let hit = ctx.input_mut(|i| {
@@ -514,20 +531,19 @@ impl Studio {
                 };
                 let same = |k: &(Modifiers, Key, Do)| k.1 == *key && start::exact(*modifiers, k.0);
                 if hit.is_none() {
-                    hit = keys.iter().position(same).map(|n| (n, *repeat));
+                    hit = keys.iter().position(same).map(|n| (n, *repeat && n < once));
                     return hit.is_none();
                 }
                 true
             });
-            hit.map(|(n, repeat)| (keys.swap_remove(n), repeat))
+            hit.map(|(n, held)| (keys.swap_remove(n).2, held))
         });
-        let Some(((with, _, what), repeat)) = hit else {
+        let Some((what, held)) = hit else {
             return false;
         };
-        // Held down, a window would open and close in turn.
-        let held = repeat && start::is_held(with) && matches!(what, Do::Ask(_));
         if self.doc.is_some() && !held {
             self.perform(what);
+            self.show_copied(ctx);
         }
         true
     }
