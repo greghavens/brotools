@@ -1,6 +1,6 @@
 //! What plug-ins of others are told of the session, in all formats that run here.
 use brotools_engine::{
-    MediaPool, Session, Song,
+    MediaPool, Session, Song, TakeSpan,
     midi::Event,
     plugins::{Foreign, Insert},
 };
@@ -26,11 +26,13 @@ const SOFT: &str = r#"
         [ a lv2:OutputPort, lv2:ControlPort ; lv2:index 3 ; lv2:symbol "late" ;
           lv2:portProperty lv2:reportsLatency ] ,
         [ a lv2:InputPort, atom:AtomPort ; lv2:index 4 ; lv2:symbol "events" ;
+          lv2:portProperty lv2:connectionOptional ;
           atom:supports <http://lv2plug.in/ns/ext/time#Position> ] .
 "#;
 const LENGTH: i64 = 160_000;
 /// The tempo changes in the middle of a block.
 const CHANGE: i64 = 50_000;
+const TAKE: std::ops::Range<i64> = 47_003..55_010;
 /// Seconds in a quarter note behind it, which MIDI has in whole microseconds.
 const SLOW: f64 = 0.666_667;
 
@@ -64,9 +66,14 @@ fn wanted(frame: i64, cycle: Option<[f64; 2]>) -> Heard {
     }
 }
 fn check(format: &str, frame: i64, heard: f32, cycle: Option<[f64; 2]>) {
-    // LV2 has no word for a loop.
+    // LV2 has no word for a loop and a take.
     let cycle = cycle.filter(|_| format != "lv2");
-    let wanted = wanted(frame, cycle).says(0);
+    let records = cycle.is_some() && TAKE.contains(&frame);
+    let wanted = Heard {
+        records,
+        ..wanted(frame, cycle)
+    };
+    let wanted = wanted.says(0);
     let heard = f64::from(heard) * SCALE;
     let what = frame.rem_euclid(THINGS);
     assert!(
@@ -196,6 +203,11 @@ fn plug_ins_of_every_format_hear_where_the_session_is() -> Result<()> {
         player
             .set_loop(Some(from as u64..to as u64))
             .map_err(|e| e.to_string())?;
+        // A part of it is recorded, and begins and ends within a block.
+        let records = Arc::new(TakeSpan::default());
+        records.begin(TAKE.start as u64);
+        records.end(TAKE.end as u64);
+        player.record(&records);
         player.play();
         let late = player.latency();
         let mut all = vec![[0.; 2]; 40_000];
