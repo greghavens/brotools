@@ -183,8 +183,8 @@ pub struct Board {
     pub refused: Vec<(PostId, String)>,
     /// What has not arrived whole, in words.
     pub waits: Vec<String>,
-    /// The first post of each author that what comes behind it waits for.
-    pub held: Vec<PostId>,
+    /// The first post of each author that what comes behind it waits for, and why.
+    pub held: Vec<(PostId, String)>,
     /// Posts that everybody goes on without, and who said so.
     pub without: BTreeMap<PostId, String>,
     /// Those who have left.
@@ -413,11 +413,12 @@ impl Member {
                 return Err("this folder is full. Share the session anew".into());
             }
             // What comes next has to follow all that this one has said before.
-            if let Some(id) = board.held.iter().find(|p| p.author == self.id) {
+            let mut held = board.held.iter().filter(|h| h.0.author == self.id);
+            let gives_up = matches!(what, What::Without { .. });
+            if let Some((id, _)) = held.next().filter(|_| !gives_up) {
                 let name = id.file();
                 return Err(format!(
-                    "your own post {name} is not here whole yet. If it is lost, one of the \
-                     others can go on without it"
+                    "your own post {name} is not here whole yet. Go on without it if it is lost"
                 )
                 .into());
             }
@@ -432,7 +433,7 @@ impl Member {
                 format: FORMAT,
                 id: id.clone(),
                 name: self.name.clone(),
-                clock: reader.clock() + 1,
+                clock: reader.clock(&board.without) + 1,
                 time: now.map_or(0, |n| n.as_secs()),
                 what: what.clone(),
             };
@@ -465,20 +466,38 @@ pub struct Reader {
     sizes: BTreeMap<PostId, u64>,
 }
 impl Reader {
+    /// What everybody goes on without, and who said so. That counts by itself, whatever
+    /// else its author waits for, or two could wait for each other.
+    fn without(&self) -> BTreeMap<PostId, String> {
+        let mut out = BTreeMap::new();
+        for post in self.known.values().flatten() {
+            if let What::Without { post: lost } = &post.what {
+                let who = || post.id.author.clone();
+                out.entry(lost.clone()).or_insert_with(who);
+            }
+        }
+        out
+    }
     /// The latest of all that can be seen, also of those that have to wait, but of none
-    /// that is out of reach.
-    fn clock(&self) -> u64 {
-        let all = self.known.values().flatten().map(|p| p.clock);
-        all.filter(|c| *c <= self.reach()).max().unwrap_or(0)
+    /// that is out of reach or given up.
+    fn clock(&self, without: &BTreeMap<PostId, String>) -> u64 {
+        let all = self
+            .known
+            .iter()
+            .filter(|(id, _)| !without.contains_key(id));
+        let all = all.filter_map(|(_, p)| Some(p.as_ref()?.clock));
+        let reach = self.reach(without);
+        all.filter(|c| *c <= reach).max().unwrap_or(0)
     }
     /// The latest clock that as many posts can have come to. One beyond it is wrong, or
-    /// most posts are not here yet.
-    fn reach(&self) -> u64 {
-        self.known.len() as u64 + AHEAD
+    /// most posts are not here yet. One that is given up counts, whether it is here or not.
+    fn reach(&self, without: &BTreeMap<PostId, String>) -> u64 {
+        let gone = without.keys().filter(|id| !self.known.contains_key(id));
+        (self.known.len() + gone.count()) as u64 + AHEAD
     }
     pub fn read(&mut self, folder: &Path) -> Result<Board> {
         root(folder)?;
-        let mut waits = Vec::new();
+        let (mut waits, mut wrong) = (Vec::new(), BTreeMap::new());
         let mut there = BTreeSet::new();
         let posts = inside(folder, POSTS)?;
         let recordings = inside(folder, MEDIA)?;
@@ -508,12 +527,12 @@ impl Reader {
                     self.sizes.insert(id.clone(), long);
                 }
                 if let Err(e) = &read {
-                    waits.push(format!("{}: {e}", id.file()));
+                    wrong.insert(id.clone(), e.to_string());
                 }
                 self.known.insert(id.clone(), read.ok().map(Arc::new));
             }
         }
-        let mut board = self.settle(&mut waits);
+        let mut board = self.settle(&wrong, &mut waits);
         board.waits = waits;
         for standing in board.tracks.values_mut() {
             let latest = standing.latest.as_ref().and_then(|l| board.posts.get(l));
@@ -541,7 +560,12 @@ impl Reader {
     }
     /// The posts that count, but for those that everybody goes on `without`. Also the first
     /// one of each author that is not here, and why it is waited for.
-    fn whole(&self, without: &BTreeMap<PostId, String>) -> (Vec<&Arc<Post>>, Vec<(PostId, &str)>) {
+    fn whole(
+        &self,
+        without: &BTreeMap<PostId, String>,
+        wrong: &BTreeMap<PostId, String>,
+    ) -> (Vec<&Arc<Post>>, Vec<(PostId, String)>) {
+        let reach = self.reach(without);
         // What lies behind a gap has to wait for what is missing.
         let mut next = BTreeMap::<&str, u64>::new();
         let mut clocks = BTreeMap::<&str, u64>::new();
@@ -557,25 +581,23 @@ impl Reader {
             }
             // An author's clock only goes on.
             let last = clocks.get(&*id.author).copied().unwrap_or(0);
-            let wrong = match post {
+            let why = match post {
                 _ if *next > id.number => continue,
                 _ if *next < id.number => Some("it has not arrived yet"),
                 _ if without.contains_key(id) => None,
-                None => Some("it is not whole"),
+                None => Some(wrong.get(id).map_or("it is not whole", String::as_str)),
                 Some(post) if post.clock <= last => Some("it is damaged"),
-                Some(post) if post.clock > self.reach() => {
-                    Some("it follows many posts that are not here")
-                }
+                Some(post) if post.clock > reach => Some("it follows many posts that are not here"),
                 Some(post) => {
                     clocks.insert(&id.author, post.clock);
                     whole.push(post);
                     None
                 }
             };
-            match wrong {
+            match why {
                 None => *next += 1,
                 Some(why) => {
-                    held.push((this(*next), why));
+                    held.push((this(*next), why.to_owned()));
                     *next = u64::MAX;
                 }
             }
@@ -583,29 +605,14 @@ impl Reader {
         (whole, held)
     }
     /// Goes through all posts in the one order that everybody has.
-    fn settle(&self, waits: &mut Vec<String>) -> Board {
-        let mut board = Board::default();
-        let (mut whole, held) = loop {
-            let (whole, held) = self.whole(&board.without);
-            let count = board.without.len();
-            for post in &whole {
-                if let What::Without { post: lost } = &post.what {
-                    let who = || post.id.author.clone();
-                    board.without.entry(lost.clone()).or_insert_with(who);
-                }
-            }
-            if board.without.len() == count {
-                break (whole, held);
-            }
+    fn settle(&self, wrong: &BTreeMap<PostId, String>, waits: &mut Vec<String>) -> Board {
+        let without = self.without();
+        let (mut whole, held) = self.whole(&without, wrong);
+        let mut board = Board {
+            without,
+            held,
+            ..Default::default()
         };
-        for (id, why) in held {
-            let told = format!("{}: ", id.file());
-            // Why it could not be read is told already.
-            if waits.iter().all(|w| !w.starts_with(&told)) {
-                waits.push(told + why);
-            }
-            board.held.push(id);
-        }
         whole.sort_by_key(|p| (p.clock, &p.id));
         let all = whole.iter().map(|p| &p.id).collect::<BTreeSet<_>>();
         for post in &whole {
