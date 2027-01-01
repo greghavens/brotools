@@ -47,11 +47,7 @@ impl Watcher {
             while !halt.load(Relaxed) {
                 let next = own.lock().map_or(None, |mut own| own.take());
                 if let Some((edits, doc)) = next {
-                    let all = doc.shared_tracks().into_iter();
-                    let all = all.filter(|(_, unit)| doc.is_unposted(unit));
-                    let things = shared::THINGS.iter().map(|t| t.0.to_owned());
-                    let things = things.filter(|t| doc.is_thing_unposted(t));
-                    let all = all.map(|(track, _)| track).chain(things).collect();
+                    let all = doc.unposted();
                     let _ = send.send(Seen::Unposted(edits, all));
                     ctx.request_repaint();
                 }
@@ -98,9 +94,17 @@ enum Order {
     Say(What),
     /// These tracks, each over this post.
     Post(Vec<(Asked, Option<PostId>)>),
-    /// These posts, each over what the track was like here, or as one apart. And whether
-    /// nobody asked for it.
-    Load(Vec<(PostId, Option<PostId>, bool)>, bool),
+    /// These posts, and whether nobody asked for it.
+    Load(Vec<Want>, bool),
+}
+struct Want {
+    id: PostId,
+    /// What the track was like here.
+    from: Option<PostId>,
+    /// As a track of its own.
+    apart: bool,
+    /// What is no track goes over what the user saw here.
+    over: Option<String>,
 }
 enum Made {
     Said,
@@ -109,8 +113,7 @@ enum Made {
     Posted {
         /// Nothing for what is no track.
         unit: Vec<usize>,
-        track: String,
-        id: PostId,
+        stake: Box<Stake>,
     },
     Fetched(Box<Arrived>, bool),
     Refused(PostId, Refused),
@@ -272,14 +275,6 @@ impl Studio {
         }
         (self.shared.looked, self.shared.unposted) = (None, None);
     }
-    /// The same of what is no track, which can change what all stakes say.
-    fn note_things(&mut self, doc: &Session) {
-        let shared = &mut self.shared;
-        shared.member = doc.member().cloned();
-        let own = |t: &Track| t.props.mark.id().zip(t.props.shared.clone());
-        shared.stakes.extend(doc.tracks.iter().filter_map(own));
-        (shared.looked, shared.unposted) = (None, None);
-    }
     fn watch_folder(&mut self, ctx: &egui::Context) {
         let shared = &mut self.shared;
         let folder = shared.member.as_ref().map(|m| &m.folder);
@@ -354,7 +349,13 @@ impl Studio {
                 let base = doc.base_of(track, here.get(track));
                 let new = !gone && own.missing == 0 && is_new(own, base.as_ref(), member);
                 let id = own.latest.clone().filter(|id| new && !rests(id))?;
-                Some((id, base, false))
+                let asks = board.version(&id).is_some_and(|v| doc.groups_take(v));
+                (!asks).then_some(Want {
+                    id,
+                    from: base,
+                    apart: false,
+                    over: None,
+                })
             });
             let news = news.collect::<Vec<_>>();
             if !news.is_empty() {
@@ -423,7 +424,17 @@ impl Studio {
         let (mut said, mut alone) = (None, false);
         match order {
             Order::Say(what) => said = Some(what),
-            Order::Post(all) => {
+            Order::Post(mut all) => {
+                // The tempo comes first, folders ahead of what is in them, and groups after
+                // the tracks that they name.
+                all.sort_by_key(|(asked, _)| match asked.track.as_deref() {
+                    Some(shared::TEMPO) => 0,
+                    Some(thing) if shared::is_thing(thing) => usize::MAX,
+                    _ => {
+                        let unit = self.still(asked).unwrap_or_default();
+                        unit.first().map_or(1, |&i| doc.depth(i) + 1)
+                    }
+                });
                 for (asked, over) in all {
                     let there = asked.track.as_deref().map(latest);
                     match self
@@ -438,14 +449,25 @@ impl Studio {
             Order::Load(all, by_itself) => {
                 alone = by_itself;
                 let here = doc.shared_tracks();
-                for (id, from, apart) in all {
-                    let version = board.and_then(|b| b.version(&id));
+                for want in all {
+                    let version = board.and_then(|b| b.version(&want.id));
                     let version = version.filter(|v| {
-                        let base = doc.base_of(&v.track, here.get(&v.track));
-                        apart || base == from && latest(&v.track).as_ref() == Some(&id)
+                        let own = board.and_then(|b| b.tracks.get(&v.track));
+                        let base = doc.base_of(&v.track, here.get(&v.track)) == want.from;
+                        let known = own.is_some_and(|o| !o.unknown);
+                        known
+                            && match &want.over {
+                                Some(over) => {
+                                    base && doc.thing_digest(&v.track).is_ok_and(|d| d == *over)
+                                }
+                                None => {
+                                    want.apart
+                                        || base && latest(&v.track).as_ref() == Some(&want.id)
+                                }
+                            }
                     });
                     match version.cloned() {
-                        Some(version) => loads.push((id, version, from, apart)),
+                        Some(version) => loads.push((want, version)),
                         None => stale += 1,
                     }
                 }
@@ -478,41 +500,38 @@ impl Studio {
                 for (unit, track, over) in posts.into_iter().filter(|_| known.is_ok()) {
                     let thing = track.filter(|t| shared::is_thing(t));
                     let done = match thing {
-                        Some(track) => {
-                            let id = doc.post_thing(&track, over, &mut reader);
-                            id.map(|id| (track, id))
-                        }
+                        Some(track) => doc.post_thing(&track, over, &mut reader),
                         None => doc.post_track(&project, &unit, over, &mut reader),
                     };
                     // What follows can name it, as the tracks in a folder do.
-                    let done = done.and_then(|(track, id)| {
-                        let then = doc.clone();
+                    let done = done.and_then(|stake| {
                         match unit.is_empty() {
-                            true => doc.note_thing(&then, &track, &id)?,
-                            false => doc.note_posted(&then, &unit, &track, &id)?,
+                            true => doc.set_thing(stake.clone())?,
+                            false => doc.note_posted(&doc.clone(), &unit, &stake)?,
                         }
-                        Ok((track, id))
+                        Ok(Box::new(stake))
                     });
                     made.push(match done {
-                        Ok((track, id)) => Made::Posted { unit, track, id },
+                        Ok(stake) => Made::Posted { unit, stake },
                         Err(e) => Made::Wrong(e.to_string()),
                     });
                 }
                 made.extend(known.err().map(|e| Made::Wrong(e.to_string())));
             }
-            for (id, version, from, apart) in loads {
+            for (want, version) in loads {
                 made.push(match doc.fetch_track(&project, &version) {
                     Ok(tracks) => Made::Fetched(
                         Box::new(Arrived {
-                            id,
+                            id: want.id,
                             version,
                             tracks,
-                            from,
-                            apart,
+                            from: want.from,
+                            apart: want.apart,
+                            over: want.over,
                         }),
                         alone,
                     ),
-                    Err(why) => Made::Refused(id, why),
+                    Err(why) => Made::Refused(want.id, why),
                 });
             }
             ctx.request_repaint();
@@ -548,25 +567,22 @@ impl Studio {
             match made {
                 Made::Said => {}
                 Made::Left(why) => return self.leave_shared(why),
-                Made::Posted { unit, track, id } => {
+                Made::Posted { unit, stake } => {
                     let Some(doc) = &mut self.doc else { return };
                     self.hosts.note(doc);
                     let noted = match unit.is_empty() {
-                        true => doc.note_thing(&then, &track, &id),
-                        false => doc.note_posted(&then, &unit, &track, &id),
+                        true => doc.set_thing((*stake).clone()),
+                        false => doc.note_posted(&then, &unit, &stake),
                     };
                     if let Err(e) = noted {
                         wrong.push(e.to_string());
                     }
                     posted += 1;
                     self.recovery.changed();
-                    match unit.is_empty() {
-                        true => {
-                            let doc = doc.clone();
-                            self.note_things(&doc);
-                        }
-                        false => self.note_stakes(&track),
+                    if unit.is_empty() {
+                        self.shared.member = doc.member().cloned();
                     }
+                    self.note_stakes(&stake.track);
                     self.lose_posts();
                 }
                 Made::Fetched(own, alone) => self.shared.fetched.push((*own, alone)),
@@ -651,7 +667,8 @@ impl Studio {
             // It can have been given up since.
             let gone = board.is_some_and(|b| b.without.contains_key(&one.id));
             let fits = own.is_some_and(|o| is_settled(o, one.from.as_ref(), *alone));
-            !gone && (one.apart || fits)
+            let known = own.is_none_or(|o| !o.unknown);
+            !gone && known && (one.apart || one.over.is_some() || fits)
         });
         if all.len() < count {
             self.status = "Error · a track waits for a post that is not here".into();
@@ -762,12 +779,7 @@ impl Studio {
             track: Some(track.into()),
             base: None,
         });
-        // The tempo comes ahead of what has its places from it, and groups after the
-        // tracks in them.
-        let (first, last) =
-            things.partition::<Vec<_>, _>(|a| a.track.as_deref() == Some(shared::TEMPO));
-        let all = first.into_iter().chain(units).chain(last);
-        let units = all.map(|a| (a, None)).collect();
+        let units = units.chain(things).map(|a| (a, None)).collect();
         self.shared.stakes.clear();
         self.join(Member { folder, ..member });
         self.shared.orders.push(Order::Post(units));
@@ -895,6 +907,8 @@ impl Studio {
                         let there = unit.is_some() || thing && (changed || base.is_some());
                         let asked = self.asked_about(track, unit);
                         // One of its own that is on its way is not older than what is there.
+                        let latest = own.latest.as_ref().and_then(|id| board.version(id));
+                        let takes = thing && latest.is_some_and(|v| doc.groups_take(v));
                         let settled = !own.unknown && is_settled(own, base.as_ref(), false);
                         let newer = settled && base != own.latest;
                         let mine = own.owner.as_ref().is_none_or(|o| *o == member.id);
@@ -905,6 +919,7 @@ impl Studio {
                             (false, ..) => "Not loaded",
                             (_, true, true) => "Changed here and by others",
                             (_, true, false) => "Changed here",
+                            (_, false, true) if takes => "Newer, and takes from your tracks",
                             (_, false, true) => "Newer from others",
                             _ => "Up to date",
                         });
@@ -919,23 +934,28 @@ impl Studio {
                             let one = (asked, own.latest.clone());
                             act = Some(Act::Order(Order::Post(vec![one])));
                         }
-                        let apart = changed;
+                        let apart = changed || takes;
                         let name = match (apart, thing) {
                             (true, true) => "Load Over Mine",
                             (true, false) => "Load as New Track",
                             _ => "Load",
                         };
                         let may = newer && own.missing == 0 && known.is_some();
+                        let over = || doc.thing_digest(track).ok().filter(|_| thing);
+                        let want = |id: &PostId, apart: bool| Want {
+                            id: id.clone(),
+                            from: base.clone(),
+                            apart: apart && !thing,
+                            over: apart.then(over).flatten(),
+                        };
                         if may && !apart {
-                            load.extend(own.latest.clone().map(|id| (id, base.clone(), false)));
+                            load.extend(own.latest.as_ref().map(|id| want(id, false)));
                         }
                         if ui.add_enabled(may, egui::Button::new(name)).clicked()
-                            && let Some(id) = own.latest.clone()
+                            && let Some(id) = &own.latest
                         {
-                            act = Some(Act::Order(Order::Load(
-                                vec![(id, base.clone(), apart)],
-                                false,
-                            )));
+                            let one = vec![want(id, apart)];
+                            act = Some(Act::Order(Order::Load(one, false)));
                         }
                         ui.end_row();
                         // They came to nothing, and are all still there.
@@ -951,11 +971,10 @@ impl Studio {
                                 true => "Load Over Mine",
                                 false => "Load as New Track",
                             };
-                            if ui.button(name).clicked() {
-                                act = Some(Act::Order(Order::Load(
-                                    vec![(id.clone(), base.clone(), true)],
-                                    false,
-                                )));
+                            let button = egui::Button::new(name);
+                            if ui.add_enabled(!own.unknown, button).clicked() {
+                                let one = vec![want(id, true)];
+                                act = Some(Act::Order(Order::Load(one, false)));
                             }
                             ui.end_row();
                         }
@@ -1122,7 +1141,8 @@ fn is_settled(own: &Standing, base: Option<&PostId>, alone: bool) -> bool {
 /// Whether another one has posted what is not here.
 fn is_new(own: &Standing, base: Option<&PostId>, member: &Member) -> bool {
     let by = |id: &PostId| id.author != member.id;
-    is_settled(own, base, true)
+    !own.unknown
+        && is_settled(own, base, true)
         && own.latest.as_ref().is_some_and(by)
         && base != own.latest.as_ref()
 }
