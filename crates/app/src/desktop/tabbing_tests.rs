@@ -440,3 +440,94 @@ fn tab_belongs_to_what_has_the_focus() -> Result<()> {
     assert_eq!(w.ctx.memory(|m| m.focused()), None);
     Ok(())
 }
+#[test]
+fn clips_are_selected_in_turn_renamed_together_and_floats_hide() -> Result<()> {
+    use egui::{Event, Key, Modifiers};
+    let mut w = tools::tests::Window::new()?;
+    w.studio.run(Action::Place(24_000))?;
+    w.studio.pick_clip(0, 0);
+    let doc = w.studio.doc.as_mut().ok_or("a session")?;
+    let first = doc.tracks[0].clips[0].clone();
+    for start in [48_000, 120_000] {
+        let clip = brotools_engine::Clip {
+            start,
+            ..first.clone()
+        };
+        doc.tracks[0].clips.push(clip);
+    }
+    let doc = doc.clone();
+    w.studio
+        .refresh(doc, w.studio.path.clone(), w.studio.pool.clone())?;
+    w.studio.pick_clip(0, 0);
+    let range = |w: &tools::tests::Window| w.studio.span.as_ref().map(tools::Span::range);
+    let press = |w: &mut tools::tests::Window, key, held: Modifiers| {
+        // As it is told on every system.
+        let held = Modifiers {
+            mac_cmd: held.command && held.ctrl,
+            ..held
+        };
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: held,
+        };
+        w.quick(vec![event(true), event(false)]);
+    };
+    let (start, shift) = (start::START, Modifiers::SHIFT);
+    press(&mut w, Key::Tab, start);
+    assert_eq!(range(&w), Some(48_000..96_000), "{}", w.studio.status);
+    press(&mut w, Key::Quote, Modifiers::COMMAND | start | shift);
+    assert_eq!(range(&w), Some(48_000..168_000));
+    press(&mut w, Key::L, Modifiers::COMMAND | start);
+    assert_eq!(range(&w), Some(0..48_000));
+    press(&mut w, Key::Tab, BACK | start);
+    assert_eq!(range(&w), Some(0..48_000), "there is none before");
+    // All clips of the list, in one step, and no file has another name.
+    let before = w.studio.doc.clone().ok_or("a session")?;
+    let steps = w.studio.history.done();
+    w.studio.clip_list_do(clip_list::Do::All);
+    w.studio.clip_list_do(clip_list::Do::Batch);
+    let Some(clip_list::Dialog::Batch(how)) = &mut w.studio.clip_list.dialog else {
+        return Err("no dialog".into());
+    };
+    how.0.replace = brotools_engine::Replace {
+        on: true,
+        clear: true,
+        with: "Take".into(),
+        ..Default::default()
+    };
+    how.0.numbers.on = true;
+    w.frame(vec![]);
+    press(&mut w, Key::Enter, Modifiers::NONE);
+    let after = w.studio.doc.clone().ok_or("a session")?;
+    assert_eq!(w.studio.history.done(), steps + 1, "{}", w.studio.status);
+    for (a, b) in before.tracks.iter().zip(&after.tracks) {
+        for (a, b) in a.clips.iter().zip(&b.clips) {
+            assert!(clip_view::name(b).starts_with("Take"));
+            assert_eq!((&a.media, a.start), (&b.media, b.start));
+        }
+    }
+    // C major without a key signature.
+    let key = after.steps_in_key();
+    assert_eq!([key(60, 0, 1), key(64, 0, 1), key(60, 0, -1)], [62, 65, 59]);
+    // The Transport is hidden and stays open. Another window shows them all again.
+    w.studio.floats.transport = true;
+    let picture = |w: &mut tools::tests::Window| {
+        let ctx = w.ctx.clone();
+        _ = ctx.run(Default::default(), |ctx| {
+            window::begin(ctx);
+            w.studio.floats(ctx, true);
+        });
+    };
+    picture(&mut w);
+    picture(&mut w);
+    press(&mut w, Key::W, Modifiers::COMMAND | Modifiers::ALT | start);
+    picture(&mut w);
+    assert!(window::hides(&w.ctx) && w.studio.floats.transport);
+    w.studio.floats.counter = true;
+    picture(&mut w);
+    assert!(!window::hides(&w.ctx));
+    Ok(())
+}
