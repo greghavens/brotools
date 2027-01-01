@@ -29,7 +29,10 @@ fn ready(state: &State) -> Surface {
     s.connect(0, ms(0));
     assert_eq!(s.output(0), WAKE);
     s.show(state, ms(0));
-    assert_eq!(s.output(0), [], "it ignores everything before it wakes");
+    assert!(
+        s.output(0).is_empty(),
+        "it ignores everything before it wakes"
+    );
     s.receive(0, &WAKE, ms(0));
     assert_eq!(s.events(), [Event::Link { unit: 0, up: true }]);
     s
@@ -43,7 +46,7 @@ fn wake_messages_are_sent_on_a_timer_and_never_answered() {
     s.output(0);
     s.receive(0, &WAKE, ms(100));
     s.show(&state, ms(3999));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     s.show(&state, ms(4000));
     assert_eq!(s.output(0), WAKE);
     s.receive(0, &WAKE, ms(4001));
