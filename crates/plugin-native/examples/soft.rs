@@ -122,19 +122,20 @@ unsafe extern "C" fn run(this: This, frames: u32) {
         (*own).asked += 1;
         let (to, wanted) = (&*(*own).schedule, [(*own).asked, 2, 3]);
         (to.schedule)(to.own, 12, wanted.as_ptr().cast());
-        let own = &mut *own;
-        let [input, output, level, late, events] = own.ports;
+        let [input, output, level, late, events] = (*own).ports;
         *late = LATE as f32;
-        let heard = match own.asked - own.heard {
+        let heard = match (*own).asked - (*own).heard {
             0 => 1.,
             1..16 => 0.5,
             _ => 0.,
         };
         // Nothing but its own head is in the list.
         assert_eq!(*events.cast::<u32>(), 8);
+        // All else can be read meanwhile by whoever saves.
+        let (line, times) = (&mut (*own).line, (*own).times);
         for n in 0..frames as usize {
-            own.line.push(*input.add(n));
-            *output.add(n) = own.line.remove(0) * *level * own.times * heard;
+            line.push(*input.add(n));
+            *output.add(n) = line.remove(0) * *level * times * heard;
         }
     }
 }
@@ -151,10 +152,10 @@ unsafe extern "C" fn save(
     _: *const *const Feature,
 ) -> i32 {
     unsafe {
-        let own = &*this.cast::<Soft>();
+        let own = this.cast::<Soft>();
         // Half of it from one time to the next.
-        let times = own.times / 2.;
-        let [key, kind] = own.names;
+        let times = (*own).times / 2.;
+        let [key, kind] = (*own).names;
         store(to, key, (&raw const times).cast(), 4, kind, 3)
     }
 }
