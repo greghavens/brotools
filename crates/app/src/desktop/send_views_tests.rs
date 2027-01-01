@@ -1390,10 +1390,7 @@ fn solo_gestures_in_edit_and_mix() -> Result<()> {
         let alt = Modifiers::ALT;
         w.run(vec![Event::PointerMoved(at)], alt);
         w.run(vec![button(at, true, alt)], alt);
-        assert!(
-            w.studio.solo.has(0) && w.studio.solo.has(1),
-            "{view:?} {at:?}"
-        );
+        assert!(w.studio.solo.has(0) && w.studio.solo.has(1), "{at:?}");
         w.frame(vec![Event::WindowFocused(false)]);
         assert!(!w.studio.solo.any());
         w.frame(vec![button(at, false, Modifiers::NONE)]);
