@@ -468,8 +468,25 @@ fn a_clip_lands_by_the_edit_mode() -> Result<()> {
         w.studio.run(Action::Undo(false))?;
         assert_eq!(doc(&w), &before);
     }
+    let end = start::START | Modifiers::COMMAND | Modifiers::MAC_CMD;
+    for (keys, expected) in [(start::START, 6000), (end, 48000)] {
+        w.studio.span = Some(tools::Span::over(0..=0, &(6000..72000)));
+        take(&mut w, "Anna", to)?;
+        w.run(vec![Event::PointerMoved(to)], keys);
+        let outline = w.studio.held_clips.outline.clone().ok_or("no outline")?.1?;
+        assert_eq!(outline[0].at, expected);
+        w.frame(button(to, false, keys));
+        assert_eq!(w.clips(0), [(expected, 0, 24000)]);
+        w.studio.run(Action::Undo(false))?;
+    }
+    w.studio.span = None;
     w.studio.put_insertion(1000);
     take(&mut w, "Anna", to)?;
+    w.studio.held_clips.files = true;
+    w.run(vec![Event::PointerMoved(to)], end);
+    let outline = w.studio.held_clips.outline.clone().ok_or("no outline")?.1?;
+    near(outline[0].at, 28_800);
+    w.studio.held_clips.files = false;
     w.frame(button(
         to,
         false,
@@ -489,6 +506,15 @@ fn a_clip_lands_by_the_edit_mode() -> Result<()> {
     w.studio.mode = tools::Mode::Shuffle;
     let start = w.clips(0)[0].0;
     let to = at(&w, 0.65, 0);
+    w.studio.put_insertion(start + 1);
+    take(&mut w, "Cleo", to)?;
+    w.frame(button(to, false, start::START));
+    assert_eq!(doc(&w), &placed);
+    assert!(
+        w.studio.status.contains("Shuffle would"),
+        "{}",
+        w.studio.status
+    );
     drag(&mut w, "Cleo", to)?;
     let clips = w.clips(0);
     assert_eq!(clips.len(), 2);
