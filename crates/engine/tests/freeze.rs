@@ -1877,9 +1877,70 @@ fn a_bypass_that_opens_later_is_heard_behind_a_part_that_is_frozen() -> Result<(
 }
 /// Offsets and noise that starts ahead of the session move the audio of a bus against
 /// the clock. A loop still comes round where it does without freezing.
+fn heard_in_loop(b: &Bench) -> Result<Vec<Frame>> {
+    const LOOP: std::ops::Range<u64> = 20_000..23_000;
+    let mut p = b.doc.prepare(&b.project)?;
+    let late = p.latency();
+    p.set_loop(Some(LOOP))?;
+    p.approach(LOOP.start - 5_000);
+    let mut out = vec![[0.; 2]; 14_500 + late];
+    p.play();
+    out.chunks_mut(500).for_each(|part| p.render(part));
+    Ok(out.split_off(late))
+}
+
+#[test]
+fn committed_bus_keeps_the_common_delay_of_later_clips() -> Result<()> {
+    for (a, b_delay, bus) in [
+        (100, 100, 0),
+        (-100, -100, 0),
+        (-100, -100, 500),
+        (100, 100, -50),
+        (100, 0, 0),
+    ] {
+        let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
+        for (t, start) in b.doc.tracks.iter_mut().zip([4000, 5000]) {
+            t.clips[0].start = start;
+            t.routing.output = Some("Bus".into());
+        }
+        b.doc.tracks.push(Track::auxiliary("Bus".into()));
+        for (i, offset) in [a, b_delay, bus].into_iter().enumerate() {
+            b.doc.set_delay(
+                i,
+                DelayProps {
+                    offset,
+                    ..Default::default()
+                },
+            )?;
+        }
+        let live = heard_in_loop(&b)?;
+        let whole = b.play(1.2)?;
+        let options = Commit {
+            source: CommitSource::Inactive,
+            ..plain([2])
+        };
+        b.doc.commit_tracks(
+            &b.project,
+            &mut b.pool,
+            &options,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        alike(&whole, &b.play(1.2)?);
+        let t = &b.doc.tracks[3];
+        if a == b_delay {
+            assert_eq!(t.props.delay.offset, bus + a);
+            assert_eq!(t.clips[0].start, 4000);
+            alike(&live, &heard_in_loop(&b)?);
+        } else {
+            assert_eq!(t.props.delay.offset, bus);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
-    const LOOP: std::ops::Range<u64> = 20_000..23_000;
     for (source, bus_offset, noise) in [
         (-100, 100, false),
         (0, 0, true),
@@ -1902,16 +1963,6 @@ fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
             };
             b.doc.set_delay(track, to)?;
         }
-        let heard = |b: &Bench| -> Result<Vec<Frame>> {
-            let mut p = b.doc.prepare(&b.project)?;
-            let late = p.latency();
-            p.set_loop(Some(LOOP))?;
-            p.approach(LOOP.start - 5_000);
-            let mut out = vec![[0.; 2]; 14_500 + late];
-            p.play();
-            out.chunks_mut(500).for_each(|part| p.render(part));
-            Ok(out.split_off(late))
-        };
         let start = |b: &Bench| -> Result<Vec<Frame>> {
             let mut player = b.doc.prepare(&b.project)?;
             let mut out = vec![[0.; 2]; 1100 + player.latency()];
@@ -1920,7 +1971,7 @@ fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
             Ok(out.split_off(player.latency()))
         };
         let initial = start(&b)?;
-        let live = heard(&b)?;
+        let live = heard_in_loop(&b)?;
         b.freeze(&[(1, None)])?;
         if noise && bus_offset == 500 {
             let first = start(&b)?;
@@ -1937,7 +1988,7 @@ fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
                 assert!((a[0] - b[0]).abs() < 1e-5, "start {a:?} {b:?} at {n}");
             }
         }
-        let frozen = heard(&b)?;
+        let frozen = heard_in_loop(&b)?;
         for (n, (a, b)) in live.iter().zip(&frozen).enumerate() {
             // A plug-in that is live still rings for a few frames after a jump.
             let rings = noise
