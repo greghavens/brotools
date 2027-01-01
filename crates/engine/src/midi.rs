@@ -1,5 +1,7 @@
 //! Absolute-tick MIDI documents, sample clock, note pairing and native audition synth.
+mod curve;
 use super::{Frame, Result, Session};
+pub(crate) use curve::Curve;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -157,6 +159,7 @@ pub(super) struct Clock {
     pub ppq: u16,
     // Tick, accumulated microseconds times PPQ, microseconds per quarter.
     pub segments: Vec<(u64, u128, u32)>,
+    pub links: Vec<[u64; 2]>,
 }
 
 /// An immutable tempo map for MIDI clock workers, without note or cue data.
@@ -179,7 +182,10 @@ impl BeatClock {
             .partition_point(|s| s.1.saturating_mul(rate) <= elapsed.max(0) as u128);
         let (tick, base, tempo) = c.segments[i.saturating_sub(1)];
         let since = elapsed - (base * rate) as i128;
-        let ticks = tick as f64 + since as f64 / (rate as f64 * f64::from(tempo.max(1)));
+        let time = since as f64 / rate as f64;
+        let ramp = c.curve(i.saturating_sub(1)).filter(|_| since >= 0);
+        let ticks =
+            tick as f64 + ramp.map_or_else(|| time / f64::from(tempo.max(1)), |r| r.ticks(time));
         ticks * 24. / f64::from(c.ppq.max(1))
     }
 }
@@ -189,11 +195,12 @@ impl Clock {
         let mut count = 0;
         doc.grouping.manual_tempo.validate()?;
         let fixed = doc.manual_tempo();
-        let mut changes = BTreeMap::from([(0, fixed.unwrap_or(500_000))]);
+        let read_map = fixed.is_none() || !doc.grouping.tempo_links.is_empty();
+        let mut changes = BTreeMap::from([(0, 500_000)]);
         if let Some(song) = &doc.song {
             song.validate()?;
             division = Some((1, song.ppq));
-            if fixed.is_none() {
+            if read_map {
                 for event in song.events.iter().filter(|e| e.meta == Some(0x51)) {
                     changes.insert(event.tick, event.tempo());
                 }
@@ -220,7 +227,7 @@ impl Clock {
                     return Err(format!("invalid MIDI event {} in {}", i + 1, track.name).into());
                 }
                 previous = event.tick;
-                if fixed.is_none() && event.meta == Some(0x51) {
+                if read_map && event.meta == Some(0x51) {
                     changes.insert(event.tick, event.tempo());
                 }
             }
@@ -233,6 +240,9 @@ impl Clock {
             division.get_or_insert((1, 960));
         }
         let Some((format, ppq)) = division else {
+            if !doc.grouping.tempo_links.is_empty() {
+                return Err("Continuous tempo has no conductor events".into());
+            }
             return Ok(None);
         };
         if (format == 0 && count != 1) || count > 65535 {
@@ -246,12 +256,19 @@ impl Clock {
             tempo = value;
             previous = tick;
         }
-        Ok(Some(Self {
+        let mut clock = Self {
             start: doc.song.as_ref().map_or(0, |s| s.start),
             rate: doc.sample_rate,
             ppq,
             segments,
-        }))
+            links: doc.grouping.tempo_links.clone(),
+        };
+        clock.interpolate()?;
+        if let Some(micros) = fixed {
+            clock.links.clear();
+            clock.segments = vec![(0, 0, micros)];
+        }
+        Ok(Some(clock))
     }
     /// A place in the audio, in this many parts of a tick, an even number of
     /// them. An odd place lies somewhere between its neighbours. Time ahead of
@@ -266,6 +283,15 @@ impl Clock {
         };
         let (tick, base, tempo) = self.segments[i];
         let (past, step) = (elapsed - base * rate, u128::from(tempo) * rate);
+        if !early && let Some(curve) = self.curve(i) {
+            let offset = curve.ticks(past as f64 / rate as f64) * parts as f64;
+            let units = offset.floor() as u128;
+            let place = u128::from(tick)
+                .checked_mul(parts)
+                .and_then(|n| n.checked_add(units))
+                .ok_or(FAR)?;
+            return Ok(i128::try_from(place)?);
+        }
         let whole = (u128::from(tick) + past / step).checked_mul(parts);
         let halves = past % step * (parts / 2);
         let part = halves / step * 2 + u128::from(!halves.is_multiple_of(step));
@@ -285,6 +311,16 @@ impl Clock {
             }
         };
         let (tick, base, tempo) = self.segments[i];
+        if place >= 0
+            && let Some(curve) = self.curve(i)
+        {
+            let ticks = (far - u128::from(tick) * parts) as f64 / parts as f64;
+            return Ok(Some(
+                self.curved_frame(curve, ticks, self.rate)?
+                    .checked_add(self.start)
+                    .ok_or(FAR)?,
+            ));
+        }
         let past = (far - u128::from(tick) * parts).checked_mul(tempo.into());
         let time = base.checked_mul(parts).zip(past);
         let time = time.and_then(|(b, p)| b.checked_add(p)?.checked_mul(self.rate.into()));
@@ -320,9 +356,20 @@ impl Clock {
         }
         Ok(late)
     }
+    /// Carry the exact pre-ramp remainder into the single sample rounding.
+    fn curved_frame(&self, curve: Curve, ticks: f64, rate: u32) -> Result<u64> {
+        let base = curve.base * u128::from(rate);
+        let unit = u128::from(self.ppq) * 1_000_000;
+        let offset = ((base % unit) as f64 + curve.time(ticks) * f64::from(rate)) / unit as f64;
+        Ok(u64::try_from(base / unit + offset.round() as u128)?)
+    }
     fn frame(&self, tick: u64) -> Result<u64> {
         let index = self.segments.partition_point(|s| s.0 <= tick) - 1;
         let (at, base, tempo) = self.segments[index];
+        if let Some(curve) = self.curve(index) {
+            let n = self.curved_frame(curve, (tick - at) as f64, self.rate)?;
+            return self.start.checked_add(n).ok_or_else(|| FAR.into());
+        }
         let numerator = (base + u128::from(tick - at) * u128::from(tempo)) * u128::from(self.rate);
         let denominator = u128::from(self.ppq) * 1_000_000;
         let past = u64::try_from((numerator + denominator / 2) / denominator)?;
@@ -434,6 +481,16 @@ impl Score {
                 .partition_point(|s| s.1 * rate <= elapsed)
                 .saturating_sub(1);
             let (at, accumulated, value) = clock.segments[i];
+            if let Some(curve) = clock.curve(i) {
+                let ticks = curve.ticks((elapsed - accumulated * rate) as f64 / rate as f64);
+                let prior = ((at as f64 + ticks) * parts as f64 / ppq as f64).floor() as u128;
+                let boundary = |n| self.division(n, parts, rate);
+                return start.saturating_add(nearest(
+                    frame,
+                    boundary(prior).unwrap_or(frame),
+                    boundary(prior + 1),
+                ));
+            }
             tick = u128::from(at);
             base = accumulated;
             tempo = u128::from(value);
@@ -464,6 +521,10 @@ impl Score {
                 .partition_point(|s| u128::from(s.0) * parts <= t)
                 .checked_sub(1)?;
             let (first, accumulated, value) = clock.segments[i];
+            if let Some(curve) = clock.curve(i) {
+                let ticks = (t - u128::from(first) * parts) as f64 / parts as f64;
+                return clock.curved_frame(curve, ticks, rate as u32).ok();
+            }
             origin = accumulated;
             at = u128::from(first);
             speed = u128::from(value);
@@ -611,6 +672,10 @@ impl Score {
             .checked_sub(1)
             .ok_or("missing tempo")?;
         let (tick, base, tempo) = clock.segments[i];
+        if let Some(curve) = clock.curve(i) {
+            let time = (elapsed - base * rate) as f64 / rate as f64;
+            return Ok(tick.saturating_add(curve.ticks(time).round() as u64));
+        }
         let step = u128::from(tempo) * rate;
         let delta = (elapsed - base * rate + step / 2) / step;
         Ok(u64::try_from(u128::from(tick) + delta)?)
@@ -646,6 +711,7 @@ impl Score {
             rate,
             ppq: 960,
             segments: vec![(0, 0, 500_000)],
+            links: vec![],
         })
     }
     /// The frame that the first bar begins at.
@@ -656,6 +722,9 @@ impl Score {
     pub fn tempo_at_tick(&self, tick: u64) -> u32 {
         self.clock.as_ref().map_or(500_000, |clock| {
             let i = clock.segments.partition_point(|s| s.0 <= tick);
+            if let Some(curve) = clock.curve(i - 1) {
+                return curve.micros((tick - curve.tick) as f64).round() as u32;
+            }
             clock.segments[i - 1].2
         })
     }
