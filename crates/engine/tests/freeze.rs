@@ -1924,6 +1924,14 @@ fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
         b.freeze(&[(1, None)])?;
         if noise && bus_offset == 500 {
             let first = start(&b)?;
+            let mut again = b.doc.prepare(&b.project)?;
+            again.play();
+            again.seek(12000);
+            again.render(&mut [[0.; 2]; 1400]);
+            again.seek(0);
+            let mut after = vec![[0.; 2]; 1100 + again.latency()];
+            again.render(&mut after);
+            assert_eq!(&after[again.latency()..], &first);
             assert!(initial[422..500].iter().any(|f| f[0].abs() > 1e-6));
             for (n, (a, b)) in initial.iter().zip(first).enumerate() {
                 assert!((a[0] - b[0]).abs() < 1e-5, "start {a:?} {b:?} at {n}");
