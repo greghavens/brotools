@@ -44,17 +44,26 @@ impl Studio {
         }
     }
     pub(super) fn drop_marker(&mut self) {
+        let frame = self
+            .playback
+            .as_ref()
+            .map_or(self.cursor, |p| p.ctrl.cursor());
+        self.marker_at(frame, None);
+    }
+    pub(super) fn marker_at(&mut self, frame: u64, track: Option<String>) {
         let Some(doc) = &self.doc else { return };
         let mut editor = Editor {
             draft: doc.locations.clone(),
             error: String::new(),
             typed: vec![],
         };
-        let frame = self
-            .playback
-            .as_ref()
-            .map_or(self.cursor, |p| p.ctrl.cursor());
         editor.insert(frame, None);
+        if editor.draft.len() == doc.locations.len() {
+            return;
+        }
+        if let Some(last) = editor.draft.last_mut() {
+            last.general.marker_track = track;
+        }
         if let Err(e) = self.commit_locations(editor.draft) {
             self.status = format!("Error · {e}");
         }
