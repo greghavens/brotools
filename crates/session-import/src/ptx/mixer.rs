@@ -3,6 +3,7 @@ use super::{
     container::{Block, Container, Cursor},
     document::{Position, musical},
     looks::{self, Look},
+    order,
 };
 use brotools_engine::Result;
 use std::collections::BTreeMap;
@@ -108,6 +109,8 @@ pub(super) struct Mixer {
     pub paths: BTreeMap<Id, Path>,
     /// In the order of the mixer window.
     pub strips: Vec<Strip>,
+    /// Folders and the strips right inside, if all of them can be told.
+    pub folders: Vec<order::Folder>,
 }
 
 impl Mixer {
@@ -147,8 +150,17 @@ impl Mixer {
                 strip(c, block, name.clone(), id, &mut budget)
                     .map_err(|e| format!("{name}: {e}").into())
             })
-            .collect::<Result<_>>()?;
-        Ok(Some(Self { paths, strips }))
+            .collect::<Result<Vec<_>>>()?;
+        let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
+        let folders = order::folders(c, &ids).unwrap_or_default();
+        // The others of this kind hold nothing that shows.
+        let known = order::nested(count, &folders).is_some();
+        let folders = if known { folders } else { vec![] };
+        Ok(Some(Self {
+            paths,
+            strips,
+            folders,
+        }))
     }
 }
 
