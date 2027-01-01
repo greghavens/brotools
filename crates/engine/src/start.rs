@@ -125,7 +125,7 @@ impl Session {
         }
         let signs = song.events.iter().filter(|e| e.meta == Some(METER));
         let sign = signs.take_while(|e| e.tick <= there).last().cloned();
-        let heard = self.lasting(&cut)?;
+        let heard = self.lasting(&cut, &(0..self.tracks.len()).collect())?;
         narrow(&mut song, &cut, true);
         if let Some(mut sign) = sign {
             song.events.retain(|e| e.meta != Some(METER) || e.tick > 0);
@@ -162,7 +162,7 @@ impl Session {
         let ticks = u64::try_from(bars * bar / 64)?;
         let samples = (u128::from(ticks) * tick * 2 + sample) / (sample * 2);
         song.start -= u64::try_from(samples)?.min(song.start);
-        let heard = self.lasting(&(0..0))?;
+        let heard = self.lasting(&(0..0), &Default::default())?;
         widen(&mut song, 0, ticks, true)?;
         let all = 0..self.tracks.len();
         self.slide_ticks(0..0, by(0, ticks), &all.clone().collect(), true)?;
