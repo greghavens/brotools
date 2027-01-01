@@ -2865,6 +2865,9 @@ impl Studio {
     pub(super) fn arm_rides(&mut self, player: &mut Player, goes_on: bool) -> Result<()> {
         if !goes_on && !self.taken() {
             self.riding.spent = false;
+            if let Some(doc) = self.doc.as_ref() {
+                self.riding.prime_pass(doc, player.position());
+            }
             self.begin_writes(player.position());
         }
         let Some(doc) = self
