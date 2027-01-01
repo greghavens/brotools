@@ -7,7 +7,7 @@ use super::{
     desk::level,
     document, lanes,
     listed::List,
-    markers, marks,
+    looks, markers, marks,
     mixer::{Feed, Mixer, Strip},
     names,
     order::{self, Arranged, Order},
@@ -390,6 +390,17 @@ pub(super) fn rewrite(
             faders(&mut tree, mixer, below, homes, clock, before, now)
         }?;
     }
+    if let Ok(Some(mixer)) = &doc.mixer {
+        for home in homes {
+            let old = find(&before.tracks, home.origin);
+            let (Some(a), Some(b)) = (old, tracks.get(home.origin)) else {
+                continue;
+            };
+            let strip = mixer.strips.get(home.strip).ok_or("unknown strip")?;
+            // What a strip cannot take is named like any other edit.
+            _ = looks::write(&mut tree, (home.strip, strip), (a, b));
+        }
+    }
     refused.extend(stranded(before, now, &reached));
     names::rename(&mut tree, doc, homes, before, &tracks)?;
     let changes = Changes::between(lanes, before, &tracks, locked);
@@ -690,6 +701,8 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 16] {
         hidden,
         over,
         color,
+        // It is kept, and a session from before is without it.
+        file_color: _,
         comments,
         delay,
         listen,
@@ -1219,11 +1232,12 @@ fn align(a: &Track, b: &mut Track, was: Option<&Track>) {
     }
     if same_clips(&clips::uncolored(&a.clips), &clips::uncolored(&b.clips)) {
         // The file has no place for the colors, so they are not taken along.
-        let kept = b.clips.iter().map(|c| (c.props.color, c.props.moved));
+        let kept = b.clips.iter();
+        let kept = kept.map(|c| (c.props.color, c.props.file_color, c.props.moved));
         let kept = kept.collect::<Vec<_>>();
         b.clips.clone_from(&a.clips);
         for (clip, own) in b.clips.iter_mut().zip(kept) {
-            (clip.props.color, clip.props.moved) = own;
+            (clip.props.color, clip.props.file_color, clip.props.moved) = own;
         }
     }
     if let (Some(x), Some(y)) = (&a.midi, &mut b.midi) {
