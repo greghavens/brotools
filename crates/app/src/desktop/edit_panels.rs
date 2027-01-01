@@ -110,8 +110,10 @@ impl Studio {
     pub(super) fn edit_panels(&mut self, ctx: &egui::Context, frame: egui::Frame) {
         let mut panels = std::mem::take(&mut self.panels);
         let mut dock = None;
+        let mut target = ctx.available_rect();
+        target.min.x = (target.max.x - 90.).max(target.min.x);
         if panels.floating != [true; 2] {
-            egui::SidePanel::right("clip list")
+            target = egui::SidePanel::right("clip list")
                 .frame(frame)
                 .default_width(150.)
                 .width_range(81.0..=500.)
@@ -121,7 +123,9 @@ impl Studio {
                         let tab = panels.active;
                         ui.push_id(tab, |ui| self.panel_content(ui, tab));
                     }
-                });
+                })
+                .response
+                .rect;
         }
         for tab in [Tab::Clips, Tab::Notes] {
             if !panels.floating[tab as usize] {
@@ -134,7 +138,21 @@ impl Studio {
                 .default_size(vec2(270., 460.))
                 .resizable(true)
                 .show(ctx, |ui| {
-                    if ui.button("Dock to Edit").clicked() {
+                    let handle = ui
+                        .add(egui::Button::new("Dock to Edit").sense(egui::Sense::click_and_drag()))
+                        .on_hover_text("Click or drag to the right side of Edit");
+                    let over = handle
+                        .interact_pointer_pos()
+                        .is_some_and(|at| target.contains(at));
+                    if handle.dragged() {
+                        let color = ui.visuals().selection.bg_fill.gamma_multiply(if over {
+                            0.55
+                        } else {
+                            0.25
+                        });
+                        ctx.debug_painter().rect_filled(target, 0., color);
+                    }
+                    if handle.clicked() || (handle.drag_stopped() && over) {
                         dock = Some(tab);
                     }
                     self.panel_content(ui, tab);
@@ -170,7 +188,7 @@ mod tests {
             };
             ctx.run(input, |ctx| studio.edit_panels(ctx, egui::Frame::NONE))
         };
-        let click = |studio: &mut Studio, word: &str| -> Result<()> {
+        let gesture = |studio: &mut Studio, word: &str, to: Option<egui::Pos2>| -> Result<()> {
             frame(studio, vec![]);
             frame(studio, vec![]);
             let pos = frame(studio, vec![])
@@ -183,6 +201,12 @@ mod tests {
                 .ok_or_else(|| format!("missing {word}"))?;
             frame(studio, vec![egui::Event::PointerMoved(pos)]);
             for pressed in [true, false] {
+                let pos = if !pressed && let Some(end) = to {
+                    frame(studio, vec![egui::Event::PointerMoved(end)]);
+                    end
+                } else {
+                    pos
+                };
                 frame(
                     studio,
                     vec![egui::Event::PointerButton {
@@ -195,10 +219,15 @@ mod tests {
             }
             Ok(())
         };
-        click(&mut w.studio, "Notes")?;
+        gesture(&mut w.studio, "Notes", None)?;
         assert_eq!(w.studio.panels.active, Tab::Notes);
         w.studio.panels.detach(Tab::Notes);
-        click(&mut w.studio, "Dock to Edit")?;
+        gesture(&mut w.studio, "Dock to Edit", Some(egui::pos2(610., 350.)))?;
+        assert_eq!(w.studio.panels.floating, [false, true]);
+        gesture(&mut w.studio, "Dock to Edit", Some(egui::pos2(995., 350.)))?;
+        assert_eq!(w.studio.panels.floating, [false, false]);
+        w.studio.panels.detach(Tab::Notes);
+        gesture(&mut w.studio, "Dock to Edit", None)?;
         assert_eq!(w.studio.panels.floating, [false, false]);
         assert_eq!(w.studio.panels.active, Tab::Notes);
         assert_eq!(w.studio.doc, before);
