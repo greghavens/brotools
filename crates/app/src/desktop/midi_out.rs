@@ -28,7 +28,7 @@ const BATCH: usize = 256;
 const LAST: Duration = Duration::from_millis(500);
 
 /// What the system calls a port.
-type Id = (String, String);
+type Id = ((String, String), Option<u64>);
 type Opened = std::result::Result<(Sink, Id), String>;
 type Names = std::result::Result<Vec<Speaks>, String>;
 /// The ports of this computer, or of a test.
@@ -41,7 +41,7 @@ impl Default for Wall {
     fn default() -> Self {
         let open = |name: &str| -> Opened {
             let mut own = Output::for_notes(name)?;
-            let id = own.port().clone();
+            let id = (own.port().clone(), own.since());
             Ok((Box::new(move |bytes: &[u8]| own.send(bytes)), id))
         };
         Self {
@@ -675,7 +675,7 @@ impl Studio {
             .midi_out
             .known()
             .iter()
-            .map(|s| s.port.clone())
+            .map(|s| (s.port.clone(), s.since))
             .collect::<Vec<_>>();
         let names = self
             .midi_out
@@ -752,6 +752,9 @@ impl Studio {
         egui::Modal::new("midi outputs".into()).show(ctx, |ui| {
             ui.set_width(620.);
             ui.heading("MIDI Output Devices");
+if ui.button("Reconnect outputs").on_hover_text("Reopen devices after a quick unplug and reconnect").clicked(){
+for tube in self.midi_out.mouth.tubes().values(){tube.want().gone=true;let _=tube.say.try_send(Say::Wake);}
+}
             let all = names.iter().chain(next.keys()).chain(&wanted).cloned().collect::<BTreeSet<_>>();
             let list = egui::ScrollArea::vertical().max_height(320.);
             list.show(ui, |ui| {
