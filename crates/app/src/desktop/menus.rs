@@ -397,6 +397,13 @@ impl Studio {
                 }
             });
             ui.menu_button("Window", |ui| {
+                if ui
+                    .add(key_table::button(ui, "Session Search", "Win+Shift+S"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_search();
+                }
                 let hidden = window::hides(ui.ctx());
                 let hide = egui::Button::new("Hide All Floating Windows").selected(hidden);
                 let held = egui::Modifiers::ALT | egui::Modifiers::COMMAND;
