@@ -888,6 +888,7 @@ impl Studio {
     }
     /// One operation back, or on. Returns whether there was one.
     fn step(&mut self, redo: bool) -> Result<bool> {
+        self.end_hands(|_| true);
         // This can close a pass, which is an operation then.
         self.break_rides();
         let done = self.history.done();
@@ -1042,13 +1043,7 @@ impl Studio {
         };
         if let (Some(places), Some(plugs), Some(old)) = (&laid, &plugs, &self.doc) {
             plugs.lay(old, &doc, places);
-            for [i, n] in places {
-                let of = |d: &Session| {
-                    let own = d.tracks[*i].inserts[*n].foreign.as_ref();
-                    own.map_or(0, |f| f.instance)
-                };
-                self.rack.keep_own(of(old), of(&doc));
-            }
+            self.lay_owns(&doc, places);
         }
         if !replaces && (laid.is_some() || self.doc.as_ref().is_some_and(still)) {
             // Nothing that is playing or selected has changed.

@@ -56,16 +56,34 @@ impl Owns {
     }
 }
 impl plugins::Racks {
-    /// A plug-in plays on with other settings, for which it has another number. Its window
-    /// stays as it is.
-    pub(super) fn keep_own(&mut self, old: u64, new: u64) {
+    /// A plug-in has other settings, for which it has another number, and is shown as before.
+    /// The window of the one from before keeps the old number, so nothing that is done in
+    /// there counts any more. It closes once the next one has opened its own.
+    fn keep_own(&mut self, old: u64, new: u64) {
         let racks = self.open.iter_mut().filter(|r| r.own.of == old);
         racks.for_each(|r| r.own.of = new);
-        let shown = self.owns.shown.iter_mut().filter(|s| s.instance == old);
-        shown.for_each(|s| s.instance = new);
     }
 }
 impl Studio {
+    /// The plug-ins at these places have other settings in this session than in the open one.
+    pub(super) fn lay_owns(&mut self, doc: &Session, places: &[[usize; 2]]) {
+        for [i, n] in places {
+            let of = |d: &Session| {
+                let own = d.tracks[*i].inserts[*n].foreign.as_ref();
+                own.map_or(0, |f| f.instance)
+            };
+            let old = self.doc.as_ref().map_or(0, of);
+            self.rack.keep_own(old, of(doc));
+        }
+    }
+    /// Ends whatever a hand is on in these windows, ahead of other settings for them.
+    pub(super) fn end_hands(&mut self, of: impl Fn(u64) -> bool) {
+        let mut shown = std::mem::take(&mut self.rack.owns.shown);
+        for own in shown.iter_mut().filter(|s| of(s.instance)) {
+            self.end_own(own, None);
+        }
+        self.rack.owns.shown = shown;
+    }
     /// Notes which window is the main one.
     pub(super) fn note_window(&mut self, frame: &eframe::Frame) {
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
