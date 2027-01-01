@@ -1,7 +1,9 @@
 //! The Warp view of Elastic Audio tracks: what the mouse does to warp markers, and
 //! the work on the new files beside the window.
 use super::*;
-use brotools_engine::{Committed, Elastic, WarpEdit};
+use brotools_engine::{
+    Clips, Committed, Elastic, MediaPool, NewFile, Reserved, Warp, WarpEdit, WarpMoves, Watch,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const NAME: &str = "Elastic Audio";
@@ -22,6 +24,9 @@ pub(super) struct Warps {
     shown: BTreeSet<u64>,
     events: Events,
     drag: Option<Drag>,
+    /// Sounds to quantize once they are found, the state that they are for, and how often
+    /// they can still be looked for.
+    waits: Option<(u64, midi_ops::Quantizing, u8)>,
     /// The Trim tool stretches clips.
     pub tce: bool,
 }
@@ -242,6 +247,16 @@ impl Studio {
     }
     /// Looks for where sounds begin on the tracks that show it.
     pub(super) fn follow_warps(&mut self, ctx: &egui::Context) {
+        if self.warps.waits.is_some() {
+            if !self.is_searching()
+                && let Some((edits, how, left)) = self.warps.waits.take()
+                && edits == self.edits
+                && let Err(e) = self.quantize_sounds(how, left)
+            {
+                self.status = format!("Error · {e}");
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         let Some(doc) = &self.doc else { return };
         let rows = (0..doc.tracks.len()).filter(|&t| self.warps.shows(doc, t));
         let sight = (self.edits, rows.collect::<BTreeSet<_>>());
@@ -273,13 +288,135 @@ impl Studio {
         }
     }
     pub(super) fn warp(&mut self, edits: Vec<Edit>) -> Result<()> {
-        self.render(NAME, move |doc, path, pool, reserved, watch| {
-            let files = doc.warp_clips(path, pool, &edits, reserved, watch)?;
-            Ok(Committed {
-                files,
-                ..Default::default()
-            })
+        let tracks = edits.iter().map(|e| e.0.0).collect();
+        let now = self.stretch_live(&tracks);
+        self.stretch_by(now, move |doc, path, pool, reserved, watch| {
+            doc.warp_clips(path, pool, &edits, reserved, watch)
         })
+    }
+    /// All of these tracks stretch in real time.
+    fn stretch_live(&self, tracks: &BTreeSet<usize>) -> bool {
+        let live = |t: &usize| {
+            let track = self.doc.as_ref().and_then(|d| d.tracks.get(*t));
+            track.is_some_and(|t| t.props.real_time)
+        };
+        tracks.iter().all(live)
+    }
+    /// Changes what is stretched. What writes files is done beside the window. `now`,
+    /// where nothing is written, what plays goes on with the change.
+    fn stretch_by(
+        &mut self,
+        now: bool,
+        work: impl FnOnce(
+            &mut Session,
+            &std::path::Path,
+            &mut MediaPool,
+            &Reserved,
+            &Watch,
+        ) -> Result<Vec<NewFile>>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        if !now {
+            return self.render(NAME, move |doc, path, pool, reserved, watch| {
+                let files = work(doc, path, pool, reserved, watch)?;
+                Ok(Committed {
+                    files,
+                    ..Default::default()
+                })
+            });
+        }
+        self.may_render()?;
+        let before = self.doc.clone().ok_or("open a session")?;
+        let (mut next, mut pool) = (before.clone(), self.pool.clone());
+        let reserved = self.history.reserved(&self.path, &before);
+        work(
+            &mut next,
+            &self.path,
+            &mut pool,
+            &reserved,
+            &Watch::default(),
+        )?;
+        self.editing.carry = true;
+        let done = self.rendered(before, next, pool, (BTreeSet::new(), "Warped"));
+        self.editing.carry = false;
+        done
+    }
+    /// Moves the sounds and warp markers within the selected clips to a grid or a
+    /// groove, and the selected notes with them where there are any.
+    pub(super) fn quantize_events(&mut self, how: midi_ops::Quantizing) -> Result<()> {
+        self.quantize_sounds(how, 3)
+    }
+    fn quantize_sounds(&mut self, how: midi_ops::Quantizing, left: u8) -> Result<()> {
+        let area = self.work();
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let notes = how.notes().then(|| self.picked_notes().ok()).flatten();
+        let (mut moves, mut stay) = (WarpMoves::new(), 0);
+        let found = area.and_then(|area| {
+            let range = area.range;
+            let own = |t: &usize| doc.tracks[*t].props.elastic.is_some();
+            let rows = doc
+                .linked(area.tracks.iter().copied())
+                .into_iter()
+                .filter(own);
+            let rows = rows.collect::<BTreeSet<_>>();
+            let clips = match self.ranged() {
+                false => area.clips,
+                // Also those that are only in part within it.
+                true => rows
+                    .iter()
+                    .flat_map(|t| (0..doc.tracks[*t].clips.len()).map(|c| (*t, c)))
+                    .filter(|(t, c)| {
+                        let clip = &doc.tracks[*t].clips[*c];
+                        clip.start < range.end && range.start < clip.start + clip.frames
+                    })
+                    .collect::<Clips>(),
+            };
+            let hits = match self.hits(&rows) {
+                Ok(hits) => hits,
+                Err(missing) => return Ok(Some(missing)),
+            };
+            let area = (&clips, &range);
+            (moves, stay) = match &how.groove {
+                Some((groove, feel)) => doc.groove_events(area, &hits, groove, feel)?,
+                None => doc.quantize_events(area, &hits, &how.to, how.seed)?,
+            };
+            Ok(None)
+        });
+        match found {
+            Ok(Some(missing)) => {
+                let left = left.checked_sub(1);
+                let left = left.ok_or("the search for transients failed")?;
+                self.look_through(missing)?;
+                self.warps.waits = Some((self.edits, how, left));
+                self.status = "Looking for where sounds begin…".into();
+                return Ok(());
+            }
+            Err(e) if notes.is_none() => return Err(e),
+            _ => {}
+        }
+        let count = moves.values().map(Vec::len).sum::<usize>();
+        let stays = match stay {
+            0 => String::new(),
+            n => format!(" · {n} stay, as they cannot be stretched that far"),
+        };
+        if moves.is_empty() && notes.is_none() {
+            self.status = format!("No sound here has a line of the grid to go to{stays}");
+            return Ok(());
+        }
+        let now = self.stretch_live(&moves.keys().map(|m| m.0).collect());
+        self.stretch_by(now, move |doc, path, pool, reserved, watch| {
+            let files = doc.move_warps(path, pool, &moves, reserved, watch)?;
+            if let Some(notes) = notes {
+                midi_ops::Change::Quantize(how).apply(doc, &notes)?;
+            }
+            Ok(files)
+        })?;
+        if now {
+            let sounds = if count == 1 { "sound" } else { "sounds" };
+            self.status = format!("Quantized {count} {sounds}{stays}");
+        }
+        Ok(())
     }
     /// The selected clips, one for both sides of a pair.
     fn elastic_clips(&self) -> Result<Vec<(usize, usize)>> {
@@ -364,21 +501,35 @@ impl Studio {
     /// Another kind of Elastic Audio for a track, or none.
     pub(super) fn choose_elastic(&mut self, i: usize, how: Option<Elastic>) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let clips = doc.tracks[i].clips.iter().enumerate();
-        let warped = clips.filter(|(_, c)| c.props.warp.is_some());
-        let warped = warped.map(|(c, _)| (i, c)).collect::<Vec<_>>();
+        let warped = doc.elastic_clips(i);
+        let live = |w: &Warp| w.live.is_some();
+        let lives = warped.iter().any(|(t, c)| {
+            let warp = &doc.tracks[*t].clips[*c].props.warp;
+            warp.as_deref().is_some_and(live)
+        });
+        let was = doc.tracks[i].props.elastic.unwrap_or_default();
         let tracks = BTreeSet::from([i]);
         self.warps.events.0 = None;
-        if let Some(how) = how.filter(|_| !warped.is_empty()) {
-            let edits = warped.into_iter().map(|c| (c, WarpEdit::How(how)));
-            let edits = edits.collect::<Vec<_>>();
-            return self.render(NAME, move |doc, path, pool, reserved, watch| {
+        let edits = move |how| {
+            let edits = warped.iter().map(move |c| (*c, WarpEdit::How(how)));
+            edits.collect::<Vec<_>>()
+        };
+        if let Some(how) = how.filter(|_| !edits(was).is_empty()) {
+            let now = self.stretch_live(&tracks);
+            return self.stretch_by(now, move |doc, path, pool, reserved, watch| {
                 doc.set_elastic(&tracks, Some(how))?;
-                let files = doc.warp_clips(path, pool, &edits, reserved, watch)?;
-                Ok(Committed {
-                    files,
-                    ..Default::default()
-                })
+                doc.warp_clips(path, pool, &edits(how), reserved, watch)
+            });
+        }
+        if lives {
+            // What is heard now has to be somewhere first.
+            return self.stretch_by(false, move |doc, path, pool, reserved, watch| {
+                doc.stretch_live(&tracks, false)?;
+                let files = doc.warp_clips(path, pool, &edits(was), reserved, watch)?;
+                match doc.set_elastic(&tracks, None) {
+                    Ok(()) => Ok(files),
+                    Err(e) => Err(brotools_engine::discard(&files, e)),
+                }
             });
         }
         let done = if how.is_some() { "on" } else { "off" };
@@ -386,6 +537,28 @@ impl Studio {
             doc.set_elastic(&tracks, how)
         })?;
         self.view_warps(i, how.is_some());
+        Ok(())
+    }
+    /// Has a track stretched in real time, or into files.
+    pub(super) fn process_elastic(&mut self, i: usize, live: bool) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let how = doc.tracks[i].props.elastic;
+        let how = how.ok_or("choose a kind of Elastic Audio for this track first")?;
+        if doc.tracks[i].props.real_time == live {
+            return Ok(());
+        }
+        let warped = doc.elastic_clips(i).into_iter();
+        let edits = warped.map(|c| (c, WarpEdit::How(how))).collect::<Vec<_>>();
+        let tracks = BTreeSet::from([i]);
+        let now = live || edits.is_empty();
+        self.stretch_by(now, move |doc, path, pool, reserved, watch| {
+            doc.stretch_live(&tracks, live)?;
+            doc.warp_clips(path, pool, &edits, reserved, watch)
+        })?;
+        if now {
+            let how = if live { "in real time" } else { "into files" };
+            self.status = format!("{NAME} is processed {how}");
+        }
         Ok(())
     }
 }
