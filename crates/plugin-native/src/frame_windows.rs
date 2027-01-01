@@ -140,7 +140,7 @@ impl Frame {
         // SAFETY: the window is there.
         #[allow(unsafe_code)]
         let dpi = unsafe { GetDpiForWindow(self.own) };
-        (dpi > 0).then(|| dpi as f32 / 96.)
+        (dpi > 0).then_some(dpi as f32 / 96.)
     }
     /// How large the window in it is.
     pub fn inside(&self) -> Option<Size> {
