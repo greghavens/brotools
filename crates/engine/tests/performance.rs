@@ -107,6 +107,7 @@ fn four() -> Session {
 #[test]
 fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
     let mut live = four();
+    live.show_note_clips(0, true)?;
     live.settle_note_clips(None)?;
     let before = live.clone();
     live.split(0, 0, 48000)?;
