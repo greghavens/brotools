@@ -68,7 +68,7 @@ fn free(next: u64, sessions: &[&Session]) -> u64 {
 /// An audio track that has no place in the opened file.
 fn comes(track: &Track) -> bool {
     let props = &track.props;
-    let sounds = !track.routing.auxiliary && track.midi.is_none();
+    let sounds = !track.routing.auxiliary && track.midi.is_none() && !track.is_master();
     let audio = sounds && props.vca.is_none() && props.folder.is_none();
     // A playlist that is not showing belongs to its track, and is named as such.
     audio && !props.aside && track.origin.is_none_or(|o| o & (NEW | STRAY) != 0)
