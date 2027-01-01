@@ -93,6 +93,29 @@ impl Change {
     }
 }
 
+static ACTIVE: std::sync::Mutex<Vec<SocketAddr>> = std::sync::Mutex::new(Vec::new());
+struct Permit(SocketAddr);
+impl Permit {
+    fn acquire(address: SocketAddr) -> std::io::Result<Self> {
+        let mut busy = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.len() >= 8 || busy.contains(&address) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "MOTU adapter busy",
+            ));
+        }
+        busy.push(address);
+        Ok(Self(address))
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|a| *a != self.0);
+    }
+}
 impl Input {
     /// Start a single read or explicit change. Keep only one request in flight
     /// per interface. Join off the audio thread. On error read again before retrying.
@@ -100,9 +123,13 @@ impl Input {
         self,
         change: Option<Change>,
     ) -> std::io::Result<JoinHandle<Result<Settings, String>>> {
+        let permit = Permit::acquire(self.address)?;
         thread::Builder::new()
             .name("MOTU input".into())
-            .spawn(move || self.exchange(change, Duration::from_secs(2)))
+            .spawn(move || {
+                let _permit = permit;
+                self.exchange(change, Duration::from_secs(2))
+            })
     }
     fn exchange(self, change: Option<Change>, timeout: Duration) -> Result<Settings, String> {
         let agent: Agent = Agent::config_builder()
