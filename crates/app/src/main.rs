@@ -597,6 +597,8 @@ struct Renderer {
     retiring: bool,
     /// Its frames are not those of the session.
     aside: bool,
+    /// See `stage::Stage::coded`.
+    coded: u64,
     playing: bool,
     applied: Option<u64>,
     /// Live inputs sound through its buses in this block.
@@ -642,6 +644,7 @@ impl Renderer {
             beside,
             retiring: false,
             aside: false,
+            coded: 0,
             playing: true,
             applied: None,
             carries: false,
