@@ -502,6 +502,12 @@ impl Controls<'_> {
     fn show(&self, ui: &mut egui::Ui, places: &Places, touched: &mut Vec<What>) -> Option<Ask> {
         let (now, slot) = (self.now, self.slot);
         let mut ask = None;
+        let mut view = None;
+        let mut show = |response: &egui::Response, kind: fn(u8) -> What| {
+            if let Ok(n) = u8::try_from(slot) {
+                view = tracks::reveal_control(response, self.track, kind(n)).or(view.take());
+            }
+        };
         let pre = Key::new("Pre-fader", "Ahead of the fader and the mute of the track");
         let (place, word) = places.pre;
         if plate(ui, place, pre.lit(now.pre_fader, BLUE), word).clicked() {
@@ -532,11 +538,19 @@ impl Controls<'_> {
                     (_, PanSide::Right) => "Right pan",
                 };
                 let mut held = mix::dial(ui, knob, name, value);
+                let what: fn(u8) -> What = match side {
+                    PanSide::Left => |n| What::SendPan(n, PanSide::Left),
+                    PanSide::Right => |n| What::SendPan(n, PanSide::Right),
+                };
+                if let Some(r) = ui.ctx().read_response(ui.id().with(name)) {
+                    show(&r, what);
+                }
                 if let Some(field) = field {
                     let typed = ui.put(field, tracks::pan_field(value));
                     held |= typed.is_pointer_button_down_on();
+                    show(&typed, what);
                 }
-                if held {
+                if held && !mix::view_keys(ui) {
                     self.touch_pan(side, touched);
                 }
             }
@@ -548,7 +562,9 @@ impl Controls<'_> {
             next.pan = Some(pan);
         }
         let mute = Key::new("Mute send", "Mute").lit(now.mute, ORANGE);
-        if plate(ui, places.mute, mute, "M").clicked() {
+        let button = plate(ui, places.mute, mute, "M");
+        show(&button, What::SendMute);
+        if button.clicked() {
             let slots = slot..slot + 1;
             let (every, on) = (false, !now.mute);
             ask = Some(Ask::MuteSends { slots, every, on });
@@ -558,6 +574,9 @@ impl Controls<'_> {
             let typed = places
                 .level
                 .map(|at| ui.put(at, mix::decibel_field(&mut next.gain)));
+            if let Some(r) = &typed {
+                show(r, What::Send);
+            }
             let typed = typed.is_some_and(|t| t.is_pointer_button_down_on());
             let held = mix::fader(
                 ui,
@@ -565,13 +584,18 @@ impl Controls<'_> {
                 &mut next.gain,
                 self.track.props.automation.trim,
             );
+            if let Some(r) = ui.ctx().read_response(ui.id().with("fader")) {
+                show(&r, What::Send);
+            }
             if (held || typed)
+                && !mix::view_keys(ui)
                 && let Ok(slot) = u8::try_from(slot)
             {
                 touched.push(What::Send(slot));
             }
         });
-        ask.or((next != *now).then_some(Ask::Send(slot, next)))
+        view.or(ask)
+            .or((next != *now).then_some(Ask::Send(slot, next)))
     }
     /// A linked side is held along with the one under the mouse.
     fn touch_pan(&self, side: PanSide, touched: &mut Vec<What>) {
