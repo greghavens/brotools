@@ -74,11 +74,20 @@ fn compare(raw: &[u8], project: &Path, audio: &Path, refused: bool) -> Counts {
     let read = |name: &str| -> Value {
         serde_json::from_slice(&fs::read(project.join(name)).unwrap()).unwrap()
     };
-    let (doc, report) = (read("Session.brotools"), read("Import.json"));
+    let (mut doc, report) = (read("Session.brotools"), read("Import.json"));
     assert_eq!(fs::read(project.join("Source.ptx")).unwrap(), raw);
     let source = Source::new(raw);
     index::follow(&source.d).unwrap();
     assert_eq!(doc["sample_rate"], source.rate);
+    // Folders without audio hold nothing of what is compared here.
+    let basic = |t: &Value| t["props"]["folder"].is_object() && t["routing"]["auxiliary"] != true;
+    let tracks = doc["tracks"].as_array_mut().unwrap();
+    let all = tracks.len();
+    tracks.retain(|t| !basic(t));
+    if let Some(strips) = source.top(0x2624).filter(|_| tracks.len() < all) {
+        let folders = source.kids(strips, 0x263b).len();
+        assert_eq!(all - tracks.len(), folders, "folders");
+    }
     let mut counts = Counts::new();
     edits::audio(&source, &doc, &report, project, audio, &mut counts);
     edits::notes(&source, &doc, &report, &mut counts);
