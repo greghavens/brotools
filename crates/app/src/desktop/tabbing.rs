@@ -5,7 +5,6 @@ use brotools_engine::{Clips, Kind, Recorded, Transient};
 use egui::{Key, Modifiers};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    ops::Range,
     sync::Weak,
     thread,
 };
@@ -51,6 +50,12 @@ struct Spot {
     /// Not while it moves with the playback.
     cursor: Option<u64>,
 }
+/// Where a clip or its clip group starts and ends, which group, and which clip otherwise.
+type Place = (u64, u64, Option<u32>, (usize, usize));
+fn place(clip: &brotools_engine::Clip, at: (usize, usize)) -> Place {
+    let (span, group) = (clip.span(), clip.props.groups.first().map(|g| g.id));
+    (span.start, span.end, group, group.map_or(at, |_| (0, 0)))
+}
 #[derive(Default)]
 pub(super) struct Tabbing {
     pub on: bool,
@@ -61,6 +66,8 @@ pub(super) struct Tabbing {
     /// button was on.
     waiting: Vec<(Step, bool)>,
     from: Option<Spot>,
+    /// The clip that was selected last from here, by its place.
+    last: Option<((Spot, u64), Place)>,
     /// Clips to separate once they are known.
     pub cut: Option<at_transients::Cut>,
 }
@@ -181,44 +188,76 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
+    /// The clips on these tracks in their order, each clip group once, with a clip of each.
+    fn row_of_clips(&self, rows: &BTreeSet<usize>) -> BTreeMap<Place, (usize, usize)> {
+        let mut all = BTreeMap::new();
+        let Some(doc) = &self.doc else { return all };
+        for &t in rows {
+            // Both sides of a pair are one.
+            let upper = doc.linked([t]).first().copied().unwrap_or(t);
+            for (c, clip) in doc.tracks[t].clips.iter().enumerate() {
+                all.entry(place(clip, (upper, c))).or_insert((t, c));
+            }
+        }
+        all
+    }
     fn select_beside(&mut self, step: Step) -> Result<()> {
         let span = self.chosen_span()?;
         let now = span.range();
-        let rows = self.tab_rows()?;
+        let all = self.row_of_clips(&self.tab_rows()?);
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let mut found: Option<Range<u64>> = None;
-        for &t in &rows {
-            for c in 0..doc.tracks[t].clips.len() {
-                let clip = &doc.tracks[t].clips[c];
-                // A clip group is one clip.
-                let clip = match clip.props.groups.is_empty() {
-                    true => clip.start..clip.start + clip.frames,
-                    false => doc.clip_range(&doc.whole_clips(&Clips::from([(t, c)]))?)?,
-                };
-                let beside = match (now.is_empty(), step.back) {
-                    (true, false) => clip.start >= now.start,
-                    (true, true) => clip.end <= now.start,
-                    (false, false) => clip.start > now.start && clip.end > now.end,
-                    (false, true) => clip.start < now.start && clip.end < now.end,
-                };
-                let nearer = |old: &Range<u64>| match step.back {
-                    true => (clip.end, clip.start) > (old.end, old.start),
-                    false => (clip.start, clip.end) < (old.start, old.end),
-                };
-                if beside && found.as_ref().is_none_or(nearer) {
-                    found = Some(clip);
-                }
-            }
-        }
-        let mut to = found.ok_or(match step.back {
+        // The clip that was reached last, or the one that is selected.
+        let here = (self.spot(), self.history.revision());
+        let last = self.tabbing.last.as_ref().filter(|l| l.0 == here);
+        let own = |(t, c): (usize, usize)| {
+            let upper = doc.linked([t]).first().copied().unwrap_or(t);
+            let clip = doc.tracks.get(upper)?.clips.get(c)?;
+            Some(place(clip, (upper, c)))
+        };
+        let same = || {
+            all.keys()
+                .copied()
+                .find(|p| (p.0, p.1) == (now.start, now.end))
+        };
+        let from = last
+            .map(|l| l.1)
+            .or(self.selection.and_then(own))
+            .or_else(same);
+        // What the tracks of an edit group have alike was selected at once.
+        let other = |p: &Place| {
+            from.is_none_or(|f| (p.0, p.1) != (f.0, f.1) || p.3.0 == f.3.0 || p.2 != f.2)
+        };
+        let beside = |p: &Place| match (from, now.is_empty(), step.back) {
+            (Some(f), _, false) => *p > f,
+            (Some(f), _, true) => *p < f,
+            (None, true, false) => p.0 >= now.start,
+            (None, true, true) => p.1 <= now.start,
+            (None, false, false) => p.0 > now.start && p.1 > now.end,
+            (None, false, true) => p.0 < now.start && p.1 < now.end,
+        };
+        let mut found = all.iter().filter(|(p, _)| other(p) && beside(p));
+        let found = match step.back {
+            true => found.next_back(),
+            false => found.next(),
+        };
+        let (&to, &(t, c)) = found.ok_or(match step.back {
             true => "there is no clip before this",
             false => "there is no clip after this",
         })?;
-        if step.extend {
-            to = now.start.min(to.start)..now.end.max(to.end);
+        if edits::hidden(doc, &Clips::from([(t, c)]))? {
+            return Err(edits::HIDDEN.into());
         }
-        self.mark(tools::Span::over(span.tracks(), &to))?;
+        if step.extend {
+            let range = now.start.min(to.0)..now.end.max(to.1);
+            self.mark(tools::Span::over(span.tracks(), &range))?;
+        } else {
+            self.pick_clip(t, c);
+            if self.stands() {
+                self.run(Action::Place(to.0))?;
+            }
+        }
         self.picked();
+        self.tabbing.last = Some(((self.spot(), self.history.revision()), to));
         Ok(())
     }
     /// The selection goes on to the song start.
