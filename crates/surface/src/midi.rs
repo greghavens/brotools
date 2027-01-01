@@ -1,7 +1,7 @@
 //! Real MIDI ports through midir. All unsafe calls stay inside that crate.
 use crate::{
     Names, Pair, Port, Ports, Protocol, console,
-    identity::{Called, Identity, Port as Listed},
+    identity::{Identity, Port as Listed},
     inputs::Inputs,
     keys::{Found, Gate as Keys, Line, Source, Watch},
     wire::messages,
@@ -35,8 +35,8 @@ pub struct Midi {
 }
 
 /// What the inputs and outputs are called, for surfaces and keyboards alike.
-static CALLED: Mutex<Option<(Inputs, Called)>> = Mutex::new(None);
-fn called<T>(ask: impl FnOnce(&mut (Inputs, Called)) -> T) -> T {
+static CALLED: Mutex<Option<(Inputs, Inputs)>> = Mutex::new(None);
+fn called<T>(ask: impl FnOnce(&mut (Inputs, Inputs)) -> T) -> T {
     ask(lock(&CALLED).get_or_insert_default())
 }
 
@@ -248,7 +248,7 @@ fn inputs<T>(
 }
 fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
     let list = list(to, MidiOutputPort::id);
-    let names = called(|c| c.1.names(&list.listed));
+    let names = called(|c| c.1.look(&list.listed));
     (list, names)
 }
 
@@ -300,7 +300,7 @@ impl Ports for Midi {
                 true => None,
                 false => {
                     let out = known.1.locate(&pair.output, &sinks.listed, &outputs)?;
-                    c.1.rename(&sinks.listed[out], &pair.output);
+                    c.1.called.rename(&sinks.listed[out], &pair.output);
                     Some(out)
                 }
             };
@@ -401,6 +401,7 @@ pub(crate) struct Taken(#[allow(dead_code)] Ear);
 pub(crate) struct Said {
     to: MidiOutputConnection,
     pub port: Listed,
+    pub since: Option<u64>,
     /// Last, so the port has closed before another can take it.
     _claim: Claim,
 }
@@ -415,6 +416,7 @@ pub struct Speaks {
     pub name: String,
     /// What the system calls it. Another device has another one, as far as the system goes.
     pub port: (String, String),
+    pub since: Option<u64>,
     /// The input of the same device, if that is sure.
     pub twin: Option<String>,
     pub possible_inputs: Vec<String>,
@@ -438,6 +440,7 @@ pub fn speakers() -> Result<Vec<Speaks>, String> {
         });
         Speaks {
             name,
+            since: called(|c| c.1.since(port)),
             port: port.clone(),
             possible_inputs: sources
                 .listed
@@ -470,10 +473,11 @@ pub(crate) fn say(name: &str, notes: bool) -> Result<Said, String> {
     let turn = turn_soon()?;
     let to = output()?;
     let (all, names) = outputs(&to);
-    drop(turn);
     let at = names.iter().position(|n| n == name);
     let at = at.ok_or_else(|| format!("{name} is not there"))?;
     let port = all.listed[at].clone();
+    let since = called(|c| c.1.since(&port));
+    drop(turn);
     let claim = Claim::output(
         &port,
         if notes {
@@ -486,6 +490,7 @@ pub(crate) fn say(name: &str, notes: bool) -> Result<Said, String> {
         .connect(&all.ports[at], "out")
         .map_err(|e| e.to_string())?;
     Ok(Said {
+        since,
         to,
         port,
         _claim: claim,
