@@ -394,9 +394,14 @@ macro_rules! controls {
             pub fn trim_at(&self, frame: u64) -> f32 {
                 Curve::new(self.trim_points(), frame).sample()
             }
-            fn merge_trim(&mut self, made: &mut crate::automation::Products) -> Result<()> {
+            pub(super) fn merge_trim(&mut self, made: &mut crate::automation::Products) -> Result<()> {
                 if self.trim_points().is_empty() {
                     return Ok(());
+                }
+                if !crate::automation::valid(self.trim_points(), MAX_GAIN)
+                    || !crate::automation::valid(&self.gain_points, MAX_GAIN)
+                {
+                    return Err("invalid volume or Trim automation".into());
                 }
                 let lanes = [&self.gain_points, self.trim_points()].into_iter()
                     .filter(|p| !p.is_empty()).cloned().collect();
