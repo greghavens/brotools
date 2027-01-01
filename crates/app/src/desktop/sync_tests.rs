@@ -77,3 +77,69 @@ fn playback_follows_a_code_from_its_place_until_it_stops() -> Result<()> {
     assert!(room.studio.playback.is_none() && room.studio.sync.online);
     Ok(())
 }
+
+/// The code of a machine comes in on input 4, and what the machine plays on input 1.
+#[test]
+fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<()> {
+    const HZ: u32 = 48_000;
+    let mut room = Room::new()?;
+    let ctx = egui::Context::default();
+    let rate = Rate::ALL.into_iter().find(|r| r.0.drops()).unwrap().0;
+    let start = rate.frame([1, 0, 0, 0]).unwrap();
+    let code = Timecode { rate, start };
+    room.studio.doc.as_mut().unwrap().timecode = code;
+    let setup = &mut room.studio.sync.setup;
+    (setup.ltc_in, setup.ltc_out, setup.generates_ltc) = (Some(3), Some(1), true);
+    room.studio.preferences.insertion = true;
+    room.press(1, crate::desktop::arm::Press::Record);
+    room.studio.cursor = 60_000;
+    room.studio.turn_online();
+    room.studio.tape.ready = true;
+    // No two places close to each other sound alike.
+    let sound = |at: i64| ((at * 7_919) % 30_011) as f32 / 60_022.;
+    let mut machine = crate::ltc::Coder::new(0, code, HZ);
+    let mut reader = brotools_surface::ltc::Reader::new(HZ);
+    let (began, mut told) = (Instant::now(), vec![]);
+    for block in 0..700i64 {
+        let first = block * 256;
+        let at = began + Duration::from_secs_f64(first as f64 / f64::from(HZ));
+        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+        let frames = (first..first + 256).flat_map(|n| {
+            // It is switched off after two seconds and a half.
+            let level = if n < 120_000 { machine.level(n) } else { 0. };
+            [sound(n), 0., 0., level]
+        });
+        let out = room.block_at(at, &frames.collect::<Vec<_>>());
+        for (n, x) in (first..).zip(out.iter().skip(1).step_by(2)) {
+            told.extend(reader.push(*x).map(|w| (n, w)));
+        }
+        room.studio.poll_playback(&ctx);
+        room.studio.poll_sync(&ctx, true);
+    }
+    assert!(room.studio.tape.live.is_none(), "{}", room.studio.status);
+    assert!(room.studio.sync.online, "{}", room.studio.sync.trouble);
+    // Each frame that goes out is heard as the same one of the machine ends there.
+    assert!(told.len() > 20, "{told:?}");
+    for (_, word) in &told {
+        let place = placed(rate, &word.code, HZ).unwrap() - code.origin(HZ) as f64;
+        let heard = word.end + 240.;
+        assert!((place - heard).abs() < 1.5, "{place} {heard}");
+    }
+    // What the machine played at each place lies there.
+    let doc = room.studio.doc.as_ref().unwrap();
+    let clip = doc.tracks[1].clips.last().unwrap();
+    assert!(
+        clip.start == 60_000 && clip.frames > 70_000,
+        "{} {}",
+        clip.start,
+        clip.frames
+    );
+    let path = room.studio.path.parent().unwrap().join(&clip.media);
+    let file = hound::WavReader::open(path)?;
+    let all = file.into_samples::<f32>().skip(clip.offset as usize);
+    for (n, x) in (60_000..61_000).zip(all) {
+        let (got, wanted) = (x?, sound(n));
+        assert!((got - wanted).abs() < 0.001, "{n}: {got} {wanted}");
+    }
+    Ok(())
+}
