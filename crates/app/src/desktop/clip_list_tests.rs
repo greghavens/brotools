@@ -161,6 +161,34 @@ fn listed_time_stamps_follow_source_trims_and_spot_without_changing_media() -> R
     Ok(())
 }
 #[test]
+fn compact_refresh_refusal_removes_published_media() -> Result<()> {
+    let mut w = listed()?;
+    let before = doc(&w).clone();
+    let mut staged = before.clone();
+    let home = w.studio.path.parent().unwrap().to_owned();
+    let rows = [staged.loose[0].row()].into();
+    let files = staged.compact_listed(&w.studio.path, &rows, &Default::default())?;
+    let path = home.join(&staged.loose[0].media);
+    assert!(path.exists());
+    staged.minimum_frames = Some(brotools_engine::LATEST + 1);
+    let revision = w.studio.revision();
+    let job = std::thread::spawn(move || Ok((staged, files)));
+    w.studio.exporting = Some(super::super::export_ptx::Exporting::Compact(revision, job));
+    let ctx = egui::Context::default();
+    let until = Instant::now() + Duration::from_secs(20);
+    while w.studio.is_exporting() {
+        assert!(Instant::now() < until);
+        let _ = ctx.run(Default::default(), |ctx| w.studio.export_window(ctx));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(w.studio.status.starts_with("Error"), "{}", w.studio.status);
+    assert!(!path.exists());
+    assert!(home.join("one.wav").exists());
+    assert_eq!(w.studio.revision(), revision);
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
 fn compact_disposes_of_copies_if_the_session_changed() -> Result<()> {
     let mut w = listed()?;
     let folder = w.studio.path.parent().unwrap().join("Audio Files");
