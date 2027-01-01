@@ -133,7 +133,9 @@ impl Session {
             song.events.push(sign);
         }
         song.start = score.frame_at_tick(there)?;
-        self.slide_ticks(cut, by(there, 0), true, true)?;
+        let all = 0..self.tracks.len();
+        self.slide_ticks(cut, by(there, 0), &all.clone().collect(), true)?;
+        self.set_placed(all);
         self.put_song(song)?;
         self.sounds(&heard)
     }
@@ -162,7 +164,9 @@ impl Session {
         song.start -= u64::try_from(samples)?.min(song.start);
         let heard = self.lasting(&(0..0))?;
         widen(&mut song, 0, ticks, true)?;
-        self.slide_ticks(0..0, by(0, ticks), true, true)?;
+        let all = 0..self.tracks.len();
+        self.slide_ticks(0..0, by(0, ticks), &all.clone().collect(), true)?;
+        self.set_placed(all);
         self.put_song(song)?;
         self.sounds(&heard)
     }
