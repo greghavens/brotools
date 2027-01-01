@@ -128,14 +128,12 @@ impl Local {
         if let std::collections::btree_map::Entry::Vacant(entry) =
             self.opened.entry(name.to_owned())
         {
+            let parent = path
+                .parent()
+                .ok_or("missing recording folder")?
+                .canonicalize()?;
             if !path.symlink_metadata()?.is_dir()
-                || path.canonicalize()?.parent()
-                    != Some(
-                        path.parent()
-                            .unwrap_or(Path::new("."))
-                            .canonicalize()?
-                            .as_path(),
-                    )
+                || path.canonicalize()?.parent() != Some(parent.as_path())
             {
                 return Err("recording subfolder must be inside the chosen folder".into());
             }
@@ -230,6 +228,12 @@ impl<'a> Sources<'a> {
             .subfolders
             .and_then(|m| m.get(fid))
             .and_then(Value::as_str);
+        // Check selected IDs only, so an unavailable alternate can still
+        // offer the user a separate main-only open.
+        let expected = self.hashes.and_then(|m| m.get(fid)).and_then(Value::as_str);
+        if (folder.is_some() || self.hashes.is_some()) && expected.is_none() {
+            return Err(format!("missing source hash for {leaf}").into());
+        }
         if self
             .origins
             .insert((folder, leaf.to_lowercase()), origin)
@@ -260,11 +264,7 @@ impl<'a> Sources<'a> {
             super::copy_recording(src, &mut out)?;
             out.sync_all()?;
         }
-        if let Some(hashes) = self.hashes {
-            let expected = hashes
-                .get(fid)
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("missing source hash for {leaf}"))?;
+        if let Some(expected) = expected {
             let actual = match self.verified.entry(media.clone()) {
                 std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
                 std::collections::btree_map::Entry::Vacant(empty) => {
@@ -397,10 +397,9 @@ pub(super) fn import(
                 .get(id.as_str())
                 .and_then(|f| f["path"].as_str())
                 .and_then(|origin| origin.rsplit(['/', '\\']).nth(1));
-            if !hashes.is_some_and(|m| m.contains_key(id))
-                || !name
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty() && Some(s) == parent)
+            if !name
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && Some(s) == parent)
             {
                 return Err(format!("invalid recording subfolder for {id}").into());
             }
