@@ -134,6 +134,7 @@ pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
 pub(super) const SEND_METERS: &str = "Show Send Assignment Level Meter";
 const DEVICES: &str = "playback_engine";
 const SENDS: &str = "show_send_assignment_level_meter";
+const LOCK_PERCENT: &str = "shuttle_lock_percent";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
 const KEYS: &str = "keyboard_shortcuts";
@@ -320,6 +321,12 @@ impl Preferences {
         if let Some(mode) = keypad::Mode::ALL.iter().find(named) {
             keypad.mode = mode.0;
         }
+        if let Some(value) = saved["operation"][LOCK_PERCENT]
+            .as_u64()
+            .filter(|n| (50..=800).contains(n))
+        {
+            keypad.lock_percent = value as u16;
+        }
         let apart = &saved["operation"][APART];
         keypad.apart = apart.as_bool().unwrap_or(keypad.apart);
         let monitor = &saved["midi"][MONITOR];
@@ -499,6 +506,11 @@ impl Studio {
             self.keypad.choices.mode = now.keypad.mode;
             let own = keypad::Mode::ALL.iter().find(|m| m.0 == now.keypad.mode);
             self.keep_preference("operation", KEYPAD, own.map(|m| m.1).into());
+        }
+        if now.keypad.lock_percent != was.keypad.lock_percent {
+            let value = now.keypad.lock_percent.clamp(50, 800);
+            self.keypad.choices.lock_percent = value;
+            self.keep_preference("operation", LOCK_PERCENT, value.into());
         }
         if now.keypad.apart != was.keypad.apart {
             self.keypad.choices.apart = now.keypad.apart;
