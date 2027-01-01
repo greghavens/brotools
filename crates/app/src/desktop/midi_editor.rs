@@ -852,8 +852,9 @@ impl Studio {
         if ed.score {
             let any = !ed.hand.chosen.is_empty();
             let holds = self.editors.held.is_some();
+            let unmute = self.notes_muted(ed);
             let mut menu = |ui: &mut egui::Ui, ed: &mut Editor| {
-                notes_menu(ui, ed, any, holds, &mut asked);
+                notes_menu(ui, ed, any, holds, unmute, &mut asked);
             };
             self.score_body(ui, body, ed, &mut menu);
         } else {
@@ -934,6 +935,15 @@ impl Studio {
                 self.marker_at(frame, Some(track.name.clone()));
             }
         }
+    }
+    fn notes_muted(&self, ed: &Editor) -> bool {
+        let Some(doc) = &self.doc else { return false };
+        !ed.hand.chosen.is_empty()
+            && ed
+                .hand
+                .chosen
+                .iter()
+                .all(|&(t, on)| roll::events(doc, t).get(on).is_some_and(|e| e.muted()))
     }
     fn muted(&self, shown: &BTreeSet<usize>) -> (bool, bool) {
         let Some(doc) = &self.doc else {
@@ -1366,7 +1376,9 @@ impl Studio {
                     }
                     let events = roll::events(doc, t);
                     let sounding = self.score.notes.get(t).into_iter().flatten().filter(|n| {
-                        events[n.on].tick <= at && n.off.is_some_and(|end| at < events[end].tick)
+                        !events[n.on].muted()
+                            && events[n.on].tick <= at
+                            && n.off.is_some_and(|end| at < events[end].tick)
                     });
                     active.extend(sounding.map(|n| (t, n.on)).take(64 - active.len()));
                     if active.len() == 64 {
@@ -1410,7 +1422,7 @@ impl Studio {
         let any = !ed.hand.chosen.is_empty() || ed.hand.span.is_some();
         let holds = self.editors.held.is_some();
         egui::Popup::context_menu(&press).show(|ui| {
-            notes_menu(ui, ed, any, holds, asked);
+            notes_menu(ui, ed, any, holds, self.notes_muted(ed), asked);
         });
 
         // Lanes, one below the other.
@@ -2551,7 +2563,14 @@ fn window_menu(ui: &mut egui::Ui, ed: &mut Editor, layout: &mut Layout) -> bool 
     ui.checkbox(&mut ed.above, "Keep Window On Top");
     changed
 }
-fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked: &mut Option<Ask>) {
+fn notes_menu(
+    ui: &mut egui::Ui,
+    ed: &mut Editor,
+    any: bool,
+    holds: bool,
+    unmute: bool,
+    asked: &mut Option<Ask>,
+) {
     ui.menu_button("Tools", |ui| {
         for (kit, name) in [
             (Kit::Zoom, "Zoomer"),
@@ -2594,15 +2613,18 @@ fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked:
         ("Clear", Do::Clear, any),
         ("Separate", Do::Separate, true),
         ("Consolidate", Do::Consolidate, any),
+        (
+            if unmute { "Unmute" } else { "Mute" },
+            Do::Mute(!unmute),
+            !ed.hand.chosen.is_empty(),
+        ),
     ] {
         if ui.add_enabled(on, egui::Button::new(name)).clicked() {
             *asked = Some(Ask::Command(act));
             ui.close();
         }
     }
-    for name in ["Mute", "MIDI Real-Time Properties"] {
-        ui.add_enabled(false, egui::Button::new(name));
-    }
+    ui.add_enabled(false, egui::Button::new("MIDI Real-Time Properties"));
     if ui.button("MIDI Operations").clicked() {
         *asked = Some(Ask::Operations);
         ui.close();
