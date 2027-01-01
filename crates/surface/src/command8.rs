@@ -5,7 +5,7 @@
 use crate::{
     Button::{self, *},
     StripKey,
-    codec::{Codec, Face, Input, Io, STRIPS, Sent, Slot},
+    codec::{Codec, Face, Input, Io, STRIPS, Sent, Slot, lamps},
     model::{Pot, fit, shorten},
     wire::{Message, Parser},
 };
@@ -84,18 +84,9 @@ fn sysex(body: &[u8]) -> Vec<u8> {
     out.push(0xf7);
     out
 }
-/// Eleven lamps, the first on the left.
-fn lamps(pot: Pot) -> u16 {
-    let step = |x: f32, steps: f32| (x.clamp(0., 1.) * steps).round() as u16;
-    match pot {
-        Pot::Off => 0,
-        Pot::Pan(at) => 1 << step((at + 1.) / 2., 10.),
-        Pot::Level(x) => (2 << step(x, 10.)) - 1,
-        Pot::Width(x) => {
-            let side = step(x, 5.);
-            ((2 << (2 * side)) - 1) << (5 - side)
-        }
-    }
+/// Eleven lamps.
+fn ring(pot: Pot) -> u16 {
+    lamps(pot, 11)
 }
 
 impl Command8 {
@@ -255,7 +246,7 @@ impl Codec for Command8 {
                 let at = (at.clamp(0., 1.) * 127.).round() as u8;
                 sent.put(Slot::Fader(i), &[0xb0, n, at], now, out);
             }
-            let ring = lamps(strip.pot);
+            let ring = ring(strip.pot);
             let ring = [0, n | ((ring >> 7) << 3) as u8, (ring & 0x7f) as u8];
             sent.put(Slot::Ring(i), &sysex(&ring), now, out);
             let mut line = |slot, cell: u8, text: Vec<u8>| {
@@ -282,14 +273,11 @@ mod tests {
     #[test]
     fn rings_light_from_the_left() {
         // The three positions the capture notes give.
-        assert_eq!(lamps(Pot::Pan(0.)), 0x20);
-        assert_eq!(lamps(Pot::Pan(-1.)), 1);
-        assert_eq!(lamps(Pot::Pan(1.)), 1 << 10);
-        assert_eq!((lamps(Pot::Level(0.)), lamps(Pot::Level(1.))), (1, 0x7ff));
-        assert_eq!(
-            (lamps(Pot::Width(0.)), lamps(Pot::Width(1.))),
-            (0x20, 0x7ff)
-        );
-        assert_eq!(lamps(Pot::Off), 0);
+        assert_eq!(ring(Pot::Pan(0.)), 0x20);
+        assert_eq!(ring(Pot::Pan(-1.)), 1);
+        assert_eq!(ring(Pot::Pan(1.)), 1 << 10);
+        assert_eq!((ring(Pot::Level(0.)), ring(Pot::Level(1.))), (1, 0x7ff));
+        assert_eq!((ring(Pot::Width(0.)), ring(Pot::Width(1.))), (0x20, 0x7ff));
+        assert_eq!(ring(Pot::Off), 0);
     }
 }
