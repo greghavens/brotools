@@ -316,6 +316,8 @@ pub struct Show {
     pub above: u64,
     /// How much larger than usual everything is on this screen.
     pub scale: f32,
+    /// Where it is to be, as `Answer::Stands` has told of another one.
+    pub at: Option<[i32; 2]>,
 }
 /// How it stands with that window.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -371,9 +373,6 @@ pub enum Ask {
     Fix(u32),
     /// Another plays it from the next block on. What automation has moved goes back.
     Anew,
-    /// Takes this state while it plays, and then what is set behind it. The numbers only go
-    /// up.
-    Lay(u64, Arc<[u8]>),
 }
 /// What a plug-in wants to be given back when it is opened again.
 #[derive(Clone, Debug, PartialEq)]
@@ -417,8 +416,8 @@ pub enum Answer {
     Hand(HandMove),
     /// What a file has, see `clap::Told`.
     Told(Arc<[u8]>),
-    /// From here on it has the settings of the `Ask::Lay` with this number.
-    Laid(u64),
+    /// Its window is there, by the count of the system.
+    Stands([i32; 2]),
     /// The state is said, and the helper ends.
     Done,
 }
@@ -675,6 +674,10 @@ impl Body {
             false => Err("a control has numbers that make no sense".into()),
         }
     }
+    fn place(&self, at: usize) -> Result<[i32; 2]> {
+        let [x, y] = [at, at + 4].map(|n| self.part(n).map(i32::from_le_bytes));
+        Ok([x?, y?])
+    }
     fn latency(&self, at: usize) -> Result<u32> {
         let late = u32::from_le_bytes(self.part(at)?);
         match late <= LATEST {
@@ -759,18 +762,14 @@ impl Ask {
                 all.extend(show.number.to_le_bytes());
                 all.extend(show.above.to_le_bytes());
                 all.extend(show.scale.to_le_bytes());
+                all.push(show.at.is_some().into());
+                let at = show.at.unwrap_or_default();
+                all.extend(at.iter().flat_map(|n| n.to_le_bytes()));
                 all.extend(short(&show.title));
             }),
             Self::Hide(number) => send(to, 7, |all| all.extend(number.to_le_bytes())),
             Self::Anew => send(to, 8, |_| {}),
             Self::Fix(id) => send(to, 9, |all| all.extend(id.to_le_bytes())),
-            Self::Lay(number, state) => {
-                Self::check("", Some(state), 0)?;
-                send(to, 10, |all| {
-                    all.extend(number.to_le_bytes());
-                    all.extend(&**state);
-                })
-            }
         }
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
@@ -780,10 +779,9 @@ impl Ask {
             3 => length == EDIT,
             4 => length == 8,
             5 | 8 => length == 0,
-            6 => (20..=20 + TEXT).contains(&length),
+            6 => (29..=29 + TEXT).contains(&length),
             7 => length == 8,
             9 => length == 4,
-            10 => (8..=8 + STATE).contains(&length),
             _ => false,
         };
         let (kind, body) = Body::read(from, fits)?;
@@ -824,13 +822,15 @@ impl Ask {
                     } else {
                         1.
                     },
-                    title: body.text(20)?,
+                    at: (body.part::<1>(20)? != [0])
+                        .then(|| body.place(21))
+                        .transpose()?,
+                    title: body.text(29)?,
                 })
             }
             7 => Self::Hide(u64::from_le_bytes(body.part(0)?)),
             8 => Self::Anew,
             9 => Self::Fix(u32::from_le_bytes(body.part(0)?)),
-            10 => Self::Lay(u64::from_le_bytes(body.part(0)?), body.0[8..].into()),
             _ => {
                 let (id, value) = body.value(0)?;
                 Self::Set(id, value, u64::from_le_bytes(body.part(SET)?))
@@ -962,7 +962,9 @@ impl Answer {
                 all.push(kind);
                 put_value(all, (id, value));
             }),
-            Self::Laid(number) => send(to, 11, |all| all.extend(number.to_le_bytes())),
+            Self::Stands(at) => send(to, 11, |all| {
+                all.extend(at.iter().flat_map(|n| n.to_le_bytes()));
+            }),
             _ => send(to, 8, |_| {}),
         }
     }
@@ -1008,7 +1010,7 @@ impl Inbox {
                     Answer::Moved(id, value, u64::from_le_bytes(body.part(SET)?))
                 }
                 8 => Answer::Done,
-                11 => Answer::Laid(u64::from_le_bytes(body.part(0)?)),
+                11 => Answer::Stands(body.place(0)?),
                 9 => {
                     let pane = match body.part(8)? {
                         [0] => Pane::Closed,
