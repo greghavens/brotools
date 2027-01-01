@@ -117,8 +117,25 @@ pub(super) struct Meter {
     pub clipped: bool,
     /// The loudest moment behind the fader since the lights were put out.
     peak: f32,
+    /// When that was.
+    loud: Option<Instant>,
     /// When it clipped last.
     lit: Option<Instant>,
+}
+impl Meter {
+    /// What it heard last of the sound behind the fader.
+    fn hold(&mut self, fresh: [f32; 2], how: usual::Lights) {
+        let fresh = fresh.into_iter().fold(0., f32::max);
+        let over = match (how.time(), self.loud) {
+            (Some(after), Some(loud)) => loud.elapsed() >= after,
+            (after, _) => after.is_some(),
+        };
+        if over || fresh >= self.peak {
+            let bars = self.level[1].into_iter().fold(0., f32::max);
+            self.peak = if over { bars } else { fresh };
+            self.loud = Some(Instant::now());
+        }
+    }
 }
 /// What leaves through a send.
 #[derive(Clone, Copy, Default)]
@@ -154,8 +171,14 @@ pub(super) struct Meters {
     /// What is sent to the device, and which sides clipped there.
     pub output: ([f32; 2], [bool; 2]),
     lit: [Option<Instant>; 2],
+    /// How long the peaks of the strips stay.
+    pub hold: usual::Lights,
 }
 impl Meters {
+    /// Whether a peak has yet to fall.
+    pub fn falls(&self) -> bool {
+        self.hold.time().is_some() && self.strips.iter().any(|m| m.peak > 0.)
+    }
     /// Puts out the lights that were on for so long, or none. Returns whether any
     /// has yet to go out.
     pub fn put_out(&mut self, after: Option<Duration>) -> bool {
@@ -192,7 +215,7 @@ impl Meters {
                 }
                 light(&mut meter.clipped, &mut meter.lit, peak);
             }
-            meter.peak = fresh[1].into_iter().fold(meter.peak, f32::max);
+            meter.hold(fresh[1], self.hold);
         }
     }
     /// The same for the sends that the session has. What the mixer does not know,
@@ -272,7 +295,7 @@ impl Meters {
             *bar = bar.max(peak);
             light(&mut meter.clipped, &mut meter.lit, peak);
         }
-        meter.peak = levels[1].into_iter().fold(meter.peak, f32::max);
+        meter.hold(levels[1], self.hold);
     }
     /// A new stream starts with the lights off.
     pub fn clear(&mut self) {
