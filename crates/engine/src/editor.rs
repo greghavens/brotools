@@ -7,6 +7,7 @@ use std::{
         Ordering::{Acquire, Relaxed, Release},
         fence,
     },
+    sync::{Mutex, PoisonError},
 };
 use warped::Sounds;
 
@@ -427,11 +428,11 @@ struct Cached {
     wide: bool,
     audio: Media,
     summary: std::sync::OnceLock<Arc<sound::Summary>>,
-    /// Where its sounds begin, once anyone has asked.
-    begins: std::sync::OnceLock<Arc<Vec<u64>>>,
 }
 /// Finds a recording of this identity.
 pub(super) type Opening<'a> = dyn FnMut(&mut MediaPool, &Path, Option<&str>) -> Result<Media> + 'a;
+/// Where sounds begin in recordings at a rate, for as long as those are kept.
+type Begins = HashMap<(usize, u32), (std::sync::Weak<()>, Arc<Vec<u64>>)>;
 /// Recordings, and how they are stretched.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Warping {
@@ -453,6 +454,7 @@ pub struct MediaPool {
     /// that a change leaves alone are not made again.
     warped: HashMap<Warping, (Arc<Sounds>, Vec<Media>, u64)>,
     parts: warped::Parts,
+    begins: Arc<Mutex<Begins>>,
     turn: u64,
     /// Where the plug-ins of others come from, and what players are made for.
     pub hosts: Option<Arc<dyn plugins::Hosts>>,
@@ -514,7 +516,6 @@ impl MediaPool {
             wide,
             audio: Media::held(Arc::new(audio)),
             summary: Default::default(),
-            begins: Default::default(),
         };
         self.files.insert((path, rate), new);
         Ok((rate, frames, digest))
@@ -612,7 +613,6 @@ impl MediaPool {
                     wide,
                     audio: data,
                     summary: Default::default(),
-                    begins: Default::default(),
                 })
                 .audio
                 .clone())
@@ -674,19 +674,47 @@ impl MediaPool {
         own.2 = turn;
         Ok(owns.into_iter().map(|n| own.1[n].clone()).collect())
     }
-    /// Where sounds begin in a recording. It is searched only once.
-    pub(super) fn begins(&self, path: PathBuf, rate: u32) -> Result<Arc<Vec<u64>>> {
-        let held = self.files.get(&(path, rate));
-        let held = held.ok_or("source not present in open project cache")?;
-        if let Some(known) = held.begins.get() {
-            return Ok(known.clone());
+    /// Where sounds begin in a recording. It is searched only once, whichever copy of this
+    /// pool asks.
+    pub(super) fn begins(
+        &self,
+        audio: &Media,
+        rate: u32,
+        stop: &AtomicBool,
+    ) -> Result<Arc<Vec<u64>>> {
+        if let Some(known) = self.known(audio, rate) {
+            return Ok(known);
         }
         let all = transients::Recorded {
-            audio: held.audio.clone(),
+            audio: audio.clone(),
             side: None,
         };
-        let all = all.transients(rate)?.iter().map(|t| t.at).collect();
-        Ok(held.begins.get_or_init(|| Arc::new(all)).clone())
+        let all = Arc::new(all.begins(rate, stop)?);
+        let mut begins = self.begins.lock().unwrap_or_else(PoisonError::into_inner);
+        begins.retain(|_, own| own.0.strong_count() > 0);
+        let key = (Arc::as_ptr(&audio.mark) as usize, rate);
+        begins.insert(key, (Arc::downgrade(&audio.mark), all.clone()));
+        Ok(all)
+    }
+    fn known(&self, audio: &Media, rate: u32) -> Option<Arc<Vec<u64>>> {
+        let begins = self.begins.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = begins.get(&(Arc::as_ptr(&audio.mark) as usize, rate))?;
+        (own.0.strong_count() > 0).then(|| own.1.clone())
+    }
+    /// Whether it has a recording whose sounds are known. One that is not there is left
+    /// to whoever needs it.
+    pub(super) fn is_searched(&self, path: &Path, rate: u32) -> bool {
+        let Ok(path) = path.canonicalize() else {
+            return true;
+        };
+        let held = self.files.get(&(path, rate));
+        held.is_some_and(|own| self.known(&own.audio, rate).is_some())
+    }
+    /// Takes over what another pool has read beside it.
+    pub fn learn(&mut self, other: Self) {
+        for (key, own) in other.files {
+            self.files.entry(key).or_insert(own);
+        }
     }
     pub(super) fn is_wide(&self, path: PathBuf, rate: u32) -> Result<bool> {
         let held = self.files.get(&(path, rate));
