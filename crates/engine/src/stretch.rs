@@ -311,7 +311,7 @@ impl Track {
     /// frozen audio has it.
     fn slot_for(&self, (plugin, nth, id, _): &Knob) -> Option<usize> {
         let all = self.inserts.iter().enumerate();
-        let (n, insert) = all.filter(|(_, i)| i.plugin == *plugin).nth(*nth)?;
+        let (n, insert) = all.filter(|(_, i)| i.kind() == *plugin).nth(*nth)?;
         (!self.holds_insert(n) && insert.resting(id).is_some()).then_some(n)
     }
 }
@@ -899,10 +899,10 @@ impl Session {
         for (n, insert) in track.inserts.iter().enumerate().filter(|_| what.plugins()) {
             let same = track.inserts[..n]
                 .iter()
-                .filter(|i| i.plugin == insert.plugin);
+                .filter(|i| i.kind() == insert.kind());
             let nth = same.count();
             for (id, points) in insert.moves.iter().filter(|m| !m.1.is_empty()) {
-                let own = (insert.plugin.clone(), nth, id.clone());
+                let own = (insert.kind(), nth, id.clone());
                 out.plugins
                     .push((own.0, own.1, own.2, part(points, &range)));
             }
