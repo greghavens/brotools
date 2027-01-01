@@ -204,6 +204,8 @@ fn describe(v: &Value) -> String {
         format!("{} was used for {}", text("letter_case"), text("requested"))
     } else if let Some(names) = v["playlists_without_tracks"].as_array() {
         format!("{} playlists without a track left out", names.len())
+    } else if v.get("song_start_unresolved").is_some() {
+        "Song start left at the session beginning to keep the original MIDI timeline".into()
     } else if v.get("midi_tempo_rounding_samples").is_some() {
         format!(
             "MIDI can sit up to {} samples from the audio grid",
@@ -319,6 +321,7 @@ pub fn inspect(path: &Path) -> Result<Value> {
         })).collect::<Vec<_>>(),
         "clips": doc.clips.len(), "midi_clips": doc.midi_clips.len(),
         "fades": doc.fades.len(), "notes": doc.notes.iter().map(Vec::len).sum::<usize>(),
+        "song_start_sample":doc.song_start,
         "tempos": doc.tempos.iter().map(|t| json!({"tick":t.at,"bpm":t.bpm})).collect::<Vec<_>>(),
         "markers": doc.markers.iter().map(|m| json!({"number":m.number,"name":m.name,"at":m.at})).collect::<Vec<_>>(),
         "plugins": doc.plugins,
@@ -1529,6 +1532,7 @@ pub(super) fn import(input: &Path, folder: &Path, root: &Path) -> Result<Session
         "limitations": LIMITS,
         "media": media.iter().map(|(&n, p)| json!({"original":doc.media[n].name,"copy":p})).collect::<Vec<_>>(),
         "session_plugins": doc.plugins,
+        "song_start_sample":doc.song_start,
         "tempos": doc.tempos.iter().map(|t| json!({"tick":t.at,"bpm":t.bpm})).collect::<Vec<_>>(),
         "tracks": session.tracks.iter().map(|t| json!({"name":t.name,"clips":t.clips.len()})).collect::<Vec<_>>(),
         "warnings": warnings,
@@ -1783,6 +1787,11 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         session
             .tracks
             .push(midi(&conductor, doc, true, &mut warnings, &mut budget)?);
+    }
+    if doc.song_start == 0
+        && let Some(t) = doc.tempos.first().filter(|t| t.at > 0)
+    {
+        warnings.push(json!({"song_start_unresolved":t.at}));
     }
     if let Some(samples) = tempo_drift(doc, &session, &clock) {
         warnings.push(json!({"midi_tempo_rounding_samples":samples}));
