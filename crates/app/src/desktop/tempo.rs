@@ -44,7 +44,7 @@ impl Studio {
         egui::Modal::new("clock events".into()).show(ctx,|ui|{
             ui.set_width(534.);
             ui.heading("Tempo map");
-            ui.label("Tempo changes move MIDI events and grid lines. Audio clips and cues stay where they are.");
+            ui.label("Tempo changes move tracks by ticks, MIDI events and grid lines. Tracks by samples and cues stay where they are.");
             ui.separator();
             ui.horizontal(|ui|{
                 ui.label("Start");
