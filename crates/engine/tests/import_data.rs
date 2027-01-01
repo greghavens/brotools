@@ -112,6 +112,7 @@ fn song(ppq: u16, start: u64, micros: u32) -> Option<Arc<Song>> {
             sign(0, 0x58, &[3, 2, 24, 8]),
         ],
         spread: vec![],
+        was: vec![],
     }))
 }
 fn line(points: &[(u64, f32)]) -> Arc<[GainPoint]> {

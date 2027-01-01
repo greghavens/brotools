@@ -817,6 +817,7 @@ fn a_pass_across_bar_one_sounds_like_one_from_there() {
                 ppq: 480,
                 events: vec![],
                 spread: vec![],
+                was: vec![],
             }));
             let done = doc.record_midi(0, &rounds, Overdub::Replace).unwrap();
             let events = doc.tracks[0].midi.as_ref().unwrap().events.clone();

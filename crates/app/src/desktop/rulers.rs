@@ -794,6 +794,7 @@ mod tests {
                 start,
                 events: events.cloned().collect(),
                 spread: vec![],
+                was: vec![],
             }));
             // What the bars are called changes no length.
             doc.bar_offset = number;

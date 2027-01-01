@@ -789,6 +789,27 @@ impl Track {
             || self.inserts.iter().any(plugins::Insert::is_ridden)
             || self.routing.sends.iter().any(Send::rides)
     }
+    /// Gives the points of every line of automation other frames, in the same order.
+    pub(super) fn each_line(
+        &mut self,
+        to: &mut dyn FnMut(&[u64]) -> Result<Vec<u64>>,
+    ) -> Result<()> {
+        fn put<P: Point>(
+            points: &[P],
+            to: &mut dyn FnMut(&[u64]) -> Result<Vec<u64>>,
+        ) -> Result<Vec<P>> {
+            let frames = points.iter().map(|p| p.frame()).collect::<Vec<_>>();
+            let all = points.iter().zip(to(&frames)?);
+            Ok(all.map(|(p, at)| p.with(at, p.spot(), p.step())).collect())
+        }
+        let to = std::cell::RefCell::new(to);
+        self.lanes(
+            Moves::All,
+            &mut |p| put(p, *to.borrow_mut()),
+            &mut |p| put(p, *to.borrow_mut()),
+            &mut |p| put(p, *to.borrow_mut()),
+        )
+    }
     fn lanes(
         &mut self,
         what: Moves,

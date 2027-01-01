@@ -804,6 +804,7 @@ fn what_follows_the_tempo_is_where_the_session_is() -> Result<()> {
         ],
         start: 0,
         spread: vec![],
+        was: vec![],
     }));
     let place = |x: Frame| x[1].atan2(x[0]) / std::f32::consts::FRAC_PI_2;
     // A ramp up over each beat, which ends at frame 36,000.

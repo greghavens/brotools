@@ -271,6 +271,7 @@ fn paced(studio: &mut Studio, [first, then]: [u32; 2]) -> Result<()> {
         start: 0,
         events: vec![tempo(0, first), tempo(1920, then)],
         spread: vec![],
+        was: vec![],
     }));
     studio.score = brotools_engine::midi::Score::compile(doc)?;
     Ok(())

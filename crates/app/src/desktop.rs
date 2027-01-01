@@ -973,10 +973,10 @@ impl Studio {
                 self.editing.steady = Default::default();
                 return Err(e);
             }
-            doc.settle_note_clips(Some(old))?;
+            doc.settle(Some(old))?;
             doc.keep_listed(old);
         } else {
-            doc.settle_note_clips(None)?;
+            doc.settle(None)?;
         }
         self.take_in(doc, path, pool, bound)
     }

@@ -4,7 +4,7 @@ use super::session_setup::{bits, container};
 use super::*;
 use brotools_engine::midi::MidiTrack;
 use brotools_engine::{Container, Depth, Layout, PanDepth};
-use brotools_engine::{Folder, Pan, Track, Vca};
+use brotools_engine::{Folder, Pan, Timebase, Track, Vca};
 use egui::Key;
 use std::collections::BTreeSet;
 
@@ -52,6 +52,12 @@ pub(super) enum Kind {
     Folder,
 }
 impl Kind {
+    fn timebase(self) -> Timebase {
+        match self {
+            Self::Instrument => Timebase::Ticks,
+            _ => Timebase::Samples,
+        }
+    }
     const ALL: [(Self, &str, &str); 6] = [
         (Self::Audio, "Audio Track", "Audio"),
         (Self::Aux, "Aux Input", "Aux"),
@@ -94,6 +100,8 @@ pub(super) struct Row {
     /// More channels than that, for a bus.
     wide: Option<Layout>,
     kind: Kind,
+    /// What is usual for its kind until another is chosen.
+    timebase: Option<Timebase>,
     /// The usual name of its kind until something is typed.
     name: Option<String>,
 }
@@ -104,6 +112,7 @@ impl Default for Row {
             stereo: false,
             wide: None,
             kind: Kind::Audio,
+            timebase: None,
             name: None,
         }
     }
@@ -127,6 +136,8 @@ impl Row {
         if self.kind == Kind::Instrument {
             track.midi = Some(MidiTrack::empty(ppq, &track.name));
         }
+        let usual = self.kind.timebase();
+        track.props.timebase = self.timebase.filter(|own| *own != usual);
         let sounds = !matches!(self.kind, Kind::Vca | Kind::Folder);
         track.pan = sounds.then_some(Pan {
             left: if self.stereo { -1. } else { 0. },
@@ -721,7 +732,7 @@ pub(super) fn buttons(ui: &mut egui::Ui, name: &str, ok: &mut bool, done: &mut b
     });
 }
 fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
-    ui.set_width(740.);
+    ui.set_width(830.);
     let (mut remove, mut add, mut swap) = (None, None, None);
     let count = rows.len();
     for (n, row) in rows.iter_mut().enumerate() {
@@ -762,6 +773,21 @@ fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
                         }
                         for name in ["Master Fader", "MIDI Track", "Video Track"] {
                             ui.add_enabled(false, egui::Button::selectable(false, name));
+                        }
+                    });
+                let mut now = row.timebase.unwrap_or(row.kind.timebase());
+                let words = |t| match t {
+                    Timebase::Samples => "Samples",
+                    Timebase::Ticks => "Ticks",
+                };
+                egui::ComboBox::from_id_salt("timebase")
+                    .width(80.)
+                    .selected_text(words(now))
+                    .show_ui(ui, |ui| {
+                        for to in [Timebase::Samples, Timebase::Ticks] {
+                            if ui.selectable_value(&mut now, to, words(to)).clicked() {
+                                row.timebase = Some(to);
+                            }
                         }
                     });
                 ui.label("Name:");
@@ -873,6 +899,7 @@ mod tests {
             count,
             stereo: true,
             wide: None,
+            timebase: None,
             kind,
             name: Some(name.into()),
         };

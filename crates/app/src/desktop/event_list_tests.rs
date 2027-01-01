@@ -1332,6 +1332,7 @@ fn no_note_is_entered_ahead_of_the_first_bar() {
         start: 90_000,
         events: vec![],
         spread: Default::default(),
+        was: vec![],
     }));
     let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
     rig.studio.refresh(doc, path, pool).unwrap();
@@ -1818,6 +1819,7 @@ fn an_exact_place_is_lost_with_the_cursor_and_the_tempo() {
                 was: None,
             }],
             spread: vec![],
+            was: vec![],
         }))
     };
     let usual = [0x07, 0xa1, 0x20];
@@ -1899,6 +1901,7 @@ fn a_frame_without_a_change_compares_no_tempo_maps() {
         start: 0,
         events: events.collect(),
         spread: vec![],
+        was: vec![],
     };
     doc.song = Some(Arc::new(song.clone()));
     let (path, pool) = (rig.studio.path.clone(), rig.studio.pool.clone());
