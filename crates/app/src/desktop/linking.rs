@@ -17,6 +17,33 @@ pub(super) struct Typed {
     /// What was typed before the field was there to take it.
     early: Vec<egui::Event>,
 }
+/// Whether an event is for a field.
+fn types(e: &egui::Event) -> bool {
+    use egui::Event::{Copy, Cut, Key, Paste, Text};
+    matches!(e, Copy | Cut | Key { .. } | Paste(_) | Text(_))
+}
+/// Leaves what comes ahead of the first slash, in a text or between events, and returns all
+/// that comes behind it, in order.
+fn cut_at_slash(events: &mut Vec<egui::Event>) -> Option<Vec<egui::Event>> {
+    use egui::Event::{Paste, Text};
+    let at = events
+        .iter()
+        .position(|e| matches!(e, Text(t) | Paste(t) if t.contains('/')))?;
+    let mut rest = events.split_off(at);
+    let (Text(text) | Paste(text)) = &mut rest[0] else {
+        return None;
+    };
+    let (own, behind) = text.split_once('/')?;
+    let (own, behind) = (own.to_owned(), behind.to_owned());
+    *text = behind;
+    if !own.is_empty() {
+        events.push(Text(own));
+    }
+    if matches!(&rest[0], Text(t) | Paste(t) if t.is_empty()) {
+        rest.remove(0);
+    }
+    Some(rest)
+}
 pub(super) const FIELDS: [&str; 3] = ["Start", "End", "Length"];
 /// What there is besides while they are not linked.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -29,7 +56,7 @@ pub(super) struct Split {
 /// What one of the selections plays by itself. It records nothing and leads no machine.
 #[derive(Clone, Debug)]
 pub(super) struct Alone {
-    /// As much of it as the session has.
+    /// As it was asked for. Of this each player gets what the session has by then.
     range: Range<u64>,
     /// Again and again, as Loop Playback is on.
     loops: bool,
@@ -37,13 +64,14 @@ pub(super) struct Alone {
     pub back: bool,
 }
 impl Alone {
-    /// The loop that it has, in place of any other.
-    pub fn looped(&self) -> Option<Range<u64>> {
-        self.loops.then(|| self.range.clone())
+    /// As much of it as there is in a session that ends there.
+    pub fn part(&self, end: u64) -> Option<Range<u64>> {
+        let range = self.range.start..self.range.end.min(end);
+        (!range.is_empty()).then_some(range)
     }
-    /// What it ends with otherwise.
-    pub fn part(&self) -> Range<u64> {
-        self.range.clone()
+    /// The loop that it has, in place of any other.
+    pub fn looped(&self, end: u64) -> Option<Range<u64>> {
+        self.part(end).filter(|_| self.loops)
     }
 }
 /// A drag of the Timeline selection along a ruler.
@@ -252,11 +280,15 @@ impl Studio {
             self.status = format!("Error · {}", live::BUSY);
             return;
         }
-        let end = match range.is_empty() {
-            true => self.end,
-            false => range.end.min(self.end),
+        let alone = Alone {
+            range: match range.is_empty() {
+                true => range.start..u64::MAX,
+                false => range.clone(),
+            },
+            loops: self.cycle.enabled && !range.is_empty(),
+            back,
         };
-        if range.start >= end {
+        if alone.part(self.end).is_none() {
             self.status = "Error · the session has nothing to play there".into();
             return;
         }
@@ -269,11 +301,7 @@ impl Studio {
         }
         let rest = self.cursor;
         self.set_out_from(range.start);
-        self.alone = Some(Alone {
-            range: range.start..end,
-            loops: self.cycle.enabled && !range.is_empty(),
-            back,
-        });
+        self.alone = Some(alone);
         let done = self.play_or_stop(false, false);
         if self.playback.is_none() {
             (self.alone, self.cursor) = (None, rest);
@@ -283,6 +311,11 @@ impl Studio {
         if let Err(e) = done {
             self.status = format!("Error · {e}");
         }
+    }
+    /// Whether a selection plays by itself of which the session has nothing any more.
+    pub(super) fn alone_is_over(&self) -> bool {
+        let alone = self.alone.as_ref();
+        alone.is_some_and(|a| a.part(self.end).is_none())
     }
     /// The session ends there now. That limits the insertion, and no selection.
     pub(super) fn clamp_split(&mut self, end: u64) {
@@ -303,21 +336,28 @@ impl Studio {
             let right = egui::Align2::RIGHT_CENTER;
             ui.painter().text(at, right, &shown, font, skin::NUMBER);
             if press.clicked() && self.doc.is_some() && self.tape.live.is_none() {
-                self.type_field(ui, n, None);
+                self.type_field(ui, n, vec![]);
             }
             press.on_hover_text("Click to type");
             return;
         };
-        let typing = |e: &egui::Event| {
-            use egui::Event::{Key, Paste, Text};
-            matches!(e, Key { .. } | Paste(_) | Text(_))
-        };
         // In its first picture the field could not tell that a key ended it.
         let ready = ui.memory(|m| m.had_focus_last_frame(id.with("typed")));
-        ui.input_mut(|i| match ready {
-            true => _ = i.events.splice(0..0, typed.early.drain(..)),
-            false => typed.early.extend(i.events.extract_if(.., |e| typing(e))),
+        let mut next = None;
+        ui.input_mut(|i| {
+            typed.early.extend(i.events.extract_if(.., |e| types(e)));
+            if ready {
+                next = cut_at_slash(&mut typed.early);
+                i.events.append(&mut typed.early);
+            }
         });
+        if next.is_some() {
+            // A key behind the slash can have taken the focus by now.
+            ui.memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                m.request_focus(id.with("typed"));
+            });
+        }
         let edit = egui::TextEdit::singleline(&mut typed.text)
             .id(id.with("typed"))
             .frame(false)
@@ -326,57 +366,41 @@ impl Studio {
             .font(font)
             .text_color(skin::NUMBER);
         let edit = ui.put(place, edit);
-        // As the guide has it, a slash goes on to the next field, and so does what follows.
-        let slash = typed.text.contains('/');
-        if !slash && !edit.lost_focus() {
+        // An Escape that waited for the field did not take the focus from it.
+        let left = || ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if next.is_none() && !edit.lost_focus() && !left() {
             self.timing = Some(typed);
             return;
         }
-        let (escaped, entered) = ui.input(|i| {
-            let hit = |key| i.key_pressed(key);
-            (hit(egui::Key::Escape), hit(egui::Key::Enter))
-        });
+        let hit = |key| ui.input(|i| i.key_pressed(key));
+        let (escaped, entered) = (hit(egui::Key::Escape), hit(egui::Key::Enter));
         // None of these keys may do anything else as well.
-        ui.input_mut(|i| i.events.retain(|e| !typing(e)));
+        ui.input_mut(|i| i.events.retain(|e| !types(e)));
         if escaped {
             return;
         }
-        let mut parts = typed.text.split('/').peekable();
-        let (mut n, mut was) = (n, typed.was);
-        while let Some(text) = parts.next() {
-            let last = parts.peek().is_none();
-            if last && slash && !entered {
-                let text = Some(text).filter(|t| !t.is_empty());
-                return self.type_field(ui, n, text);
-            }
-            if !text.is_empty() && text != was {
-                self.type_time(n, typed.units, text);
-            }
-            n = (n + 1) % FIELDS.len();
-            was = self.time_shown(n);
+        if typed.text != typed.was {
+            self.type_time(n, typed.units, &typed.text);
+        }
+        // As the guide has it, a slash goes on to the next field, and so does what follows.
+        if let Some(early) = next.filter(|_| !entered) {
+            self.type_field(ui, (n + 1) % FIELDS.len(), early);
         }
     }
-    /// Starts typing over what a field shows, or goes on with what was typed of it.
-    fn type_field(&mut self, ui: &egui::Ui, n: usize, text: Option<&str>) {
-        use egui::text::{CCursor, CCursorRange};
+    /// Starts typing over what a field shows, with what was typed already.
+    fn type_field(&mut self, ui: &egui::Ui, n: usize, early: Vec<egui::Event>) {
         let was = self.time_shown(n);
         let name = format!("Timeline selection {}", FIELDS[n]);
         let id = ui.id().with(&name).with("typed");
         event_typing::select_all(ui.ctx(), id, &was);
-        if let Some(text) = text {
-            let mut state = egui::text_edit::TextEditState::default();
-            let end = CCursor::new(text.chars().count());
-            state.cursor.set_char_range(Some(CCursorRange::one(end)));
-            state.store(ui.ctx(), id);
-        }
         ui.memory_mut(|m| m.request_focus(id));
         self.timing = Some(Typed {
             n,
             at: ui.id(),
             units: self.units,
-            text: text.map_or_else(|| was.clone(), str::to_owned),
+            text: was.clone(),
             was,
-            early: vec![],
+            early,
         });
         ui.ctx().request_repaint();
     }
