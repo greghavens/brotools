@@ -467,6 +467,12 @@ pub struct MediaPool {
     pub watch: Option<Arc<Watch>>,
 }
 impl MediaPool {
+    pub fn sources(&self) -> crate::SourceStamp {
+        crate::SourceStamp {
+            plugins: self.stamp(),
+            hardware: self.hosts.as_ref().map_or(0, |h| h.hardware_stamp()),
+        }
+    }
     /// See `plugins::Hosts::stamp`.
     pub fn stamp(&self) -> u64 {
         self.hosts.as_ref().map_or(0, |h| h.stamp())
