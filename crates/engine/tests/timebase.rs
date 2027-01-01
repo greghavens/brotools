@@ -1,0 +1,176 @@
+//! Tracks by ticks go along with the bars, and those by samples stay.
+use brotools_engine::{
+    Clip, FadeShape, GainPoint, Place, Realign, Result, Session, Timebase, Track,
+    midi::{Event, MidiTrack, Score},
+};
+use std::sync::Arc;
+
+const BEAT: u64 = 24_000;
+
+fn track(name: &str, clips: Vec<Clip>) -> Track {
+    let mut track = Track::auxiliary(name.into());
+    track.routing.auxiliary = false;
+    track.clips = clips;
+    let point = |n: u64| GainPoint {
+        frame: n * BEAT + n,
+        gain: n as f32 / 8.,
+        step: false,
+    };
+    track.gain_points = (0..8).map(point).collect();
+    track
+}
+fn clip(start: u64, frames: u64) -> Clip {
+    Clip {
+        muted: false,
+        sha256: None,
+        media: "a.wav".into(),
+        right: None,
+        start,
+        offset: 1_000,
+        frames,
+        gain: 1.,
+        fades: None,
+        props: Default::default(),
+    }
+}
+fn keys(name: &str) -> Track {
+    let mut track = track(name, vec![]);
+    let mut midi = MidiTrack::empty(480, name);
+    let note = |n: u64| {
+        let event = |tick, status, velocity| Event {
+            tick,
+            status,
+            meta: None,
+            data: vec![60, velocity],
+            was: None,
+        };
+        // None of them stands on a beat.
+        [event(n * 480 + 7, 0x90, 100), event(n * 480 + 246, 0x80, 0)]
+    };
+    let events = Arc::make_mut(&mut midi.events);
+    events.splice(1..1, (0..8).flat_map(note));
+    events.last_mut().unwrap().tick = 8 * 480;
+    track.midi = Some(midi);
+    track
+}
+fn starts(doc: &Session, t: usize) -> Vec<u64> {
+    doc.tracks[t].clips.iter().map(|c| c.start).collect()
+}
+fn points(doc: &Session, t: usize) -> Vec<u64> {
+    doc.tracks[t].gain_points.iter().map(|p| p.frame).collect()
+}
+fn heard(doc: &Session, t: usize) -> Result<Vec<u64>> {
+    let score = Score::compile(doc)?;
+    Ok(score.notes[t].iter().map(|n| n.start).collect())
+}
+
+#[test]
+fn a_track_by_ticks_keeps_its_bars_and_one_by_samples_its_time() -> Result<()> {
+    // Two clips from beat to beat, a crossfade between two more, and a last one.
+    let mut clips = vec![
+        clip(BEAT + 5, BEAT),
+        clip(2 * BEAT + 5, BEAT),
+        clip(4 * BEAT, BEAT + 500),
+        clip(5 * BEAT, BEAT),
+        clip(7 * BEAT + 11, 100),
+    ];
+    clips[4].props.sync = Some(1_050);
+    let all = vec![
+        track("Ticks", clips.clone()),
+        track("Samples", clips),
+        keys("Usual"),
+        keys("Held"),
+    ];
+    let mut doc = Session {
+        version: 1,
+        sample_rate: 2 * BEAT as u32,
+        locations: vec![],
+        minimum_frames: None,
+        tracks: all,
+        grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
+        bit_depth: Default::default(),
+        container: Default::default(),
+        outputs: vec![],
+        loose: vec![],
+        video: None,
+        song: Some(serde_json::from_str(r#"{"ppq": 480}"#)?),
+        split_stereo: false,
+        bar_offset: 0,
+    };
+    doc.tracks[0].crossfade(None, FadeShape::Linear)?;
+    doc.tracks[1].crossfade(None, FadeShape::Linear)?;
+    doc.set_timebase(&[0].into(), Timebase::Ticks)?;
+    doc.set_timebase(&[3].into(), Timebase::Samples)?;
+    let usual = doc.tracks.iter().map(|t| t.props.timebase.is_some());
+    assert_eq!(usual.collect::<Vec<_>>(), [true, false, false, true]);
+    doc.group_clips(&[0].into(), BEAT + 5..3 * BEAT + 5, None)?;
+    doc.tracks[3].props.note_clips = true;
+    doc.set_tempo(0, Some(500_000))?;
+    doc.settle(None)?;
+    assert!(!doc.tracks[3].clips.is_empty());
+    let was = doc.clone();
+    let text = |doc: &Session| serde_json::to_string(doc);
+
+    // From 120 to 172.4, where no beat lies on a sample, to 75 and back again.
+    let mut last = doc.clone();
+    for micros in [348_000, 800_000, 500_000] {
+        doc.set_tempo(0, Some(micros))?;
+        doc.settle(Some(&last))?;
+        // It is the same from a file.
+        doc = serde_json::from_str(&text(&doc)?)?;
+        let place = |frame: u64| {
+            let long = u128::from(frame) * u128::from(micros);
+            u64::try_from((long + 250_000) / 500_000).unwrap()
+        };
+        let mut wanted = starts(&was, 0).into_iter().map(place).collect::<Vec<_>>();
+        wanted[4] = place(7 * BEAT + 61) - 50;
+        assert_eq!(starts(&doc, 0), wanted, "{micros}");
+        let wanted = points(&was, 0).into_iter().map(place).collect::<Vec<_>>();
+        assert_eq!(points(&doc, 0), wanted);
+        assert_eq!(points(&doc, 2), wanted);
+        let own = &doc.tracks[0].clips;
+        let old = &was.tracks[0].clips;
+        assert_eq!(
+            [0, 1, 3, 4].map(|n| own[n].frames),
+            [0, 1, 3, 4].map(|n| old[n].frames)
+        );
+        // A group reaches from its first clip to the end of its last one.
+        let group = own[0].start..own[1].start + own[1].frames;
+        assert_eq!([0, 1].map(|n| own[n].span()), [group.clone(), group]);
+        // Of clips that overlap now the later one is heard, and the crossfade is as long
+        // as it was, or gone.
+        assert_eq!(own[1].props.layer > own[0].props.layer, micros < 500_000);
+        assert_eq!(own[2].crossfades(&own[3]), micros <= 500_000);
+        // What goes by samples stays.
+        assert_eq!(doc.tracks[1], was.tracks[1]);
+        assert_eq!(points(&doc, 3), points(&was, 3));
+        let pairs = heard(&doc, 3)?.into_iter().zip(heard(&was, 3)?);
+        assert!(pairs.clone().count() == 8);
+        // No tick is closer than half of one.
+        let half = micros as u64 * 48 / 480_000 / 2 + 1;
+        pairs.for_each(|(a, b)| assert!(a.abs_diff(b) <= half, "{a} {b}"));
+        last = doc.clone();
+    }
+    assert_eq!(text(&doc)?, text(&was)?);
+
+    // Time put into the bars takes along what goes by ticks, and nothing twice.
+    let from = Place {
+        bar: 1,
+        beat: 2,
+        tick: 0,
+    };
+    let to = Place {
+        bar: 1,
+        beat: 4,
+        tick: 0,
+    };
+    doc.insert_time(from, to, None, Realign::Bars { samples: false })?;
+    doc.settle(Some(&was))?;
+    let later = starts(&was, 0).into_iter().map(|s| s + 2 * BEAT);
+    assert_eq!(starts(&doc, 0), later.collect::<Vec<_>>());
+    assert_eq!(starts(&doc, 1), starts(&was, 1));
+    assert_eq!(heard(&doc, 3)?, heard(&was, 3)?);
+    Ok(())
+}
