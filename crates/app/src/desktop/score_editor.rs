@@ -224,6 +224,27 @@ impl Ruled {
 }
 
 impl Pages {
+    fn music_xml(&self) -> String {
+        let parts = self.staves.iter().map(|stave| notation::Part {
+            name: stave.name.clone(),
+            clef: stave.clef,
+            transpose: stave.look.transpose,
+        });
+        let bars = self.bars.iter().map(|b| (b.meter.0, b.meter.1, b.sharps));
+        let (parts, bars) = (parts.collect::<Vec<_>>(), bars.collect::<Vec<_>>());
+        let own = |part: usize, bar: usize| self.engraved(&self.staves[part], bar);
+        notation::music_xml_with_chords(&self.seen.setup, &parts, &bars, own, |i| {
+            let bar = &self.bars[i];
+            let span = (bar.ticks.end - bar.ticks.start).max(1) as f64;
+            bar.chords
+                .iter()
+                .map(|(tick, label)| {
+                    let offset = (*tick - bar.ticks.start) as f64 * f64::from(bar.time.long) / span;
+                    (offset, label.as_str())
+                })
+                .collect()
+        })
+    }
     fn fits(&self, doc: &Session, seen: &Seen) -> bool {
         let now = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
         let same = now.clone().count() == self.events.len()
@@ -1517,15 +1538,7 @@ impl Studio {
         else {
             return;
         };
-        let parts = pages.staves.iter().map(|stave| notation::Part {
-            name: stave.name.clone(),
-            clef: stave.clef,
-            transpose: stave.look.transpose,
-        });
-        let bars = pages.bars.iter().map(|b| (b.meter.0, b.meter.1, b.sharps));
-        let (parts, bars) = (parts.collect::<Vec<_>>(), bars.collect::<Vec<_>>());
-        let own = |part: usize, bar: usize| pages.engraved(&pages.staves[part], bar);
-        let xml = notation::music_xml(&pages.seen.setup, &parts, &bars, own);
+        let xml = pages.music_xml();
         self.status = match std::fs::write(&path, xml) {
             Ok(()) => match pages.rounded() {
                 Some(told) => format!("Exported {} · {told}", path.display()),
