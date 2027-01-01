@@ -445,7 +445,7 @@ impl Studio {
             .data_mut(|d| d.remove_temp::<bool>(automation_id()))
             .is_some()
         {
-            self.floats.automation ^= true;
+            self.floats.automation = self.turned(self.floats.automation);
         }
         let now = ctx.input(|i| i.time);
         let mut stop = false;
