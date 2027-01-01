@@ -2476,26 +2476,42 @@ fn a_stop_of_a_pause_without_a_stream_waits_for_the_output_too() -> Result<()> {
 }
 #[test]
 fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
-    let mut room = Room::new()?;
-    room.press(1, arm::Press::Record);
-    room.studio.preferences.follows = true;
-    room.studio.tape.mode = live::Mode::Quick;
-    room.play()?;
-    room.step(12);
-    let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
-    room.studio.run(Action::Stop)?;
-    let command = ctrl.command.swap(0, SeqCst);
-    // The window looks before the output has heard of it.
-    room.studio.poll_live(&room.ctx);
-    room.stall(1);
-    ctrl.command.store(command, SeqCst);
-    let since = Instant::now();
-    while room.studio.tape.live.is_some() {
-        assert!(since.elapsed() < Duration::from_secs(20));
-        room.step(1);
-        thread::sleep(Duration::from_millis(1));
+    for past in [false, true] {
+        let mut room = Room::new()?;
+        let end = room.studio.end;
+        room.press(1, arm::Press::Record);
+        room.studio.preferences.follows = true;
+        room.studio.tape.mode = live::Mode::Quick;
+        room.play()?;
+        room.step(if past { end as usize / BLOCK + 32 } else { 12 });
+        if past {
+            let input = room.studio.tape.live.as_ref().unwrap().at;
+            assert!(input > end, "input {input} end {end}");
+        }
+        let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
+        room.studio.run(Action::Stop)?;
+        let command = ctrl.command.swap(0, SeqCst);
+        // The window looks before the output has heard of it.
+        room.studio.poll_live(&room.ctx);
+        room.stall(1);
+        ctrl.command.store(command, SeqCst);
+        let since = Instant::now();
+        while room.studio.tape.live.is_some() {
+            assert!(since.elapsed() < Duration::from_secs(20));
+            room.step(1);
+            thread::sleep(Duration::from_millis(1));
+        }
+        if past {
+            assert!(
+                ctrl.reached() >= end,
+                "reached {} end {end}",
+                ctrl.reached()
+            );
+        } else {
+            assert!(ctrl.reached() < end);
+        }
+        assert_eq!(room.studio.cursor, ctrl.reached().min(end));
     }
-    assert_eq!(room.studio.cursor, ctrl.reached());
     Ok(())
 }
 #[test]
