@@ -282,6 +282,25 @@ fn the_switches_change_only_what_they_say() -> Result<()> {
     })?;
     window.send();
     let first = sent(&window, 0, 0);
+    for (x, y, what) in [
+        (65., 167., What::SendMute(0)),
+        (181., 140., What::Send(0)),
+        (36., 98., What::SendPan(0, PanSide::Left)),
+        (94., 130., What::SendPan(0, PanSide::Right)),
+        (65., 208., What::Send(0)),
+    ] {
+        let pos = window.spot(x, y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD | start::START,
+        };
+        window.frame(vec![egui::Event::PointerMoved(pos)]);
+        window.frame(vec![button(true), button(false)]);
+        assert_eq!(window.studio.auto_lanes.view(0), Some(what), "{pos:?}");
+        assert_eq!(sent(&window, 0, 0), first);
+    }
     // Ahead of the fader.
     click(&mut window, 191., 34.);
     let pre = sent(&window, 0, 0);
