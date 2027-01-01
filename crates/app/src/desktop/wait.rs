@@ -135,6 +135,7 @@ impl Studio {
         self.make_way();
         self.tape.wait.end(since);
         self.inputs.take.begin();
+        self.inputs.take.wait_from(since);
         // Step Input will not hear the keys go up that are down now.
         self.editing.steps.part(since);
         self.tape.wait.asked = Some(Asked {
@@ -234,6 +235,7 @@ impl Studio {
             // Even if it has just closed, this was played while it was open.
             if let Some(asked) = &mut self.tape.wait.asked {
                 asked.from = Instant::now();
+                self.inputs.take.wait_from(asked.from);
             }
             return false;
         }
