@@ -133,6 +133,7 @@ pub(super) struct Live {
     ctrl: Arc<Control>,
     /// What keyboards hold ends with the take, however long its files need.
     thru: thru::Thru,
+    mouth: midi_out::Mouth,
     lanes: Vec<Lane>,
     /// The tracks that record keyboards.
     pub keys: KeyLanes,
@@ -194,6 +195,7 @@ impl Live {
             }
             self.ctrl.command.store(PAUSE, SeqCst);
             self.thru.hush();
+            self.mouth.hush();
         }
     }
     /// The Record button or its key, with these tracks armed.
@@ -714,7 +716,15 @@ fn fade(
 /// The key that gives up a running take.
 pub(super) fn cancel_key(i: &mut egui::InputState) -> bool {
     use egui::{Key, KeyboardShortcut, Modifiers};
-    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Period))
+    // With Shift it ends notes, and no take.
+    let hushes = window::struck(i, Key::Period).is_some_and(|m| m.shift);
+    !hushes && i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Period))
+}
+/// The one for All MIDI Notes Off.
+pub(super) fn hush_key(i: &mut egui::InputState) -> bool {
+    use egui::{Key, KeyboardShortcut, Modifiers};
+    let held = Modifiers::COMMAND | Modifiers::SHIFT;
+    i.consume_shortcut(&KeyboardShortcut::new(held, Key::Period))
 }
 /// The keys that record at once, and stop a running take.
 pub(super) fn record_key(i: &mut egui::InputState) -> bool {
@@ -993,6 +1003,8 @@ impl Studio {
             player => player?,
         };
         player.set_loop(range.filter(|_| looped))?;
+        // Equipment plays what the take is heard with.
+        let backing = rest.spoken()?;
         let records = Arc::new(brotools_engine::TakeSpan::default());
         player.record(&records);
         if rolled && !looped && length.is_some() {
@@ -1082,6 +1094,7 @@ impl Studio {
             take: Some(take),
             ctrl: playback.ctrl.clone(),
             thru: self.inputs.thru.clone(),
+            mouth: self.midi_out.mouth.clone(),
             lanes: lanes.collect(),
             keys,
             records,
@@ -1108,6 +1121,7 @@ impl Studio {
             written: None,
         });
         let stamp = playback.stamp;
+        self.midi_out.take_up(backing);
         self.playback = Some(playback);
         self.paused = false;
         self.aside = false;

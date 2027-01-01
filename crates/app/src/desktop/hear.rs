@@ -1070,6 +1070,10 @@ impl Studio {
     pub(super) fn thru_tracks(&self) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
         self.keyed(self.follows())
     }
+    /// The same with those that only equipment plays.
+    pub(super) fn played_tracks(&self) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
+        self.played_on(self.follows())
+    }
     /// Those whose strips are there for keyboards. The selected one keeps its own while
     /// Step Input has the keyboard, so that it can have it back at once.
     fn thru_ready(&self) -> BTreeSet<usize> {
@@ -1091,6 +1095,19 @@ impl Studio {
         all.collect()
     }
     fn keyed(&self, selected: Option<usize>) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
+        let mut all = self.played_on(selected);
+        let alone = |i: usize| {
+            self.doc
+                .as_ref()
+                .is_some_and(|d| d.tracks[i].speaks_alone())
+        };
+        all.retain(|k| !alone(k.0));
+        all
+    }
+    fn played_on(
+        &self,
+        selected: Option<usize>,
+    ) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
         let doc = self
             .doc
             .as_ref()

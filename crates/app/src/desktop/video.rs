@@ -286,7 +286,7 @@ impl Videos {
 }
 /// Where in a loop something is heard that was thought to be here. `turns` is how often it
 /// has come round, and the loops are those of the last round and of this one.
-fn looped(at: f64, turns: u64, [was, now]: [Option<std::ops::Range<u64>>; 2]) -> f64 {
+pub(super) fn looped(at: f64, turns: u64, [was, now]: [Option<std::ops::Range<u64>>; 2]) -> f64 {
     let ends = |r: std::ops::Range<u64>| (r.start as f64, r.end as f64);
     match (was.map(ends), now.map(ends)) {
         // The device is late, and this is the end of the last round.

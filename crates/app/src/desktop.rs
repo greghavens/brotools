@@ -63,7 +63,9 @@ mod media;
 mod menus;
 mod midi_edit;
 mod midi_editor;
+mod midi_heart;
 mod midi_ops;
+mod midi_out;
 mod midi_track;
 mod mix;
 mod names;
@@ -176,11 +178,13 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
         Box::new(move |cc| {
             prepare(&cc.egui_ctx);
             let mut studio = Studio::default();
+            studio.inputs.mouth = studio.midi_out.mouth.clone();
             studio.surfaces.load(&cc.egui_ctx);
             studio.sync.load(&cc.egui_ctx);
             let surfaces = &studio.surfaces;
             let used = |name: &str| surfaces.user(name).is_some();
             studio.inputs.load(&cc.egui_ctx, used);
+            studio.midi_out.load();
             studio.rack.shelf.load();
             studio.hosts.load();
             studio.toolbars.load();
@@ -392,6 +396,7 @@ struct Studio {
     floats: floats::Floats,
     toolbars: arrange::Toolbars,
     preferences: preferences::Preferences,
+    midi_out: midi_out::MidiOut,
     keys: key_table::Keys,
     keypad: keypad::Keypad,
     /// Where playback first began, through every pause since.
@@ -1780,7 +1785,7 @@ impl Studio {
                 Some(play) if !self.paused => {
                     self.cursor = play.ctrl.cursor();
                     play.ctrl.command.store(PAUSE, SeqCst);
-                    self.inputs.thru.hush();
+                    self.hush_keys();
                     self.end_pass();
                     self.paused = true;
                     self.settle_point();
@@ -1833,7 +1838,7 @@ impl Studio {
                     self.began = self.began.map(|_| self.cursor);
                 }
                 if halted || self.playback.is_some() {
-                    self.inputs.thru.hush();
+                    self.hush_keys();
                 }
                 self.sync.jumped = true;
                 if let Some(p) = &self.playback {
@@ -2325,7 +2330,7 @@ impl Studio {
         // Keys struck since a take stopped go on.
         let ends = self.playback.as_ref().map(|p| !p.let_go);
         if ends.unwrap_or(self.aside) {
-            self.inputs.thru.hush();
+            self.hush_keys();
         }
         self.paused = false;
         self.aside = false;
@@ -4670,6 +4675,7 @@ impl eframe::App for Studio {
         self.poll_scrub(ctx);
         let free = !self.dialog_open();
         self.poll_sync(ctx, free);
+        self.poll_midi_out(ctx);
         if !self.editors.ringing.is_empty() {
             // Nothing else wakes an idle window to close the output.
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -4761,6 +4767,9 @@ impl eframe::App for Studio {
                 mix::View::Mix => mix::View::Edit,
             };
         }
+        if ctx.input_mut(live::hush_key) {
+            self.notes_off();
+        }
         self.stop_keys(ctx);
         self.poll_playback(ctx);
         self.poll_devices(ctx);
@@ -4825,6 +4834,8 @@ impl eframe::App for Studio {
             self.peripherals(ctx);
         } else if self.inputs.is_open() {
             self.input_window(ctx);
+        } else if self.asks_midi_out() {
+            self.midi_out_window(ctx);
         } else if self.suites.busy() {
             self.audiosuite_progress(ctx);
         } else if self.dialog.is_some() {
@@ -5018,6 +5029,7 @@ impl Studio {
             || self.rates.asks()
             || self.surfaces.is_open()
             || self.inputs.is_open()
+            || self.asks_midi_out()
             || self.dialog.is_some()
             || self.session_data.is_some()
             || self.exporting.is_some()

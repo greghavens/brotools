@@ -90,6 +90,7 @@ mod render;
 mod resample;
 pub use render::{Cancelled, Depth, NewFile, Noted, Watch, base as file_base, discard};
 pub use resample::{Converted, Quality, Resampler, convert_file, frames_at};
+pub use speak::{MOST_OUTLETS, Outlet, Program, Spoken, What};
 mod routing;
 pub use routing::{Routing, Send};
 mod restore;
@@ -104,6 +105,7 @@ pub use silence::{Naming, Quiet, Silence, Strip};
 mod smooth;
 mod sound;
 pub use sound::Sound;
+mod speak;
 mod start;
 pub use start::Along;
 mod stems;
@@ -866,7 +868,7 @@ impl Session {
         });
         let [ours, others] = both;
         let plays = inserts.iter().any(plugins::Insert::plays);
-        let notes = if plays { vec![] } else { notes };
+        let notes = if plays || self.tracks[track].speaks_alone() { vec![] } else { notes };
         Ok((notes, [ours?, others?]))
     }
     /// After edits that take something away. That can ask for more as well, but
@@ -1404,6 +1406,10 @@ impl Player {
         if let Some(keys) = &mut self.keys {
             keys.player_mut().settle();
         }
+    }
+    /// The loop that it plays.
+    pub fn repeats(&self) -> Option<std::ops::Range<u64>> {
+        self.repeat.clone()
     }
     /// How often the loop has come round since the player was made.
     pub fn turns(&self) -> u64 {

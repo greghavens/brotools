@@ -232,7 +232,13 @@ impl Studio {
                     ui.close();
                     self.ask_number();
                 }
-                later(ui, &["All MIDI Notes Off"]);
+                if ui
+                    .add(key_table::button(ui, "All MIDI Notes Off", "Ctrl+Shift+."))
+                    .clicked()
+                {
+                    ui.close();
+                    self.notes_off();
+                }
             });
             ui.menu_button("AudioSuite", |ui| {
                 if let Some(plugin) = audiosuite::choose(ui) {
@@ -335,6 +341,10 @@ impl Studio {
                     if ui.button("Input Devices…").clicked() {
                         ui.close();
                         self.inputs.open(ui.ctx());
+                    }
+                    if ui.button("Output Devices…").clicked() {
+                        ui.close();
+                        self.open_midi_out();
                     }
                     later(ui, &["Input Filter…", "MIDI Beat Clock…"]);
                 });

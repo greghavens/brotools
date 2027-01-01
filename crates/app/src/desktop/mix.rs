@@ -715,6 +715,7 @@ impl Studio {
             }
             Ask::Arm(how) => self.arm(i, how),
             Ask::Source(choice) => self.choose_source(i, choice),
+            Ask::Outlets(change) => self.change_outlets(i, change),
             Ask::Offset(value, field) => {
                 self.delays.draft = Some(delay_view::Draft {
                     track: doc.tracks[i].props.mark.id(),

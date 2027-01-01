@@ -562,6 +562,16 @@ pub(super) struct Sync {
     pub fake: Vec<Message>,
 }
 impl Sync {
+    /// The MIDI outputs that it sends to, each with what for.
+    pub fn outputs(&self) -> impl Iterator<Item = (String, String)> {
+        let own = &self.setup;
+        let all = [
+            (own.generates, &own.generator, "MIDI Time Code"),
+            (own.master, &own.master_port, "MIDI Machine Control"),
+        ];
+        let all = all.into_iter().filter(|a| a.0 && !a.1.is_empty());
+        all.map(|(_, name, user)| (name.clone(), user.to_owned()))
+    }
     pub fn load(&mut self, ctx: &egui::Context) {
         self.file = surfaces::settings(FILE).ok();
         if let Some(Ok(bytes)) = self.file.as_ref().map(std::fs::read) {

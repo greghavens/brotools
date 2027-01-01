@@ -131,6 +131,8 @@ pub(super) enum Ask {
     Solo(solo::Press),
     Arm(arm::Press),
     Source(arm::Choice),
+    /// Its MIDI output or program.
+    Outlets(midi_out::Change),
     /// What the track does about its delay.
     Delay(brotools_engine::DelayProps),
     /// Its offset as it is dragged or typed in this field.
@@ -932,7 +934,18 @@ pub(super) fn output(
     }
     let now = track.routing.output.as_deref().unwrap_or("Master");
     let press = field(ui, place, "Output", now, true);
+    let notes = track.props.outlets.iter();
+    let notes = notes.map(|o| format!("MIDI to {} · {}", o.port, o.channel + 1));
+    let notes = notes.collect::<Vec<_>>().join("\n");
+    let press = match notes.is_empty() {
+        true => press,
+        false => press.on_hover_text(notes),
+    };
     egui::Popup::menu(&press).show(|ui| {
+        if track.midi.is_some() {
+            ask = midi_out::menu(ui, track).map(Ask::Outlets);
+            ui.separator();
+        }
         let now = &track.routing.output;
         let to = paths.menu(ui, track, Some(now.as_deref()), true);
         if let Some(to) = to.filter(|to| to != now) {
