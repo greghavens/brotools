@@ -490,14 +490,33 @@ fn masters(doc: &Session) -> impl Iterator<Item = usize> {
     all.filter(|&i| doc.tracks[i].kind() == Kind::Vca)
 }
 /// What the tracks share. A VCA master looks after some of it by itself.
+fn set_attribute(own: &mut BTreeSet<Attribute>, what: Attribute, on: bool, held: egui::Modifiers) {
+    use Attribute::*;
+    let mut set = |item| {
+        if on {
+            own.insert(item);
+        } else {
+            own.remove(&item);
+        }
+    };
+    if start::exact(held, start::START) {
+        match what {
+            Plugin(n) | Bypass(n) => [Plugin(n), Bypass(n)].into_iter().for_each(set),
+            SendLevel(n) | SendPan(n) | SendMute(n) => [SendLevel(n), SendPan(n), SendMute(n)]
+                .into_iter()
+                .for_each(set),
+            _ => set(what),
+        }
+    } else {
+        set(what);
+    }
+}
 fn matrix(ui: &mut egui::Ui, own: &mut BTreeSet<Attribute>, led: bool) {
     let mut tick = |ui: &mut egui::Ui, what: Attribute, name: &str| {
         let mut on = own.contains(&what);
-        if ui.checkbox(&mut on, name).changed() {
-            match on {
-                true => own.insert(what),
-                false => own.remove(&what),
-            };
+        let press = ui.checkbox(&mut on, name);
+        if press.changed() {
+            set_attribute(own, what, on, window::click_keys(&press));
         }
     };
     use Attribute::*;
@@ -534,11 +553,12 @@ fn matrix(ui: &mut egui::Ui, own: &mut BTreeSet<Attribute>, led: bool) {
             ui.end_row();
             for n in 0..10 {
                 ui.label(tracks::letter(usize::from(n)));
-                ui.push_id(n, |ui| tick(ui, Plugin(n), ""));
-                ui.push_id(n, |ui| tick(ui, Bypass(n), ""));
-                ui.push_id(n, |ui| tick(ui, SendLevel(n), ""));
-                ui.push_id(n, |ui| tick(ui, SendPan(n), ""));
-                ui.push_id(n, |ui| tick(ui, SendMute(n), ""));
+                for (col, what) in [Plugin(n), Bypass(n), SendLevel(n), SendPan(n), SendMute(n)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    ui.push_id((n, col), |ui| tick(ui, what, ""));
+                }
                 ui.end_row();
             }
         });
