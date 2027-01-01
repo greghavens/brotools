@@ -1108,6 +1108,10 @@ impl<'a> Import<'a> {
         }
         (t.routing.auxiliary, t.routing.wide) = (from.routing.auxiliary, from.routing.wide);
         t.routing.pair = from.routing.pair;
+        t.routing.master = from.routing.master.clone().map(|m| MasterFader {
+            path: MasterPath::Nothing,
+            ..m
+        });
         t.props.vca = from.props.vca.map(|_| Vca::default());
         t.props.playlist = from.props.playlist;
         if let Some(f) = from.props.folder {
@@ -1342,7 +1346,31 @@ impl<'a> Import<'a> {
         if has(TrackData::Active) {
             t.props.inactive = from.props.inactive;
         }
-        if has(TrackData::Output) {
+        if let Some(master) = &from.routing.master
+            && has(TrackData::Output)
+        {
+            let to = match &master.path {
+                MasterPath::To(name) => self.bus(name).map_or(MasterPath::Nothing, MasterPath::To),
+                path => path.clone(),
+            };
+            let own = t.routing.master.as_ref().is_some_and(|m| m.path == to);
+            match self.doc.master_of(&to) {
+                Some(has) if !own => lost.push(format!(
+                    "{label}: has no path, as {} is the Master Fader of {} here",
+                    self.doc.tracks[has].name,
+                    to.name()
+                )),
+                _ => {
+                    if to != master.path && to == MasterPath::Nothing {
+                        let name = master.path.name();
+                        lost.push(format!("{label}: has no path, as {name} is not here"));
+                    }
+                    if let Some(own) = &mut t.routing.master {
+                        own.path = to;
+                    }
+                }
+            }
+        } else if has(TrackData::Output) {
             let bus = from.routing.output.as_ref();
             let here = bus.and_then(|b| self.bus(b));
             match bus.filter(|_| here.is_none()) {
