@@ -13,6 +13,7 @@ use brotools_hosting::{
     clap::{Found, LONG, LV2, parts_of},
     helper::{News, Opening},
     lv2::{self, Kind, Plugin},
+    table::{Stamp, Table},
     wire::{self, BLOCK, HandMove, KNOBS, Knob, LATEST, Pane, Places, STATE, Saved, Show, Spot},
 };
 use std::{
@@ -65,7 +66,8 @@ fn take<'a>(from: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(own)
 }
 /// The controls by their symbols, and what the plug-in has said.
-type State = (Vec<(String, f32)>, Vec<Property>);
+type State = (Controls, Vec<Property>);
+type Controls = Vec<(String, f32)>;
 fn write((controls, own): &State) -> Vec<u8> {
     let counts = [controls.len(), own.len()].map(|n| (n as u32).to_le_bytes());
     let mut all = counts.concat();
@@ -170,6 +172,10 @@ struct Audio {
     lines: Vec<Option<usize>>,
     omitted: u32,
     saved: Option<Receiver<Saved>>,
+    /// What comes of a state that it takes back, and the controls that are in that.
+    laying: Option<(Receiver<Result<()>>, Controls)>,
+    /// It starts anew behind that.
+    resets: bool,
     rate: f32,
     places: Places,
     /// What it was told last, and the sample from which that would count on.
@@ -286,6 +292,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         knobs: all,
         omitted,
         saved: None,
+        laying: None,
+        resets: false,
         rate: rate as f32,
         places: Places::default(),
         told: None,
@@ -316,13 +324,8 @@ impl Audio {
                 memory.floats()[0] = port.start as f32;
             }
         }
-        let own = self.knobs.iter().map(|k| (k.id, k.now)).collect::<Vec<_>>();
-        let kept = controls.iter().filter_map(|(symbol, value)| {
-            let port = self.plugin.ports.iter().find(|p| p.symbol == *symbol);
-            Some((port?.id, f64::from(*value)))
-        });
-        let kept = kept.collect::<Vec<_>>();
-        for &(id, value) in own.iter().chain(&kept).chain(values) {
+        self.turn(controls);
+        for &(id, value) in values {
             self.set(id, value);
         }
         let core = self.core();
@@ -339,6 +342,17 @@ impl Audio {
             self.start()?;
         }
         Ok(())
+    }
+    /// Those of a state, and all others where they start.
+    fn turn(&mut self, controls: &[(String, f32)]) {
+        let own = self.knobs.iter().map(|k| (k.id, k.start));
+        let kept = controls.iter().filter_map(|(symbol, value)| {
+            let port = self.plugin.ports.iter().find(|p| p.symbol == *symbol);
+            Some((port?.id, f64::from(*value)))
+        });
+        for (id, value) in own.chain(kept).collect::<Vec<_>>() {
+            self.set(id, value);
+        }
     }
     fn start(&self) -> Result<()> {
         let core = self.core();
@@ -446,6 +460,11 @@ impl Unit for Audio {
         if let Some(why) = self.broken.take() {
             return Err(why.into());
         }
+        if self.laying.is_some() {
+            // It may not run beside that. Bro Tools plays the dry signal meanwhile, and says so.
+            audio.fill([f32::NAN; 2]);
+            return Ok(());
+        }
         self.quiet();
         enter(&mut self.ports, &self.ways[0], audio);
         if let Some(side) = self.side.take() {
@@ -518,9 +537,50 @@ impl Unit for Audio {
         to.append(&mut self.news);
     }
     fn reset(&mut self) {
+        if self.laying.is_some() {
+            self.resets = true;
+            return;
+        }
         // The next block tells.
         self.told = None;
         self.broken = self.start().err().map(|e| e.to_string());
+    }
+    fn lay(&mut self, state: Arc<[u8]>) {
+        let (answer, answered) = sync_channel(1);
+        let core = self.core();
+        let own = read(&state).ok_or("its state is damaged or not one of LV2");
+        // What it was still at belongs to what was before.
+        let own = own.map_err(Into::into).and_then(|own| {
+            core.instance.settle()?;
+            Ok(own)
+        });
+        let (controls, own) = match own {
+            Ok(own) => own,
+            Err(e) => {
+                let _ = answer.send(Err(e));
+                self.laying = Some((answered, vec![]));
+                return;
+            }
+        };
+        let call = move || _ = answer.send(core.instance.restore(&own));
+        // If it has ended, `laid` tells.
+        let _ = self.main.send(Word::Call(Box::new(call)));
+        self.laying = Some((answered, controls));
+    }
+    fn laid(&mut self) -> Option<Result<()>> {
+        let done = match self.laying.as_ref()?.0.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(ENDED.into()),
+            Ok(done) => done,
+        };
+        let (_, controls) = self.laying.take()?;
+        self.turn(&controls);
+        let table = Table::new(self.knobs.clone(), self.omitted, Stamp::default());
+        self.news.push(News::Knobs(Arc::new(table)));
+        if std::mem::take(&mut self.resets) {
+            self.reset();
+        }
+        Some(done)
     }
     fn save(&mut self) {
         self.waits = Some((self.core().instance.asked(), Instant::now() + WAITS));
