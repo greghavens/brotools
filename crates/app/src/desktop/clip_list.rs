@@ -996,12 +996,17 @@ impl Studio {
         let rows = self.listed_rows();
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let clip = |&(t, c): &(usize, usize)| doc.tracks.get(t)?.clips.get(c);
-        // Clip groups and what is in them keep their names.
-        let grouped = |at: &(usize, usize)| {
-            clip(at).is_some_and(|c| c.props.groups.iter().any(|g| g.pass.is_none()))
+        // Clip groups and what is in them keep their names, also on other playlists.
+        let list = doc.clip_list();
+        let grouped = |row: &Row| {
+            list.get(row).is_some_and(|l| {
+                let all = l.spots.iter().chain(&l.aside).filter_map(clip);
+                let mut all = all.chain(l.loose.iter().filter_map(|n| doc.loose.get(*n)));
+                all.any(|c| !c.props.groups.is_empty())
+            })
         };
         let shown = self.clip_list.rows.iter();
-        let shown = shown.filter(|s| rows.contains(&s.row) && !s.spots.iter().any(grouped));
+        let shown = shown.filter(|s| rows.contains(&s.row) && !grouped(&s.row));
         let mut shown = shown.collect::<Vec<_>>();
         if shown.is_empty() {
             return Err("select clips that are in no clip group".into());
