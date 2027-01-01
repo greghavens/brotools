@@ -69,6 +69,9 @@ pub struct TrackProps {
     /// It has Elastic Audio, of this kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elastic: Option<elastic::Elastic>,
+    /// What it stretches is made while it plays, and not written into files.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub real_time: bool,
     /// Others have this track too.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shared: Option<Box<shared::Stake>>,
