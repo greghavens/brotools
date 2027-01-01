@@ -391,6 +391,18 @@ impl Studio {
                 }
                 self.script_session()
             }
+            "export_midi" => {
+                let path = file(
+                    line.get("file")
+                        .and_then(Value::as_str)
+                        .ok_or("provide a MIDI file path")?,
+                )?;
+                if !brotools_session_import::is_midi(&path) {
+                    return Err("use .mid or .midi for a MIDI file".into());
+                }
+                brotools_session_import::export_midi(self.opened()?, &path)?;
+                json!({"files":[path_text(&path)?]})
+            }
             "bounce" => {
                 self.script_bounce(line)?;
                 return Ok(Made::Later(Wait::Bounce));
@@ -507,7 +519,28 @@ impl Studio {
         }
         let folder = to.parent().filter(|f| f.is_dir());
         let folder = folder.ok_or("the folder of this file does not exist")?;
-        self.bounce_to(name.to_owned(), folder.to_owned())
+        let range = if line.contains_key("start") || line.contains_key("end") {
+            let bounds = number(line, "start")?..number(line, "end")?;
+            if bounds.is_empty() || bounds.end > self.end {
+                return Err("choose a nonempty range within the session".into());
+            }
+            Some(bounds)
+        } else {
+            None
+        };
+        let source = if line.contains_key("source") {
+            let label = words(line, "source")?;
+            let all = self.opened()?.mix_sources();
+            let mut matches = all.into_iter().filter(|(_, name)| name == label);
+            let (source, _) = matches.next().ok_or("unknown bounce source")?;
+            if matches.next().is_some() {
+                return Err("ambiguous bounce source".into());
+            }
+            source
+        } else {
+            brotools_engine::MixSource::Master
+        };
+        self.bounce_to(name.to_owned(), folder.to_owned(), source, range)
     }
     fn script_session(&self) -> Value {
         let doc = self.doc.as_ref();
