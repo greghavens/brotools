@@ -961,11 +961,27 @@ fn beats_are_collected_from_one_track_after_the_other() -> Result<()> {
     assert!(wanted.len() > first.len() && wanted.len() < first.len() + second.len());
     let shown = d.shown.iter().map(|l| l.at).collect::<Vec<_>>();
     assert_eq!(shown, wanted);
-    let original = d.collected.take().unwrap();
+    for (i, color) in INKS.iter().enumerate() {
+        assert!(!INKS[..i].contains(color));
+    }
+    let original = d.collected.as_ref().unwrap();
     let expected = original.beats.clone();
     let colors = original.passes.clone();
-    d.collected = Some(original);
     w.studio.save_collection(&d)?;
+    w.studio.run(Action::Undo(false))?;
+    assert!(
+        w.studio
+            .doc
+            .as_ref()
+            .unwrap()
+            .grouping
+            .beat_collection
+            .is_none()
+    );
+    w.studio.run(Action::Undo(true))?;
+    w.studio.doc.as_mut().unwrap().sample_rate += 1;
+    assert!(w.studio.recall_collection(&mut d).is_err());
+    w.studio.doc.as_mut().unwrap().sample_rate -= 1;
     let json = serde_json::to_vec(w.studio.doc.as_ref().unwrap())?;
     w.studio.doc = Some(serde_json::from_slice(&json)?);
     d.collected = None;
