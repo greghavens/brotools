@@ -99,25 +99,45 @@ impl Studio {
     fn edit_manual(&mut self, ctx: &egui::Context, mut edit: Editor) {
         let mut apply = ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let tapped=ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{key:egui::Key::T,pressed:true,repeat:false,modifiers,..} if modifiers.is_none())));
-        egui::Modal::new("manual tempo".into()).show(ctx, |ui|{
+        let tapped = ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key {
+                    key: egui::Key::T,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.is_none())
+            })
+        });
+        egui::Modal::new("manual tempo".into()).show(ctx, |ui| {
             ui.set_width(330.);
             ui.heading("Manual Tempo");
             ui.label("Play at one tempo until you enable the Conductor. The tempo map stays in the session.");
-            ui.horizontal(|ui|{
+            ui.horizontal(|ui| {
                 ui.label("Quarter notes per minute");
-                ui.add(egui::DragValue::new(&mut edit.bpm).range(5.0..=1000.).speed(0.1).fixed_decimals(4));
+                let field = egui::DragValue::new(&mut edit.bpm)
+                    .range(5.0..=1000.)
+                    .speed(0.1)
+                    .fixed_decimals(4);
+                ui.add(field);
             });
-            ui.add(egui::Slider::new(&mut edit.bpm,5.0..=1000.).logarithmic(true).show_value(false));
-            if let Some(taps)=&mut edit.taps
+            let slider = egui::Slider::new(&mut edit.bpm, 5.0..=1000.)
+                .logarithmic(true)
+                .show_value(false);
+            ui.add(slider);
+            if let Some(taps) = &mut edit.taps
                 && (ui.button("Tap Tempo  (T)").clicked() || tapped)
-                && let Some(bpm)=taps.push(ctx.input(|i|i.time)){
-                edit.bpm=bpm;
+                && let Some(bpm) = taps.push(ctx.input(|i| i.time))
+            {
+                edit.bpm = bpm;
             }
-            if !edit.error.is_empty(){ui.colored_label(C::LIGHT_RED,&edit.error);}
-            ui.horizontal(|ui|{
-                apply|=ui.button("Apply").clicked();
-                close|=ui.button("Cancel").clicked();
+            if !edit.error.is_empty() {
+                ui.colored_label(C::LIGHT_RED, &edit.error);
+            }
+            ui.horizontal(|ui| {
+                apply |= ui.button("Apply").clicked();
+                close |= ui.button("Cancel").clicked();
             });
         });
         if close {
@@ -456,5 +476,23 @@ impl Studio {
             }
         }
         self.tempo = Some(edit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tap_tempo_forgets_earlier_presses_and_starts_over_after_a_pause() {
+        let mut taps = Taps::default();
+        assert_eq!(taps.push(0.), None);
+        assert_eq!(taps.push(1.), Some(60.));
+        assert_eq!(taps.push(1.5), Some(80.));
+        for n in 4..9 {
+            taps.push(f64::from(n) / 2.);
+        }
+        assert_eq!(taps.push(4.5), Some(120.));
+        assert_eq!(taps.push(30.), None);
+        assert_eq!(taps.push(30.75), Some(80.));
     }
 }
