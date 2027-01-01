@@ -28,7 +28,7 @@ use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
 pub(super) use feed::{Act, Cues, beats, cues};
 use feed::{Feed, NONE, Times};
-pub use foreign::{Foreign, Settings, State, Values};
+pub use foreign::{Control, Foreign, Settings, State, Values, at as value_at};
 use moves::Lines;
 pub use moves::{BYPASS, Paths};
 pub(super) use notes::{ROOM, TOGETHER, Touch, perform};
@@ -128,6 +128,12 @@ impl Insert {
         (spec.late)(f64::from(rate), &self.values(spec))
     }
     fn values(&self, spec: &Spec) -> Vec<f32> {
+        if self.outside.is_some() {
+            // Where they stand between their least and their most.
+            let own = self.others().into_iter();
+            let own = own.map(|id| self.resting(&id.to_string()));
+            return own.map(Option::unwrap_or_default).collect();
+        }
         spec.params.iter().map(|p| self.value(p)).collect()
     }
     /// Whether both are the same but for Automation Safe, which changes no sound.
@@ -240,7 +246,11 @@ impl Insert {
         if self.foreign.is_some() && !self.plugin.is_empty() {
             return Err(format!("an insert on {track} has two plug-ins").into());
         }
-        if self.foreign.as_ref().is_some_and(|f| !f.values.are_sound()) {
+        let sound = |f: &Foreign| {
+            let mut all = f.automated.values();
+            f.values.are_sound() && all.all(|c| c.least <= c.most)
+        };
+        if self.foreign.as_ref().is_some_and(|f| !sound(f)) {
             return Err(
                 format!("{} on {track} has a control without a number", self.title()).into(),
             );
@@ -331,6 +341,13 @@ impl Rest<'_> {
 pub(super) trait Process: Send {
     /// Values in catalog order.
     fn set(&mut self, params: &[f32]);
+    /// See `Outside::ride` and `Outside::forgot`.
+    fn ride(&mut self, _id: u32, _spot: f32) -> bool {
+        true
+    }
+    fn forgot(&mut self) -> bool {
+        false
+    }
     /// Returns the largest gain reduction in dB, zero or negative.
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32;
     /// The same, but whoever listens to the key hears `own` instead.
@@ -419,28 +436,33 @@ pub struct Live {
     reduction: AtomicU32,
     /// Which controls go by their points if they have any, and the bypass last.
     rides: Box<[AtomicBool]>,
+    /// The controls of a plug-in of others that `values` are for.
+    others: Box<[u32]>,
 }
 impl Live {
     fn new(insert: &Insert, spec: &'static Spec) -> Self {
         Self {
             spec,
             bypass: AtomicBool::new(insert.bypass),
-            values: spec
-                .params
-                .iter()
-                .map(|p| AtomicU32::new(insert.value(p).to_bits()))
+            values: (insert.values(spec).iter())
+                .map(|v| AtomicU32::new(v.to_bits()))
                 .collect(),
             reduction: AtomicU32::new(0),
-            rides: Self::ridden(insert, spec).map(AtomicBool::new).collect(),
+            rides: Self::ridden(insert, spec, &insert.others())
+                .map(AtomicBool::new)
+                .collect(),
+            others: insert.others().into(),
         }
     }
-    fn ridden(insert: &Insert, spec: &'static Spec) -> impl Iterator<Item = bool> {
-        let ids = spec.params.iter().map(|p| p.id).chain([BYPASS]);
-        ids.map(|id| insert.moves.get(id).is_some_and(|p| !p.is_empty()))
+    fn ridden(insert: &Insert, spec: &'static Spec, others: &[u32]) -> impl Iterator<Item = bool> {
+        let own = spec.params.iter().map(|p| p.id.to_owned());
+        let own = own.chain(others.iter().map(u32::to_string));
+        let ids = own.chain([BYPASS.to_owned()]);
+        ids.map(|id| insert.moves.get(&id).is_some_and(|p| !p.is_empty()))
     }
     /// Whether this control goes by its setting, or the bypass without one.
     fn holds(&self, place: Option<usize>) -> bool {
-        let place = place.unwrap_or(self.spec.params.len());
+        let place = place.unwrap_or(self.values.len());
         !self.rides[place].load(Acquire)
     }
     /// Publish new settings. Another plug-in's settings are ignored, and
@@ -458,8 +480,17 @@ impl Live {
             }
             slot.store(p.tidy(insert.value(p)).to_bits(), Relaxed);
         }
+        for (slot, id) in self.values.iter().zip(&self.others) {
+            if let Some(spot) = insert.resting(&id.to_string()) {
+                slot.store(spot.to_bits(), Relaxed);
+            }
+        }
         // Behind the settings, so that none is read before it is there.
-        for (own, rides) in self.rides.iter().zip(Self::ridden(insert, self.spec)) {
+        for (own, rides) in self
+            .rides
+            .iter()
+            .zip(Self::ridden(insert, self.spec, &self.others))
+        {
             own.store(rides, Release);
         }
     }
@@ -689,6 +720,9 @@ struct Slot {
     listens: bool,
     /// Something was set by hand since that was worked out.
     turned: bool,
+    /// The control of a plug-in of others that is said first, as there may be no room for
+    /// all at once.
+    turn: usize,
     current: Vec<f32>,
     /// Index into the graph's key buffers.
     key: Option<usize>,
@@ -771,7 +805,12 @@ impl Rack {
                 rings: 0.,
                 listens: false,
                 turned: false,
-                current: values,
+                turn: 0,
+                // One of others may stand anywhere by now.
+                current: match from {
+                    Some(_) => vec![f32::NAN; values.len()],
+                    None => values,
+                },
                 key,
                 linked: false,
                 feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
@@ -868,6 +907,7 @@ impl Rack {
             let fixed = fixed.map(|(_, x)| x.to_bits());
             // Two of others are only alike if they are the same.
             let own = s.own.iter().flat_map(|n| [*n as u32, (*n >> 32) as u32]);
+            let own = own.chain(s.live.others.iter().copied());
             (s.spec.id, s.key.is_some(), fixed.chain(own).collect())
         };
         self.slots.iter().map(kind).collect()
@@ -1145,6 +1185,15 @@ impl Slot {
     /// after the other. For the tempo, they begin at this frame of the session and go
     /// on by this step.
     fn foresee(&mut self, end: u64, more: f64, rate: u32, (from, step): (i64, i64)) -> f64 {
+        if self.own.is_some() {
+            // It tells by itself how long it rings on, however it is moved.
+            let open = self.opens(&(Rack::near(end, rate)..=u64::MAX));
+            return if open {
+                self.process.tail().min(MAX_TAIL)
+            } else {
+                0.
+            };
+        }
         let frames = |seconds: f64| (seconds * f64::from(rate)).ceil() as u64;
         let input = end.saturating_add(frames(more));
         let last = input.saturating_add(frames(MAX_TAIL));
@@ -1270,8 +1319,28 @@ impl Slot {
         self.process.set(&self.current);
         heard.min(MAX_TAIL)
     }
+    /// Tells a plug-in of others where its controls are. What finds no room comes first the
+    /// next time.
+    fn ride(&mut self) {
+        if self.process.forgot() {
+            self.current.fill(f32::NAN);
+        }
+        let count = self.current.len();
+        for n in (0..count).map(|n| (self.turn + n) % count) {
+            if self.current[n] != self.want[n] {
+                if !self.process.ride(self.live.others[n], self.want[n]) {
+                    self.turn = n;
+                    return;
+                }
+                self.current[n] = self.want[n];
+            }
+        }
+    }
     /// Move the controls part of the way to their live values.
     fn steer(&mut self, share: f32) {
+        if self.own.is_some() {
+            return self.ride();
+        }
         let mut changed = false;
         for ((now, want), p) in self
             .current
