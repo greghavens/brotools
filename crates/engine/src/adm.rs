@@ -174,7 +174,7 @@ impl Object {
         let step = u64::from(rate / 20).max(1);
         let least = range.start + u64::from(rate.div_ceil(100_000));
         let mut from = range.start;
-        for p in self.how.points.windows(2).filter(|p| p[0].at != p[1].at) {
+        for p in self.how.way().windows(2).filter(|p| p[0].at != p[1].at) {
             let (first, last) = (p[0].frame.max(range.start), p[1].frame.min(range.end));
             if first >= last {
                 continue;
