@@ -134,6 +134,9 @@ impl Copies<'_> {
         }
         clip.props.name = Some(name);
         clip.offset -= start;
+        if start != 0 {
+            clip.props.events = clip.props.events.iter().map(|p| p - start).collect();
+        }
         if let Some(f) = &mut clip.fades {
             f.first -= start;
             f.end -= start;
@@ -232,9 +235,6 @@ impl Fetched {
                         continue;
                     }
                     copies.change(clip, start, end)?;
-                    if start != 0 {
-                        clip.props.events = clip.props.events.iter().map(|p| p - start).collect();
-                    }
                 }
             }
             watch.go_on()
@@ -425,7 +425,11 @@ impl Session {
                         .line
                         .iter()
                         .chain(clip.props.bypassed.iter().flat_map(|b| b.line.iter()));
-                    for at in points.map(|p| p.frame).chain(clip.props.sync) {
+                    for at in points
+                        .map(|p| p.frame)
+                        .chain(clip.props.sync)
+                        .chain(clip.props.events.iter().copied())
+                    {
                         start = start.min(at);
                         end = end.max(at.saturating_add(1));
                     }
