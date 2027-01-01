@@ -175,7 +175,10 @@ impl<R: Read + Seek> Frames<R> {
         let apart = |n: usize| {
             let (free, mut at) = (n - usize::from(head.padded), n);
             goes(n)
-                && (0..3).all(|_| {
+                && (0..rest.len() / free + 1).all(|_| {
+                    if at + 4 > rest.len() {
+                        return true;
+                    }
                     let rest = rest.get(at..).unwrap_or_default();
                     let next = Head::read(rest).filter(|h| h.goes_with(&head));
                     at += next.map_or(0, |h| free + usize::from(h.padded));
@@ -192,8 +195,7 @@ impl<R: Read + Seek> Frames<R> {
             if let Some((head, bytes)) = self.here()? {
                 if self.fill(bytes)?.len() < bytes {
                     // The file was cut off in it.
-                    self.at = self.held.len();
-                    return Ok(None);
+                    return Err("truncated MP3 frame".into());
                 }
                 if head.bits == 0 {
                     self.free.get_or_insert(bytes - usize::from(head.padded));
@@ -206,6 +208,7 @@ impl<R: Read + Seek> Frames<R> {
             }
             stray += 1;
             self.sure = false;
+            self.free = None;
             if self.fill(1)?.is_empty() || stray > self.most {
                 return Ok(None);
             }
