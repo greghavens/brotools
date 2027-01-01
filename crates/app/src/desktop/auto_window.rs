@@ -36,10 +36,10 @@ impl Type {
     fn of(what: What) -> Self {
         match what {
             What::Volume => Self::Volume,
-            What::Pan(_) => Self::Pan,
+            What::Pan(_) | What::Room(None, _) => Self::Pan,
             What::Mute => Self::Mute,
             What::Send(_) => Self::SendLevel,
-            What::SendPan(..) => Self::SendPan,
+            What::SendPan(..) | What::Room(Some(_), _) => Self::SendPan,
             What::SendMute(_) => Self::SendMute,
             What::Plugin(..) => Self::Plugin,
         }
