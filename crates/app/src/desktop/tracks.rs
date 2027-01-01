@@ -152,6 +152,8 @@ pub(super) enum Ask {
     Curve,
     /// The kind of Elastic Audio of the track, and whether warp markers show.
     Elastic(Option<brotools_engine::Elastic>),
+    /// What it stretches is made while it plays.
+    RealTime(bool),
     Warps(bool),
     /// Shows a control on the track itself, or its clips alone again.
     View(Option<riding::What>),
@@ -433,6 +435,20 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                     for (how, name) in [(None, "None")].into_iter().chain(kinds) {
                         if skin::radio(ui, own.props.elastic == how, name).clicked() {
                             ask = Some(Ask::Elastic(how));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if own.props.elastic.is_none() {
+                        ui.disable();
+                    }
+                    for (on, name) in [
+                        (true, "Real-Time Processing"),
+                        (false, "Rendered Processing"),
+                    ] {
+                        let chosen = own.props.elastic.is_some() && own.props.real_time == on;
+                        if skin::radio(ui, chosen, name).clicked() {
+                            ask = Some(Ask::RealTime(on));
                             ui.close();
                         }
                     }
