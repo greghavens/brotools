@@ -1,7 +1,7 @@
 //! Plug-in settings kept as files, the settings a new plug-in starts with, and
 //! what the Compare button returns to.
 use super::*;
-use brotools_engine::plugins::{Insert, Param, Spec, spec};
+use brotools_engine::plugins::{Insert, Param, Sequence, Spec, spec};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -71,6 +71,7 @@ pub(super) struct Preset {
     home: Option<PathBuf>,
     stamp: Option<Stamp>,
     pub params: Params,
+    pub sequence: Option<Box<Sequence>>,
     pub locked: bool,
 }
 impl Preset {
@@ -86,6 +87,7 @@ impl Preset {
             home: None,
             stamp: None,
             params,
+            sequence: None,
             locked: false,
         }
     }
@@ -133,26 +135,39 @@ pub(super) struct Origin {
     /// The user chose or saved this file here. Settings that only look like
     /// those of a file never replace or delete it.
     pub loaded: bool,
-    held: Option<Params>,
+    held: Option<(Params, Option<Box<Sequence>>)>,
 }
 impl Origin {
     /// The file that belongs to these settings.
     pub fn file(&self) -> Option<&Preset> {
         Some(&self.preset).filter(|p| self.loaded && p.path.is_some())
     }
-    pub fn edited(&self, now: &Params) -> bool {
+    pub fn edited(&self, now: &Params, steps: Option<&Sequence>) -> bool {
         *now != self.preset.params
+            || self
+                .preset
+                .sequence
+                .as_deref()
+                .is_some_and(|s| Some(s) != steps)
     }
-    pub fn comparable(&self, now: &Params) -> bool {
-        self.edited(now) || self.held.is_some()
+    pub fn comparable(&self, now: &Params, steps: Option<&Sequence>) -> bool {
+        self.edited(now, steps) || self.held.is_some()
     }
-    /// The settings to hear next.
-    pub fn compare(&mut self, now: &Params) -> Params {
-        if self.edited(now) {
-            self.held = Some(now.clone());
-            return self.preset.params.clone();
+    pub fn compare(
+        &mut self,
+        now: &Params,
+        steps: &Option<Box<Sequence>>,
+    ) -> (Params, Option<Box<Sequence>>) {
+        if self.edited(now, steps.as_deref()) {
+            self.held = Some((now.clone(), steps.clone()));
+            return (
+                self.preset.params.clone(),
+                self.preset.sequence.clone().or_else(|| steps.clone()),
+            );
         }
-        self.held.take().unwrap_or_else(|| now.clone())
+        self.held
+            .take()
+            .unwrap_or_else(|| (now.clone(), steps.clone()))
     }
 }
 
@@ -206,7 +221,7 @@ pub(super) fn read(path: &Path, s: &'static Spec) -> Result<Preset> {
         return Err("this is not a settings file".into());
     }
     let all: Value = serde_json::from_slice(&bytes)?;
-    if all["version"] != 1 {
+    if all["version"] != 1 && all["version"] != 2 {
         return Err("this settings file needs another version of Bro Tools".into());
     }
     let id = all["plugin"].as_str().unwrap_or_default();
@@ -215,7 +230,19 @@ pub(super) fn read(path: &Path, s: &'static Spec) -> Result<Preset> {
         return Err(format!("these settings are for {name}").into());
     }
     let params = values(&all["params"]).ok_or("this settings file is damaged")?;
+    let sequence = match (all["version"].as_u64(), all.get("sequence")) {
+        (Some(1), None) => None,
+        (Some(2), Some(raw)) if s.id == "drums" => {
+            let steps: Sequence = serde_json::from_value(raw.clone())?;
+            if !steps.is_sound() {
+                return Err("invalid drum pattern".into());
+            }
+            Some(Box::new(steps))
+        }
+        _ => return Err("unexpected or missing drum patterns".into()),
+    };
     Ok(Preset {
+        sequence,
         path: Some(path.into()),
         name: path
             .file_stem()
@@ -229,10 +256,24 @@ pub(super) fn read(path: &Path, s: &'static Spec) -> Result<Preset> {
         locked: all["locked"] == true,
     })
 }
-fn write(path: &Path, s: &Spec, params: &Params, locked: bool, replace: bool) -> Result<()> {
+fn write(
+    path: &Path,
+    s: &Spec,
+    params: &Params,
+    sequence: Option<&Sequence>,
+    locked: bool,
+    replace: bool,
+) -> Result<()> {
     let folder = path.parent().ok_or("no folder for settings")?;
     fs::create_dir_all(folder)?;
-    let all = json!({"version": 1, "plugin": s.id, "locked": locked, "params": params});
+    let mut all = json!({"version": 1, "plugin": s.id, "locked": locked, "params": params});
+    if let Some(steps) = sequence {
+        if s.id != "drums" || !steps.is_sound() {
+            return Err("invalid drum pattern".into());
+        }
+        all["version"] = json!(2);
+        all["sequence"] = json!(steps);
+    }
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
     serde_json::to_writer_pretty(temp.as_file_mut(), &all)?;
     temp.as_file_mut().flush()?;
@@ -435,11 +476,15 @@ impl Shelf {
             }
             return origin.clone();
         }
-        let own = || Preset::made(OWN, insert.params.clone());
+        let own = || Preset {
+            sequence: insert.sequence.clone(),
+            ..Preset::made(OWN, insert.params.clone())
+        };
         let preset = match spec(&insert.plugin) {
             Some(s) => {
                 let mut list = self.list(s, session).iter();
-                let same = list.find(|p| p.params == insert.params);
+                let same =
+                    list.find(|p| p.params == insert.params && p.sequence == insert.sequence);
                 same.cloned().unwrap_or_else(own)
             }
             None => own(),
@@ -488,6 +533,7 @@ impl Shelf {
         self.copied.as_ref().filter(|c| c.0 == s.id).map(|c| &c.1)
     }
     /// Keep the settings under a new name.
+    #[cfg(test)]
     pub fn save_as(
         &mut self,
         s: &'static Spec,
@@ -495,13 +541,14 @@ impl Shelf {
         params: &Params,
         session: Option<&Path>,
     ) -> Result<Preset> {
-        self.add(s, name, params, false, session)
+        self.add(s, name, params, None, false, session)
     }
-    fn add(
+    pub fn add(
         &mut self,
         s: &'static Spec,
         name: &str,
         params: &Params,
+        sequence: Option<&Sequence>,
         locked: bool,
         session: Option<&Path>,
     ) -> Result<Preset> {
@@ -516,23 +563,33 @@ impl Shelf {
             _ => return Err("no folder for settings".into()),
         };
         let path = folder.join(s.id).join(format!("{name}.{ENDING}"));
-        write(&path, s, params, locked, false)?;
+        write(&path, s, params, sequence, locked, false)?;
         self.found.clear();
         Ok(read(&path, s)?.found_in(label, home))
     }
     /// Replace the file these settings came from, unless it holds others now.
+    #[cfg(test)]
     pub fn save(&mut self, s: &'static Spec, old: &Preset, params: &Params) -> Result<Preset> {
+        self.replace(s, old, params, None)
+    }
+    pub fn replace(
+        &mut self,
+        s: &'static Spec,
+        old: &Preset,
+        params: &Params,
+        sequence: Option<&Sequence>,
+    ) -> Result<Preset> {
         let path = old.intact(s)?;
         if old.locked {
             return Err("this settings file is locked".into());
         }
-        write(path, s, params, false, true)?;
+        write(path, s, params, sequence, false, true)?;
         self.found.clear();
         Ok(read(path, s)?.found_in(&old.folder, old.home.as_deref()))
     }
     pub fn lock(&mut self, s: &'static Spec, old: &Preset, locked: bool) -> Result<Preset> {
         let path = old.intact(s)?;
-        write(path, s, &old.params, locked, true)?;
+        write(path, s, &old.params, old.sequence.as_deref(), locked, true)?;
         let now = read(path, s)?.found_in(&old.folder, old.home.as_deref());
         self.tell(old, |p| (p.locked, p.stamp) = (now.locked, now.stamp));
         Ok(now)
@@ -559,14 +616,24 @@ impl Shelf {
         self.found.clear();
         let known = self.list(s, session).iter();
         let mut known = known.filter(|p| p.path.is_some() && p.name == preset.name);
-        if let Some(same) = known.find(|p| p.params == preset.params).cloned() {
+        if let Some(same) = known
+            .find(|p| p.params == preset.params && p.sequence == preset.sequence)
+            .cloned()
+        {
             // A lock comes along, and one that is there stays.
             return match preset.locked && !same.locked {
                 true => self.lock(s, &same, true),
                 false => Ok(same),
             };
         }
-        self.add(s, &preset.name, &preset.params, preset.locked, session)
+        self.add(
+            s,
+            &preset.name,
+            &preset.params,
+            preset.sequence.as_deref(),
+            preset.locked,
+            session,
+        )
     }
     #[cfg(test)]
     pub fn at(dir: &Path) -> Self {
@@ -730,10 +797,10 @@ mod tests {
         let base = Params::from([("gain".into(), 3.)]);
         let edited = Params::from([("gain".into(), 5.)]);
         let mut origin = Shelf::start("comp", Preset::made("A", base.clone()));
-        assert!(!origin.comparable(&base));
-        assert!(origin.comparable(&edited));
-        assert_eq!(origin.compare(&edited), base);
-        assert!(origin.comparable(&base));
-        assert_eq!(origin.compare(&base), edited);
+        assert!(!origin.comparable(&base, None));
+        assert!(origin.comparable(&edited, None));
+        assert_eq!(origin.compare(&edited, &None).0, base);
+        assert!(origin.comparable(&base, None));
+        assert_eq!(origin.compare(&base, &None).0, edited);
     }
 }
