@@ -1,6 +1,6 @@
 //! The step sequencer of the drum machine. A held key above the pads plays one of
 //! its patterns, over and over in the tempo of the session. The steps become notes
-//! before playback, so the audio thread knows nothing of them.
+//! before playback. Live keys use a fixed step table prepared with the rack.
 use super::{
     Insert, spec,
     synth::{FIRST, PADS},
@@ -57,6 +57,77 @@ impl Sequence {
                 };
                 *n < PATTERNS && rows.iter().all(fits)
             })
+    }
+}
+struct Held {
+    id: u32,
+    pattern: usize,
+    phase: f64,
+    step: usize,
+}
+pub(super) struct Live {
+    hits: Box<[[[u8; PADS]; STEPS]; PATTERNS as usize]>,
+    held: Vec<Held>,
+    delay: f64,
+    pub tempo: u32,
+}
+impl Live {
+    pub fn new(s: &Sequence) -> Self {
+        let mut hits = Box::new([[[0; PADS]; STEPS]; PATTERNS as usize]);
+        for (pattern, steps) in hits.iter_mut().enumerate() {
+            for (i, pads) in steps.iter_mut().enumerate() {
+                for (pad, velocity) in pads.iter_mut().enumerate() {
+                    *velocity = s.level(pattern as u8, pad as u8, i);
+                }
+            }
+        }
+        Self {
+            hits,
+            held: Vec::with_capacity(super::TOGETHER),
+            delay: f64::from(s.swing) / 300.,
+            tempo: 500_000,
+        }
+    }
+    pub fn play(&mut self, id: u32, key: u8) {
+        if let Some(n) = key.checked_sub(CHOICE).filter(|n| *n < PATTERNS)
+            && self.held.len() < super::TOGETHER
+        {
+            self.held.push(Held {
+                id,
+                pattern: n.into(),
+                phase: 0.,
+                step: 0,
+            });
+        }
+    }
+    pub fn stop(&mut self, id: u32) {
+        self.held.retain(|h| h.id != id);
+    }
+    pub fn clear(&mut self) {
+        self.held.clear();
+    }
+    pub fn tick(&mut self, rate: f64) -> Option<[u8; PADS]> {
+        if self.held.is_empty() {
+            return None;
+        }
+        let advance = 4e6 / (rate * f64::from(self.tempo.max(1)));
+        let mut hits = None;
+        for h in &mut self.held {
+            let due = h.step as f64 + if h.step % 2 == 1 { self.delay } else { 0. };
+            if h.phase + 1e-9 >= due {
+                let pads = hits.get_or_insert([0u8; PADS]);
+                for (v, hit) in pads.iter_mut().zip(self.hits[h.pattern][h.step]) {
+                    *v = (*v).max(hit);
+                }
+                h.step += 1;
+                if h.step == STEPS {
+                    h.step = 0;
+                    h.phase -= STEPS as f64;
+                }
+            }
+            h.phase += advance;
+        }
+        hits
     }
 }
 /// Puts the steps in place of the notes that choose patterns. `room` is how many
