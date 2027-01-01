@@ -276,6 +276,43 @@ fn a_session_becomes_a_new_ptx_session() {
         (44_100, 4)
     );
 
+    // A complete audio table is still useful when the notes have an
+    // unclaimed playlist. Never guess an instrument from a similar name.
+    for extra in [false, true] {
+        let mut rows = super::order::several(&[("Mono", 2), ("Keys", 2)]);
+        if extra {
+            let names = ["Keys", "Bass", "Old notes", "Keys.02"];
+            let midi =
+                names.map(|name| playlist(0x1057, 0x1056, name, &[At(0, MUSICAL | ORIGIN, PLAIN)]));
+            *rows.iter_mut().find(|b| b[7..9] == [0x58, 0x10]).unwrap() = list(0x1058, &midi);
+        }
+        let raw = document(&rows, 0xc5);
+        let song = Song::of(
+            raw.clone(),
+            &[("Mono.wav", 1, 96_000), ("Wide.wav", 2, 48_000)],
+        );
+        let open_again = open(&song.dir().join("Song/Song.ptx"), &Choices::default()).unwrap();
+        let named = open_again
+            .left_out
+            .iter()
+            .any(|s| s.contains("Old notes (instrument Keys)"));
+        assert_eq!(named, !extra, "{:?}", open_again.left_out);
+        let tracks = &song.now.tracks;
+        let main = tracks.iter().position(|t| t.name == "Mono").unwrap();
+        assert_eq!(song.now.playlists(main).len(), 2);
+        let spares = tracks
+            .iter()
+            .filter(|t| matches!(t.name.as_str(), "Old notes" | "Keys.02"))
+            .collect::<Vec<_>>();
+        assert_eq!(spares.len(), 1 + usize::from(extra));
+        assert!(
+            spares
+                .iter()
+                .all(|t| t.mute && t.midi.is_some() && t.take.is_none())
+        );
+        assert_eq!(song.save(), (raw, vec![]));
+    }
+
     // The other way round, a track comes with its playlists and goes back with them.
     let mut blocks = super::order::several(&[("Mono", 2)]);
     let mut put = |kind: u16, rows: &[Vec<u8>]| {
