@@ -449,15 +449,22 @@ impl Studio {
         all: &[What],
         on: bool,
     ) -> Result<()> {
+        self.apply_plug_choices(i, all.iter().map(|&what| (what, on)))
+    }
+    pub(in crate::desktop) fn apply_plug_choices(
+        &mut self,
+        i: usize,
+        changes: impl IntoIterator<Item = (What, bool)>,
+    ) -> Result<()> {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
         self.advance();
         self.commit_pending_mix();
         let mut next = self.doc.clone().ok_or("open a session")?;
-        let track = &mut next.tracks[i];
-        for what in all {
-            let What::Plugin(slot, place) = *what else {
+        let track = next.tracks.get_mut(i).ok_or("the track has closed")?;
+        for (what, on) in changes {
+            let What::Plugin(slot, place) = what else {
                 continue;
             };
             if what.is_frozen(track) {
@@ -475,7 +482,7 @@ impl Studio {
                     let hosting = plugs.hosting(own.instance);
                     let knobs = hosting.ok_or("the plug-in is not open")?.knobs();
                     let knob = knobs.iter().find(|k| k.id == place && offers(k));
-                    let Some(knob) = knob else { continue };
+                    let knob = knob.ok_or("plug-in control no longer available")?;
                     let value = plugs.value(own, place).unwrap_or(knob.start);
                     own.values.found(place, knob.fits(value));
                     let [least, most] = knob.range();
@@ -509,8 +516,7 @@ impl Studio {
             }
         }
         if self.put_curves(next)? {
-            let how = if on { "enabled" } else { "disabled" };
-            self.status = format!("Plug-in automation {how}");
+            self.status = "Plug-in automation updated".into();
         }
         Ok(())
     }
