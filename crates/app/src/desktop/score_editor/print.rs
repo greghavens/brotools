@@ -309,6 +309,17 @@ mod tests {
             (n as usize % 3 / 2, (None, Some(note(n, key))))
         });
         s.edit_midi(|doc| midi_edit::write(doc, edits.collect()))?;
+        use brotools_engine::midi::Harmony;
+        let song = s.doc.as_mut().ok_or("no session")?;
+        song.set_harmony(
+            0,
+            false,
+            Some(Harmony::Key {
+                sharps: 2,
+                minor: false,
+            }),
+        )?;
+        song.set_harmony(240, true, Some(Harmony::Chord("Dmaj7".into())))?;
         s.open_score_editor(0);
         s.open_score_editor(1);
         let setup = &mut s.doc.as_mut().ok_or("no session")?.grouping.score;
@@ -327,6 +338,8 @@ mod tests {
                 all.show(ctx, |ui| s.midi_editor(ui, &mut ed));
             });
             let sheet = ed.sheet.as_ref().ok_or("no pages")?;
+            assert_eq!(sheet.pages.bars[0].sharps, 2);
+            assert_eq!(sheet.pages.bars[0].chords, [(240, "Dmaj7".to_string())]);
             picker::ANSWER.set(Some(answer.clone()));
             s.save_score(&ctx, sheet.pages.clone());
             while s.editors.printing.is_some() {
