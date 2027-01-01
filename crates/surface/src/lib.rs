@@ -10,6 +10,8 @@
 //! allocate and talk to the operating system.
 mod button;
 #[cfg(target_os = "linux")]
+pub mod capture_level;
+#[cfg(target_os = "linux")]
 pub mod clock_source;
 mod codec;
 mod command8;
