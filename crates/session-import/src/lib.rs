@@ -165,7 +165,7 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
 use brotools_engine::{Result, Session, Track};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -199,6 +199,8 @@ struct Report {
     sample_rate: u32,
     tracks: Vec<Playlist>,
     media: BTreeMap<String, PathBuf>,
+    #[serde(skip)]
+    listed_sources: BTreeSet<String>,
 }
 
 fn label(s: &str) -> String {
@@ -486,6 +488,7 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
         sample_rate,
         tracks,
         media: BTreeMap::new(),
+        listed_sources: source_map.into_values().map(|source| source.file).collect(),
     })
 }
 
@@ -631,7 +634,25 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
     };
     let mut sources = BTreeMap::<PathBuf, PathBuf>::new();
 
-    let mut origins = BTreeMap::new();
+    let resolve = |original: &str| {
+        let key = original
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        match lookup.get(&key).map(Vec::as_slice) {
+            Some([source]) => Some(source),
+            _ => None,
+        }
+    };
+    // An unused take in another folder can have the exact same filename.
+    // Only block a collision if the timeline actually uses that recording.
+    let mut origins = BTreeMap::<_, BTreeSet<_>>::new();
+    for original in &report.listed_sources {
+        if let Some(source) = resolve(original) {
+            origins.entry(source).or_default().insert(original);
+        }
+    }
     for playlist in &report.tracks {
         let mut track = Track {
             props: Default::default(),
@@ -653,24 +674,16 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
             clips: vec![],
         };
         for event in &playlist.events {
-            let key = event
-                .source
-                .file
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default()
-                .to_lowercase();
-            let Some([source]) = lookup.get(&key).map(Vec::as_slice) else {
+            let Some(source) = resolve(&event.source.file) else {
                 return Err(Trouble::Audio(format!(
                     "line {}: missing or ambiguous WAV for {}",
                     event.line, event.source.file
                 ))
                 .into());
             };
-            if origins
-                .insert(source, &event.source.file)
-                .is_some_and(|older| older != &event.source.file)
-            {
+            let references = origins.entry(source).or_default();
+            references.insert(&event.source.file);
+            if references.len() > 1 {
                 return Err(
                     format!("line {}: conflicting original WAV references", event.line).into(),
                 );
