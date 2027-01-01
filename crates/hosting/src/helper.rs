@@ -32,9 +32,9 @@ const REST: Duration = Duration::from_secs(1);
 pub(crate) const LAST: Duration = Duration::from_millis(1500);
 /// Blocks that go ahead of a part of something long, while there are any.
 const AHEAD: u32 = 4;
-/// How long the audio waits for a state that is laid, so that no block is lost by that. Bro
-/// Tools has blocks on their way for longer than this.
-const BRIEF: Duration = Duration::from_millis(5);
+
+/// Where the window of the plug-in is. There is one plug-in in a helper, with one window.
+pub static STANDS: Mutex<Option<[i32; 2]>> = Mutex::new(None);
 
 /// What a plug-in tells by itself.
 #[derive(Clone, Debug)]
@@ -359,6 +359,10 @@ impl Desk {
     }
     /// Passes on what the plug-in has done by itself.
     fn hear(&mut self, unit: &mut dyn Unit, to: &mut impl Write) -> Result<()> {
+        // Nobody waits for that.
+        if let Some(at) = STANDS.try_lock().ok().and_then(|mut s| s.take()) {
+            Answer::Stands(at).write(to)?;
+        }
         unit.news(&mut self.news);
         let mut all = std::mem::take(&mut self.news);
         for news in all.drain(..) {
@@ -592,44 +596,19 @@ fn play(
         news: Vec::with_capacity(KNOBS),
     };
     let mut played = false;
-    // What it takes on by now, and since when. All that was asked behind that waits.
-    let mut laying = None::<(u64, Instant)>;
-    let mut later = VecDeque::<Ask>::new();
     loop {
         if let Err(e) = unit.check() {
             return refuse(to, e.to_string());
         }
-        while let Some((number, since)) = laying {
-            match unit.laid() {
-                Some(Ok(())) => {
-                    Answer::Laid(number).write(to)?;
-                    laying = None;
-                    // Its controls are others now, and automation has its own of them again.
-                    desk.hear(&mut *unit, to)?;
-                }
-                Some(Err(e)) => return refuse(to, e.to_string()),
-                None if since.elapsed() < BRIEF => thread::sleep(Duration::from_micros(100)),
-                None => break,
-            }
-        }
         // Before it plays Bro Tools does not listen, but it can ask.
-        if laying.is_some() {
-            desk.hear(&mut *unit, to)?;
-        } else if played || desk.asked.is_some() {
+        if played || desk.asked.is_some() {
             desk.look(&mut *unit, to, REST)?;
         }
         let long = !desk.long.is_empty();
         if long && desk.blocks >= AHEAD {
             desk.step(to)?;
         }
-        // What it says of before is on its way first.
-        let rests = desk.asked.is_none() && !long;
-        let free = |a: &mut Ask| laying.is_none() && (rests || !matches!(a, Ask::Lay(..)));
-        let waited = later.pop_front_if(free);
-        let behind = waited.is_none();
-        let next = if let Some(next) = waited {
-            Ok(next)
-        } else if long {
+        let next = if long {
             match asks.try_recv() {
                 Ok(next) => next,
                 Err(TryRecvError::Empty) => {
@@ -639,7 +618,7 @@ fn play(
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         } else {
-            let wait = match desk.asked.is_some() || laying.is_some() {
+            let wait = match desk.asked.is_some() {
                 true => SOON,
                 false if desk.open || !desk.hands.held.is_empty() => MOVES,
                 false => LOOK,
@@ -650,24 +629,8 @@ fn play(
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
         };
-        let next = next?;
-        let waits = matches!(
-            next,
-            Ask::Set(..) | Ask::Save(_) | Ask::Fix(_) | Ask::Anew | Ask::Lay(..)
-        );
-        let now = behind && matches!(next, Ask::Lay(..));
-        if now || waits && behind && (laying.is_some() || !later.is_empty()) {
-            later.push_back(next);
-            continue;
-        }
-        let mut block = match next {
+        let mut block = match next? {
             Ask::Audio(block) => block,
-            Ask::Lay(number, state) => {
-                desk.hands.held.clear();
-                unit.lay(state);
-                laying = Some((number, Instant::now()));
-                continue;
-            }
             Ask::Set(id, value, edit) => {
                 desk.hands.keep(id, value);
                 let near = desk.driven.knobs.place(id);
@@ -708,17 +671,7 @@ fn play(
                 desk.driven.leave(&mut *unit, &desk.hands);
                 continue;
             }
-            Ask::End => {
-                // One that it takes back is over first.
-                let until = Instant::now() + LAST;
-                while laying.is_some() && unit.laid().is_none() {
-                    if Instant::now() >= until {
-                        return refuse(to, "it does not take its settings in time".into());
-                    }
-                    thread::sleep(SOON);
-                }
-                return desk.close(&mut *unit, asks, to);
-            }
+            Ask::End => return desk.close(&mut *unit, asks, to),
             Ask::Open { .. } => return Err("a second plug-in was asked for".into()),
         };
         // Behind a jump or a gap nothing from before may come out.
