@@ -156,6 +156,11 @@ impl Truth {
     pub fn note(&self, kept: &mut Foreign) -> bool {
         put(kept, &self.moves, &self.set, self.state.as_ref())
     }
+    /// The same for a copy that is to get other settings, and has none of these any more.
+    pub fn restore(&self, kept: &mut Foreign) {
+        kept.values.clone_from(&self.set);
+        kept.state = self.state.clone().map(State);
+    }
 }
 /// Where the answer to a request is put. Reading it takes no lock, and whoever lets go
 /// of this has let go of the request.
