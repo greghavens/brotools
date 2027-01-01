@@ -52,6 +52,34 @@ impl brotools_engine::plugins::Hosts for Sources {
     }
 }
 
+#[test]
+fn simultaneous_source_changes_have_distinct_player_identities() {
+    struct Pair(u64, u32);
+    impl brotools_engine::plugins::Hosts for Pair {
+        fn host(&self, _: &Foreign, _: &Place) -> Hosted {
+            unreachable!()
+        }
+        fn stamp(&self) -> u64 {
+            self.0
+        }
+        fn hardware_stamp(&self) -> u32 {
+            self.1
+        }
+    }
+    let mut pool = MediaPool::default();
+    let mut read = |high: u32| {
+        let plugins = (u64::from(high) << 32) | 42;
+        pool.hosts = Some(Arc::new(Pair(plugins, high)));
+        pool.sources()
+    };
+    let (one, two) = (read(1), read(2));
+    let former = |s: brotools_engine::SourceStamp| s.plugins ^ (u64::from(s.hardware) << 32);
+    assert_eq!(former(one), former(two));
+    assert_ne!(one, two);
+    assert_eq!(two.plugins, pool.stamp());
+    assert_eq!(two.hardware, 2);
+}
+
 fn menu_id() -> egui::Id {
     egui::Id::new("hardware inserts")
 }
