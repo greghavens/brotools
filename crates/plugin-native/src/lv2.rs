@@ -55,6 +55,13 @@ pub(super) fn list(bundle: &Path) -> Result<Vec<Found>> {
     Ok(all.collect())
 }
 
+pub(super) fn presets(folder: &Path, uri: &str) -> Result<Vec<brotools_hosting::presets::Preset>> {
+    lv2::presets_with_state(folder, uri, |properties| {
+        properties.iter().try_for_each(check).ok()?;
+        let bytes = write(&(vec![], properties));
+        Some(brotools_hosting::presets::State(bytes.into()))
+    })
+}
 fn put(to: &mut Vec<u8>, part: &[u8]) {
     to.extend((part.len() as u32).to_le_bytes());
     to.extend(part);

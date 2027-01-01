@@ -73,7 +73,7 @@ fn run() -> Result<()> {
                 let all = if let Some((id, file)) = of(VST3) {
                     vst3::presets(id, file)?
                 } else if let Some((id, file)) = of(LV2) {
-                    brotools_hosting::lv2::presets(file, id)?
+                    lv2::presets(file, id)?
                 } else if let Some((id, file)) = of(brotools_hosting::clap::CLAP) {
                     clap_presets::of(file, id)?
                 } else {

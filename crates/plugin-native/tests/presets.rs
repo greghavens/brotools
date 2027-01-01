@@ -29,6 +29,18 @@ const SOFT: &str = r#"
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 <http://example.org/soft#loud> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
     rdfs:label "Loud" ; lv2:port [ lv2:symbol "level" ; pset:value 2.0 ] .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+<http://example.org/soft#gain> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
+    rdfs:label "Gain" ; state:state [ <http://example.org/soft#times> "3"^^xsd:float ] .
+<http://example.org/soft#both> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
+    rdfs:label "Both" ; lv2:port [ lv2:symbol "level" ; pset:value 0.25 ] ;
+    state:state [ <http://example.org/soft#times> "4"^^xsd:float ] .
+<http://example.org/soft#file> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
+    rdfs:label "File" ; lv2:port [ lv2:symbol "level" ; pset:value 0.5 ] ;
+    state:state [ <http://example.org/soft#times> "3"^^xsd:float ; <http://example.org/file> "x.wav"^^atom:Path ] .
+<http://example.org/soft#ambiguous> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
+    rdfs:label "Two" ; state:state [ <http://example.org/soft#times> "3"^^xsd:float, "4"^^xsd:float ] .
 <http://example.org/soft#more> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
     rdfs:label "More" ; <http://lv2plug.in/ns/ext/state#state> [ <http://example.org/x> 1 ] .
 "#;
@@ -106,10 +118,23 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     let brought = hosts.presets(&list, &dim)?;
     let names = brought.iter().map(|p| &*p.name).collect::<Vec<_>>();
     assert_eq!(names, ["Quiet", "Half", "Loud"]);
-    // One that has more than controls is left out.
-    let soft = hosts.presets(&list, &new("lv2", "http://example.org/soft"))?;
-    let soft = soft.iter().map(|p| (&*p.name, p.values.all()[0].1));
-    assert_eq!(soft.collect::<Vec<_>>(), [("Loud", 2.)]);
+    let mut unit = new("lv2", "http://example.org/soft");
+    let soft = hosts.presets(&list, &unit)?;
+    assert_eq!(
+        soft.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["Both", "Gain", "Loud"]
+    );
+    assert_eq!(soft[0].values.all()[0].1, 0.25);
+    assert!(soft[1].values.is_empty());
+    assert_eq!(soft[2].values.all()[0].1, 2.);
+    assert!(soft[2].state.is_none());
+    // The fixture writes half the restored multiplier on its next save.
+    for (preset, half) in soft.into_iter().zip([2f32, 1.5]) {
+        unit.state = preset.state;
+        unit.values = preset.values;
+        let after = hosts.whole(&unit, 48_000, false)?;
+        assert!(after.0.ends_with(&half.to_le_bytes()));
+    }
 
     // What was set since its last state is in the file as well.
     dim.values = [(7, 0.25)].into();
