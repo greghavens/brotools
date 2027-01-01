@@ -67,6 +67,8 @@ fn run() -> Result<()> {
             _ => load::list(&file),
         });
     }
+    #[cfg(windows)]
+    frame::prepare();
     let from = to.try_clone()?;
     let (main, door) = host::Main::new();
     let talk = thread::Builder::new().name("audio".into()).spawn(move || {

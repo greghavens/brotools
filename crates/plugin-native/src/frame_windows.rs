@@ -1,5 +1,5 @@
 //! A plain window on Windows, which plug-ins put theirs into. Only the main thread has one.
-use super::pane::Size;
+use super::pane::{Event, Size};
 use brotools_hosting::{Result, wire::Show};
 use std::{cell::RefCell, collections::VecDeque, ptr::null};
 use windows_sys::Win32::{
@@ -14,18 +14,14 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
             GW_CHILD, GetClientRect, GetWindow, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
-            RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SetForegroundWindow, SetWindowPos,
-            ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_SIZE,
-            WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_SYSMENU,
-            WS_THICKFRAME,
+            RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
+            SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+            WM_DPICHANGED, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_SYSMENU, WS_THICKFRAME,
         },
     },
 };
 
-pub enum Event {
-    Close,
-    Size(Size),
-}
 thread_local! {
     static SAID: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
 }
@@ -54,7 +50,28 @@ unsafe extern "system" fn heard(own: HWND, what: u32, w: WPARAM, l: LPARAM) -> L
             }
             0
         }
+        WM_DPICHANGED => {
+            say(Event::Scale((w as u32 & 0xffff) as f32 / 96.));
+            // SAFETY: with this message comes the place that the system proposes.
+            if let Some(to) = unsafe { (l as *const RECT).as_ref() } {
+                let (wide, high) = (to.right - to.left, to.bottom - to.top);
+                let how = SWP_NOZORDER | SWP_NOACTIVATE;
+                unsafe {
+                    SetWindowPos(own, std::ptr::null_mut(), to.left, to.top, wide, high, how)
+                };
+            }
+            0
+        }
         _ => unsafe { DefWindowProcW(own, what, w, l) },
+    }
+}
+/// Every window of this process gets the real size of its screen, and is told if that
+/// becomes another. It has to be said before there is any.
+pub fn prepare() {
+    // SAFETY: nothing but a number goes in.
+    #[allow(unsafe_code)]
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
 fn wide(text: &str) -> Vec<u16> {
@@ -78,7 +95,6 @@ impl Frame {
         // second class of this name is refused, and the first one is the same.
         #[allow(unsafe_code)]
         let own = unsafe {
-            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let program = GetModuleHandleW(null());
             let mut class = std::mem::zeroed::<WNDCLASSW>();
             class.lpfnWndProc = Some(heard);
@@ -116,6 +132,16 @@ impl Frame {
     /// What the plug-in has put into it shows by itself.
     #[allow(clippy::unused_self)]
     pub const fn reveal(&self) {}
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+    /// That of the screen where it is.
+    pub fn scale(&self) -> Option<f32> {
+        // SAFETY: the window is there.
+        #[allow(unsafe_code)]
+        let dpi = unsafe { GetDpiForWindow(self.own) };
+        (dpi > 0).then(|| dpi as f32 / 96.)
+    }
     /// How large the window in it is.
     pub fn inside(&self) -> Option<Size> {
         let mut area = RECT::default();
