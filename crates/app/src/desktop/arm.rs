@@ -530,12 +530,16 @@ pub(super) fn source(
         tracks::field(ui, place, "Input", &track.name, false);
         return None;
     }
-    let shown = track.input.map_or("no input".into(), written);
+    let named = |i: Input| {
+        let name = doc.grouping.hardware.input(i.first, i.stereo);
+        name.map_or_else(|| written(i), Into::into)
+    };
+    let shown = track.input.map_or("no input".into(), named);
     let press = tracks::field(ui, place, "Input", &shown, track.input.is_some());
     let mut ask = (press.clicked() && width.is_none()).then_some(Choice::Scan);
     egui::Popup::menu(&press).show(|ui| {
         let mut row = |ui: &mut egui::Ui, input: Option<Input>| {
-            let name = input.map_or("no input".into(), written);
+            let name = input.map_or("no input".into(), named);
             let now = track.input == input;
             if ui.selectable_label(now, name).clicked() && !now {
                 ask = Some(Choice::Input(input));
