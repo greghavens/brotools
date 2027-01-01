@@ -72,7 +72,7 @@ fn changes<'a, T: PartialEq>(old: &[T], now: &'a [T], at: fn(&T) -> u64) -> Vec<
     }
     out
 }
-fn place(lane: &Lane, clock: &Clock, frame: u64) -> Option<Position> {
+pub(super) fn place(lane: &Lane, clock: &Clock, frame: u64) -> Option<Position> {
     match lane.musical {
         true => clock.tick(frame).map(Position::Ticks),
         false => Some(Position::Samples(frame)),

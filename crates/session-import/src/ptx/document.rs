@@ -123,6 +123,10 @@ pub(crate) struct Unread {
     pub groups: bool,
     /// The bypass of plug-ins, where it moves.
     pub bypasses: bool,
+    /// The other controls of plug-ins, where they move.
+    pub moves: bool,
+    /// Master Faders as such.
+    pub masters: bool,
 }
 /// The moves of a chunk of notes in time, and what is left out: other controllers by their
 /// numbers, and None for anything else.
@@ -238,10 +242,15 @@ impl Document {
             if unread.groups {
                 (mixer.groups, mixer.ungrouped) = (None, None);
             }
-            if unread.bypasses {
-                let slots = mixer.strips.iter_mut().flat_map(|s| &mut s.inserts);
-                let lanes = slots.filter_map(|s| s.controls.get_mut(BYPASS));
-                lanes.for_each(|l| l.points.truncate(1));
+            mixer.unled = unread.masters;
+            // What is odd stays as it is, and is told.
+            let slots = mixer.strips.iter_mut().flat_map(|s| &mut s.inserts);
+            for (id, lane) in slots.flat_map(|s| &mut s.controls) {
+                let unread = match id.as_str() {
+                    BYPASS => unread.bypasses,
+                    _ => unread.moves,
+                };
+                lane.odd |= unread && lane.moves();
             }
         }
         if unread.colors {

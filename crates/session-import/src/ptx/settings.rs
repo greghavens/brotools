@@ -1,10 +1,103 @@
 //! Saved plug-in controls, translated into the controls of our own processors.
 use super::mixer::Slot;
-use brotools_engine::plugins::{Insert, spec};
+use brotools_engine::plugins::{Insert, Param, spec};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
 };
+
+/// How far a control of a real plug-in goes, in the unit that ours has. The ends come from
+/// the settings and the positions that real sessions have of it: at least three that
+/// differ, all on one line to more than ten digits. Nothing else is in the list.
+pub(super) struct Scale {
+    /// The name that its automation goes by, and ours.
+    pub id: &'static str,
+    pub to: &'static str,
+    low: f64,
+    high: f64,
+    /// Even octaves.
+    log: bool,
+    param: &'static Param,
+}
+type Row = (&'static str, &'static str, f64, f64, bool);
+const STRIP: &[Row] = &[
+    ("Cmp Attack Time", "comp_attack", 0.1, 1_000., true),
+    ("Cmp Release Time", "comp_release", 1., 10_000., true),
+    ("Cmp Gain Makeup", "comp_gain", 0., 30., false),
+    ("Cmp Knee", "comp_knee", 0., 30., false),
+    ("Cmp Threshold", "comp_threshold", -60., 0., false),
+    ("EQ Low Frequency", "lf_freq", 20., 21_000., true),
+    ("EQ Low Gain", "lf_gain", -24., 24., false),
+    ("EQ Low Q", "lf_q", 0.2, 100., true),
+    ("EQ Low-Mid Frequency", "lmf_freq", 20., 21_000., true),
+    ("EQ Low-Mid Gain", "lmf_gain", -24., 24., false),
+    ("EQ Low-Mid Q", "lmf_q", 0.2, 100., true),
+    ("EQ High-Mid Frequency", "hmf_freq", 20., 21_000., true),
+    ("EQ High-Mid Gain", "hmf_gain", -24., 24., false),
+    ("EQ High-Mid Q", "hmf_q", 0.2, 100., true),
+    ("EQ High Frequency", "hf_freq", 20., 21_000., true),
+    ("EQ High Gain", "hf_gain", -24., 24., false),
+    ("EQ High Q", "hf_q", 0.2, 100., true),
+];
+const COMPRESSOR: &[Row] = &[("sldC", "threshold", -60., 0., false)];
+const AMPLIFIER: &[Row] = &[
+    ("sld7", "gain1", 0., 10., false),
+    ("sldA", "treble", 0., 10., false),
+    ("sldB", "middle", 0., 10., false),
+    ("sldC", "bass", 0., 10., false),
+    ("sldD", "presence", 0., 10., false),
+];
+/// That of one control of the plug-in that this stands in for, if it is known.
+pub(super) fn scale(to: &Insert, is: impl Fn(&Scale) -> bool) -> Option<Scale> {
+    let who = to.compatibility.as_ref()?;
+    let rows = match (who.manufacturer.as_str(), who.product.as_str()) {
+        ("AVID", "ChSt") => STRIP,
+        ("Digi", "dn3c") => COMPRESSOR,
+        ("Digi", "Elmk") => AMPLIFIER,
+        _ => return None,
+    };
+    let params = spec(&to.plugin)?.params;
+    let mut all = rows.iter().filter_map(|&(id, to, low, high, log)| {
+        let param = params.iter().find(|p| p.id == to)?;
+        // A line on one kind of scale is none on the other.
+        let fits = param.moves() && param.choices.is_empty() && param.log == log;
+        fits.then_some(Scale {
+            id,
+            to,
+            low,
+            high,
+            log,
+            param,
+        })
+    });
+    all.find(is)
+}
+/// Positions go from here up to one less than the opposite of it.
+const BOTTOM: i32 = -(1 << 30);
+impl Scale {
+    /// Both ends of ours, as parts of the way along the real one.
+    fn ends(&self) -> [f64; 2] {
+        let on = |v: f64| if self.log { v.ln() } else { v };
+        let [low, high] = [self.low, self.high].map(on);
+        [self.param.min, self.param.max].map(|v| (on(f64::from(v)) - low) / (high - low))
+    }
+    /// Where a position is on ours. None beyond its ends.
+    pub fn spot(&self, at: i32) -> Option<f64> {
+        let part = (f64::from(at) - f64::from(BOTTOM)) / f64::from(i32::MAX);
+        let [low, high] = self.ends();
+        let spot = (part - low) / (high - low);
+        let near = (-1e-6..=1. + 1e-6).contains(&spot) && (0. ..=1.).contains(&part);
+        near.then(|| spot.clamp(0., 1.))
+    }
+    /// The position of a place on ours. None beyond the ends of the real one.
+    pub fn position(&self, spot: f32) -> Option<i32> {
+        let [low, high] = self.ends();
+        let part = low + f64::from(spot) * (high - low);
+        let near = (-1e-6..=1. + 1e-6).contains(&part);
+        let at = part.clamp(0., 1.) * f64::from(i32::MAX) + f64::from(BOTTOM);
+        near.then(|| at.round() as i32)
+    }
+}
 
 type Values = BTreeMap<String, f64>;
 

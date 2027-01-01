@@ -121,5 +121,5 @@ fn total(report: &Value, key: &str) -> usize {
     list(report, "warnings").iter().map(count).sum::<u64>() as usize
 }
 fn auxiliary(track: &Value) -> bool {
-    track["routing"]["auxiliary"] == true
+    track["routing"]["auxiliary"] == true || track["routing"]["master"].is_object()
 }
