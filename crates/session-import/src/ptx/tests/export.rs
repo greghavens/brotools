@@ -1,4 +1,4 @@
-//! A Bro Tools session as a new Pro Tools session.
+//! A Bro Tools session as a new PTX session.
 use super::super::export::{BLANK, SKELETONS, blanks, export};
 use super::super::lanes;
 use super::recordings::Song;
@@ -19,7 +19,7 @@ fn skeleton(depths: usize) -> Vec<u8> {
 }
 
 #[test]
-fn a_session_becomes_a_new_pro_tools_session() {
+fn a_session_becomes_a_new_ptx_session() {
     for (n, kept) in (1..).zip(SKELETONS) {
         if let Ok(to) = std::env::var("MAKE_SKELETON") {
             fs::write(
