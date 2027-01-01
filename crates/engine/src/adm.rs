@@ -6,7 +6,11 @@ use super::*;
 use commit::Format;
 use mixdown::{MixSource, Mixdown};
 use render::{NewFile, Watch};
-use std::{fmt::Write as _, io::Write as _, ops::Range};
+use std::{
+    fmt::Write as _,
+    io::{BufReader, Read, Write as _},
+    ops::Range,
+};
 use surround::{Layout, Position, Speaker, Surround};
 
 /// Most channels in one file.
@@ -22,6 +26,8 @@ pub(super) struct Shape {
     pub mask: Option<u32>,
     /// Intermediate WAVs for the FLAC encoder must fit the RIFF reader.
     pub allow_rf64: bool,
+    /// Expected frame count for headerless stereo float reels.
+    pub raw_frames: Option<u64>,
     /// Chunks ahead of the audio.
     pub chunks: Vec<([u8; 4], Vec<u8>)>,
 }
@@ -97,6 +103,25 @@ fn rf64_includes_chunk_sizes_and_odd_audio_padding() -> Result<()> {
     }
     Ok(())
 }
+enum ReelInput {
+    Raw(BufReader<File>),
+    Wave(hound::WavIntoSamples<BufReader<File>, f32>),
+}
+impl ReelInput {
+    fn stereo(&mut self) -> Result<Frame> {
+        match self {
+            Self::Raw(file) => {
+                let mut pair = [[0u8; 4]; 2];
+                file.read_exact(pair.as_flattened_mut())?;
+                Ok(pair.map(f32::from_le_bytes))
+            }
+            Self::Wave(reel) => {
+                let mut next = || reel.next().ok_or("odd render")?.map_err(Error::from);
+                Ok([next()?, next()?])
+            }
+        }
+    }
+}
 /// Puts these channels into one file, each a side of a reel in float.
 pub(super) fn combine(
     folder: &Path,
@@ -106,10 +131,24 @@ pub(super) fn combine(
     watch: &Watch,
 ) -> Result<tempfile::NamedTempFile> {
     let mut all = Vec::new();
+    let mut expected = shape.raw_frames;
     for reel in reels {
-        all.push(hound::WavReader::open(reel)?.into_samples::<f32>());
+        if let Some(frames) = shape.raw_frames {
+            let file = File::open(reel)?;
+            if frames.checked_mul(8) != Some(file.metadata()?.len()) {
+                return Err("wrong length for a stereo render".into());
+            }
+            all.push(ReelInput::Raw(BufReader::new(file)));
+        } else {
+            let reader = hound::WavReader::open(reel)?;
+            let frames = u64::from(reader.duration());
+            if reader.spec().channels != 2 || *expected.get_or_insert(frames) != frames {
+                return Err("unequal stereo renders".into());
+            }
+            all.push(ReelInput::Wave(reader.into_samples()));
+        }
     }
-    let frames = all.first().map_or(0, |r| r.len() as u64 / 2);
+    let frames = expected.ok_or("no reels to combine")?;
     let size = u64::from(shape.depth.bytes());
     if picks.is_empty() || picks.len() > MOST {
         return Err(format!("a WAV file takes between 1 and {MOST} channels").into());
@@ -158,8 +197,7 @@ pub(super) fn combine(
             watch.go_on()?;
         }
         for (now, reel) in now.iter_mut().zip(&mut all) {
-            let mut next = || reel.next().ok_or("odd render")?.map_err(Error::from);
-            *now = [next()?, next()?];
+            *now = reel.stereo()?;
         }
         for (reel, side) in picks {
             let x = now[*reel][*side];
@@ -520,7 +558,7 @@ impl Session {
             project,
             pool,
             &froms,
-            (range, &options.folder),
+            (range, &options.folder, true),
             (watch, None),
         )?;
         let rate = self.sample_rate;
@@ -537,6 +575,7 @@ impl Session {
             depth: Depth::Int24,
             mask: None,
             allow_rf64: true,
+            raw_frames: Some(range.end - range.start),
             chunks: vec![(*b"axml", text.into_bytes()), (*b"chna", table)],
         };
         let file = combine(&options.folder, &reels, &picks, &shape, watch)?;
