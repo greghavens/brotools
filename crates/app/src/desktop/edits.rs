@@ -1388,8 +1388,12 @@ impl Studio {
             &Command::Slip(by, later) => {
                 let area = self.work()?;
                 let clips = area.whole()?;
-                let by = self.nudge_by(doc, area.range.start, by, true)?;
-                let by = if later { by } else { -by };
+                // One step for all of them, from where the first one begins.
+                let starts = clips.iter().map(|&(t, c)| doc.tracks[t].clips[c].start);
+                let at = starts.min().unwrap_or(area.range.start);
+                let to = by.reach(at, later, &rulers::Bars::new(doc, &self.score));
+                let to = to.ok_or("the nudge is too long")?;
+                let by = i64::try_from(to - i128::from(at))?;
                 let (rate, path) = (doc.sample_rate, &self.path);
                 let most = |c: &Clip| {
                     let known = pool.length(path, rate, c);
