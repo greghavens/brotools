@@ -676,6 +676,32 @@ impl Session {
                     let at = |frame: u64| frame.saturating_add_signed(shift);
                     // What would play ahead of the session is left out.
                     let cut = shift.saturating_add_unsigned(part.start).min(0);
+                    if cut < 0
+                        && t.routing.auxiliary
+                        && !c.muted
+                        && let Some(graph) = &mut graph
+                    {
+                        let len = usize::try_from(shift.unsigned_abs())?;
+                        let first = usize::try_from(part.start)?;
+                        let stop = usize::try_from(part.end.min(len as u64))?;
+                        let start = usize::try_from(c.offset + (part.start - c.start))?;
+                        let range = start..start + (stop - first);
+                        let left = audio.part(range.clone())?;
+                        let other = right.as_ref().map(|r| r.part(range)).transpose()?;
+                        let right = other.as_deref().unwrap_or(&left);
+                        let prefix = graph.prefix(index, len)?;
+                        let mut line = automation::Curve::new(&c.props.line, start as u64);
+                        for (n, frame) in prefix[first..stop].iter_mut().enumerate() {
+                            let level = c.gain
+                                * line.sample()
+                                * c.fades.map_or(1., |f| f.level((start + n) as u64));
+                            let ch = c.props.channel.map(usize::from);
+                            *frame = [
+                                left[n][ch.unwrap_or(0)] * level,
+                                right[n][ch.unwrap_or(1)] * level,
+                            ];
+                        }
+                    }
                     if at(part.end) == 0 {
                         continue;
                     }

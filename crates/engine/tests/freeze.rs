@@ -1880,7 +1880,12 @@ fn a_bypass_that_opens_later_is_heard_behind_a_part_that_is_frozen() -> Result<(
 #[test]
 fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
     const LOOP: std::ops::Range<u64> = 20_000..23_000;
-    for (source, bus_offset, noise) in [(-100, 100, false), (0, 0, true), (100, 0, false)] {
+    for (source, bus_offset, noise) in [
+        (-100, 100, false),
+        (0, 0, true),
+        (100, 0, false),
+        (0, 500, true),
+    ] {
         let mut b = Bench::new(48_000, &[("A", 1)])?;
         b.doc.tracks[0].clips[0].start = 40;
         b.doc.tracks[0].routing.output = Some("Bus".into());
@@ -1907,12 +1912,38 @@ fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
             out.chunks_mut(500).for_each(|part| p.render(part));
             Ok(out.split_off(late))
         };
+        let start = |b: &Bench| -> Result<Vec<Frame>> {
+            let mut player = b.doc.prepare(&b.project)?;
+            let mut out = vec![[0.; 2]; 1100 + player.latency()];
+            player.play();
+            player.render(&mut out);
+            Ok(out.split_off(player.latency()))
+        };
+        let initial = start(&b)?;
         let live = heard(&b)?;
         b.freeze(&[(1, None)])?;
+        if noise && bus_offset == 500 {
+            let first = start(&b)?;
+            let mut again = b.doc.prepare(&b.project)?;
+            again.play();
+            again.seek(12000);
+            again.render(&mut [[0.; 2]; 1400]);
+            again.seek(0);
+            let mut after = vec![[0.; 2]; 1100 + again.latency()];
+            again.render(&mut after);
+            assert_eq!(&after[again.latency()..], &first);
+            assert!(initial[422..500].iter().any(|f| f[0].abs() > 1e-6));
+            for (n, (a, b)) in initial.iter().zip(first).enumerate() {
+                assert!((a[0] - b[0]).abs() < 1e-5, "start {a:?} {b:?} at {n}");
+            }
+        }
         let frozen = heard(&b)?;
         for (n, (a, b)) in live.iter().zip(&frozen).enumerate() {
             // A plug-in that is live still rings for a few frames after a jump.
-            let rings = noise && (n < 8 || n >= 8_000 && (n - 8_000) % 3_000 < 8);
+            let rings = noise
+                && n.checked_sub(bus_offset as usize).is_some_and(|heard| {
+                    heard < 8 || heard >= 8_000 && (heard - 8_000) % 3_000 < 8
+                });
             assert!(rings || (a[0] - b[0]).abs() < 0.03, "{a:?} {b:?} at {n}");
         }
     }
