@@ -494,6 +494,26 @@ mod tests {
                         pos,
                         button: PointerButton::Primary,
                         pressed,
+                        modifiers: all | alt | Modifiers::SHIFT,
+                    }],
+                );
+            }
+            assert!(w.studio.rack.open.is_empty());
+            w.frame(vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: none,
+            }]);
+            w.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                send(
+                    &mut w,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
                         modifiers: all | alt,
                     }],
                 );
