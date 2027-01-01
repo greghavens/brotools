@@ -22,6 +22,7 @@ mod masters;
 pub use masters::{MasterFader, MasterPath, MasterWay};
 mod mixdown;
 pub use mixdown::{MOST_SOURCES, MixSource, Mixdown};
+mod compact;
 mod consolidate;
 mod crossfade;
 pub use crossfade::FadeShape;
