@@ -26,7 +26,8 @@ pub(crate) use beats::sequenced;
 pub use beats::{CHOICE, PATTERNS, Row, STEPS, Sequence};
 use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
-pub(super) use feed::{Act, Cues, beats, cues};
+pub use feed::Act;
+pub(super) use feed::{Cues, RELEASE, beats, cues};
 use feed::{Feed, NONE, Times};
 pub use foreign::{Control, Foreign, Settings, State, Values, at as value_at};
 use moves::Lines;
@@ -215,7 +216,14 @@ impl Insert {
         }
     }
     pub fn role(&self) -> Option<Role> {
-        self.spec().map(|s| s.role)
+        match &self.foreign {
+            Some(own) if own.instrument => Some(Role::Instrument),
+            _ => self.spec().map(|s| s.role),
+        }
+    }
+    /// An effect of somebody else gets the notes of its track too, as some go by them.
+    pub(super) fn hears_notes(&self) -> bool {
+        self.foreign.as_ref().is_some_and(|f| !f.instrument)
     }
     /// Sounds the notes of its track, even while bypassed.
     pub(super) fn plays(&self) -> bool {
@@ -776,6 +784,9 @@ struct Slot {
     /// Where it comes from, if from outside.
     own: Option<u64>,
     spec: &'static Spec,
+    role: Role,
+    /// It hears the notes of its track beside its audio.
+    hears_notes: bool,
     live: Arc<Live>,
     /// What the controls were at the start of the block.
     want: Vec<f32>,
@@ -857,10 +868,14 @@ impl Rack {
             let own = process.latency();
             debug_assert_eq!(own, insert.latency(spec, rate));
             let from = insert.outside.as_ref();
+            let role = insert.role().unwrap_or(spec.role);
+            let hears_notes = insert.hears_notes();
             rack.slots.push(Slot {
                 process,
                 own: from.map(|o| Arc::as_ptr(&o.0).cast::<()>() as usize as u64),
                 spec,
+                role,
+                hears_notes,
                 live,
                 want: values.clone(),
                 on: !insert.bypass,
@@ -887,7 +902,7 @@ impl Rack {
                 },
                 key,
                 linked: false,
-                feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
+                feed: (role != Role::Audio || hears_notes).then(|| Box::new(Feed::new(late))),
                 dry: Pad::new(own),
                 held: [[0.; 2]; TILE],
                 blend: if insert.bypass { 0. } else { 1. },
@@ -941,12 +956,12 @@ impl Rack {
     /// Hand over what the session plays.
     pub fn attach(&mut self, notes: &Cues, beats: &Cues) {
         for slot in &mut self.slots {
-            let cues = match slot.spec.role {
+            let cues = match slot.role {
                 Role::Beats => beats,
                 _ => notes,
             };
             if let Some(feed) = &mut slot.feed {
-                feed.cues = cues.clone();
+                feed.attach(cues);
             }
         }
     }
@@ -1048,7 +1063,7 @@ impl Rack {
     }
     fn players(&mut self) -> impl Iterator<Item = &mut Slot> {
         let all = self.slots.iter_mut();
-        all.filter(|s| s.spec.role == Role::Instrument)
+        all.filter(|s| s.role == Role::Instrument || s.hears_notes)
     }
     /// No note or beat starts from this frame on, and generators are silent.
     pub fn end_at(&mut self, frame: u64) {
@@ -1061,7 +1076,7 @@ impl Rack {
     }
     /// The same for all but the beats, unless they end before.
     pub fn rest_at(&mut self, frame: u64) {
-        let rests = |s: &&mut Slot| s.spec.role != Role::Beats;
+        let rests = |s: &&mut Slot| s.role != Role::Beats;
         for slot in self.slots.iter_mut().filter(rests) {
             slot.until = slot.until.min(frame);
             if let Some(feed) = &mut slot.feed {

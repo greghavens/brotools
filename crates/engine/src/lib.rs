@@ -846,10 +846,14 @@ impl Session {
         }
         let inserts = &self.tracks[track].inserts;
         let notes = self.played_notes(track, score, scales, room)?;
-        if inserts.iter().any(plugins::Insert::plays) {
-            return Ok((vec![], plugins::cues(self, track, &notes, score, later)?));
+        let plays = inserts.iter().any(plugins::Insert::plays);
+        if !plays && !inserts.iter().any(plugins::Insert::hears_notes) {
+            return Ok((notes, Default::default()));
         }
-        Ok((notes, Default::default()))
+        // Ours takes no pedal, so its notes are as long as that holds them.
+        let whole = !inserts.iter().any(|i| i.foreign.is_none() && i.plays());
+        let cues = plugins::cues(self, track, &notes, score, later, whole)?;
+        Ok((if plays { vec![] } else { notes }, cues))
     }
     /// After edits that take something away. That can ask for more as well, but
     /// a session that was too much already may only get lighter.
