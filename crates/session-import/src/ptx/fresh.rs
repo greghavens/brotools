@@ -29,14 +29,15 @@ pub(super) fn tempos(session: &Session) -> std::result::Result<Tempos, &'static 
     let score = Score::compile(session).map_err(|_| "as it cannot be read")?;
     let all = score.tempo_events();
     let steady = matches!(all[..], [(0, _, 500_000)]);
-    if score.start() > 0 {
-        return Err("as the song starts later than the session");
-    }
     if session.sample_rate != RATE {
-        return match steady {
-            true => Ok(vec![]),
-            false => Err("as it is only known for sessions of 48 kHz"),
+        return match (steady, score.start()) {
+            (true, 0) => Ok(vec![]),
+            (_, 0) => Err("as it is only known for sessions of 48 kHz"),
+            _ => Err("including the song start, as the offset is only known at 48 kHz"),
         };
+    }
+    if score.start() > super::MAX_FRAME {
+        return Err("as the song starts beyond the supported timeline");
     }
     let ppq = u64::from(session.ppq().unwrap_or(960));
     let place = |tick: u64| {
@@ -64,7 +65,7 @@ pub(super) fn has_meters(session: &Session) -> bool {
     events.any(|e| e.meta == Some(METER) && !e.data.starts_with(&[4, 2]))
 }
 /// The whole table.
-pub(super) fn tempo_table(all: &[(u64, f64)]) -> Result<Vec<u8>> {
+pub(super) fn tempo_table(all: &[(u64, f64)], start: u64) -> Result<Vec<u8>> {
     let mut rows = u32::try_from(all.len())?.to_le_bytes().to_vec();
     for (n, (tick, bpm)) in all.iter().enumerate() {
         rows.extend([0; 4]);
@@ -72,11 +73,14 @@ pub(super) fn tempo_table(all: &[(u64, f64)]) -> Result<Vec<u8>> {
         rows.extend(46u32.to_le_bytes());
         rows.extend(b"TMS\x01\0");
         rows.extend(20u32.to_le_bytes());
-        // The first one is marked twice, and also says its sample. That is the first of all.
+        // Only the first row carries the sample anchor. All ticks are absolute.
         let mark = [0, u8::from(n == 0)];
         rows.extend(mark);
-        rows.extend([0; 8]);
-        rows.extend((super::document::TICK_ORIGIN + tick).to_le_bytes());
+        rows.extend(if n == 0 { start } else { 0 }.to_le_bytes());
+        let absolute = super::document::TICK_ORIGIN
+            .checked_add(*tick)
+            .ok_or("tempo tick overflow")?;
+        rows.extend(absolute.to_le_bytes());
         rows.extend(mark);
         rows.extend(bpm.to_le_bytes());
         rows.extend(QUARTER.to_le_bytes());
@@ -101,14 +105,29 @@ fn fits(raw: &[u8], bytes: Option<usize>, blocks: Option<usize>) -> Result<()> {
 }
 /// Puts the tempos into a document, or fails if they would not open and play as they are.
 /// `place` is its folder and its project.
-pub(super) fn write_tempos(raw: &[u8], all: &Tempos, place: (&Path, &Path)) -> Result<Vec<u8>> {
-    let row = tempo_table(&[(0, 120.)])?.len();
+pub(super) fn write_tempos(
+    raw: &[u8],
+    all: &Tempos,
+    start: u64,
+    place: (&Path, &Path),
+) -> Result<Vec<u8>> {
+    let row = tempo_table(&[(0, 120.)], 0)?.len();
     fits(raw, all.len().checked_mul(row), Some(0))?;
     let mut tree = tree::Document::read(raw)?;
+    // The opening tempo governs the lead-in. Round only the first tick,
+    // preserving the exact sample and every interval in the source map.
+    let first = all.first().ok_or("missing opening tempo")?.1;
+    let step = u128::from(first) * u128::from(RATE);
+    let scaled = u128::from(start) * u128::from(QUARTER) * 1_000_000;
+    let origin = u64::try_from((scaled + step / 2) / step)?;
     let own = all
         .iter()
-        .map(|(tick, micros)| (*tick, 60e6 / f64::from(*micros)));
-    let table = tempo_table(&own.collect::<Vec<_>>())?;
+        .map(|(tick, micros)| {
+            let absolute = origin.checked_add(*tick).ok_or("tempo position overflow")?;
+            Ok((absolute, 60e6 / f64::from(*micros)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let table = tempo_table(&own, start)?;
     *tree.table(TEMPOS)? = Node::new(TEMPOS, 3, table);
     let out = tree.write()?;
     let doc = Document::decode(&out)?;
@@ -116,7 +135,7 @@ pub(super) fn write_tempos(raw: &[u8], all: &Tempos, place: (&Path, &Path)) -> R
     let score = Score::compile(&there.session)?;
     let there = score.tempo_events().into_iter();
     let there = there.map(|(tick, _, micros)| (tick * REDUCE, micros));
-    match there.eq(all.iter().copied()) {
+    match score.start() == start && there.eq(all.iter().copied()) {
         true => Ok(out),
         false => Err("the tempo map does not open as it was written".into()),
     }
