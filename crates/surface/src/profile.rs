@@ -149,13 +149,8 @@ impl Profile {
     /// program gives them. A hyphen or a space more or less counts only where no port
     /// has the very name, and where several would do none is taken.
     pub fn find(&self, unit: usize, names: &Names) -> Pair {
-        let model = match self.protocol {
-            Protocol::Digi002 => Some("002"),
-            Protocol::Digi003 => Some("003"),
-            _ => None,
-        };
-        if let Some(model) = model {
-            let own = |n: &&String| console::owns(n) && n.contains(model);
+        if matches!(self.protocol, Protocol::Digi002 | Protocol::Digi003) {
+            let own = |n: &&String| console::serves(n, self.protocol);
             let own = names.inputs.iter().filter(own).collect::<Vec<_>>();
             return match own[..] {
                 [one] if unit == 0 => Pair {
