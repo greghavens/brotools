@@ -27,6 +27,36 @@ impl Names {
             masters: doc.master_ways(),
         }
     }
+    pub fn track_menu(
+        &self,
+        ui: &mut egui::Ui,
+        track: &Track,
+        now: Option<&str>,
+    ) -> Option<String> {
+        let mut chosen = None;
+        let targets = self
+            .buses
+            .iter()
+            .filter(|name| !track.routing.auxiliary || **name != track.name);
+        ui.add_enabled_ui(targets.clone().next().is_some(), |ui| {
+            ui.menu_button("Track", |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(420.)
+                    .show(ui, |ui| {
+                        for name in targets {
+                            if ui
+                                .selectable_label(Some(name.as_str()) == now, name)
+                                .clicked()
+                            {
+                                chosen = Some(name.clone());
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+        });
+        chosen
+    }
     pub fn all(&self) -> impl Iterator<Item = &String> {
         self.outputs.iter().chain(&self.buses)
     }
