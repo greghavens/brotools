@@ -42,6 +42,20 @@ impl MidiProperties {
 }
 
 type Overrides = Vec<(std::ops::Range<u64>, MidiProperties)>;
+impl super::Clip {
+    pub fn set_midi_override(&mut self, value: Option<MidiProperties>) -> Result<()> {
+        self.editable()?;
+        if let Some(controls) = value {
+            controls.check()?;
+        }
+        self.props
+            .notes
+            .as_mut()
+            .ok_or("choose a MIDI clip")?
+            .properties = value;
+        Ok(())
+    }
+}
 impl super::Track {
     pub fn has_clip_properties(&self) -> bool {
         self.clips.iter().any(|c| {
@@ -93,8 +107,8 @@ impl Session {
             }
             let settings = std::mem::take(&mut t.props.midi_properties);
             for clip in &mut t.clips {
-                if let Some(notes) = &mut clip.props.notes {
-                    notes.properties = None;
+                if clip.props.notes.is_some() {
+                    clip.set_midi_override(None)?;
                 }
             }
             doc.apply_midi_properties(track, settings, &overrides)
