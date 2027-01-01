@@ -8,7 +8,7 @@
 use crate::{
     Button::{self, *},
     StripKey,
-    codec::{Codec, Face, Input, Io, STRIPS, Sent, Slot, StripFace, lamps},
+    codec::{Codec, Face, Holds, Input, Io, STRIPS, Sent, Slot, StripFace, lamps},
     model::{fit, shorten},
     wire::{Message, Parser},
 };
@@ -99,6 +99,8 @@ enum Arrows {
 const ARROWS: [(u8, Arrows); 3] = [(2, Arrows::Bank), (3, Arrows::Nudge), (4, Arrows::Zoom)];
 const ARROW_BANK: u8 = 13;
 const MODE_BANK: u8 = 12;
+/// The sprung ring around the wheel of a 003.
+const RING: usize = usize::MAX;
 
 /// A Digi 002 takes a few seconds to leave standby and misses what it is sent.
 const WAKING: Duration = Duration::from_secs(5);
@@ -114,7 +116,7 @@ struct Grip {
     at: Option<f32>,
     /// The sensor feels nothing, and at this time the hold is over.
     ends: Option<Duration>,
-    /// Where the motor has to stay, still to be sent.
+    /// Where the motor has to stay, to be sent at the end of what has arrived.
     stay: Option<f32>,
     /// Last use, to show the value for a while.
     used: Option<Duration>,
@@ -175,21 +177,28 @@ pub(crate) struct Digi {
     /// That time has come.
     woken: bool,
     arrows: Arrows,
-    /// What the left and right arrows were when they went down.
-    held: [Option<Button>; 2],
+    /// What is down, by number and bank of the key, or [`RING`].
+    holds: Holds,
     /// The Select buttons arm tracks.
     arming: bool,
     meter: Meter,
     grips: [Grip; STRIPS],
     /// Strip and high part of a position whose low part has to come next.
     high: Option<(usize, u8)>,
-    /// What the sprung ring around the wheel of a 003 holds down.
-    ring: Option<Button>,
 }
 
 /// A position as the ten bits both use.
 fn ten(at: f32) -> u16 {
     (at.clamp(0., 1.) * 1023.).round() as u16
+}
+fn fader(desk: Desk, n: u8, at: f32) -> Vec<u8> {
+    let p = ten(at);
+    let (high, low) = ((p >> 3) as u8, (p & 7) as u8);
+    match desk {
+        // Ignored unless both halves follow a single status byte.
+        Digi002 => vec![0xb0, n, high, 0x20 + n, low << 4],
+        Digi003 => vec![0xb0, low << 3 | n, high],
+    }
 }
 /// Fourteen lamps from the bottom. Their levels are ours.
 fn segments(db: f32) -> u16 {
@@ -210,12 +219,11 @@ impl Digi {
             awake: Duration::ZERO,
             woken: false,
             arrows: Arrows::default(),
-            held: [None; 2],
+            holds: Holds::default(),
             arming: false,
             meter: 0,
             grips: [Grip::default(); STRIPS],
             high: None,
-            ring: None,
         }
     }
     fn buttons(&self) -> impl Iterator<Item = &'static (u8, u8, Button)> + use<> {
@@ -253,17 +261,15 @@ impl Digi {
         out.push(0xf7);
         out
     }
-    fn fader(&self, n: u8, at: f32) -> Vec<u8> {
-        let p = ten(at);
-        let (high, low) = ((p >> 3) as u8, (p & 7) as u8);
-        match self.desk {
-            // Ignored unless both halves follow a single status byte.
-            Digi002 => vec![0xb0, n, high, 0x20 + n, low << 4],
-            Digi003 => vec![0xb0, low << 3 | n, high],
-        }
-    }
 
-    fn button(&mut self, number: u8, bank: u8, down: bool) -> Option<Input> {
+    fn button(
+        &mut self,
+        number: u8,
+        bank: u8,
+        down: bool,
+        now: Duration,
+        io: &mut Io,
+    ) -> Option<Input> {
         if bank == ARROW_BANK
             && let Some((_, mode)) = ARROWS.iter().find(|a| a.0 == number)
         {
@@ -283,26 +289,19 @@ impl Digi {
             return None;
         }
         let (.., button) = self.buttons().find(|b| (b.0, b.1) == (number, bank))?;
-        let side = match button {
-            Left if bank == ARROW_BANK => 0,
-            Right if bank == ARROW_BANK => 1,
-            _ => return Some(Input::Button(*button, down)),
+        let button = match (self.arrows, *button) {
+            (Arrows::Bank, Left) if bank == ARROW_BANK => BankLeft,
+            (Arrows::Bank, Right) if bank == ARROW_BANK => BankRight,
+            (Arrows::Nudge, Left) if bank == ARROW_BANK => ChannelLeft,
+            (Arrows::Nudge, Right) if bank == ARROW_BANK => ChannelRight,
+            (_, button) => button,
         };
-        let now = match self.arrows {
-            Arrows::Bank => [BankLeft, BankRight][side],
-            Arrows::Nudge => [ChannelLeft, ChannelRight][side],
-            Arrows::Zoom => *button,
-        };
-        let held = &mut self.held[side];
-        if down && held.is_some() {
-            return None;
+        let source = usize::from(bank) << 8 | usize::from(number);
+        // An arrow stays what it was when it went down.
+        if !down || self.holds.of(source).is_none() {
+            self.hold(source, down.then_some(button), now, io);
         }
-        let button = if down {
-            *held.insert(now)
-        } else {
-            held.take()?
-        };
-        Some(Input::Button(button, down))
+        None
     }
     fn touch(&mut self, strip: usize, down: bool, now: Duration) -> Option<Input> {
         let calm = match self.desk {
@@ -317,38 +316,46 @@ impl Digi {
         let tell = self.grips[strip].moved(at, now);
         tell.then_some(Input::Fader(strip, at))
     }
-    fn cut(&mut self, number: Option<u8>, io: &mut Io) {
+    /// What this key or ring holds down from now on. Several can hold the same button.
+    fn hold(&mut self, source: usize, button: Option<Button>, now: Duration, io: &mut Io) {
+        let (old, new) = (
+            self.holds.of(source),
+            button.map(|b| Input::Button(b, false)),
+        );
+        if old == new {
+            return;
+        }
+        let ends = old.filter(|old| self.holds.set(source, *old, false, now));
+        io.inputs.extend(ends);
+        if let Some((end, button)) = new.zip(button)
+            && self.holds.set(source, end, true, now)
+        {
+            io.inputs.push(Input::Button(button, true));
+        }
+    }
+    fn cut(&mut self, number: Option<u8>, now: Duration, io: &mut Io) {
         // The number alone does not say which bank or strip it was.
         let named = |n: u8| number.is_none_or(|number| number == n);
-        for (side, n) in [(0, 5), (1, 6)] {
-            let held = self.held[side].take_if(|_| named(n));
-            io.inputs.extend(held.map(|b| Input::Button(b, false)));
+        for source in self.holds.sources() {
+            if source != RING && named(source as u8) {
+                self.hold(source, None, now, io);
+            }
         }
-        let lost = self.buttons().filter(|b| named(b.0));
-        io.inputs.extend(lost.map(|b| Input::Button(b.2, false)));
         if named(self.rows()[2]) {
-            let grips = std::mem::take(&mut self.grips);
-            // Where the hand was gone, nothing is in doubt.
-            let end = |(i, grip): (usize, &Grip)| match grip.ends.is_some() {
-                true => Input::Touch(i, false),
-                false => Input::Doubt(i),
-            };
-            io.inputs.extend(grips.iter().enumerate().map(end));
+            // The hand may also be back where the sensor felt nothing for a moment.
+            self.grips = Default::default();
+            io.inputs.extend((0..STRIPS).map(Input::Doubt));
         }
     }
     /// The ring around the wheel rests at 8 and winds to either side.
-    fn sprung(&mut self, at: u8, io: &mut Io) -> Option<Input> {
-        let now = match at {
+    fn sprung(&mut self, at: u8, now: Duration, io: &mut Io) -> Option<Input> {
+        let button = match at {
             0..8 => Some(Rewind),
             8 => None,
             9.. => Some(Forward),
         };
-        let before = std::mem::replace(&mut self.ring, now);
-        if before == now {
-            return None;
-        }
-        io.inputs.extend(before.map(|b| Input::Button(b, false)));
-        now.map(|b| Input::Button(b, true))
+        self.hold(RING, button, now, io);
+        None
     }
     fn message(&mut self, message: Message, now: Duration, io: &mut Io) {
         let [solo, mute, touch] = self.rows();
@@ -368,10 +375,10 @@ impl Digi {
                 up.then_some(Input::Down)
             }
             Message::Cut(0x90, number) => {
-                self.cut(number, io);
+                self.cut(number, now, io);
                 None
             }
-            Message::Cut(0xb0, None | Some(0x5e)) => self.sprung(8, io),
+            Message::Cut(0xb0, None | Some(0x5e)) => self.sprung(8, now, io),
             Message::Short(0x90, number, value) => {
                 let (down, id) = (value & 0x40 != 0, value & 0x3f);
                 let strip = usize::from(id);
@@ -382,7 +389,7 @@ impl Digi {
                     (n, 0..=7) if n == solo => key(StripKey::Solo),
                     (n, 0..=7) if n == mute => key(StripKey::Mute),
                     (n, 0..=7) if n == touch => self.touch(strip, down, now),
-                    _ => self.button(number, id, down),
+                    _ => self.button(number, id, down, now, io),
                 }
             }
             Message::Short(0xb0, n @ 0..=0x3f, value) if self.desk == Digi002 => {
@@ -412,7 +419,9 @@ impl Digi {
             Message::Short(0xb0, 0x4e, value) if self.desk == Digi003 => {
                 Some(Input::Jog(i32::from(value) - 0x40))
             }
-            Message::Short(0xb0, 0x5e, value) if self.desk == Digi003 => self.sprung(value, io),
+            Message::Short(0xb0, 0x5e, value) if self.desk == Digi003 => {
+                self.sprung(value, now, io)
+            }
             _ => None,
         };
         io.inputs.extend(input);
@@ -456,7 +465,7 @@ impl Digi {
             }
         }
         if let Some(at) = strip.fader {
-            sent.put(Slot::Fader(i), &self.fader(n, at), now, out);
+            sent.put(Slot::Fader(i), &fader(self.desk, n, at), now, out);
         }
         let [left, right] = strip.peak;
         let peak = match self.meter {
@@ -519,9 +528,19 @@ impl Codec for Digi {
         self.expire(now, io);
         let mut parser = std::mem::take(&mut self.parser);
         for b in bytes {
+            // Every new status, and not only one that says something, ends a position
+            // that has only its first half.
+            if (0x80..0xf8).contains(b) {
+                self.high = None;
+            }
             parser.feed(*b, &mut |m| self.message(m, now, io));
         }
         self.parser = parser;
+        for (n, grip) in (0u8..).zip(&mut self.grips) {
+            let at = grip.stay.take().filter(|_| self.woken);
+            io.bytes
+                .extend(at.map(|at| fader(self.desk, n, at)).unwrap_or_default());
+        }
     }
     fn tick(&mut self, now: Duration, io: &mut Io) {
         if !self.open {
@@ -532,13 +551,6 @@ impl Codec for Digi {
         if !self.woken && now >= self.awake {
             self.woken = true;
             io.inputs.push(Input::Assumed);
-        }
-        for strip in 0..STRIPS {
-            if self.woken
-                && let Some(at) = self.grips[strip].stay.take()
-            {
-                io.bytes.extend(self.fader(strip as u8, at));
-            }
         }
     }
     fn returns(&self) -> bool {
