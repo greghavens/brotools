@@ -51,6 +51,8 @@ struct Shown {
     whole: bool,
     /// How many channels its file has. None if a recording cannot be read.
     channels: Option<u16>,
+    /// It is a MIDI clip.
+    notes: bool,
 }
 /// What decides which rows show, and in which order.
 #[derive(Clone, PartialEq, Default)]
@@ -58,7 +60,7 @@ struct View {
     /// The edits of the session, and how often the files were found changed.
     state: (Revision, u64),
     find: String,
-    hide: (bool, bool),
+    hide: [bool; 4],
     sort: (By, bool),
 }
 /// The state of a session: how often it was replaced or edited, and the steps of its
@@ -90,6 +92,8 @@ pub(super) struct Bin {
     find: String,
     hide_whole: bool,
     hide_parts: bool,
+    hide_audio: bool,
+    hide_notes: bool,
     sort: By,
     descending: bool,
     /// Dropped clips follow each other on one track.
@@ -231,7 +235,12 @@ impl Bin {
         let view = View {
             state: (revision, self.looked),
             find: self.find.to_lowercase(),
-            hide: (self.hide_whole, self.hide_parts),
+            hide: [
+                self.hide_whole,
+                self.hide_parts,
+                self.hide_audio,
+                self.hide_notes,
+            ],
             sort: (self.sort, self.descending),
         };
         if self.view == view {
@@ -256,6 +265,7 @@ impl Bin {
                 start: listed.clip.start,
                 whole: both.is_some_and(full) && right.flatten().is_none_or(full),
                 channels: both.map(|f| f.1),
+                notes: listed.clip.holds_notes(),
                 row,
             });
         }
@@ -263,8 +273,17 @@ impl Bin {
         mark_places(&mut rows);
         rows.retain(|shown| {
             shown.row.name.to_lowercase().contains(&view.find)
-                && (!self.hide_whole || !shown.whole)
-                && (!self.hide_parts || shown.whole)
+                && match (shown.notes, shown.whole) {
+                    (true, _) => !self.hide_notes,
+                    (_, whole) => {
+                        let part = if whole {
+                            self.hide_whole
+                        } else {
+                            self.hide_parts
+                        };
+                        !part && !self.hide_audio
+                    }
+                }
         });
         let files = &self.files;
         let key = |shown: &Shown| match self.sort {
@@ -332,23 +351,15 @@ impl Bin {
             for (hidden, name) in [
                 (&mut self.hide_whole, "Whole File Clips"),
                 (&mut self.hide_parts, "Subclips"),
+                (&mut self.hide_audio, "Audio"),
+                (&mut self.hide_notes, "MIDI"),
             ] {
                 let mut on = !*hidden;
                 if ui.checkbox(&mut on, name).changed() {
                     *hidden = !on;
                 }
             }
-            menus::later(
-                ui,
-                &[
-                    "Audio",
-                    "MIDI",
-                    "Video",
-                    "Groups",
-                    "Auto-Created",
-                    "File Name",
-                ],
-            );
+            menus::later(ui, &["Video", "Groups", "Auto-Created", "File Name"]);
         });
         ui.menu_button("Sort by", |ui| {
             menus::later(ui, &["Clip Type"]);

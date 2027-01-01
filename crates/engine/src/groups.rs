@@ -138,6 +138,31 @@ impl Clip {
         let (start, end) = (fit(group.begin(self)), fit(group.stop(self)));
         start.min(self.start)..end.max(self.end())
     }
+    /// Where each group begins and ends, where a full pass of a loop does, and where the
+    /// group began that it was cut from.
+    pub(super) fn corners(&self) -> Vec<[i128; 4]> {
+        let groups = self.props.groups.iter().map(|g| {
+            let start = g.begin(self);
+            let pass = g.pass.map_or(0, |p| p.frames.into());
+            [start, g.stop(self), start + pass, g.root(self).1]
+        });
+        groups.collect()
+    }
+    /// Puts the same groups there, wherever the clip is by now.
+    pub(super) fn put_corners(&mut self, to: &[[i128; 4]]) -> Result<()> {
+        let mut groups = std::mem::take(&mut self.props.groups);
+        for (group, &[start, end, pass, root]) in groups.iter_mut().zip(to) {
+            group.place(self, start, end.max(start))?;
+            if let Some(own) = &mut group.pass {
+                own.frames = u64::try_from((pass - start).max(1))?;
+            }
+            if let Some(from) = group.cut_from {
+                group.set_root(self, (from.id, root))?;
+            }
+        }
+        self.props.groups = groups;
+        Ok(())
+    }
     /// Cut the groups around this clip down to a stretch of time.
     pub(super) fn crop_groups(&mut self, to: &Range<u64>) -> Result<()> {
         let mut groups = std::mem::take(&mut self.props.groups);
@@ -552,6 +577,21 @@ impl Session {
         Numbers::new(self).renew(clips)
     }
 
+    /// The same for several copies, each of which gets its own. Refuses more clips than
+    /// one command may make, ahead of everything.
+    pub fn copies(&self, clips: &[Vec<Clip>], times: usize) -> Result<Vec<Vec<Vec<Clip>>>> {
+        let count = clips.iter().map(Vec::len).sum::<usize>().checked_mul(times);
+        if count.is_none_or(|n| n as u64 > MAX_COPIES) {
+            return Err("too many repeats".into());
+        }
+        let mut numbers = Numbers::new(self);
+        let passes = (0..times).map(|_| {
+            let mut pass = clips.to_vec();
+            numbers.renew(pass.iter_mut().flatten())?;
+            Ok(pass)
+        });
+        passes.collect()
+    }
     /// Group everything in this range, cutting clips at its ends. Several
     /// tracks also get a group each inside the common one.
     pub fn group_clips(
