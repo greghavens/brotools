@@ -65,7 +65,7 @@ fn a_mixer_is_followed_and_moved_over_tcp_and_found_again() {
         output: address,
     };
     let profile = profile.unwrap();
-    let tcp = Tcp::new(51325, profile.asks);
+    let tcp = Tcp::new(51325, profile.asks.unwrap());
     let driver = Driver::new(tcp, &profile, vec![pair]).unwrap();
     let now = Duration::ZERO;
     let mut room = Room { driver, now };
