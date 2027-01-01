@@ -255,6 +255,14 @@ impl Rides {
     pub fn clear(&mut self) {
         self.count = 0;
     }
+    /// The others, for one that is not to hear of these.
+    pub fn without(&self, ids: &[u32]) -> Self {
+        let mut own = Self::default();
+        for &(id, at, spot) in self.all().iter().filter(|m| !ids.contains(&m.0)) {
+            own.add(id, at.into(), spot);
+        }
+        own
+    }
 }
 /// Where the samples of a block lie in the session. Each place counts from its sample up
 /// to the next one. Without any they lie nowhere.
