@@ -1497,13 +1497,13 @@ pub(super) fn why_tracks_stay(
         return None;
     }
     if order::rows_stay() {
-        return Some("Tracks cannot be moved or removed yet in a Pro Tools file".into());
+        return Some("Tracks cannot be moved or removed yet in a PTX file".into());
     }
     let c = super::container::Container::parse(raw).ok()?;
     if !matches!(doc.mixer, Ok(Some(_))) {
         return None;
     }
-    let all = "Tracks cannot be moved or removed in this Pro Tools file, because";
+    let all = "Tracks cannot be moved or removed in this PTX file, because";
     match order::known_groups(&c, doc) {
         Err(_) => return Some(format!("{all} its groups have an unknown layout")),
         Ok(groups) if !order::masters_match(doc, &groups) => {
@@ -1532,17 +1532,17 @@ pub(super) fn why_tracks_stay(
     let last = held.last().copied();
     let order = lost.contains(&Lost::from("Track order")) && stuck == Some(Stuck::Held);
     if order || last.is_some_and(|last| gone.iter().any(|n| *n <= last)) {
-        let why = "Some tracks have to keep their place in this Pro Tools file, because it may \
+        let why = "Some tracks have to keep their place in this PTX file, because it may \
                    name them by their number";
         return Some(why.into());
     }
     let named = super::remove::with_ports(&c).ok()?;
     let why = "Tracks that a list of MIDI inputs or outputs names cannot be removed yet in a \
-               Pro Tools file";
+               PTX file";
     if gone.iter().any(|n| named.contains(n)) {
         return Some(why.into());
     }
     let owners = super::remove::with_paths(&c, doc).ok()?;
-    let why = "Tracks that own paths of the session cannot be removed yet in a Pro Tools file";
+    let why = "Tracks that own paths of the session cannot be removed yet in a PTX file";
     gone.iter().any(|n| owners.contains(n)).then(|| why.into())
 }
