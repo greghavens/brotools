@@ -3,6 +3,41 @@ use super::*;
 use std::sync::mpsc::channel;
 
 #[test]
+fn scripted_bus_bounce_uses_the_named_source() -> Result<()> {
+    let mut w = tools::tests::Window::new()?;
+    w.studio.rework("", |doc, _, _| {
+        doc.tracks
+            .push(brotools_engine::Track::auxiliary("Room".into()));
+        doc.tracks[0].routing.sends.push(brotools_engine::Send {
+            bus: "Room".into(),
+            gain: 0.,
+            ..Default::default()
+        });
+        Ok([0].into())
+    })?;
+    let dir = tempfile::tempdir()?;
+    for name in ["Room", "Master"] {
+        let path = dir.path().join(format!("{name}.wav"));
+        let line = json!({"command":"bounce","file":path,"source":name,"start":500,"end":3500});
+        w.studio.script(line.as_object().unwrap())?;
+        let until = Instant::now() + Duration::from_secs(30);
+        while w.studio.rendering() {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+            w.frame(vec![]);
+        }
+        let mut reader = hound::WavReader::open(&path)?;
+        let loud = match reader.spec().sample_format {
+            hound::SampleFormat::Int => reader
+                .samples::<i32>()
+                .any(|s| s.unwrap().unsigned_abs() > 10),
+            hound::SampleFormat::Float => reader.samples::<f32>().any(|s| s.unwrap().abs() > 0.01),
+        };
+        assert_eq!(loud, name == "Master");
+    }
+    Ok(())
+}
+#[test]
 fn script_exports_use_new_paths_and_exact_ranges() -> Result<()> {
     let mut w = tools::tests::Window::new()?;
     let dir = tempfile::tempdir()?;
