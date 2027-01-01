@@ -227,6 +227,8 @@ pub(super) fn write_markers(raw: &[u8], all: &[Location]) -> Result<Vec<u8>> {
     let mut tree = tree::Document::read(raw)?;
     tree.table(MARKERS)?.refill(0, MARKER, rows, true)?;
     let out = tree.write()?;
+    // Tracks can be added, taken out and moved later only if their rows are found.
+    super::marks::places(&Container::parse(&out)?, strips)?;
     let there = super::locations(&Document::decode(&out)?, &clock, &mut Default::default());
     match there.iter().eq(all) {
         true => Ok(out),
