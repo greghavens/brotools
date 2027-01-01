@@ -40,6 +40,7 @@ impl Studio {
         matches!(self.exporting, Some(Exporting::Writing(_)))
     }
     pub(super) fn export_window(&mut self, ctx: &egui::Context) {
+        let fresh = self.is_exporting();
         let made = match self.exporting.take() {
             None => return,
             Some(Exporting::Writing(job)) if !job.is_finished() => {
@@ -76,8 +77,15 @@ impl Studio {
             } else {
                 ui.label("These will be missing or different. Nothing is exported yet.");
             }
-            let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
-            let list = list.max_height(ctx.content_rect().height() * 0.45);
+            // Its rows end where it does.
+            ui.visuals_mut().clip_rect_margin = 0.;
+            ui.add_space(4.);
+            let mut list = egui::ScrollArea::vertical().auto_shrink([false, true]);
+            list = list.max_height(ctx.content_rect().height() * 0.45);
+            if fresh {
+                // Not where an earlier one was left.
+                list = list.vertical_scroll_offset(0.);
+            }
             list.show(ui, |ui| {
                 for (n, (name, lines)) in made.missing.iter().enumerate() {
                     ui.strong(name);
