@@ -14,6 +14,8 @@ mod event_list_take;
 mod hosted_tests;
 #[path = "keylive_tests.rs"]
 mod keys;
+#[path = "linking_tests.rs"]
+mod linking_tests;
 
 const RATE: u32 = 48000;
 /// Both callbacks.
