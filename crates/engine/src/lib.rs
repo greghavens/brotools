@@ -104,7 +104,7 @@ pub mod stepping;
 mod steps;
 mod stereo;
 mod surround;
-pub use surround::{Layout, Position, Speaker, Surround, SurroundPoint, WideStrips};
+pub use surround::{Axis, Layout, Position, Speaker, Surround, SurroundPoint, WideStrips};
 mod stretch;
 mod strips;
 pub use routing::Feed;
