@@ -37,7 +37,7 @@ const MODELS: usize = 3;
 /// save wrote.
 const ROUNDS: usize = 8;
 /// How often a track can give up more of what it has.
-const GIVES: u8 = 2;
+const GIVES: u8 = 3;
 fn more(bare: &BTreeMap<usize, u8>, at: usize) -> bool {
     bare.get(&at).is_none_or(|n| *n < GIVES)
 }
@@ -340,7 +340,7 @@ fn longer(
 }
 /// The session with these new tracks at their places, and what they have that a first
 /// save leaves out. The others have no place.
-fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<Notice>) {
+fn at_places(now: &Session, made: &[Made], bare: &BTreeMap<usize, u8>) -> (Session, Vec<Notice>) {
     let mut user = now.clone();
     let mut left = Vec::new();
     user.tracks
@@ -350,10 +350,12 @@ fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<Notice>) {
     for one in made {
         let track = &mut user.tracks[one.at];
         track.origin = Some(one.main);
+        // Moves go along, unless the track was refused with the simplest clips.
+        let plain = !more(bare, one.at);
         for (what, has) in [
-            ("volume automation", !track.gain_points.is_empty()),
-            ("pan automation", !track.pan_points.is_empty()),
-            ("mute automation", !track.mute_points.is_empty()),
+            ("volume automation", plain && !track.gain_points.is_empty()),
+            ("pan automation", plain && !track.pan_points.is_empty()),
+            ("mute automation", plain && !track.mute_points.is_empty()),
             ("plug-ins", !track.inserts.is_empty()),
             ("sends", !track.routing.sends.is_empty()),
         ] {
@@ -361,9 +363,11 @@ fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<Notice>) {
                 left.push(Notice::detail(one.at, &track.name, what));
             }
         }
-        track.gain_points = Default::default();
-        track.pan_points = Default::default();
-        track.mute_points = Default::default();
+        if plain {
+            track.gain_points = Default::default();
+            track.pan_points = Default::default();
+            track.mute_points = Default::default();
+        }
         track.inserts.clear();
         track.routing.sends.clear();
     }
@@ -488,7 +492,7 @@ fn save_each(
         let made = long.made;
         let new = made.iter().filter(|m| !m.saved).map(|m| m.at);
         let new = new.collect::<Vec<_>>();
-        let (session, left) = at_places(&ready, &made);
+        let (session, left) = at_places(&ready, &made, &bare);
         let last = match earlier.last {
             Before::Known(last) => Some(last_at_places(last, &made)),
             _ => None,
