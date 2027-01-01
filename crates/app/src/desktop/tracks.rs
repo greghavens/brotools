@@ -762,6 +762,9 @@ pub(super) fn switches(
     let orange = C::from_rgb(226, 128, 38);
     let press = key(ui, mute, Key::new("Mute", "Mute").lit(track.mute, orange));
     label(ui, mute, if track.mute { C::BLACK } else { LABEL }, "M");
+    if let Some(view) = reveal_control(&press, track, riding::What::Mute) {
+        return Some(view);
+    }
     if press.clicked() && window::click_keys(&press).alt {
         ask = Some(Ask::MuteAll(!track.mute));
     } else if press.clicked() {
@@ -987,6 +990,23 @@ pub(super) fn output(
     });
     ask
 }
+pub(super) fn reveal_control(
+    press: &egui::Response,
+    track: &Track,
+    what: riding::What,
+) -> Option<Ask> {
+    if press.clicked()
+        && start::exact(
+            window::click_keys(press),
+            egui::Modifiers::COMMAND | start::START,
+        )
+        && what.has_lane(track)
+    {
+        press.ctx.memory_mut(|m| m.surrender_focus(press.id));
+        return Some(Ask::View(Some(what)));
+    }
+    None
+}
 /// Volume and pan as numbers. Drag them, or click to type.
 fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
     let (mut gain, mut balance, mut pan) = (track.gain, track.balance, track.pan);
@@ -1015,20 +1035,13 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
     }
     // Control and Start show the automation of a control.
     let mut shows = None;
-    let mut show = |ui: &egui::Ui, press: &egui::Response, what: riding::What| {
-        let held = window::click_keys(press);
-        if press.clicked()
-            && start::exact(held, egui::Modifiers::COMMAND | start::START)
-            && riding::What::lanes(track).contains(&what)
-        {
-            ui.memory_mut(|m| m.surrender_focus(press.id));
-            shows = Some(Ask::View(Some(what)));
-        }
+    let mut show = |press: &egui::Response, what: riding::What| {
+        shows = reveal_control(press, track, what).or(shows.take());
     };
     ui.scope(|ui| {
         numbers(ui);
         let press = ui.put(row(0.), mix::decibel_field(&mut gain));
-        show(ui, &press, riding::What::Volume);
+        show(&press, riding::What::Volume);
         press.on_hover_text("Volume");
         if !whole_strip {
             return;
@@ -1044,20 +1057,12 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
         let half = vec2(whole.width() / if both { 2. } else { 1. }, 17.);
         let left = Rect::from_min_size(whole.min, half);
         let press = ui.put(left, pan_field(&mut sides.left));
-        show(
-            ui,
-            &press,
-            riding::What::Pan(brotools_engine::PanSide::Left),
-        );
+        show(&press, riding::What::Pan(brotools_engine::PanSide::Left));
         press.on_hover_text("Pan");
         if let Some(right) = &mut sides.right {
             let place = left.translate(vec2(half.x, 0.));
             let press = ui.put(place, pan_field(right));
-            show(
-                ui,
-                &press,
-                riding::What::Pan(brotools_engine::PanSide::Right),
-            );
+            show(&press, riding::What::Pan(brotools_engine::PanSide::Right));
             press.on_hover_text("Right pan");
         }
         if pan.is_none() {
