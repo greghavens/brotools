@@ -1,5 +1,6 @@
 //! An LV2 plug-in for the tests: it is 32 frames late, and its control says how loud. Its
-//! state is a number that makes it louder, and that begins with one.
+//! state is a number that makes it louder, and that begins with one. It is silent until
+//! another thread has told it that it may be heard.
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr::null,
@@ -35,6 +36,18 @@ struct State {
     save: unsafe extern "C" fn(This, Store, This, u32, *const *const Feature) -> i32,
     restore: unsafe extern "C" fn(This, Retrieve, This, u32, *const *const Feature) -> i32,
 }
+#[repr(C)]
+struct Schedule {
+    own: This,
+    schedule: unsafe extern "C" fn(This, u32, *const c_void) -> i32,
+}
+type Respond = unsafe extern "C" fn(This, u32, *const c_void) -> i32;
+#[repr(C)]
+struct Worker {
+    work: unsafe extern "C" fn(This, Respond, This, u32, *const c_void) -> i32,
+    response: unsafe extern "C" fn(This, u32, *const c_void) -> i32,
+    end: unsafe extern "C" fn(This) -> i32,
+}
 const LATE: usize = 32;
 struct Soft {
     /// In, out, the control, how late it is, and a list of events.
@@ -42,6 +55,10 @@ struct Soft {
     line: Vec<f32>,
     times: f32,
     names: [u32; 2],
+    schedule: *const Schedule,
+    /// The thread of the audio, once it has asked another one.
+    asked: Option<std::thread::ThreadId>,
+    heard: f32,
 }
 // SAFETY of all of these: only our own host calls them, as LV2 says.
 #[allow(unsafe_code)]
@@ -55,28 +72,39 @@ unsafe extern "C" fn make(
         assert!(
             CStr::from_ptr(bundle).to_bytes().last() == Some(&(std::path::MAIN_SEPARATOR as u8))
         );
+        let mut schedule = null();
+        let mut names = None;
         while !(*all).is_null() {
             let one = &**all;
+            if CStr::from_ptr(one.uri) == c"http://lv2plug.in/ns/ext/worker#schedule" {
+                schedule = one.data.cast::<Schedule>();
+            }
             if CStr::from_ptr(one.uri) == c"http://lv2plug.in/ns/ext/urid#map" {
                 let map = &*one.data.cast::<Map>();
                 let name = |n: &CStr| (map.map)(map.own, n.as_ptr());
-                let names = [
+                let own = [
                     name(c"http://example.org/soft#times"),
                     name(c"http://lv2plug.in/ns/ext/atom#Float"),
                 ];
-                assert_eq!(names[1], name(c"http://lv2plug.in/ns/ext/atom#Float"));
-                return Box::into_raw(Box::new(Soft {
-                    ports: [null::<f32>().cast_mut(); 5],
-                    line: vec![0.; LATE],
-                    times: 1.,
-                    names,
-                }))
-                .cast();
+                assert_eq!(own[1], name(c"http://lv2plug.in/ns/ext/atom#Float"));
+                names = Some(own);
             }
             all = all.add(1);
         }
+        let Some(names) = names.filter(|_| !schedule.is_null()) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(Soft {
+            ports: [null::<f32>().cast_mut(); 5],
+            line: vec![0.; LATE],
+            times: 1.,
+            names,
+            schedule,
+            asked: None,
+            heard: 0.,
+        }))
+        .cast()
     }
-    std::ptr::null_mut()
 }
 #[allow(unsafe_code)]
 unsafe extern "C" fn connect(this: This, port: u32, to: *mut f32) {
@@ -92,11 +120,16 @@ unsafe extern "C" fn run(this: This, frames: u32) {
         let own = &mut *this.cast::<Soft>();
         let [input, output, level, late, events] = own.ports;
         *late = LATE as f32;
+        if own.asked.is_none() {
+            own.asked = Some(std::thread::current().id());
+            let (to, wanted) = (&*own.schedule, [1f32, 2., 3.]);
+            assert_eq!((to.schedule)(to.own, 12, wanted.as_ptr().cast()), 0);
+        }
         // Nothing but its own head is in the list.
         assert_eq!(*events.cast::<u32>(), 8);
         for n in 0..frames as usize {
             own.line.push(*input.add(n));
-            *output.add(n) = own.line.remove(0) * *level * own.times;
+            *output.add(n) = own.line.remove(0) * *level * own.times * own.heard;
         }
     }
 }
@@ -139,10 +172,45 @@ unsafe extern "C" fn restore(
     }
     0
 }
+#[allow(unsafe_code)]
+unsafe extern "C" fn work(
+    this: This,
+    say: Respond,
+    to: This,
+    size: u32,
+    data: *const c_void,
+) -> i32 {
+    unsafe {
+        let own = &*this.cast::<Soft>();
+        assert!(own.asked.is_some_and(|t| t != std::thread::current().id()));
+        assert_eq!((size, *data.cast::<[f32; 3]>()), (12, [1., 2., 3.]));
+        say(to, 4, data)
+    }
+}
+#[allow(unsafe_code)]
+unsafe extern "C" fn response(this: This, size: u32, data: *const c_void) -> i32 {
+    unsafe {
+        let own = &mut *this.cast::<Soft>();
+        assert_eq!((size, own.asked), (4, Some(std::thread::current().id())));
+        own.heard = *data.cast::<f32>();
+    }
+    0
+}
+extern "C" fn end(_: This) -> i32 {
+    0
+}
+static WORKER: Worker = Worker {
+    work,
+    response,
+    end,
+};
 static STATE: State = State { save, restore };
 #[allow(unsafe_code)]
 unsafe extern "C" fn extension(name: *const c_char) -> *const c_void {
     let name = unsafe { CStr::from_ptr(name) };
+    if name == c"http://lv2plug.in/ns/ext/worker#interface" {
+        return (&raw const WORKER).cast();
+    }
     match name == c"http://lv2plug.in/ns/ext/state#interface" {
         true => (&raw const STATE).cast(),
         false => null(),
