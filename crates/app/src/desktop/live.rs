@@ -352,6 +352,18 @@ impl Live {
             }
         }
     }
+    /// The parts of a lane that `draw` covers.
+    pub fn covers(&self, i: usize, x: impl Fn(u64) -> f32) -> Vec<egui::Rangef> {
+        let Some(own) = self.lanes.iter().find(|l| l.track == i) else {
+            return vec![];
+        };
+        let wide = |part: Range<u64>| egui::Rangef::new(x(part.start), x(part.end));
+        let parts = match self.button {
+            Some(_) => own.punches.list(self.at).map(wide).collect(),
+            None => vec![wide(self.start..self.at.min(self.until).max(self.start))],
+        };
+        parts.into_iter().filter(|p| p.span() > 0.).collect()
+    }
     /// The growing clip on one lane.
     pub fn draw(&self, p: &egui::Painter, i: usize, lane: Rect, x: impl Fn(u64) -> f32) {
         let Some(own) = self.lanes.iter().find(|l| l.track == i) else {

@@ -3720,9 +3720,16 @@ impl Studio {
                         }
                     }
                 }
+                self.warps.show_events(&p, doc, i, lane, x);
                 // Names and gain stand above the fades. From the top layer down, each clip
                 // shows them where nothing covers it yet.
                 let (mut covered, mut free) = (Vec::new(), Vec::new());
+                // A running take lies above them all.
+                let live = self.tape.live.as_ref();
+                let taken = live.map_or(vec![], |live| live.covers(i, x));
+                for &part in &taken {
+                    clip_view::cover(&mut covered, part, |_| {});
+                }
                 for &j in order.iter().rev() {
                     let whole = place(&shown[j]).intersect(lane);
                     if !whole.is_positive() {
@@ -3736,7 +3743,7 @@ impl Studio {
                             free.push(part);
                         }
                     });
-                    look.labels(&p, &shown[j], whole, sides, &free);
+                    look.labels(&p, &shown[j], whole, sides, (&free, &taken));
                 }
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
                 if self.auto_lanes.view(i).is_some() {

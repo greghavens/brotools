@@ -225,14 +225,15 @@ impl Look<'_> {
     pub fn has_labels(&self, rect: Rect, sides: usize) -> bool {
         self.parts(rect, sides).any(Self::has_room)
     }
-    /// Name, times, gain and locks, where the clip is free.
+    /// Name, times, gain and locks, where the clip is free. The end of a label whose
+    /// beginning is under a take that runs is left out.
     pub fn labels(
         &self,
         p: &egui::Painter,
         clip: &Clip,
         rect: Rect,
         sides: usize,
-        free: &[egui::Rangef],
+        (free, taken): (&[egui::Rangef], &[egui::Rangef]),
     ) {
         for part in self.parts(rect, sides) {
             if !Self::has_room(part) || free.is_empty() {
@@ -242,7 +243,10 @@ impl Look<'_> {
             for free in free {
                 let free = Rect::from_x_y_ranges(*free, part.y_range());
                 let p = p.with_clip_rect(free.intersect(rect.shrink(1.)).intersect(p.clip_rect()));
-                p.extend(shapes.iter().cloned());
+                let cut = taken.iter().any(|t| (t.max - free.left()).abs() < 0.5);
+                let whole =
+                    |s: &&egui::Shape| !cut || s.visual_bounding_rect().left() > free.left() - 0.5;
+                p.extend(shapes.iter().filter(whole).cloned());
             }
         }
     }
@@ -551,7 +555,7 @@ mod tests {
                 };
                 let (rect, p) = (look.lane, ctx.debug_painter());
                 look.paint(&p, clip, rect, (C::RED, C::BLUE), sides);
-                look.labels(&p, clip, rect, sides, &[rect.x_range()]);
+                look.labels(&p, clip, rect, sides, (&[rect.x_range()], &[]));
                 let clips = std::slice::from_ref(clip);
                 groups(&p, clips, show.name, rect, |frame| sight.x(frame));
             });
