@@ -3,6 +3,7 @@
 //! The picture follows what is heard, by the clock of the audio device. One that comes too
 //! late is left out, and no audio ever waits for it.
 use super::*;
+mod optimized;
 use crate::movie::{self, Movie, Picture, Reader, Stop};
 use brotools_engine::video::{Cut, Shot, movie_file};
 use egui::Pos2;
@@ -215,6 +216,7 @@ enum Place {
     Insertion,
 }
 enum Asked {
+    Optimize(optimized::Dialog),
     /// It is being looked into.
     Looks(Receiver<std::result::Result<Movie, String>>),
     /// Where it goes, and whether its sound comes along.
@@ -352,7 +354,10 @@ impl Studio {
         }
     }
     pub(super) fn asks_video(&self) -> bool {
-        matches!(self.videos.asked, Some(Asked::Ready(..)))
+        matches!(
+            self.videos.asked,
+            Some(Asked::Ready(..) | Asked::Optimize(_))
+        )
     }
     /// Looks after an import, and asks where the movie goes.
     pub(super) fn poll_video(&mut self, ctx: &egui::Context) {
@@ -361,6 +366,7 @@ impl Studio {
         };
         let again = Duration::from_millis(50);
         self.videos.asked = match asked {
+            Asked::Optimize(dialog) => dialog.poll(ctx, &mut self.status),
             Asked::Looks(from) => match from.try_recv() {
                 Ok(Ok(movie)) => {
                     let sounds = movie.sound_late().is_some();
