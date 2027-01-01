@@ -604,6 +604,11 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
+            Ask::RealTime(on) => {
+                if let Err(e) = self.process_elastic(i, on) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::Warps(on) => self.view_warps(i, on),
             Ask::View(what) => self.do_lanes(i, auto_lanes::Do::View(what)),
             Ask::Safe(part, on) => {
