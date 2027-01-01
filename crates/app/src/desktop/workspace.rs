@@ -2,7 +2,7 @@
 //! thread of its own. It only reads, but for copies of files that a session takes in.
 use super::*;
 use crate::desktop::tracks::{list_head, row};
-use brotools_engine::{Clip, Fetched, Mixer, Session, Track, Watch, discard};
+use brotools_engine::{Clip, History, Mixer, NewFile, Noted, Session, Track, Watch, discard};
 use egui::{Key, Modifiers};
 use skin::*;
 use std::{
@@ -424,12 +424,67 @@ impl Heard {
 /// Files on their way into the folder of the session, and where their clips go then: on
 /// this track, or on new ones, at a time, or to the Clip List alone.
 struct Copying {
-    job: thread::JoinHandle<std::result::Result<Fetched, String>>,
+    job: thread::JoinHandle<std::result::Result<Brought, String>>,
     watch: Arc<Watch>,
     held: clip_list::Held,
     to: Landing,
 }
 pub(super) type Landing = Option<(Option<usize>, u64)>;
+/// Clips of copies that were read and checked.
+struct Brought {
+    clips: Vec<(Clip, bool)>,
+    files: Vec<NewFile>,
+    pool: MediaPool,
+}
+/// The part of a copy that reads and writes. Only what was made here goes again if any of
+/// it fails.
+fn bring(
+    one: &Session,
+    held: &clip_list::Held,
+    (path, folder): (&Path, &Path),
+    needed: &HashSet<PathBuf>,
+    mut pool: MediaPool,
+    watch: &Watch,
+) -> Result<Brought> {
+    std::fs::create_dir_all(folder)?;
+    let wanted = one.loose.iter().map(|c| c.media.clone()).collect();
+    let reserved = History::resolved(needed);
+    let to = (&reserved, watch);
+    let made = one.fetch_media((path, path), &wanted, Some(folder), to)?;
+    let mut check = || -> Result<_> {
+        if let Some((file, why)) = made.missing.iter().next() {
+            return Err(format!("{}: {why}", file.display()).into());
+        }
+        held.seen.iter().try_for_each(Noted::check)?;
+        let mut clips = Vec::new();
+        for ((old, wide), new) in held.clips.iter().zip(&made.session.loose) {
+            watch.go_on()?;
+            let (name, mut new) = (old.listed_name(), new.clone());
+            let file = path.with_file_name(&new.media);
+            let frames = brotools_engine::inspect_wav(&file)?.1;
+            if frames != old.frames || new.is_wide(path)? != *wide {
+                return Err(format!("{name} was changed meanwhile").into());
+            }
+            let identity = new.sha256.as_deref().ok_or("a copy without identity")?;
+            pool.bring(&file, one.sample_rate, identity)?;
+            // Two that are the same inside share one file, and not its name.
+            if new.listed_name() != name {
+                new.props.name = Some(name);
+            }
+            clips.push((new, *wide));
+        }
+        watch.go_on()?;
+        Ok(clips)
+    };
+    match check() {
+        Ok(clips) => Ok(Brought {
+            clips,
+            files: made.files,
+            pool,
+        }),
+        Err(e) => Err(discard(&made.files, e)),
+    }
+}
 #[derive(Default)]
 pub(super) struct Workspace {
     pub open: bool,
@@ -440,6 +495,8 @@ pub(super) struct Workspace {
     count: u64,
     /// The one that had the keys last, which lies on top of the others.
     last: Option<u64>,
+    /// So many pictures until it is put there.
+    raise: u8,
     places: Vec<(String, PathBuf)>,
     finding: Option<Job<Vec<(String, PathBuf)>>>,
     preview: Preview,
@@ -482,6 +539,8 @@ struct Browser {
     front: Option<bool>,
     /// The first row of the search is to have them.
     types: bool,
+    /// The file that was just selected, by the mouse or a key.
+    picked: Option<PathBuf>,
     /// What the list shows, from where and how high, and the row that it is to go to.
     seen: (f32, f32),
     reveal: Option<usize>,
@@ -489,6 +548,8 @@ struct Browser {
 enum Ask {
     Open(PathBuf),
     Hear(PathBuf),
+    /// The same, unless that one is heard already.
+    Follow(PathBuf),
     Take(Vec<PathBuf>),
     /// Another browser for this folder.
     New(PathBuf),
@@ -500,6 +561,12 @@ impl Workspace {
         if let Some((_, job)) = &self.load {
             job.stop.store(true, Relaxed);
         }
+    }
+    /// Whether this file is on its way to be heard.
+    fn brings(&self, path: &Path) -> bool {
+        let coming = self.load.as_ref();
+        let coming = coming.filter(|(_, job)| !job.stop.load(Relaxed));
+        coming.is_some_and(|l| l.0 == path) || self.next.as_deref() == Some(path)
     }
     pub fn asks(&self) -> bool {
         self.leaving.is_some() || self.copies()
@@ -519,22 +586,40 @@ impl Workspace {
         let mut all = self.all.iter_mut().filter(|_| shown);
         all.find(|b| b.front == Some(true))
     }
+    /// Gives the keys to one of them, which then lies on top: this one, or else the last
+    /// that had them.
     fn lead(&mut self, id: Option<u64>) {
+        let there = |id: &u64| self.all.iter().any(|b| b.id == *id);
+        let id = id.or(self.last).filter(there);
+        self.last = id.or(self.all.last().map(|b| b.id));
         for own in &mut self.all {
-            own.front = Some(Some(own.id) == id);
+            own.front = Some(Some(own.id) == self.last);
         }
+        self.raise = 2;
+    }
+    /// Whatever shows anew comes on top by itself, so the one with the keys follows in the
+    /// next picture.
+    fn lift(&mut self, ctx: &egui::Context) {
+        if self.raise == 0 {
+            return;
+        }
+        self.raise -= 1;
+        let own = self.all.iter().find(|b| Some(b.id) == self.last);
+        if let (0, Some(layer)) = (self.raise, own.and_then(|b| b.layer)) {
+            ctx.move_to_top(layer);
+        }
+        ctx.request_repaint();
     }
     fn add(&mut self, folder: PathBuf) {
         self.count += 1;
-        self.lead(None);
         let mut new = Browser {
             id: self.count,
             lines: vec![Line::default()],
-            front: Some(true),
             ..Browser::default()
         };
         new.go(folder);
         self.all.push(new);
+        self.lead(Some(self.count));
         (self.open, self.behind) = (true, false);
         let job = Job::new(|_, out| _ = out.send(volumes()));
         self.finding = job.ok();
@@ -554,7 +639,7 @@ impl Workspace {
     }
     fn show(&mut self, ctx: &egui::Context) {
         self.behind = false;
-        self.lead(self.last);
+        self.lead(None);
         for layer in self.all.iter().filter_map(|b| b.layer) {
             ctx.move_to_top(layer);
         }
@@ -636,7 +721,14 @@ impl Browser {
         let audio = all.filter(|e| matches!(e.kind, Kind::Audio(_)));
         audio.map(|e| e.path.clone()).collect()
     }
+    /// Selects a row, or takes that back, by the mouse or a key.
     fn press(&mut self, n: usize, keys: egui::Modifiers) {
+        self.choose(n, keys);
+        let own = &self.rows[n];
+        let hears = matches!(own.kind, Kind::Audio(_)) && self.chosen.contains(&own.path);
+        self.picked = hears.then(|| own.path.clone());
+    }
+    fn choose(&mut self, n: usize, keys: egui::Modifiers) {
         let path = self.rows[n].path.clone();
         self.clicked = Some(path.clone());
         if keys.shift {
@@ -759,18 +851,15 @@ impl Browser {
             {
                 go = up;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Its parts are read from the left.
-                let size = vec2(270., ui.available_height());
-                let row = egui::Layout::left_to_right(egui::Align::Center);
-                ui.allocate_ui_with_layout(size, row, |ui| {
-                    ask = self.preview(ui, preview, playing);
-                });
-                ui.with_layout(row, |ui| {
-                    let shown = self.folder.display().to_string();
-                    ui.add(egui::Label::new(RichText::new(shown).size(11.)).truncate());
-                });
+            // The rest of the line is for the preview.
+            let size = vec2(ui.available_width() - 270., ui.available_height());
+            let row = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, row, |ui| {
+                ui.set_min_width(size.x);
+                let shown = self.folder.display().to_string();
+                ui.add(egui::Label::new(RichText::new(shown).size(11.)).truncate());
             });
+            ask = self.preview(ui, preview, playing);
         });
         let (mut more, mut less) = (false, None);
         let many = self.lines.len();
@@ -890,7 +979,7 @@ impl Browser {
         }
         new
     }
-    fn list(&mut self, ui: &mut egui::Ui, playing: Option<&Path>, auto: bool) -> Option<Ask> {
+    fn list(&mut self, ui: &mut egui::Ui, playing: Option<&Path>) -> Option<Ask> {
         ui.spacing_mut().item_spacing.y = 0.;
         let (head, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), 18.), egui::Sense::hover());
@@ -1005,9 +1094,6 @@ impl Browser {
         }
         if let Some(n) = pressed {
             self.press(n, zooming::clicked_with(ui.ctx()));
-            let file = self.target().filter(|_| auto && ask.is_none());
-            let new = file.filter(|file| playing != Some(file) && *file == self.rows[n].path);
-            ask = new.map(|file| Ask::Hear(file.to_owned())).or(ask);
         }
         if let Some(folder) = go {
             self.go(folder);
@@ -1057,7 +1143,7 @@ impl Studio {
             return self.add_browser(None);
         }
         (own.open, own.behind) = (true, false);
-        own.lead(own.last);
+        own.lead(None);
         own.all.iter_mut().for_each(Browser::search);
         let job = Job::new(|_, out| _ = out.send(volumes()));
         own.finding = job.ok();
@@ -1130,7 +1216,10 @@ impl Studio {
         if typing {
             return false;
         }
-        if (playing.is_some() || self.workspace.load.is_some())
+        // It gives up what the mouse holds first.
+        let free = self.held_clips.is_empty() && !ctx.input(tools::held);
+        if free
+            && (playing.is_some() || self.workspace.load.is_some())
             && took(Modifiers::NONE, Key::Escape)
         {
             self.hush_file();
@@ -1186,12 +1275,8 @@ impl Studio {
                 let id = own.id;
                 let all = &self.workspace.all;
                 let now = all.iter().position(|b| b.id == id).unwrap_or(0);
-                let next = &all[(now + by) % count];
-                let (id, layer) = (next.id, next.layer);
-                self.workspace.lead(Some(id));
-                if let Some(layer) = layer {
-                    ctx.move_to_top(layer);
-                }
+                let next = all[(now + by) % count].id;
+                self.workspace.lead(Some(next));
                 return true;
             }
         }
@@ -1242,6 +1327,7 @@ impl Studio {
         if self.workspace.behind {
             return;
         }
+        self.workspace.lift(ctx);
         let session = self.path.parent().filter(|p| p.is_absolute());
         let session = session.map(Path::to_owned);
         let Workspace {
@@ -1288,20 +1374,20 @@ impl Studio {
                         });
                         let right = right.with_min_x(right.left() + 6.);
                         part(right, "files", &mut |ui| {
-                            let new = own.list(ui, playing.as_deref(), preview.auto);
+                            let new = own.list(ui, playing.as_deref());
                             ask = new.or(ask.take());
                         });
                         ui.allocate_rect(all, egui::Sense::hover());
                     });
                 });
-            if own.front == Some(true) {
+            own.layer = shown.as_ref().map(|s| s.response.layer_id);
+            if window::leads(ctx, own.layer, &mut own.front) {
                 *last = Some(own.id);
             }
-            own.layer = shown.as_ref().map(|s| s.response.layer_id);
-            window::leads(ctx, own.layer, &mut own.front);
             own.area = shown.map(|s| s.response.rect);
             busy |= own.busy();
-            asked = ask.or(asked);
+            let picked = own.picked.take().filter(|_| preview.auto);
+            asked = ask.or(picked.map(Ask::Follow)).or(asked);
             if !open {
                 closed = Some(own.id);
             }
@@ -1319,17 +1405,18 @@ impl Studio {
             }
             let own = &mut self.workspace;
             own.all.retain(|b| b.id != id);
-            if own.front().is_none()
-                && let Some((id, layer)) = own.all.last().map(|b| (b.id, b.layer))
-            {
-                own.lead(Some(id));
-                own.last = Some(id);
-                layer.into_iter().for_each(|layer| ctx.move_to_top(layer));
+            if own.last == Some(id) {
+                own.lead(None);
             }
         }
         match asked {
             Some(Ask::Open(path)) => self.open_browsed(path),
             Some(Ask::Hear(path)) => self.hear_file(path),
+            Some(Ask::Follow(path)) => {
+                if playing.as_ref() != Some(&path) && !self.workspace.brings(&path) {
+                    self.hear_file(path);
+                }
+            }
             Some(Ask::New(folder)) => self.add_browser(Some(folder)),
             Some(Ask::Take(files)) => {
                 self.commit_pending_mix();
@@ -1345,13 +1432,15 @@ impl Studio {
     /// referred to where they are, as Import does, unless they are copied in the end.
     fn grip_files(&self, files: &[PathBuf]) -> Result<clip_list::Held> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
+        // Ahead of the first look into them.
+        let seen = files.iter().map(|f| Noted::now(f)).collect::<Result<_>>()?;
         let new = Session::stems(&self.path, files)?;
         if new.sample_rate != doc.sample_rate {
             return Err("match the session sample rate before import".into());
         }
         let clips = new.tracks.into_iter().flat_map(|t| t.clips);
         let mut held = self.grip(clips.collect::<Vec<Clip>>())?;
-        held.files = true;
+        (held.files, held.seen) = (true, seen);
         Ok(held)
     }
     /// Copies files into the folder of the session. Their clips then go where they were let
@@ -1365,14 +1454,13 @@ impl Studio {
             sample_rate: doc.sample_rate,
             ..blank()
         };
-        let wanted = one.loose.iter().map(|c| c.media.clone()).collect();
-        let reserved = self.history.reserved(&self.path, doc);
+        let needed = self.history.needed(&self.path, doc);
+        let (own, pool) = (held.linked(), self.pool.clone());
         let (path, watch) = (self.path.clone(), Arc::new(Watch::default()));
         let seen = watch.clone();
         let job = move || {
-            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-            one.fetch_media((&path, &path), &wanted, Some(&folder), (&reserved, &seen))
-                .map_err(|e| e.to_string())
+            let places = (path.as_path(), folder.as_path());
+            bring(&one, &own, places, &needed, pool, &seen).map_err(|e| e.to_string())
         };
         let worker = thread::Builder::new().name("workspace-copy".into());
         self.workspace.copying = Some(Copying {
@@ -1386,19 +1474,14 @@ impl Studio {
     /// Lays the clips once their files are there. Copies go again if nothing comes of it.
     fn follow_copies(&mut self) -> Result<()> {
         let done = self.workspace.copying.take_if(|c| c.job.is_finished());
-        let Some(mut own) = done else { return Ok(()) };
+        let Some(own) = done else { return Ok(()) };
         let made = own.job.join().map_err(|_| "the copy failed")??;
         let laid = own.watch.go_on().and_then(|()| {
-            if let Some((file, why)) = made.missing.iter().next() {
-                return Err(format!("{}: {why}", file.display()).into());
-            }
-            for (clip, new) in own.held.clips.iter_mut().zip(&made.session.loose) {
-                clip.0 = new.clone();
-            }
-            match own.to {
-                Some((onto, at)) => self.put_listed(&own.held, onto, at),
-                None => self.list_files(&own.held),
-            }
+            let before = self.pool.clone();
+            self.pool.learn(made.pool);
+            let laid = self.lay_copies(&own.held, made.clips, own.to);
+            // Nothing is to be known of files that go again.
+            laid.inspect_err(|_| self.pool = before)
         });
         laid.map_err(|e| discard(&made.files, e))
     }
@@ -1487,9 +1570,7 @@ impl Studio {
         if self.file_heard() == Some(&path) {
             return self.hush_file();
         }
-        let own = &self.workspace;
-        let coming = own.load.as_ref().filter(|(_, job)| !job.stop.load(Relaxed));
-        let same = coming.is_some_and(|l| l.0 == path) || own.next.as_ref() == Some(&path);
+        let same = self.workspace.brings(&path);
         self.workspace.void();
         if same {
             return;
@@ -1702,6 +1783,8 @@ mod tests {
             Some(away.join("Kick hard.wav").as_path())
         );
 
+        let soft = away.join("Kick soft.wav");
+        own(&mut w).chosen.insert(soft);
         let along = own(&mut w).along(0);
         let mut held = w.studio.grip_files(&along)?;
         held.copies = true;
@@ -1712,7 +1795,14 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
             w.studio.follow_copies()?;
         }
-        let clip = &w.studio.doc.as_ref().unwrap().tracks[count].clips[0];
+        let tracks = &w.studio.doc.as_ref().unwrap().tracks;
+        let clip = &tracks[count].clips[0];
+        // They are the same inside, and there once.
+        let other = &tracks[count + 1].clips[0];
+        assert_eq!(
+            (other.listed_name(), &other.media),
+            ("Kick soft".into(), &clip.media)
+        );
         assert_eq!(clip.media, Path::new("Audio Files/Kick hard.wav"));
         assert_eq!(clip.start, 1_000);
         assert!(home.join(&clip.media).is_file() && along[0].is_file());

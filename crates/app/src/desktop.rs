@@ -1594,6 +1594,8 @@ impl Studio {
                 self.status = status.into();
             }
             Action::Open(p) => {
+                // A command line can have named it from where that was typed.
+                let p = std::path::absolute(p)?;
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
