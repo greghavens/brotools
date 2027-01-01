@@ -174,10 +174,10 @@ impl Profile {
         pairs.iter().map(one).collect()
     }
     pub(crate) fn width(&self) -> usize {
-        if self.protocol == Protocol::Control24 {
-            24
-        } else {
-            self.strips.map_or(STRIPS, usize::from)
+        match self.protocol {
+            Protocol::ProControl => 8,
+            Protocol::Control24 => 24,
+            _ => self.strips.map_or(STRIPS, usize::from),
         }
     }
     /// The ports of a unit, as far as the system has some by the names that its
