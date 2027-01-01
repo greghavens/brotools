@@ -300,6 +300,14 @@ fn escape_on_the_ruler_leaves_the_cursor() {
         doc.locations[1].general.marker_track.as_ref(),
         Some(&doc.tracks[0].name)
     );
+    let mut renamed = doc.clone();
+    renamed
+        .rename_tracks(&[(0, "Renamed".into())].into())
+        .unwrap();
+    assert_eq!(
+        renamed.locations[1].general.marker_track.as_deref(),
+        Some("Renamed")
+    );
     let bytes = serde_json::to_vec(&doc.locations).unwrap();
     assert_eq!(
         serde_json::from_slice::<Vec<brotools_engine::Location>>(&bytes).unwrap(),
