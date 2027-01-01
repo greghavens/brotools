@@ -151,8 +151,10 @@ impl Mixer {
     /// session then has to be prepared again. A strip without sends takes any, as
     /// a live input plays them in its place.
     pub fn fits(&self, i: usize, t: &Track) -> bool {
+        // What only key inputs hear has no sends of its own, while its leader has some.
+        let ear = self.side(i).is_some_and(|s| s.ear);
         let strip = self.0.get(i);
-        strip.is_some_and(|s| {
+        ear || strip.is_some_and(|s| {
             let sends = &t.routing.sends;
             s.placed == t.pan.is_some()
                 && (t.routing.shut || !s.asleep)
