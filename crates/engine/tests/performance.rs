@@ -292,6 +292,37 @@ fn duration_modes_follow_chords_and_limits() -> Result<()> {
     Ok(())
 }
 #[test]
+fn milliseconds_follow_the_tempo_clock_and_preserve_controller_order() -> Result<()> {
+    let mut doc = session(&[(432, 528, 60, 90)], &[event(444, 0xb0, &[1, 50])]);
+    doc.set_tempo(480, Some(1_000_000))?;
+    doc.tracks[0].props.midi_properties.delay_ms = Some(100);
+    let heard = doc.heard()?;
+    assert_eq!(notes(&heard), [(504, 576, 60, 90)]);
+    let wheel = |d: &Session| {
+        d.tracks[0]
+            .midi
+            .as_ref()
+            .unwrap()
+            .events
+            .iter()
+            .find(|e| e.status == 0xb0)
+            .unwrap()
+            .tick
+    };
+    assert_eq!(wheel(&heard), 510);
+    doc.write_midi_properties(0)?;
+    assert_eq!(notes(&doc), [(504, 576, 60, 90)]);
+    assert_eq!(wheel(&doc), 510);
+    let mut only = session(&[], &[event(120, 0xb0, &[1, 50])]);
+    only.tracks[0].props.midi_properties.delay_ms = Some(-100);
+    assert_eq!(wheel(only.heard()?.as_ref()), 24);
+    only.tracks[0].props.midi_properties.delay_ms = Some(-500);
+    let before = only.clone();
+    assert!(only.write_midi_properties(0).is_err());
+    assert_eq!(only, before);
+    Ok(())
+}
+#[test]
 fn velocities_change_in_every_way() -> Result<()> {
     let mut live = session(&[(119, 219, 65, 110)], &[event(60, 0xb0, &[1, 50])]);
     let original = live.clone();

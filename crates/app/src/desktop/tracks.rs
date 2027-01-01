@@ -690,7 +690,10 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                         format!("{} {}", controls.length_mode.label(), controls.length_ticks)
                     },
                 ),
-                (controls.delay != 0, format!("Delay {:+}", controls.delay)),
+                controls.delay_ms.map_or_else(
+                    || (controls.delay != 0, format!("Delay {:+}", controls.delay)),
+                    |ms| (ms != 0, format!("Delay {ms:+} ms")),
+                ),
                 (
                     controls.velocity != 0 || !controls.dynamics.plain(),
                     format!("Velocity {:+}", controls.velocity),
@@ -774,10 +777,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                             }
                         });
                         midi_properties::duration(ui, &mut controls);
-                        ui.add(
-                            egui::Slider::new(&mut controls.delay, -38400..=38400)
-                                .text("Delay (ticks)"),
-                        );
+                        midi_properties::delay(ui, &mut controls);
                         ui.add(
                             egui::Slider::new(&mut controls.velocity, -127..=127).text("Velocity"),
                         );
