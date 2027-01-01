@@ -40,6 +40,8 @@ struct Entry {
     /// What the session has of it now. Whatever is opened has to agree with it.
     want: Foreign,
     rate: u32,
+    /// Its key input has a source, for which it is opened in another way.
+    keyed: bool,
     what: What,
     /// Which opening this waits for.
     turn: u64,
@@ -124,9 +126,13 @@ fn alive(tracks: &mut [Track]) -> impl Iterator<Item = (&str, &mut Foreign)> {
     })
 }
 fn seen(tracks: &[Track]) -> impl Iterator<Item = (&str, &Foreign)> {
+    keyed(tracks).map(|(track, kept, _)| (track, kept))
+}
+/// The same, and whether their key inputs have a source.
+fn keyed(tracks: &[Track]) -> impl Iterator<Item = (&str, &Foreign, bool)> {
     tracks.iter().flat_map(|t| {
         let own = t.inserts.iter().skip(held(t));
-        own.filter_map(|i| Some((&*t.name, i.foreign.as_ref()?)))
+        own.filter_map(|i| Some((&*t.name, i.foreign.as_ref()?, i.key.is_some())))
     })
 }
 /// Gives each insert a number of its own, those in frozen audio as well. Of several
@@ -212,9 +218,11 @@ impl Plugs {
     pub fn retry(&self) {
         let mut all = lock(&self.0.all);
         let failed = all.values().filter(|e| matches!(e.what, What::Failed(_)));
-        let failed = failed.map(|e| (e.want.clone(), e.rate)).collect::<Vec<_>>();
-        for (kept, rate) in failed {
-            self.open(&mut all, &kept, rate);
+        let failed = failed
+            .map(|e| (e.want.clone(), e.rate, e.keyed))
+            .collect::<Vec<_>>();
+        for (kept, rate, keyed) in failed {
+            self.open(&mut all, &kept, (rate, keyed));
         }
     }
     /// What finds the file of a plug-in, and makes sure that it still is the one that
@@ -242,7 +250,7 @@ impl Plugs {
     }
     /// Has a thread open what the session has, for as long as nobody wants another in
     /// its place.
-    fn open(&self, all: &mut All, kept: &Foreign, rate: u32) {
+    fn open(&self, all: &mut All, kept: &Foreign, (rate, keyed): (u32, bool)) {
         let turn = self.0.turns.fetch_add(1, Relaxed) + 1;
         let old = all.remove(&kept.instance);
         let changes = old.as_ref().map(|o| o.changes.clone());
@@ -255,6 +263,7 @@ impl Plugs {
         let entry = Entry {
             want: kept.clone(),
             rate,
+            keyed,
             what: What::Opening(hosting),
             turn,
             changes: changes.unwrap_or_default(),
@@ -284,7 +293,8 @@ impl Plugs {
                 drop(inner);
                 let made = find(&|| Ok(())).and_then(|name| {
                     let before = before.unwrap_or_default();
-                    let made = Hosting::open_again(helper.clone(), &name, rate, &want, before);
+                    let made =
+                        Hosting::open_again(helper.clone(), &name, rate, (&want, keyed), before);
                     made.map_err(|e| format!("cannot be opened: {e}"))
                 });
                 let Some(inner) = own.upgrade().map(Self) else {
@@ -397,11 +407,15 @@ impl Plugs {
     /// plug-in is opened again with what the session has.
     pub fn follow(&self, doc: &Session) {
         let rate = doc.sample_rate;
-        for (_, kept) in seen(&doc.tracks) {
+        for (_, kept, keyed) in keyed(&doc.tracks) {
             let own = self.own(kept, rate);
-            if own.is_some_and(|h| !h.follow(&kept.values)) {
-                self.open(&mut lock(&self.0.all), kept, rate);
+            let lost = own.is_some_and(|h| !h.follow(&kept.values));
+            let mut all = lock(&self.0.all);
+            let old = all.get(&kept.instance).filter(|e| e.is_for(kept, rate));
+            if lost || old.is_some_and(|e| e.keyed != keyed) {
+                self.open(&mut all, kept, (rate, keyed));
             }
+            drop(all);
             self.want(kept, rate);
         }
     }
@@ -529,7 +543,8 @@ impl Plugs {
                 entry.changes.clear();
                 entry.since = self.tell();
             } else {
-                self.open(&mut all, &want, rate);
+                let keyed = entry.keyed;
+                self.open(&mut all, &want, (rate, keyed));
             }
         }
         let inserts = doc.tracks.iter().flat_map(|t| &t.inserts);
@@ -617,7 +632,7 @@ impl Hosts for Plugs {
             .get(&kept.instance)
             .is_none_or(|e| !e.is_for(kept, rate))
         {
-            self.open(&mut all, kept, rate);
+            self.open(&mut all, kept, (rate, place.keyed));
         }
         let Some(entry) = all.get(&kept.instance) else {
             return label("cannot be opened");
