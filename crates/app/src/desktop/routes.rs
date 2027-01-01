@@ -1,7 +1,7 @@
 //! I/O Setup: outputs on one page, buses on the other. Everything that is done
 //! there commits as a single undo step.
 use super::*;
-use brotools_engine::{Listen, Pan, PanDepth, Send as BusSend, Track};
+use brotools_engine::{Layout, Listen, Pan, PanDepth, Send as BusSend, Track};
 
 /// Both sides where they came from.
 pub(super) fn wide(depth: PanDepth) -> Pan {
@@ -149,6 +149,18 @@ impl Studio {
     }
 }
 
+/// Two channels for a bus, or more.
+fn format(ui: &mut egui::Ui, wide: &mut Option<Layout>) {
+    egui::ComboBox::from_id_salt("bus format")
+        .width(64.)
+        .selected_text(wide.map_or("Stereo", Layout::name))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(wide, None, "Stereo");
+            for (layout, name) in Layout::ALL {
+                ui.selectable_value(wide, Some(layout), name);
+            }
+        });
+}
 impl Editor {
     fn new(draft: Session, page: Page) -> Self {
         Self {
@@ -256,6 +268,9 @@ impl Editor {
                                 );
                             }
                         });
+                    if t.routing.auxiliary {
+                        format(ui, &mut t.routing.wide);
+                    }
                     let mut own = t.pan.is_some();
                     if ui
                         .checkbox(&mut own, "Pan each side")

@@ -90,6 +90,27 @@ impl Layout {
             Self::Dome => &DOME,
         }
     }
+    /// How much of one of its pairs a pair of another layout gets. Speakers that are not
+    /// there are played by the nearest ones, 3 dB softer.
+    fn share(self, pair: usize, other: Self, to: usize) -> f32 {
+        const LESS: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        if pair == 1 || to == 1 {
+            return f32::from(u8::from(pair == to));
+        }
+        let has = |l: Self, place| l.speakers().iter().any(|s| s.place == place);
+        let (a, b) = (self.speakers()[2 * pair], other.speakers()[2 * to]);
+        let (side, rear) = ([-1., 0., 0.], [-1., -1., 0.]);
+        if has(other, a.place) {
+            let both = a.place == rear && has(self, side) && !has(other, side);
+            let gain = if both { LESS } else { 1. };
+            return if a.place == b.place { gain } else { 0. };
+        }
+        let near = match a.place {
+            place if place == side => rear,
+            [x, y, _] => [x, y, 0.],
+        };
+        if b.place == near { LESS } else { 0. }
+    }
     /// How loud each speaker plays what stands at a place.
     pub fn gains(self, at: &Position, center: f32, lfe: f32) -> Vec<f32> {
         let all = self.speakers();
@@ -151,6 +172,35 @@ impl Layout {
     }
 }
 
+/// Something with more than two channels: an output by its place in the session, or the
+/// track of a bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WideStrips {
+    Output(usize),
+    Bus(usize),
+}
+/// What leaves a wide bus in one of its ways, a strip for each pair, and the name of
+/// where it goes, or the master.
+pub(super) struct Way {
+    of: usize,
+    layout: Layout,
+    from: Vec<usize>,
+    to: Option<String>,
+}
+/// How a pair of channels plays on two.
+fn folded(pair: usize) -> (Pan, f32) {
+    let (left, right, gain) = match pair {
+        0 => (-1., Some(1.), 1.),
+        1 => (0., None, 1.),
+        _ => (-1., Some(1.), std::f32::consts::FRAC_1_SQRT_2),
+    };
+    let pan = Pan {
+        left,
+        right,
+        center: -3.01,
+    };
+    (pan, gain)
+}
 /// Where something stands: from left to right and from the back to the front, each from
 /// -1 to 1, and from the floor to the ceiling, 0 to 1.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -291,6 +341,30 @@ pub(super) fn is_part(exit: usize, output: Option<usize>) -> bool {
     (PAIRS..NOWHERE).contains(&exit) && Some(exit % PAIRS) == output
 }
 
+impl Track {
+    /// Whether it can stand somewhere among the speakers, and so be an object. A surround
+    /// bus has its channels there already.
+    pub fn has_place(&self) -> bool {
+        self.routing.wide.is_none() && !self.is_control()
+    }
+    /// For playback: this pan in place of its own, also where it rests without automation.
+    fn lay(&mut self, pan: Option<Pan>, send: Option<usize>) {
+        let (own, points, still) = match send {
+            Some(n) => {
+                let send = &mut self.routing.sends[n];
+                (&mut send.pan, &mut send.pan_points, &mut send.still)
+            }
+            None => {
+                let still = &mut self.props.automation.still;
+                (&mut self.pan, &mut self.pan_points, still)
+            }
+        };
+        (*own, *points) = (pan, Default::default());
+        if let Some(still) = still {
+            still.pan = pan;
+        }
+    }
+}
 impl Session {
     /// A strip behind the tracks, with a name that nothing else has.
     fn behind(&mut self, like: &str) -> usize {
@@ -371,8 +445,9 @@ impl Session {
         self.feed(right, layout, pairs, own, 1.);
         into
     }
-    /// The strips for an output of this layout, in place of one alone.
-    pub(super) fn widen_output(&mut self, i: usize, layout: Layout, count: usize) {
+    /// The strips for an output of this layout, in place of one alone. Returns those of
+    /// its channels, a pair in each.
+    pub(super) fn widen_output(&mut self, i: usize, layout: Layout, count: usize) -> Vec<usize> {
         let name = self.outputs[i].name.clone();
         let all = layout.speakers();
         let pairs = (0..all.len() / 2).map(|k| {
@@ -381,17 +456,124 @@ impl Session {
             n
         });
         let pairs = pairs.collect::<Vec<_>>();
+        self.gather(&name, layout, &pairs, count);
+        // All of it on two channels, by the usual coefficients and without the LFE. It is
+        // always there, and where it plays is up to the device.
+        let fold = self.behind(&name);
+        self.tracks[fold].routing.exit = Some(i);
+        self.fold(&pairs, fold);
+        pairs
+    }
+    /// Has strips of a wide bus play into this one of two channels.
+    fn fold(&mut self, pairs: &[usize], into: usize) {
+        let into = self.tracks[into].name.clone();
+        for (k, pair) in pairs.iter().enumerate() {
+            let (pan, gain) = folded(k);
+            self.tracks[*pair].routing.sends.push(Send {
+                bus: into.clone(),
+                gain,
+                pan: Some(pan),
+                ..Default::default()
+            });
+        }
+    }
+    /// The strips for the channels of a wide bus, which is the first of them. All of them
+    /// have its plug-ins, its fader and its sends. What leaves them is still to be
+    /// connected, and comes with the name of where it goes.
+    pub(super) fn widen_bus(&mut self, bus: usize, layout: Layout) -> (Vec<usize>, Vec<Way>) {
+        let count = layout.speakers().len() / 2;
+        // Nothing of it has a place beside that of its channels.
+        let track = &mut self.tracks[bus];
+        track.balance = 0.;
+        track.lay(None, None);
+        (0..track.routing.sends.len()).for_each(|n| track.lay(None, Some(n)));
+        let name = track.name.clone();
+        let noted = track.routing.noted;
+        let more = (1..count).map(|k| {
+            let n = self.behind(&name);
+            let mut own = Track {
+                name: std::mem::take(&mut self.tracks[n].name),
+                ..self.tracks[bus].clone()
+            };
+            own.props.mark = Default::default();
+            (own.routing.led_by, own.routing.wide) = (Some(bus), None);
+            own.routing.stand_in = false;
+            let (pan, gain) = folded(k);
+            own.routing.fold = pan.spread().map(|side| side.map(|x| x * gain));
+            self.tracks[n] = own;
+            n
+        });
+        let more = more.collect::<Vec<_>>();
+        let pairs = std::iter::once(bus).chain(more).collect::<Vec<_>>();
+        for (k, pair) in pairs.iter().enumerate() {
+            self.tracks[*pair].routing.noted = noted.map(|n| n + (k + 1) * PAIRS);
+        }
+        let routing = &self.tracks[bus].routing;
+        let sends = routing.sends.iter().map(|s| Some(s.bus.clone()));
+        let all = std::iter::once(routing.output.clone()).chain(sends);
+        let all = all.collect::<Vec<_>>();
+        let mut ways = Vec::new();
+        for (place, to) in all.into_iter().enumerate() {
+            let mut from = Vec::new();
+            for pair in &pairs {
+                let hub = self.behind(&name);
+                self.tracks[hub].routing.exit = Some(NOWHERE);
+                let hub_name = self.tracks[hub].name.clone();
+                let routing = &mut self.tracks[*pair].routing;
+                match place.checked_sub(1) {
+                    None => routing.output = Some(hub_name),
+                    Some(n) => routing.sends[n].bus = hub_name,
+                }
+                from.push(hub);
+            }
+            ways.push(Way {
+                of: bus,
+                layout,
+                from,
+                to,
+            });
+        }
+        (pairs, ways)
+    }
+    /// Brings what leaves a wide bus to where it goes, which is one of these wide ones or
+    /// has two channels.
+    pub(super) fn connect(&mut self, way: Way, wide: &BTreeMap<String, (Layout, Vec<usize>)>) {
+        let into = way.to.as_ref().and_then(|to| wide.get(to));
+        let Some((layout, pairs)) = into else {
+            let fold = self.behind(&self.tracks[way.of].name.clone());
+            let routing = &mut self.tracks[fold].routing;
+            (routing.output, routing.folds) = (way.to, Some(way.of));
+            return self.fold(&way.from, fold);
+        };
+        for (a, from) in way.from.iter().enumerate() {
+            for (b, to) in pairs.iter().enumerate() {
+                let gain = way.layout.share(a, *layout, b);
+                // All channels of a bus have to arrive at the same time, also those that
+                // get nothing.
+                if gain > 0. || a == 0 {
+                    let bus = self.tracks[*to].name.clone();
+                    self.tracks[*from].routing.sends.push(Send {
+                        bus,
+                        gain,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+    /// Places the tracks that play or send into a wide bus or output among its channels.
+    pub(super) fn gather(&mut self, name: &str, layout: Layout, pairs: &[usize], count: usize) {
         let plain = Surround::default();
         let (mut front, mut sink) = (None, None);
         for t in 0..count {
             let track = &self.tracks[t];
             let sends = track.routing.sends.iter().any(|s| s.bus == name);
-            let plays = track.routing.output.as_ref() == Some(&name);
+            let plays = track.routing.output.as_deref() == Some(name);
             let (own, mono) = (track.props.surround.clone(), is_mono(track));
             if let Some(own) = own.filter(|_| plays) {
-                let into = self.stand(layout, &pairs, &own, mono);
+                let into = self.stand(layout, pairs, &own, mono);
                 let sink = *sink.get_or_insert_with(|| {
-                    let n = self.behind(&name);
+                    let n = self.behind(name);
                     self.tracks[n].routing.exit = Some(NOWHERE);
                     n
                 });
@@ -400,51 +582,47 @@ impl Session {
                 self.tracks[t].routing.sends.push(send);
             } else if plays || sends {
                 // What has no place plays on the front pair.
-                let into = *front.get_or_insert_with(|| self.stand(layout, &pairs, &plain, false));
+                let into = *front.get_or_insert_with(|| self.stand(layout, pairs, &plain, false));
                 if plays {
                     self.tracks[t].routing.output = Some(self.tracks[into].name.clone());
                 }
             }
-            if sends {
-                let into = *front.get_or_insert_with(|| self.stand(layout, &pairs, &plain, false));
+            for n in 0..self.tracks[t].routing.sends.len() {
+                let send = &self.tracks[t].routing.sends[n];
+                if send.bus != name {
+                    continue;
+                }
+                let own = send.surround.clone();
+                let into = match &own {
+                    Some(own) => self.stand(layout, pairs, own, mono),
+                    None => *front.get_or_insert_with(|| self.stand(layout, pairs, &plain, false)),
+                };
                 let to = self.tracks[into].name.clone();
-                let sends = self.tracks[t].routing.sends.iter_mut();
-                sends
-                    .filter(|s| s.bus == name)
-                    .for_each(|s| s.bus.clone_from(&to));
+                let sides = whole(&self.tracks[t], String::new()).pan;
+                self.tracks[t].routing.sends[n].bus = to;
+                if own.is_some() {
+                    self.tracks[t].lay(sides, Some(n));
+                }
             }
         }
-        // All of it on two channels, by the usual coefficients and without the LFE. It is
-        // always there, and where it plays is up to the device.
-        let fold = self.behind(&name);
-        self.tracks[fold].routing.exit = Some(i);
-        let fold = self.tracks[fold].name.clone();
-        for (k, pair) in pairs.iter().enumerate() {
-            let (left, right, gain) = match k {
-                0 => (-1., Some(1.), 1.),
-                1 => (0., None, 1.),
-                _ => (-1., Some(1.), std::f32::consts::FRAC_1_SQRT_2),
-            };
-            self.tracks[*pair].routing.sends.push(Send {
-                bus: fold.clone(),
-                gain,
-                pan: Some(Pan {
-                    left,
-                    right,
-                    center: -3.01,
-                }),
-                ..Default::default()
-            });
-        }
     }
-    /// The strips that carry the channels of each wide output while it plays, a pair in
-    /// each, by the places of the outputs.
-    pub fn channel_strips(&self) -> Result<BTreeMap<usize, Vec<usize>>> {
+    /// The strips that carry the channels of each wide output or bus while it plays, a
+    /// pair in each.
+    pub fn channel_strips(&self) -> Result<BTreeMap<WideStrips, Vec<usize>>> {
         let heard = self.heard()?;
         let mut out = BTreeMap::<_, Vec<_>>::new();
         for (n, t) in heard.tracks.iter().enumerate() {
+            if let Some(bus) = t.routing.led_by {
+                let all = out.entry(WideStrips::Bus(bus)).or_default();
+                if all.is_empty() {
+                    all.push(bus);
+                }
+                all.push(n);
+            }
             if let Some(exit) = t.routing.exit.filter(|e| (PAIRS..NOWHERE).contains(e)) {
-                out.entry(exit % PAIRS).or_default().push(n);
+                out.entry(WideStrips::Output(exit % PAIRS))
+                    .or_default()
+                    .push(n);
             }
         }
         Ok(out)

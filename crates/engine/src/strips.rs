@@ -346,6 +346,20 @@ impl Strips {
             let (own, its) = hand(i);
             i < count && own.is_some() == its.is_some() && shapes[i].alike(&was[i])
         });
+        // All channels of a wide bus go on together, or none.
+        let lead = |i: usize| self.player.mixer.lead(i);
+        for first in (0..count).filter(|i| (i + 1..count).any(|n| lead(n) == *i)) {
+            let group = (first + 1..count).filter(|n| lead(*n) == first);
+            let same = group.clone().all(|n| {
+                old.mixer.lead(n) == first
+                    && shapes[n].alike(&was[n])
+                    && self.names[n] == old.names[n]
+            });
+            match same && kept.contains(&first) {
+                true => kept.extend(group),
+                false => kept.retain(|n| lead(*n) != first),
+            }
+        }
         if kept.is_empty() {
             return kept;
         }
@@ -361,7 +375,12 @@ impl Strips {
                 _ => None,
             },
         };
-        let steps = kept.iter().map(step).collect::<Vec<_>>();
+        let mut steps = kept.iter().map(step).collect::<Vec<_>>();
+        let cut = steps.iter().filter(|s| s.lines.is_none());
+        let cut = cut.map(|s| lead(s.strip)).collect::<BTreeSet<_>>();
+        for step in steps.iter_mut().filter(|s| cut.contains(&lead(s.strip))) {
+            step.lines = None;
+        }
         let mut stays = vec![false; count];
         for step in steps.iter().filter(|s| s.lines.is_some()) {
             stays[step.strip] = true;
@@ -607,6 +626,7 @@ impl Strips {
                 t.retarget(level, glide);
             }
         }
+        graph.align(trims);
         let rests = match self.rolls {
             Some(_) => None,
             None => Some(

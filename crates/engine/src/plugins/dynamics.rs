@@ -1,5 +1,5 @@
 use super::{
-    Frame, Process, TILE,
+    Frame, Process, Rest, TILE,
     eq::{Seven, Trim},
     filter::{Cut, Line, Section, Shape, db, gain, narrow, pole, settle},
 };
@@ -15,6 +15,8 @@ pub(super) struct Key {
     cuts: [[Cut; 2]; 2],
     on: [bool; 2],
     pub listen: bool,
+    /// The same filters for other pairs of channels that count as well.
+    more: Vec<[Cut; 2]>,
 }
 impl Key {
     pub fn new(rate: f64) -> Self {
@@ -23,12 +25,13 @@ impl Key {
             cuts: Default::default(),
             on: [false; 2],
             listen: false,
+            more: vec![],
         }
     }
     // high pass Hz (20 is off), low pass Hz (20000 is off), listen
     pub fn set(&mut self, p: &[f32]) {
         self.on = [p[0] > 20., p[1] < 20_000.];
-        for [high, low] in &mut self.cuts {
+        for [high, low] in self.cuts.iter_mut().chain(&mut self.more) {
             high.design(true, p[0].into(), 2, self.rate);
             low.design(false, p[1].into(), 2, self.rate);
         }
@@ -37,18 +40,35 @@ impl Key {
     /// What the detector gets, and what there is to listen to. That is the
     /// same unless `own` says otherwise.
     pub fn run(&mut self, f: Frame, own: Option<Frame>) -> [Frame; 2] {
-        let side = self.filter(0, f);
-        [side, own.map_or(side, |own| self.filter(1, own))]
+        let side = Self::filter(&mut self.cuts[0], self.on, f);
+        let own = own.map(|own| Self::filter(&mut self.cuts[1], self.on, own));
+        [side, own.unwrap_or(side)]
     }
-    fn filter(&mut self, of: usize, f: Frame) -> Frame {
-        let [high, low] = &mut self.cuts[of];
+    pub fn link(&mut self, others: usize) -> bool {
+        // They are set like the others when it starts.
+        self.more = vec![self.cuts[0]; others];
+        true
+    }
+    /// The level of a sample, or of the loudest one beside it, which is turned up by
+    /// this much first.
+    pub fn level(&mut self, side: Frame, beside: Option<Rest<'_>>, i: usize, turn: f64) -> f64 {
+        let Some(beside) = beside else {
+            return peak(side);
+        };
+        let others = self.more.iter_mut().zip(beside.at(i));
+        others.fold(peak(side), |most, (cuts, x)| {
+            let x = x.map(|x| narrow(f64::from(x) * turn));
+            most.max(peak(Self::filter(cuts, self.on, x)))
+        })
+    }
+    fn filter([high, low]: &mut [Cut; 2], on: [bool; 2], f: Frame) -> Frame {
         let mut out = f;
         for (ch, x) in out.iter_mut().enumerate() {
             let mut y = f64::from(*x);
-            if self.on[0] {
+            if on[0] {
                 y = high.run(ch, y);
             }
-            if self.on[1] {
+            if on[1] {
                 y = low.run(ch, y);
             }
             *x = narrow(y);
@@ -56,7 +76,8 @@ impl Key {
         out
     }
     pub fn reset(&mut self) {
-        self.cuts.iter_mut().flatten().for_each(Cut::reset);
+        let all = self.cuts.iter_mut().chain(&mut self.more);
+        all.flatten().for_each(Cut::reset);
     }
     /// Seconds the filters ring on while they are what plays.
     pub fn tail(&self) -> f64 {
@@ -94,6 +115,8 @@ pub struct Compressor {
     release: f64,
     makeup: f64,
     depth: f64,
+    /// What its input was turned up by ahead of it.
+    pub(super) trim: f64,
     key: Key,
     peak: f64,
     held: f64,
@@ -109,6 +132,7 @@ impl Compressor {
             release: 0.,
             makeup: 1.,
             depth: 100.,
+            trim: 1.,
             key: Key::new(rate),
             peak: 0.,
             held: 0.,
@@ -122,11 +146,13 @@ impl Compressor {
         audio: &mut [Frame],
         key: Option<&[Frame]>,
         own: Option<&[Frame]>,
+        beside: Option<Rest<'_>>,
         mut log: impl FnMut(usize, f64),
     ) {
         for (i, f) in audio.iter_mut().enumerate() {
             let [side, heard] = (self.key).run(key.map_or(*f, |k| k[i]), own.map(|o| o[i]));
-            let want = over(db(peak(side)), self.threshold, self.slope, self.knee).max(-self.depth);
+            let level = self.key.level(side, beside, i, self.trim);
+            let want = over(db(level), self.threshold, self.slope, self.knee).max(-self.depth);
             // Release first, then attack. Between the peaks of a low note the
             // detector keeps riding the peaks instead of averaging the cycle.
             self.peak = rest(want.min(want + (self.peak - want) * self.release));
@@ -164,7 +190,15 @@ impl Process for Compressor {
         own: Option<&[Frame]>,
     ) -> f32 {
         let mut most = 0f64;
-        self.each(audio, key, own, |_, r| most = most.min(r));
+        self.each(audio, key, own, None, |_, r| most = most.min(r));
+        most as f32
+    }
+    fn link(&mut self, others: usize) -> bool {
+        self.key.link(others)
+    }
+    fn run_linked(&mut self, audio: &mut [Frame], beside: Rest<'_>) -> f32 {
+        let mut most = 0f64;
+        self.each(audio, None, None, Some(beside), |_, r| most = most.min(r));
         most as f32
     }
     fn reset(&mut self) {
@@ -231,13 +265,14 @@ impl Gate {
         audio: &mut [Frame],
         key: Option<&[Frame]>,
         own: Option<&[Frame]>,
+        beside: Option<Rest<'_>>,
         mut log: impl FnMut(usize, f64),
     ) {
         for (i, f) in audio.iter_mut().enumerate() {
             let [side, heard] = (self.key).run(key.map_or(*f, |k| k[i]), own.map(|o| o[i]));
             // Mirror the level around the threshold to reuse the knee.
             let want = over(
-                2. * self.threshold - db(peak(side)),
+                2. * self.threshold - db(self.key.level(side, beside, i, 1.)),
                 self.threshold,
                 self.slope,
                 self.knee,
@@ -297,7 +332,15 @@ impl Process for Gate {
         own: Option<&[Frame]>,
     ) -> f32 {
         let mut most = 0f64;
-        self.each(audio, key, own, |_, r| most = most.min(r));
+        self.each(audio, key, own, None, |_, r| most = most.min(r));
+        most as f32
+    }
+    fn link(&mut self, others: usize) -> bool {
+        self.key.link(others)
+    }
+    fn run_linked(&mut self, audio: &mut [Frame], beside: Rest<'_>) -> f32 {
+        let mut most = 0f64;
+        self.each(audio, None, None, Some(beside), |_, r| most = most.min(r));
         most as f32
     }
     fn reset(&mut self) {
@@ -478,10 +521,10 @@ impl Process for Strip {
         // The stages can act at different moments, so add them frame by frame.
         let mut both = [0f64; TILE];
         if self.on[1] {
-            self.gate.each(audio, key, own, |i, r| both[i] += r);
+            self.gate.each(audio, key, own, None, |i, r| both[i] += r);
         }
         if self.on[2] {
-            self.comp.each(audio, key, own, |i, r| both[i] += r);
+            self.comp.each(audio, key, own, None, |i, r| both[i] += r);
         }
         let most = both.iter().copied().fold(0., f64::min) as f32;
         if !self.eq_first && self.on[0] {

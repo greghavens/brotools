@@ -168,3 +168,118 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     ));
     Ok(())
 }
+#[test]
+fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Song.brotools");
+    let files = ["Near", "Far"].map(|n| dir.path().join(format!("{n}.wav")));
+    tone(&files[0], 440.)?;
+    tone(&files[1], 1_000.)?;
+    let mut doc = Session::stems(&path, &files)?;
+    let place = |x, y, lfe| {
+        let at = Position { x, y, z: 0. };
+        Some(Box::new(Surround {
+            at,
+            lfe,
+            ..Default::default()
+        }))
+    };
+    for t in &mut doc.tracks {
+        t.pan = Some(Pan {
+            left: 0.,
+            right: None,
+            center: -3.,
+        });
+    }
+    // One plays into the bus from behind on the left, the other is sent to the center.
+    doc.tracks[0].routing.output = Some("Bed".into());
+    doc.tracks[0].props.surround = place(-1., -1., 0.5);
+    doc.tracks[1].routing.sends = vec![Send {
+        bus: "Bed".into(),
+        gain: 1.,
+        surround: place(0., 1., 0.),
+        ..Default::default()
+    }];
+    doc.tracks[1].routing.output = Some("Quiet".into());
+    let mut bed = Track::auxiliary("Bed".into());
+    bed.routing.wide = Some(Layout::Seven);
+    bed.routing.output = Some("Room".into());
+    bed.gain = 0.5;
+    doc.tracks.push(bed);
+    let mut quiet = Track::auxiliary("Quiet".into());
+    quiet.mute = true;
+    doc.tracks.push(quiet);
+    doc.outputs = vec![HardwareOutput {
+        name: "Room".into(),
+        stereo: true,
+        wide: Some(Layout::Five),
+        ..Default::default()
+    }];
+    let mut pool = MediaPool::default();
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let mut made = 0;
+    // All channels of each file, as loud as they are once it is under way.
+    let mut bounce = |doc: &Session, source, stems| -> Result<Vec<Vec<f32>>> {
+        made += 1;
+        let options = Mixdown {
+            sources: vec![source],
+            range: Some(0..48_000),
+            name: format!("Mix {made}"),
+            folder: dir.path().join("out"),
+            format: Format::Interleaved,
+            depth: Depth::Float,
+            stems,
+        };
+        let files = doc.bounce_mix(&path, &mut pool, &options, &reserved, &watch)?;
+        let levels = |file: &NewFile| {
+            let mut wav = hound::WavReader::open(&**file)?;
+            let wide = usize::from(wav.spec().channels);
+            let all = wav
+                .samples::<f32>()
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let side = |n| all.iter().skip(n).step_by(wide).copied().collect();
+            let all = (0..wide).map(side).collect::<Vec<_>>();
+            Ok((0..wide).map(|n| loud(&all, n, 24_000..47_000)).collect())
+        };
+        files.iter().map(levels).collect()
+    };
+    let near = |own: &[f32], wanted: &[f32]| {
+        let same = own.iter().zip(wanted).all(|(a, b)| (a - b).abs() < 0.01);
+        assert!(own.len() == wanted.len() && same, "{own:?} {wanted:?}");
+    };
+    // What arrives at the bus, in the order of a file: L R C LFE Lsr Rsr Lss Rss.
+    let behind = [0., 0., 0., 0.5, 1., 0., 0., 0.];
+    let center = [0., 0., 1., 0., 0., 0., 0., 0.];
+    let whole = [0., 0., 1., 0.5, 1., 0., 0., 0.];
+    near(&bounce(&doc, MixSource::Bus(2), false)?[0], &whole);
+    let stems = bounce(&doc, MixSource::Bus(2), true)?;
+    near(&stems[0], &behind);
+    near(&stems[1], &center);
+    // Its fader turns all of them down on the way to an output with fewer speakers, whose
+    // two at the back get both pairs.
+    let less = std::f32::consts::FRAC_1_SQRT_2;
+    let out = [0., 0., 0.5, 0.25, 0.5 * less, 0.];
+    near(&bounce(&doc, MixSource::Output(0), false)?[0], &out);
+    // One detector: what is loud behind turns the center down as well.
+    let mut comp = plugins::Insert::new("comp");
+    let set = [("threshold", -30.), ("ratio", 20.), ("knee", 0.)];
+    comp.params = set.map(|(id, x)| (id.to_owned(), x)).into();
+    doc.tracks[2].inserts = vec![comp];
+    doc.tracks[1].routing.sends[0].gain = 0.1;
+    let all = bounce(&doc, MixSource::Output(0), false)?.remove(0);
+    assert!(all[4] < 0.15 && (all[2] / all[4] - 0.1 / less).abs() < 0.01);
+    // Without an output of its own it is folded down into the master.
+    doc.tracks[2].inserts.clear();
+    doc.tracks[2].routing.output = None;
+    near(
+        &bounce(&doc, MixSource::Master, false)?[0],
+        &[0.5 * (less * less + 0.005).sqrt(), 0.05 * less],
+    );
+    doc.tracks[2].mute = true;
+    near(&bounce(&doc, MixSource::Master, false)?[0], &[0., 0.]);
+    // What mixes channels is refused by its name.
+    doc.tracks[2].inserts = vec![plugins::Insert::new("verb")];
+    let told = doc.prepare(&path).err().ok_or("it was let in")?;
+    assert!(told.to_string().contains("cannot play on a surround bus"));
+    Ok(())
+}

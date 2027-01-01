@@ -3,7 +3,7 @@
 use super::session_setup::{bits, container};
 use super::*;
 use brotools_engine::midi::MidiTrack;
-use brotools_engine::{Container, Depth, PanDepth};
+use brotools_engine::{Container, Depth, Layout, PanDepth};
 use brotools_engine::{Folder, Pan, Track, Vca};
 use egui::Key;
 use std::collections::BTreeSet;
@@ -91,6 +91,8 @@ pub(super) fn kind_word(track: &Track) -> &'static str {
 pub(super) struct Row {
     count: usize,
     stereo: bool,
+    /// More channels than that, for a bus.
+    wide: Option<Layout>,
     kind: Kind,
     /// The usual name of its kind until something is typed.
     name: Option<String>,
@@ -100,6 +102,7 @@ impl Default for Row {
         Self {
             count: 1,
             stereo: false,
+            wide: None,
             kind: Kind::Audio,
             name: None,
         }
@@ -109,6 +112,7 @@ impl Row {
     fn make(&self, name: String, ppq: u16, depth: PanDepth) -> Track {
         let mut track = Track::auxiliary(name);
         track.routing.auxiliary = matches!(self.kind, Kind::Aux | Kind::Routing);
+        track.routing.wide = self.wide.filter(|_| track.routing.auxiliary);
         match self.kind {
             Kind::Vca => track.props.vca = Some(Vca::default()),
             // The number is given when it joins the session.
@@ -726,15 +730,27 @@ fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
                 ui.label("Create");
                 ui.add(egui::DragValue::new(&mut row.count).range(1..=128));
                 ui.label("new");
-                let shown = if row.stereo { "Stereo" } else { "Mono" };
+                let bus = matches!(row.kind, Kind::Aux | Kind::Routing);
+                row.wide.take_if(|_| !bus);
+                let shown = match row.wide {
+                    Some(wide) => wide.name(),
+                    None if row.stereo => "Stereo",
+                    None => "Mono",
+                };
                 let sounds = !matches!(row.kind, Kind::Vca | Kind::Folder);
                 ui.add_enabled_ui(sounds, |ui| {
                     egui::ComboBox::from_id_salt("format")
                         .width(80.)
                         .selected_text(if sounds { shown } else { "" })
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut row.stereo, false, "Mono");
-                            ui.selectable_value(&mut row.stereo, true, "Stereo");
+                            let now = (row.stereo, row.wide);
+                            let mut next = now;
+                            ui.selectable_value(&mut next, (false, None), "Mono");
+                            ui.selectable_value(&mut next, (true, None), "Stereo");
+                            for (wide, name) in Layout::ALL.into_iter().filter(|_| bus) {
+                                ui.selectable_value(&mut next, (true, Some(wide)), name);
+                            }
+                            (row.stereo, row.wide) = next;
                         });
                 });
                 egui::ComboBox::from_id_salt("type")
@@ -856,6 +872,7 @@ mod tests {
         let named = |kind, count, name: &str| Row {
             count,
             stereo: true,
+            wide: None,
             kind,
             name: Some(name.into()),
         };
