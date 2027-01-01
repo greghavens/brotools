@@ -643,6 +643,11 @@ struct Renderer {
     /// A running insert edit can hand over while both timelines advance.
     edit: bool,
     blend: Option<monitor::Blend>,
+    /// While the old player leads the transport, the replacement may run
+    /// muted until the first aligned sample emerges from its delay lines.
+    priming: bool,
+    warm: Option<usize>,
+    forwarded: Option<[u64; 2]>,
     drain_until: Option<cpal::StreamInstant>,
     transition: monitor::Transition,
     beside: monitor::Beside,
@@ -699,6 +704,9 @@ impl Renderer {
             follows: None,
             edit: false,
             blend: None,
+            priming: false,
+            warm: None,
+            forwarded: None,
             drain_until: None,
             transition: monitor::Transition::default(),
             beside,
@@ -731,22 +739,89 @@ impl Renderer {
         let clicks = self.clicks.iter_mut().map(|c| &mut c.player);
         std::iter::once(&mut self.player).chain(clicks)
     }
+    /// The next input sample at the same audible time, counting complete
+    /// turns before mapping back into the loop. Do not synthesize pre-roll
+    /// from audio before the current play or seek.
+    fn aligned(&self, old: &Self) -> Option<Moment> {
+        let mut point = old.now();
+        let shift = self.player.latency() as i128 - old.player.latency() as i128;
+        let mut at = i128::from(point.at) + shift;
+        if let Some(range) = old.player.repeats() {
+            let width = i128::from(range.end - range.start);
+            at = at.checked_add(width.checked_mul(point.turns.into())?)?;
+            if at < i128::from(point.began) {
+                return None;
+            }
+            point.turns = 0;
+            if at >= i128::from(range.end) {
+                let inside = at - i128::from(range.start);
+                point.turns = u64::try_from(inside / width).ok()?;
+                at = i128::from(range.start) + inside % width;
+            }
+        } else if at < i128::from(point.began) || at >= i128::from(self.player.end()) {
+            return None;
+        }
+        point.at = u64::try_from(at).ok()?;
+        Some(point)
+    }
+    /// Begin once, then render only as much as the active player does. A
+    /// seek invalidates the saved position, a pause preserves the count.
+    fn prime(&mut self, old: &Self) -> bool {
+        if !old.playing
+            || old.retiring
+            || old.wait != 0
+            || !old.transition.finished()
+            || !self.player.ready()
+            || old.player.finished()
+        {
+            return false;
+        }
+        if self.warm.is_none() {
+            let Some(point) = self.aligned(old) else {
+                return false;
+            };
+            self.player.go_on(point.at);
+            self.player.play();
+            self.began = (point.began, self.player.turns().wrapping_sub(point.turns));
+            self.warm = Some(self.player.latency());
+        }
+        true
+    }
+    fn warm_up(&mut self, spare: &mut [[f32; 2]], live: &[&brotools_engine::Feed]) {
+        let Some(left) = &mut self.warm else { return };
+        let _ = self.player.render_keys(spare.len());
+        self.player.render_with(spare, live);
+        *left = left.saturating_sub(spare.len());
+    }
+    fn enter(&mut self, old: &Self) {
+        self.priming = false;
+        self.ctrl.run.store(old.ctrl.run.load(Relaxed), Relaxed);
+        let at = self.now();
+        self.ctrl.inherited.store(at.turns, Relaxed);
+        self.player.tell_again();
+        self.ctrl.publish(at, self.applied.take(), |_| ());
+        self.ctrl.begun.store(true, Release);
+        self.ctrl.waits.store(0, Relaxed);
+    }
     /// Goes on with the count-off of the last one, or with what rings of it.
     fn take_over(&mut self, old: &mut Self) {
         let goes_on = |last: &Arc<Control>| Arc::ptr_eq(last, &old.ctrl);
         if self.follows.as_ref().is_some_and(goes_on) {
             std::mem::swap(&mut self.clicks, &mut old.clicks);
+            let warmed = self.warm.take() == Some(0);
+            let aligned = warmed
+                || (old.player.latency() == 0
+                    && self.player.latency() == 0
+                    && self.player.position() == old.player.position()
+                    && self.ctrl.pending_seek() == Ok(None)
+                    && self.ctrl.command.load(Relaxed) == 0);
             if self.edit
+                && aligned
                 && old.playing
                 && !old.retiring
                 && old.wait == 0
                 && old.clock.is_none()
                 && old.transition.finished()
-                && old.player.latency() == 0
-                && self.player.latency() == 0
-                && self.player.position() == old.player.position()
-                && self.ctrl.pending_seek() == Ok(None)
-                && self.ctrl.command.load(Relaxed) == 0
                 && !self.ctrl.halt.load(Relaxed)
             {
                 let [into, out] = monitor::Blend::pair(self.player.sample_rate());
@@ -834,6 +909,8 @@ impl Renderer {
             [STOP, 0]
         } else if self.retiring || rt.done.load(Relaxed) {
             [0; 2]
+        } else if let Some(commands) = self.forwarded.take() {
+            commands
         } else {
             let (command, seek) = rt.collect_if(|_| (), settled);
             self.applied = seek.map(|s| s.0);
