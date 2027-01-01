@@ -20,6 +20,7 @@ mod configurations;
 mod count;
 mod curves;
 mod cycle;
+mod dashboard;
 mod delay_view;
 mod detective;
 mod devices;
@@ -316,6 +317,7 @@ type Prepared = (
 );
 #[derive(Default)]
 struct Studio {
+    dashboard: dashboard::Dashboard,
     last_width: Option<(bool, Option<brotools_engine::Layout>)>,
     scan: Option<preflight::Scan>,
     preflight: Option<brotools_engine::WavBatch>,
@@ -1799,6 +1801,7 @@ impl Studio {
                     .filter(|_| !snapshot)
                     .filter(|r| self.doc.as_ref() != Some(r));
                 if !snapshot {
+                    self.remember_project(&p);
                     self.recovery.clean();
                 }
                 self.status = if snapshot {
@@ -3032,33 +3035,7 @@ impl Studio {
         // Where a clip goes that is clicked with Start.
         let goal = self.time_range();
         let Some(doc) = &mut self.doc else {
-            ui.add_space(ui.available_height() * 0.3);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new("Bros before Pros")
-                        .size(18.)
-                        .italics()
-                        .color(ACCENT),
-                );
-                ui.label(RichText::new("Start a session").size(32.).strong());
-                ui.label(
-                    RichText::new(
-                        "Drop WAV or MIDI files here, or open a Bro Tools or PTX session.",
-                    )
-                    .size(16.)
-                    .color(DIM),
-                );
-                ui.add_space(12.);
-                if ui
-                    .button(RichText::new("Import WAV files").size(17.))
-                    .clicked()
-                {
-                    self.import(false);
-                }
-                if ui.button("Open session").clicked() {
-                    self.open();
-                }
-            });
+            self.dashboard_page(ui);
             return;
         };
         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
@@ -4986,6 +4963,7 @@ impl Studio {
             return Err("save a native session with .brotools or .json".into());
         }
         next.save_new_cached(&path, &mut self.pool)?;
+        self.remember_project(&path);
         self.clipboard = None;
         self.path = path;
         self.doc = Some(next);
@@ -5375,6 +5353,9 @@ impl eframe::App for Studio {
             self.times_window(ctx);
             self.midi_ops_window(ctx);
             self.properties_window(ctx);
+            if self.doc.is_some() {
+                self.dashboard_window(ctx);
+            }
             if !self.strip_window(ctx) && !self.dock_focused() {
                 self.shortcuts(ctx);
             }
