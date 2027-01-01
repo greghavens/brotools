@@ -71,7 +71,7 @@ pub use outputs::{HardwareOutput, MOST_OUTPUTS};
 mod groove;
 mod pan;
 mod places;
-pub use places::{Configuration, Enabled, General, MOST_CONFIGURATIONS, Zoom};
+pub use places::{Configuration, Enabled, General, HEIGHTS, MOST_CONFIGURATIONS, Zoom};
 mod printing;
 pub use printing::{Device, Pace, Printing};
 mod performance;
@@ -248,6 +248,7 @@ impl Location {
                 || loc.name.trim().is_empty()
                 || loc.end.is_some_and(|end| end <= loc.start)
                 || !loc.general.valid()
+                || loc.general.timeless && (loc.start, loc.end) != (0, None)
             {
                 return Err(format!("invalid or duplicate memory location {}", loc.number).into());
             }
@@ -547,6 +548,10 @@ impl Session {
         end: u64,
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
+        let long = |l: &&Location| !l.general.fits(self.sample_rate);
+        if let Some(l) = self.locations.iter().find(long) {
+            return Err(format!("memory location {} has too long a roll", l.number).into());
+        }
         self.check_number()?;
         self.timecode.validate()?;
         self.check_strips()?;
