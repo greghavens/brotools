@@ -968,10 +968,21 @@ pub(super) struct Riding {
     pub loops: Vec<(Arc<Control>, Option<Range<u64>>)>,
     /// Whose controls are being moved.
     pub hand: Hand,
+    /// Set only while dispatching a mouse gesture begun with Start.
+    pub isolated: bool,
     /// How controls are let go, and what happens to what they wrote.
     pub usual: usual::Usual,
 }
 impl Riding {
+    fn participants(&self, doc: &Session, i: usize, what: What) -> BTreeSet<usize> {
+        if !self.isolated {
+            doc.followers(i, what.attribute())
+        } else if what.side().is_some() {
+            [i].into()
+        } else {
+            doc.sides(i)
+        }
+    }
     /// The frames in which a control returns to its earlier automation.
     fn back(&self, doc: &Session) -> u64 {
         u64::from(doc.sample_rate) * u64::from(self.usual.auto_match) / 1_000
@@ -1566,7 +1577,7 @@ impl Studio {
             _ => None,
         };
         let mut began = false;
-        for n in doc.followers(i, what.attribute()) {
+        for n in self.riding.participants(doc, i, what) {
             let Some(what) = what.led(&doc.tracks[i], &doc.tracks[n]) else {
                 continue;
             };
@@ -1668,7 +1679,8 @@ impl Studio {
         let before = doc.clone();
         let mut moved = doc.clone();
         // Each with its own control, as a plug-in can be in another slot there.
-        let group = doc.followers(i, what.attribute()).into_iter();
+        moved.grouping.suspended |= self.riding.isolated;
+        let group = self.riding.participants(doc, i, what).into_iter();
         let group = group.filter_map(|n| {
             let track = &doc.tracks[n];
             let own = what.led(&doc.tracks[i], track)?;
