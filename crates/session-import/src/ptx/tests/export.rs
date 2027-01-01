@@ -80,12 +80,21 @@ fn a_session_becomes_a_new_ptx_session() {
     annotated.grouping.project_notes = "Keep this in the native session".into();
     annotated.grouping.film.offset = -16;
     annotated.tracks[2].props.automation.suspended.volume = true;
+    annotated.tracks[2].set_trim_points(
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 0.75,
+            step: true,
+        }]
+        .into(),
+    );
     let staged = as_built(|| export(&annotated, (&project, &MediaPool::default()), &to)).unwrap();
     assert_eq!(
         staged.missing,
         vec![(
             "Session".into(),
             vec![
+                "Separate Trim automation on Quiet (coalesced)".into(),
                 "Suspended automation lanes on Quiet".into(),
                 "Project Notes".into(),
                 "Feet+Frames rate and offset".into()
@@ -95,6 +104,7 @@ fn a_session_becomes_a_new_ptx_session() {
     drop(staged);
     assert_eq!(annotated.grouping.film.offset, -16);
     assert!(annotated.tracks[2].suspended().volume);
+    assert!(annotated.tracks[2].has_trim());
     assert!(!to.exists());
     assert_eq!(
         &*annotated.grouping.project_notes,
