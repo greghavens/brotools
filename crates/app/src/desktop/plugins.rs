@@ -583,10 +583,7 @@ impl Studio {
             && !self.paused
             && !self.aside
             && self.tape.live.is_none()
-            && self
-                .playback
-                .as_ref()
-                .is_some_and(|p| p.latency == 0 && p.clock().is_none())
+            && self.playback.as_ref().is_some_and(|p| p.clock().is_none())
             && self.doc.as_ref().is_some_and(Self::native_chain);
         self.editing.carry = self.rack.editing_chain || matches!(change, Change::Steps(..));
         let before = self.reshape(track, change);
