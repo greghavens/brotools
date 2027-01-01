@@ -128,6 +128,36 @@ fn selected_clips_export_without_touching_existing_files() -> Result<()> {
     assert_eq!(std::fs::read(keep)?, b"other audio");
     Ok(())
 }
+#[test]
+fn listed_time_stamps_follow_source_trims_and_spot_without_changing_media() -> Result<()> {
+    let mut w = listed()?;
+    let before = doc(&w).clone();
+    let row = before.loose[0].row();
+    let rate = before.sample_rate;
+    let at = before.timecode.stamp(7200, rate).unwrap();
+    w.studio
+        .arrange("Time stamp", |doc| doc.stamp_listed(&row, Some(at)))?;
+    let saved: Session = serde_json::from_slice(&serde_json::to_vec(doc(&w))?)?;
+    assert_eq!(saved.loose[0].user_stamp(rate), Some(at));
+    let mut trimmed = saved.loose[0].clone();
+    trimmed.offset += 1;
+    assert_eq!(trimmed.user_stamp(rate), Some(at + 1));
+    let mut wrap = saved.clone();
+    let day = u64::from(rate) * 86400;
+    assert!(wrap.stamp_listed(&row, Some(day)).is_err());
+    assert_eq!(wrap, saved);
+    wrap.stamp_listed(&row, Some(day - 1))?;
+    wrap.loose[0].offset += 1;
+    assert_eq!(wrap.loose[0].user_stamp(rate), Some(0));
+    w.studio.sync_list();
+    w.studio.paste_target = Some(0);
+    w.studio.time_listed(&[row].into(), Do::SpotStamp(true))?;
+    assert_eq!(doc(&w).tracks[0].clips[0].start, 7200);
+    w.studio.run(Action::Undo(false))?;
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
 fn spot(w: &mut Window, name: &str) -> Result<Pos2> {
     // The list is below the tracks, which can show the same name.
     let texts = w.shapes(vec![]);
