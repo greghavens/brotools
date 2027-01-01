@@ -172,7 +172,15 @@
 </ul>
 <p>A button sends 1 when it is pressed and 0 when it is let go. Its light comes back at the same address with <code>/light</code> behind it.</p>
 <h3 id="other-controllers">Another controller</h3>
-<p>If yours is not in the list and has a Mackie Control mode, choose <strong>Mackie Control</strong>. If it has a HUI mode, choose <strong>HUI</strong>. A controller with neither cannot be taught yet: there is no window for that.</p>
+<p>If yours is not in the list and has a Mackie Control mode, choose <strong>Mackie Control</strong>. If it has a HUI mode, choose <strong>HUI</strong>. You can teach a controller that has neither:</p>
+<ol>
+  <li>In <strong>Setup → Peripherals… → MIDI Controllers</strong>, choose <strong>My own controller</strong>, its ports and <strong>Connect</strong>. <strong>Send to</strong> can stay empty.</li>
+  <li>Click what you want to teach, for example the fader of strip 1, and move that control. The page shows what it sends, such as <code>CC 7, channel 1</code>. Turn a knob to the right and back, so that Bro Tools can tell whether it has ends. Where that is not certain, as with most wheels, it asks how the knob turns, and the knob does nothing until you choose.</li>
+  <li>If a knob or a button does not work as it should, choose another way to read it beside <strong>Clear</strong>.</li>
+  <li>Type a name and click <strong>Done</strong>.</li>
+</ol>
+<p>You can teach faders, knobs, mute, solo, record enable and select for up to 16 strips, the transport, the bank and channel buttons and a wheel for the cursor. While the page is open, the controller controls nothing. A fader without a motor does nothing until it meets the level on the screen, so the sound does not jump.</p>
+<p><strong>Teach…</strong> opens the page again. <strong>Export…</strong> saves the controller as a file, and <strong>Import…</strong> beside <strong>My own controller</strong> reads one.</p>
 <h2 id="keyboards">MIDI keyboards</h2>
 <p>Every keyboard, pad or controller that your system shows as a MIDI input can play <a href="recording.html#record-midi">instrument tracks</a>. Tick it in <strong>Setup → MIDI → Input Devices…</strong>. Up to 32 can be on at once. A port plays notes or belongs to a control board, not both.</p>
 <figure class="shot"><img src="img/input-devices-900.webp" srcset="img/input-devices-900.webp 900w" sizes="(max-width: 860px) 92vw, 720px" width="900" height="320" alt="MIDI Input Enable with Stage Keys ticked and open, and Drum Pads not ticked." loading="lazy"></figure>
