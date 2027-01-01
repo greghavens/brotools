@@ -9,7 +9,7 @@ use super::{
     Helper, Result,
     clap::{AU, CLAP, COMPONENT, LONG, LV2, MOST, System, Told, VST3, fits, format, name, program},
     keep::Line,
-    link, lv2,
+    link,
     wire::{Answer, Inbox, TEXT, greeted},
 };
 use brotools_engine::plugins::Foreign;
@@ -38,6 +38,9 @@ const FILES: usize = 4096;
 /// The largest list that is written or read.
 const STORE: usize = 256 << 20;
 const VERSION: u32 = 2;
+/// Goes up when more plug-ins can be opened than before. What was refused with a lower one
+/// is looked at once more. What crashed or hung is not.
+const ABLE: u32 = 1;
 /// Ahead of what the first version of the list knew a file by.
 const BEFORE: &str = "1:";
 
@@ -359,6 +362,9 @@ impl Entry {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct List {
     version: u32,
+    /// See `ABLE`.
+    #[serde(default)]
+    able: u32,
     pub entries: Vec<Entry>,
     /// There were more files or folders than are searched, some could not be read, or
     /// the search ended early.
@@ -416,6 +422,7 @@ impl List {
         });
         Some(Self {
             version: VERSION,
+            able: 0,
             entries: bad.collect(),
             cut: true,
         })
@@ -566,6 +573,8 @@ struct Known {
     /// Those that are not among them, and may still be there.
     rest: Vec<String>,
     cut: bool,
+    /// What the scan that it all comes from could open.
+    able: u32,
 }
 impl Known {
     /// `gone` are the entries that are not there any more.
@@ -592,12 +601,14 @@ impl Known {
             order,
             rest,
             cut: walk.cut,
+            able: old.able,
         }
     }
     fn list(&self) -> List {
         let all = self.order.iter().chain(&self.rest);
         List {
             version: VERSION,
+            able: self.able,
             entries: all.filter_map(|p| self.all.get(p).cloned()).collect(),
             cut: self.cut,
         }
@@ -670,9 +681,11 @@ impl Scan<'_> {
             }
         }
         let mut known = Known::new(old, &walk, &gone);
+        let mut ended = false;
         for (n, (file, place)) in walk.files.iter().enumerate() {
             if !each(file, n, walk.files.len()) {
                 known.cut = true;
+                ended = true;
                 break;
             }
             let bad = known.all.get(place).is_some_and(|e| e.outcome.is_bad());
@@ -687,6 +700,9 @@ impl Scan<'_> {
                 known.all.insert(place.clone(), entry);
                 known.list().save(self.store)?;
             }
+        }
+        if !ended {
+            known.able = ABLE;
         }
         let list = known.list();
         list.save(self.store)?;
@@ -727,12 +743,10 @@ impl Scan<'_> {
             let as_before = |o: &Entry| o.before().is_some() && o.size == own.size;
             let same = old.filter(|o| o.is(&own) || as_before(o));
             let same = same.or_else(|| known.bad(&own));
-            // What one needed can be there by now.
             let again = |s: &Entry| match &s.outcome {
                 Outcome::Refused(_) => true,
-                Outcome::Found(all) => all
-                    .iter()
-                    .any(|f| f.not.as_ref().is_some_and(|n| n.contains(lv2::WORKER))),
+                Outcome::Foreign => known.able < ABLE,
+                Outcome::Found(all) => known.able < ABLE && all.iter().any(|f| f.not.is_some()),
                 _ => false,
             };
             if let Some(same) = same.filter(|s| !again(s)) {
@@ -954,6 +968,7 @@ mod tests {
             outcome: Outcome::Refused("x".repeat(size)),
         };
         let list = |size| List {
+            able: ABLE,
             version: VERSION,
             entries: vec![entry(size)],
             cut: false,
