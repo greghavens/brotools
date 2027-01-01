@@ -655,19 +655,9 @@ impl MediaPool {
         };
         let turn = self.turn;
         if !self.warped.contains_key(&key) {
-            // No longer than a file could be, and than its recordings are.
-            let far = |m: &WarpMark| m.source.max(m.at) > 1 << 40;
-            if warp.marks.iter().any(far) {
-                return Err(wrong().into());
-            }
-            let map = elastic::Map::of(&warp.marks);
             let least = sides.iter().map(Media::len).min().unwrap_or(0);
-            let end = map.place(least as f64).round() + 1.;
-            let (long, tape) = (u32::try_from(live.frames), warp.how == Elastic::Varispeed);
-            let long = long.ok().filter(|n| *n > 0 && f64::from(*n) <= end);
-            let fits = map.check().is_ok() && elastic::is_shift(warp.cents);
-            let fits = fits && !map.0.is_empty() && !(tape && warp.cents != 0);
-            let long = long.filter(|_| fits).ok_or_else(wrong)?;
+            let long = clip.file_length(least as u64)?;
+            let map = elastic::Map::of(&warp.marks);
             let how = key.how;
             let sounds = Sounds::new(sides, &map, long as usize, how, rate, &mut self.parts);
             let sounds = Arc::new(sounds);
