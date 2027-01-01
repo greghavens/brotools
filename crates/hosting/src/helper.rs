@@ -239,11 +239,11 @@ pub fn serve(
         Err(e) => return refuse(&mut to, e.to_string()),
     };
     drop(state);
-    let latency = unit.latency();
+    let (latency, mut tail) = (unit.latency(), unit.tail());
     Answer::Ready {
         version,
         latency,
-        tail: unit.tail(),
+        tail,
         omitted: unit.omitted(),
         knobs: unit.knobs(),
     }
@@ -307,6 +307,11 @@ pub fn serve(
             // so none of it goes back.
             Answer::Latency(unit.latency()).write(&mut to)?;
             return desk.close(&mut *unit, &asks, &mut to);
+        }
+        // Ahead of the sound, so that whoever has the last of that knows of it.
+        if unit.tail() != tail {
+            tail = unit.tail();
+            Answer::Tail(tail).write(&mut to)?;
         }
         Answer::Audio(block).write(&mut to)?;
     }
