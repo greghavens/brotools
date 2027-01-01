@@ -700,7 +700,7 @@ impl std::fmt::Display for Lost {
 /// What a track has beside its sound, and whether two tracks agree in it. Every
 /// part has a name of its own, so that the user reads exactly what gets lost.
 /// The mark only lives while the program runs.
-fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 17] {
+fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 18] {
     let TrackProps {
         folder,
         within,
@@ -716,6 +716,8 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 17] {
         comments_unread: _,
         delay,
         listen,
+        outlets,
+        program,
         automation,
         elastic,
         real_time,
@@ -754,6 +756,10 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 17] {
         ("comments", *comments == b.comments),
         ("delay compensation", *delay == b.delay),
         ("MIDI input", *listen == b.listen),
+        (
+            "MIDI output",
+            (outlets, program) == (&b.outlets, &b.program),
+        ),
         ("automation mode", *automation == b.automation),
         (
             "Elastic Audio",
