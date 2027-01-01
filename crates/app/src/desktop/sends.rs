@@ -14,6 +14,98 @@ use window::plate;
 #[path = "send_views.rs"]
 pub(super) mod views;
 
+/// Copy a strip to an existing send, leaving routing and pre/post status intact.
+#[derive(Clone, Copy)]
+pub(super) struct CopyMix {
+    pub number: usize,
+    pub level: bool,
+    pub mute: bool,
+    pub pan: bool,
+    pub automation: bool,
+}
+impl Studio {
+    pub(super) fn copy_mix(&mut self, options: CopyMix) -> Result<()> {
+        if self.tape.live.is_some() || self.recording.is_some() || self.playback.is_some() {
+            return Err("stop before copying to sends".into());
+        }
+        self.commit_pending_mix();
+        let CopyMix {
+            number,
+            level,
+            mute,
+            pan,
+            automation,
+        } = options;
+        if !level && !mute && !pan {
+            return Err("choose at least one control".into());
+        }
+        let slot = number.checked_sub(1).ok_or("choose a send")?;
+        let mut next = self.doc.clone().ok_or("open a session")?;
+        let (tracks, at) = self.landing(&next)?;
+        for i in tracks {
+            let track = &mut next.tracks[i];
+            let gain = track.level_at(at);
+            let muted = track.mute_at(at);
+            let place = track.place_at(at);
+            let send = track
+                .routing
+                .sends
+                .get_mut(slot)
+                .ok_or_else(|| format!("{} has no send {number}", track.name))?;
+            if send.safe
+                || track.frozen.is_some()
+                || send.is_automation_off()
+                || track.props.automation.still.is_some()
+            {
+                return Err(
+                    format!("{} needs a writable send and active automation", track.name).into(),
+                );
+            }
+            if level {
+                if automation {
+                    send.gain = track.gain;
+                    send.gain_points = track.gain_points.clone();
+                } else {
+                    send.hold(gain);
+                }
+            }
+            if mute {
+                if automation {
+                    send.mute = track.mute;
+                    send.mute_points = track.mute_points.clone();
+                } else {
+                    send.stand_mute(muted);
+                }
+            }
+            if pan {
+                if track.props.surround.is_some() || send.surround.is_some() {
+                    return Err("surround pan cannot be copied to a send".into());
+                }
+                let from = place.ok_or("the source needs a panner")?;
+                if send
+                    .pan
+                    .is_some_and(|p| p.right.is_some() != from.right.is_some())
+                {
+                    return Err("send pan width differs".into());
+                }
+                if automation {
+                    send.pan = track.pan;
+                    send.pan_points = track.pan_points.clone();
+                } else {
+                    send.pan = Some(from);
+                    send.pan_points = Default::default();
+                }
+            }
+        }
+        self.status = if self.put_curves(next)? {
+            format!("Copied to send {number}")
+        } else {
+            "Send settings already match".into()
+        };
+        Ok(())
+    }
+}
+
 const SIZE: egui::Vec2 = vec2(236., 360.);
 /// What stands above the controls.
 const HEADER: f32 = 68.;
