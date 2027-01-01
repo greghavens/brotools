@@ -171,6 +171,13 @@ pub(super) fn silent_from(points: &[GainPoint]) -> u64 {
     silent.last().map_or(u64::MAX, |p| p.frame)
 }
 impl Send {
+    /// Whether anything of it moves by itself.
+    pub(super) fn rides(&self) -> bool {
+        let still = self.gain_points.is_empty() && self.pan_points.is_empty();
+        !still
+            || !self.mute_points.is_empty()
+            || self.surround.as_ref().is_some_and(|s| s.is_ridden())
+    }
     /// A single point holds everywhere, so it is part of the level.
     pub(super) fn curve(&self) -> &[GainPoint] {
         match &*self.gain_points {
