@@ -642,6 +642,20 @@ impl Session {
         let live = |&(t, c): &(usize, usize)| self.tracks[t].clips[c].stretched().is_some();
         clips.filter(live).collect()
     }
+    /// The tempo before an edit and the one now, if they are not heard alike.
+    fn other_tempo(&self, before: &Self) -> Result<Option<(Score, Score)>> {
+        // Most edits leave the tempo alone.
+        if before.sample_rate == self.sample_rate && before.says_tempo(self) {
+            return Ok(None);
+        }
+        let (old, new) = (Score::compile(before)?, Score::compile(self)?);
+        let other = (old.start(), old.tempos()) != (new.start(), new.tempos());
+        Ok(other.then_some((old, new)))
+    }
+    /// Whether `settle_in` takes tracks along with another tempo.
+    pub fn changes_tempo(&self, before: &Self) -> Result<bool> {
+        Ok(self.other_tempo(before)?.is_some())
+    }
     fn settle_by(
         &mut self,
         before: Option<&Self>,
@@ -658,15 +672,7 @@ impl Session {
                 placed.insert(t);
             }
         }
-        // Most edits leave the tempo alone.
-        let same = before.sample_rate == self.sample_rate && before.says_tempo(self);
-        let other =
-            |old: &Score, new: &Score| (old.start(), old.tempos()) != (new.start(), new.tempos());
-        let scores = match same {
-            true => None,
-            false => Some((Score::compile(before)?, Score::compile(self)?)),
-        };
-        if let Some((old, new)) = scores.filter(|s| other(&s.0, &s.1)) {
+        if let Some((old, new)) = self.other_tempo(before)? {
             let mut doc = self.clone();
             doc.retime(before, &placed, (&old, &new), media)?;
             *self = doc;

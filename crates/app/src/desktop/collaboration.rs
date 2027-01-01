@@ -723,7 +723,9 @@ impl Studio {
         self.hosts.note(&mut next);
         let mut refused = next.load_tracks(all, &self.path, &mut self.pool);
         // A change of tempo waits here, not in the window, for what it stretches.
-        if !next.says_tempo(&before) && !next.stretch_ready(&self.path, &self.pool) {
+        if next.changes_tempo(&before).unwrap_or(true)
+            && !next.stretch_ready(&self.path, &self.pool)
+        {
             let why = Refused::Later("its recordings have to be searched first".into());
             refused = ids.iter().map(|id| (id.clone(), why.clone())).collect();
         }
