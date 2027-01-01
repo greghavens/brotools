@@ -648,6 +648,26 @@ fn different_tracks_do_not_take_each_other() -> Result<()> {
 }
 
 #[test]
+fn imported_harmony_skips_audio_tracks_and_refuses_unknown_chords() -> Result<()> {
+    let mut pair = two(
+        vec![track("Audio", vec![]), keys("Keys", 480, 0, 480)],
+        vec![keys("Source", 480, 0, 480)],
+    )?;
+    pair.there
+        .set_harmony(0, true, Some(midi::Harmony::Chord("Dm".into())))?;
+    let mut what = every(&pair.there);
+    what.to.fill(Destination::None);
+    what.harmony = true;
+    pair.here.import_session(&pair.there, &what)?;
+    assert_eq!(pair.here.harmony(true), pair.there.harmony(true));
+    let old = pair.here.clone();
+    let sheet = pair.there.tracks[0].midi.as_mut().unwrap();
+    Arc::make_mut(&mut sheet.events).insert(0, sign(0, 1, b"Bro Tools chord: "));
+    assert!(pair.here.import_session(&pair.there, &what).is_err());
+    assert_eq!(old, pair.here);
+    Ok(())
+}
+#[test]
 fn imported_window_configurations_reconnect_marker_recalls() -> Result<()> {
     let mut pair = two(
         vec![keys("Here", 480, 0, 480)],
