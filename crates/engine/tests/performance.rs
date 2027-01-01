@@ -131,6 +131,11 @@ fn velocities_change_in_every_way() -> Result<()> {
     assert!(live.heard().is_err());
     assert!(live.write_midi_properties(0).is_err());
     assert_eq!(live, bad);
+    let mut chord = session(&[(0, 120, 60, 90), (10, 130, 126, 90)], &[]);
+    chord.tracks[0].props.midi_properties.transpose = 2;
+    let old = chord.clone();
+    assert!(chord.write_midi_properties(0).is_err());
+    assert_eq!(chord, old);
     let mut doc = session(
         &[(0, 120, 60, 90), (60, 180, 60, 70), (240, 480, 64, 110)],
         &[event(30, 0xb0, &[1, 50])],
