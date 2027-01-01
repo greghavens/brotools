@@ -559,6 +559,7 @@ impl Studio {
     pub(super) fn poll_hosts(&mut self, ctx: &egui::Context) {
         self.poll_search(ctx);
         self.poll_asking(ctx);
+        self.poll_owns(ctx);
         let notes = std::mem::take(&mut *lock(&self.hosts.capture.notes));
         for note in notes {
             self.hosts.notes.push((note, Instant::now()));
