@@ -763,7 +763,9 @@ impl Stage {
             let left = rest.len() / self.channels;
             if warming
                 && self.coming.as_ref().is_some_and(|p| p.warm == Some(0))
+                && seen.is_some()
                 && let Some(old) = self.now.as_ref()
+                && old.transition.finished()
                 && let Some(mut new) = self.coming.take()
             {
                 new.enter(old);
@@ -778,8 +780,11 @@ impl Stage {
             let gear = &self.gear.gear;
             let [mix, other, live, buses, one, two] = &mut *self.scratch;
             let mut run = self.now.as_ref().map_or(CHUNK, |p| p.run().min(CHUNK));
-            if warming && let Some(n) = self.coming.as_ref().and_then(|p| p.warm) {
-                run = run.min(n.max(1));
+            if warming
+                && let Some(n) = self.coming.as_ref().and_then(|p| p.warm)
+                && n > 0
+            {
+                run = run.min(n);
             }
             let size = rest.len().min(run * self.channels);
             let (chunk, others) = rest.split_at_mut(size);
