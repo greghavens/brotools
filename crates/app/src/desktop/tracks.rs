@@ -26,6 +26,7 @@ pub(super) struct Show {
     pub meter: bool,
     pub markers: bool,
     pub ruler_lines: bool,
+    pub folder_lines: bool,
     pub tracks: bool,
     pub clips: bool,
 }
@@ -49,6 +50,7 @@ impl Default for Show {
             meter: true,
             markers: true,
             ruler_lines: false,
+            folder_lines: false,
             tracks: true,
             clips: true,
         }
