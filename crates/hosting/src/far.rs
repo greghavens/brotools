@@ -213,6 +213,7 @@ impl Outside for Far {
     }
     fn drive(&mut self, ids: &[u32]) {
         self.drive = Drive::new(ids);
+        self.status.rides.store(ids.len() as u32, Relaxed);
     }
     fn ride(&mut self, n: usize, spot: f32) {
         self.drive.ride(&mut self.fill.rides, n, self.at, spot);
