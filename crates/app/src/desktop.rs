@@ -3434,8 +3434,8 @@ impl Studio {
         if tracks::field(ui, place, "Commands Keyboard Focus", "a–z", on).clicked() {
             self.board.press_focus(focus::Focus::Commands);
         }
-        if found {
-            action = None;
+        if found || on_mark.is_some() {
+            (action, time_to) = (None, None);
         } else if action.is_none()
             && time_to.is_none()
             && response.clicked()
