@@ -504,26 +504,25 @@ fn notes(c: &Container) -> Result<Sheets> {
     }
     Ok((chunks, moves))
 }
-/// The lists of controllers that follow the notes, each with its own name and size. Those
-/// that are not known or do not add up are left out on their own.
+/// The lists of controllers that follow the notes, each with its own name, version and
+/// size. Those that are not known or do not add up are left out on their own.
 fn controls(data: &[u8]) -> Controls {
     fn framed<'a>(r: &mut Cursor<'a>, name: &[u8]) -> Result<Cursor<'a>> {
         if r.take(name.len())? != name {
             return Err("unrecognized list of controllers".into());
         }
-        r.skip(2)?;
         let size = r.u32()? as usize;
         Ok(Cursor::new(r.take(size)?))
     }
     let list = |mut list: Cursor, out: &mut Controls| -> Result<()> {
-        let mut kind = framed(&mut list, b"Mdss")?;
+        let mut kind = framed(&mut list, b"Mdss\x01\0")?;
         let (sort, n) = (kind.u8()?, kind.u32()?);
         let number = CONTROLS.into_iter().find(|c| u32::from(*c) == n);
         let Some(number) = number.filter(|_| sort == 2) else {
             out.odd.insert((sort == 2).then_some(n));
             return Ok(());
         };
-        let mut rows = framed(&mut list, b"MdCD")?;
+        let mut rows = framed(&mut list, b"MdCD\x01\0")?;
         let mut own = Vec::new();
         for _ in 0..rows.u32()? {
             let (at, value) = (Position::decode(rows.u64()?)?, rows.u32()?);
@@ -542,13 +541,13 @@ fn controls(data: &[u8]) -> Controls {
     let mut r = Cursor::new(data);
     let mut all = || -> Result<()> {
         for _ in 0..r.u32()? {
-            let own = framed(&mut r, b"MdCDS")?;
+            let own = framed(&mut r, b"MdCDS\x02\0")?;
             if list(own, &mut out).is_err() {
                 out.odd.insert(None);
             }
         }
         // All real ones end like this, with a number of their own.
-        let end = framed(&mut r, b"MdES")?;
+        let end = framed(&mut r, b"MdES\x01\0")?;
         let end = end.rest() == b"MdTEL\x01\0\x04\0\0\0\0\0\0\0";
         let end = end && r.take(8)? == [0, 0, 0, 0, TAG as u8, 0, 0, 0];
         r.skip(8)?;
