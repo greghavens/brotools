@@ -456,7 +456,18 @@ impl Riding {
         let held = |h: &Hold| h.what.is_plugin();
         let differs = |(track, made): (&Track, &Vec<Paths>)| {
             let mut pairs = track.inserts.iter().zip(made);
-            pairs.any(|(i, m)| i.is_ridden() && i.moves != *m)
+            pairs.any(|(insert, known)| {
+                if insert.suspended.is_empty() {
+                    return insert.is_ridden() && insert.moves != *known;
+                }
+                // The player has empty paths for suspended controls. Compare
+                // the paths it actually reads without cloning the plug-in.
+                insert.moves.iter().any(|(id, points)| {
+                    !points.is_empty()
+                        && !insert.suspended.contains(id)
+                        && known.get(id) != Some(points)
+                })
+            })
         };
         self.holds.iter().any(held) || doc.tracks.iter().zip(&self.made).any(differs)
     }
