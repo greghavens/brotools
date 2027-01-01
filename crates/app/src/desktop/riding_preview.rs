@@ -2,7 +2,7 @@
 //! Only Punch starts an acknowledged automation pass.
 use super::*;
 
-pub(in crate::desktop) type Values = BTreeMap<(usize, What), At>;
+pub(super) type Values = BTreeMap<(usize, What), At>;
 #[derive(Clone, Default)]
 pub(in crate::desktop) struct Memory {
     pub enabled: bool,
@@ -44,7 +44,7 @@ impl Memory {
     }
 }
 impl Riding {
-    fn eligible(&self, doc: &Session, i: usize, w: What, read: bool) -> bool {
+    pub(super) fn eligible(&self, doc: &Session, i: usize, w: What, read: bool) -> bool {
         let Some(track) = doc.tracks.get(i) else {
             return false;
         };
@@ -155,7 +155,11 @@ impl Studio {
                 if !self.riding.eligible(doc, n, w, false) {
                     return None;
                 }
-                Some(((n, w), self.riding.own(doc, n, w, self.cursor)?))
+                Some((
+                    (n, w),
+                    self.riding
+                        .own(doc, n, w, self.riding.place.map_or(self.cursor, |p| p.0))?,
+                ))
             })
             .collect();
         self.isolate(values);
