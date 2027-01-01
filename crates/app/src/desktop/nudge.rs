@@ -186,6 +186,8 @@ pub(super) enum What {
     /// One end of the selection.
     Start,
     End,
+    /// What the clips play. They stay where they are.
+    Inside,
     /// One end of the clips.
     TrimStart,
     TrimEnd,
@@ -205,6 +207,7 @@ impl Studio {
             (all | shift, Some(What::End)),
             (alt, Some(What::TrimStart)),
             (all, Some(What::TrimEnd)),
+            (start::START, Some(What::Inside)),
             // The value itself.
             (all | alt, None),
         ];
@@ -223,7 +226,10 @@ impl Studio {
             // Only the keypad has a Plus of its own.
             let typed = *key == Key::Plus && physical_key.is_some_and(|k| k != Key::Plus);
             let hit = keys.iter().find(|k| start::exact(*modifiers, k.0));
-            hit.filter(|_| !typed).map(|k| (k.1, *key == Key::Plus))
+            // With Start those beside the letters do something else.
+            let other = start::is_held(*modifiers) && *physical_key == Some(Key::Minus);
+            hit.filter(|_| !typed && !other)
+                .map(|k| (k.1, *key == Key::Plus))
         };
         let of_grid = |e: &egui::Event| match e {
             egui::Event::Key {
@@ -283,6 +289,7 @@ impl Studio {
                 let clips = self.area().is_ok_and(|a| !a.clips.is_empty());
                 clips.then_some(Command::Nudge(by, later))
             }
+            What::Inside => Some(Command::Slip(by, later)),
             What::TrimStart | What::TrimEnd => {
                 let start = what == What::TrimStart;
                 Some(Command::NudgeEnd(self.trimmed(), start, by, later))
