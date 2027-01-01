@@ -1113,6 +1113,21 @@ fn a_groove_is_taken_kept_and_given_to_notes_and_clips() -> Result<()> {
     let track = doc(&mut w).tracks.len() - 1;
     let before = doc(&mut w).clone();
     select(&mut w, 0..96_000, (track, track));
+    let mut midi_only = Detective {
+        mode: Mode::Groove,
+        ..all()
+    };
+    w.studio.analyze(&mut midi_only)?;
+    wait(&w, &mut midi_only);
+    let template = w.studio.groove_of(&midi_only, "MIDI")?;
+    assert_eq!(template.hits[3].velocity, 20);
+    assert_eq!(template.hits[3].offset, 10);
+    assert_eq!(*doc(&mut w), before);
+    assert!(
+        before
+            .note_attacks(&[track].into(), &(0..18_250))?
+            .is_empty()
+    );
     let mut how = match midi_ops::Settings::only(true, false, brotools_engine::midi::Grid::Quarter)
     {
         midi_ops::Change::Quantize(how) => how,
@@ -1138,6 +1153,8 @@ fn a_groove_is_taken_kept_and_given_to_notes_and_clips() -> Result<()> {
     let on = events.iter().find(|e| e.status == 0x90).unwrap();
     assert_eq!(on.data[1], groove.hits[3].velocity);
     assert_eq!(w.studio.history.done(), steps + 1);
+    w.studio.follow_beats(&mut midi_only);
+    assert!(midi_only.found.is_none());
     w.studio.run(Action::Undo(false))?;
     assert_eq!(*doc(&mut w), before);
 
