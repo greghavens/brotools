@@ -657,6 +657,20 @@ fn zooming_out_does_not_lower_the_limit() -> Result<()> {
 #[test]
 fn a_height_alone_leaves_time_and_playback_as_they_are() -> Result<()> {
     let mut w = Window::new()?;
+    let notes = Modifiers::COMMAND | Modifiers::SHIFT;
+    press(&mut w, Key::CloseBracket, notes);
+    assert_eq!(w.studio.zooming.notes.steps, 1);
+    let fit = Modifiers {
+        mac_cmd: true,
+        ..notes | start::START
+    };
+    press(&mut w, Key::OpenBracket, fit);
+    assert!(w.studio.zooming.notes.tight);
+    assert_eq!(w.studio.zooming.notes.steps, 0);
+    w.studio.look(Look::Back);
+    assert_eq!(w.studio.zooming.notes.steps, 1);
+    assert_eq!(w.studio.zooming.tall, 1.);
+
     w.studio.look(Look::Closer(8.));
     w.studio.look(Look::Taller(STEP));
     w.studio.scrolling.watch(true);
