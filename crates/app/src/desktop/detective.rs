@@ -336,7 +336,8 @@ impl Studio {
             for ((at, tape), clip) in &own {
                 let sounds = self.peaks.get(t).and_then(|p| p.get(*clip));
                 let sounds = sounds.into_iter().flatten();
-                all.extend(sounds.map(|s| (s.source(), tape.3, at.clone())));
+                let clip = &track.clips[*clip];
+                all.extend(sounds.map(|s| (s.source(), tape.3, at.clone(), clip.clone())));
             }
             let id = track.props.mark.id().ok_or("this track is not ready yet")?;
             source
@@ -351,15 +352,17 @@ impl Studio {
         let stop = gone.clone();
         let look = move || {
             let mut heard = Vec::new();
-            for (recorded, behind, at) in all {
+            for (recorded, behind, at, clip) in all {
                 let place = |at: u64, by: i128| u64::try_from(i128::from(at) + by).unwrap_or(0);
-                let range = place(at.start, -behind)..place(at.end, -behind);
+                let [from, to] = [at.start, at.end].map(|at| clip.searched(place(at, -behind)));
+                let range = from..to;
                 let own = recorded.transients_in(&range, rate, how, &stop);
                 let mut own = own.map_err(|e| e.to_string())?;
                 if stop.load(Relaxed) {
                     return Ok(vec![]);
                 }
-                own.iter_mut().for_each(|t| t.at = place(t.at, behind));
+                own.iter_mut()
+                    .for_each(|t| t.at = place(clip.found(t.at), behind));
                 heard.push(own);
             }
             Ok(brotools_engine::beats_of(heard, rate))
