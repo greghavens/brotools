@@ -125,7 +125,7 @@ fn preview_keeps_the_session_until_punch() -> Result<()> {
         assert_eq!(track.props.automation.mode, AutomationMode::Latch);
         near(track.level_at(last - 512), 0.5);
         near(track.level_at(128), if primed { 0.5 } else { 1. });
-        room.studio.run(Action::Undo)?;
+        room.studio.run(Action::Undo(false))?;
         assert_eq!(
             doc(&room).tracks[0].gain_points,
             before.tracks[0].gain_points
