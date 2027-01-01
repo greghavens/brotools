@@ -149,6 +149,7 @@ impl Studio {
                 });
                 ui.menu_button("Marker Displays", |ui| {
                     ui.checkbox(&mut self.show.ruler_lines, "Ruler Lines");
+                    ui.checkbox(&mut self.show.folder_lines, "Folder Lines");
                 });
                 ui.menu_button("Other Displays", |ui| {
                     ui.checkbox(&mut self.show.tracks, "Track List");
