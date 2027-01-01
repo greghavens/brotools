@@ -590,12 +590,12 @@ impl<'a> Work<'a> {
             return self.ring;
         };
         let (hz, edge) = (self.doc.sample_rate, edge as i64);
-        // The last sample that goes in.
-        let (last, step) = match self.job.reverse {
-            true => (edge, -1),
-            false => (edge - 1, 1),
+        // The first place behind what goes in.
+        let (next, step) = match self.job.reverse {
+            true => (edge - 1, -1),
+            false => (edge, 1),
         };
-        let seconds = rack.borrow_mut().rings_from(last, step, hz);
+        let seconds = rack.borrow_mut().rings_from(next, step, hz);
         (seconds * f64::from(hz)).ceil() as u64
     }
     fn heard(&self, track: usize) -> Result<Vec<Clip>> {
