@@ -83,7 +83,7 @@ pub mod plugins;
 mod ranges;
 pub use pan::{Pan, PanDepth};
 mod render;
-pub use render::{Cancelled, Depth, NewFile, Watch, base as file_base, discard};
+pub use render::{Cancelled, Depth, NewFile, Noted, Watch, base as file_base, discard};
 mod routing;
 pub use routing::{Routing, Send};
 mod restore;

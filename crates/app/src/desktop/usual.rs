@@ -109,6 +109,8 @@ pub(super) struct Usual {
     pub backups: u16,
     /// Tenths of a decibel that a nudge changes clip gain by.
     pub gain_step: u8,
+    /// Files that are dragged into a session are copied to it.
+    pub copies: bool,
 }
 impl Default for Usual {
     fn default() -> Self {
@@ -133,6 +135,7 @@ impl Default for Usual {
             thin: Some(Thin::default()),
             backups: 0,
             gain_step: 5,
+            copies: false,
         }
     }
 }
@@ -186,7 +189,7 @@ pub(super) fn coding(ui: &mut egui::Ui, all: Rect, own: &mut Option<Coding>) {
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 22] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 23] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -244,6 +247,11 @@ impl Usual {
                 "clip_gain_nudge_db",
                 (f64::from(self.gain_step) / 10.).into(),
             ),
+            (
+                "processing",
+                "automatically_copy_files_on_import",
+                self.copies.into(),
+            ),
         ]
     }
     /// What cannot be read stays as it is.
@@ -271,6 +279,7 @@ impl Usual {
             thin,
             backups,
             gain_step,
+            copies,
         ] = self.written().map(|(page, name, _)| &saved[page][name]);
         for (own, value) in [
             (&mut self.tips, tips),
@@ -280,6 +289,7 @@ impl Usual {
             (&mut self.f11, f11),
             (&mut self.scrubs, scrubs),
             (&mut self.smooths, smooths),
+            (&mut self.copies, copies),
         ] {
             *own = value.as_bool().unwrap_or(*own);
         }
@@ -463,6 +473,14 @@ impl Usual {
                         }
                     }
                 }
+            }
+            Page::Processing => {
+                head(ui, 40., "Import");
+                let word = "Automatically Copy Files on Import";
+                check(ui, at(62., 14., 20., 420.), &mut self.copies, word);
+                let word = "For files that you drag from the Workspace.";
+                let place = at(84., 34., 18., 420.).left_center();
+                text(ui, place, Align2::LEFT_CENTER, 10., LABEL, word);
             }
             Page::Midi => {
                 let word = "Use F11 for Wait for Note";
