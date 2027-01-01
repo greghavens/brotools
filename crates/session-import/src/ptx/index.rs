@@ -543,6 +543,97 @@ fn put_entry(
     Ok(())
 }
 
+/// A document without an index, with one that has the entries that real ones have for the
+/// blocks of our own documents. They are sorted by kinds.
+pub(super) fn anew(data: Vec<u8>) -> Result<Vec<u8>> {
+    let c = Container::plain(data)?;
+    let at = |b: &Block| start(b) as u32;
+    let each = |own: &Block, rows: &[&Block]| {
+        let rows = rows.iter().map(|b| vec![at(b)]);
+        std::iter::once(vec![at(own)])
+            .chain(rows)
+            .collect::<Vec<_>>()
+    };
+    let (mut all, mut count) = (Vec::new(), 0u32);
+    let mut add = |levels: &[(u16, u32, Option<u32>)], items: &[Vec<u32>]| {
+        count += 1;
+        put_entry(&mut all, levels, items)
+    };
+    let mut tables = c.blocks.iter().skip(1).collect::<Vec<_>>();
+    tables.sort_by_key(|t| t.kind);
+    for table in tables {
+        let (kind, own) = (table.kind, at(table));
+        let top = |row| (kind, NOWHERE, row);
+        let of = |kind| table.of(kind).collect::<Vec<_>>();
+        match kind {
+            0x1015 | 0x1054 | 0x1055 | 0x1058 => {
+                let (row, behind) = match kind {
+                    0x1015 => (0x1014, 0x4829),
+                    0x1058 => (0x1057, 0),
+                    _ => (0x1052, 0x4828),
+                };
+                add(&[top(Some(0))], &each(table, &of(row)))?;
+                for last in of(behind) {
+                    add(&[top(Some(0)), (behind, own, Some(0))], &[vec![at(last)]])?;
+                }
+            }
+            TRACKS => {
+                let twice = of(TRACK);
+                let (first, second) = twice.split_at(twice.len() / 2);
+                add(&[top(Some(0))], &each(table, second))?;
+                let row = |row| [top(row), (TRACK, own, None)];
+                add(&row(None), &[first.iter().map(|b| at(b)).collect()])?;
+                for (n, b) in (1..).zip(second) {
+                    add(&row(Some(n)), &[vec![at(b)]])?;
+                }
+                let last = top(Some(u32::try_from(second.len())?));
+                let set = table.only(0x251b)?;
+                let sets = set.of(0x251c).collect::<Vec<_>>();
+                let around = |row| [last, (0x251b, own, Some(row))];
+                add(&around(0), &each(set, &sets))?;
+                for (n, b) in (1..).zip(&sets) {
+                    let levels = [&around(n)[..], &[(0x251c, at(set), None)]].concat();
+                    add(&levels, &[vec![at(b)]])?;
+                }
+                let other = table.only(0x2716)?;
+                add(&[last, (0x2716, own, None)], &[vec![at(other)]])?;
+            }
+            0x2624 => {
+                add(
+                    &[top(Some(0))],
+                    &each(table, &table.children.iter().collect::<Vec<_>>()),
+                )?;
+                for (n, strip) in (1..).zip(&table.children) {
+                    let mut levels = vec![top(Some(n)), (strip.kind, own, None)];
+                    // Instrument tracks have their rack without a block around it.
+                    let body = strip.of(0x261b).next();
+                    levels.extend(body.map(|_| (0x261b, at(strip), None)));
+                    let body = body.unwrap_or(strip);
+                    levels.push((0x2627, at(body), None));
+                    add(&levels, &[vec![at(body.only(0x2627)?)]])?;
+                }
+            }
+            _ => add(&[top(None)], &[vec![own]])?,
+        }
+        if let (0x242e | 0x2430, [b]) = (kind, &*table.children) {
+            add(&[top(None), (b.kind, own, Some(0))], &[vec![at(b)]])?;
+        }
+    }
+    let size = u32::try_from(all.len())?
+        .checked_add(6)
+        .ok_or_else(unknown)?;
+    let mut data = c.into_data();
+    let own = u32::try_from(data.len())?;
+    let pointer = data.get_mut(POINTER).ok_or_else(unknown)?;
+    pointer.copy_from_slice(&own.to_le_bytes());
+    data.extend([0x5a, 2, 0]);
+    data.extend(size.to_le_bytes());
+    data.extend(TABLE.to_le_bytes());
+    data.extend(count.to_le_bytes());
+    data.extend(all);
+    Ok(data)
+}
+
 /// The whole table for a document with new rows, which are in the order of their
 /// places. `place` says where a block of the old one is now, and `rows` how many
 /// rows a list had and has.
