@@ -505,7 +505,7 @@ fn clip_effects_follow_the_source_before_gain() -> Result<()> {
     b.doc.bypass_clip_effects(&one)?;
     b.doc.separate_clips(&one, 1600)?;
     assert_eq!(b.render(&[2])?, wet);
-    b.doc.trim_clips(&one, Trim::StartTo(120))?;
+    b.doc.trim_clips(&BTreeSet::from([2]), Trim::StartTo(120))?;
     assert_eq!(&b.render(&[2])?[120..], &wet[120..]);
     b.doc.save_new(&b.path)?;
     b.doc = Session::load(&b.path)?;
@@ -515,6 +515,16 @@ fn clip_effects_follow_the_source_before_gain() -> Result<()> {
     let mut heard = [[0.; 2]; 200];
     player.render(&mut heard);
     assert_eq!(&heard[..], &wet[1525..1725]);
+    let bounced = b.dir.path().join("Effects.wav");
+    b.doc
+        .audition(&b.path, &mut b.pool)?
+        .bounce_range(&bounced, 1525..1725)?;
+    let mut wave = hound::WavReader::open(bounced)?;
+    assert!(
+        wave.samples::<f32>()
+            .map(|s| s.unwrap())
+            .eq(heard.into_iter().flatten())
+    );
     let both = Clips::from([(2, 0), (2, 1)]);
     b.doc.tracks[2].clips[1].props.lock.edit = true;
     assert!(b.doc.set_clip_effects(&both, None).is_err());
