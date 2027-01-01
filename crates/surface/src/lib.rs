@@ -35,7 +35,7 @@ mod wire;
 pub use button::Button;
 pub use driver::{Driver, Gate, Names, Pair, Port, Ports};
 pub use generic::{Action, Control, Kind, Learn, Mode};
-pub use midi::{Midi, MidiKeys};
+pub use midi::{Midi, MidiKeys, Speaks, speakers};
 pub use model::{Bond, Counter, Event, Knob, On, Pot, State, StripKey, Target, Track, Wheel};
 pub use osc::Map;
 pub use profile::{Profile, Protocol, Status, built_in};
