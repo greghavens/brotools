@@ -92,6 +92,8 @@ brotools script takes.jsonl</code></pre>
   <li><code>rename</code> takes a <code>"track"</code> and a <code>"name"</code>.</li>
   <li><code>mute</code>, <code>solo</code> and <code>arm</code> take a <code>"track"</code> and <code>"on"</code>. <code>volume</code> takes a <code>"track"</code> and <code>"db"</code>, where <code>null</code> is silence.</li>
   <li><code>import</code> takes <code>"files"</code>, a list of audio files with their whole paths.</li>
+  <li><code>export_midi</code> writes the MIDI tracks to a new .mid or .midi <code>"file"</code> using its absolute path.</li>
+  <li>For a partial <code>bounce</code>, provide both <code>"start"</code> and <code>"end"</code> in samples. The end is exclusive. An optional <code>"source"</code> selects a uniquely named output or bus. The default is Master.</li>
   <li><code>save</code> writes the open session to its file. <code>bounce</code> writes the whole mix to a new WAV <code>"file"</code> and answers once it is there. <code>stop</code> answers once a take is in the session. Of these one can be under way at a time.</li>
   <li><code>add_location</code> takes <code>"at"</code>, and if you like an <code>"end"</code> and a <code>"name"</code>. <code>go_to_location</code> takes a <code>"number"</code>.</li>
   <li><code>undo</code> and <code>redo</code> take a step each.</li>
