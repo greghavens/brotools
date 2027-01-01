@@ -105,6 +105,42 @@ fn four() -> Session {
 }
 
 #[test]
+fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
+    let mut live = four();
+    live.settle_note_clips(None)?;
+    let before = live.clone();
+    live.split(0, 0, 48000)?;
+    live.settle_note_clips(Some(&before))?;
+    assert_eq!(live.tracks[0].clips.len(), 2);
+    live.tracks[0].props.midi_properties.transpose = 2;
+    live.tracks[0].clips[0]
+        .props
+        .notes
+        .as_mut()
+        .unwrap()
+        .properties = Some(Default::default());
+    assert_eq!(pitches(&live.heard()?), [60, 62, 66, 67]);
+    live.tracks[0].clips[0]
+        .props
+        .notes
+        .as_mut()
+        .unwrap()
+        .properties = Some(brotools_engine::MidiProperties {
+        transpose: -12,
+        ..Default::default()
+    });
+    let mut loaded: Session = serde_json::from_str(&serde_json::to_string(&live)?)?;
+    assert_eq!(pitches(&loaded.heard()?), [48, 50, 66, 67]);
+    assert_eq!(pitches(&loaded), [60, 62, 64, 65]);
+    loaded.tracks[0].clips[1].muted = true;
+    assert_eq!(pitches(&loaded.heard()?), [48, 50]);
+    loaded.tracks[0].clips[1].muted = false;
+    loaded.write_midi_properties(0)?;
+    assert_eq!(pitches(&loaded), [48, 50, 66, 67]);
+    assert!(!loaded.has_midi_properties());
+    Ok(())
+}
+#[test]
 fn velocities_change_in_every_way() -> Result<()> {
     let mut live = session(&[(119, 219, 65, 110)], &[event(60, 0xb0, &[1, 50])]);
     let original = live.clone();
