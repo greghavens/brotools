@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Result, Session,
-    midi::{Beat, Note, Score},
+    midi::{Note, Score},
 };
 use std::sync::Arc;
 
@@ -28,22 +28,6 @@ pub enum Act {
     Beat {
         first: bool,
     },
-    Pace(Pace),
-}
-/// A beat of the session for what follows its tempo.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Pace {
-    /// How long it is, and how much of it has passed.
-    pub frames: u32,
-    pub into: u32,
-    /// Its number, and that of its bar.
-    pub beat: u32,
-    pub bar: u32,
-    /// Its place in the bar, which has so many of them.
-    pub place: u8,
-    pub count: u8,
-    /// Its length as a power of two of a whole note.
-    pub unit: u8,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Cue {
@@ -86,7 +70,7 @@ impl Held {
             }
             Act::Bend(channel, x) => self.bend[usize::from(channel & 15)] = x,
             Act::Wheel(channel, x) => self.wheel[usize::from(channel & 15)] = x,
-            Act::Beat { .. } | Act::Pace(_) => {}
+            Act::Beat { .. } => {}
         }
     }
 }
@@ -137,7 +121,7 @@ pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Resul
     out.sort_by_key(|c| {
         let order = match c.act {
             Act::Off { .. } => 0,
-            Act::On { .. } | Act::Beat { .. } | Act::Pace(_) => 2,
+            Act::On { .. } | Act::Beat { .. } => 2,
             _ => 1,
         };
         (c.frame, order)
@@ -194,35 +178,6 @@ pub fn beats(list: &[(u64, bool)]) -> Cues {
             cues.push(Cue {
                 frame,
                 act: Act::Beat { first },
-            });
-        }
-    }
-    Arc::new(Timeline {
-        cues,
-        marks: vec![],
-        stride: 1,
-    })
-}
-
-/// The same with the place of each in its bar.
-pub fn paces(list: &[Beat]) -> Cues {
-    let mut cues = Vec::<Cue>::with_capacity(list.len());
-    let mut bar = 0u32;
-    for (beat, b) in (0..).zip(list) {
-        bar = bar.saturating_add(u32::from(b.place == 0 && beat > 0));
-        let pace = Pace {
-            frames: b.frames,
-            into: 0,
-            beat,
-            bar,
-            place: b.place,
-            count: b.count,
-            unit: b.unit,
-        };
-        if cues.last().is_none_or(|c| c.frame != b.frame) {
-            cues.push(Cue {
-                frame: b.frame,
-                act: Act::Pace(pace),
             });
         }
     }
@@ -328,15 +283,7 @@ impl Feed {
     }
     /// Take up what sounds at this frame.
     fn chase(&mut self, time: u64, to: &mut dyn Process) {
-        let any = self.find(time);
-        let before = self.next.checked_sub(1).and_then(|n| self.cues.cues.get(n));
-        if let Some((at, Act::Pace(pace))) = before.map(|c| (c.frame, c.act)) {
-            to.cue(Act::Pace(Pace {
-                into: u32::try_from(time - at).unwrap_or(0),
-                ..pace
-            }));
-        }
-        if !any {
+        if !self.find(time) {
             return;
         }
         // Notes that end right here do not start again.
