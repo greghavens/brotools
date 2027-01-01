@@ -679,6 +679,13 @@ impl Studio {
             "",
             Do::Ask(Self::ask_elastic),
         );
+        p.item(
+            ui,
+            self.selection.is_some(),
+            "Matching Field Recorder Channels…",
+            "",
+            Do::Ask(Self::ask_field),
+        );
         ui.menu_button("Clip Effects", |ui| {
             p.item(
                 ui,

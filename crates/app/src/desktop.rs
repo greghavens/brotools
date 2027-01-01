@@ -40,6 +40,7 @@ mod event_rows;
 mod event_typing;
 mod export_ptx;
 mod faces;
+mod field;
 mod floats;
 mod focus;
 mod follow;
@@ -443,6 +444,7 @@ struct Studio {
     universe: universe::Universe,
     dialog: Option<dialogs::Dialog>,
     session_data: Option<Box<import_data::Window>>,
+    field_search: Option<Box<field::Search>>,
     exporting: Option<export_ptx::Exporting>,
     surfaces: surfaces::Surfaces,
     sync: sync::Sync,
@@ -1054,6 +1056,7 @@ impl Studio {
     /// Another session, or an earlier state of this one.
     fn reset_session_windows(&mut self) {
         self.effects.open = false;
+        self.field_search = None;
         self.track_presets = None;
         self.last_width = None;
         self.give_up_wait();
@@ -5298,6 +5301,8 @@ impl eframe::App for Studio {
             self.audiosuite_progress(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
+        } else if self.field_search.is_some() {
+            self.field_window(ctx);
         } else if self.session_data.is_some() {
             self.session_data_window(ctx);
         } else if self.exporting.is_some() {
@@ -5511,6 +5516,7 @@ impl Studio {
             || self.inputs.is_open()
             || self.asks_midi_out()
             || self.dialog.is_some()
+            || self.field_search.is_some()
             || self.session_data.is_some()
             || self.exporting.is_some()
             || self.freezer.busy()

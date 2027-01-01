@@ -2480,8 +2480,79 @@ fn passes_are_added_in_one_step_or_not_at_all() -> Result<()> {
     Ok(())
 }
 
+fn matching_channels() -> Result<()> {
+    use brotools_engine::{GainPoint, Watch, WavTake, stamp};
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("Mix.brotools");
+    let sound = |name: &str, rate: u32, at: u64, frames: u32, level: f32| -> Result<PathBuf> {
+        let path = dir.path().join(name);
+        let file = fs::File::create_new(&path)?;
+        let mut writer = WavTake::new(&file, 1, rate)?;
+        for _ in 0..frames {
+            writer.write_sample(level)?;
+        }
+        writer.finalize()?;
+        stamp(&file, at)?;
+        Ok(path)
+    };
+    let guide = sound("Scène-Guide.wav", 48000, 1000, 100, 0.1)?;
+    let boom = sound("Scène-Boom.wav", 48000, 990, 80, 0.2)?;
+    sound("Room.wav", 48000, 1010, 100, 0.3)?;
+    sound("Short.wav", 48000, 990, 79, 0.1)?;
+    sound("Late.wav", 48000, 1021, 100, 0.1)?;
+    sound("Slow.wav", 44100, 1000, 100, 0.1)?;
+    let mut doc = Session::stems(&project, &[guide])?;
+    doc.bind_media(&project)?;
+    let clip = &mut doc.tracks[0].clips[0];
+    (clip.start, clip.offset, clip.frames) = (2500, 20, 50);
+    clip.props.sync = Some(24);
+    clip.props.events.insert(21);
+    clip.props.user_stamp = Some(600);
+    clip.props.line = vec![GainPoint {
+        frame: 23,
+        gain: 0.5,
+        step: false,
+    }]
+    .into();
+    let watch = Watch::default();
+    let matches = clip.field_matches(&project, 48000, dir.path(), &watch)?;
+    assert_eq!(matches.choices(0).count(), 2);
+    assert_eq!(matches.choices(7).count(), 0);
+    let choices = matches.choices(6).collect::<Vec<_>>();
+    assert_eq!(choices.len(), 1);
+    let (choice, file, offset) = choices[0];
+    assert_eq!((file, offset), (boom.canonicalize()?.as_path(), 30));
+    let before = doc.clone();
+    matches.replace(&mut doc, &project, (0, 0), choice, &watch)?;
+    let clip = &doc.tracks[0].clips[0];
+    assert_eq!((clip.start, clip.offset, clip.frames), (2500, 30, 50));
+    assert_eq!(clip.props.sync, Some(34));
+    assert!(clip.props.events.contains(&31));
+    assert_eq!(clip.props.line[0].frame, 33);
+    assert_eq!(clip.user_stamp(48000), Some(620));
+    doc.save_new(&project)?;
+    assert_eq!(Session::load(&project)?, doc);
+    assert!(
+        matches
+            .replace(&mut doc, &project, (0, 0), choice, &watch)
+            .is_err()
+    );
+    let mut bytes = fs::read(&boom)?;
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&boom, bytes)?;
+    let mut copy = before.clone();
+    assert!(
+        matches
+            .replace(&mut copy, &project, (0, 0), choice, &watch)
+            .is_err()
+    );
+    assert_eq!(copy, before);
+    Ok(())
+}
+
 #[test]
 fn a_stamped_recording_keeps_its_audio_and_tells_its_time() -> Result<()> {
+    matching_channels()?;
     use brotools_engine::{HEAD, WavBatch, WavTake, stamp};
     let dir = tempfile::tempdir()?;
     let wav = dir.path().join("take.wav");
