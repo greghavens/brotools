@@ -3178,3 +3178,130 @@ fn a_kept_device_is_waited_for_and_never_replaced_for_recording() -> Result<()> 
     assert_eq!(room.studio.io.doubts(true), None);
     Ok(())
 }
+/// An interface with four channels each way, whose outputs come back on its inputs after
+/// `BACK` frames in the equipment. Both directions count time by one converter.
+const BACK: usize = 77;
+fn looped(room: &mut Room, sent: &mut Vec<[f32; 4]>) -> [f32; 2 * BLOCK] {
+    // A block was captured until 32 frames before it is given out, and one that is asked
+    // for is heard 240 frames later.
+    let (held, ahead) = (BLOCK + 32, 240);
+    let from = sent.len();
+    let now = *START.get_or_init(Instant::now)
+        + Duration::from_nanos(from as u64 * 1_000_000_000 / 48_000);
+    let time = |frames: usize| Duration::from_nanos(frames as u64 * 1_000_000_000 / 48_000);
+    if let Some(input) = &mut *room.hardware.input.borrow_mut() {
+        let back = |n: usize| (from + n).checked_sub(held + ahead + BACK);
+        let all = (0..BLOCK).flat_map(|n| back(n).map_or([0.; 4], |w| sent[w]));
+        input.push(&all.collect::<Vec<_>>(), now, time(held));
+    }
+    let mut out = [0f32; 4 * BLOCK];
+    if let Some(output) = &mut *room.hardware.output.borrow_mut() {
+        let callback = StreamInstant::ZERO + Duration::from_secs(1) + time(from);
+        let playback = callback + time(ahead);
+        output.render(&mut out, OutputStreamTimestamp { callback, playback }, now);
+    }
+    sent.extend(out.as_chunks::<4>().0);
+    std::array::from_fn(|n| out[n / 2 * 4 + n % 2])
+}
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+#[test]
+fn equipment_in_an_insert_is_heard_in_time() -> Result<()> {
+    use brotools_engine::{HardwarePath, Mixdown};
+    let path = HardwarePath {
+        name: "Comp".into(),
+        first: 2,
+        stereo: true,
+        // To the microsecond, 77 frames.
+        offset: 1_604,
+        ..Default::default()
+    };
+    // The same music twice, and the second time through the equipment.
+    let play = |through: bool, channels: usize| -> Result<(Room, Vec<f32>)> {
+        let mut room = Room::new()?;
+        let ports = room.studio.ears.ports.as_mut().unwrap();
+        let (outs, ins) = (room.hardware.clone(), room.hardware.clone());
+        ports.output = Box::new(move |_| {
+            let (out, stage) = Out::prepare("one".into(), 4, 0);
+            outs.output.replace(Some(stage));
+            Ok(out)
+        });
+        ports.input = Box::new(move |_, list, out| {
+            let (ear, intake) = Ear::prepare("one".into(), list, channels, RATE, out)?;
+            ins.input.replace(Some(intake));
+            Ok(ear)
+        });
+        let doc = room.studio.doc.as_mut().unwrap();
+        doc.set_hardware(vec![], vec![(None, path.clone())])?;
+        if through {
+            doc.tracks[1].inserts.push(Insert::to_hardware("Comp"));
+        }
+        room.studio.ears.stale();
+        let (mut sent, mut heard) = (vec![], vec![]);
+        for n in 0..180 {
+            if n == 60 {
+                room.play()?;
+            }
+            room.studio.poll_playback(&room.ctx);
+            room.studio.poll_hosts(&room.ctx);
+            let out = match channels {
+                4 => looped(&mut room, &mut sent),
+                // Nothing of this is told apart.
+                _ => [0.; 2 * BLOCK],
+            };
+            heard.extend(out);
+        }
+        Ok((room, heard))
+    };
+    let (_, plain) = play(false, 4)?;
+    let (mut room, heard) = play(true, 4)?;
+    assert!(
+        room.studio.gear_words().is_empty(),
+        "{:?}",
+        room.studio.gear_words()
+    );
+    let part = &plain[2 * BLOCK * 90..][..2 * BLOCK * 60];
+    let at = heard.windows(64).position(|w| {
+        let near = |(a, b): (&f32, &f32)| (a - b).abs() < 1e-5;
+        w.iter().zip(part).all(near)
+    });
+    let at = at.expect("both are in time");
+    // It went out, and was waited for.
+    let trip = room.studio.ears.out.as_ref().unwrap().1.gear.trip().unwrap();
+    assert!(trip >= BLOCK + 32 + 240, "{trip}");
+    assert_eq!(at - 2 * BLOCK * 90, 2 * (trip + BACK));
+    let most = heard[at..].iter().zip(part).map(|(a, b)| (a - b).abs());
+    assert!(most.fold(0., f32::max) < 1e-5);
+    // No file is written without it, and what has no channels of its own is told.
+    let dir = room._dir.path().to_path_buf();
+    let doc = room.studio.doc.clone().unwrap();
+    let mix = Mixdown {
+        sources: vec![brotools_engine::MixSource::Master],
+        range: None,
+        name: "Mix".into(),
+        folder: dir.clone(),
+        format: brotools_engine::Format::Interleaved,
+        depth: brotools_engine::Depth::Int24,
+        stems: false,
+        rate: None,
+    };
+    let (mut pool, watch) = (Default::default(), Default::default());
+    let made = doc.bounce_mix(
+        &room.studio.path,
+        &mut pool,
+        &mix,
+        &Default::default(),
+        &watch,
+    );
+    assert!(made.unwrap_err().to_string().contains("real time"));
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[0].inserts.push(Insert::to_hardware("Comp"));
+    doc.outputs = vec![output_at("Phones", 2)];
+    let words = room.studio.gear_words().join("\n");
+    assert!(
+        words.contains("Kick is inactive") && words.contains("with Phones"),
+        "{words}"
+    );
+    let (room, _) = play(true, 2)?;
+    assert!(room.studio.gear_words()[0].contains("lacks its channels"));
+    Ok(())
+}
