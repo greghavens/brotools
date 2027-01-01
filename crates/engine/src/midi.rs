@@ -137,11 +137,11 @@ pub struct Score {
 #[derive(Clone, PartialEq)]
 pub(super) struct Clock {
     /// The frame of the first tick.
-    start: u64,
+    pub start: u64,
     rate: u32,
-    ppq: u16,
+    pub ppq: u16,
     // Tick, accumulated microseconds times PPQ, microseconds per quarter.
-    segments: Vec<(u64, u128, u32)>,
+    pub segments: Vec<(u64, u128, u32)>,
 }
 
 impl Clock {
