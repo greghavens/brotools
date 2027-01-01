@@ -269,22 +269,90 @@ pub struct Heard {
     /// Where that begins in the recording.
     pub from: u64,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChordBeat {
+    #[default]
+    First,
+    Last,
+    Loudest,
+    Average,
+    Highest,
+    Lowest,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attack {
+    pub at: u64,
+    pub velocity: u8,
+    pub key: u8,
+    /// The key-down length in ticks at 960 PPQ.
+    pub ticks: u64,
+}
+impl Passage {
+    /// A chord spans strictly less than half a grid subdivision from its first attack.
+    pub fn chords(&self, mut notes: Vec<Attack>, how: ChordBeat) -> Vec<Attack> {
+        notes.sort_by_key(|n| n.at);
+        let mut rest = notes.as_slice();
+        let mut out = Vec::new();
+        while let Some(first) = rest.first() {
+            let start = self.exact(first.at);
+            let count = rest
+                .iter()
+                .take_while(|n| self.exact(n.at) - start < self.step / 2.)
+                .count();
+            let (chord, next) = rest.split_at(count);
+            rest = next;
+            let last = chord.last().unwrap();
+            let loudest = chord.iter().max_by_key(|n| n.velocity).unwrap();
+            let selected = match how {
+                ChordBeat::First => first,
+                ChordBeat::Last => last,
+                ChordBeat::Loudest | ChordBeat::Average => loudest,
+                ChordBeat::Highest => chord.iter().max_by_key(|n| n.key).unwrap(),
+                ChordBeat::Lowest => chord.iter().min_by_key(|n| n.key).unwrap(),
+            };
+            let at = if how == ChordBeat::Average {
+                first.at.midpoint(last.at)
+            } else {
+                selected.at
+            };
+            out.push(Attack {
+                at,
+                velocity: loudest.velocity,
+                ..*selected
+            });
+        }
+        out
+    }
+}
 impl Session {
-    /// Paired attacks that sound within the selection, excluding muted MIDI clips.
-    /// Keep the highest velocity of simultaneous notes in a chord.
+    /// Paired attacks within the selection, excluding muted MIDI clips.
     pub fn note_attacks(
         &self,
         tracks: &BTreeSet<usize>,
         range: &Range<u64>,
-    ) -> Result<BTreeMap<u64, u8>> {
-        let mut attacks = BTreeMap::<u64, u8>::new();
+    ) -> Result<Vec<Attack>> {
+        let mut attacks = Vec::new();
         let played = self.hushed()?;
         let score = midi::Score::compile(&played)?;
         for &t in tracks {
-            for note in score.notes.get(t).ok_or("missing MIDI track")? {
-                if note.off.is_some() && note.start < note.stop && range.contains(&note.start) {
-                    let velocity = attacks.entry(note.start).or_default();
-                    *velocity = (*velocity).max(note.velocity);
+            let track = played.tracks.get(t).ok_or("missing MIDI track")?;
+            let Some(sheet) = &track.midi else { continue };
+            for note in &score.notes[t] {
+                if let Some(off) = note.off
+                    && note.start < note.stop
+                    && range.contains(&note.start)
+                {
+                    let length = sheet.events[off]
+                        .tick
+                        .saturating_sub(sheet.events[note.on].tick);
+                    let ppq = u128::from(sheet.ppq);
+                    let ticks = u64::try_from((u128::from(length) * 960 + ppq / 2) / ppq)?.max(1);
+                    attacks.push(Attack {
+                        at: note.start,
+                        velocity: note.velocity,
+                        key: note.key,
+                        ticks,
+                    });
                 }
             }
         }
@@ -461,6 +529,34 @@ mod tests {
     }
     #[test]
     fn beats_of_several_tracks_are_the_first_ones() {
+        let grid = passage(16, false);
+        let chord = [
+            (1000, 60, 80),
+            (1200, 72, 88),
+            (1500, 58, 110),
+            (1900, 62, 45),
+            (4000, 65, 65),
+        ]
+        .map(|(at, key, velocity)| Attack {
+            at,
+            key,
+            velocity,
+            ticks: 180,
+        });
+        use ChordBeat::*;
+        for (how, at) in [
+            (First, 1000),
+            (Last, 1900),
+            (Loudest, 1500),
+            (Average, 1450),
+            (Highest, 1200),
+            (Lowest, 1500),
+        ] {
+            let groups = grid.chords(chord.to_vec(), how);
+            assert_eq!(groups.len(), 2);
+            assert_eq!((groups[0].at, groups[0].velocity), (at, 110));
+            assert_eq!(groups[1], chord[4]);
+        }
         let kick = vec![sound(1_000, 0.9), sound(50_000, 0.7)];
         let above = vec![sound(1_300, 0.2), sound(20_000, 0.3), sound(50_400, 0.95)];
         assert_eq!(
