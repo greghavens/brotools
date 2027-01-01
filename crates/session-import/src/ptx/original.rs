@@ -2,7 +2,7 @@
 use super::notice::Notice;
 use super::{
     Before, Earlier, FileId, Place, Sources, container,
-    document::Document,
+    document::{Document, Unread},
     exactly, identity,
     links::Links,
     local_audio, newcomers, read, recordings,
@@ -168,8 +168,8 @@ pub struct Original {
     /// The session came from an autosave of an earlier version, which showed mutes
     /// that move as part of the volume.
     folded: bool,
-    /// It came from one that read no controllers. It keeps what it plays, and has none.
-    bare: bool,
+    /// What the version that it came from did not read. It keeps what it plays.
+    bare: Unread,
     /// The number for the next track that `raw` does not have. None is used twice, also
     /// if its track is gone.
     next: u64,
@@ -193,6 +193,9 @@ struct Note {
     /// Controllers were read. Earlier versions do not say this.
     #[serde(default)]
     controllers: bool,
+    /// The same for comments of tracks.
+    #[serde(default)]
+    comments: bool,
     #[serde(default)]
     next: u64,
 }
@@ -305,7 +308,7 @@ impl Original {
             kept: false,
             answers: Answers::new(),
             folded: false,
-            bare: false,
+            bare: Default::default(),
             next: 0,
             ours: false,
         }
@@ -389,7 +392,7 @@ impl Original {
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
         out.seconds = Seconds::settle(&mut out.bytes, &self.answers)?;
         out.stale = Stale::of(&out.bytes);
-        if self.bare {
+        if self.bare.controllers {
             out.returning = Document::decode(&out.bytes)?.controlled();
         }
         Ok(out)
@@ -606,7 +609,8 @@ impl Original {
             disk: self.disk.as_ref().map(|d| sha256(d)),
             last: self.last.as_deref().cloned(),
             mutes_apart: !self.folded,
-            controllers: !self.bare,
+            controllers: !self.bare.controllers,
+            comments: !self.bare.comments,
             next: self.next,
         };
         publish(
@@ -642,7 +646,10 @@ impl Original {
             kept: false,
             answers: Answers::new(),
             folded: !about.mutes_apart,
-            bare: !about.controllers,
+            bare: Unread {
+                controllers: !about.controllers,
+                comments: !about.comments,
+            },
             next: about.next,
             ours: false,
         }))
