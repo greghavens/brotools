@@ -497,6 +497,61 @@ fn crossfaded_guitars_go_along_in_an_export() {
     wav(&home.join("Guitar.wav"), 1, 60_000);
     let project = home.join("Own.brotools");
     let mut now = Session::stems(&project, &[home.join("Guitar.wav")]).unwrap();
+    // Each constant mono recording plays in its own window. Compare the
+    // actual signal through the native mixer on both sides of the export.
+    let balances = [-1., -0.72, 0., 0.72, 1.];
+    let mut mix = now.clone();
+    mix.tracks = balances
+        .into_iter()
+        .enumerate()
+        .map(|(n, balance)| {
+            let mut track = now.tracks[0].clone();
+            track.name = format!("Mic {n}");
+            track.balance = balance;
+            let mut first = track.clips.remove(0);
+            first.start = 960 * n as u64;
+            first.frames = 480;
+            let mut second = first.clone();
+            second.start += 480;
+            second.offset = 480;
+            second.gain = 0.5;
+            track.clips = vec![first, second];
+            track
+        })
+        .collect();
+    mix.bind_media(&project).unwrap();
+    let render = |session: &Session, path: &Path| {
+        let mut player = session.prepare(path).unwrap();
+        let mut frames = vec![[0.; 2]; 4800];
+        player.play();
+        player.render(&mut frames);
+        frames
+    };
+    let before = render(&mix, &project);
+    let to = dir.path().join("Balances");
+    let made = export(&mix, (&project, &MediaPool::default()), &to).unwrap();
+    assert_eq!(made.missing, []);
+    let reopened = open(&made.finish().unwrap(), &Choices::default()).unwrap();
+    let after = render(&reopened.session, &reopened.project);
+    for (n, balance) in balances.into_iter().enumerate() {
+        let track = &reopened.session.tracks[n];
+        if balance == 0. {
+            assert!((track.gain - 10f32.powf(3. / 20.)).abs() < 0.001);
+        }
+        assert_eq!(track.clips.len(), 2);
+        assert!((track.clips[1].gain - 0.5).abs() < 0.001);
+        for i in 960 * n..960 * (n + 1) {
+            let sample = if i % 960 < 480 { 0.25 } else { 0.125 };
+            let expected = [1. - balance.max(0.), 1. + balance.min(0.)].map(|g| g * sample);
+            assert_eq!(before[i], expected);
+            for (actual, original) in after[i].into_iter().zip(before[i]) {
+                assert!(
+                    (actual - original).abs() < sample * 0.012,
+                    "frame {i}: {actual} vs {original}"
+                );
+            }
+        }
+    }
     let mut left = now.tracks.remove(0);
     let whole = left.clips.remove(0);
     left.clips.extend(
