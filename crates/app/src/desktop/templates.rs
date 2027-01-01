@@ -296,6 +296,7 @@ mod tests {
         // Nowhere to put it yet.
         assert!(studio.write_template(&saving("Full", true)).is_err());
         studio.rack.shelf.set_root(root.clone()).ok();
+        track_presets::check_bundle(&mut studio, &root)?;
         for (name, media) in [("Full", true), ("Empty", false)] {
             assert!(studio.write_template(&saving(name, media))?);
             // One at a time.
