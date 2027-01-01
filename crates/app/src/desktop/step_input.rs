@@ -415,7 +415,7 @@ impl Studio {
         let ids = self.surfaces.ids.iter().copied();
         let all = ids.zip(&doc.tracks).filter(|(_, t)| t.midi.is_some());
         let tracks: Vec<_> = all.map(|(id, t)| (id, t.name.clone())).collect();
-        let cursor = self.cursor;
+        let cursor = self.insertion();
         let steps = &mut self.editing.steps;
         steps.to = steps.to.filter(|to| tracks.iter().any(|t| t.0 == *to));
         if steps.to.is_none() {
@@ -445,7 +445,7 @@ impl Studio {
             steps.taken = steps.on.then_some(gone);
         }
         // The page may have chosen another destination just now.
-        self.editing.steps.settle(self.cursor);
+        self.editing.steps.settle(self.insertion());
         // What is held then is not entered later either.
         if !self.editing.steps.on || wrong || !self.stopped() {
             self.editing.steps.let_go();
@@ -574,17 +574,17 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let midi = at.and_then(|t| doc.tracks.get(t)?.midi.as_ref());
         let ppq = midi.ok_or("choose a destination first")?.ppq;
-        let same = |w: &Walk| w.track == track && w.cursor == self.cursor;
+        let same = |w: &Walk| w.track == track && w.cursor == self.insertion();
         if !self.editing.steps.walk.as_ref().is_some_and(same) {
-            let tick = self.score.tick_at_frame(self.cursor)?;
+            let tick = self.score.tick_at_frame(self.insertion())?;
             self.editing.steps.part_keys();
             self.editing.steps.walk = Some(Walk {
                 steps: Stepper::new(ppq, tick)?,
                 track,
                 at: at.unwrap_or_default(),
-                cursor: self.cursor,
+                cursor: self.insertion(),
                 own: BTreeSet::new(),
-                from: (tick, self.cursor),
+                from: (tick, self.insertion()),
             });
         }
         Ok(())
@@ -604,7 +604,7 @@ impl Studio {
         let after = walk.steps.place()?;
         let start = walk.from;
         let frame = match after == before {
-            true => self.cursor,
+            true => self.insertion(),
             false if after == start.0 => start.1,
             false => self.score.frame_at_tick(after)?,
         };
@@ -622,10 +622,11 @@ impl Studio {
             // A paused player would put the cursor back.
             self.lend_output();
             // Redo comes back here too.
-            self.cursor = frame.min(self.end);
+            self.put_insertion(frame.min(self.end));
             self.action(Action::Place(frame));
+            let cursor = self.insertion();
             if let Some(walk) = &mut self.editing.steps.walk {
-                walk.cursor = self.cursor;
+                walk.cursor = cursor;
             }
         }
         Ok(())

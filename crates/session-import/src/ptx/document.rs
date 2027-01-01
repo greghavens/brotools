@@ -2,10 +2,11 @@
 use super::{
     container::{Block, Container, Cursor},
     gain,
-    mixer::Mixer,
+    mixer::{Mixer, TAG},
 };
 use brotools_engine::Result;
 use serde::Serialize;
+use std::collections::BTreeSet;
 
 /// Musical positions set this bit and count from TICK_ORIGIN.
 const MUSICAL: u64 = 1 << 62;
@@ -103,6 +104,22 @@ pub(super) struct Note {
     pub key: u8,
     pub velocity: u8,
 }
+/// A move of the sustain pedal or the modulation wheel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Control {
+    pub at: i64,
+    pub number: u8,
+    pub value: u8,
+}
+/// The moves of a chunk of notes in time, and what is left out: other controllers by their
+/// numbers, and None for anything else.
+#[derive(Clone, Default)]
+pub(super) struct Controls {
+    pub moves: Vec<Control>,
+    pub odd: BTreeSet<Option<u32>>,
+}
+/// The controllers that real sessions have: the modulation wheel and the sustain pedal.
+pub(super) const CONTROLS: [u8; 2] = [1, 64];
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Tempo {
     pub at: i64,
@@ -132,6 +149,8 @@ pub(super) struct Document {
     pub midi_playlists: Vec<Playlist>,
     pub tracks: Vec<TrackRow>,
     pub notes: Vec<Vec<Note>>,
+    /// What belongs to the same notes.
+    pub controls: Vec<Controls>,
     pub tempos: Vec<Tempo>,
     pub markers: Vec<Marker>,
     pub gains: bool,
@@ -164,6 +183,7 @@ impl Document {
         let clips = rows(&c, 0x262a, 0x2629, audio_clip)?;
         let playlists = rows(&c, 0x1054, 0x1052, |c, b| playlist(c, b, 0x1050))?;
         let tracks = rows(&c, 0x1015, 0x1014, track)?;
+        let (notes, controls) = notes(&c)?;
         let doc = Self {
             rate,
             media: media(&c)?,
@@ -175,7 +195,8 @@ impl Document {
             playlists,
             midi_playlists: rows(&c, 0x1058, 0x1057, |c, b| playlist(c, b, 0x1056))?,
             tracks,
-            notes: notes(&c)?,
+            notes,
+            controls,
             tempos: tempos(&c)?,
             markers: markers(&c)?,
             plugins,
@@ -184,6 +205,25 @@ impl Document {
         };
         doc.check()?;
         Ok(doc)
+    }
+    /// The same as an earlier version read it, which knew no controllers.
+    pub fn without_controls(mut self, earlier: bool) -> Self {
+        if earlier {
+            self.controls.fill(Controls::default());
+        }
+        self
+    }
+    /// The MIDI tracks on which controllers show.
+    pub fn controlled(&self) -> Vec<String> {
+        let shows = |e: &Placement| {
+            let clip = &self.midi_clips[e.index];
+            let window = clip.offset..clip.offset.saturating_add_unsigned(clip.ticks);
+            let mut moves = self.controls[clip.chunk].moves.iter();
+            moves.any(|c| window.contains(&c.at))
+        };
+        let all = self.midi_playlists.iter();
+        let all = all.filter(|l| l.events.iter().any(shows));
+        all.map(|l| l.name.clone()).collect()
     }
     /// Every cross-reference must resolve before any edit is trusted.
     fn check(&self) -> Result<()> {
@@ -405,13 +445,15 @@ fn track(c: &Container, b: &Block) -> Result<TrackRow> {
 }
 
 const NOTE_BYTES: usize = 35;
-fn notes(c: &Container) -> Result<Vec<Vec<Note>>> {
+/// The notes of each clip, and the controllers with them.
+type Sheets = (Vec<Vec<Note>>, Vec<Controls>);
+fn notes(c: &Container) -> Result<Sheets> {
     let Some(block) = c.top(0x2000)? else {
-        return Ok(vec![]);
+        return Ok(Default::default());
     };
     let mut r = c.read(block);
     let count = r.u32()?;
-    let mut chunks = Vec::new();
+    let (mut chunks, mut moves) = (Vec::new(), Vec::new());
     for _ in 0..count {
         if r.take(6)? != b"MdChun" {
             return Err("unrecognized MIDI chunk".into());
@@ -422,11 +464,21 @@ fn notes(c: &Container) -> Result<Vec<Vec<Note>>> {
         if chunk.take(5)? != b"MdNLB" {
             return Err("unrecognized MIDI note list".into());
         }
-        chunk.skip(6)?;
+        chunk.skip(2)?;
+        let size = chunk.u32()? as usize;
+        let behind = chunk.rest();
         let count = chunk.u32()? as usize;
         if count > chunk.rest().len() / NOTE_BYTES {
             return Err("truncated MIDI note list".into());
         }
+        // Behind the notes is how each was played. Only generated ones lack that and a size.
+        moves.push(match size {
+            0 if behind.len() == 4 + NOTE_BYTES * count => Controls::default(),
+            n if n == 22 + (NOTE_BYTES + 12) * count => {
+                controls(behind.get(size..).unwrap_or_default())
+            }
+            _ => controls(&[]),
+        });
         let mut list = Vec::with_capacity(count);
         for _ in 0..count {
             let mut n = Cursor::new(chunk.take(NOTE_BYTES)?);
@@ -450,7 +502,65 @@ fn notes(c: &Container) -> Result<Vec<Vec<Note>>> {
         list.sort_by_key(|n| n.at);
         chunks.push(list);
     }
-    Ok(chunks)
+    Ok((chunks, moves))
+}
+/// The lists of controllers that follow the notes, each with its own name, version and
+/// size. Those that are not known or do not add up are left out on their own.
+fn controls(data: &[u8]) -> Controls {
+    fn framed<'a>(r: &mut Cursor<'a>, name: &[u8]) -> Result<Cursor<'a>> {
+        if r.take(name.len())? != name {
+            return Err("unrecognized list of controllers".into());
+        }
+        let size = r.u32()? as usize;
+        Ok(Cursor::new(r.take(size)?))
+    }
+    let list = |mut list: Cursor, out: &mut Controls| -> Result<()> {
+        let mut kind = framed(&mut list, b"Mdss\x01\0")?;
+        let (sort, n) = (kind.u8()?, kind.u32()?);
+        let number = CONTROLS.into_iter().find(|c| u32::from(*c) == n);
+        let Some(number) = number.filter(|_| sort == 2) else {
+            out.odd.insert((sort == 2).then_some(n));
+            return Ok(());
+        };
+        let mut rows = framed(&mut list, b"MdCD\x01\0")?;
+        let mut own = Vec::new();
+        for _ in 0..rows.u32()? {
+            let (at, value) = (Position::decode(rows.u64()?)?, rows.u32()?);
+            let (Position::Ticks(at), Ok(value @ 0..=127)) = (at, u8::try_from(value)) else {
+                return Err("unknown move of a controller".into());
+            };
+            own.push(Control { at, number, value });
+        }
+        if [kind.rest(), rows.rest(), list.rest()].concat().is_empty() {
+            out.moves.extend(own);
+            return Ok(());
+        }
+        Err("a list of controllers does not add up".into())
+    };
+    let mut out = Controls::default();
+    let mut r = Cursor::new(data);
+    let mut all = || -> Result<()> {
+        for _ in 0..r.u32()? {
+            let own = framed(&mut r, b"MdCDS\x02\0")?;
+            if list(own, &mut out).is_err() {
+                out.odd.insert(None);
+            }
+        }
+        // All real ones end like this, with a number of their own.
+        let end = framed(&mut r, b"MdES\x01\0")?;
+        let end = end.rest() == b"MdTEL\x01\0\x04\0\0\0\0\0\0\0";
+        let end = end && r.take(8)? == [0, 0, 0, 0, TAG as u8, 0, 0, 0];
+        r.skip(8)?;
+        match end && r.rest() == [1] {
+            true => Ok(()),
+            false => Err("more than the lists of controllers".into()),
+        }
+    };
+    if all().is_err() {
+        out.odd.insert(None);
+    }
+    out.moves.sort_by_key(|c| c.at);
+    out
 }
 fn tempos(c: &Container) -> Result<Vec<Tempo>> {
     let Some(block) = c.top(0x2028)? else {

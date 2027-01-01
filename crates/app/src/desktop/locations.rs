@@ -84,7 +84,10 @@ impl Studio {
         }
     }
     pub(super) fn go_to_location(&mut self, location: &Location) -> Result<()> {
-        self.picked();
+        // Apart from the Timeline nothing else is chosen.
+        if self.split.is_none() {
+            self.picked();
+        }
         if location.end.is_some()
             || self
                 .cycle
@@ -97,7 +100,10 @@ impl Studio {
                 .recall(location.end.map(|end| location.start..end));
         }
         if self.dynamic.on {
-            self.run(Action::Place(location.start))?;
+            self.place_time(location.start)?;
+        }
+        if let Some(split) = &mut self.split {
+            split.range = location.start..location.end.unwrap_or(location.start);
         }
         self.run(Action::Seek(location.start))?;
         if self.zoom > 1. {

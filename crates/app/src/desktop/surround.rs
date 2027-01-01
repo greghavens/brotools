@@ -161,7 +161,7 @@ impl Studio {
         let free = |n: &String| !folder.join(format!("{n}.wav")).exists();
         let options = Mixdown {
             sources: vec![MixSource::Output(output)],
-            range: self.time_range().filter(|r| !r.is_empty()),
+            range: self.timeline_range().filter(|r| !r.is_empty()),
             name: names.find(free).ok_or("no name left")?,
             folder,
             format: Format::Interleaved,

@@ -32,7 +32,7 @@ fn playback_starts_from_its_own_marker_and_the_insertion_stays() -> Result<()> {
     assert!(turned > 0, "{all:?}");
     // The insertion goes elsewhere, and playback goes on.
     let before = desk.studio.cursor;
-    desk.studio.run(Action::Place(5_000))?;
+    desk.studio.place_time(5_000)?;
     let all = played(&mut desk, 1);
     assert!(all[0].abs_diff(before) < 12_000 && all[0] >= 24_000);
     // The marker takes it along, also to where the loop is over.
@@ -57,7 +57,7 @@ fn playback_starts_from_its_own_marker_and_the_insertion_stays() -> Result<()> {
     assert!(at > 40_000 && desk.studio.dynamic.at == at);
     // A new selection takes the marker along, if that is wanted.
     desk.studio.preferences.stays = false;
-    desk.studio.span = Some(tools::Span::over(0..=0, &(6_000..18_000)));
+    desk.studio.set_time(6_000..18_000, false);
     desk.poll();
     assert_eq!(desk.studio.dynamic.at, 6_000);
     assert_eq!(desk.studio.cycle.active(), Some(6_000..18_000));

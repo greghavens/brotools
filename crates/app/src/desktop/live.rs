@@ -892,7 +892,7 @@ impl Studio {
             let range = self.sync.range.clone();
             return (self.cursor, range, false);
         }
-        let range = self.time_range();
+        let range = self.timeline_range();
         let range = range.filter(|_| !self.tape.mode.punches());
         let round = self.goes_round();
         let looped = self.tape.mode == Mode::Loop || round.is_some();

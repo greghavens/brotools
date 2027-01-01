@@ -82,19 +82,23 @@ fn read(units: Units, n: usize, at: u64, text: &str, bars: &Bars) -> Option<u64>
 }
 
 impl Studio {
-    /// The selection, or the cursor by itself.
+    /// The Timeline selection, or the cursor by itself.
     pub(super) fn rolled(&self) -> std::ops::Range<u64> {
         // An empty one stays behind when the cursor moves.
-        self.time_range().unwrap_or(self.cursor..self.cursor)
+        let range = self.timeline_range();
+        // Apart from the Edit selection a point is where playback comes back to.
+        let at = self.began.filter(|_| self.split.is_some());
+        let at = at.unwrap_or(self.cursor);
+        range.unwrap_or(at..at)
     }
     /// Sets the pre-roll or the post-roll from the cursor.
     pub(super) fn point_rolls(&mut self) {
         let range = self.rolled();
-        if (range.start..=range.end).contains(&self.cursor) {
+        if (range.start..=range.end).contains(&self.insertion()) {
             self.status = "The cursor is not before or after the selection".into();
             return;
         }
-        self.rolls.point(&range, self.cursor);
+        self.rolls.point(&range, self.insertion());
     }
     /// The button and the amount of one of them in the transport.
     pub(super) fn roll_field(&mut self, ui: &mut egui::Ui, n: usize, button: Rect, value: Rect) {

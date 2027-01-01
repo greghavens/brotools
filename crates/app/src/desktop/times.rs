@@ -480,7 +480,7 @@ impl Studio {
         window.follow(
             doc,
             &bars,
-            range.unwrap_or(self.cursor..self.cursor),
+            range.unwrap_or_else(|| self.edited()),
             self.units,
         );
         let (mut open, mut apply) = (true, false);
@@ -510,7 +510,7 @@ impl Studio {
             return;
         };
         let bars = Bars::new(doc, &self.score);
-        let at = self.rolled().start;
+        let at = self.edited().start;
         let number = bars.number(bars.place(at).0);
         self.editing.dialog = Some(edit_dialogs::Dialog::Number(number, number));
     }

@@ -4,6 +4,7 @@ use brotools_engine::{Moves, Snap};
 use edits::{Command, Cut, Select};
 use egui::{Key, Modifiers};
 use gain_commands::Gain;
+use linking::Ends;
 use special::Special;
 
 /// A command that is listed in its place and not built yet.
@@ -207,9 +208,16 @@ impl Studio {
         ui.separator();
         p.item(ui, open, "Select All", "Ctrl+A", Do::Ask(Self::select_all));
         ui.menu_button("Selection", |ui| {
-            later(ui, &["Play Edit", "Play Timeline"]);
-            later(ui, &["Change Timeline to Match Edit"]);
-            later(ui, &["Change Edit to Match Timeline"]);
+            let apart = open && self.split.is_some();
+            p.item(ui, open, "Play Edit", "Alt+[", Do::Ask(Self::play_edit));
+            let play = Do::Ask(Self::play_timeline);
+            p.item(ui, open, "Play Timeline", "Alt+]", play);
+            let name = "Change Timeline to Match Edit";
+            let ask = Do::Ask(|s| s.time_to_edit(Ends::Both));
+            p.item(ui, apart, name, "Alt+Shift+5", ask);
+            let name = "Change Edit to Match Timeline";
+            let ask = Do::Ask(|s| s.edit_to_time(Ends::Both));
+            p.item(ui, apart, name, "Alt+Shift+6", ask);
             ui.separator();
             p.item(ui, any, "Double Selection", "", Select::Double);
             p.item(ui, any, "Halve Selection", "", Select::Halve);
@@ -467,6 +475,32 @@ impl Studio {
                 Command::Trim(Cut::File(true, true)).into(),
             ),
             (all | start, Key::P, ask(Self::turn_dynamic)),
+            (alt, Key::OpenBracket, ask(Self::play_edit)),
+            (alt, Key::CloseBracket, ask(Self::play_timeline)),
+            (alt | shift, Key::Num5, ask(|s| s.time_to_edit(Ends::Both))),
+            (alt | shift, Key::Num6, ask(|s| s.edit_to_time(Ends::Both))),
+            (shift, Key::Slash, ask(Self::turn_link)),
+            (shift, Key::Questionmark, ask(Self::turn_link)),
+            (
+                alt | start | shift,
+                Key::Num0,
+                ask(|s| s.edit_to_time(Ends::Start)),
+            ),
+            (
+                all | start | shift,
+                Key::Num0,
+                ask(|s| s.edit_to_time(Ends::End)),
+            ),
+            (
+                alt | start | shift,
+                Key::O,
+                ask(|s| s.time_to_edit(Ends::Start)),
+            ),
+            (
+                all | start | shift,
+                Key::O,
+                ask(|s| s.time_to_edit(Ends::End)),
+            ),
             (all | start, Key::S, Do::Act(Action::Save(true))),
             (all | start, Key::F, Command::Crossfade.into()),
             (all | start, Key::B, ask(Self::clear_whole)),

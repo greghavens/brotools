@@ -44,7 +44,7 @@ pub(super) struct Choices {
 impl Studio {
     fn choice_key(&self) -> Key {
         let count = |h: &Hand| (h.turn, h.chosen.len());
-        let still = self.playback.is_none() || self.paused;
+        let still = self.rests();
         let windows = self.editors.open.iter();
         Key {
             selection: self.selection,
@@ -52,7 +52,7 @@ impl Studio {
             lost: self.lost_lane(),
             made: self.editing.made.clone(),
             target: self.paste_target,
-            cursor: still.then_some(self.cursor),
+            cursor: still.then_some(self.insertion()),
             edit: count(&self.editors.edit),
             windows: windows
                 .map(|e| (e.id, e.hand.turn, e.hand.chosen.len()))
@@ -63,7 +63,7 @@ impl Studio {
     }
     /// Look at the selection, and keep it with the steps made since last time.
     pub(super) fn note_choice(&mut self) {
-        self.editors.leave_mark(self.cursor);
+        self.editors.leave_mark(self.insertion());
         // A window that is being drawn is not in the list.
         if self.editors.away {
             return;
@@ -171,9 +171,9 @@ impl Studio {
         } else {
             self.auto_lanes.lost = false;
         }
-        let still = self.playback.is_none() || self.paused;
+        let still = self.rests();
         if let Some(cursor) = key.cursor.filter(|_| still) {
-            self.cursor = cursor.min(self.end);
+            self.put_insertion(cursor.min(self.end));
         }
         self.settle_point();
         let seen = |t| t < tracks && board::seen(&doc, t);

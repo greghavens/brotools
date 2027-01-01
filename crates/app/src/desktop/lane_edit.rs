@@ -528,7 +528,7 @@ impl Studio {
         }
         let range = self.span.as_ref().map(tools::Span::range);
         let range = range.filter(|r| keeps == Some(r));
-        let range = range.unwrap_or(self.cursor..self.cursor);
+        let range = range.unwrap_or(self.insertion()..self.insertion());
         self.choose_lane(i);
         self.span = Some(tools::Span::over(i..=i, &range).in_lane(Some(lane)));
     }
