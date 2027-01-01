@@ -185,8 +185,16 @@ impl Desk {
                 thread::sleep(SOON);
             }
         }
-        Answer::Done.write(to)
+        Answer::Done.write(to)?;
+        linger(asks);
+        Ok(())
     }
+}
+/// Stays until Bro Tools has read the last word and cut the line. Windows can throw
+/// away what was not read yet when the one who said it ends.
+fn linger(asks: &Receiver<Result<Ask>>) {
+    let until = Instant::now() + Duration::from_secs(1);
+    while let Ok(Ok(_)) = asks.recv_timeout(until.saturating_duration_since(Instant::now())) {}
 }
 /// Serves one plug-in until `from` ends. That is noticed even while the plug-in
 /// hangs, and `gone` is called then. `open` makes the plug-in.
@@ -223,6 +231,7 @@ pub fn serve(
     };
     let refuse = |to: &mut _, why: String| {
         Answer::Refused(why.clone()).write(to)?;
+        linger(&asks);
         Err(why.into())
     };
     if version != VERSION {
