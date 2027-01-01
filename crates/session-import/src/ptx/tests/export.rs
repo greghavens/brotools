@@ -1,10 +1,8 @@
 //! A Bro Tools session as a new Pro Tools session.
 use super::super::export::{BLANK, SKELETONS, blanks, export};
 use super::super::lanes;
-use super::add::{grouped_as, sending};
-use super::newcomers::one_sided;
-use super::order::layout_with;
-use super::recordings::{Song, part, record};
+use super::recordings::Song;
+use super::start::start;
 use super::*;
 use brotools_engine::{FadeShape, Fades, MediaPool, Pan, Track};
 use std::sync::Arc;
@@ -17,52 +15,7 @@ const TRACKS: [&str; 3] = [
 ];
 /// The document that an export begins with. The files in the source are these.
 fn skeleton(depths: usize) -> Vec<u8> {
-    let own = blanks(depths);
-    let count = own.len() as u32;
-    let mut names = (count + 1).to_le_bytes().to_vec();
-    let mut row = |kind: u8, parent: u32, name: &str, end: &[u8; 4]| {
-        names.push(kind);
-        names.extend(parent.to_le_bytes());
-        names.extend(text(name));
-        names.extend(end);
-    };
-    row(1, u32::MAX, "Audio Files", &[0; 4]);
-    own.iter().for_each(|b| row(2, 0, &b.0, b"EVAW"));
-    let mut media = vec![
-        count.to_le_bytes().to_vec(),
-        block(0x103a, 1, &names),
-        block(0x103a, 1, &[0; 4]),
-    ];
-    let mut clips = vec![];
-    for (n, (name, channels, bits)) in (0..).zip(&own) {
-        let kind = [*channels as u8, *bits as u8];
-        media.push(record(n + 1, kind, BLANK.into(), "Bro Tools", 0, 0));
-        let stem = name.trim_end_matches(".wav");
-        match channels {
-            1 => clips.push(part(stem, 0, BLANK, n, 0)),
-            _ => {
-                clips.push(part(&format!("{stem}.L"), 0, BLANK, n, 0));
-                clips.push(part(&format!("{stem}.R"), 0, BLANK, n, 1));
-            }
-        }
-    }
-    let lists = [TRACKS[0], TRACKS[1], TRACKS[1]].map(|n| playlist(0x1052, 0x1050, n, &[]));
-    let mut blocks = vec![
-        block(0x1004, 2, &media.concat()),
-        list(0x262a, &clips),
-        list(0x2630, &[]),
-        list(0x1054, &lists),
-        list(0x1015, &[track(TRACKS[0], &[0]), track(TRACKS[1], &[1, 2])]),
-        tempo(&[(0, 120.)]),
-        list(0x2030, &[]),
-    ];
-    blocks.extend(mixer::names::three(TRACKS));
-    blocks.push(grouped_as(&[0, 1, 2]));
-    blocks.push(layout_with(&[0, 1, 2]));
-    // The list of paths is made with them.
-    blocks.push(block(0x1022, 3, &[0; 12]));
-    blocks.push(block(0x210c, 1, &[0; 4]));
-    one_sided(&sending(&document(&blocks, 0xc5), false))
+    start(TRACKS, &blanks(depths), BLANK)
 }
 
 #[test]
@@ -319,8 +272,8 @@ pub fn is_laid_out_as_real(raw: &[u8]) {
     let plain = |n: &tree::Node| n.clone().flat().unwrap().clone();
     let mut tree = tree::Document::read(raw).unwrap();
     let mut same = 0;
-    // Others have colors, or are at samples.
-    let known = |b: &[u8]| b[2..4] == [1, 9] && b.ends_with(&[0xff; 8]);
+    // Others are of an older kind, or at musical places.
+    let known = |b: &[u8]| b[2..4] == [3, 9] && b.ends_with(&[0; 36]);
     for row in tree.table(0x2030).unwrap().nodes() {
         let real = plain(row);
         if !known(&real) {
@@ -332,9 +285,14 @@ pub fn is_laid_out_as_real(raw: &[u8]) {
         }));
         let name = std::str::from_utf8(name).unwrap();
         let at = u64::from_le_bytes(rest[..8].try_into().unwrap());
-        let id = real[real.len() - 24..real.len() - 8].try_into().unwrap();
+        let end = real.len();
+        let id = real[end - 105..end - 89].try_into().unwrap();
+        // The number of its color is ahead of the count of the tracks and their blocks.
+        let of = end - 105 - 23 - 17 * strips - 4 - 2;
+        let of = i16::from_le_bytes([real[of], real[of + 1]]);
+        let color = (of, real[end - 68..end - 61].try_into().unwrap());
         let number = u16::from_le_bytes([real[0], real[1]]);
-        assert!(plain(&fresh::marker(number, name, at, strips, id)) == real);
+        assert!(plain(&fresh::marker(number, (name, at), strips, id, color)) == real);
         same += 1;
     }
     println!(
