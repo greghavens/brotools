@@ -1158,15 +1158,15 @@ impl Studio {
         let (all, alt, shift) = (Modifiers::COMMAND, Modifiers::ALT, Modifiers::SHIFT);
         let mut keys = playlists::keys();
         keys.extend([
-            (all | alt | shift, Key::N, Do::NewFolder),
-            (all, Key::G, Do::Group(groups::Act::New)),
-            (alt | shift, Key::D, Do::Duplicate),
-            (alt | shift, Key::R, Do::Batch),
-            (shift, Key::F, Do::Fold),
-            (shift, Key::Q, Do::MuteSends(Bank::All)),
-            (shift, Key::Num4, Do::MuteSends(Bank::First)),
-            (shift, Key::Num5, Do::MuteSends(Bank::Second)),
-            (alt, Key::C, Do::ClearClips),
+            (all | alt | shift, Key::N, Do::NewFolder, false),
+            (all, Key::G, Do::Group(groups::Act::New), false),
+            (alt | shift, Key::D, Do::Duplicate, false),
+            (alt | shift, Key::R, Do::Batch, false),
+            (shift, Key::F, Do::Fold, false),
+            (shift, Key::Q, Do::MuteSends(Bank::All), false),
+            (shift, Key::Num4, Do::MuteSends(Bank::First), false),
+            (shift, Key::Num5, Do::MuteSends(Bank::Second), false),
+            (alt, Key::C, Do::ClearClips, false),
         ]);
         let hit = ctx.input_mut(|i| {
             let at = i.events.iter().position(|e| {
@@ -1191,14 +1191,11 @@ impl Studio {
                 } => keys
                     .iter()
                     .find(|k| k.1 == key && start::exact(modifiers, k.0))
-                    .map(|k| (k.2, repeat)),
+                    .map(|k| (k.2, repeat && !k.3)),
                 _ => None,
             }
         });
-        // A key that is held down would mute and open them in turn.
-        if let Some((what, repeat)) = hit
-            && !(repeat && matches!(what, Do::MuteSends(_)))
-        {
+        if let Some((what, false)) = hit {
             self.track_do(what);
         }
         hit.is_some()
