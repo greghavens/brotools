@@ -62,7 +62,8 @@ fn round(from: i64, to: i64, played: &[(i64, [u8; 3])]) -> Round {
     }
 }
 /// Whether this takes less than five seconds, at best of three times. A busy
-/// computer can hold up one of them, and what is slow is so every time.
+/// computer can hold up one of them. This finds what is slow in every one, and not
+/// what is slow only the first time.
 #[track_caller]
 fn in_time(doc: &Session, work: impl Fn(&mut Session)) {
     let mut took = vec![];

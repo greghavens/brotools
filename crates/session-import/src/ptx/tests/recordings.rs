@@ -1438,7 +1438,7 @@ fn a_take_with_a_file_for_each_side_is_kept() {
 /// Each of them makes way for the next one of the same name or file, but not for ever.
 #[test]
 fn many_takes_that_shut_each_other_out_are_given_up() {
-    for linked in [true, false] {
+    'kind: for linked in [true, false] {
         let mut song = Song::new(&blocks(0));
         let mut other = song.track("Wide").clips[0].clone();
         other.start += 9_000_000;
@@ -1459,7 +1459,10 @@ fn many_takes_that_shut_each_other_out_are_given_up() {
             let mut name = name.collect::<String>() + ".wav";
             if linked {
                 name = format!("take{n}.wav");
-                fs::hard_link(song.file("abcdefg.wav"), song.file(&name)).unwrap();
+                if fs::hard_link(song.file("abcdefg.wav"), song.file(&name)).is_err() {
+                    // The disk has none, or not so many.
+                    continue 'kind;
+                }
             } else {
                 take(&song.file(&name), MONO, 48_000, 90);
             }

@@ -46,7 +46,8 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         ("test/half", 600, false),
         ("test/crash/30", 1500, true),
         ("test/hang/30", 3500, true),
-        ("test/slow/30/600", 1200, false),
+        // Long enough for a busy computer, and short of one that hangs.
+        ("test/slow/30/1200", 1800, false),
     ] {
         let mut desk = Desk::new()?;
         // One plays, and the other is on a track that records.
@@ -113,6 +114,7 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
             // All that the inputs gave before the stop is there.
             let end = clip.offset + clip.frames;
             assert!(end >= given, "{id} {i} ends at {end} of {given}");
+            assert!(clip.frames >= LONG, "{id} {i} has {} frames", clip.frames);
             let wanted = (0..clip.frames).flat_map(|n| {
                 let at = (clip.offset + n) as usize;
                 channels.iter().map(move |c| signal(*c, at))
@@ -144,6 +146,18 @@ impl Desk {
             let wire = mix::Wire::Found(track, Box::new(echo(id)));
             desk.studio.rewire(wire)?;
         }
+        Ok((desk, plugs))
+    }
+    /// The same in a session that does not end while anything is waited for. The
+    /// simulated interface can be far ahead of a plug-in that is started again.
+    fn hosting_long(ids: &[&str]) -> Result<(Self, Plugs)> {
+        let (mut desk, plugs) = Self::hosting(ids)?;
+        let doc = desk.studio.doc.as_mut().unwrap();
+        // A turn of 256 frames takes 5 ms at least.
+        doc.minimum_frames = Some(LIMIT.as_secs() * 256 * 200 + LONG);
+        let (doc, path) = (doc.clone(), desk.studio.path.clone());
+        let pool = desk.studio.pool.clone();
+        desk.studio.refresh(doc, path, pool)?;
         Ok((desk, plugs))
     }
     fn look(&mut self) {
@@ -263,7 +277,7 @@ fn a_save_has_the_state_of_what_plays() -> Result<()> {
 }
 #[test]
 fn a_save_goes_on_without_one_that_is_off() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/crash/3"])?;
+    let (mut desk, plugs) = Desk::hosting_long(&["test/crash/3"])?;
     let hosting = desk.opened(&plugs, 0);
     desk.studio.run(Action::Play)?;
     // It crashes again and again, until it stays off.
@@ -602,7 +616,7 @@ fn undo_goes_back_to_where_a_control_really_stood() -> Result<()> {
 }
 #[test]
 fn a_render_with_old_settings_has_to_be_wanted() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/crash/3"])?;
+    let (mut desk, plugs) = Desk::hosting_long(&["test/crash/3"])?;
     let hosting = desk.opened(&plugs, 0);
     desk.studio.run(Action::Play)?;
     desk.until("is off", |_| {
@@ -741,7 +755,7 @@ fn each_save_writes_what_it_was_asked_for() -> Result<()> {
 }
 #[test]
 fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/half", "test/half", "test/half"])?;
+    let (mut desk, plugs) = Desk::hosting_long(&["test/half", "test/half", "test/half"])?;
     // Whatever opens from here on is not in a player with this.
     let before = plugs.stamp();
     // One crashes while the take goes on.
