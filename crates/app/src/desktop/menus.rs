@@ -86,6 +86,12 @@ impl Studio {
                         self.ask_export();
                     }
                 });
+                let score = self.editors.open.iter().any(|e| e.score);
+                let print = egui::Button::new("Print Score…").shortcut_text("Ctrl+P");
+                if ui.add_enabled(score, print).clicked() {
+                    ui.close();
+                    self.ask_for_print();
+                }
                 // One window shares, opens and shows what the others do.
                 for name in ["Share Session…", "Open Shared Session…"] {
                     if ui.button(name).clicked() {
