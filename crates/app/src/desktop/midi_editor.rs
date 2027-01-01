@@ -333,7 +333,16 @@ impl Editor {
 }
 
 /// What a window asks of the program around it.
+#[derive(Clone, Copy)]
+enum Insert {
+    Key,
+    Meter,
+    Chord,
+    Ruler,
+    Track,
+}
 enum Ask {
+    Insert(Insert),
     Operations,
     Events,
     Score,
@@ -800,6 +809,7 @@ impl Studio {
         self.spot_note(ui.ctx(), Some(ed.id), &mut hand);
         ed.hand = hand;
         match asked {
+            Some(Ask::Insert(kind)) => self.insert_from_notes(ed, kind),
             Some(Ask::Operations) => self.operations(ui.ctx(), None),
             Some(Ask::Events) => self.open_event_list(ed.pencil.first().copied()),
             Some(Ask::Twin) => {
@@ -844,6 +854,32 @@ impl Studio {
     fn soloed(&self, shown: &BTreeSet<usize>) -> (bool, bool) {
         let mut on = shown.iter().map(|t| self.solo.has(*t));
         (!shown.is_empty() && on.clone().all(|s| s), on.any(|s| s))
+    }
+    fn insert_from_notes(&mut self, ed: &Editor, kind: Insert) {
+        let Some(doc) = &self.doc else { return };
+        let bars = Bars::new(doc, &self.score);
+        let cursor = self.insertion();
+        let tick = self.editors.exact(cursor, &bars);
+        let frame = tick.map_or(cursor, |t| bars.frame(t));
+        match kind {
+            Insert::Key | Insert::Chord => self.harmony_at(matches!(kind, Insert::Chord), tick),
+            Insert::Meter => self.meter_at(frame),
+            Insert::Ruler => self.marker_at(frame, None),
+            Insert::Track => {
+                let focused = self
+                    .paste_target
+                    .filter(|i| ed.pencil.contains(i))
+                    .or_else(|| ed.pencil.first().copied());
+                let Some(track) = focused
+                    .and_then(|i| doc.tracks.get(i))
+                    .filter(|t| !t.props.aside)
+                else {
+                    self.status = "Choose a pencil track first".into();
+                    return;
+                };
+                self.marker_at(frame, Some(track.name.clone()));
+            }
+        }
     }
     fn muted(&self, shown: &BTreeSet<usize>) -> (bool, bool) {
         let Some(doc) = &self.doc else {
@@ -2339,7 +2375,21 @@ fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked:
 
         ui.menu_button("Pencil Tools", |ui| shapes(ui, ed));
     });
-    ui.add_enabled(false, egui::Button::new("Insert"));
+    ui.menu_button("Insert", |ui| {
+        for (name, kind) in [
+            ("Key Signature…", Insert::Key),
+            ("Meter…", Insert::Meter),
+            ("Chord Symbol…", Insert::Chord),
+            ("Marker on Ruler", Insert::Ruler),
+            ("Marker on Track", Insert::Track),
+        ] {
+            let enabled = !matches!(kind, Insert::Track) || !ed.pencil.is_empty();
+            if ui.add_enabled(enabled, egui::Button::new(name)).clicked() {
+                *asked = Some(Ask::Insert(kind));
+                ui.close();
+            }
+        }
+    });
     ui.separator();
     for (name, act, on) in [
         ("Cut", Do::Cut, any),
