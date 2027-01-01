@@ -887,7 +887,14 @@ fn instrument_tracks_go_along_in_an_export() {
         *tree.table(0x2028).unwrap().flat().unwrap() = table;
         let file = path.with_file_name(format!("{label}.ptx"));
         fs::write(&file, tree.write().unwrap()).unwrap();
-        let there = open(&file, &Choices::default()).unwrap().session;
+        let opened = open(&file, &Choices::default()).unwrap();
+        assert!(
+            opened
+                .left_out
+                .iter()
+                .any(|s| s.contains("Song start left"))
+        );
+        let there = opened.session;
         let score = brotools_engine::midi::Score::compile(&there).unwrap();
         assert_eq!(score.start(), 0);
         let events = &there.tracks[0].midi.as_ref().unwrap().events;
