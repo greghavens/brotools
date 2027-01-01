@@ -49,5 +49,13 @@ pub fn said(told: Option<&Heard>, after: i64) -> f32 {
 }
 #[allow(dead_code)]
 pub fn asked() -> bool {
-    std::env::var("BROTOOLS_TEST_PLUGIN").is_ok_and(|all| all.split(',').any(|w| w == "tells"))
+    wanted("tells")
+}
+/// They have a key input, and add to their own sound what comes in there.
+#[allow(dead_code)]
+pub fn keyed() -> bool {
+    wanted("key")
+}
+fn wanted(what: &str) -> bool {
+    std::env::var("BROTOOLS_TEST_PLUGIN").is_ok_and(|all| all.split(',').any(|w| w == what))
 }

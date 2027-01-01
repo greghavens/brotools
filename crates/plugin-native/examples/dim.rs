@@ -13,7 +13,7 @@ use std::{
     ffi::c_void,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -32,6 +32,8 @@ impl<G: Give> Given for Ours<G> {
         this
     }
 }
+/// Somebody has opened the key input.
+static SIDE: AtomicBool = AtomicBool::new(false);
 struct Maker;
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
@@ -122,19 +124,19 @@ unsafe extern "system" fn mode(_: This, _: i32) -> i32 {
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
-unsafe extern "system" fn how_many(_: This, media: i32, _: i32) -> i32 {
-    i32::from(media == 0)
+unsafe extern "system" fn how_many(_: This, media: i32, way: i32) -> i32 {
+    i32::from(media == 0) + i32::from(media == 0 && way == 0 && tells::keyed())
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
-unsafe extern "system" fn bus(_: This, media: i32, way: i32, _: i32, to: *mut Bus) -> i32 {
+unsafe extern "system" fn bus(_: This, media: i32, way: i32, n: i32, to: *mut Bus) -> i32 {
     let own = Bus {
         media,
         way,
         channels: 2,
         name: [0; 128],
-        kind: 0,
-        flags: 1,
+        kind: n,
+        flags: 1 - n as u32,
     };
     unsafe { to.write(own) };
     OK
@@ -146,7 +148,10 @@ unsafe extern "system" fn routing(_: This, _: This, _: This) -> i32 {
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
-unsafe extern "system" fn open_bus(_: This, _: i32, _: i32, _: i32, _: u8) -> i32 {
+unsafe extern "system" fn open_bus(_: This, _: i32, way: i32, n: i32, on: u8) -> i32 {
+    if (way, n) == (0, 1) {
+        SIDE.store(on != 0, Relaxed);
+    }
     OK
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
@@ -212,7 +217,11 @@ struct Sound {
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn arrange(_: This, _: *mut u64, i: i32, _: *mut u64, o: i32) -> i32 {
-    if (i, o) == (1, 1) { OK } else { NO }
+    if (i, o) == (1 + i32::from(tells::keyed()), 1) {
+        OK
+    } else {
+        NO
+    }
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
@@ -252,7 +261,7 @@ unsafe extern "system" fn process(this: This, data: *mut Data) -> i32 {
         }
         let level = f64::from_bits(own.level.load(Relaxed)) as f32;
         let tells = tells::asked();
-        let level = if tells { 1. } else { level };
+        let level = if tells || tells::keyed() { 1. } else { level };
         // All that is valid of the place, or nothing.
         let now = data
             .context
@@ -279,6 +288,10 @@ unsafe extern "system" fn process(this: This, data: *mut Data) -> i32 {
             let old = line.remove(0);
             line.push(match tells {
                 true => [tells::said(now.as_ref(), n as i64); 2],
+                false if SIDE.load(Relaxed) => {
+                    let side = *(*data.buses[0].add(1)).all.cast::<[*mut f32; 2]>();
+                    [0, 1].map(|c| *i[c].add(n) + *side[c].add(n))
+                }
                 false => i.map(|c| *c.add(n)),
             });
             for (to, x) in o.into_iter().zip(old) {
