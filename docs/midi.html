@@ -145,6 +145,22 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
 <p><strong>Note Length</strong> is how much of its step a note sounds. <strong>Set Velocity To</strong> gives all notes the same velocity.</p>
 <p>A pad or controller can press the three buttons. Click the field below a button, play the pad, and press <kbd>Enter</kbd>. <kbd>Backspace</kbd> removes it.</p>
 <p>With <strong>Enable Numeric Keypad Shortcuts</strong>, the keys <kbd>1</kbd> <kbd>2</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> <kbd>7</kbd> <kbd>8</kbd> choose a whole to a sixty-fourth note, <kbd>.</kbd> dotted and <kbd>3</kbd> the tuplet. <kbd>Enter</kbd> is <strong>Next Step</strong> and <kbd>0</kbd> is <strong>Undo Step</strong>. The number keys above the letters do the same.</p>
+<h2 id="midi-output">Play synthesizers and other equipment</h2>
+<p>An instrument track can send its notes to MIDI equipment outside. Click the output of the track, in the Edit or the Mix window, and choose a port and a channel under <strong>MIDI Output</strong>. Hold <kbd>Win</kbd> (<kbd>Control</kbd> on a Mac) as you click to send to several. Notes, controllers, pitch bend, pressure and program changes all go to the channel you chose.</p>
+<ul>
+  <li>If the track has an instrument plug-in, both play. Without one, the track makes no sound of its own. To record your equipment or hear it in the mix, connect its audio output to an input of your interface and choose that on an audio track.</li>
+  <li><strong>MIDI Program</strong> in the same menu picks the sound, with a <strong>Bank</strong> if your equipment has several. It is sent at once, and again when playback starts.</li>
+  <li>Notes and pedals end when you stop, move the cursor, mute the track or solo others. At the end of a loop the notes that are still held end too.</li>
+  <li>What you play on a keyboard goes to the equipment of the track as well, while <strong>Options → MIDI Thru</strong> is on. It does not go back to the keyboard you play it on, as that sounds by itself.</li>
+</ul>
+<p>If a note ever hangs, choose <strong>Event → All MIDI Notes Off</strong> or press <kbd>Ctrl+Shift+.</kbd> (<kbd>Command+Shift+.</kbd> on a Mac).</p>
+<p><strong>Setup → MIDI → Output Devices…</strong> lists the ports of your computer. Bro Tools remembers what you set there:</p>
+<ul>
+  <li><strong>Sample Offset</strong> makes up for equipment that sounds late. Enter a number below zero to send everything earlier. The Global MIDI Playback Offset under <strong>Setup → Preferences → MIDI</strong> counts as well.</li>
+  <li><strong>MIDI Beat Clock</strong> keeps drum machines and sequencers in time. They start, stop and go to the right place along with the session.</li>
+  <li><strong>Local Off</strong> is for a keyboard whose keys do not play its own sounds. It then hears what you play on it.</li>
+</ul>
+<p>A port that a control board, a machine or timecode uses is not offered for notes. If you unplug a port, its track keeps the choice, and goes on once the port is back. A bounce does not contain your equipment. Record it first. We have tried MIDI output and Beat Clock with simulated ports, and not with real equipment yet.</p>
 <h2 id="tempo-changes">Tempo changes</h2>
 <p>Choose <strong>Event → Tempo Operations…</strong>. Type the <strong>Start</strong> in the main time scale or use <strong>Cursor</strong>, enter a tempo in beats per minute and apply. Click a listed event to replace or remove it.</p>
 <figure class="shot"><img src="img/tempo-map-1130.webp" srcset="img/tempo-map-1000.webp 1000w, img/tempo-map-1130.webp 1130w" sizes="(max-width: 860px) 92vw, 720px" width="1130" height="450" alt="The Tempo map window with the place in bars and beats, the tempo and the list of tempo events." loading="lazy"></figure>
@@ -167,6 +183,7 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
       <a href="#midi-operations">Changing many notes</a>
       <a href="#input-quantize">Quantizing while you record</a>
       <a href="#step-input">Entering notes step by step</a>
+      <a href="#midi-output">Play other equipment</a>
       <a href="#tempo-changes">Tempo changes</a>
     </nav>
   </div>
