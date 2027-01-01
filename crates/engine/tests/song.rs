@@ -210,7 +210,9 @@ fn continuous_bpm_uses_the_integral_between_events() -> Result<()> {
         }
         let mid = score.frame_at_tick(1920)?;
         assert_eq!(score.curve_reach(0, 1920, 1, true), Some(mid.into()));
-        assert_eq!(score.curve_reach(mid, 1920, 1, false), Some(0));
+        // The nearest sample at 90 BPM can be up to 0.75 samples
+        // from the original place after moving it back to 60 BPM.
+        assert!(score.curve_reach(mid, 1920, 1, false).unwrap().abs() <= 1);
         let kept: Session = serde_json::from_slice(&serde_json::to_vec(&doc)?)?;
         assert_eq!(Score::compile(&kept)?.frame_at_tick(1920)?, mid);
         doc.set_manual_tempo(Some(400_000))?;
