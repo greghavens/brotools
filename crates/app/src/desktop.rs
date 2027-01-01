@@ -2995,6 +2995,7 @@ impl Studio {
                     self.rolls.amounts = *was;
                     self.drag = None;
                 }
+                Some(tools::Drag::Edit(_)) => self.drag = None,
                 Some(tools::Drag::Time(_, was)) => {
                     if let Some(split) = &mut self.split {
                         split.range = was.clone();
@@ -3275,13 +3276,17 @@ impl Studio {
         );
         // Arrows for the Timeline selection and brackets for the Edit selection.
         let row = lane(0);
+        let edit = timed.clone().unwrap_or(insertion..insertion);
         let ends = apart.as_ref().map(|_| {
             let range = timeline.clone().unwrap_or(self.cursor..self.cursor);
             [range.start, range.end]
         });
         if let Some(ends) = ends {
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
-            let edit = timed.clone().unwrap_or(insertion..insertion);
+            let edit = match (&self.drag, pointer_at) {
+                (Some(tools::Drag::Edit(pull)), Some(at)) => pull.to(pointer_frame(at.x)),
+                _ => edit.clone(),
+            };
             for (at, side) in [(edit.start, 1.), (edit.end, -1.)] {
                 let at = x(at);
                 let line = Stroke::new(2_f32, C::BLACK);
@@ -3377,10 +3382,21 @@ impl Studio {
                 let ends = ends.as_ref()?;
                 [1, 0].into_iter().find(|n| near(ends[*n]))
             };
+            let bracket = |from: egui::Pos2| {
+                // Inside of the bracket, or just beside it.
+                let near = |at: u64, side: f32| {
+                    let away = (from.x - x(at)) * side;
+                    row.contains(from) && (-3. ..=6.).contains(&away)
+                };
+                let there = apart.is_some() && arrow(from).is_none();
+                let hits = [near(edit.start, 1.), near(edit.end, -1.)];
+                [1, 0].into_iter().find(|n| there && hits[*n])
+            };
             if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
                 && arrow(from).is_none()
+                && bracket(from).is_none()
                 // The later one is drawn above the other.
                 && let Some(n) = [0., 2.].into_iter().find_map(|more| {
                     let hit = |f: &(f32, f32, Rect)| f.2.expand(more).contains(from);
@@ -3388,6 +3404,16 @@ impl Studio {
                 })
             {
                 self.drag = Some(tools::Drag::Roll(n, self.rolls.amounts));
+            } else if response.drag_started()
+                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && from.x >= left
+                && let Some(n) = bracket(from)
+            {
+                let ends = [edit.start, edit.end];
+                self.drag = Some(tools::Drag::Edit(match start::pressed_with(ui.ctx()).alt {
+                    true => linking::Pull::Both(edit.clone(), frame(from.x)),
+                    false => linking::Pull::End(ends[1 - n]),
+                }));
             } else if response.drag_started()
                 && let Some(ends) = ends
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
@@ -4093,6 +4119,13 @@ impl Studio {
                 self.drag = None;
             }
         }
+        let mut edit_to = None;
+        if let Some(tools::Drag::Edit(pull)) = &self.drag
+            && !ui.input(|i| i.pointer.primary_down())
+        {
+            edit_to = pointer.map(|at| pull.to(pointer_frame(at.x.clamp(left, r.right()))));
+            self.drag = None;
+        }
         if let Some(tools::Drag::Time(pull, _)) = &self.drag {
             if let (Some(at), Some(split)) = (pointer, &mut self.split) {
                 split.range = pull.to(pointer_frame(at.x.clamp(left, r.right())));
@@ -4241,6 +4274,9 @@ impl Studio {
             self.rest_mix();
         }
         self.release_faders(ui.ctx());
+        if let Some(range) = edit_to {
+            self.retime(range);
+        }
         if let Some(range) = time_to {
             self.set_time(range, true);
         }

@@ -45,6 +45,11 @@ fn cut_at_slash(events: &mut Vec<egui::Event>) -> Option<Vec<egui::Event>> {
     Some(rest)
 }
 pub(super) const FIELDS: [&str; 3] = ["Start", "End", "Length"];
+/// A field by its name. Those of the Edit selection come behind those of the Timeline.
+fn field_name(n: usize) -> String {
+    let whose = if n < FIELDS.len() { "Timeline" } else { "Edit" };
+    format!("{whose} selection {}", FIELDS[n % FIELDS.len()])
+}
 /// What there is besides while they are not linked.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Split {
@@ -232,7 +237,7 @@ impl Studio {
     }
     /// The Edit selection with another time. All else of it stays: its tracks, its lane, and
     /// whose turn the next edit is.
-    fn retime(&mut self, range: Range<u64>) {
+    pub(super) fn retime(&mut self, range: Range<u64>) {
         let Some(doc) = &self.doc else { return };
         let last = doc.tracks.len().saturating_sub(1);
         self.settle_use();
@@ -323,10 +328,11 @@ impl Studio {
             split.edit = split.edit.min(end);
         }
     }
-    /// One of the fields of the Timeline selection in the transport, which shows this.
+    /// One of the fields of the Timeline selection in the transport, or of the Edit selection
+    /// beside the main counter.
     pub(super) fn time_field(&mut self, ui: &mut egui::Ui, n: usize, place: Rect) {
         let shown = self.time_shown(n);
-        let name = format!("Timeline selection {}", FIELDS[n]);
+        let name = field_name(n);
         let id = ui.id().with(&name);
         let font = egui::FontId::proportional(11.);
         let Some(mut typed) = self.timing.take_if(|t| (t.n, t.at) == (n, ui.id())) else {
@@ -384,14 +390,14 @@ impl Studio {
         }
         // As the guide has it, a slash goes on to the next field, and so does what follows.
         if let Some(early) = next.filter(|_| !entered) {
-            self.type_field(ui, (n + 1) % FIELDS.len(), early);
+            let first = n - n % FIELDS.len();
+            self.type_field(ui, first + (n + 1) % FIELDS.len(), early);
         }
     }
     /// Starts typing over what a field shows, with what was typed already.
     fn type_field(&mut self, ui: &egui::Ui, n: usize, early: Vec<egui::Event>) {
         let was = self.time_shown(n);
-        let name = format!("Timeline selection {}", FIELDS[n]);
-        let id = ui.id().with(&name).with("typed");
+        let id = ui.id().with(field_name(n)).with("typed");
         event_typing::select_all(ui.ctx(), id, &was);
         ui.memory_mut(|m| m.request_focus(id));
         self.timing = Some(Typed {
@@ -404,12 +410,19 @@ impl Studio {
         });
         ui.ctx().request_repaint();
     }
-    /// What a field of the Timeline selection shows.
+    /// The selection that a field is about.
+    fn range_of(&self, n: usize) -> Range<u64> {
+        match n < FIELDS.len() {
+            true => self.rolled(),
+            false => self.edited(),
+        }
+    }
+    /// What a field shows.
     pub(super) fn time_shown(&self, n: usize) -> String {
         let empty = blank();
         let bars = rulers::Bars::new(self.doc.as_ref().unwrap_or(&empty), &self.score);
-        let range = self.rolled();
-        match n {
+        let range = self.range_of(n);
+        match n % FIELDS.len() {
             0 => rulers::show(self.units, range.start, &bars),
             1 => rulers::show(self.units, range.end, &bars),
             _ => rulers::show_length(self.units, range.start, range.end, &bars),
@@ -418,13 +431,13 @@ impl Studio {
     fn type_time(&mut self, n: usize, units: rulers::Units, text: &str) {
         let Some(doc) = &self.doc else { return };
         let bars = rulers::Bars::new(doc, &self.score);
-        let range = self.rolled();
-        let found = match n {
+        let range = self.range_of(n);
+        let found = match n % FIELDS.len() {
             2 => edit_dialogs::read_length(units, text, range.start, true, &bars)
                 .and_then(|l| range.start.checked_add(l)),
             _ => rulers::read(units, text.trim(), &bars),
         };
-        let range = match (found, n) {
+        let range = match (found, n % FIELDS.len()) {
             (Some(at), 0) => at..range.end.max(at),
             (Some(at), _) => range.start.min(at)..at,
             (None, _) => {
@@ -432,6 +445,9 @@ impl Studio {
                 return;
             }
         };
-        self.select_time(range);
+        match n < FIELDS.len() {
+            true => self.select_time(range),
+            false => self.retime(range),
+        }
     }
 }

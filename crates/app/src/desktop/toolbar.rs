@@ -363,16 +363,8 @@ impl Studio {
             NUMBER,
             &read(self.cursor),
         );
-        let range = self.edited();
-        let length = rulers::show_length(self.units, range.start, range.end, &bars);
-        for (n, (name, value)) in [
-            ("Start", read(range.start)),
-            ("End", read(range.end)),
-            ("Length", length),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let hover = self.hover.map(read).unwrap_or_default();
+        for (n, name) in linking::FIELDS.into_iter().enumerate() {
             let y = 14. + 12. * n as f32;
             text(
                 ui,
@@ -382,14 +374,7 @@ impl Studio {
                 C::WHITE,
                 name,
             );
-            text(
-                ui,
-                o + vec2(314., y),
-                Align2::RIGHT_CENTER,
-                11.,
-                NUMBER,
-                &value,
-            );
+            self.time_field(ui, n + 3, at(o, y - 6., 231., 12., 85.));
         }
         ui.painter().hline(
             o.x + 14.0..=o.x + 318.,
@@ -405,7 +390,6 @@ impl Studio {
             C::WHITE,
             "Cursor",
         );
-        let hover = self.hover.map(read).unwrap_or_default();
         text(
             ui,
             o + vec2(134., y),

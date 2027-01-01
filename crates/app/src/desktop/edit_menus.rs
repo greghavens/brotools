@@ -295,7 +295,12 @@ impl Studio {
             "Ctrl+U",
             Do::Ask(Self::open_strip),
         );
-        ui.menu_button("TCE Edit to", |ui| later(ui, &["Timeline Selection"]));
+        let fits = self.split.is_some() && self.timeline_range().is_some();
+        let fits = fits && any && !self.in_lane();
+        ui.menu_button("TCE Edit to", |ui| {
+            let fit = Do::Ask(Self::fit_to_timeline);
+            p.item(ui, fits, "Timeline Selection", "Alt+Shift+U", fit);
+        });
         ui.menu_button("Automation", |ui| {
             later(ui, &["Copy to Send…", "Thin"]);
             p.item(ui, any, "Thin All", "", Command::Special(Special::Thin));
@@ -477,6 +482,7 @@ impl Studio {
             (all | start, Key::P, ask(Self::turn_dynamic)),
             (alt, Key::OpenBracket, ask(Self::play_edit)),
             (alt, Key::CloseBracket, ask(Self::play_timeline)),
+            (alt | shift, Key::U, ask(Self::fit_to_timeline)),
             (alt | shift, Key::Num5, ask(|s| s.time_to_edit(Ends::Both))),
             (alt | shift, Key::Num6, ask(|s| s.edit_to_time(Ends::Both))),
             (shift, Key::Slash, ask(Self::turn_link)),
