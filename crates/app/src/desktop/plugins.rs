@@ -31,6 +31,8 @@ pub(super) struct Racks {
     pub hosted: Option<Foreign>,
     /// One that is asked for its settings.
     pub wanted: Option<host_presets::Wanted>,
+    /// What those bring along to choose from.
+    pub brought: host_presets::Brought,
     /// The operations counted when a held control and when timed listening
     /// in one window began. Each stays one step to undo.
     gesture: Option<u64>,
@@ -158,6 +160,8 @@ pub(super) struct Rack {
     pub hosted: host_presets::Hosted,
     /// Whether that one has its own window, or sliders here.
     pub own: own_windows::Own,
+    /// One of its menus is open.
+    tall: bool,
     /// What it shows of the drum machine.
     drums: drum_steps::Shown,
     /// Deepest recent gain reduction, falling back between updates.
@@ -176,6 +180,11 @@ pub(super) enum Question {
     },
     /// Whether to go on without the answer of a plug-in.
     Stale(Box<host_presets::Stale>),
+    /// Whether a settings file of a plug-in of somebody else goes.
+    Erase {
+        name: String,
+        error: String,
+    },
     /// The file as it was when the question came up.
     Delete {
         preset: Preset,
@@ -455,8 +464,8 @@ impl Studio {
         if let Change::Found(_, new) = &mut change {
             host_presets::begin(self.rack.shelf.root(), new)?;
         }
-        // Another pattern is heard at once.
-        self.editing.carry = matches!(change, Change::Steps(..));
+        // Another pattern is heard at once, and so are other settings.
+        self.editing.carry = matches!(change, Change::Steps(..) | Change::Hosted(..));
         let before = self.reshape(track, change);
         self.editing.carry = false;
         let before = before?;
@@ -689,6 +698,8 @@ impl Studio {
         let own = insert.as_ref().is_some_and(|i| i.foreign.is_some());
         let bare = match (own, rack.own.sliders) {
             (true, true) => 260.,
+            // A menu or a question would have no room in the bar alone.
+            (true, false) if rack.tall || rack.question.is_some() => 260.,
             (true, false) => 0.,
             _ => 96.,
         };
@@ -726,6 +737,12 @@ impl Studio {
             let plugs = plugs.as_ref()?;
             plugs.hosting(i.foreign.as_ref()?.instance)
         });
+        let kept = insert.as_ref().and_then(|i| i.foreign.as_ref());
+        let known = kept.zip(plugs.as_ref());
+        let brought = known.and_then(|(own, plugs)| self.rack.brought.of(plugs, own));
+        if kept.is_some() && brought.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let mut look = Look {
             doc,
             rack,
@@ -737,11 +754,13 @@ impl Studio {
             copied: self.rack.hosted.is_some(),
             knobs: hosting.as_ref().map(|h| h.knobs()),
             key: hosting.and_then(|h| h.key().map(Into::into)),
+            brought: brought.as_ref().and_then(|b| b.get()),
         };
         let mut next = insert.clone();
         let (mut wish, mut held, mut alt) = (None, false, false);
         let (mut stays, key) = window::show(ctx, &shell, |ui| {
             alt = ui.input(|i| i.modifiers.alt);
+            look.rack.tall = egui::Popup::is_any_open(ui.ctx());
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             let width = ui.available_width().max(size.x);
             let (top, _) = ui.allocate_exact_size(vec2(width, high), egui::Sense::hover());
@@ -827,7 +846,11 @@ impl Studio {
             match self.grant(rack, wish, origin, session.as_deref()) {
                 Ok(open) => stays &= open,
                 Err(e) => match &mut rack.question {
-                    Some(Question::Name { error, .. } | Question::Delete { error, .. }) => {
+                    Some(
+                        Question::Name { error, .. }
+                        | Question::Delete { error, .. }
+                        | Question::Erase { error, .. },
+                    ) => {
                         *error = e.to_string();
                     }
                     Some(Question::Stale(_)) | None => self.status = format!("Error · {e}"),
@@ -1091,6 +1114,8 @@ struct Look<'a> {
     knobs: Option<Arc<Vec<brotools_hosting::wire::Knob>>>,
     /// What its key input is called there, if it has one.
     key: Option<String>,
+    /// What it brings along to choose from, once that is known.
+    brought: Option<&'a host_presets::Named>,
 }
 /// Plug-ins by what they do, as the families come in the catalog.
 pub(super) fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {
@@ -1213,7 +1238,14 @@ impl Look<'_> {
         if let Some(own) = &insert.foreign {
             self.rack.hosted.follow(own);
             let root = self.shelf.root();
-            let ask = host_presets::header(ui, all, root, own, &self.rack.hosted, self.copied);
+            let ask = host_presets::header(
+                ui,
+                all,
+                root,
+                own,
+                &self.rack.hosted,
+                (self.copied, self.brought),
+            );
             wish = ask.map(Wish::Hosted).or(wish);
             own_windows::choice(ui, all, &mut self.rack.own);
         }
@@ -1455,6 +1487,10 @@ impl Look<'_> {
                     }
                     ("Save", error)
                 }
+                Question::Erase { name, error } => {
+                    ui.label(format!("Delete the file “{name}” for good?"));
+                    ("Delete", error)
+                }
                 Question::Delete { preset, error } => {
                     let name = &preset.name;
                     ui.label(format!("Delete the file “{name}” for good?"));
@@ -1468,6 +1504,7 @@ impl Look<'_> {
             match asked {
                 Question::Name { .. } => Wish::SaveAs,
                 Question::Stale(_) => Wish::Hosted(host_presets::Ask::GoOn),
+                Question::Erase { .. } => Wish::Hosted(host_presets::Ask::Delete),
                 Question::Delete { .. } => Wish::Delete,
             }
         });
