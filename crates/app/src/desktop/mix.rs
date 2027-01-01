@@ -473,6 +473,7 @@ impl Studio {
                         momentary: self.solo.momentary,
                         safe: self.solo.safe(i, track),
                         arm: arm::Lamp {
+                            hw_bypassed: self.pool.raw_inputs,
                             picked,
                             follows: follows == Some(i),
                             ..self.arm.displayed(
