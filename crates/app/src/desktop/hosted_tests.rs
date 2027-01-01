@@ -804,7 +804,7 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
     // Nobody waits for them. On a busy computer they can be open by then, so the take
     // counts as one from before.
     desk.record()?;
-    desk.studio.playback.as_mut().unwrap().stamp = before;
+    desk.studio.playback.as_mut().unwrap().stamp.plugins = before;
     let told = |s: &Studio, what: &str| s.hosts.words().any(|w| w.contains(what));
     desk.until("opened", |s| {
         told(s, "Echo on Backing: The plug-in was not open")
