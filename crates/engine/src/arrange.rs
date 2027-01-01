@@ -138,8 +138,8 @@ impl Session {
         by: i64,
         length: impl Fn(&Clip) -> u64,
     ) -> Result<()> {
-        let mut all = Clips::new();
-        for own in self.whole_clips(clips)? {
+        let all = self.whole_clips(clips)?;
+        for &own in &all {
             let clip = self.clip(own)?;
             if clip.holds_notes() {
                 return Err("clips of notes are not slipped. Move their notes instead".into());
@@ -147,21 +147,23 @@ impl Session {
             if clip.props.warp.is_some() {
                 return Err("this clip has warp markers. Move those instead".into());
             }
-            all.extend(self.sides_of(own)?);
         }
         self.staged(|doc| {
             for (t, c) in all {
                 doc.tracks[t].thawed()?;
                 let clip = &mut doc.tracks[t].clips[c];
                 clip.movable()?;
-                let most = length(clip).saturating_sub(clip.frames);
+                let long = length(clip);
+                let most = long.saturating_sub(clip.frames);
                 let offset = clip.offset.checked_add_signed(by);
                 let offset = offset.filter(|o| *o <= most);
                 let offset = offset.ok_or("the recording goes no further than that")?;
                 let corners = clip.corners();
+                clip.fades = clip.fades.and_then(|f| clip.seen_fades(f));
                 clip.offset = offset;
                 if let Some(fades) = &mut clip.fades {
-                    let shift = |at: u64| at.checked_add_signed(by);
+                    // Of a ramp that is cut off, the hidden part needs its place as well.
+                    let shift = |at: u64| at.checked_add_signed(by).filter(|a| *a <= long);
                     let ends = shift(fades.first).zip(shift(fades.end));
                     (fades.first, fades.end) = ends.ok_or("the fades leave the recording")?;
                 }
