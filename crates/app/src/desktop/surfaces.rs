@@ -434,6 +434,26 @@ impl Surfaces {
         panel.look(&mut self.asked, ctx, || Midi::default().names());
         self.panel = Some(panel);
     }
+    pub fn learn_controller(&mut self, ctx: &egui::Context) {
+        if self.panel.is_some() {
+            return;
+        }
+        self.open(ctx);
+        let Some(panel) = &mut self.panel else { return };
+        let mut ready = self
+            .desks
+            .iter()
+            .enumerate()
+            .filter(|(_, desk)| desk.own.is_some() && desk.worker.is_ok());
+        if let Some((n, desk)) = ready.next() {
+            if ready.next().is_none() {
+                panel.lesson = teaching::Lesson::new(n, desk);
+            }
+        } else if !panel.profiles.is_empty() {
+            panel.picked = panel.profiles.len() - 1;
+            panel.fit();
+        }
+    }
     pub fn is_open(&self) -> bool {
         self.panel.is_some()
     }
