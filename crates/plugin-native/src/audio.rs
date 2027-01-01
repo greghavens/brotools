@@ -124,6 +124,8 @@ pub(super) struct Clap {
     said: EventBuffer,
     /// Its state, once the main thread has it.
     saved: Option<Receiver<Saved>>,
+    /// What comes of a state that it takes back.
+    laid: Option<Receiver<Result<Arc<Table>>>>,
     wishes: Arc<Wishes>,
     main: Sender<Word>,
 }
@@ -158,6 +160,7 @@ impl Clap {
             rate: rate.into(),
             said: EventBuffer::with_capacity(EVENTS),
             saved: None,
+            laid: None,
             wishes,
             main,
         };
@@ -196,6 +199,13 @@ impl Clap {
         let old = std::mem::replace(&mut self.table, table);
         self.table.follow(&old, &mut self.news);
     }
+    /// Those from before this one are of no use. A later one is taken up in its turn.
+    fn outlive(&mut self, table: &Table) {
+        let number = table.stamp.number;
+        while self.tables.peek().is_ok_and(|t| t.stamp.number < number) {
+            let _ = self.tables.pop();
+        }
+    }
     /// Stops it and starts it again, as it has asked for.
     fn restart(&mut self) -> Result<()> {
         let audio = self.audio.take().ok_or("it has stopped")?;
@@ -206,11 +216,7 @@ impl Clap {
         self.input = Buffers::new(&ready.ports[0]);
         self.output = Buffers::new(&ready.ports[1]);
         self.latency = ready.latency;
-        // A later one is taken up in its turn.
-        let number = ready.table.stamp.number;
-        while self.tables.peek().is_ok_and(|t| t.stamp.number < number) {
-            let _ = self.tables.pop();
-        }
+        self.outlive(&ready.table);
         self.renew(ready.table);
         let tail = self.tail;
         self.start(ready.audio)?;
@@ -447,6 +453,27 @@ impl Unit for Clap {
         };
         self.saved = None;
         Some(saved)
+    }
+    fn lay(&mut self, state: Arc<[u8]>) {
+        self.events.clear();
+        self.moves.clear();
+        let (answer, answered) = sync_channel(1);
+        // If it has ended, `laid` tells.
+        let _ = self.main.send(Word::Lay(state, answer));
+        self.laid = Some(answered);
+    }
+    fn laid(&mut self) -> Option<Result<()>> {
+        let table = match self.laid.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(ENDED.into()),
+            Ok(table) => table,
+        };
+        self.laid = None;
+        Some(table.map(|table| {
+            self.outlive(&table);
+            self.news.push(News::Knobs(table.clone()));
+            self.table = table;
+        }))
     }
     fn news(&mut self, to: &mut Vec<News>) {
         if self.wishes.changed.swap(false, Relaxed) {
