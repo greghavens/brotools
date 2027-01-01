@@ -53,9 +53,15 @@ impl Studio {
     }
 
     pub(super) fn open_harmony(&mut self, chords: bool) {
+        self.harmony_at(chords, None);
+    }
+    pub(super) fn harmony_at(&mut self, chords: bool, tick: Option<u64>) {
         use brotools_engine::midi::Harmony;
         self.open_tempo();
         if let (Some(edit), Some(doc)) = (&mut self.tempo, &self.doc) {
+            if let Some(tick) = tick {
+                edit.tick = tick;
+            }
             let entries = doc.harmony(chords);
             let item = if chords {
                 entries
