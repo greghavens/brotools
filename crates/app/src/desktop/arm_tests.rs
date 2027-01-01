@@ -547,7 +547,7 @@ fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
             w.studio.arm(i, Press::Record(Reach::One));
         }
         assert!(w.armed().is_empty() && !lamp(&w, 5).input);
-        // Folders and VCAs have no such buttons. Those of the others are here.
+        // The VCA adds one Input Monitor. Folders have neither button.
         w.find("Solo", 7);
         w.find(record, 4);
         let shown = w.ctx.viewport(|v| {
@@ -558,7 +558,7 @@ fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
             let named = |n: &str| names.iter().filter(|l| *l == n).count();
             [named(record), named("Input Monitor"), named("Solo")]
         });
-        assert_eq!(shown, [5, 5, 8]);
+        assert_eq!(shown, [5, 6, 8]);
         // One that is made inactive is put out.
         w.press(record, 1, SAFE | Modifiers::ALT);
         w.press(record, 0, Modifiers::NONE);
@@ -568,6 +568,44 @@ fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
         let places = (0..8).map(Some).collect::<Vec<_>>();
         w.studio.arm.follow(&places, &next);
         assert!(w.armed().is_empty());
+    }
+    Ok(())
+}
+#[test]
+fn vca_input_limits_alt_to_its_audio_members_in_both_windows() -> Result<()> {
+    for view in [mix::View::Edit, mix::View::Mix] {
+        let mut w = Window::new(view)?;
+        let mut doc = w.studio.doc.clone().unwrap();
+        let vca = doc.add_vca("Drums", 0)?;
+        assert_eq!(vca, 0);
+        doc.put_group(
+            brotools_engine::Group::new(1, "Kit"),
+            &[1, 2].into(),
+            None,
+            false,
+        )?;
+        doc.assign_vca(vca, Some(1), false)?;
+        w.studio
+            .refresh(doc, w.studio.path.clone(), w.studio.pool.clone())?;
+        w.press("Input Monitor", 0, Modifiers::NONE);
+        assert!(w.studio.arm.only().is_empty());
+        w.press("Input Monitor", 0, Modifiers::ALT);
+        assert_eq!(w.studio.arm.only(), &[1, 2].into());
+        assert!(w.armed().is_empty());
+        w.press("Input Monitor", 0, Modifiers::ALT);
+        assert!(w.studio.arm.only().is_empty());
+        w.studio.arm.on.insert(1);
+        w.studio.preferences.usual.direct_style = true;
+        w.press("Input Monitor", 0, Modifiers::NONE);
+        assert_eq!(w.studio.arm.only(), &[1].into());
+        let words = w.words();
+        assert!(words.iter().any(|(s, _)| s == "D"));
+        assert!(words.iter().any(|(s, _)| s == "P"));
+        w.press("Input Monitor", 0, Modifiers::ALT);
+        assert_eq!(w.studio.arm.only(), &[1, 2].into());
+        w.press("Input Monitor", 0, Modifiers::NONE);
+        assert_eq!(w.studio.arm.only(), &[2].into());
+        assert_eq!(w.armed(), [1]);
     }
     Ok(())
 }

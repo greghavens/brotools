@@ -57,6 +57,7 @@ fn input_delay_settings_load_independently_and_follow_live_offsets() -> Result<(
             ..Default::default()
         };
         p.load(&mut Default::default(), &mut false, &mut Default::default());
+        assert!(!p.usual.direct_style);
         (p.usual.compensate_keys, p.usual.compensate_inputs)
     };
     assert_eq!(load(), (true, true));
@@ -192,6 +193,7 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
     let (was, mut now) = studio.preferences.open.ok_or("not open")?;
     now.usual = Usual {
         coalesce: usual::Coalesce::Exit,
+        direct_style: true,
         compensate_keys: false,
         compensate_inputs: false,
         copies: true,

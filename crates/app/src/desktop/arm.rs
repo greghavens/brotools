@@ -63,6 +63,7 @@ pub(super) struct Lamp {
     pub on: bool,
     pub safe: bool,
     pub input: bool,
+    pub direct: bool,
     /// Its keyboard is heard only because the track is selected.
     pub follows: bool,
     /// The buttons are those of TrackPunch.
@@ -155,6 +156,29 @@ impl Arm {
             ..Default::default()
         }
     }
+    fn vca_members(&self, doc: &Session, i: usize, every: bool) -> BTreeSet<usize> {
+        let members = doc.led_by(&[i].into());
+        members
+            .into_iter()
+            .filter(|&n| (every || self.has(n)) && able(doc, n))
+            .collect()
+    }
+    pub fn displayed(
+        &self,
+        doc: &Session,
+        i: usize,
+        width: Option<u16>,
+        tape: &live::Tape,
+        direct: bool,
+    ) -> Lamp {
+        let mut lamp = self.lamp_now(i, width, tape);
+        lamp.direct = direct;
+        if doc.tracks[i].kind() == Kind::Vca {
+            let members = self.vca_members(doc, i, false);
+            lamp.input = !members.is_empty() && members.is_subset(&self.input);
+        }
+        lamp
+    }
     /// `picked` are the chosen tracks. Audio tracks arm only while `stopped`.
     pub fn press(
         &mut self,
@@ -166,6 +190,21 @@ impl Arm {
     ) -> Result<()> {
         let (Press::Record(reach) | Press::Safe(reach) | Press::Input(reach) | Press::Punch(reach)) =
             how;
+        if matches!(how, Press::Input(_))
+            && doc.tracks.get(i).is_some_and(|t| t.kind() == Kind::Vca)
+        {
+            let mut members =
+                self.vca_members(doc, i, matches!(reach, Reach::Every | Reach::Picked));
+            if reach == Reach::Picked {
+                members.retain(|n| picked.contains(n));
+            }
+            if members.is_subset(&self.input) {
+                self.input.retain(|n| !members.contains(n));
+            } else {
+                self.input.extend(members);
+            }
+            return Ok(());
+        }
         let both = !matches!(how, Press::Punch(_));
         let able = |n| able(doc, n) || both && playable(doc, n);
         // The first picked track, not the clicked one, says which way they turn.
@@ -380,9 +419,18 @@ pub(super) fn buttons(
     track: &Track,
     lamp: Lamp,
 ) -> Option<Press> {
+    if track.kind() == Kind::Vca {
+        return input_button(
+            ui,
+            input,
+            lamp,
+            true,
+            "Input Monitor · armed member tracks, Alt-click all audio members",
+        );
+    }
     if matches!(
         track.kind(),
-        Kind::Folder | Kind::RoutingFolder | Kind::Vca | Kind::Master
+        Kind::Folder | Kind::RoutingFolder | Kind::Master
     ) {
         return None;
     }
@@ -442,22 +490,46 @@ pub(super) fn buttons(
         });
     }
     let help = format!("Input Monitor · {all}-click all, {picked}-click selected");
-    let face = Key::new("Input Monitor", if takes { &help } else { "" });
+    input_button(
+        ui,
+        input,
+        Lamp {
+            direct: lamp.direct && audio,
+            ..lamp
+        },
+        takes,
+        &help,
+    )
+    .or(ask)
+}
+fn input_button(
+    ui: &mut egui::Ui,
+    input: Rect,
+    lamp: Lamp,
+    takes: bool,
+    help: &str,
+) -> Option<Press> {
+    let face = Key::new("Input Monitor", if takes { help } else { "" });
     let (lit, color) = match (lamp.input, lamp.follows) {
+        _ if lamp.direct => (!lamp.input, GREEN),
         (true, _) => (true, GREEN),
         (_, dim) => (dim, DIM),
     };
     let press = key(ui, input, face.lit(lit, color).enabled(takes));
-    let ink = match (takes, lamp.input) {
+    let ink = match (takes, lamp.input != lamp.direct) {
         (false, _) => LABEL.gamma_multiply(0.45),
         (_, true) => C::BLACK,
         _ => LABEL,
     };
-    icons::mark(ui, input, "input-monitor", ink);
-    if press.clicked() {
-        ask = Some(Press::Input(Reach::held(window::click_keys(&press))));
+    if lamp.direct {
+        let word = if lamp.input { "D" } else { "P" };
+        text(ui, input.center(), Align2::CENTER_CENTER, 11., ink, word);
+    } else {
+        icons::mark(ui, input, "input-monitor", ink);
     }
-    ask
+    press
+        .clicked()
+        .then(|| Press::Input(Reach::held(window::click_keys(&press))))
 }
 
 pub(super) enum Choice {

@@ -475,7 +475,13 @@ impl Studio {
                         arm: arm::Lamp {
                             picked,
                             follows: follows == Some(i),
-                            ..self.arm.lamp_now(i, self.io.width(true), &self.tape)
+                            ..self.arm.displayed(
+                                doc,
+                                i,
+                                self.io.width(true),
+                                &self.tape,
+                                self.preferences.usual.direct_style,
+                            )
                         },
                         picked: chosen.contains(&i),
                         meter: self.meters.strips.get(i).copied().unwrap_or_default(),

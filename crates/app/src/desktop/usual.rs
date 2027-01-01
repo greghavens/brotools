@@ -95,6 +95,7 @@ impl Coalesce {
 pub(super) struct Usual {
     pub coalesce: Coalesce,
     pub compensate_keys: bool,
+    pub direct_style: bool,
     pub compensate_inputs: bool,
     pub tips: bool,
     /// More than one track can be armed.
@@ -138,6 +139,7 @@ impl Default for Usual {
         Self {
             coalesce: Coalesce::Pass,
             compensate_keys: true,
+            direct_style: false,
             compensate_inputs: true,
             tips: true,
             latch: true,
@@ -214,7 +216,7 @@ pub(super) fn coding(ui: &mut egui::Ui, all: Rect, own: &mut Option<Coding>) {
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 27] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 28] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -224,6 +226,7 @@ impl Usual {
                 "latch_record_enable_buttons",
                 self.latch.into(),
             ),
+            ("operation", "pec_direct_style", self.direct_style.into()),
             ("editing", "levels_of_undo", self.undo.into()),
             ("editing", "default_fade_in", shape(0)),
             ("editing", "default_fade_out", shape(1)),
@@ -304,6 +307,7 @@ impl Usual {
         let [
             tips,
             latch,
+            direct,
             undo,
             first,
             last,
@@ -334,6 +338,7 @@ impl Usual {
         for (own, value) in [
             (&mut self.tips, tips),
             (&mut self.latch, latch),
+            (&mut self.direct_style, direct),
             (&mut self.compensate_keys, keys),
             (&mut self.compensate_inputs, inputs),
             (&mut self.quiet_sends, quiet),
@@ -427,7 +432,13 @@ impl Usual {
             Page::Operation => {
                 head(ui, 148., "Record");
                 let word = "Latch Record Enable Buttons";
-                check(ui, at(168., 14., 20., 420.), &mut self.latch, word);
+                check(ui, at(168., 14., 20., 260.), &mut self.latch, word);
+                check(
+                    ui,
+                    at(168., 280., 20., 268.),
+                    &mut self.direct_style,
+                    "PEC/Direct Style Input Monitoring",
+                );
                 head(ui, 232., "Scrub/Shuttle");
                 let place = at(252., 14., 20., 420.);
                 check(ui, place, &mut self.scrubs, scrub::FOLLOWS);
