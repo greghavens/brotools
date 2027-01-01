@@ -576,7 +576,32 @@ pub(super) fn slider_controls(
     let kept = insert.foreign.as_mut()?;
     let mut picked = None;
     let clicked = automation.then(|| plugins::automation_click(ui)).flatten();
-    let held=automation && ui.input(|i| i.events.iter().any(|e|matches!(e,egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:true,modifiers,..} if plugins::automation_keys(*modifiers).is_some())));
+    // A slider can grab a nearby press outside its painted bounds. Keep the
+    // whole bank read-only until a shortcut press has been released.
+    let key = ui.id().with(("automation press", kept.instance));
+    let mut press = ui.data(|data| data.get_temp::<(egui::Pos2, bool)>(key));
+    let down = ui.input(|input| {
+        for event in &input.events {
+            if let egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+                pos,
+            } = event
+            {
+                press = plugins::automation_keys(*modifiers).map(|enable| (*pos, enable));
+            }
+        }
+        input.pointer.primary_down()
+    });
+    ui.data_mut(|data| {
+        if let Some(start) = press.filter(|_| automation && down) {
+            data.insert_temp(key, start);
+        } else {
+            data.remove::<(egui::Pos2, bool)>(key);
+        }
+    });
+    let reserved = automation && press.is_some();
     let hosting = plugs.and_then(|p| p.hosting(kept.instance));
     egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 4.;
@@ -618,10 +643,10 @@ pub(super) fn slider_controls(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             row.spacing_mut().slider_width = 170.;
-            // Sliders change on press. Reserve the press too, even if the shortcut
-            // is cancelled before the pointer comes up.
-            let reserved = (held || clicked.is_some()) && ui.rect_contains_pointer(place);
-            if reserved
+            if let Some((origin, mode)) = press
+                && place.contains(origin)
+                && ui.rect_contains_pointer(place)
+                && clicked == Some(mode)
                 && riding::plugs::offers(knob)
                 && let Some(enable) = clicked
             {
@@ -646,7 +671,7 @@ pub(super) fn slider_controls(
             });
             widest = widest.max(set.response.rect.right() - place.left());
             names.push((place, knob, set.inner));
-            if value != before {
+            if !reserved && value != before {
                 kept.values.insert(knob.id, knob.fits(value));
             }
         }
