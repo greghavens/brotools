@@ -1041,14 +1041,17 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
     echo.mute = true;
     one.pan = Some(pan(0., None));
     now.tracks.splice(1..1, [group, hall]);
-    // Earlier exports created the gain table before their buses. The
-    // resulting Echo ID was read as an extra block inside the Aux Input.
+    // With gains present before assigning identifiers, the reader mistook
+    // the end of a bus ID for an extra block inside its Aux Input.
     {
         use super::super::{buses, export, tree};
         let mut tree = tree::Document::read(&export::skeleton(48_000).unwrap()).unwrap();
         tree.behind(0x2511, vec![tree::Node::new(0x2637, 1, vec![0; 4])])
             .unwrap();
         let raw = tree.anew().unwrap();
+        let raw =
+            super::super::fresh::write_tempos(&raw, &vec![(0, 500_000)], 0, (&home, &project))
+                .unwrap();
         let names = ["Group", "Hall", "Echo"].map(|n| (n.to_owned(), true));
         let (bytes, strips, buses) = buses::places(&raw, &names, &now).unwrap();
         assert_eq!(strips.len(), 3);
