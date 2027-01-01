@@ -371,6 +371,8 @@ pub(crate) struct Ready {
     pub(crate) latency: u32,
     pub(crate) tail: u32,
     pub(crate) omitted: u32,
+    /// What its key input is called, if it has one.
+    pub(crate) key: Option<String>,
     pub(crate) knobs: Vec<Knob>,
     /// Its first state, if that was asked for.
     pub(crate) saved: Option<Saved>,
@@ -428,6 +430,7 @@ pub(crate) fn start(
         version: VERSION,
         rate,
         offline,
+        keyed: base.keyed,
         id: id.into(),
         state: base.state.clone(),
         values: base.values.clone(),
@@ -452,14 +455,15 @@ pub(crate) fn start(
         }
     };
     let made = (|| {
-        let (latency, tail, omitted, knobs) = match next()? {
+        let (latency, tail, omitted, key, knobs) = match next()? {
             Answer::Ready {
                 version,
                 latency,
                 tail,
                 omitted,
+                key,
                 knobs,
-            } if version == VERSION => (latency, tail, omitted, knobs),
+            } if version == VERSION => (latency, tail, omitted, key, knobs),
             Answer::Ready { version, .. } => {
                 return Err(format!("the helper speaks version {version}, not {VERSION}").into());
             }
@@ -476,6 +480,7 @@ pub(crate) fn start(
             latency,
             tail,
             omitted,
+            key,
             knobs,
             saved,
             base: base.clone(),
@@ -1106,6 +1111,9 @@ pub struct Hosting {
     tail: f64,
     /// Controls that it left out, and settings that it has no place for.
     left: [usize; 2],
+    /// What its key input is called, and whether that is there and has a source.
+    key: Option<String>,
+    keyed: bool,
     settings: Arc<Settings>,
     spare: Arc<Mutex<Spare>>,
     all: Mutex<Vec<Arc<Status>>>,
@@ -1130,19 +1138,22 @@ impl Hosting {
     /// One that a session has kept, with its controls and its state. If it cannot
     /// take them back it does not open, and what the session has stays as it is.
     pub fn open_kept(helper: Helper, id: &str, rate: u32, kept: &Foreign) -> Result<Arc<Self>> {
-        Self::open_again(helper, id, rate, kept, BTreeMap::new())
+        Self::open_again(helper, id, rate, (kept, false), BTreeMap::new())
     }
     /// The same for one that was open, with where its controls stood before anybody
-    /// set them.
+    /// set them, and for one whose key input has a source.
     pub(crate) fn open_again(
         helper: Helper,
         id: &str,
         rate: u32,
-        kept: &Foreign,
+        (kept, keyed): (&Foreign, bool),
         before: BTreeMap<u32, f64>,
     ) -> Result<Arc<Self>> {
         let settings = Settings::of_kept(kept);
-        settings.with(|l| l.set_before(before));
+        settings.with(|l| {
+            l.set_before(before);
+            l.keyed = keyed;
+        });
         Self::open_with(helper, id, rate, settings)
     }
     fn open_with(helper: Helper, id: &str, rate: u32, settings: Settings) -> Result<Arc<Self>> {
@@ -1167,6 +1178,8 @@ impl Hosting {
                 ..Faults::default()
             }),
             left: [ready.omitted as usize, lost],
+            keyed: ready.base.keyed && ready.key.is_some(),
+            key: ready.key.clone(),
             settings: Arc::new(settings),
             spare: Arc::new(Mutex::new(Spare {
                 ready: Some(ready),
@@ -1272,6 +1285,10 @@ impl Hosting {
     /// All its controls, as it told of them last.
     pub fn knobs(&self) -> Arc<Vec<Knob>> {
         self.settings.with(|l| l.knobs())
+    }
+    /// What its key input is called, if it has one. Of several that is the first.
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
     }
     /// What the user should know of how it was opened.
     pub fn left_out(&self) -> Option<String> {
@@ -1487,13 +1504,15 @@ impl Host for Hosting {
         });
         if let Some((Left { to, from, last }, status)) = left {
             let mut far = Far::new(to, from, status, LEAD, self.latency(), rate);
+            far.keyed = self.keyed;
             far.go_on(last.0, last.1);
             return Box::new(far);
         }
         let (to, asks) = RingBuffer::new(ROOM);
         let (answers, from) = RingBuffer::new(ROOM);
         let status = self.status(rate);
-        let far = Far::new(to, from, status.clone(), LEAD, self.latency(), rate);
+        let mut far = Far::new(to, from, status.clone(), LEAD, self.latency(), rate);
+        far.keyed = self.keyed;
         let ends = Ends {
             to: asks,
             from: answers,
