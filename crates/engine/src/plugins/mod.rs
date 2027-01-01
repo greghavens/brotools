@@ -115,7 +115,7 @@ pub struct Insert {
     pub outside: Option<Hosted>,
 }
 impl Insert {
-    fn spec(&self) -> Option<&'static Spec> {
+    pub(super) fn spec(&self) -> Option<&'static Spec> {
         match self.outside {
             Some(_) => Some(&outside::OUTSIDE),
             None => spec(&self.plugin),
