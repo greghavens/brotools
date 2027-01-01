@@ -248,6 +248,16 @@ fn reaches(
     let at = |x: f32, y: f32| Rect::from_min_size(all.min + vec2(x, y), vec2(26., 17.));
     let (open, held) = (ui.is_enabled(), window::mouse_keys_of(ui.ctx()));
     let alt = ui.ctx().format_modifiers(egui::Modifiers::ALT);
+    let small = |ui: &mut egui::Ui, place: Rect, face: Key<'_>, word: &str| {
+        let ink = match (face.enabled, face.lit) {
+            (false, _) => LABEL.gamma_multiply(0.45),
+            (_, Some(_)) => C::WHITE,
+            _ => LABEL,
+        };
+        let press = key(ui, place, face);
+        text(ui, place.center(), Align2::CENTER_CENTER, 7.5, ink, word);
+        press
+    };
     let mut far = None;
     for (x, y, word, name, to) in [
         (10., 0., "START", "Start", To::Start),
@@ -259,7 +269,7 @@ fn reaches(
         let own = format!("Write Automation to {name}");
         let help = format!("{own} · with {alt} and Shift on the selected tracks alone");
         let face = Key::new(&own, &help).enabled(open && writes);
-        if plate(ui, at(x, 152. + y), face, word).clicked() {
+        if small(ui, at(x, 152. + y), face, word).clicked() {
             far = Some((to, held.alt && held.shift));
         }
         let own = format!("{own} on Stop");
@@ -274,7 +284,7 @@ fn reaches(
             .lit(now.is_some(), color)
             .enabled(open);
         let x = if x > 23. || y == 0. { x - 1. } else { x };
-        if plate(ui, at(x, 212. + y), face, word).clicked() {
+        if small(ui, at(x, 212. + y), face, word).clicked() {
             // The next point is never for one pass alone.
             let stays = held.alt || to == To::Next;
             *on_stop = now.is_none().then_some((to, stays));
