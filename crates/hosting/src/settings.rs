@@ -454,6 +454,10 @@ impl Ledger {
             ..self.base()
         }
     }
+    /// Whether this one owns it, or nobody else does.
+    pub fn leads(&self, own: u64) -> bool {
+        self.owner == Some(own) || !self.is_heard()
+    }
     /// One that only plays beside the owner, with the truth as it is.
     pub fn beside(&mut self) -> Base {
         self.top += 1;
