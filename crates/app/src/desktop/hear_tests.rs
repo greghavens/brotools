@@ -3267,7 +3267,16 @@ fn equipment_in_an_insert_is_heard_in_time() -> Result<()> {
     });
     let at = at.expect("both are in time");
     // It went out, and was waited for.
-    let trip = room.studio.ears.out.as_ref().unwrap().1.gear.trip().unwrap();
+    let trip = room
+        .studio
+        .ears
+        .out
+        .as_ref()
+        .unwrap()
+        .1
+        .gear
+        .trip()
+        .unwrap();
     assert!(trip >= BLOCK + 32 + 240, "{trip}");
     assert_eq!(at - 2 * BLOCK * 90, 2 * (trip + BACK));
     let most = heard[at..].iter().zip(part).map(|(a, b)| (a - b).abs());
@@ -3296,6 +3305,18 @@ fn equipment_in_an_insert_is_heard_in_time() -> Result<()> {
     );
     assert!(made.unwrap_err().to_string().contains("real time"));
     let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[0].frozen = Some(brotools_engine::Frozen {
+        made: 1,
+        inserts: doc.tracks[0].inserts.len(),
+        lead: 0,
+        shift: 0,
+        clips: vec![],
+        more: vec![],
+    });
+    assert!(doc.hardware_used().is_empty());
+    assert!(!room.studio.needs_real_time());
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.tracks[0].frozen = None;
     doc.tracks[0].inserts.push(Insert::to_hardware("Comp"));
     doc.outputs = vec![output_at("Phones", 2)];
     let words = room.studio.gear_words().join("\n");
