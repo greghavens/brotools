@@ -6,6 +6,7 @@ protocol = "midi"
 units = 1
 strips = 32
 tcp = 51325
+asks = "allen_heath"
 touch = false
 mmc = true
 controls = [
