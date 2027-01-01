@@ -580,6 +580,9 @@ impl Workspace {
         let mut areas = self.all.iter().filter_map(|b| b.area);
         areas.any(|area| area.contains(at))
     }
+    pub(super) fn is_front(&mut self) -> bool {
+        self.front().is_some()
+    }
     /// The one that has the keys.
     fn front(&mut self) -> Option<&mut Browser> {
         let shown = self.open && !self.behind;
