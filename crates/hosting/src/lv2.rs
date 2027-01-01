@@ -2,6 +2,7 @@
 use super::{
     Result,
     clap::{LONG, MOST, is_here},
+    presets::Preset,
     turtle::{Facts, Term},
     wire::{Room, STEP, Words},
 };
@@ -260,6 +261,55 @@ pub fn read(folder: &Path) -> Result<Vec<Plugin>> {
     let known = all.iter().take(MOST);
     let known = known.filter_map(|p| plugin(&own, p, &mut room));
     Ok(known.collect())
+}
+/// The presets for this plug-in in its own bundle and in those beside it, where hands and
+/// other programs put theirs. One that has more in it than controls is left out.
+pub fn presets(folder: &Path, uri: &str) -> Result<Vec<Preset>> {
+    const SETS: &str = "http://lv2plug.in/ns/ext/presets#";
+    let around = folder.parent().and_then(|p| std::fs::read_dir(p).ok());
+    let around = around.into_iter().flatten().flatten().map(|e| e.path());
+    let other = |p: &PathBuf| {
+        let named = |t: String| t.contains(uri) && t.contains("presets#");
+        p != folder && std::fs::read_to_string(p.join("manifest.ttl")).is_ok_and(named)
+    };
+    let others = around.take(MOST).filter(other);
+    let (mut made, kind) = (vec![], format!("{SETS}Preset"));
+    for folder in std::iter::once(folder.to_path_buf()).chain(others) {
+        let Ok(mut own) = Bundle::open(&folder) else {
+            continue;
+        };
+        for one in own.facts.all_of(&kind) {
+            let is = |t: &Term| matches!(t, Term::Name(n) if **n == *uri);
+            if !own.facts.of(&one, &core("appliesTo")).any(is) {
+                continue;
+            }
+            let see = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
+            for file in own.facts.of(&one, see).cloned().collect::<Vec<_>>() {
+                if let Term::Name(file) = file
+                    && !file.contains(':')
+                {
+                    let _ = own.file(&file);
+                }
+            }
+            let (facts, more) = (&own.facts, "http://lv2plug.in/ns/ext/state#state");
+            let name = facts.text(&one, "http://www.w3.org/2000/01/rdf-schema#label");
+            let Some(name) = name.filter(|_| facts.of(&one, more).next().is_none()) else {
+                continue;
+            };
+            let value = |port: &Term| {
+                let value = facts.text(port, &format!("{SETS}value"))?;
+                let symbol = facts.text(port, &core("symbol"))?;
+                Some((number(symbol.as_bytes()), value.parse::<f64>().ok()?))
+            };
+            made.push(Preset {
+                name: name.chars().filter(|c| !c.is_control()).collect(),
+                values: facts.of(&one, &core("port")).filter_map(value).collect(),
+                state: None,
+            });
+        }
+    }
+    made.sort_by_key(|p| p.name.to_lowercase());
+    Ok(made)
 }
 /// The window for this system.
 fn face(own: &Bundle, of: &Term) -> std::result::Result<Face, String> {
