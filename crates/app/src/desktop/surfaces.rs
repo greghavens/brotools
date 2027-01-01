@@ -1237,7 +1237,10 @@ impl Studio {
             self.surfaces.desks.remove(n);
             self.surfaces.held.clear();
             self.surfaces.reach.clear();
-            let own = |hand| !matches!(hand, Hand::Window | Hand::Send(_) | Hand::Plugin(_));
+            let own = |hand| match hand {
+                Hand::Window | Hand::Send(_) | Hand::Plugin(_) | Hand::Own(..) => false,
+                Hand::Desk(..) | Hand::Knob(..) | Hand::Fader(..) | Hand::Turn(..) => true,
+            };
             self.let_go(|hand, _| own(hand));
             self.surfaces.winding = None;
         }

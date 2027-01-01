@@ -67,6 +67,7 @@ mod names;
 mod notes;
 mod nudge;
 mod overwrite;
+mod own_windows;
 mod palette;
 mod paths;
 mod pdf;
@@ -977,7 +978,7 @@ impl Studio {
                 return Err(e);
             }
             if !std::mem::take(&mut self.warps.searched)
-                && !old.says_tempo(&doc)
+                && doc.changes_tempo(old)?
                 && !doc.stretch_ready(&path, &pool)
             {
                 self.editing.steady = Default::default();
@@ -1605,6 +1606,7 @@ impl Studio {
                 }
                 // What the window has not seen yet counts too.
                 self.follow_ride();
+                self.settle_owns();
                 if self.dirty() && !self.workspace.discard {
                     return Err("save changes before opening another project".into());
                 }
@@ -2445,7 +2447,8 @@ impl Studio {
             // A 1 of the keypad is no 1 for what follows.
             keypad::claim(ctx);
             self.shuttle_keys(ctx);
-            if self.sync_keys(ctx)
+            if self.started_keys(ctx)
+                || self.sync_keys(ctx)
                 || self.video_keys(ctx)
                 || self.dynamic_keys(ctx)
                 || self.render_keys(ctx)
@@ -2943,6 +2946,7 @@ impl Studio {
         let mut open_tempo = false;
         let mut identify = None;
         let mut warped = None;
+        let mut gain_asked = None;
         let p = ui.painter();
         let mut divisions = Vec::new();
         if gridded && self.show.grid && scale > 0. {
@@ -3769,6 +3773,7 @@ impl Studio {
                 // Names and gain stand above the fades. From the top layer down, each clip
                 // shows them where nothing covers it yet.
                 let (mut covered, mut free) = (Vec::new(), Vec::new());
+                let mut icons = Vec::new();
                 // A running take lies above them all.
                 let live = self.tape.live.as_ref();
                 let taken = live.map_or(vec![], |live| live.covers(i, x));
@@ -3791,9 +3796,22 @@ impl Studio {
                             free.push((part, after));
                         }
                     });
-                    look.labels(&p, &shown[j], whole, sides, &free);
+                    let seen = look.labels(&p, &shown[j], whole, sides, &free);
+                    icons.extend(seen.into_iter().map(|icon| (j, icon)));
                 }
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
+                if touch.secondary_clicked() {
+                    let at = touch.interact_pointer_pos().unwrap_or_default();
+                    let hit = icons.iter().find(|(_, icon)| !frozen && icon.contains(at));
+                    self.editing.gain_icon = hit.map(|(j, _)| (i, *j));
+                }
+                let asks = self.editing.gain_icon.filter(|icon| icon.0 == i);
+                if let Some((clip, on)) = asks.and_then(|a| Some((track.clips.get(a.1)?, a))) {
+                    egui::Popup::context_menu(&touch).show(|ui| {
+                        let line = self.clip_show.gain_line;
+                        gain_asked = gain_commands::menu(ui, clip, line).map(|what| (on, what));
+                    });
+                }
                 if self.auto_lanes.view(i).is_some() {
                     let range = self.span.as_ref().map(tools::Span::range);
                     let range = range.filter(|r| !r.is_empty() && marked.contains(&i));
@@ -3991,6 +4009,12 @@ impl Studio {
         }
         if let Some(at) = identify {
             self.ask_trigger(at);
+        }
+        if let Some((on, what)) = gain_asked {
+            match what {
+                Some(how) => self.action(edits::Command::GainOf(on, how).into()),
+                None => self.clip_show.gain_line ^= true,
+            }
         }
         if let Some(edit) = warped
             && let Err(e) = self.warp(vec![edit])
@@ -4282,7 +4306,8 @@ pub(crate) fn blank() -> Session {
     }
 }
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.note_window(frame);
         self.mark_blocked();
         // Before anything is polled, which can end what holds the session.
         self.note_pads(ctx);
@@ -4685,6 +4710,7 @@ impl Studio {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        self.settle_owns();
         let changed = self.dirty()
             || self.clip_draft_changed()
             || self.gain_draft_changed()

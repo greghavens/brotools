@@ -57,7 +57,53 @@ pub(super) const START: Option<Modifiers> = match cfg!(target_os = "macos") {
     false => None,
 };
 
+/// What the keys of clip gain do with Start and Shift.
+fn gain_keys() -> [(Key, Do); 12] {
+    let gain = |how| Do::from(Command::Gain(how));
+    [
+        (Key::B, Command::ClearGain.into()),
+        (Key::X, Do::Ask(|s| s.copy_gain(true))),
+        (Key::C, Do::Ask(|s| s.copy_gain(false))),
+        (Key::Minus, Do::Ask(|s| s.clip_show.gain_line ^= true)),
+        (Key::Equals, Do::Ask(|s| s.clip_show.gain_info ^= true)),
+        (Key::E, gain(Gain::Point)),
+        (Key::ArrowUp, gain(Gain::Nudge(true))),
+        (Key::ArrowDown, gain(Gain::Nudge(false))),
+        // The guide has Minus and Plus for these as well, which show and hide.
+        (Key::M, gain(Gain::Slide(false))),
+        (Key::Comma, gain(Gain::Slide(false))),
+        (Key::Period, gain(Gain::Slide(true))),
+        (Key::Slash, gain(Gain::Slide(true))),
+    ]
+}
 impl Studio {
+    /// The same on Windows and Linux, where `start` marks the keys that came with Start.
+    /// They come ahead of all others, which would take them without it.
+    pub(super) fn started_keys(&mut self, ctx: &egui::Context) -> bool {
+        let mut hits = Vec::new();
+        ctx.input_mut(|i| {
+            i.events.retain(|event| match event {
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(Key::F35),
+                    pressed,
+                    modifiers,
+                    ..
+                } if modifiers.matches_exact(Modifiers::SHIFT) => {
+                    hits.extend(pressed.then_some(*key));
+                    false
+                }
+                _ => true,
+            });
+        });
+        for key in &hits {
+            let what = gain_keys().into_iter().find(|k| k.0 == *key);
+            if let Some((_, what)) = what.filter(|_| self.doc.is_some()) {
+                self.perform(what);
+            }
+        }
+        !hits.is_empty()
+    }
     fn perform(&mut self, what: Do) {
         match what {
             Do::Act(action) => self.action(action),
@@ -396,32 +442,10 @@ impl Studio {
                 ),
                 (start | shift, Key::P, Select::ExtendUp.into()),
                 (start | shift, Key::Semicolon, Select::ExtendDown.into()),
-                (start | shift, Key::B, Command::ClearGain.into()),
-                (start | shift, Key::X, ask(|s| s.copy_gain(true))),
-                (start | shift, Key::C, ask(|s| s.copy_gain(false))),
-                (
-                    start | shift,
-                    Key::Minus,
-                    ask(|s| s.clip_show.gain_line ^= true),
-                ),
-                (
-                    start | shift,
-                    Key::Equals,
-                    ask(|s| s.clip_show.gain_info ^= true),
-                ),
                 (start, Key::P, Select::Up.into()),
                 (start, Key::Semicolon, Select::Down.into()),
             ];
-            // The guide has Minus and Plus for the last two as well, which show and hide.
-            let gain = [
-                (Key::ArrowUp, Gain::Nudge(true)),
-                (Key::ArrowDown, Gain::Nudge(false)),
-                (Key::M, Gain::Slide(false)),
-                (Key::Comma, Gain::Slide(false)),
-                (Key::Period, Gain::Slide(true)),
-                (Key::Slash, Gain::Slide(true)),
-            ];
-            mac.extend(gain.map(|(key, how)| (start | shift, key, Command::Gain(how).into())));
+            mac.extend(gain_keys().map(|(key, what)| (start | shift, key, what)));
             mac.append(&mut keys);
             keys = mac;
         }

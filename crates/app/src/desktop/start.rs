@@ -2,12 +2,13 @@
 //! key of the keypad can be told from the same one in the number row.
 use super::*;
 use eframe::UserEvent;
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
-    keyboard::{KeyCode, NativeKeyCode, PhysicalKey},
+    keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey},
+    platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::WindowId,
 };
 
@@ -28,12 +29,26 @@ const PLACES: [(KeyCode, KeyCode); 13] = [
     (KeyCode::NumpadEnter, KeyCode::F31),
     (KeyCode::NumpadSubtract, KeyCode::F32),
 ];
+/// The place of a key that is pressed with the Start key and Shift, as the window is not
+/// told of Start. Only those keys have it that mean something then.
+const START: KeyCode = KeyCode::F35;
+/// The keys of clip gain in the official list, by what they are without Shift.
+const STARTED: [&str; 10] = ["-", "=", "e", "m", ",", ".", "/", "b", "x", "c"];
+/// Whether such a key is one of them. A Mac tells of its own by itself.
+fn is_started(held: ModifiersState, key: &Key) -> bool {
+    let known = match key {
+        Key::Character(text) => STARTED.contains(&text.to_lowercase().as_str()),
+        Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => true,
+        _ => false,
+    };
+    cfg!(not(target_os = "macos")) && known && held == ModifiersState::SUPER | ModifiersState::SHIFT
+}
 /// Where the window sees a key. Only the place changes, so it types as before.
 fn place(code: KeyCode) -> PhysicalKey {
     if let Some(own) = PLACES.iter().find(|p| p.0 == code) {
         return PhysicalKey::Code(own.1);
     }
-    match PLACES.iter().any(|p| p.1 == code) {
+    match code == START || PLACES.iter().any(|p| p.1 == code) {
         // A keyboard that really has this one, as some have F20 for the
         // microphone. It keeps its name.
         true => PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
@@ -41,13 +56,29 @@ fn place(code: KeyCode) -> PhysicalKey {
     }
 }
 /// The window with the keys of the keypad marked.
-struct Marked<A>(A);
+/// Each window has told of what is held since it has the focus.
+struct Marked<A>(A, HashMap<WindowId, ModifiersState>);
 impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<A> {
     fn window_event(&mut self, on: &ActiveEventLoop, id: WindowId, mut event: WindowEvent) {
-        if let WindowEvent::KeyboardInput { event, .. } = &mut event
-            && let PhysicalKey::Code(code) = event.physical_key
+        match &event {
+            WindowEvent::ModifiersChanged(held) => drop(self.1.insert(id, held.state())),
+            WindowEvent::Focused(_) | WindowEvent::Destroyed => drop(self.1.remove(&id)),
+            _ => {}
+        }
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic,
+            ..
+        } = &mut event
         {
-            event.physical_key = place(code);
+            let plain = event.key_without_modifiers();
+            // A key that is only told of again was not pressed here.
+            let held = self.1.get(&id).filter(|_| !*is_synthetic);
+            if held.is_some_and(|held| is_started(*held, &plain)) {
+                (event.physical_key, event.logical_key) = (PhysicalKey::Code(START), plain);
+            } else if let PhysicalKey::Code(code) = event.physical_key {
+                event.physical_key = place(code);
+            }
         }
         self.0.window_event(on, id, event);
     }
@@ -67,6 +98,7 @@ impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<
         self.0.about_to_wait(on);
     }
     fn suspended(&mut self, on: &ActiveEventLoop) {
+        self.1.clear();
         self.0.suspended(on);
     }
     fn exiting(&mut self, on: &ActiveEventLoop) {
@@ -116,7 +148,9 @@ pub(super) fn run(options: eframe::NativeOptions, app: eframe::AppCreator<'_>) -
         app(cc)
     });
     let window = eframe::create_native("Bro Tools", options, app, &events);
-    events.run_app(&mut Marked(window)).map_err(told)?;
+    events
+        .run_app(&mut Marked(window, HashMap::new()))
+        .map_err(told)?;
     let why = REASON.0.lock().ok().and_then(|mut kept| kept.take());
     match why {
         Some(why) => Err(why.into()),

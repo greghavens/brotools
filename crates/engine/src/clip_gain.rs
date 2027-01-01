@@ -153,8 +153,11 @@ impl Clip {
     }
     fn put_gain(&mut self, points: Vec<GainPoint>) -> Result<()> {
         (self.gain, self.props.line) = plain(points);
+        self.settle_gain()
+    }
+    fn settle_gain(&mut self) -> Result<()> {
         // Half a step up and down again is no gain.
-        if self.props.line.is_empty() && (self.gain - 1.).abs() < 1e-5 {
+        if (self.gain - 1.).abs() < 1e-5 {
             self.gain = 1.;
         }
         clips::loud(self)
@@ -222,17 +225,65 @@ impl Session {
             Ok(())
         })
     }
-    /// Louder or softer by a factor.
+    /// Louder or softer by a factor. A whole clip keeps all of its points.
     pub fn nudge_clip_gain(&mut self, clips: &Clips, range: &Range<u64>, by: f32) -> Result<()> {
-        self.regain(clips, range, |line, (part, all)| {
-            let mut new = if all {
-                line.to_vec()
-            } else {
-                within(line, part)
-            };
-            new.iter_mut().for_each(|p| p.gain *= by);
-            lay(line, (part, all), new)
+        let (all, parts) = self.whole_clips(clips)?.into_iter().partition(|&(t, c)| {
+            let clip = &self.tracks[t].clips[c];
+            clip.is_inside(range)
+        });
+        let (all, parts): (Clips, Clips) = (all, parts);
+        self.staged(|doc| {
+            for (t, c) in all {
+                let clip = &mut doc.tracks[t].clips[c];
+                clip.in_force()?;
+                clip.gain *= by;
+                let rest = clip.gain / MAX_CLIP_GAIN;
+                if rest > 1. && !clip.props.line.is_empty() {
+                    // The line takes what the one value has no room for.
+                    let mut line = clip.props.line.to_vec();
+                    line.iter_mut().for_each(|p| p.gain *= rest);
+                    (clip.gain, clip.props.line) = (MAX_CLIP_GAIN, line.into());
+                }
+                clip.settle_gain()?;
+            }
+            for (t, c) in parts {
+                let clip = &mut doc.tracks[t].clips[c];
+                if clip.overlaps(range) {
+                    clip.in_force()?;
+                    let (line, part) = (clip.gain_curve(), clip.part(range));
+                    let mut new = within(&line, &part);
+                    new.iter_mut().for_each(|p| p.gain *= by);
+                    clip.put_gain(rewrite(&line, &part, new))?;
+                }
+            }
+            Ok(())
         })
+    }
+    /// A point of the line of each of these clips that is heard at this frame, with the
+    /// other sides of pairs and the rest of their groups. It changes no level. Returns
+    /// whether any is new.
+    pub fn add_clip_gain_points(&mut self, clips: &Clips, at: u64) -> Result<bool> {
+        let whole = self.whole_clips(clips)?;
+        let mut any = false;
+        self.staged(|doc| {
+            for (t, c) in whole {
+                let clip = &mut doc.tracks[t].clips[c];
+                if at < clip.start || clip.end() <= at {
+                    continue;
+                }
+                clip.in_force()?;
+                clips::loud(clip)?;
+                let mut line = clip.props.line.to_vec();
+                let frame = clip.offset + (at - clip.start);
+                let n = line.partition_point(|p| p.frame < frame);
+                if line.get(n).is_none_or(|p| p.frame != frame) {
+                    line.insert(n, self::at(&line, frame));
+                    (clip.props.line, any) = (line.into(), true);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(any)
     }
     /// Move what is drawn in this time earlier or later inside its clips.
     pub fn slide_clip_gain(&mut self, clips: &Clips, range: &Range<u64>, by: i64) -> Result<()> {

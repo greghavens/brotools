@@ -495,10 +495,15 @@ dependencies = [
  "clack-plugin",
  "hound",
  "libloading",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "rtrb",
  "rustix 1.1.7",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

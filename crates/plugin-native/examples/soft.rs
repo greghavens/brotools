@@ -6,6 +6,9 @@ use std::{
     ptr::null,
 };
 
+#[cfg(all(unix, not(target_os = "macos")))]
+#[path = "../tests/face/mod.rs"]
+mod face;
 #[path = "../tests/tells/mod.rs"]
 mod tells;
 
@@ -315,4 +318,115 @@ static SOFT: Descriptor = Descriptor {
 #[unsafe(no_mangle)]
 pub extern "C" fn lv2_descriptor(n: u32) -> *const Descriptor {
     if n == 0 { &raw const SOFT } else { null() }
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+mod window {
+    use super::{Feature, This, face};
+    use std::{
+        cell::Cell,
+        ffi::{CStr, c_char, c_void},
+        ptr::null,
+    };
+    type Write = unsafe extern "C" fn(This, u32, u32, u32, *const c_void);
+    #[repr(C)]
+    pub struct Descriptor {
+        uri: *const c_char,
+        make: unsafe extern "C" fn(
+            *const Descriptor,
+            *const c_char,
+            *const c_char,
+            Write,
+            This,
+            *mut This,
+            *const *const Feature,
+        ) -> This,
+        cleanup: unsafe extern "C" fn(This),
+        port: unsafe extern "C" fn(This, u32, u32, u32, *const c_void),
+        extension: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    }
+    struct Window {
+        face: face::Face,
+        level: Cell<f32>,
+        write: (Write, This),
+    }
+    #[repr(C)]
+    struct Idle(unsafe extern "C" fn(This) -> i32);
+    static IDLE: Idle = Idle(idle);
+    // SAFETY of all of these: only our own host calls them, as LV2 says.
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn make(
+        _: *const Descriptor,
+        _: *const c_char,
+        _: *const c_char,
+        write: Write,
+        to: This,
+        widget: *mut This,
+        mut all: *const *const Feature,
+    ) -> This {
+        unsafe {
+            while !(*all).is_null() {
+                let one = &**all;
+                if CStr::from_ptr(one.uri) == c"http://lv2plug.in/ns/extensions/ui#parent" {
+                    let Some(face) = face::Face::new(one.data as usize as u32) else {
+                        break;
+                    };
+                    widget.write(face.own as usize as This);
+                    let level = Cell::new(1.);
+                    let write = (write, to);
+                    return Box::into_raw(Box::new(Window { face, level, write })).cast();
+                }
+                all = all.add(1);
+            }
+        }
+        std::ptr::null_mut()
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn cleanup(this: This) {
+        drop(unsafe { Box::from_raw(this.cast::<Window>()) });
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn port(this: This, n: u32, _: u32, _: u32, value: *const c_void) {
+        if n == 2 {
+            unsafe { (*this.cast::<Window>()).level.set(*value.cast::<f32>()) };
+        }
+    }
+    /// Like most it does not tell when a hand comes or goes.
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn idle(this: This) -> i32 {
+        unsafe {
+            let own = &mut *this.cast::<Window>();
+            for hand in own.face.turn(f64::from(own.level.get()) / 4.) {
+                if let face::Hand::To(x) = hand {
+                    let value = x as f32 * 4.;
+                    own.level.set(value);
+                    (own.write.0)(own.write.1, 2, 4, 0, (&raw const value).cast());
+                }
+            }
+        }
+        0
+    }
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn extension(name: *const c_char) -> *const c_void {
+        let idle = c"http://lv2plug.in/ns/extensions/ui#idleInterface";
+        match unsafe { CStr::from_ptr(name) } == idle {
+            true => (&raw const IDLE).cast(),
+            false => null(),
+        }
+    }
+    // SAFETY: what is in here never changes.
+    #[allow(unsafe_code)]
+    unsafe impl Sync for Descriptor {}
+    static FACE: Descriptor = Descriptor {
+        uri: c"http://example.org/soft#window".as_ptr(),
+        make,
+        cleanup,
+        port,
+        extension,
+    };
+    // SAFETY: a library of its own, which has this name once.
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn lv2ui_descriptor(n: u32) -> *const Descriptor {
+        if n == 0 { &raw const FACE } else { null() }
+    }
 }

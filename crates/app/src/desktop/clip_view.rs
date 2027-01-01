@@ -227,7 +227,7 @@ impl Look<'_> {
     }
     /// Name, times, gain and locks, where the clip is free. The end of a label whose
     /// beginning is under a take that runs is left out: each free part tells whether it
-    /// comes right behind such a take.
+    /// comes right behind such a take. Returns where the clip gain icon can be seen.
     pub fn labels(
         &self,
         p: &egui::Painter,
@@ -235,12 +235,13 @@ impl Look<'_> {
         rect: Rect,
         sides: usize,
         free: &[(egui::Rangef, bool)],
-    ) {
+    ) -> Vec<Rect> {
+        let mut icons = Vec::new();
         for part in self.parts(rect, sides) {
             if !Self::has_room(part) || free.is_empty() {
                 continue;
             }
-            let shapes = self.label(p, clip, part);
+            let (shapes, icon) = self.label(p, clip, part);
             let after = free.iter().any(|f| f.1);
             let bounds = shapes.iter().filter(|_| after);
             let bounds = bounds.map(egui::Shape::visual_bounding_rect);
@@ -248,7 +249,10 @@ impl Look<'_> {
             for (free, after) in free {
                 let free = Rect::from_x_y_ranges(*free, part.y_range());
                 let p = p.with_clip_rect(free.intersect(rect.shrink(1.)).intersect(p.clip_rect()));
+                let seen = icon.map(|icon| icon.intersect(p.clip_rect()));
+                let seen = seen.filter(Rect::is_positive);
                 if !after {
+                    icons.extend(seen);
                     p.extend(shapes.iter().cloned());
                     continue;
                 }
@@ -256,10 +260,12 @@ impl Look<'_> {
                 let cut = bounds.iter().filter(|b| b.left() < free.left() - 0.5);
                 let cut = cut.map(|b| b.expand(1.)).collect::<Vec<_>>();
                 let whole = |b: &Rect| !cut.iter().any(|plate| plate.contains(b.center()));
+                icons.extend(seen.filter(|_| icon.is_some_and(|icon| whole(&icon))));
                 let whole = shapes.iter().zip(&bounds).filter(|(_, b)| whole(b));
                 p.extend(whole.map(|(s, _)| s.clone()));
             }
         }
+        icons
     }
     /// Over the waveform the line stands out by an edge in the clip's color.
     fn gain_line(&self, p: &egui::Painter, clip: &Clip, part: Rect, (ink, face): (C, C)) {
@@ -294,8 +300,13 @@ impl Look<'_> {
             }
         }
     }
-    fn label(&self, p: &egui::Painter, clip: &Clip, part: Rect) -> Vec<egui::Shape> {
-        let mut out = Vec::new();
+    fn label(
+        &self,
+        p: &egui::Painter,
+        clip: &Clip,
+        part: Rect,
+    ) -> (Vec<egui::Shape>, Option<Rect>) {
+        let (mut out, mut gain) = (Vec::new(), None);
         let gains = self.show.gain_info && !clip.holds_notes();
         let plate = C::from_black_alpha(150);
         let write = |s: String| p.layout_no_wrap(s, FontId::proportional(10.), C::WHITE);
@@ -351,6 +362,7 @@ impl Look<'_> {
             let wide = label.as_ref().map_or(0., |l| l.size().x + 4.);
             let place = Rect::from_min_size(pos2(left, lower - 12.), vec2(13. + wide, 12.));
             out.push(egui::Shape::rect_filled(place, 1., plate));
+            gain = Some(place);
             let icon = Rect::from_min_size(place.min, vec2(12., 12.));
             out.extend(icons::mark_shape(p.ctx(), icon, "clip-gain", C::WHITE));
             if let Some(label) = label {
@@ -385,7 +397,7 @@ impl Look<'_> {
             }
             right = place.left() - 2.;
         }
-        out
+        (out, gain)
     }
 }
 

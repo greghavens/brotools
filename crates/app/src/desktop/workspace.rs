@@ -851,6 +851,7 @@ impl Studio {
     fn open_browsed(&mut self, path: PathBuf) {
         // What the window has not seen yet counts too.
         self.follow_ride();
+        self.settle_owns();
         match self.dirty() {
             true => self.workspace.leaving = Some(path),
             false => self.action(Action::Open(path)),

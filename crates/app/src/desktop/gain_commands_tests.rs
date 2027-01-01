@@ -144,3 +144,77 @@ fn clip_gain_goes_through_every_command_in_one_step_each() -> Result<()> {
     assert_eq!(Session::load(&path)?.tracks, done);
     Ok(())
 }
+#[test]
+fn keys_and_the_icon_reach_clip_gain() -> Result<()> {
+    use egui::{Event, Key, Modifiers, PointerButton};
+    let mut w = tools::tests::Window::new()?;
+    let clip = |w: &tools::tests::Window| w.studio.doc.as_ref().unwrap().tracks[0].clips[0].clone();
+    // With the Start key, as each system tells of it.
+    let press = |w: &mut tools::tests::Window, key| {
+        let (physical_key, modifiers) = match edit_menus::START {
+            Some(start) => (None, start | Modifiers::SHIFT),
+            None => (Some(Key::F35), Modifiers::SHIFT),
+        };
+        let event = Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        w.frame(vec![event]);
+    };
+    w.studio.preferences.usual.gain_step = 13;
+    w.studio.pick_clip(0, 0);
+    press(&mut w, Key::ArrowUp);
+    let level = |db: f32| 10f32.powf(db / 20.);
+    assert!(
+        (clip(&w).gain - level(1.3)).abs() < 1e-4,
+        "{}",
+        w.studio.status
+    );
+    // A point where the cursor is changes nothing, stays through a nudge, and is there once.
+    let at = clip(&w).start + 1_000;
+    (w.studio.cursor, w.studio.selection) = (at, None);
+    w.studio.span = Some(tools::Span::new(0, at));
+    press(&mut w, Key::E);
+    press(&mut w, Key::E);
+    assert!(w.studio.status.contains("already"), "{}", w.studio.status);
+    w.studio.pick_clip(0, 0);
+    press(&mut w, Key::ArrowDown);
+    let own = clip(&w);
+    assert_eq!((own.gain, own.props.line.len()), (1., 1));
+    assert_eq!(own.props.line[0].frame, own.offset + 1_000);
+    assert_eq!(w.studio.history.done(), 3);
+    press(&mut w, Key::ArrowUp);
+    // The menu of the icon is for its clip, whatever is selected.
+    w.studio.pick_clip(1, 0);
+    let icon = w.at(0., 0, 1.) + vec2(8., -6.);
+    let button = |pos, button, pressed| Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(vec![Event::PointerMoved(icon)]);
+    w.frame(vec![button(icon, PointerButton::Secondary, true)]);
+    w.frame(vec![button(icon, PointerButton::Secondary, false)]);
+    let mut at = None;
+    for _ in 0..3 {
+        for shape in w.shapes(vec![]) {
+            if let egui::Shape::Text(text) = &shape
+                && text.galley.text() == "Bypass Clip Gain"
+            {
+                at = Some(text.pos + text.galley.size() / 2.);
+            }
+        }
+    }
+    let at = at.ok_or("no menu")?;
+    w.frame(vec![Event::PointerMoved(at)]);
+    w.frame(vec![button(at, PointerButton::Primary, true)]);
+    w.frame(vec![button(at, PointerButton::Primary, false)]);
+    assert!(clip(&w).props.bypassed.is_some(), "{}", w.studio.status);
+    w.studio.run(Action::Undo(false))?;
+    assert!(clip(&w).props.bypassed.is_none() && clip(&w).props.line.len() == 1);
+    Ok(())
+}
