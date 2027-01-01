@@ -68,6 +68,19 @@ pub(super) enum Ask {
     /// Yes to going on with the last known sound.
     GoOn,
 }
+impl Ask {
+    /// Whether the plug-in gets other settings by that.
+    fn changes(&self) -> bool {
+        use Ask::*;
+        matches!(self, Take(_) | Bring(..) | Step(_) | Paste | Compare)
+    }
+}
+impl Wanted {
+    /// Whether this one is about to get other settings.
+    pub fn changes(&self, instance: u64) -> bool {
+        self.of == instance && self.ask.changes()
+    }
+}
 /// What waits for that yes, as a plug-in did not answer.
 #[derive(Clone)]
 pub(super) struct Stale {
@@ -84,8 +97,8 @@ impl Stale {
 /// Asks one plug-in how it sounds now, for what is to be done with that.
 pub(super) struct Wanted {
     worker: thread::JoinHandle<(Session, std::result::Result<bool, String>)>,
-    /// The window, and the plug-in.
-    rack: u64,
+    /// The window as it was, and the plug-in.
+    rack: Box<Rack>,
     of: u64,
     values: Values,
     ask: Ask,
@@ -409,6 +422,7 @@ impl Studio {
         if !fits(&new) {
             return Err("these settings are damaged".into());
         }
+        self.end_hands(|of| of == now.instance);
         self.commit_pending_mix();
         let gone = "this plug-in is gone";
         let at = hosted(self.doc.as_ref(), now.instance).map(|o| (o.0, o.1));
@@ -535,6 +549,15 @@ impl Studio {
             }
             (ask, _) => ask,
         };
+        // What is done in its window until here is in the answer, and nothing after that.
+        let changes = ask.changes();
+        let waits = self
+            .hosts
+            .plugs()
+            .is_some_and(|p| p.is_laying(own.instance));
+        if changes && !self.takes() {
+            self.rack.owns.close(own.instance);
+        }
         // Nobody but this one is asked.
         let (mut part, mut only) = (doc.clone(), track.clone());
         // It stays in its place, as those in frozen audio come first.
@@ -550,7 +573,8 @@ impl Studio {
         let worker = thread::Builder::new().name("plug-in settings".into());
         self.rack.wanted = Some(Wanted {
             worker: worker.spawn(move || {
-                let known = capture.answers(&mut part);
+                // One that is still to get what the session has could only tell of before.
+                let known = waits || capture.answers(&mut part);
                 let inserts = part.tracks.iter_mut().flat_map(|t| &mut t.inserts);
                 let own = inserts.filter_map(|i| i.foreign.as_mut()).next();
                 let (Some(plugs), Some(own)) = (whole, own) else {
@@ -561,7 +585,7 @@ impl Studio {
                 let done = state.map(|state| own.state = Some(state));
                 (part, done.map(|()| known))
             })?,
-            rack: rack.id,
+            rack: Box::new(rack.clone()),
             of,
             values: own.values.clone(),
             ask,
@@ -573,7 +597,7 @@ impl Studio {
         let Some(wanted) = &self.rack.wanted else {
             return;
         };
-        let holds = self.tape.live.is_some() || self.recording.is_some() || self.rendering();
+        let holds = self.takes() || self.rendering();
         if !wanted.worker.is_finished() || holds {
             ctx.request_repaint_after(Duration::from_millis(20));
             return;
@@ -582,11 +606,27 @@ impl Studio {
             return;
         };
         ctx.request_repaint();
+        // What was chosen belongs to the plug-in, whether its window is still there or not.
+        let place = hosted(self.doc.as_ref(), wanted.of).map(|o| (o.0, o.1));
         let mut open = self.rack.open.iter();
-        let Some(mut rack) = open.find(|r| r.id == wanted.rack).cloned() else {
+        let shows = |r: &&Rack| r.id == wanted.rack.id && Some((r.track, r.slot)) == place;
+        let open = open.find(shows).cloned();
+        let closed = open.is_none();
+        if closed && !wanted.ask.changes() {
             return;
-        };
+        }
+        let mut rack = open.unwrap_or_else(|| (*wanted.rack).clone());
         let done = self.finish_hosted(&mut rack, wanted);
+        if closed {
+            self.status = match (&done, &rack.question) {
+                (Err(e), _) => format!("Error · {e}"),
+                (_, Some(Question::Stale(stale))) => {
+                    format!("{} did not answer, so its settings stay", stale.now.name)
+                }
+                _ => return,
+            };
+            return;
+        }
         if let Err(e) = done {
             match &mut rack.question {
                 Some(Question::Name { error, .. }) => *error = e.to_string(),

@@ -47,6 +47,7 @@ mod hosts;
 mod icons;
 mod import_data;
 mod inputs;
+mod key_table;
 mod keylive;
 mod keypad;
 mod keytake;
@@ -390,6 +391,7 @@ struct Studio {
     floats: floats::Floats,
     toolbars: arrange::Toolbars,
     preferences: preferences::Preferences,
+    keys: key_table::Keys,
     keypad: keypad::Keypad,
     /// Where playback first began, through every pause since.
     began: Option<u64>,
@@ -897,6 +899,7 @@ impl Studio {
     }
     /// One operation back, or on. Returns whether there was one.
     fn step(&mut self, redo: bool) -> Result<bool> {
+        self.end_hands(|_| true);
         // This can close a pass, which is an operation then.
         self.break_rides();
         let done = self.history.done();
@@ -1016,6 +1019,14 @@ impl Studio {
             return Err(live::BUSY.into());
         }
         doc.mark_clips();
+        // Other settings for plug-ins that are open, and nothing else. They play on.
+        // Where that could not be heard or waited for they are opened anew.
+        let goes = !self.takes() && (!self.paused || self.ears.is_quiet());
+        let laid = (goes && self.path == path && !self.editing.replaces)
+            .then(|| self.hosts.plugs().zip(self.doc.as_ref()))
+            .flatten()
+            .and_then(|(plugs, old)| plugs.lays(old, &doc));
+        let laid = laid.and_then(|places| Some((self.others_at_rest(&doc, &places)?, places)));
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
@@ -1044,7 +1055,11 @@ impl Studio {
             old.recolored(&doc)
                 && places.filter(|(i, p)| *p == Some(*i)).count() == doc.tracks.len()
         };
-        if !replaces && self.doc.as_ref().is_some_and(still) {
+        if let (Some((rests, places)), Some(plugs), Some(old)) = (&laid, &plugs, &self.doc) {
+            plugs.lay(old, &doc, places, rests);
+            self.lay_owns(&doc, places);
+        }
+        if !replaces && (laid.is_some() || self.doc.as_ref().is_some_and(still)) {
             // Nothing that is playing or selected has changed.
             // Going through several steps can still have moved the windows.
             if let Some(old) = &self.doc {
@@ -1061,6 +1076,10 @@ impl Studio {
             self.doc = Some(doc);
             self.edits += 1;
             self.recovery.changed();
+            if laid.is_some() {
+                // What rests goes along.
+                self.update_inserts();
+            }
             return Ok(());
         }
         let made = doc.audition(&path, &mut pool).and_then(|plan| {
@@ -1323,6 +1342,9 @@ impl Studio {
     }
     /// Play, go on after a pause, or stop.
     fn turn_playback(&mut self) -> Result<()> {
+        if let Some(plugs) = self.hosts.plugs() {
+            plugs.still(false);
+        }
         // As it is now, before anything of it is settled.
         let kept = self.standing();
         let sought = std::mem::take(&mut self.dynamic.sought);
@@ -2420,7 +2442,7 @@ impl Studio {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         self.catch_up();
         self.show_copied(ctx);
-        if self.workspace_keys(ctx) {
+        if self.run_keys(ctx) || self.workspace_keys(ctx) {
             return;
         }
         if !ctx.wants_keyboard_input() {
@@ -4522,6 +4544,8 @@ pub(crate) fn blank() -> Session {
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         start::tell(ctx, input);
+        key_table::publish(ctx, &self.preferences.keys);
+        key_table::translate(ctx, input.viewport_id, &mut input.events);
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_window(frame);

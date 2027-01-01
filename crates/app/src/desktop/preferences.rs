@@ -15,6 +15,7 @@ const DEVICES: &str = "playback_engine";
 const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
+const KEYS: &str = "keyboard_shortcuts";
 const MARKER: &str = "play_start_marker_follows_selection";
 const SCRIPTS: &str = "answer_scripts";
 const DISARMS: &str = "disable_input_when_disarming_track";
@@ -116,6 +117,8 @@ pub(super) struct Preferences {
     /// Delays are shown in milliseconds, not samples.
     pub delay_ms: bool,
     pub usual: Usual,
+    /// The keys of the user's own.
+    pub keys: Arc<key_table::Own>,
     pub page: Page,
     /// What the window opened with, and what it shows now.
     pub open: Option<(Draft, Draft)>,
@@ -172,6 +175,9 @@ impl Preferences {
             Some("samples") => self.delay_ms = false,
             _ => {}
         }
+        if let Ok((keys, _)) = key_table::Own::read(saved["editing"][KEYS].clone()) {
+            self.keys = Arc::new(keys);
+        }
         self.usual.read(&saved);
         brotools_engine::hold_recordings(self.usual.cache << 20);
         zoom.read(&saved["editing"]["zoom_toggle"]);
@@ -201,6 +207,10 @@ impl Studio {
         if let Err(e) = self.preferences.save(page, name, value) {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
         }
+    }
+    pub(super) fn keep_keys(&mut self, keys: key_table::Own) {
+        self.keep_preference("editing", KEYS, keys.write());
+        self.preferences.keys = Arc::new(keys);
     }
     /// Keeps what the user has changed about the devices, and nothing else.
     pub(super) fn keep_devices(&mut self) {

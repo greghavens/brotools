@@ -220,6 +220,23 @@ fn landing(doc: &Session, row: usize, part: f32) -> Landing {
     }
 }
 
+/// The keys for tracks, and whether they go on while they are held.
+pub(super) fn track_keys() -> Vec<(Modifiers, Key, Do, bool)> {
+    let (all, alt, shift) = (Modifiers::COMMAND, Modifiers::ALT, Modifiers::SHIFT);
+    let mut keys = playlists::keys();
+    keys.extend([
+        (all | alt | shift, Key::N, Do::NewFolder, false),
+        (all, Key::G, Do::Group(groups::Act::New), false),
+        (alt | shift, Key::D, Do::Duplicate, false),
+        (alt | shift, Key::R, Do::Batch, false),
+        (shift, Key::F, Do::Fold, false),
+        (shift, Key::Q, Do::MuteSends(Bank::All), false),
+        (shift, Key::Num4, Do::MuteSends(Bank::First), false),
+        (shift, Key::Num5, Do::MuteSends(Bank::Second), false),
+        (alt, Key::C, Do::ClearClips, false),
+    ]);
+    keys
+}
 /// What the menu behind a track's name needs to know of the session.
 pub(super) struct Folders(Vec<(u32, String)>);
 impl Folders {
@@ -231,7 +248,7 @@ impl Folders {
 struct Picked(Option<Do>);
 impl Picked {
     fn item(&mut self, ui: &mut egui::Ui, on: bool, name: &str, keys: &str, what: Do) {
-        let button = egui::Button::new(name).shortcut_text(keys);
+        let button = key_table::button(ui, name, keys);
         if ui.add_enabled(on, button).clicked() {
             self.0 = Some(what);
             ui.close();
@@ -1093,13 +1110,13 @@ impl Studio {
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         for (name, only) in [("Input Only", true), ("Auto Input", false)] {
             let name = format!("Set Record Tracks to {name}");
-            let button = egui::Button::new(name).shortcut_text("Alt+K");
+            let button = key_table::button(ui, &name, "Alt+K");
             if ui.add_enabled(self.arm.any()[0], button).clicked() {
                 ui.close();
                 self.arm.set_input(only);
             }
         }
-        let button = egui::Button::new("Scroll To Track…").shortcut_text("Ctrl+Alt+F");
+        let button = key_table::button(ui, "Scroll To Track…", "Ctrl+Alt+F");
         if ui.add_enabled(open, button).clicked() {
             ui.close();
             self.scroll_to_track();
@@ -1155,19 +1172,7 @@ impl Studio {
     }
     /// Returns whether a key was one of the Track menu.
     pub(super) fn track_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        let (all, alt, shift) = (Modifiers::COMMAND, Modifiers::ALT, Modifiers::SHIFT);
-        let mut keys = playlists::keys();
-        keys.extend([
-            (all | alt | shift, Key::N, Do::NewFolder, false),
-            (all, Key::G, Do::Group(groups::Act::New), false),
-            (alt | shift, Key::D, Do::Duplicate, false),
-            (alt | shift, Key::R, Do::Batch, false),
-            (shift, Key::F, Do::Fold, false),
-            (shift, Key::Q, Do::MuteSends(Bank::All), false),
-            (shift, Key::Num4, Do::MuteSends(Bank::First), false),
-            (shift, Key::Num5, Do::MuteSends(Bank::Second), false),
-            (alt, Key::C, Do::ClearClips, false),
-        ]);
+        let keys = track_keys();
         let hit = ctx.input_mut(|i| {
             let at = i.events.iter().position(|e| {
                 let egui::Event::Key {

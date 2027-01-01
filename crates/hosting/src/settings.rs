@@ -115,6 +115,8 @@ pub(crate) struct Base {
     pub values: Vec<(u32, f64)>,
     /// Its key input has a source.
     pub keyed: bool,
+    /// See `Ledger::laid`.
+    pub laid: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
@@ -256,6 +258,8 @@ pub(crate) struct Ledger {
     asked: u64,
     /// Those without an answer.
     requests: BTreeMap<u64, Weak<Slot>>,
+    /// How often it has got other settings in the place of all that it had.
+    laid: u64,
 }
 impl Ledger {
     pub fn new(values: &[(u32, f64)], state: Option<Arc<[u8]>>) -> Self {
@@ -341,6 +345,26 @@ impl Ledger {
         });
         count - self.set.all().len()
     }
+    /// It gets other settings in the place of all that it has. Whatever was asked until now is
+    /// answered with those from before. Who plays owns it no more, so nothing that is said
+    /// from there counts, and another is to take its place.
+    pub fn lay(&mut self, state: Arc<[u8]>, values: &[(u32, f64)], knobs: Vec<Knob>) {
+        self.say(u64::MAX);
+        self.part();
+        (self.owner, self.coming) = (None, None);
+        (self.closing, self.handing) = (false, false);
+        (self.trouble, self.regretted) = (None, None);
+        self.before.clear();
+        self.shown.clear();
+        self.moves.clear();
+        self.set = accepted(&knobs, values).into_iter().collect();
+        self.knobs = Arc::new(knobs);
+        self.first = self.last_edit();
+        self.log.clear();
+        self.state = Some(state);
+        self.version += 1;
+        self.laid += 1;
+    }
 
     // Generations.
 
@@ -416,6 +440,7 @@ impl Ledger {
             edit: self.last_edit(),
             values: self.set.all().to_vec(),
             keyed: self.keyed,
+            laid: self.laid,
         }
     }
     /// Whether this is still the truth.
@@ -502,6 +527,11 @@ impl Ledger {
             self.regrets.extend(self.trouble.clone());
         }
         Heard::Owner
+    }
+    /// It has played beside the owner, with settings that have just been laid, and owns them.
+    pub fn takes(&mut self, own: u64) {
+        self.plays.insert(own);
+        (self.owner, self.sent) = (Some(own), 0);
     }
     /// It was reserved, and never plays.
     pub fn abandon(&mut self, own: u64) {
@@ -782,6 +812,8 @@ pub(crate) struct Settings {
     ledger: Mutex<Ledger>,
     /// How many edits there were, for a look without the lock.
     edits: AtomicU64,
+    /// The same for how often it has got other settings.
+    laid: AtomicU64,
     /// Nobody plays it and nothing is wrong, for the same.
     quiet: AtomicBool,
     /// It has another delay by now than it was opened with.
@@ -803,6 +835,7 @@ impl Settings {
         let mut ledger = lock(&self.ledger);
         let made = work(&mut ledger);
         self.edits.store(ledger.last_edit(), Relaxed);
+        self.laid.store(ledger.laid, Relaxed);
         let quiet = ledger.is_idle() && ledger.trouble.is_none();
         self.quiet.store(quiet, Relaxed);
         let waste = std::mem::take(&mut ledger.waste);
@@ -812,6 +845,9 @@ impl Settings {
     }
     pub fn edits(&self) -> u64 {
         self.edits.load(Relaxed)
+    }
+    pub fn laid(&self) -> u64 {
+        self.laid.load(Relaxed)
     }
     pub fn is_quiet(&self) -> bool {
         self.quiet.load(Relaxed)
