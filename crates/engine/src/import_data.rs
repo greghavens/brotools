@@ -1009,7 +1009,7 @@ impl<'a> Import<'a> {
         let Some(master) = &self.src.tracks[from].routing.master else {
             return;
         };
-        if !self.has(TrackData::Output) || master.path == MasterPath::Nothing {
+        if !self.has(TrackData::Output) {
             return;
         }
         let name = master.path.name();
