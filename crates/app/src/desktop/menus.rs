@@ -234,7 +234,10 @@ impl Studio {
                         self.toggle_dock();
                         ui.close();
                     }
-                    later(ui, &["Clip Effects"]);
+                    if ui.button("Clip Effects").clicked() {
+                        ui.close();
+                        self.ask_effects();
+                    }
                 });
                 ui.menu_button("Clip", |ui| self.clip_shows(ui));
                 ui.menu_button("Waveforms", |ui| self.waves_menu(ui));
@@ -510,6 +513,10 @@ impl Studio {
                 }
             });
             ui.menu_button("Window", |ui| {
+                if ui.button("Clip Effects").clicked() {
+                    ui.close();
+                    self.ask_effects();
+                }
                 if ui
                     .add(key_table::button(ui, "Session Search", "Win+Shift+S"))
                     .clicked()

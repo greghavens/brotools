@@ -15,6 +15,11 @@ const PANEL: [&str; 14] = [
 
 /// A track by its mark, whatever its place is by now, or one of its sends by the same.
 type Source = (u64, Option<u64>);
+struct Delivery {
+    output: usize,
+    /// None keeps separate objects in ADM.
+    target: Option<Layout>,
+}
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -129,7 +134,7 @@ impl Studio {
                 Ok(())
             });
         } else if let Some(output) = export {
-            told = self.export_adm(output);
+            told = self.export_surround(output);
         }
         if let Err(e) = told {
             self.status = format!("Error · {e}");
@@ -149,14 +154,18 @@ impl Studio {
         self.mix();
         Ok(())
     }
-    fn export_adm(&mut self, output: usize) -> Result<()> {
+    fn export_surround(&mut self, Delivery { output, target }: Delivery) -> Result<()> {
+        let suffix = target.map_or_else(
+            || "ADM".to_owned(),
+            |layout| format!("Render {}", layout.name()),
+        );
         let folder = self.path.parent().unwrap_or(std::path::Path::new(""));
         let folder = folder.join("Bounced Files");
         let stem = self.path.file_stem().unwrap_or_default();
         let stem = stem.to_string_lossy().into_owned();
         let mut names = (1..).map(|n| match n {
-            1 => format!("{stem} ADM"),
-            n => format!("{stem} ADM {n}"),
+            1 => format!("{stem} {suffix}"),
+            n => format!("{stem} {suffix} {n}"),
         });
         let free = |n: &String| !folder.join(format!("{n}.wav")).exists();
         let options = Mixdown {
@@ -170,23 +179,34 @@ impl Studio {
             stems: false,
             rate: None,
         };
-        self.render("ADM BWF", move |doc, path, pool, reserved, watch| {
+        let title = if target.is_some() {
+            "Render Objects"
+        } else {
+            "ADM BWF"
+        };
+        self.render(title, move |doc, path, pool, reserved, watch| {
+            let files = match target {
+                Some(layout) => {
+                    doc.render_objects(path, pool, &options, layout, reserved, watch)?
+                }
+                None => doc.export_adm(path, pool, &options, reserved, watch)?,
+            };
             Ok(Committed {
-                files: doc.export_adm(path, pool, &options, reserved, watch)?,
+                files,
                 ..Default::default()
             })
         })
     }
 }
 impl Window {
-    /// Returns what has another place, and the output whose ADM file is asked for.
+    /// Returns what has another place, and the requested output file.
     fn face(
         &mut self,
         ui: &mut egui::Ui,
         doc: &Session,
         now: (u64, bool),
         device: Option<usize>,
-    ) -> (Option<(Source, Surround)>, Option<usize>) {
+    ) -> (Option<(Source, Surround)>, Option<Delivery>) {
         let outputs = doc.outputs.iter().enumerate();
         let outputs = outputs.filter_map(|(i, o)| Some((WideStrips::Output(i), &o.name, o.wide?)));
         let buses = doc.tracks.iter().enumerate();
@@ -233,11 +253,19 @@ impl Window {
                     .button("Export ADM BWF…")
                     .on_hover_text("The bed, and every object with its positions, beside the session in Bounced Files");
                 if let WideStrips::Output(i) = place {
-                    export = adm.clicked().then_some(i);
+                    export = adm.clicked().then_some(Delivery{output:i,target:None});
+                    ui.menu_button("Render Objects…", |ui| {
+                        for target in [Layout::Five,Layout::Seven,Layout::Dome] {
+                            if ui.button(target.name()).clicked() {
+                                export = Some(Delivery{output:i,target:Some(target)});
+                                ui.close();
+                            }
+                        }
+                    }).response.on_hover_text("Mix the bed and moving objects to a 24-bit speaker WAV in Bounced Files");
                 }
             });
             ui.separator();
-            ui.vertical(|ui| done = self.panner(ui, doc, name, now));
+            ui.vertical(|ui| done = self.panner(ui,doc,name,layout,now));
         });
         (done, export)
     }
@@ -267,6 +295,7 @@ impl Window {
         ui: &mut egui::Ui,
         doc: &Session,
         name: &str,
+        layout: Layout,
         (cursor, plays): (u64, bool),
     ) -> Option<(Source, Surround)> {
         // One side of a pair stands for both.
@@ -316,25 +345,55 @@ impl Window {
         // With its automation off it stands where it was set, and its points rest.
         let live = if off { own.held() } else { own.now(cursor) };
         let mut at = live.at;
+        let mut width = live.width;
         let mut levels = [live.center, live.lfe];
-        let (pad, touch) = ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
-        ui.painter().rect_filled(pad, 2., WELL);
-        let thin = Stroke::new(1_f32, LABEL.gamma_multiply(0.4));
-        ui.painter().vline(pad.center().x, pad.y_range(), thin);
-        ui.painter().hline(pad.x_range(), pad.center().y, thin);
         let mut rides = Vec::new();
-        if let Some(mouse) = touch.interact_pointer_pos()
-            && (touch.dragged() || touch.clicked())
-        {
-            at.x = ((mouse.x - pad.center().x) / pad.width() * 2.).clamp(-1., 1.);
-            at.y = ((pad.center().y - mouse.y) / pad.height() * 2.).clamp(-1., 1.);
-            rides.extend([Axis::Front, Axis::Depth]);
-        }
-        let spot = pos2(
-            pad.center().x + at.x * pad.width() / 2.,
-            pad.center().y - at.y * pad.height() / 2.,
-        );
-        ui.painter().circle_filled(spot, 5., ACCENT);
+        ui.horizontal_top(|ui| {
+            let (pad, touch) =
+                ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(pad, 2., WELL);
+            let thin = Stroke::new(1_f32, LABEL.gamma_multiply(0.4));
+            ui.painter().vline(pad.center().x, pad.y_range(), thin);
+            ui.painter().hline(pad.x_range(), pad.center().y, thin);
+            if let Some(mouse) = touch.interact_pointer_pos()
+                && (touch.dragged() || touch.clicked())
+            {
+                at.x = ((mouse.x - pad.center().x) / pad.width() * 2.).clamp(-1., 1.);
+                at.y = ((pad.center().y - mouse.y) / pad.height() * 2.).clamp(-1., 1.);
+                rides.extend([Axis::Front, Axis::Depth]);
+            }
+            let spot = pos2(
+                pad.center().x + at.x * pad.width() / 2.,
+                pad.center().y - at.y * pad.height() / 2.,
+            );
+            ui.painter().circle_filled(spot, 5., ACCENT);
+            ui.vertical(|ui| {
+                ui.label("Snap to speaker");
+                let mut column = 0usize;
+                egui::Grid::new("snap speakers")
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for name in PANEL {
+                            let Some(speaker) = layout.speakers().iter().find(|s| s.name == name)
+                            else {
+                                continue;
+                            };
+                            let Some(place) = speaker.position() else {
+                                continue;
+                            };
+                            let button = egui::Button::new(name).selected(at == place);
+                            if ui.add_sized([35., 19.], button).clicked() {
+                                at = place;
+                                rides.extend([Axis::Front, Axis::Depth, Axis::Height]);
+                            }
+                            column += 1;
+                            if column.is_multiple_of(3) {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        });
         let mut settled = false;
         egui::Grid::new("surround panner").show(ui, |ui| {
             let row = |ui: &mut egui::Ui, name: &str, value: &mut f32, from: f32| {
@@ -359,15 +418,18 @@ impl Window {
                 (Axis::Height, "Height", &mut at.z, 0.),
                 (Axis::Center, "Center %", center, 0.),
                 (Axis::Lfe, "LFE", lfe, 0.),
+                (Axis::Width, "Width", &mut width, 0.),
             ] {
-                rides.extend(row(ui, name, value, from).0.then_some(axis));
+                let (moving, ended) = row(ui, name, value, from);
+                rides.extend(moving.then_some(axis));
+                settled |= ended;
             }
-            settled |= row(ui, "Width", &mut own.width, 0.).1;
         });
         let to = Surround {
             at,
             center: levels[0],
             lfe: levels[1],
+            width,
             ..live.clone()
         };
         let rides = rides.into_iter().map(|a| (a, to.spot(a)));

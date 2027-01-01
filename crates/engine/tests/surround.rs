@@ -32,6 +32,36 @@ fn chunk<'a>(bytes: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
     }
 }
 #[test]
+fn directional_speakers_snap_and_width_leaves_legacy_positions_alone() -> Result<()> {
+    for (layout, _) in Layout::ALL {
+        for (n, speaker) in layout.speakers().iter().enumerate() {
+            let Some(at) = speaker.position() else {
+                assert_eq!(speaker.name, "LFE");
+                continue;
+            };
+            let gains = layout.gains(&at, 1., 0.);
+            assert_eq!(gains[n], 1.);
+            assert!(gains.iter().enumerate().all(|(i, g)| i == n || *g == 0.));
+        }
+    }
+    let mut own = Surround::default();
+    let at = Position {
+        x: 0.5,
+        y: -1.,
+        z: 0.2,
+    };
+    own.points = [SurroundPoint { frame: 100, at }].into();
+    assert!(own.line(Axis::Width).is_empty());
+    own.keep(Axis::Width, 0, 0.);
+    own.keep(Axis::Width, 200, 1.);
+    let mut loaded: Surround = serde_json::from_str(&serde_json::to_string(&own)?)?;
+    assert_eq!(loaded.now(100).width, 0.5);
+    assert_eq!(loaded.now(100).at, at);
+    loaded.suspended.insert(Axis::Width);
+    assert_eq!(loaded.now(100).width, 1.);
+    Ok(())
+}
+#[test]
 fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Song.brotools");
@@ -147,6 +177,20 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     }
     assert!((loud(&all, 11, 37_000..47_000) - 1.).abs() < 0.01);
     assert!(loud(&all, 0, 37_000..47_000) < 0.01);
+    let mut printed = options.clone();
+    printed.name = "Speaker mix".into();
+    let copy = doc.clone();
+    let made = doc.render_objects(&path, &mut pool, &printed, Layout::Five, &reserved, &watch)?;
+    let channels = read(&made[0])?;
+    assert_eq!(channels.len(), 6);
+    assert_eq!(doc, copy);
+    // The original rear bed folds at -3 dB. The moving object receives a new
+    // placement at full level, including where the original had a height speaker.
+    assert!((loud(&channels, 4, 1000..23_000) - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+    assert!((loud(&channels, 3, 1000..23_000) - 0.25).abs() < 0.01);
+    assert!((loud(&channels, 0, 1000..23_000) - 1.).abs() < 0.01);
+    assert!(loud(&channels, 0, 37_000..47_000) < 0.01);
+    assert!((loud(&channels, 5, 37_000..47_000) - 1.).abs() < 0.01);
     // The same sound in between, and a file for each channel if asked for.
     let whole = (0..12).filter(|n| ![3, 4].contains(n));
     let power = whole

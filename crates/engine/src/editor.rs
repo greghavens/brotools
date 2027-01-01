@@ -443,6 +443,21 @@ struct Warping {
     how: (Elastic, i32),
     rate: u32,
 }
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct EffectKey {
+    left: usize,
+    right: Option<usize>,
+    channel: Option<u8>,
+    rate: u32,
+    controls: Vec<u32>,
+}
+#[derive(Clone)]
+struct EffectAudio {
+    // Holding weak references prevents the allocator recycling a source key.
+    sources: Vec<std::sync::Weak<()>>,
+    media: Media,
+    turn: u64,
+}
 /// So many players later what none of them played is forgotten.
 const TURNS: u64 = 16;
 #[derive(Default, Clone)]
@@ -454,6 +469,7 @@ pub struct MediaPool {
     /// What is stretched while it plays, with the last turn it was asked for. Parts
     /// that a change leaves alone are not made again.
     warped: HashMap<Warping, (Arc<Sounds>, Vec<Media>, u64)>,
+    effects: HashMap<EffectKey, EffectAudio>,
     parts: warped::Parts,
     begins: Arc<Mutex<Begins>>,
     turn: u64,
@@ -496,6 +512,7 @@ impl MediaPool {
         }
         self.files.retain(|(path, _), _| keep.contains(path));
         self.warped.clear();
+        self.effects.clear();
     }
 
     /// Verifies one file ahead of a player. Long files use disk pages. It can
@@ -646,8 +663,55 @@ impl MediaPool {
     pub(super) fn turn(&mut self) {
         self.turn += 1;
         let now = self.turn;
+        self.effects
+            .retain(|_, x| now - x.turn <= 1 && x.sources.iter().all(|m| m.strong_count() > 0));
         self.warped.retain(|_, own| now - own.2 <= TURNS);
         self.parts.retain(|_, own| own.strong_count() > 0);
+    }
+    pub(super) fn processed_clip(
+        &mut self,
+        left: &Media,
+        right: Option<&Media>,
+        channel: Option<u8>,
+        rate: u32,
+        effects: &ClipEffects,
+    ) -> Result<Media> {
+        let address = |m: &Media| Arc::as_ptr(&m.mark) as usize;
+        let key = EffectKey {
+            left: address(left),
+            right: right.map(address),
+            channel,
+            rate,
+            controls: ClipEffects::parameters()
+                .iter()
+                .map(|p| effects.value(p).to_bits())
+                .collect(),
+        };
+        if let Some(audio) = self.effects.get_mut(&key) {
+            audio.turn = self.turn;
+            return Ok(audio.media.clone());
+        }
+        let mut process = plugins::clip_strip(rate, effects);
+        let media = disk::Recording::processed(left, right, channel, &self.cache, |block| {
+            if let Some(watch) = &self.watch {
+                watch.go_on()?;
+            }
+            process(block);
+            Ok(())
+        })?;
+        let sources = std::iter::once(left)
+            .chain(right)
+            .map(|m| Arc::downgrade(&m.mark))
+            .collect();
+        self.effects.insert(
+            key,
+            EffectAudio {
+                sources,
+                media: media.clone(),
+                turn: self.turn,
+            },
+        );
+        Ok(media)
     }
     /// What a clip plays, for each of its files. `open` finds a recording.
     pub(super) fn sound_of(

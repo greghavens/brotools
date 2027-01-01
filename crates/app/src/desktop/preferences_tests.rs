@@ -218,6 +218,7 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
         thin: None,
         backups: 3,
         gain_step: 13,
+        effects_keys: true,
     };
     studio.take_preferences(was, now);
     assert_eq!(studio.preferences.usual, now.usual);

@@ -28,6 +28,7 @@ pub(super) enum Press {
     Code,
     Zoom(f32),
     Preset(usize),
+    AlternatePreset(usize),
     ZoomToggle,
     /// Whether the cursor stays where playback stops.
     Follow,
@@ -132,14 +133,14 @@ impl Studio {
                 return true;
             }
         }
+        if self.board.focus == Focus::Commands {
+            self.command_keys(ctx, Modifiers::NONE);
+        }
+        self.command_keys(ctx, start::START);
         match self.board.focus {
-            Focus::Off => self.command_keys(ctx, start::START),
-            Focus::Commands => {
-                self.command_keys(ctx, Modifiers::NONE);
-                self.command_keys(ctx, start::START);
-            }
             Focus::Clips => self.clip_keys(ctx),
             Focus::Groups => self.group_keys(ctx),
+            _ => {}
         }
         false
     }
@@ -155,6 +156,12 @@ impl Studio {
                     repeat,
                     modifiers,
                 } => {
+                    // A list keeps its plain number keys and other commands.
+                    if matches!(self.board.focus, Focus::Clips | Focus::Groups)
+                        && !matches!(press(*key, false), Some(Press::Preset(_)))
+                    {
+                        return None;
+                    }
                     // That of the keypad nudges.
                     if *key == Key::Minus && *physical_key == Some(Key::Minus) {
                         let all = start::exact(*modifiers, held | Modifiers::ALT);
@@ -169,6 +176,11 @@ impl Studio {
                     // With Start it makes a playlist.
                     let taken = *key == Key::Backslash && !held.is_none();
                     let what = press(*key, shift).filter(|_| !taken)?;
+                    if let Press::Preset(n) = what
+                        && start::exact(*modifiers, with | Modifiers::COMMAND)
+                    {
+                        return Some((Press::AlternatePreset(n), *repeat));
+                    }
                     let what = start::exact(*modifiers, with).then_some(what)?;
                     Some((what, *repeat))
                 }
@@ -203,7 +215,13 @@ impl Studio {
             Press::Paste => Action::Paste,
             Press::Separate => self.separation(),
             Press::Zoom(factor) => return self.look(zooming::Look::Closer(factor)),
-            Press::Preset(n) => return self.look(zooming::Look::Preset(n)),
+            Press::Preset(n) | Press::AlternatePreset(n) => {
+                let alternate = matches!(what, Press::AlternatePreset(_));
+                if self.preferences.usual.effects_keys == alternate {
+                    return self.look(zooming::Look::Preset(n));
+                }
+                return self.apply_effects_slot(n);
+            }
             Press::Views(all) => {
                 let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
                 let tracks = match all {

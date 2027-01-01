@@ -3,9 +3,11 @@ use super::{Notes, Result, Session, midi::Score};
 use serde::{Deserialize, Serialize};
 
 /// Grid is a note denominator (zero disables it). Delay uses 960 ticks per quarter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MidiProperties {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groove: Option<std::sync::Arc<super::Groove>>,
     pub grid: u8,
     pub grid_offset: i16,
     pub swing: u16,
@@ -22,6 +24,7 @@ pub struct MidiProperties {
 impl Default for MidiProperties {
     fn default() -> Self {
         Self {
+            groove: None,
             grid: 0,
             grid_offset: 0,
             swing: 0,
@@ -40,7 +43,13 @@ impl MidiProperties {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
     }
-    pub(super) fn check(self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
+        if let Some(groove) = &self.groove {
+            groove.check()?;
+            if self.grid != 0 {
+                return Err("choose one groove or grid".into());
+            }
+        }
         if !matches!(self.grid, 0 | 1 | 2 | 4 | 8 | 16 | 32 | 64)
             || self.grid_offset.unsigned_abs() > 2000
             || self.swing > 300
@@ -65,7 +74,7 @@ type Overrides = Vec<(std::ops::Range<u64>, MidiProperties)>;
 impl super::Clip {
     pub fn set_midi_override(&mut self, value: Option<MidiProperties>) -> Result<()> {
         self.editable()?;
-        if let Some(controls) = value {
+        if let Some(controls) = &value {
             controls.check()?;
         }
         self.props
@@ -99,7 +108,12 @@ impl Session {
                 return Err("overlapping MIDI property windows".into());
             }
             end = range.end;
-            if let Some(p) = t.clips[i].props.notes.as_ref().and_then(|n| n.properties) {
+            if let Some(p) = t.clips[i]
+                .props
+                .notes
+                .as_ref()
+                .and_then(|n| n.properties.clone())
+            {
                 p.check()?;
                 ranges.push((range, p));
             }
@@ -189,7 +203,7 @@ impl Session {
             return Ok(notes);
         }
         let mut grids = std::collections::BTreeMap::new();
-        for p in std::iter::once(controls).chain(overrides.iter().map(|(_, p)| *p)) {
+        for p in std::iter::once(&controls).chain(overrides.iter().map(|(_, p)| p)) {
             if p.grid != 0
                 && (p.grid_offset != 0
                     || p.swing != 0
@@ -200,10 +214,11 @@ impl Session {
             {
                 grids
                     .entry(p)
-                    .or_insert_with(|| super::quantize::playback_grid(self, p));
+                    .or_insert_with(|| super::quantize::playback_grid(self, p.clone()));
             }
         }
         self.perform_on(&notes, |_, ppq, sheet, selected| {
+            let ticks = f64::from(ppq) / 960.;
             let ppq = i128::from(ppq);
             for &i in selected {
                 let note = &mut sheet.notes[i];
@@ -211,15 +226,18 @@ impl Session {
                 let controls = overrides
                     .get(index)
                     .filter(|(r, _)| r.contains(&note.start))
-                    .map_or(controls, |(_, p)| *p);
+                    .map_or(&controls, |(_, p)| p);
                 if controls.is_plain() {
                     continue;
+                }
+                if let Some(groove) = &controls.groove {
+                    groove.project_note(note, ticks, &groove.playback_feel())?;
                 }
                 let delay = (i128::from(controls.delay).abs() * ppq + 480) / 960
                     * i128::from(controls.delay.signum());
                 let grid = i128::from(controls.grid);
                 let mut tick = i128::from(note.start);
-                if let Some(project) = grids.get(&controls) {
+                if let Some(project) = grids.get(controls) {
                     let seed = note.start.rotate_left(16)
                         ^ u64::from(note.key.0) << 8
                         ^ u64::from(note.key.1);

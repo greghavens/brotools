@@ -143,6 +143,7 @@ pub(super) struct Shows {
     pub transparent: bool,
     pub gain_line: bool,
     pub gain_info: bool,
+    pub effects: bool,
     /// How far its pitch is shifted.
     pub processed: bool,
     /// Everything appears on the right side of a stereo clip too.
@@ -159,6 +160,7 @@ impl Default for Shows {
             transparent: true,
             gain_line: false,
             gain_info: true,
+            effects: true,
             processed: true,
             all_channels: false,
         }
@@ -175,7 +177,7 @@ impl Studio {
         ui.checkbox(&mut show.transparent, "Transparency");
         ui.checkbox(&mut show.gain_line, "Clip Gain Line");
         ui.checkbox(&mut show.gain_info, "Clip Gain Info");
-        menus::later(ui, &["Clip Effects Status"]);
+        ui.checkbox(&mut show.effects, "Clip Effects Status");
         ui.checkbox(&mut show.all_channels, "Display on All Channels");
         ui.separator();
         skin::radio_value(ui, &mut show.times, false, "No Time");
@@ -315,7 +317,12 @@ impl Look<'_> {
         // Gain and locks take the lower edge, or share the only line.
         let single = part.height() < 28.;
         let lower = part.bottom() - 1.;
-        let marks = marks(clip);
+        let mut marks = marks(clip);
+        if self.show.effects
+            && let Some(fx) = clip.props.effects.as_ref()
+        {
+            marks.push((if fx.bypass { "FX off" } else { "FX" }, false));
+        }
         // The pitch shift, in semitones.
         let cents = Some(clip.cents()).filter(|c| *c != 0 && self.show.processed);
         let pitch = cents.map(|c| format!("{:+.2}", f64::from(c) / 100.));

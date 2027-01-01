@@ -11,6 +11,7 @@ pub enum TrackData {
     /// The recordings, for the Clip List, if the playlist itself stays behind.
     Media,
     ClipGain,
+    ClipEffects,
     Volume,
     Pan,
     Mute,
@@ -29,10 +30,11 @@ pub enum TrackData {
     Groups,
 }
 impl TrackData {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Alternates,
         Self::Media,
         Self::ClipGain,
+        Self::ClipEffects,
         Self::Volume,
         Self::Pan,
         Self::Mute,
@@ -634,6 +636,9 @@ impl<'a> Import<'a> {
                 clip.props.groups.clear();
                 clip.props.ungrouped.clear();
                 clip.props.layer = 0;
+                if !self.what.data.contains(&TrackData::ClipEffects) {
+                    clip.props.effects = None;
+                }
                 if !self.what.data.contains(&TrackData::ClipGain) {
                     (clip.gain, clip.props.line) = (1., Default::default());
                 }
@@ -1366,6 +1371,11 @@ impl<'a> Import<'a> {
     /// The clips of a track, with their gain if that was asked for.
     fn clips(&self, i: usize) -> Vec<Clip> {
         let mut clips = self.src.tracks[i].clips.clone();
+        if !self.has(TrackData::ClipEffects) {
+            for clip in &mut clips {
+                clip.props.effects = None;
+            }
+        }
         if !self.has(TrackData::ClipGain) {
             for clip in &mut clips {
                 (clip.gain, clip.props.line) = (1., Default::default());

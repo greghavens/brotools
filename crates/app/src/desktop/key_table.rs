@@ -542,6 +542,11 @@ const TABLE: &[(&str, Names)] = &[
             ("Zoom Preset 3", "Win+3"),
             ("Zoom Preset 4", "Win+4"),
             ("Zoom Preset 5", "Win+5"),
+            ("Clip Effects Preset 1", "Ctrl+Win+1"),
+            ("Clip Effects Preset 2", "Ctrl+Win+2"),
+            ("Clip Effects Preset 3", "Ctrl+Win+3"),
+            ("Clip Effects Preset 4", "Ctrl+Win+4"),
+            ("Clip Effects Preset 5", "Ctrl+Win+5"),
             ("Higher Tracks", "Win+Up"),
             ("Lower Tracks", "Win+Down"),
             ("Fit All Shown Tracks", "Ctrl+Alt+Win+Up"),
@@ -1095,7 +1100,7 @@ impl Studio {
         self.change_key(|own| own.give(n, Some(chord)));
         let others = self.preferences.keys.clashes(n);
         if let Some(other) = others.first() {
-            self.keys.told = format!("{} has this key as well", ALL[*other].name);
+            self.keys.told = format!("{} has this key as well", self.command_label(&ALL[*other]));
         }
     }
     fn keys_head(&mut self, ui: &mut egui::Ui) {
@@ -1129,6 +1134,18 @@ impl Studio {
             ui.toggle_value(&mut keys.only_clashes, "Conflicts");
         });
     }
+    /// Keep the stored command identifiers stable when the two key sets swap.
+    fn command_label(&self, row: &Row) -> String {
+        if self.preferences.usual.effects_keys {
+            if let Some(n) = row.name.strip_prefix("Zoom Preset ") {
+                return format!("Clip Effects Preset {n}");
+            }
+            if let Some(n) = row.name.strip_prefix("Clip Effects Preset ") {
+                return format!("Zoom Preset {n}");
+            }
+        }
+        row.name.to_owned()
+    }
     /// The commands that the search and the filters leave.
     fn keys_found(&self) -> Vec<usize> {
         let (keys, own) = (&self.keys, &self.preferences.keys);
@@ -1136,7 +1153,8 @@ impl Studio {
         let words = words.split_whitespace().collect::<Vec<_>>();
         let fits = |n: &usize| {
             let (row, chord) = (&ALL[*n], own.of(*n));
-            let text = format!("{} {} {}", row.place, row.name, own.tag(*n)).to_lowercase();
+            let text =
+                format!("{} {} {}", row.place, self.command_label(row), own.tag(*n)).to_lowercase();
             let key = chord.map(Chord::shown).unwrap_or_default().to_lowercase();
             words.iter().all(|w| text.contains(w) || key == *w)
                 && keys.place.is_none_or(|p| p == row.place)
@@ -1149,7 +1167,7 @@ impl Studio {
                 })
         };
         let mut found = (0..ALL.len()).filter(fits).collect::<Vec<_>>();
-        self.keys.lists.order(own, &mut found);
+        self.keys.lists.order(self, &mut found);
         found
     }
     fn keys_list(&mut self, ui: &mut egui::Ui) {
@@ -1167,13 +1185,18 @@ impl Studio {
                 let (row, own) = (&ALL[n], &self.preferences.keys);
                 let (chord, is_own) = (own.of(n), own.is_own(n));
                 let others = own.clashes(n);
+                let label = self.command_label(row);
+                let other = others
+                    .first()
+                    .map(|o| self.command_label(&ALL[*o]))
+                    .unwrap_or_default();
                 ui.horizontal(|ui| {
                     let [place, command, key, clash] = COLUMNS.map(|c| c.0);
                     cell(ui, place, |ui| ui.label(RichText::new(row.place).weak()));
                     let on = self.keys.picked == Some(n);
                     let label = match own.tag(n) {
-                        "" => row.name.to_owned(),
-                        tag => format!("{}  ·  {tag}", row.name),
+                        "" => label,
+                        tag => format!("{label}  ·  {tag}"),
                     };
                     let name = egui::Button::selectable(on, label).truncate();
                     let name = cell(ui, command, |ui| ui.add(name));
@@ -1200,7 +1223,6 @@ impl Studio {
                     if press.clicked() || name.double_clicked() {
                         gets = Some(n);
                     }
-                    let other = others.first().map_or("", |o| ALL[*o].name);
                     let other = RichText::new(other).color(C::LIGHT_RED);
                     cell(ui, clash, |ui| ui.add(egui::Label::new(other).truncate()));
                     if !others.is_empty() && ui.button("Resolve").clicked() {

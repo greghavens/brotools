@@ -11,6 +11,7 @@ mod board;
 mod carry;
 mod choices;
 mod click;
+mod clip_effects;
 mod clip_list;
 mod clip_view;
 mod clipboard;
@@ -382,6 +383,7 @@ struct Studio {
     peaks: waves::Sounds,
     waves: waves::Waves,
     clip_show: clip_view::Shows,
+    effects: clip_effects::Editor,
     recording: Option<record::Recording>,
     tape: live::Tape,
     playback: Option<Playback>,
@@ -5322,6 +5324,8 @@ impl eframe::App for Studio {
             self.routing_window(ctx);
         } else if self.setup_open {
             self.audio_setup(ctx);
+        } else if self.effects.open {
+            self.effects_dialog(ctx);
         } else if self.gain_editor.is_some() {
             self.gain_editor(ctx);
         } else if self.synth.is_some() {
@@ -5517,6 +5521,7 @@ impl Studio {
             || self.solo.fader
             || self.routes.is_some()
             || self.setup_open
+            || self.effects.open
             || self.gain_editor.is_some()
             || self.synth.is_some()
             || self.tempo.is_some()

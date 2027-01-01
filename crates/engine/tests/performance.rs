@@ -158,7 +158,7 @@ fn playback_grid_controls_match_write_and_read_old_settings() -> Result<()> {
     let old: brotools_engine::MidiProperties =
         serde_json::from_str(r#"{"grid":16,"duration":100,"delay":0,"velocity":0,"transpose":0}"#)?;
     assert_eq!(old.strength, 100);
-    doc.tracks[0].props.midi_properties = old;
+    doc.tracks[0].props.midi_properties = old.clone();
     let tick = |d: &Session| -> Result<u64> { Ok(notes(d.heard()?.as_ref())[0].0) };
     assert_eq!(tick(&doc)?, 120);
     doc.tracks[0].props.midi_properties.strength = 50;
@@ -167,7 +167,7 @@ fn playback_grid_controls_match_write_and_read_old_settings() -> Result<()> {
     assert_eq!(tick(&doc)?, 80);
     doc.tracks[0].props.midi_properties = brotools_engine::MidiProperties {
         tuplet: Some((3, 2)),
-        ..old
+        ..old.clone()
     };
     assert_eq!(tick(&doc)?, 80);
     doc.tracks[0].props.midi_properties = brotools_engine::MidiProperties {
@@ -189,6 +189,35 @@ fn playback_grid_controls_match_write_and_read_old_settings() -> Result<()> {
     assert_eq!(notes(&clipped)[0].0, target);
     doc.write_midi_properties(0)?;
     assert_eq!(notes(&doc)[0].0, target);
+    Ok(())
+}
+#[test]
+fn native_groove_plays_and_writes_after_reload() -> Result<()> {
+    let template: brotools_engine::Groove = serde_json::from_value(serde_json::json!({
+        "version":1, "bars":1, "beats":4, "unit":4, "step":3840, "comment":"",
+        "options":{"timing":[true,100],"duration":[true,100],"velocity":[true,100],"pre":false},
+        "hits":[{"offset":100,"duration":200,"velocity":77}]
+    }))?;
+    for clip in [false, true] {
+        let mut doc = session(&[(80, 120, 60, 90)], &[]);
+        let settings = brotools_engine::MidiProperties {
+            groove: Some(Arc::new(template.clone())),
+            ..Default::default()
+        };
+        if clip {
+            doc.show_note_clips(0, true)?;
+            doc.settle_note_clips(None)?;
+            doc.tracks[0].clips[0].set_midi_override(Some(settings))?;
+        } else {
+            doc.tracks[0].props.midi_properties = settings;
+        }
+        let mut doc: Session = serde_json::from_slice(&serde_json::to_vec(&doc)?)?;
+        assert_eq!(notes(doc.heard()?.as_ref()), [(50, 150, 60, 77)]);
+        assert_eq!(notes(&doc), [(80, 120, 60, 90)]);
+        doc.write_midi_properties(0)?;
+        assert_eq!(notes(&doc), [(50, 150, 60, 77)]);
+        assert!(!doc.has_midi_properties());
+    }
     Ok(())
 }
 #[test]

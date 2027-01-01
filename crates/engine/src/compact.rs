@@ -304,6 +304,9 @@ impl Session {
                         .ok_or("source range overflow")?,
                 );
                 for clip in clips {
+                    if clip.props.effects.is_some() {
+                        start = 0;
+                    }
                     if let Some(f) = clip.fades {
                         start = start.min(f.first);
                         end = end.max(f.end);

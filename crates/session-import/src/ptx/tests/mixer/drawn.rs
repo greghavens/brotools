@@ -1202,19 +1202,80 @@ fn mapped_and_unknown_insert_controls_survive_together() {
         &[("Unknown", 111), ("sldC", 0), ("MasterBypassID", 0)],
     )];
     let mut desk = Desk::new(&[mono, wide, keys]);
+    fn slot(tree: &mut Tree) -> &mut Node {
+        let row = tree.table(0x2624).unwrap().nodes().next().unwrap();
+        row.child(0x261b)
+            .unwrap()
+            .child(0x2627)
+            .unwrap()
+            .child(0x2616)
+            .unwrap()
+    }
+    let mut tree = Tree::read(&desk.raw).unwrap();
+    let state = b"opaque settings, not interpreted here";
+    let core = slot(&mut tree)
+        .child(0x2615)
+        .unwrap()
+        .child(0x2613)
+        .unwrap();
+    core.parts
+        .push(super::super::super::tree::Part::Node(Node::new(
+            0x1038,
+            1,
+            state.to_vec(),
+        )));
+    let unknown = |tree: &mut Tree| {
+        slot(tree)
+            .child(0x2614)
+            .unwrap()
+            .nodes()
+            .next()
+            .unwrap()
+            .clone()
+    };
+    let original = unknown(&mut tree);
+    desk.put(&mut tree);
+
+    // The last point needs another run, as its distance will not fit in u32.
+    let far = u64::from(u32::MAX) + 2;
+    let threshold = [
+        up(0, 0., false),
+        up(1, 0.25, false),
+        up(48_000, 0.75, false),
+        up(far, 1., false),
+    ];
+    let bypass = [up(0, 0., true), up(24_000, 1., true)];
     let plug = &mut desk.track("Mono").inserts[0];
-    plug.moves.insert(
-        "threshold".into(),
-        vec![up(0, 0.25, false), up(48000, 0.75, false)].into(),
-    );
-    plug.moves.insert(
-        "bypass".into(),
-        vec![up(0, 0., true), up(24000, 1., true)].into(),
-    );
+    plug.moves
+        .insert("threshold".into(), threshold.to_vec().into());
+    plug.moves.insert("bypass".into(), bypass.to_vec().into());
     let (saved, again) = desk.kept();
     let new = &find(&again, "Mono").inserts[0];
-    near(new.moves["threshold"][1].gain, 0.75);
-    assert_eq!(new.moves["bypass"][1].frame, 24000);
+    assert_eq!(&*new.moves["threshold"], &threshold);
+    assert_eq!(&*new.moves["bypass"], &bypass);
     let mixer = Document::decode(&saved).unwrap().mixer.unwrap().unwrap();
-    assert_eq!(mixer.strips[0].inserts[0].control("Unknown"), Some(111));
+    let insert = &mixer.strips[0].inserts[0];
+    assert_eq!(insert.control("Unknown"), Some(111));
+    assert_eq!(insert.state, state);
+    let line = &insert.controls["sldC"].points;
+    assert_eq!(line[0], (Position::Samples(0), -(1 << 30)));
+    assert_eq!(line[3], (Position::Samples(far), (1 << 30) - 1));
+    let mut tree = Tree::read(&saved).unwrap();
+    assert!(unknown(&mut tree) == original);
+
+    // Neither a stepped threshold nor a gliding or partly engaged
+    // bypass can replace an existing lane. The original bytes survive.
+    for (name, point) in [
+        ("threshold", up(0, 0.5, true)),
+        ("bypass", up(0, 0., false)),
+        ("bypass", up(0, 0.5, true)),
+    ] {
+        desk.put(&mut tree);
+        let plug = &mut desk.track("Mono").inserts[0];
+        let points = plug.moves.get_mut(name).unwrap();
+        std::sync::Arc::make_mut(points)[0] = point;
+        let (after, lost) = desk.save();
+        assert_eq!(lost, ["Mono: plug-ins"]);
+        assert!(after == saved);
+    }
 }
