@@ -52,6 +52,10 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         kinds.push("Project Notes");
         prior.project_notes = after.grouping.project_notes.clone();
     }
+    if prior.film != after.grouping.film {
+        kinds.push("Feet+Frames");
+        prior.film = after.grouping.film;
+    }
     if prior != after.grouping.uncolored() {
         kinds.push("Groups");
     }

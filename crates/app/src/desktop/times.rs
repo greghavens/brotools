@@ -125,6 +125,7 @@ pub(super) struct Window {
     /// The scale, the song start and the number of its bar that were filled in.
     filled: Option<(Units, u64, i64)>,
     seen: Option<Seen>,
+    film: brotools_engine::timecode::Film,
     /// The next bar to get a meter, though the cursor may not go that far.
     next: Option<u64>,
     /// What the number of new bars was worked out for, and what came out.
@@ -177,6 +178,7 @@ impl Default for Window {
             alone: false,
             filled: None,
             seen: None,
+            film: Default::default(),
             next: None,
             fitted: None,
         }
@@ -191,7 +193,9 @@ impl Window {
             self.old = seen.bars.1.saturating_sub(seen.bars.0).max(1);
             self.fitted = None;
         }
-        if moved || self.units != units {
+        let film_changed = self.film != bars.film;
+        self.film = bars.film;
+        if moved || self.units != units || (film_changed && units == Units::Feet) {
             self.units = units;
             let (from, mut to) = (seen.range.start, seen.range.end);
             if from == to {
@@ -207,7 +211,7 @@ impl Window {
         let scale = *self.scale.get_or_insert(units);
         let start = doc.song.as_ref().map_or(0, |s| s.start);
         let now = (scale, start, bars.number(1));
-        if self.filled != Some(now) {
+        if self.filled != Some(now) || (film_changed && scale == Units::Feet) {
             self.start = rulers::show(scale, start, bars);
             self.filled = Some(now);
         }
@@ -854,6 +858,20 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn redefining_film_refreshes_an_open_time_window() {
+        let mut win = Window::default();
+        let mut doc = blank();
+        let score = Default::default();
+        for (offset, start) in [(0, "0+00"), (-1, "-0+01")] {
+            doc.grouping.film.offset = offset;
+            win.follow(&doc, &Bars::new(&doc, &score), 1..32001, Units::Feet);
+            assert_eq!(win.from, start);
+            assert_eq!(win.start, start);
+            assert_eq!(win.length, "1+00");
+            assert_eq!(win.frames, Some(1..32001));
+        }
+    }
+    #[test]
     fn time_is_typed_in_the_units_of_the_main_scale() -> Result<()> {
         let mut w = Shown::new()?;
         let was = w.studio.doc.clone().unwrap();
@@ -862,6 +880,7 @@ mod tests {
         w.studio.cursor = 1;
         for (units, text, long) in [
             (Units::Minutes, "0:01.500", rate * 3 / 2),
+            (Units::Feet, "1+08", rate),
             (Units::Samples, "10007", 10_007),
         ] {
             w.studio.units = units;

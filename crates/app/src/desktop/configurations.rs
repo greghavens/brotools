@@ -117,6 +117,7 @@ impl Studio {
             ("bars", &mut s.bars),
             ("minutes", &mut s.minutes),
             ("timecode", &mut s.timecode),
+            ("feet_frames", &mut s.feet),
             ("samples", &mut s.samples),
             ("tempo", &mut s.tempo),
             ("meter", &mut s.meter),

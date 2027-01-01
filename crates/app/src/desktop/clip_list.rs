@@ -1407,6 +1407,7 @@ impl Studio {
                         rulers::Units::Bars => "Bars|Beats",
                         rulers::Units::Minutes => "Min:Secs",
                         rulers::Units::Timecode => "Timecode",
+                        rulers::Units::Feet => "Feet+Frames",
                         rulers::Units::Samples => "Samples",
                     };
                     let right = Align2::RIGHT_CENTER;

@@ -21,6 +21,7 @@ pub(super) enum Value {
     Millis(u32),
     /// Hundredths of a frame of timecode.
     Frames(u32),
+    Film(u32),
     Samples(u32),
 }
 impl Value {
@@ -40,6 +41,10 @@ impl Value {
             Self::Note(n, Feel::Triplet) => format!("1/{n} triplet"),
             Self::Millis(1000) => "1 second".into(),
             Self::Millis(n) => format!("{n} ms"),
+            Self::Film(1) => "1 film frame".into(),
+            Self::Film(16) => "1 foot".into(),
+            Self::Film(n) if n % 16 == 0 => format!("{} feet", n / 16),
+            Self::Film(n) => format!("{n} film frames"),
             Self::Frames(1) => "1 sub frame".into(),
             Self::Frames(25) => "1/4 frame".into(),
             Self::Frames(100) => "1 frame".into(),
@@ -65,6 +70,14 @@ impl Value {
         match self {
             Self::Samples(n) => move_by(n.into()),
             Self::Millis(n) => move_by((u64::from(n) * rate + 500) / 1000),
+            Self::Film(n) => {
+                let by = i64::from(n);
+                let hz = bars.rate().max(1);
+                bars.film
+                    .step(at, if later { by } else { -by }, hz)
+                    .map(i128::from)
+                    .or_else(|| move_by(bars.film.rate.sample_of(u64::from(n), hz)))
+            }
             Self::Frames(n) => {
                 let (code, hz) = (bars.code, bars.rate().max(1));
                 if n % 100 == 0 {
@@ -109,7 +122,7 @@ impl Value {
         match self {
             Self::Bars(n) => n * 1000,
             Self::Note(n, _) => 1000 / n,
-            Self::Millis(n) | Self::Frames(n) | Self::Samples(n) => n,
+            Self::Millis(n) | Self::Frames(n) | Self::Film(n) | Self::Samples(n) => n,
         }
     }
     fn feel(self) -> Feel {
@@ -123,6 +136,7 @@ impl Value {
             Self::Bars(_) | Self::Note(..) => Units::Bars,
             Self::Millis(_) => Units::Minutes,
             Self::Frames(_) => Units::Timecode,
+            Self::Film(_) => Units::Feet,
             Self::Samples(_) => Units::Samples,
         }
     }
@@ -136,6 +150,7 @@ fn values(units: Units, code: Timecode, feel: Feel) -> Vec<Value> {
             bars.into_iter().chain(notes).collect()
         }
         Units::Minutes => [1000, 500, 100, 10, 1].map(Value::Millis).into(),
+        Units::Feet => [32, 16, 8, 4, 2, 1].map(Value::Film).into(),
         Units::Timecode => {
             let many = if code.rate.count().is_multiple_of(25) {
                 5
@@ -153,7 +168,7 @@ fn values(units: Units, code: Timecode, feel: Feel) -> Vec<Value> {
 pub(super) struct Nudge {
     /// The scale of its own, when it does not follow the main one.
     pub own: Option<Units>,
-    values: [Value; 4],
+    values: [Value; Units::ALL.len()],
 }
 impl Default for Nudge {
     fn default() -> Self {
@@ -163,6 +178,7 @@ impl Default for Nudge {
                 Value::Note(4, Feel::Straight),
                 Value::Millis(10),
                 Value::Frames(100),
+                Value::Film(16),
                 Value::Samples(100),
             ],
         }
@@ -436,6 +452,7 @@ impl Studio {
         // A value of the user's own.
         let custom = match now {
             Value::Millis(n) => Some((n, 600_000, " ms")),
+            Value::Film(n) => Some((n, 360_000, " film frames")),
             Value::Frames(n) => Some((n, 360_000, " sub frames")),
             Value::Samples(n) => Some((n, 100_000_000, " samples")),
             _ => None,
@@ -446,6 +463,7 @@ impl Studio {
                 pick = Some(match now {
                     Value::Millis(_) => Value::Millis(n),
                     Value::Frames(_) => Value::Frames(n),
+                    Value::Film(_) => Value::Film(n),
                     _ => Value::Samples(n),
                 });
             }

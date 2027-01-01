@@ -1,6 +1,9 @@
 //! Musical and clock positions, and the rulers above the tracks.
 use super::*;
-use brotools_engine::{midi::Score, timecode::Timecode};
+use brotools_engine::{
+    midi::Score,
+    timecode::{Film, Timecode},
+};
 
 /// Ticks in a quarter note on every counter, whatever the file uses.
 const TICKS: u64 = 960;
@@ -17,13 +20,15 @@ pub(super) enum Units {
     Bars,
     Minutes,
     Timecode,
+    Feet,
     Samples,
 }
 impl Units {
-    pub const ALL: [(Self, &str); 4] = [
+    pub const ALL: [(Self, &str); 5] = [
         (Self::Bars, "Bars|Beats"),
         (Self::Minutes, "Min:Secs"),
         (Self::Timecode, "Timecode"),
+        (Self::Feet, "Feet+Frames"),
         (Self::Samples, "Samples"),
     ];
 }
@@ -43,6 +48,7 @@ pub(super) struct Bars<'a> {
     rate: u32,
     ppq: u64,
     pub code: Timecode,
+    pub film: Film,
     /// The number that the first bar has. Everything else counts from 1.
     first: i64,
     pub meters: Arc<[Meter]>,
@@ -123,6 +129,7 @@ impl<'a> Bars<'a> {
             rate: doc.sample_rate,
             ppq: meters.ppq,
             code: doc.timecode,
+            film: doc.grouping.film,
             first: doc.first_bar(),
             meters: meters.all.clone(),
         }
@@ -571,12 +578,14 @@ pub(super) fn show(units: Units, frame: u64, bars: &Bars) -> String {
         Units::Bars => bars.written(frame),
         Units::Minutes => minutes(frame, bars.rate),
         Units::Timecode => bars.code.show(frame, bars.rate),
+        Units::Feet => Film::label(bars.film.at(frame, bars.rate)),
         Units::Samples => frame.to_string(),
     }
 }
 pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> String {
     match units {
         Units::Bars => bars.length(from, to),
+        Units::Feet => Film::label(bars.film.at(to, bars.rate) - bars.film.at(from, bars.rate)),
         // A length does not count from where the session starts.
         Units::Timecode => {
             let at = |sample| bars.code.at(sample, bars.rate);
@@ -589,6 +598,7 @@ pub(super) fn show_length(units: Units, from: u64, to: u64, bars: &Bars) -> Stri
 pub(super) fn read(units: Units, text: &str, bars: &Bars) -> Option<u64> {
     match units {
         Units::Bars => Some(bars.at(beats::spot(text, bars).ok()?)),
+        Units::Feet => bars.film.spot(Film::read(text)?, bars.rate),
         Units::Timecode => {
             let (code, day) = (bars.code, bars.code.rate.day());
             let frame = code.rate.read(text)?;
@@ -599,6 +609,26 @@ pub(super) fn read(units: Units, text: &str, bars: &Bars) -> Option<u64> {
         }
         _ => edit_dialogs::read_length(units, text, 0, true, bars),
     }
+}
+/// Frame subdivisions, then whole feet. Anchor the spacing to reel zero
+/// even if it is outside the visible session.
+pub(super) fn feet(view: std::ops::Range<u64>, bars: &Bars, most: usize) -> Vec<(u64, String)> {
+    let film = bars.film;
+    let first = film.at(view.start, bars.rate);
+    let last = film.at(view.end, bars.rate);
+    let most = most.clamp(1, 4096) as i128;
+    let mut step = 1i128;
+    while (last - first) / step >= most {
+        step *= 2;
+    }
+    let from = (first + step - 1).div_euclid(step);
+    (from..=last.div_euclid(step))
+        .filter_map(|i| {
+            let frame = i * step;
+            let sample = film.spot(frame, bars.rate)?;
+            Some((sample, Film::label(frame)))
+        })
+        .collect()
 }
 /// Round timecodes in view. Those that drop frame skips give way to the next.
 pub(super) fn timecodes(
@@ -837,6 +867,31 @@ mod tests {
         assert_eq!(at([0, 0], "00:00:00:00"), Some(0));
     }
     #[test]
+    fn film_rulers_and_counters_count_from_the_same_zero() {
+        let mut doc = blank();
+        let score = Default::default();
+        doc.timecode.start = 108_000;
+        doc.grouping.film.offset = -17;
+        let bars = Bars::new(&doc, &score);
+        assert_eq!(show(Units::Feet, 0, &bars), "-1+01");
+        assert_eq!(show(Units::Feet, 34_000, &bars), "0+00");
+        assert_eq!(read(Units::Feet, "-0+01", &bars), Some(32_000));
+        assert_eq!(read(Units::Feet, "-1+02", &bars), None);
+        assert_eq!(show_length(Units::Feet, 2_000, 36_000, &bars), "1+01");
+        assert_eq!(
+            feet(0..66_000, &bars, 4),
+            [
+                (2000, "-1+00".into()),
+                (34_000, "0+00".into()),
+                (66_000, "1+00".into())
+            ]
+        );
+        for (sample, label) in feet(0..66000, &bars, 40) {
+            assert_eq!(show(Units::Feet, sample, &bars), label);
+            assert_eq!(read(Units::Feet, &label, &bars), Some(sample));
+        }
+    }
+    #[test]
     fn timecodes_are_round_and_never_crowded() {
         use brotools_engine::timecode::Rate;
         let mut doc = session(&[]);
@@ -983,7 +1038,8 @@ mod tests {
             }
             for pair in ends.windows(2) {
                 assert!(bars.lines(pair[0]..pair[1], 20).len() <= 21);
-                for units in [Units::Bars, Units::Minutes, Units::Timecode, Units::Samples] {
+                assert!(feet(pair[0]..pair[1], &bars, 20).len() <= 20);
+                for (units, _) in Units::ALL {
                     show(units, pair[1], &bars);
                     show_length(units, pair[0], pair[1], &bars);
                 }
