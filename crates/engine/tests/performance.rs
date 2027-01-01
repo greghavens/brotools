@@ -155,7 +155,8 @@ fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
 #[test]
 fn playback_grid_controls_match_write_and_read_old_settings() -> Result<()> {
     let mut doc = session(&[(80, 120, 60, 90)], &[]);
-    let old: brotools_engine::MidiProperties = serde_json::from_str(r#"{"grid":16}"#)?;
+    let old: brotools_engine::MidiProperties =
+        serde_json::from_str(r#"{"grid":16,"duration":100,"delay":0,"velocity":0,"transpose":0}"#)?;
     assert_eq!(old.strength, 100);
     doc.tracks[0].props.midi_properties = old;
     let tick = |d: &Session| -> Result<u64> { Ok(notes(d.heard()?.as_ref())[0].0) };
@@ -177,6 +178,15 @@ fn playback_grid_controls_match_write_and_read_old_settings() -> Result<()> {
     };
     let target = tick(&doc)?;
     assert_eq!(tick(&doc)?, target);
+    let mut clipped = doc.clone();
+    clipped.show_note_clips(0, true)?;
+    clipped.settle_note_clips(None)?;
+    let settings = std::mem::take(&mut clipped.tracks[0].props.midi_properties);
+    clipped.tracks[0].clips[0].set_midi_override(Some(settings))?;
+    let mut clipped: Session = serde_json::from_slice(&serde_json::to_vec(&clipped)?)?;
+    assert_eq!(tick(&clipped)?, target);
+    clipped.write_midi_properties(0)?;
+    assert_eq!(notes(&clipped)[0].0, target);
     doc.write_midi_properties(0)?;
     assert_eq!(notes(&doc)[0].0, target);
     Ok(())
