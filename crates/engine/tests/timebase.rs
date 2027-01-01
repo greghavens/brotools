@@ -66,6 +66,31 @@ fn heard(doc: &Session, t: usize) -> Result<Vec<u64>> {
 }
 
 #[test]
+fn continuous_tempo_schedules_notes_after_native_reload() -> Result<()> {
+    let mut doc: Session =
+        serde_json::from_str(r#"{"version":1,"sample_rate":48000,"tracks":[]}"#)?;
+    doc.tracks.push(keys("Piano"));
+    doc.continuous_tempo(
+        0,
+        1920,
+        [60., 120.],
+        brotools_engine::midi::TempoShape::Linear,
+        1,
+    )?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ramp.brotools");
+    doc.save_new(&path)?;
+    let mut loaded = Session::load(&path)?;
+    assert_eq!(
+        heard(&loaded, 0)?[2],
+        ((967_f64 / 1920.).ln_1p() * 192000.).round() as u64
+    );
+    loaded.connect_tempo(0, false)?;
+    assert_eq!(heard(&loaded, 0)?[2], 96700);
+    Ok(())
+}
+
+#[test]
 fn manual_tempo_leaves_the_conductor_map_ready_to_resume() -> Result<()> {
     use brotools_engine::midi::TempoShape;
     let mut doc: Session =
