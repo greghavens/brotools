@@ -43,6 +43,14 @@ pub struct Home {
     made: u64,
 }
 impl Home {
+    fn part(&self) -> Part {
+        match self.places {
+            Places::Automation(_) => Part::Automation,
+            Places::Notes { .. } => Part::Notes,
+            Places::Clips(_) => Part::Clips,
+            Places::Stretched(_) => Part::Stretched,
+        }
+    }
     pub(super) fn clips_mut(&mut self) -> &mut [Clip] {
         match &mut self.places {
             Places::Stretched(clips) => clips,
@@ -115,6 +123,26 @@ impl Tempo {
             changes: clock.segments.iter().map(|s| (s.0, s.2)).collect(),
         }
     }
+    /// The same for all that are heard alike, however finely they count.
+    fn heard(&self) -> (u64, Vec<(u64, u64, u32)>) {
+        let ppq = u64::from(self.ppq);
+        let least = |mut a: u64, mut b: u64| {
+            while b > 0 {
+                (a, b) = (b, a % b);
+            }
+            a.max(1)
+        };
+        let all = self.changes.iter().map(|&(tick, micros)| {
+            let by = least(ppq, tick);
+            (tick / by, ppq / by, micros)
+        });
+        let mut all = all.collect::<Vec<_>>();
+        all.dedup_by_key(|c| c.2);
+        (self.start, all)
+    }
+    pub(super) fn is_sound(&self, rate: u32) -> bool {
+        self.rate == rate && self.clock().is_ok()
+    }
     fn clock(&self) -> Result<Clock> {
         let mut segments = Vec::<(u64, u128, u32)>::with_capacity(self.changes.len());
         for &(tick, micros) in &self.changes {
@@ -146,6 +174,23 @@ fn there(from: &Clock, to: &Clock, frame: u64) -> Result<u64> {
     let place = from.place(frame, b)?;
     Ok(to.frame_at(place, a)?.unwrap_or(0))
 }
+/// A stretched clip without what depends on whether its file is written, and where.
+fn unmade(clip: &Clip) -> Clip {
+    let mut own = clip.clone();
+    if let Some(warp) = &mut own.props.warp {
+        own.media.clone_from(&warp.media);
+        own.sha256.clone_from(&warp.sha256);
+        own.right.clone_from(&warp.right);
+        warp.live = None;
+        warp.cuts.clear();
+    }
+    for (path, hash) in own.sources_mut() {
+        if hash.is_some() {
+            *path = PathBuf::new();
+        }
+    }
+    own
+}
 /// What stretching changes of a clip goes from one to another.
 fn lend(from: &Clip, to: &mut Clip) {
     (to.start, to.offset, to.frames) = (from.start, from.offset, from.frames);
@@ -167,23 +212,7 @@ impl Places {
         let Self::Stretched(all) = self else {
             return mark(self);
         };
-        let bare = |clip: &Clip| {
-            let mut own = clip.clone();
-            if let Some(warp) = &mut own.props.warp {
-                own.media.clone_from(&warp.media);
-                own.sha256.clone_from(&warp.sha256);
-                own.right.clone_from(&warp.right);
-                warp.live = None;
-                warp.cuts.clear();
-            }
-            for (path, hash) in own.sources_mut() {
-                if hash.is_some() {
-                    *path = PathBuf::new();
-                }
-            }
-            own
-        };
-        mark(&all.iter().map(bare).collect::<Vec<_>>())
+        mark(&all.iter().map(unmade).collect::<Vec<_>>())
     }
     fn of(track: &mut Track, part: Part) -> Result<Self> {
         Ok(match part {
@@ -288,6 +317,42 @@ impl Track {
             _ => &mut self.props.home,
         }
     }
+    /// Takes its homes out, each with the track as it is there, so that both can be changed
+    /// alike. Those that are void or from a tempo that is not `known` are gone.
+    pub(super) fn take_homes(&mut self, known: impl Fn(u64) -> bool) -> Result<Vec<AtHome>> {
+        let mut out = Vec::new();
+        for part in [Part::Automation, Part::Clips] {
+            let Some(home) = self.home(part).take() else {
+                continue;
+            };
+            let part = home.part();
+            if known(home.tempo) && Places::of(self, part)?.seal()? == home.made {
+                let mut track = self.clone();
+                track.homeless();
+                home.places.put(&mut track)?;
+                out.push(AtHome { part, home, track });
+            }
+        }
+        Ok(out)
+    }
+    pub(super) fn give_homes(&mut self, all: Vec<AtHome>) -> Result<()> {
+        for mut own in all {
+            own.home.places = Places::of(&mut own.track, own.part)?;
+            own.home.made = Places::of(self, own.part)?.seal()?;
+            *self.home(own.part) = Some(own.home);
+        }
+        Ok(())
+    }
+    /// Its homes are all sound, and only the names of files have changed since.
+    pub(super) fn seal_homes(&mut self) -> Result<()> {
+        for part in [Part::Automation, Part::Clips] {
+            if let Some(mut home) = self.home(part).take() {
+                home.made = Places::of(self, home.part())?.seal()?;
+                *self.home(part) = Some(home);
+            }
+        }
+        Ok(())
+    }
     /// The clips that it has at home, with files that it then plays again.
     pub(super) fn at_home(&self) -> impl Iterator<Item = &Clip> {
         let home = self.props.clips_home.iter();
@@ -296,15 +361,164 @@ impl Track {
             _ => &[],
         })
     }
-    fn homeless(&mut self) {
+    pub(super) fn homeless(&mut self) {
         (self.props.home, self.props.clips_home) = (None, None);
     }
+}
+/// A track as it is in the tempo of a home.
+pub(super) struct AtHome {
+    part: Part,
+    home: Box<Home>,
+    pub track: Track,
 }
 /// The homes that an edit works with, and their tempos.
 type Homes = BTreeMap<(usize, Part), (Home, Arc<Tempo>)>;
 /// The groups around each clip of each track, and where the clip is.
 type Around = Vec<Vec<(Vec<[i128; 4]>, Range<u64>)>>;
 impl Session {
+    /// The tempo as it is now.
+    pub(super) fn tempo_now(&self) -> Result<Tempo> {
+        let mut lone = shared::blank(self.sample_rate);
+        lone.song = Some(Arc::new(self.gathered()));
+        Ok(Tempo::of(&Score::compile(&lone)?, self.sample_rate))
+    }
+    fn known(&self) -> Result<BTreeMap<u64, Arc<Tempo>>> {
+        let all = self.song.iter().flat_map(|s| &s.was);
+        all.map(|t| Ok((mark(t)?, t.clone()))).collect()
+    }
+    /// Whether another tempo takes something of a track along.
+    fn goes_along(&self, t: usize) -> bool {
+        let track = &self.tracks[t];
+        track.frozen.is_none() && (track.midi.is_some() || self.by_ticks(t))
+    }
+    /// The one form in which tracks are compared: each part at home, with the tempo that
+    /// its places are from. Going along with another tempo changes nothing of it.
+    pub(super) fn truly(&self, t: usize, now: &Tempo) -> Result<(Track, impl Serialize)> {
+        let known = self.known()?;
+        let mut out = self.tracks[t].clone();
+        let homes = out.take_homes(|n| known.contains_key(&n))?;
+        let mut parts = BTreeMap::new();
+        if self.goes_along(t) {
+            parts.insert(self.part(t), now.heard());
+            if out.midi.is_none() {
+                parts.insert(self.clips_part(t), now.heard());
+            }
+        }
+        for own in homes {
+            own.home.places.put(&mut out)?;
+            parts.insert(own.part, known[&own.home.tempo].heard());
+        }
+        let mut tempos = Vec::new();
+        for (part, tempo) in parts {
+            if !Places::of(&mut out, part)?.is_empty() {
+                tempos.push(tempo);
+            }
+        }
+        // A tempo apart from the tracks makes it format 1, which nobody hears.
+        if let Some(midi) = &mut out.midi {
+            midi.format = 1;
+        }
+        for clip in out.clips.iter_mut().filter(|c| c.props.warp.is_some()) {
+            *clip = unmade(clip);
+        }
+        // Clips of notes by ticks say in ticks where they are.
+        let ticks = self.by_ticks(t);
+        for clip in out.clips.iter_mut().filter(|_| ticks) {
+            if let Some(notes) = &mut clip.props.notes {
+                notes.unseen();
+                (clip.start, clip.offset, clip.frames) = (0, 0, 0);
+                let groups = clip.props.groups.iter_mut();
+                groups.for_each(|g| (g.start, g.frames) = (0, 0));
+            }
+        }
+        Ok((out, tempos))
+    }
+    /// The tempo that the places of these tracks are from, and then those of their homes.
+    /// Nothing if no tempo changes them.
+    pub(super) fn tempos_of(&self, unit: &[usize]) -> Result<Vec<Arc<Tempo>>> {
+        if !unit.iter().any(|&t| self.goes_along(t)) {
+            return Ok(vec![]);
+        }
+        let mut out = vec![Arc::new(self.tempo_now()?)];
+        for (n, tempo) in self.known()? {
+            let has = |h: &Option<Box<Home>>| h.as_ref().is_some_and(|h| h.tempo == n);
+            let has = |t: &usize| {
+                let props = &self.tracks[*t].props;
+                has(&props.home) || has(&props.clips_home)
+            };
+            if unit.iter().any(has) {
+                out.push(tempo);
+            }
+        }
+        Ok(out)
+    }
+    /// Without homes that are void, as others could not tell what those are.
+    pub(super) fn tidy_homes(&self, t: usize, edit: impl Fn(&Track) -> Track) -> Result<Track> {
+        let known = self.known()?;
+        let mut out = self.tracks[t].clone();
+        let mut homes = out.take_homes(|n| known.contains_key(&n))?;
+        out = edit(&out);
+        for own in &mut homes {
+            own.track = edit(&own.track);
+        }
+        out.give_homes(homes)?;
+        Ok(out)
+    }
+    /// Takes tracks with their homes along from these tempos, see `tempos_of`, to the one
+    /// here.
+    pub(super) fn bring(
+        &mut self,
+        tracks: &mut Vec<Track>,
+        tempos: &[Arc<Tempo>],
+        (project, pool): (&Path, &mut MediaPool),
+    ) -> Result<()> {
+        let Some((from, was)) = tempos.split_first() else {
+            return Ok(());
+        };
+        // Scores with a tempo of their own only take these.
+        for midi in tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
+            midi.format = 1;
+        }
+        let mut was = was.to_vec();
+        if from.heard() != self.tempo_now()?.heard() {
+            let mut old = shared::blank(self.sample_rate);
+            let signs = from.changes.iter();
+            let signs = signs.map(|c| song::sign(c.0, 0x51, c.1.to_be_bytes()[1..].to_vec()));
+            old.tracks = std::mem::take(tracks);
+            for track in &mut old.tracks {
+                track.props.mark = tracks::Mark::fresh();
+            }
+            old.song = Some(Arc::new(Song {
+                start: from.start,
+                ppq: from.ppq,
+                events: signs.collect(),
+                spread: vec![],
+                was,
+            }));
+            let mut new = old.clone();
+            let mut song = self.gathered();
+            song.ppq = self.ppq().unwrap_or(from.ppq);
+            song.was = old.song.iter().flat_map(|s| s.was.clone()).collect();
+            new.put_song(song)?;
+            new.settle_in(Some(&old), project, pool)?;
+            was = new.song.iter().flat_map(|s| s.was.clone()).collect();
+            *tracks = new.tracks;
+        }
+        if was.is_empty() {
+            return Ok(());
+        }
+        if self.song.is_none() {
+            let mut song = self.gathered();
+            song.ppq = self.ppq().unwrap_or(from.ppq);
+            self.put_song(song)?;
+        }
+        if let Some(own) = &mut self.song {
+            let own = Arc::make_mut(own);
+            was.retain(|t| !own.was.contains(t));
+            own.was.extend(was);
+        }
+        Ok(())
+    }
     /// The main lane of a track, which says what counts for all of its lanes and sides.
     fn main_lane(&self, track: usize) -> &Track {
         let own = &self.tracks[track];
@@ -327,7 +541,7 @@ impl Session {
         let own = self.main_lane(track);
         own.props.timebase.unwrap_or(own.usual_timebase())
     }
-    fn by_ticks(&self, track: usize) -> bool {
+    pub(super) fn by_ticks(&self, track: usize) -> bool {
         self.timebase(track) == Timebase::Ticks
     }
     /// Nothing moves by that. It counts for the next change of tempo.
@@ -428,6 +642,20 @@ impl Session {
         let live = |&(t, c): &(usize, usize)| self.tracks[t].clips[c].stretched().is_some();
         clips.filter(live).collect()
     }
+    /// The tempo before an edit and the one now, if they are not heard alike.
+    fn other_tempo(&self, before: &Self) -> Result<Option<(Score, Score)>> {
+        // Most edits leave the tempo alone.
+        if before.sample_rate == self.sample_rate && before.says_tempo(self) {
+            return Ok(None);
+        }
+        let (old, new) = (Score::compile(before)?, Score::compile(self)?);
+        let other = (old.start(), old.tempos()) != (new.start(), new.tempos());
+        Ok(other.then_some((old, new)))
+    }
+    /// Whether `settle_in` takes tracks along with another tempo.
+    pub fn changes_tempo(&self, before: &Self) -> Result<bool> {
+        Ok(self.other_tempo(before)?.is_some())
+    }
     fn settle_by(
         &mut self,
         before: Option<&Self>,
@@ -444,15 +672,7 @@ impl Session {
                 placed.insert(t);
             }
         }
-        // Most edits leave the tempo alone.
-        let same = before.sample_rate == self.sample_rate && before.says_tempo(self);
-        let other =
-            |old: &Score, new: &Score| (old.start(), old.tempos()) != (new.start(), new.tempos());
-        let scores = match same {
-            true => None,
-            false => Some((Score::compile(before)?, Score::compile(self)?)),
-        };
-        if let Some((old, new)) = scores.filter(|s| other(&s.0, &s.1)) {
+        if let Some((old, new)) = self.other_tempo(before)? {
             let mut doc = self.clone();
             doc.retime(before, &placed, (&old, &new), media)?;
             *self = doc;

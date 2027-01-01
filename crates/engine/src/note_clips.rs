@@ -78,6 +78,12 @@ pub struct NoteClip {
     #[serde(skip)]
     carried: Option<(i128, i128)>,
 }
+impl NoteClip {
+    /// Without the frames that its ticks were worked out from.
+    pub(super) fn unseen(&mut self) {
+        self.seen = (0, 0, 0);
+    }
+}
 /// A tick, and how many frames from there.
 type Spot = (u64, i128);
 fn spot(score: &Score, at: i128) -> Result<Spot> {

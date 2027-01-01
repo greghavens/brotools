@@ -978,7 +978,7 @@ impl Studio {
                 return Err(e);
             }
             if !std::mem::take(&mut self.warps.searched)
-                && !old.says_tempo(&doc)
+                && doc.changes_tempo(old)?
                 && !doc.stretch_ready(&path, &pool)
             {
                 self.editing.steady = Default::default();

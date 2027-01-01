@@ -210,6 +210,18 @@ impl Numbers {
         self.made.insert((key, cut), id);
         Ok(id)
     }
+    /// The same numbers for the same clips in another place.
+    pub fn repeat(from: &[Clip], to: &mut [Clip]) {
+        for (from, to) in from.iter().zip(to) {
+            to.props.ungrouped.clear();
+            for (a, b) in from.props.groups.iter().zip(&mut to.props.groups) {
+                b.id = a.id;
+                if let (Some(a), Some(b)) = (&a.cut_from, &mut b.cut_from) {
+                    b.id = a.id;
+                }
+            }
+        }
+    }
     /// Give one set of copies groups of their own.
     pub fn renew<'a>(&mut self, clips: impl IntoIterator<Item = &'a mut Clip>) -> Result<()> {
         self.made.clear();
