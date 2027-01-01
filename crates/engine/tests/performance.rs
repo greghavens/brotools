@@ -153,6 +153,45 @@ fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
     Ok(())
 }
 #[test]
+fn playback_grid_controls_match_write_and_read_old_settings() -> Result<()> {
+    let mut doc = session(&[(80, 120, 60, 90)], &[]);
+    let old: brotools_engine::MidiProperties =
+        serde_json::from_str(r#"{"grid":16,"duration":100,"delay":0,"velocity":0,"transpose":0}"#)?;
+    assert_eq!(old.strength, 100);
+    doc.tracks[0].props.midi_properties = old;
+    let tick = |d: &Session| -> Result<u64> { Ok(notes(d.heard()?.as_ref())[0].0) };
+    assert_eq!(tick(&doc)?, 120);
+    doc.tracks[0].props.midi_properties.strength = 50;
+    assert_eq!(tick(&doc)?, 100);
+    doc.tracks[0].props.midi_properties.include = Some(10);
+    assert_eq!(tick(&doc)?, 80);
+    doc.tracks[0].props.midi_properties = brotools_engine::MidiProperties {
+        tuplet: Some((3, 2)),
+        ..old
+    };
+    assert_eq!(tick(&doc)?, 80);
+    doc.tracks[0].props.midi_properties = brotools_engine::MidiProperties {
+        random: 30,
+        grid_offset: 12,
+        swing: 30,
+        ..old
+    };
+    let target = tick(&doc)?;
+    assert_eq!(tick(&doc)?, target);
+    let mut clipped = doc.clone();
+    clipped.show_note_clips(0, true)?;
+    clipped.settle_note_clips(None)?;
+    let settings = std::mem::take(&mut clipped.tracks[0].props.midi_properties);
+    clipped.tracks[0].clips[0].set_midi_override(Some(settings))?;
+    let mut clipped: Session = serde_json::from_slice(&serde_json::to_vec(&clipped)?)?;
+    assert_eq!(tick(&clipped)?, target);
+    clipped.write_midi_properties(0)?;
+    assert_eq!(notes(&clipped)[0].0, target);
+    doc.write_midi_properties(0)?;
+    assert_eq!(notes(&doc)[0].0, target);
+    Ok(())
+}
+#[test]
 fn velocities_change_in_every_way() -> Result<()> {
     let mut live = session(&[(119, 219, 65, 110)], &[event(60, 0xb0, &[1, 50])]);
     let original = live.clone();
@@ -162,6 +201,7 @@ fn velocities_change_in_every_way() -> Result<()> {
         duration: 150,
         velocity: 24,
         transpose: -12,
+        ..Default::default()
     };
     let json = serde_json::to_string(&live)?;
     let mut read: Session = serde_json::from_str(&json)?;

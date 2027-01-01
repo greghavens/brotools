@@ -76,6 +76,33 @@ struct Ruler {
     swing: i128,
     offset: i128,
 }
+/// A fixed seed per note makes preview, export preparation and Write agree.
+pub(super) fn playback_grid(doc: &Session, p: MidiProperties) -> impl Fn(u64, u64) -> u64 + use<> {
+    let to = Quantize {
+        starts: true,
+        ends: false,
+        keep: true,
+        lines: Lines {
+            note: p.grid,
+            kind: Shape::Straight,
+            tuplet: p.tuplet,
+            offset: i64::from(p.grid_offset),
+            swing: p.swing,
+        },
+        include: p.include,
+        exclude: None,
+        strength: p.strength,
+        random: p.random,
+    };
+    let ruler = Ruler::new(doc, &to.lines);
+    move |tick, seed| {
+        let Some(line) = ruler.aim_tick(tick, &to) else {
+            return tick;
+        };
+        let by = ruler.chance(&to, &mut Dice(seed)) as f64 / ruler.tick as f64;
+        toward(tick, line, to.strength).saturating_add_signed(by.round() as i64)
+    }
+}
 impl Ruler {
     fn new(doc: &Session, lines: &Lines) -> Self {
         let song = doc.gathered();

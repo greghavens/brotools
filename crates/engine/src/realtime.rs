@@ -3,10 +3,16 @@ use super::{Notes, Result, Session, midi::Score};
 use serde::{Deserialize, Serialize};
 
 /// Grid is a note denominator (zero disables it). Delay uses 960 ticks per quarter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MidiProperties {
     pub grid: u8,
+    pub grid_offset: i16,
+    pub swing: u16,
+    pub tuplet: Option<(u8, u8)>,
+    pub strength: u8,
+    pub include: Option<u8>,
+    pub random: u8,
     pub duration: u16,
     pub delay: i32,
     pub velocity: i16,
@@ -17,6 +23,12 @@ impl Default for MidiProperties {
     fn default() -> Self {
         Self {
             grid: 0,
+            grid_offset: 0,
+            swing: 0,
+            tuplet: None,
+            strength: 100,
+            include: None,
+            random: 0,
             duration: 100,
             delay: 0,
             velocity: 0,
@@ -30,6 +42,14 @@ impl MidiProperties {
     }
     pub(super) fn check(self) -> Result<()> {
         if !matches!(self.grid, 0 | 1 | 2 | 4 | 8 | 16 | 32 | 64)
+            || self.grid_offset.unsigned_abs() > 2000
+            || self.swing > 300
+            || self.strength > 100
+            || self.random > 100
+            || self.include.is_some_and(|n| n > 100)
+            || self
+                .tuplet
+                .is_some_and(|(notes, beats)| notes == 0 || beats == 0)
             || !(1..=400).contains(&self.duration)
             || self.delay.unsigned_abs() > 38400
             || self.transpose.unsigned_abs() > 127
@@ -168,6 +188,21 @@ impl Session {
         if notes.is_empty() || (controls.is_plain() && overrides.is_empty()) {
             return Ok(notes);
         }
+        let mut grids = std::collections::BTreeMap::new();
+        for p in std::iter::once(controls).chain(overrides.iter().map(|(_, p)| *p)) {
+            if p.grid != 0
+                && (p.grid_offset != 0
+                    || p.swing != 0
+                    || p.tuplet.is_some()
+                    || p.strength != 100
+                    || p.include.is_some()
+                    || p.random != 0)
+            {
+                grids
+                    .entry(p)
+                    .or_insert_with(|| super::quantize::playback_grid(self, p));
+            }
+        }
         self.perform_on(&notes, |_, ppq, sheet, selected| {
             let ppq = i128::from(ppq);
             for &i in selected {
@@ -184,7 +219,12 @@ impl Session {
                     * i128::from(controls.delay.signum());
                 let grid = i128::from(controls.grid);
                 let mut tick = i128::from(note.start);
-                if grid > 0 {
+                if let Some(project) = grids.get(&controls) {
+                    let seed = note.start.rotate_left(16)
+                        ^ u64::from(note.key.0) << 8
+                        ^ u64::from(note.key.1);
+                    tick = i128::from(project(note.start, seed));
+                } else if grid > 0 {
                     let beat = ppq * 4;
                     let cell = (tick * grid + beat / 2) / beat;
                     tick = (cell * beat + grid / 2) / grid;
