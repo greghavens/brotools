@@ -147,9 +147,14 @@ impl Profile {
             let Some(wanted) = wanted else {
                 return String::new();
             };
-            let mut own = all.iter().filter(|n| *n == wanted).collect::<Vec<_>>();
+            // ALSA puts the name of the program and a colon ahead of that of the port.
+            let port = |n: &String| n.split_once(':').map_or("", |n| n.1).to_owned();
+            let same = |n: &&String| *n == wanted || port(n) == *wanted;
+            let mut own = all.iter().filter(same).collect::<Vec<_>>();
             if own.is_empty() {
-                own.extend(all.iter().filter(|n| plain(n) == plain(wanted)));
+                let wanted = plain(wanted);
+                let alike = |n: &&String| plain(n) == wanted || plain(&port(n)) == wanted;
+                own.extend(all.iter().filter(alike));
             }
             match own[..] {
                 [one] => one.clone(),
