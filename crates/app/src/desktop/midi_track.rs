@@ -15,6 +15,7 @@ pub(super) struct Strip<'a> {
     /// Its clips show in place of the notes.
     pub clips: bool,
     pub lane: Rect,
+    pub zoom: zooming::Notes,
     pub color: C,
     pub tool: tools::Tool,
     pub shape: Shape,
@@ -35,7 +36,7 @@ impl Strip<'_> {
         lane: &mut Option<usize>,
     ) -> bool {
         let notes = self.score.notes.get(self.track).map_or(&[][..], |n| n);
-        let rows = fit(notes.iter().map(|n| n.key), self.lane);
+        let rows = fit(notes.iter().map(|n| n.key), self.lane, self.zoom);
         let rate = self.doc.sample_rate;
         let nearest = |tick| {
             let frame = self.score.snap(self.bars.frame(tick), rate, self.grid);
@@ -132,14 +133,25 @@ fn of_a_stroke(did: &Did) -> bool {
 }
 /// Rows for every note in use with some room around, as large as the track
 /// allows.
-fn fit(keys: impl Iterator<Item = u8> + Clone, lane: Rect) -> Rows {
-    let low = i32::from(keys.clone().min().unwrap_or(55)) - 2;
-    let high = i32::from(keys.max().unwrap_or(65)) + 2;
+fn fit(keys: impl Iterator<Item = u8> + Clone, lane: Rect, zoom: zooming::Notes) -> Rows {
+    let keys_min = i32::from(keys.clone().min().unwrap_or(55));
+    let low = keys_min - 2;
+    let keys_max = i32::from(keys.max().unwrap_or(65));
+    let high = keys_max + 2;
     let want = (lane.height() / 10.) as i32;
     let extra = (want - (high - low + 1)).max(0);
     let low = (low - extra / 2).max(0);
     let high = (high + extra - extra / 2).min(127);
-    let keys: Vec<u8> = (low..=high).rev().map(|k| k as u8).collect();
+    let (low, high) = if zoom.tight {
+        (keys_min, keys_max)
+    } else {
+        (low, high)
+    };
+    let count = (((high - low + 1) as f32 * 2_f32.powf(-0.5 * f32::from(zoom.steps))).round()
+        as i32)
+        .clamp(1, 128);
+    let start = ((high + low + 1 - count) / 2).clamp(0, 128 - count);
+    let keys: Vec<u8> = (start..start + count).rev().map(|k| k as u8).collect();
     Rows {
         high: (lane.height() - 2.) / keys.len() as f32,
         top: lane.top() + 1.,
