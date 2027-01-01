@@ -459,7 +459,7 @@ fn clips_are_selected_in_turn_renamed_together_and_floats_hide() -> Result<()> {
     w.studio
         .refresh(doc, w.studio.path.clone(), w.studio.pool.clone())?;
     w.studio.pick_clip(0, 0);
-    let range = |w: &tools::tests::Window| w.studio.span.as_ref().map(tools::Span::range);
+    let range = |w: &tools::tests::Window| w.studio.area().ok().map(|a| a.range);
     let press = |w: &mut tools::tests::Window, key, held: Modifiers| {
         // As it is told on every system.
         let held = Modifiers {
@@ -481,9 +481,9 @@ fn clips_are_selected_in_turn_renamed_together_and_floats_hide() -> Result<()> {
     press(&mut w, Key::Quote, Modifiers::COMMAND | start | shift);
     assert_eq!(range(&w), Some(48_000..168_000));
     press(&mut w, Key::L, Modifiers::COMMAND | start);
-    assert_eq!(range(&w), Some(0..48_000));
+    assert_eq!(range(&w), Some(48_000..96_000), "back from the last one");
     press(&mut w, Key::Tab, BACK | start);
-    assert_eq!(range(&w), Some(0..48_000), "there is none before");
+    assert_eq!(range(&w), Some(0..48_000));
     // All clips of the list, in one step, and no file has another name.
     let before = w.studio.doc.clone().ok_or("a session")?;
     let steps = w.studio.history.done();
@@ -517,7 +517,8 @@ fn clips_are_selected_in_turn_renamed_together_and_floats_hide() -> Result<()> {
     let picture = |w: &mut tools::tests::Window| {
         let ctx = w.ctx.clone();
         _ = ctx.run(Default::default(), |ctx| {
-            window::begin(ctx);
+            let asked = std::mem::take(&mut w.studio.floats.asked);
+            w.studio.floats.hidden = window::begin(ctx, asked);
             w.studio.floats(ctx, true);
         });
     };
