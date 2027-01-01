@@ -506,7 +506,7 @@ impl Studio {
                 plugs.follow(&part);
             }
             let there = match live {
-                true => plugs.hosting(kept.instance).is_some(),
+                true => plugs.fits(kept.instance, job.insert.key.is_some()),
                 false => plugs.is_open(kept.instance),
             };
             if !there {
@@ -935,7 +935,8 @@ impl Studio {
         }
         let now = own.order(preview.doc.sample_rate);
         if let (Some(plugs), Some(kept)) = (&self.suites.plugs, &now.insert.foreign)
-            && plugs.is_opening(kept.instance)
+            && (plugs.is_opening(kept.instance)
+                || !plugs.fits(kept.instance, now.insert.key.is_some()))
         {
             // What plays goes on until the one with the other settings is there.
             return;
