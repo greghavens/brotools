@@ -11,6 +11,13 @@ pub(super) fn heading(value: &str) -> bool {
 }
 
 pub(super) fn parse(text: &str) -> (Vec<Location>, Vec<String>) {
+    parse_positions(text, |raw| raw.parse().ok())
+}
+
+pub(super) fn parse_positions(
+    text: &str,
+    position: impl Fn(&str) -> Option<u64>,
+) -> (Vec<Location>, Vec<String>) {
     let mut found = Vec::new();
     let mut warnings = Vec::new();
     let mut numbers = BTreeSet::new();
@@ -37,7 +44,13 @@ pub(super) fn parse(text: &str) -> (Vec<Location>, Vec<String>) {
         }
         if matches!(
             key.as_str(),
-            "TRACK NAME" | "SESSION NAME" | "SAMPLE RATE" | "# OF AUDIO TRACKS"
+            "TRACK NAME"
+                | "SESSION NAME"
+                | "SAMPLE RATE"
+                | "# OF AUDIO TRACKS"
+                | "TIME FORMAT"
+                | "TIMECODE FORMAT"
+                | "SESSION START TIMECODE"
         ) {
             reading = false;
             continue;
@@ -57,7 +70,7 @@ pub(super) fn parse(text: &str) -> (Vec<Location>, Vec<String>) {
         };
         let row = || -> Option<Location> {
             let number = get("#")?.parse::<u32>().ok()?;
-            let start = get("LOCATION")?.parse::<u64>().ok()?;
+            let start = position(get("LOCATION")?)?;
             let name = get("NAME")?;
             if name.is_empty() || number == 0 {
                 return None;
@@ -76,7 +89,7 @@ pub(super) fn parse(text: &str) -> (Vec<Location>, Vec<String>) {
         {
             found.push(loc);
         } else {
-            warnings.push(format!("line {}: marker retained in source only. Need unique #, integer sample LOCATION and NAME",i+1));
+            warnings.push(format!("line {}: marker retained in source only. Need unique #, exact LOCATION in the export time scale and NAME",i+1));
         }
     }
     (found, warnings)
