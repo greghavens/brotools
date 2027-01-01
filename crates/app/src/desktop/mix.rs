@@ -1605,6 +1605,43 @@ pub(super) mod tests {
             }
             assert_eq!(asked.first(), Some(&false));
             assert_eq!(asked.last(), Some(&true), "at {x}");
+            for y in [23., 55.] {
+                let ctx = egui::Context::default();
+                let pos = pos2(x, y);
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | start::START,
+                };
+                let mut revealed = None;
+                for events in [
+                    vec![],
+                    vec![egui::Event::PointerMoved(pos)],
+                    vec![button(true), button(false)],
+                ] {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().frame(egui::Frame::NONE).show(
+                                ctx,
+                                |ui| {
+                                    let area = Rect::from_min_size(Pos2::ZERO, vec2(76., 66.));
+                                    match pans(ui, area, &track) {
+                                        Some(Ask::View(what)) => revealed = what,
+                                        Some(Ask::Mix(_)) => panic!("shortcut moved the pan"),
+                                        _ => {}
+                                    }
+                                },
+                            );
+                        },
+                    );
+                }
+                assert_eq!(revealed, Some(riding::What::Pan(side)), "{pos:?}");
+            }
         }
     }
     #[test]
@@ -1737,6 +1774,7 @@ pub(super) mod tests {
     #[test]
     fn a_narrow_strip_keeps_a_working_fader() -> Result<()> {
         let mut window = Window::new()?;
+        automate(&mut window.studio)?;
         let show = &mut window.studio.mixer_show;
         (show.narrow, show.inserts, show.sends, show.io) = (true, false, false, false);
         window.frame(vec![]);
