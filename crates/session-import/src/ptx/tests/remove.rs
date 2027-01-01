@@ -489,7 +489,7 @@ fn unknown_numbers_in_strips_keep_all_tracks() {
         let (mut now, original) = song.open();
         delete(&mut now, &["Room"]);
         let out = original.rewrite(&now).unwrap();
-        let why = "Tracks cannot be moved or removed in this Pro Tools file, because its tracks \
+        let why = "Tracks cannot be moved or removed in this PTX file, because its tracks \
                    have an unknown layout";
         assert_eq!(out.missing, ["Room: removed track", why], "{n}");
         assert!(out.bytes == raw);
@@ -1180,7 +1180,7 @@ fn a_name_is_no_reason() {
     assert_eq!(out.missing, lines);
 }
 
-const STAY: &str = "Tracks cannot be moved or removed yet in a Pro Tools file";
+const STAY: &str = "Tracks cannot be moved or removed yet in a PTX file";
 /// A build neither moves nor deletes tracks of a file, and says so.
 #[test]
 fn no_track_moves_or_goes_in_a_build() {
