@@ -3,6 +3,42 @@ use super::*;
 use brotools_engine::{Pan, Side, Take, Track};
 use egui::{Event, Modifiers, PointerButton, Pos2};
 
+#[test]
+fn batch_preset_menus_replace_and_recall_across_both_dialogs() -> Result<()> {
+    let mut w = Window::new()?;
+    let dir = tempfile::tempdir()?;
+    w.studio.preferences.file = Some(dir.path().join("preferences.json"));
+    w.studio.keep_rename(0, (Default::default(), None));
+    let click = |w: &mut Window, text: &str| {
+        w.frame(vec![]);
+        let pos = w.word(text).unwrap_or_else(|| panic!("missing {text}"));
+        w.hit(pos + egui::vec2(4., 5.), PointerButton::Primary);
+    };
+    let mut rule = brotools_engine::BatchRename::default();
+    rule.replace.with = "New rule".into();
+    w.studio.clip_list.dialog = Some(Dialog::Batch(Box::new((rule.clone(), false))));
+    click(&mut w, "Save Preset");
+    click(&mut w, "Replace Preset 1");
+    assert_eq!(
+        w.studio.preferences.rename[0],
+        Some((rule.clone(), Some(false)))
+    );
+    w.studio.clip_list.dialog = Some(Dialog::Batch(Box::new((Default::default(), true))));
+    click(&mut w, "Load Preset");
+    click(&mut w, "Preset 1");
+    let Some(Dialog::Batch(clip)) = w.studio.clip_list.dialog.take() else {
+        panic!("missing clip dialog")
+    };
+    assert_eq!(*clip, (rule.clone(), false));
+    w.studio.board.dialog = Some(board::Dialog::Batch(Box::default()));
+    click(&mut w, "Load Preset");
+    click(&mut w, "Preset 1");
+    let Some(board::Dialog::Batch(track)) = w.studio.board.dialog.take() else {
+        panic!("missing track dialog")
+    };
+    assert_eq!(*track, rule);
+    Ok(())
+}
 fn doc(w: &Window) -> &Session {
     w.studio.doc.as_ref().unwrap()
 }
