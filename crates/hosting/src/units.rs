@@ -63,8 +63,8 @@ pub trait Unit: Send {
     fn hear(&mut self, _: Option<&[Frame; BLOCK]>) {}
     /// A note or a controller, for the next `run`. They come in the order of their samples.
     fn strike(&mut self, _: &Strike) {}
-    /// Whether it gets controllers, and with them the pedal, and knows what that does.
-    fn knows_pedal(&self) -> bool {
+    /// Whether it gets the pedal of this channel, and knows what that does.
+    fn knows_pedal(&self, _channel: u8) -> bool {
         true
     }
     /// Why it cannot go on, whether it plays or not. It is asked again and again.
