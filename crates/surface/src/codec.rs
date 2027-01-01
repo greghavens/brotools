@@ -104,6 +104,7 @@ pub(crate) struct Face<'a> {
     pub counter: Counter,
     pub assignment: &'a str,
     pub message: &'a [String; 2],
+    pub parameters: [Pot; 4],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
