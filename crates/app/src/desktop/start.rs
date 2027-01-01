@@ -567,7 +567,7 @@ mod tests {
         };
         w.studio.tool = tools::Tool::Zoom;
         let from = w.at(0.5, 0, 0.5);
-        let drag = |w: &mut tools::tests::Window, to| {
+        let drag = |w: &mut tools::tests::Window, to, cancel| {
             w.frame(vec![Event::PointerMoved(from)]);
             send(
                 w,
@@ -578,7 +578,19 @@ mod tests {
                     modifiers: none,
                 }],
             );
+            w.time += 1.;
+            w.frame(vec![]);
             w.frame(vec![Event::PointerMoved(to)]);
+            if cancel {
+                assert_eq!(w.studio.zooming.waveform(0), 2.);
+                w.frame(vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: none,
+                }]);
+            }
             w.frame(vec![Event::PointerButton {
                 pos: to,
                 button: PointerButton::Primary,
@@ -586,16 +598,18 @@ mod tests {
                 modifiers: none,
             }]);
         };
-        drag(&mut w, from + egui::vec2(0., -30.));
+        drag(&mut w, from + egui::vec2(0., -30.), false);
         assert_eq!(w.studio.zooming.waveform(0), 2.);
         assert_eq!(w.studio.zooming.waveform(1), 1.);
         assert_eq!(w.studio.zoom, 1.);
         w.studio.look(zooming::Look::Back);
         assert_eq!(w.studio.zooming.waveform(0), 1.);
-        drag(&mut w, from + egui::vec2(30., 0.));
+        drag(&mut w, from + egui::vec2(30., 0.), false);
         assert_eq!(w.studio.zoom, 2.);
         w.studio.look(zooming::Look::Back);
         assert_eq!(w.studio.zoom, 1.);
+        drag(&mut w, from + egui::vec2(0., -30.), true);
+        assert_eq!(w.studio.zooming.waveform(0), 1.);
         let blank = egui::pos2(950., 535.);
         double(&mut w, blank, alt);
         assert_eq!(w.studio.doc.as_ref().unwrap().tracks.len(), 2);
