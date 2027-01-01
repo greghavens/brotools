@@ -23,7 +23,7 @@ use rtrb::Consumer;
 use std::{
     sync::{
         Arc,
-        atomic::Ordering::Relaxed,
+        atomic::Ordering::{Relaxed, Release},
         mpsc::{Receiver, Sender, TryRecvError, sync_channel},
     },
     thread,
@@ -92,6 +92,8 @@ pub(super) struct Clap {
     table: Arc<Table>,
     /// Later ones, made by the main thread.
     tables: Consumer<Arc<Table>>,
+    /// The last edit of a control. Whatever moves one is one.
+    edit: u64,
     /// Blocks that have failed, up to the last.
     fails: u32,
     news: Vec<News>,
@@ -124,6 +126,7 @@ impl Clap {
             time: 0,
             table: ready.table,
             tables,
+            edit: 0,
             fails: 0,
             news: Vec::with_capacity(KNOBS),
             events: EventBuffer::with_capacity(EVENTS),
@@ -180,8 +183,11 @@ impl Clap {
         self.input = Buffers::new(&ready.ports[0]);
         self.output = Buffers::new(&ready.ports[1]);
         self.latency = ready.latency;
-        // All that were made before are older than this one.
-        while self.tables.pop().is_ok() {}
+        // A later one is taken up in its turn.
+        let number = ready.table.stamp.number;
+        while self.tables.peek().is_ok_and(|t| t.stamp.number < number) {
+            let _ = self.tables.pop();
+        }
         self.renew(ready.table);
         let tail = self.tail;
         self.start(ready.audio)?;
@@ -267,10 +273,12 @@ impl Clap {
             let place = place.filter(|n| self.table.now(*n) != event.value());
             if let Some((n, knob)) = place.and_then(|n| Some((n, self.table.get(n)?))) {
                 let now = event.value().clamp(knob.least, knob.most);
-                self.table.stand(n, now);
+                self.edit += 1;
+                self.table.stand(n, now, self.edit);
                 self.news.push(News::Moved(knob.id, now));
             }
         }
+        self.wishes.had.store(self.edit, Release);
         done?;
         match &self.output.all[self.output.main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
@@ -303,14 +311,16 @@ impl Unit for Clap {
             if let Some(event) = turn(id, 0, value) {
                 self.events.push(&event);
             }
-            self.table.stand(place, value);
+            self.edit += 1;
+            self.table.stand(place, value, self.edit);
         }
     }
     fn ride(&mut self, knob: usize, at: usize, value: f64) {
         if let Some(own) = self.table.get(knob)
             && let Some(event) = turn(own.id, at, value)
         {
-            self.table.stand(knob, value);
+            self.edit += 1;
+            self.table.stand(knob, value, self.edit);
             match at {
                 0 => self.events.push(&event),
                 _ => self.moves.push(event),

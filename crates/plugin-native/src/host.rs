@@ -4,7 +4,7 @@ use brotools_hosting::{
     Result,
     clap::parts,
     helper::Opening,
-    table::Table,
+    table::{Stamp, Table},
     wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved, accepted},
 };
 use clack_extensions::{
@@ -35,7 +35,10 @@ use std::{
     path::Path,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed},
+        },
         mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
     },
     thread::{self, ThreadId},
@@ -61,6 +64,8 @@ pub(super) struct Wishes {
     pub changed: AtomicBool,
     /// Its controls are others, or stand elsewhere.
     scan: AtomicBool,
+    /// The last edit of a control that it has.
+    pub had: Arc<AtomicU64>,
     main: OnceLock<ThreadId>,
     pub audio: OnceLock<ThreadId>,
 }
@@ -68,11 +73,28 @@ pub(super) struct Wishes {
 pub(super) struct Maker<T> {
     to: Producer<Arc<T>>,
     pub kept: Vec<Arc<T>>,
+    count: u64,
+    /// The last edit that the plug-in has.
+    had: Arc<AtomicU64>,
 }
 impl<T> Maker<T> {
-    pub fn new() -> (Self, Consumer<Arc<T>>) {
+    pub fn new(had: Arc<AtomicU64>) -> (Self, Consumer<Arc<T>>) {
         let (to, from) = RingBuffer::new(4);
-        (Self { to, kept: vec![] }, from)
+        let own = Self {
+            to,
+            kept: vec![],
+            count: 0,
+            had,
+        };
+        (own, from)
+    }
+    /// For the next one. Take it ahead of all that goes into that.
+    pub fn stamp(&mut self) -> Stamp {
+        self.count += 1;
+        Stamp {
+            number: self.count,
+            seen: self.had.load(Acquire),
+        }
     }
     pub fn keep(&mut self, own: T) -> Arc<T> {
         let own = Arc::new(own);
@@ -309,8 +331,9 @@ impl Main {
             if let Some(one) = &mut own
                 && one.wishes.scan.swap(false, Relaxed)
             {
+                let stamp = one.maker.stamp();
                 let (knobs, omitted) = one.knobs();
-                if !one.maker.give(|| Table::new(knobs, omitted)) {
+                if !one.maker.give(|| Table::new(knobs, omitted, stamp)) {
                     one.wishes.scan.store(true, Relaxed);
                 }
             }
@@ -330,7 +353,7 @@ impl One {
         let shared = Shared(wishes.clone());
         let made = PluginInstance::<Tools>::new(|_| shared, |s| Own(s), &entry, &id, &host);
         let instance = made.map_err(|e| format!("{}: {e}", id.to_string_lossy()))?;
-        let (maker, tables) = Maker::new();
+        let (maker, tables) = Maker::new(wishes.had.clone());
         let mut own = Self {
             instance,
             wishes,
@@ -440,6 +463,7 @@ impl One {
             min_frames_count: block,
             max_frames_count: block,
         };
+        let stamp = self.maker.stamp();
         let (knobs, omitted) = self.knobs();
         self.wishes.scan.store(false, Relaxed);
         let audio = self.instance.activate(|_, _| (), how)?;
@@ -454,7 +478,7 @@ impl One {
             audio,
             latency,
             ports,
-            table: self.maker.keep(Table::new(knobs, omitted)),
+            table: self.maker.keep(Table::new(knobs, omitted, stamp)),
         })
     }
     /// Its ports, one of which is the main one. Which that is has to be clear, or the
