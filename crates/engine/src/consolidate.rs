@@ -3,6 +3,64 @@ use super::*;
 use std::{collections::BTreeSet, ops::Range};
 
 impl Session {
+    /// Print the Clip List sound of each clip, retaining its channel count even
+    /// when both channels carry identical samples. No track processing is used.
+    pub fn export_listed(
+        &self,
+        project: &Path,
+        clips: &[Clip],
+        folder: &Path,
+        reserved: &Reserved,
+    ) -> Result<Vec<NewFile>> {
+        if clips.is_empty() {
+            return Err("select audio clips first".into());
+        }
+        let root = folder.canonicalize()?;
+        let mut made = Vec::new();
+        let render = |clip: &Clip| -> Result<NewFile> {
+            if clip.holds_notes() {
+                return Err("choose audio clips to export".into());
+            }
+            let wide = clip.is_wide(project)?;
+            let mut one = clip.off_track();
+            one.start = 0;
+            let mut track = Track::blank(&clip.listed_name());
+            track.clips.push(one);
+            let lone = Session {
+                version: self.version,
+                sample_rate: self.sample_rate,
+                tracks: vec![track],
+                minimum_frames: Some(clip.frames),
+                locations: vec![],
+                grouping: Default::default(),
+                timecode: Default::default(),
+                pan_depth: Default::default(),
+                bit_depth: Default::default(),
+                song: None,
+                split_stereo: false,
+                bar_offset: 0,
+                container: Default::default(),
+                outputs: vec![],
+                loose: vec![],
+                video: None,
+            };
+            lone.print(
+                project,
+                &mut MediaPool::default(),
+                &root,
+                0..clip.frames,
+                wide,
+                reserved,
+            )
+        };
+        for clip in clips {
+            match render(clip) {
+                Ok(file) => made.push(file),
+                Err(e) => return Err(discard(&made, e)),
+            }
+        }
+        Ok(made)
+    }
     /// Replace everything in this range by one clip per track, blank space
     /// included. Clip gain, fades and clip mutes are printed, the mixer and its
     /// automation are not. The new files sit beside the session, and existing
@@ -104,11 +162,8 @@ impl Session {
         })?;
         let file = lone.print(project, pool, root, range, stereo, reserved)?;
         match file_sha256(&file) {
-            Ok(sha256) => Ok((file, sha256)),
-            Err(e) => {
-                let _ = std::fs::remove_file(&file);
-                Err(e)
-            }
+            Ok(sha256) => Ok((file.to_path_buf(), sha256)),
+            Err(e) => Err(discard(&[file], e)),
         }
     }
     /// Writes under the first name that is free, after the only track here.
@@ -120,7 +175,7 @@ impl Session {
         range: Range<u64>,
         stereo: bool,
         reserved: &Reserved,
-    ) -> Result<PathBuf> {
+    ) -> Result<NewFile> {
         let channels = if stereo { 2 } else { 1 };
         if range.end - range.start > (u64::from(u32::MAX) - 128) / (4 * u64::from(channels)) {
             return Err("the range is too long for one WAV file".into());
@@ -169,8 +224,8 @@ impl Session {
             if reserved.contains(&path) {
                 continue;
             }
-            match temp.persist_noclobber(&path) {
-                Ok(_) => return Ok(path),
+            match NewFile::publish(temp, path) {
+                Ok(file) => return Ok(file),
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.file,
                 Err(e) => return Err(e.error.into()),
             }
