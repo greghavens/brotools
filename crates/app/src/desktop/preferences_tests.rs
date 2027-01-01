@@ -649,14 +649,16 @@ fn the_keypad_is_kept_and_starts_in_transport_mode() -> Result<()> {
         lock_percent: 800,
     };
     assert_eq!(read(), (first, false));
-    // What a later version may know stays what it was here.
     std::fs::write(&file, r#"{"operation":{"numeric_keypad_mode":"shuttle"}}"#)?;
+    assert_eq!(read().0.mode, Mode::Shuttle);
+    // What a later version may know stays what it was here.
+    std::fs::write(&file, r#"{"operation":{"numeric_keypad_mode":"future"}}"#)?;
     assert_eq!(read(), (first, false));
     let mut studio = Studio::default();
     studio.preferences.file = Some(file.clone());
     studio.follow_playback(true);
     let all: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
-    assert_eq!(all["operation"]["numeric_keypad_mode"], "shuttle");
+    assert_eq!(all["operation"]["numeric_keypad_mode"], "future");
     for bad in [49, 801] {
         std::fs::write(
             &file,
@@ -726,9 +728,8 @@ fn the_keypad_is_chosen_on_the_operation_page() {
     let keys = "Use Separate Play and Stop Keys";
     click(&mut now, keys);
     assert!(now.keypad.apart);
-    // There is no shuttle yet.
     click(&mut now, "Shuttle");
-    assert!(now.keypad.mode == keypad::Mode::Transport);
+    assert!(now.keypad.mode == keypad::Mode::Shuttle);
     click(&mut now, "Classic");
     assert!(now.keypad.mode == keypad::Mode::Classic);
     // This is for Transport mode only.
