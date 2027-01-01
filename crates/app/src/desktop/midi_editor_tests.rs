@@ -427,6 +427,26 @@ fn escape_closes_a_menu_and_keeps_the_notes() {
         assert_eq!(rig.ed.hand.chosen, chosen);
         assert_eq!(rig.studio.notes_muted(&rig.ed), mute);
     }
+    let width = rig.ed.wide;
+    let bar = &mut rig.studio.toolbars.midi;
+    bar.show(Part::Notation);
+    let group = places(bar, 1130., rig.ed.expanded)
+        .list
+        .into_iter()
+        .find(|p| bar.part(p.0) == Part::Notation)
+        .unwrap();
+    let at = group.1.min + vec2(19., 19.);
+    for notation in [true, false] {
+        rig.click(at);
+        rig.frame(vec![]);
+        assert_eq!(rig.ed.sheet.is_some(), notation);
+        assert!(rig.ed.target && !rig.ed.score);
+        assert_eq!(rig.ed.hand.chosen, chosen);
+        if notation {
+            rig.ed.magnify(1.25);
+        }
+    }
+    assert_eq!(rig.ed.wide, width);
     // The next one is for the notes.
     rig.key(Key::Escape, Modifiers::NONE);
     assert!(rig.ed.hand.chosen.is_empty());
