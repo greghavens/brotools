@@ -426,6 +426,9 @@ impl Unit for Audio {
     fn place(&mut self, places: &Places) {
         self.places = *places;
     }
+    fn accepts_notes(&self) -> bool {
+        self.hears
+    }
     fn strike(&mut self, own: &Strike) {
         if self.hears {
             self.notes.push(*own);
