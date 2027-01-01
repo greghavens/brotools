@@ -80,7 +80,7 @@
 <pre tabindex="0"><code>brotools collect Song.brotools Portable
 brotools relink Portable/Session.brotools RestoredAudio Recovered</code></pre>
 <h2 id="recover-unsaved-edits">Recover unsaved edits</h2>
-<p>The desktop schedules an automatic copy three seconds after the first change in each batch. On restart use <strong>File → Media → Recover autosave…</strong> and save the recovered document under a new name. A recovered PTX session saves into its own .ptx again. If that file is gone or was changed since, Save asks for a new one.</p>
+<p>The desktop schedules an automatic copy three seconds after the first change in each batch. While edits are unsaved, the editor keeps its five newest successful copies. Saving or discarding edits retires those copies. After a crash, compare the leading timestamps in filenames to see when copies were created. On restart use <strong>File → Media → Recover autosave…</strong> and save the recovered document under a new name. A recovered PTX session saves into its own .ptx again. If that file is gone or was changed since, Save asks for a new one.</p>
 <p>Snapshots reference original recordings. They exclude the undo stack, uncommitted dialog edits and in-progress takes. Keep your own media backups.</p>
 <p>Save or explicit discard retires the active window's copy.</p>
 <p>Older crash copies stay until you remove them. Find them under Brotools/Recovery in XDG_STATE_HOME (default ~/.local/state), macOS ~/Library/Application Support or Windows LOCALAPPDATA.</p>

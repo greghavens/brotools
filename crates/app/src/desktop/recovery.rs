@@ -8,6 +8,7 @@ use std::{
 };
 
 const DELAY: Duration = Duration::from_secs(3);
+const HISTORY: usize = 5;
 const SUFFIX: &str = ".autosave.brotools";
 
 pub(super) fn root() -> Result<PathBuf> {
@@ -87,7 +88,7 @@ type Job = thread::JoinHandle<std::result::Result<Snapshot, String>>;
 pub(super) struct Recovery {
     due: Option<Instant>,
     job: Option<Job>,
-    last: Option<Snapshot>,
+    recent: std::collections::VecDeque<Snapshot>,
     pending: Vec<Snapshot>,
     /// Those of a session that needs none any more, still being written.
     retiring: Vec<Job>,
@@ -146,7 +147,10 @@ impl Recovery {
         if let Some(job) = self.job.take() {
             let copy = job.join().map_err(|_| "autosave worker panicked")??;
             self.error = None;
-            if let Some(previous) = self.last.replace(copy) {
+            self.recent.push_back(copy);
+            if self.recent.len() > HISTORY
+                && let Some(previous) = self.recent.pop_front()
+            {
                 self.pending.push(previous);
             }
         }
@@ -180,9 +184,7 @@ impl Recovery {
                 self.error = failed.map(|e| format!("Autosave worker failed · {e}"));
             }
         }
-        if let Some(copy) = self.last.take() {
-            self.pending.push(copy);
-        }
+        self.pending.extend(self.recent.drain(..));
         self.retry_cleanup();
     }
     fn start(
@@ -307,6 +309,40 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn history_rotates_only_after_success_and_retires_only_untouched_copies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut state = Recovery::default();
+        let mut studio = Studio::default();
+        studio.add_midi(None)?;
+        let mut paths = Vec::new();
+        for i in 0..=HISTORY {
+            let from = dir.path().join(format!("take{i}.brotools"));
+            let copy = Snapshot::write(dir.path(), studio.doc.as_ref().unwrap(), &from, None)?;
+            if i == HISTORY {
+                state.job = Some(thread::spawn(|| Err("transient failure".into())));
+                assert!(state.finish().is_err());
+                state.retry_cleanup();
+                assert_eq!(state.recent.len(), HISTORY);
+                assert!(paths.iter().all(|p: &PathBuf| p.exists()));
+            }
+            paths.push(copy.path.clone());
+            state.job = Some(thread::spawn(move || Ok(copy)));
+            state.finish()?;
+            state.retry_cleanup();
+        }
+        assert!(!paths[0].exists());
+        state.job = Some(thread::spawn(|| Err("write failed".into())));
+        assert!(state.finish().is_err());
+        state.retry_cleanup();
+        assert!(paths[1..].iter().all(|p| p.exists()));
+        fs::write(&paths[1], "changed outside editor")?;
+        state.clean();
+        assert_eq!(fs::read_to_string(&paths[1])?, "changed outside editor");
+        assert!(paths[2..].iter().all(|p| !p.exists()));
+        Ok(())
+    }
+
+    #[test]
     fn snapshots_preserve_offline_edits_and_other_windows() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("Project.brotools");
@@ -322,7 +358,7 @@ mod tests {
         assert!(restored.recovery.due.is_some());
         assert_eq!(restored.doc, studio.doc);
         let owned = own.path.clone();
-        studio.recovery.last = Some(own);
+        studio.recovery.recent.push_back(own);
         studio.saved = studio.doc.clone();
         studio.run(Action::Open(owned.clone()))?;
         assert!(owned.exists() && studio.recovery.due.is_some());
