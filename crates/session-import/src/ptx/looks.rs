@@ -112,6 +112,28 @@ pub(super) fn put(strip: &mut Node, comments: Option<&str>, color: Option<i16>) 
     }
     Ok(())
 }
+/// Where a row of the list of all tracks has the color, in what is behind the one block in
+/// it. Older sessions have none there.
+fn listed(kind: u16, end: &[u8]) -> Result<Option<usize>> {
+    match (kind, end.len()) {
+        (0x4420, 1 | 4) => Ok(None),
+        (0x4420, 11) => Ok(Some(9)),
+        _ => Err("the list of tracks has an unknown layout".into()),
+    }
+}
+/// Whether a row of that list has this color as well, if it has any.
+pub(super) fn agrees(c: &Container, row: &Block, color: Option<i16>) -> bool {
+    let own = || -> Result<Option<i16>> {
+        let [inner] = &row.children[..] else {
+            return Err("the list of tracks has an unknown layout".into());
+        };
+        let end = c.after(row, inner).rest();
+        let at = listed(inner.kind, end)?;
+        at.map(|at| number(end, at)).transpose()
+    };
+    let none = row.children.is_empty();
+    none || own().is_ok_and(|n| n.is_none_or(|n| n == color.unwrap_or(NONE)))
+}
 /// Writes these into the strip at this place and the color into both rows that the list of
 /// all tracks has of it, or nothing at all.
 pub(super) fn write(
@@ -124,8 +146,9 @@ pub(super) fn write(
     put(&mut new, comments, color)?;
     if let Some(color) = color {
         let list = tree.table(0x2519)?;
+        let old = strip.look.color.unwrap_or(NONE);
         let mut all = list.clone();
-        let mut found = 0;
+        let mut ends = Vec::new();
         for row in all.nodes().filter(|n| n.kind == 0x251a) {
             // The kind, the name and six bytes are ahead of the identifier and its mark.
             let mut r = Cursor::new(row.head(0)?);
@@ -136,19 +159,27 @@ pub(super) fn write(
             if r.u32()? != TAG || r.take(strip.id.len())? != strip.id {
                 continue;
             }
-            found += 1;
-            // Older sessions have no color here, which is behind another block.
-            if let [_, Part::Node(_), Part::Bytes(end)] = &mut *row.parts
-                && let Some(at) = end.len().checked_sub(2).filter(|n| *n >= 9)
-            {
-                if number(end, at)? != strip.look.color.unwrap_or(NONE) {
-                    return Err("a track has two colors".into());
-                }
-                end[at..].copy_from_slice(&color.to_le_bytes());
-            }
+            ends.push(match &mut *row.parts {
+                [_] => None,
+                [_, Part::Node(own), Part::Bytes(end)] => match listed(own.kind, end)? {
+                    Some(at) if number(end, at)? == old => Some(&mut end[at..]),
+                    Some(_) => return Err("a track has two colors".into()),
+                    None => None,
+                },
+                _ => return Err("the list of tracks has an unknown layout".into()),
+            });
         }
-        if found != 2 {
+        // Both rows have one, or neither.
+        let [a, b] = &mut ends[..] else {
             return Err("the list of tracks has an unknown layout".into());
+        };
+        match (a, b) {
+            (Some(a), Some(b)) => {
+                a.copy_from_slice(&color.to_le_bytes());
+                b.copy_from_slice(&color.to_le_bytes());
+            }
+            (None, None) => {}
+            _ => return Err("the list of tracks has an unknown layout".into()),
         }
         *list = all;
     }
