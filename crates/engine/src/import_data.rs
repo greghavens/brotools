@@ -224,7 +224,7 @@ impl Session {
         }
         out
     }
-    fn chosen_tracks(&self, what: &SessionData) -> BTreeSet<usize> {
+    pub(super) fn chosen_tracks(&self, what: &SessionData) -> BTreeSet<usize> {
         let lanes = what.alternates();
         let rows = self.session_rows().into_iter().zip(&what.to);
         let rows = rows.filter(|(_, to)| **to != Destination::None);

@@ -7,6 +7,7 @@ struct Copies<'a> {
     folder: PathBuf,
     rate: u32,
     reserved: &'a Reserved,
+    watch: &'a Watch,
     files: Vec<NewFile>,
     made: BTreeMap<(PathBuf, u64, u64), (PathBuf, String, String)>,
 }
@@ -21,7 +22,7 @@ impl Copies<'_> {
         let source = self.root.join(&*media);
         let id = (source.clone(), start, end);
         if !self.made.contains_key(&id) {
-            let before = file_sha256(&source)?;
+            let before = self.watch.hash(&source)?;
             if hash.as_ref().is_some_and(|h| h != &before) {
                 return Err("source recording has changed".into());
             }
@@ -60,6 +61,9 @@ impl Copies<'_> {
                     }
                 };
             for n in 0..end * count {
+                if n % 8192 == 0 {
+                    self.watch.go_on()?;
+                }
                 let value = samples.next().ok_or("recording ended too early")??;
                 if n >= start * count {
                     if !value.is_finite() {
@@ -77,11 +81,11 @@ impl Copies<'_> {
                 }
                 wav::stamp(tmp.as_file(), (stamp + start) % day)?;
             }
-            if file_sha256(&source)? != before {
+            if self.watch.hash(&source)? != before {
                 return Err("source changed while compacting".into());
             }
             tmp.as_file().sync_all()?;
-            let digest = file_sha256(tmp.path())?;
+            let digest = self.watch.hash(tmp.path())?;
             let stem = media.file_stem().unwrap_or_default().to_string_lossy();
             for n in 1..=100000 {
                 let path = self.folder.join(format!("{stem}-Compact-{n:02}.wav"));
@@ -150,6 +154,110 @@ impl Copies<'_> {
             }
         }
         Ok(())
+    }
+}
+impl Fetched {
+    /// Reduce the copies prepared for an import to the selected source spans.
+    /// On failure remove only files created by this import.
+    pub fn consolidate_import(
+        mut self,
+        project: &Path,
+        folder: &Path,
+        what: &SessionData,
+        handles: u64,
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Self> {
+        let mut copies = Copies {
+            root: editor::whole(parent(project)),
+            folder: editor::whole(folder),
+            rate: self.session.sample_rate,
+            reserved,
+            watch,
+            files: vec![],
+            made: BTreeMap::new(),
+        };
+        let mut run = || -> Result<()> {
+            watch.go_on()?;
+            if what.main == MainPlaylist::Leave && !what.data.contains(&TrackData::Media) {
+                return Ok(());
+            }
+            if !self.missing.is_empty() {
+                return Err("consolidation needs all selected recordings online".into());
+            }
+            for i in self.session.chosen_tracks(what) {
+                let track = &mut self.session.tracks[i];
+                for clip in &mut track.clips {
+                    watch.go_on()?;
+                    if clip.holds_notes() {
+                        continue;
+                    }
+                    let mut start = clip.offset.saturating_sub(handles);
+                    let mut end = clip
+                        .offset
+                        .checked_add(clip.frames)
+                        .ok_or("invalid clip length")?;
+                    let mut available = u64::MAX;
+                    for (path, _) in clip.sources() {
+                        let reader = wav::open(&copies.root.join(path))?;
+                        available = available.min(u64::from(reader.duration()));
+                    }
+                    if end > available {
+                        return Err("clip exceeds its recording".into());
+                    }
+                    end = end.saturating_add(handles).min(available);
+                    if clip.props.effects.is_some() {
+                        start = 0;
+                    }
+                    if let Some(f) = clip.fades {
+                        start = start.min(f.first);
+                        end = end.max(f.end);
+                    }
+                    let points = clip
+                        .props
+                        .line
+                        .iter()
+                        .chain(clip.props.bypassed.iter().flat_map(|b| b.line.iter()));
+                    for at in points.map(|p| p.frame).chain(clip.props.sync) {
+                        start = start.min(at);
+                        end = end.max(at.saturating_add(1));
+                    }
+                    for &event in &clip.props.events {
+                        start = start.min(event);
+                        end = end.max(event.saturating_add(1));
+                    }
+                    // Keep the complete fetched recordings if an edit extends past
+                    // the playable span. Never truncate or relocate that edit.
+                    if end > available {
+                        continue;
+                    }
+                    copies.change(clip, start, end)?;
+                    if start != 0 {
+                        clip.props.events = clip.props.events.iter().map(|p| p - start).collect();
+                    }
+                }
+            }
+            watch.go_on()
+        };
+        let result = run();
+        self.files.extend(copies.files);
+        if let Err(e) = result {
+            return Err(discard(&self.files, e));
+        }
+        let paths = self.session.session_media(what);
+        let (keep, unused): (Vec<_>, Vec<_>) = self
+            .files
+            .into_iter()
+            .partition(|file| paths.contains(&portable_path(file, &copies.root)));
+        let left = discard(&unused, "".into()).to_string();
+        if !left.is_empty() {
+            return Err(discard(
+                &keep,
+                format!("Could not clean up import copies{left}").into(),
+            ));
+        }
+        self.files = keep;
+        Ok(self)
     }
 }
 impl Session {
@@ -283,6 +391,7 @@ impl Session {
             folder: folder.canonicalize()?,
             rate: self.sample_rate,
             reserved,
+            watch: &Watch::default(),
             files: vec![],
             made: BTreeMap::new(),
         };
