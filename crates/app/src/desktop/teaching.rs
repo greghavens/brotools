@@ -96,7 +96,15 @@ impl Desk {
         ctx: &egui::Context,
     ) -> Self {
         let profile = Profile::parse(&own).and_then(teachable);
-        let worker = match (clash(&pairs, others, false), profile) {
+        let named = profile.as_ref().map(|p| p.name_ports(&pairs));
+        let (pairs, wrong) = match named {
+            Ok(Ok(named)) => (named, None),
+            Ok(Err(e)) => (pairs, Some(e)),
+            Err(_) => (pairs, None),
+        };
+        let way = profile.as_ref().map_or(Way::Midi, Way::of);
+        let wrong = wrong.or_else(|| clash(&pairs, others, way));
+        let worker = match (wrong, profile) {
             (Some(e), _) => Err(e),
             (None, Err(e)) => {
                 let first = e.lines().next().unwrap_or_default();
@@ -106,6 +114,7 @@ impl Desk {
         };
         Self {
             profile: name,
+            way,
             own: Some(own),
             hui: false,
             main: 0,
@@ -673,6 +682,7 @@ mod tests {
         studio.add_midi(None)?;
         let text = empty.to_toml()?;
         studio.surfaces.desks.push(Desk {
+            way: super::Way::Midi,
             profile: "Box".into(),
             own: Some(text),
             hui: false,
