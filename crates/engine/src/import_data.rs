@@ -222,8 +222,14 @@ impl Session {
             .collect()
     }
     /// This source with all of its places at another rate. Its recordings are still to be
-    /// converted. What a tempo had moved is taken as it is now.
-    pub fn at_rate(&self, rate: u32, what: &SessionData) -> Result<Self> {
+    /// converted. What a tempo had moved is taken as it is now. Also tells what has become
+    /// shorter than a frame, which is left out.
+    ///
+    /// Each time goes to the nearest frame, so what touched still does. What belongs to a
+    /// recording goes there by its time as well, and counts from where the recording begins
+    /// then. `frames_at` is never less than the last of these.
+    pub fn at_rate(&self, rate: u32, what: &SessionData) -> Result<(Self, Vec<String>)> {
+        let mut gone = vec![];
         let mut doc = self.without_note_clips();
         let (from, to) = (i128::from(self.sample_rate.max(1)), i128::from(rate));
         let turn = |at: i128| (at * to + from / 2).div_euclid(from);
@@ -233,9 +239,18 @@ impl Session {
         doc.minimum_frames = doc.minimum_frames.map(go).transpose()?;
         for spot in &mut doc.locations {
             spot.start = go(spot.start)?;
-            let end = spot.end.map(go).transpose()?;
-            spot.end = end.map(|end| end.max(spot.start + 1));
+            spot.end = spot.end.map(go).transpose()?;
         }
+        doc.locations.retain(|spot| {
+            let stays = spot.end.is_none_or(|end| end > spot.start);
+            if !stays {
+                let name = &spot.name;
+                gone.push(format!(
+                    "Memory location {name}: shorter than a frame at {rate} Hz"
+                ));
+            }
+            stays
+        });
         if let Some(song) = &mut doc.song {
             let song = Arc::make_mut(song);
             song.start = go(song.start)?;
@@ -258,37 +273,42 @@ impl Session {
                     .into());
                 }
                 let corners = clip.corners();
-                // Clips of one pass stay together to the frame.
-                let zero = turn(i128::from(clip.start) - i128::from(clip.offset));
+                let zero = i128::from(clip.start) - i128::from(clip.offset);
+                let own = |at: u64| Ok(u64::try_from(turn(zero + i128::from(at)) - turn(zero))?);
                 let end = go(clip.end())?;
-                let last = go(clip.offset + clip.frames)?;
+                clip.offset = own(clip.offset)?;
                 clip.start = go(clip.start)?;
-                clip.offset = u64::try_from(i128::from(clip.start) - zero)?;
-                // The recording may end up to a frame sooner.
-                clip.frames = (end - clip.start)
-                    .min(last.saturating_sub(clip.offset))
-                    .max(1);
+                clip.frames = end - clip.start;
                 if let Some(f) = &mut clip.fades {
-                    let (rises, falls) = (go(f.first + f.fade_in)?, go(f.end - f.fade_out)?);
-                    (f.first, f.end) = (go(f.first)?, go(f.end)?);
+                    let (rises, falls) = (own(f.first + f.fade_in)?, own(f.end - f.fade_out)?);
+                    (f.first, f.end) = (own(f.first)?, own(f.end)?);
                     (f.fade_in, f.fade_out) = (rises - f.first, f.end - falls);
                 }
+                clip.fades = clip.fades.filter(|f| f.end > f.first);
                 let all = corners.iter().map(|c| c.map(turn));
                 clip.put_corners(&all.collect::<Vec<_>>())?;
                 let props = &mut clip.props;
                 props.ungrouped.clear();
-                props.sync = props.sync.map(go).transpose()?;
+                props.sync = props.sync.map(own).transpose()?;
                 props.moved = i64::try_from(turn(props.moved.into()))?;
                 let kept = props.bypassed.iter_mut().map(|b| &mut b.line);
                 for line in kept.chain([&mut props.line]) {
                     let places = line.iter().map(|p| p.frame).collect::<Vec<_>>();
-                    let places = timebase::shift_line(&places, &go)?;
+                    let places = timebase::shift_line(&places, &own)?;
                     let points = line.iter().zip(places);
                     *line = points.map(|(p, frame)| GainPoint { frame, ..*p }).collect();
                 }
             }
+            let (name, all) = (&track.name, track.clips.len());
+            track.clips.retain(|c| c.frames > 0);
+            if all > track.clips.len() {
+                let count = all - track.clips.len();
+                gone.push(format!(
+                    "{name}: {count} clips shorter than a frame at {rate} Hz"
+                ));
+            }
         }
-        Ok(doc)
+        Ok((doc, gone))
     }
     /// Take these data of another session in, all of them or none. The paths of
     /// its recordings have to lead there from this session.
