@@ -11,7 +11,9 @@ use stereo::Side;
 use warped::Sounds;
 
 /// How the time of a sound changes.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Elastic {
     /// Long grains, for chords and mixes.
@@ -41,7 +43,7 @@ impl Elastic {
     }
 }
 /// A frame of the recording, and the one of the clip's file where it is heard.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct WarpMark {
     pub source: u64,
@@ -78,6 +80,16 @@ pub struct Live {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cuts: Vec<Side>,
 }
+/// What makes the sound of a clip that is stretched while it plays, beside its recordings.
+/// Those that differ in this are different sounds, whatever their files are.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Stretched {
+    how: Elastic,
+    marks: Vec<WarpMark>,
+    cents: i32,
+    frames: u64,
+    cuts: Vec<PathBuf>,
+}
 fn is_unshifted(cents: &i32) -> bool {
     *cents == 0
 }
@@ -91,6 +103,36 @@ impl Clip {
     pub(super) fn live(&self) -> Option<(&Warp, &Live)> {
         let warp = self.props.warp.as_deref()?;
         Some((warp, warp.live.as_ref()?))
+    }
+    /// None if it plays its files as they are.
+    pub fn stretched(&self) -> Option<Stretched> {
+        let (warp, live) = self.live()?;
+        Some(Stretched {
+            how: warp.how,
+            marks: warp.marks.clone(),
+            cents: warp.cents,
+            frames: live.frames,
+            cuts: live.cuts.iter().map(|c| c.media.clone()).collect(),
+        })
+    }
+    /// How long the file is that it plays, where the shortest recording behind it has so
+    /// many frames. That of one that is stretched while it plays has to lie within them.
+    pub(super) fn file_length(&self, shortest: u64) -> Result<u64> {
+        let Some((warp, live)) = self.live() else {
+            return Ok(shortest);
+        };
+        let far = |m: &WarpMark| m.source > 1 << 40 || m.at > live.frames;
+        let tape = warp.how == Elastic::Varispeed && warp.cents != 0;
+        let odd = warp.marks.is_empty() || warp.marks.iter().any(far);
+        let long = (1..=u64::from(u32::MAX)).contains(&live.frames);
+        let map = Map::of(&warp.marks);
+        // So far a place can be off once it is rounded.
+        let inside = |at: u64| (-FAR..=shortest as f64 + FAR).contains(&map.source(at as f64));
+        let fits = !tape && !odd && long && is_shift(warp.cents) && map.check().is_ok();
+        match fits && inside(0) && inside(live.frames) {
+            true => Ok(live.frames),
+            false => Err(format!("{}: damaged warp markers", self.title()).into()),
+        }
     }
     /// The places of its file, if that is made while it plays.
     pub(super) fn live_map(&self) -> Option<Map> {
@@ -168,6 +210,9 @@ enum Change<'a> {
     Edit(WarpEdit),
     /// Several at once, from where to where.
     Moves(&'a [(u64, u64)]),
+    /// None moves. What the clip plays is written, or made while it plays, as the track
+    /// has it now.
+    Keep,
 }
 /// Warp markers of clips that move, those of each clip from where to where.
 pub type WarpMoves = BTreeMap<(usize, usize), Vec<(u64, u64)>>;
@@ -207,19 +252,34 @@ impl Map {
     pub fn straight(m: &[(i64, i64)]) -> bool {
         m[1].0 - m[0].0 == m[1].1 - m[0].1
     }
-    pub fn check(&self) -> Result<()> {
-        for m in self.0.windows(2) {
-            let (source, place) = (m[1].0 - m[0].0, m[1].1 - m[0].1);
-            if source < 1 || place < 1 {
-                return Err("a warp marker cannot pass another one".into());
-            }
-            let ratio = place as f64 / source as f64;
-            // A frame or two are no matter.
-            if source > 8 && !(1. / FAR..=FAR).contains(&ratio) {
-                return Err("this is further than the audio can be stretched".into());
-            }
+    /// Why two of them cannot be neighbors.
+    pub fn wrong(m: &[(i64, i64)]) -> Option<&'static str> {
+        let (source, place) = (m[1].0 - m[0].0, m[1].1 - m[0].1);
+        if source < 1 || place < 1 {
+            return Some("a warp marker cannot pass another one");
         }
-        Ok(())
+        let ratio = place as f64 / source as f64;
+        // A frame or two are no matter.
+        let far = source > 8 && !(1. / FAR..=FAR).contains(&ratio);
+        far.then_some("this is further than the audio can be stretched")
+    }
+    pub fn check(&self) -> Result<()> {
+        match self.0.windows(2).find_map(Self::wrong) {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
+    }
+    /// With markers at these ends of a clip, which hold still, and with these places moved.
+    pub fn moved(&self, ends: [i64; 2], moves: &BTreeMap<i64, i64>) -> Self {
+        let known = |at: &i64| self.0.binary_search_by_key(at, |m| m.1).is_ok();
+        let new = ends.iter().chain(moves.keys()).filter(|at| !known(at));
+        let new = new.map(|at| (self.source(*at as f64).round() as i64, *at));
+        let mut all = self.0.iter().copied().chain(new).collect::<Vec<_>>();
+        all.sort_by_key(|m| m.1);
+        for m in &mut all {
+            m.1 = moves.get(&m.1).copied().unwrap_or(m.1);
+        }
+        Self(all)
     }
 }
 
@@ -278,6 +338,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
         }
         Change::Edit(edit) => (Some(edit), &[][..]),
         Change::Moves(all) => (None, all),
+        Change::Keep => (None, &[][..]),
     };
     match edit {
         Some(WarpEdit::Add(at)) => {
@@ -293,19 +354,13 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
         }
         None | Some(WarpEdit::Move(..)) => {
             // What lies outside of the clip stays, and so do its ends.
-            for at in [first, last] {
-                mark(&mut map, at);
-            }
             let mut all = BTreeMap::new();
             for (from, to) in moves {
                 inside(place(*from))?;
                 inside(place(*to))?;
-                mark(&mut map, place(*from));
                 all.insert(place(*from), place(*to));
             }
-            for m in &mut map.0 {
-                m.1 = all.get(&m.1).copied().unwrap_or(m.1);
-            }
+            map = old.moved([first, last], &all);
         }
         Some(WarpEdit::Tune(_, frames)) if frames == clip.frames => {}
         Some(edit @ (WarpEdit::Stretch(..) | WarpEdit::Tune(..))) => {
@@ -552,6 +607,19 @@ impl Session {
         let edits = moves.iter().map(|(own, all)| (*own, Change::Moves(all)));
         self.warp_all(project, pool, &edits.collect::<Vec<_>>(), (reserved, watch))
     }
+    /// Has these clips written into files, or made while they play, as their tracks have it
+    /// by now. They sound as they did.
+    pub fn process_clips(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        clips: &[(usize, usize)],
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Vec<NewFile>> {
+        let edits = clips.iter().map(|own| (*own, Change::Keep));
+        self.warp_all(project, pool, &edits.collect::<Vec<_>>(), (reserved, watch))
+    }
     fn warp_all(
         &mut self,
         project: &Path,
@@ -589,8 +657,15 @@ impl Session {
         }
         let sides = places.iter().map(|(t, c)| &self.tracks[*t].clips[*c]);
         let sides = sides.collect::<Vec<_>>();
-        let how = match edit {
-            Change::Edit(WarpEdit::How(how)) => how,
+        let real_time = self.tracks[own.0].props.real_time;
+        let keeps = match (edit, &self.tracks[own.0].clips[own.1].props.warp) {
+            (Change::Keep, Some(warp)) if (warp.live.is_some()) != real_time => Some(warp),
+            (Change::Keep, _) => return Ok(()),
+            _ => None,
+        };
+        let how = match (edit, keeps) {
+            (_, Some(warp)) => warp.how,
+            (Change::Edit(WarpEdit::How(how)), _) => how,
             _ => self.tracks[own.0].props.elastic.unwrap_or_default(),
         };
         // The recordings of all sides, each once, which are stretched as one.
@@ -632,13 +707,49 @@ impl Session {
                 });
             }
         }
+        // Those that are only cut with them, which may have gone to other tracks.
+        let cuts = keeps
+            .and_then(|w| w.live.as_ref())
+            .map_or(&[][..], |l| &l.cuts);
+        for Side { media, sha256 } in cuts {
+            let path = root.join(media).canonicalize()?;
+            if heard.iter().all(|h| h.path != path) {
+                heard.push(Heard {
+                    used: vec![],
+                    wide: false,
+                    audio: pool.open(path.clone(), rate, sha256.as_deref(), true)?,
+                    path,
+                    media: media.clone(),
+                    sha256: sha256.clone(),
+                });
+            }
+        }
+        heard.sort_by_key(|h| cuts.iter().position(|c| c.media == h.media));
         let least = heard.iter().map(|h| h.audio.len() as u64).min();
         let Plan {
             mut clips,
             map,
             length,
-        } = plan(&sides, edit, how, least.unwrap_or(0), u64::from(rate) * 5)?;
-        if let Some(frames) = length.filter(|_| self.tracks[own.0].props.real_time) {
+        } = match keeps {
+            None => plan(&sides, edit, how, least.unwrap_or(0), u64::from(rate) * 5)?,
+            Some(warp) => {
+                let clip = sides[0];
+                if warp.live.is_none() && warp.media == clip.media {
+                    return Ok(());
+                }
+                let file = root.join(&clip.media).canonicalize()?;
+                let length = match &warp.live {
+                    Some(live) => live.frames,
+                    None => pool.open(file, rate, clip.sha256.as_deref(), true)?.len() as u64,
+                };
+                Plan {
+                    clips: sides.iter().map(|c| (*c).clone()).collect(),
+                    map: Map::of(&warp.marks),
+                    length: Some(length),
+                }
+            }
+        };
+        if let Some(frames) = length.filter(|_| real_time) {
             let cuts = heard.iter().map(|h| Side {
                 media: h.media.clone(),
                 sha256: h.sha256.clone(),
@@ -666,7 +777,7 @@ impl Session {
             let how = (how, clips.first().map_or(0, Clip::cents));
             let sounds = Sounds::new(audio, &map, long, how, rate, &mut Default::default());
             let made = sounds.whole(watch)?;
-            for (h, audio) in heard.iter().zip(made) {
+            for (h, audio) in heard.iter().zip(made).filter(|(h, _)| !h.used.is_empty()) {
                 let stem = clips[h.used[0].0].stem_of(&h.path);
                 let file = write(h, &stem, &audio, rate, (reserved, watch))?;
                 let media = portable_path(&file.canonicalize()?, &root);
