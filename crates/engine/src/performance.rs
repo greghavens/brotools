@@ -135,6 +135,18 @@ impl Velocity {
 }
 
 impl Session {
+    /// Change only the playback switch of the selected notes, keeping release events intact.
+    pub fn mute_notes(&mut self, notes: &Notes, muted: bool) -> Result<Notes> {
+        self.perform_on(notes, |_, _, sheet, all| {
+            for &n in all {
+                let state = &mut sheet.notes[n].was;
+                let mut data = state.take().unwrap_or_default();
+                data.muted = muted;
+                *state = data.boxed();
+            }
+            Ok(())
+        })
+    }
     /// The notes that begin in this range.
     pub fn notes_in(&self, tracks: &BTreeSet<usize>, range: Range<u64>) -> Result<Notes> {
         let score = Score::compile(self)?;
