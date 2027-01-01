@@ -525,8 +525,10 @@ impl Setup {
     /// Takes what a scan has found.
     pub fn take(&mut self, began: Instant, found: Found) {
         let (count, skipped) = (found.endpoints.len(), found.skipped);
-        let (count, skipped) = (counted(count, "endpoint"), counted(skipped, "ID"));
-        self.status = format!("{count} · {skipped} unavailable");
+        self.status = counted(count, "audio device");
+        if skipped > 0 {
+            self.status += &format!(" · {skipped} cannot be used");
+        }
         self.endpoints = found.endpoints;
         self.defaults = found.defaults;
         self.usual = found.usual;
