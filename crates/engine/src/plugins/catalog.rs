@@ -1069,10 +1069,6 @@ pub static CATALOG: &[Spec] = &[
             knob("threshold", "Threshold", -60., 0., -20., "dB"),
             sweep("attack", "Attack", 0.1, 1000., 10., "ms"),
             sweep("release", "Release", 1., 5000., 20., "ms"),
-            Param {
-                structural: true,
-                ..switch("follow", "Follow tempo", false)
-            },
         ],
         replaces: &[("TrLn", "APan")],
         make: |rate, _| Box::new(motion::AutoPan::new(rate)),
@@ -1659,7 +1655,6 @@ const STARTS: &[(&str, &[(&str, f32)])] = &[
             ("high_depth", -6.),
         ],
     ),
-    ("autopan", &[("follow", 1.)]),
     ("velocitycontrol", &[("alone", 1.)]),
 ];
 impl Param {
