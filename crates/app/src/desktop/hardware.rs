@@ -32,6 +32,10 @@ impl Studio {
     }
     /// It may open devices, which no recording should notice.
     fn look_for_hardware(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.hardware.levels.busy() {
+            return;
+        }
         if self.tape.live.is_none() && self.recording.is_none() {
             self.io.scan();
         }
@@ -61,6 +65,10 @@ impl Studio {
                 ui.vertical(|ui| {
                     ui.set_width(230.);
                     ui.strong("Peripherals");
+                    #[cfg(target_os = "linux")]
+                    if self.hardware.levels.busy() {
+                        ui.disable();
+                    }
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for d in &self.io.endpoints {
                             let on = self.hardware.chosen.as_ref() == Some(&d.id);
@@ -81,6 +89,8 @@ impl Studio {
             ui.horizontal(|ui| {
                 let still = self.tape.live.is_none() && self.recording.is_none();
                 let ready = still && self.io.pending.is_none();
+                #[cfg(target_os = "linux")]
+                let ready = ready && !self.hardware.levels.busy();
                 if ui
                     .add_enabled(ready, egui::Button::new("Refresh"))
                     .clicked()
