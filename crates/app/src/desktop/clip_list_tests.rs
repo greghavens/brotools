@@ -577,13 +577,16 @@ fn a_clip_goes_only_where_it_fits() -> Result<()> {
     let plan = w.studio.fit_plan(Some(0))?;
     assert_eq!(plan.seats.len(), 2);
     assert_eq!(plan.seats[1].frames, 24000);
-    w.run(button(to, false, keys), keys);
-    let since = std::time::Instant::now();
-    while w.studio.freezer.busy() {
-        assert!(since.elapsed().as_secs() < 30);
-        std::thread::sleep(Duration::from_millis(5));
-        w.frame(vec![]);
-    }
+    let release = |w: &mut Window| {
+        w.run(button(to, false, keys), keys);
+        let since = std::time::Instant::now();
+        while w.studio.freezer.busy() {
+            assert!(since.elapsed().as_secs() < 30);
+            std::thread::sleep(Duration::from_millis(5));
+            w.frame(vec![]);
+        }
+    };
+    release(&mut w);
     for (i, frames) in [(0, 24000 * 24000 / length), (1, 24000)] {
         assert_eq!(w.clips(i).len(), 1, "{}", w.studio.status);
         let clip = &doc(&w).tracks[i].clips[0];
@@ -591,6 +594,29 @@ fn a_clip_goes_only_where_it_fits() -> Result<()> {
     }
     w.studio.run(Action::Undo(false))?;
     assert_eq!(doc(&w), &source);
+    let mut w = listed()?;
+    w.studio.arrange("", |d| {
+        for (i, t) in d.tracks.iter_mut().enumerate() {
+            t.pan = wide(0., false);
+            t.take = Some(Take {
+                group: 9,
+                lane: 0,
+                side: 1 + i as u8,
+            });
+        }
+        Ok(())
+    })?;
+    let wav = w.studio.path.parent().unwrap().join("both.wav");
+    let bytes = std::fs::read(&wav)?;
+    w.studio.mark(tools::Span::over(0..=1, &(2400..38400)))?;
+    take(&mut w, "Bert", to)?;
+    release(&mut w);
+    for i in 0..2 {
+        assert_eq!(w.clips(i).len(), 1, "{}", w.studio.status);
+        let clip = &doc(&w).tracks[i].clips[0];
+        assert_eq!((clip.start, clip.frames), (2400, 36000));
+    }
+    assert_eq!(std::fs::read(&wav)?, bytes);
     let mut w = listed()?;
     let before = doc(&w).clone();
     for (name, track, why) in [("Bert", 0, "mono track"), ("Anna", 1, "stereo track")] {
