@@ -107,6 +107,7 @@ pub(super) struct Preferences {
     pub filter: input_filter::Filter,
     pub rename: names::Slots,
     pub dynamic: bool,
+    pub tool_lock: bool,
     /// Taking a track out of record enable while stopped ends its Input Only.
     pub disarms: bool,
     /// Armed tracks are not heard while stopped, but for those in Input Only.
@@ -180,6 +181,7 @@ impl Preferences {
             input_filter::Filter::read(&saved["midi"]["input_filter"]).unwrap_or_default();
         self.jump = own(JUMP, self.jump);
         self.dynamic = own(DYNAMIC, self.dynamic);
+        self.tool_lock = own("tool_keyboard_lock", self.tool_lock);
         self.disarms = own(DISARMS, self.disarms);
         self.mutes = own(MUTES, self.mutes);
         self.scripts = own(SCRIPTS, self.scripts);
@@ -248,6 +250,13 @@ impl Studio {
         self.preferences.filter = filter;
         self.inputs.take.filter = filter;
         self.keep_preference("midi", "input_filter", filter.write());
+    }
+    pub(super) fn keep_tool_lock(&mut self) {
+        self.keep_preference(
+            "operation",
+            "tool_keyboard_lock",
+            self.preferences.tool_lock.into(),
+        );
     }
     pub(super) fn keep_dynamic(&mut self) {
         if self.preferences.dynamic != self.dynamic.on {
