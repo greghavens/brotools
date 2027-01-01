@@ -116,7 +116,7 @@ fn ready(name: &str, state: &State) -> (Surface, Vec<u8>) {
     let mut s = surface(name);
     s.connect(0, ms(0));
     s.show(state, ms(0));
-    assert_eq!(s.output(0), [], "the desk speaks first");
+    assert_eq!(s.output(0), [0u8; 0], "the desk speaks first");
     let own: &[u8] = if name.ends_with("24") {
         b"CNTRL|24"
     } else {
@@ -126,7 +126,7 @@ fn ready(name: &str, state: &State) -> (Surface, Vec<u8>) {
     s.show(state, ms(0));
     assert_eq!(s.output(0), hex("0010000000000000000000000000e200"));
     s.show(state, ms(1));
-    assert_eq!(s.output(0), [], "it is not awake yet");
+    assert_eq!(s.output(0), [0u8; 0], "it is not awake yet");
     s.receive(0, &frame(0xa0, 0, 0, 0, 0, &[]), ms(1));
     assert_eq!(s.events(), [Event::Link { unit: 0, up: true }]);
     s.show(state, ms(1));
@@ -175,7 +175,7 @@ fn every_frame_with_state_is_of_the_acknowledged_kind() {
             }
             // Without its answer nothing follows, however often we ask.
             s.show(&state, ms(11));
-            assert_eq!(s.output(0), []);
+            assert_eq!(s.output(0), [0u8; 0]);
             for f in sent {
                 s.receive(0, &frame(0xa0, 0, f.counter, 0, 0, &[]), ms(12));
             }
@@ -200,7 +200,7 @@ fn other_desks_are_never_woken() {
         s.receive(0, &announce(0xe0, name, [0; 6]), ms(0));
         s.receive(0, &announce(0xe1, name, [1; 6]), ms(0));
         s.show(&tracks(1), ms(0));
-        assert_eq!(s.output(0), []);
+        assert_eq!(s.output(0), [0u8; 0]);
     }
     // Nor one that works for another computer.
     let mut s = surface("Digidesign Control 24");
@@ -239,7 +239,7 @@ fn a_lost_frame_is_sent_again_and_a_dead_desk_let_go() {
     s.show(&state, ms(10));
     let first = frames(&s.output(0)).remove(0);
     s.show(&state, ms(109));
-    assert_eq!(s.output(0), []);
+    assert_eq!(s.output(0), [0u8; 0]);
     s.show(&state, ms(110));
     let again = frames(&s.output(0)).remove(0);
     assert_eq!((again.counter, again.retry), (first.counter, 1));
@@ -319,7 +319,7 @@ fn a_fader_stays_where_the_hand_left_it() {
     assert_eq!(s.events(), [touch(true), moved]);
     state.tracks[0].fader = 1.;
     s.show(&state, ms(20));
-    assert_eq!(settle(&mut s, &state, ms(20)), [], "the motor is off");
+    assert_eq!(settle(&mut s, &state, ms(20)), [0u8; 0], "the motor is off");
     // At once, before the session has even heard of the release.
     let stay = hand(&mut s, 3, &[0x90, 9, 0], 30).remove(0);
     assert_eq!(stay.body, [0xb0, 0, 0x7f, 0x20, 0x70]);
@@ -352,7 +352,7 @@ fn an_idle_desk_is_kept_awake_and_a_new_owner_ends_the_session() {
     s.receive(0, &announce(0xe1, b"CNTRL|24", [2; 6]), ms(5004));
     assert_eq!(s.events(), [Event::Link { unit: 0, up: false }]);
     s.show(&state, ms(5005));
-    assert_eq!(s.output(0), []);
+    assert_eq!(s.output(0), [0u8; 0]);
 }
 
 #[test]
@@ -562,7 +562,7 @@ fn another_desk_on_the_port_takes_back_the_wake_frame() {
     s.receive(0, &announce(0xe0, b"CNTRL|24", [0; 6]), ms(0));
     s.receive(0, &announce(0xe0, b"C24", [0; 6]), ms(0));
     s.show(&tracks(1), ms(0));
-    assert_eq!(s.output(0), []);
+    assert_eq!(s.output(0), [0u8; 0]);
 }
 
 #[test]
@@ -632,7 +632,7 @@ fn nothing_is_sent_that_was_taken_back_in_time() {
     s.receive(0, &announce(0xe0, b"CNTRL|24", [0; 6]), ms(0));
     s.show(&state, ms(0));
     s.receive(0, &announce(0xe0, b"C24", [0; 6]), ms(0));
-    assert_eq!(s.output(0), []);
+    assert_eq!(s.output(0), [0u8; 0]);
 }
 
 #[test]
@@ -684,7 +684,7 @@ fn an_old_number_is_a_repetition_or_the_end_of_the_session() {
     s.receive(0, &press(1, 0), ms(3));
     assert_eq!(s.events(), [Event::Link { unit: 0, up: false }]);
     s.show(&state, ms(3));
-    assert_eq!(s.output(0), [], "no answer, so that it gives us up");
+    assert_eq!(s.output(0), [0u8; 0], "no answer, so that it gives us up");
     // Nor does a remembered number hide that.
     let mut s = ready("Digidesign Control 24", &state).0;
     s.receive(0, &press(1, 0), ms(2));
@@ -764,7 +764,7 @@ fn an_answer_with_anything_in_it_is_none() {
     );
     state.tracks[0].solo = true;
     s.show(&state, ms(12));
-    assert_eq!(s.output(0), []);
+    assert_eq!(s.output(0), [0u8; 0]);
 }
 
 #[test]
