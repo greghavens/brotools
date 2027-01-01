@@ -5,7 +5,7 @@ use brotools_engine::{Container, Depth, PanDepth};
 use edits::Command;
 use skin::*;
 
-pub(super) const SIZE: egui::Vec2 = vec2(647., 144.);
+pub(super) const SIZE: egui::Vec2 = vec2(647., 174.);
 
 pub(super) fn bits(depth: Depth) -> &'static str {
     match depth {
@@ -29,19 +29,20 @@ pub(super) struct Setup {
     /// what the clips should keep. Both are for the clock beside them.
     typed: Option<(Timecode, String)>,
     ask: Option<(Timecode, Timecode)>,
+    correction: Option<i32>,
 }
 
 impl Setup {
     /// Another session takes no answers that were meant for this one.
     pub fn forget(&mut self) {
-        (self.typed, self.ask) = (None, None);
+        (self.typed, self.ask, self.correction) = (None, None, None);
     }
     #[cfg(test)]
     pub fn pretend(&mut self, asks: bool) {
         self.ask = asks.then(Default::default);
     }
     pub fn asks(&self) -> bool {
-        self.ask.is_some()
+        self.ask.is_some() || self.correction.is_some()
     }
 }
 
@@ -258,6 +259,43 @@ impl Studio {
                 }
             } else if given_up {
                 self.setup.typed = None;
+            }
+        }
+        let button = window::plate(
+            ui,
+            at(137., 8., 21., 152.),
+            Key::new(
+                "Re-Clock Session",
+                "Correct steady drift against picture or another reference",
+            ),
+            "Re-Clock Session…",
+        );
+        if button.clicked() && self.setup.ask.is_none() {
+            self.setup.correction = Some(0);
+        }
+        if let Some(ppm) = &mut self.setup.correction {
+            let mut done = false;
+            let modal=egui::Modal::new(egui::Id::new("reclock session")).show(ui.ctx(),|ui|{
+                ui.set_width(430.);
+                ui.heading("Re-Clock Session");
+                ui.label("Correct steady drift from sample zero. Picture, timecode and source files stay fixed. Positive values lengthen playback.");
+                ui.horizontal(|ui|{
+                    ui.label("Duration correction");
+                    ui.add(egui::DragValue::new(ppm).range(-2000..=2000).suffix(" ppm"));
+                });
+                let change=(end as f64/f64::from(doc.sample_rate))*f64::from(*ppm)/1000.;
+                ui.label(format!("At {end} samples the shift is {change:+.3} ms."));
+                ui.label("Audio uses real-time Varispeed, so pitch follows speed. Automation, memory locations and active MIDI tempos follow the correction. MIDI tempos round to whole microseconds per beat.");
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(*ppm!=0,egui::Button::new("Re-Clock")).clicked(){
+                        act=Some(Command::Reclock(*ppm));
+                        done=true;
+                    }
+                    done|=ui.button("Cancel").clicked();
+                });
+            });
+            if done || modal.should_close() {
+                self.setup.correction = None;
             }
         }
         if let Some((_, to)) = self.setup.ask {
@@ -528,6 +566,19 @@ mod tests {
         assert!(studio.doc.as_ref().unwrap().split_stereo);
         Ok(())
     }
+    #[test]
+    fn session_clock_correction_undo_restores_the_original_recording() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        let before = studio.doc.clone().unwrap();
+        studio.run(Action::Command(Command::Reclock(-1000)))?;
+        let next = studio.doc.as_ref().unwrap();
+        assert_eq!(next.tracks[0].clips[0].frames, 9590);
+        assert_eq!(next.sample_rate, before.sample_rate);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.doc.as_ref(), Some(&before));
+        Ok(())
+    }
+
     #[test]
     fn a_question_does_not_outlive_its_session() -> Result<()> {
         let (mut studio, dir) = studio()?;
