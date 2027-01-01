@@ -122,6 +122,10 @@ impl Capture {
 }
 #[derive(Default)]
 pub(super) struct Hosts {
+    /// Leads to equipment outside.
+    socket: equipment::Socket,
+    /// What was last known of that.
+    wired: u64,
     /// Those of the open session.
     plugs: Option<Plugs>,
     capture: Capture,
@@ -234,9 +238,18 @@ impl Hosts {
         self.search = Some(Search { worker, seen, stop });
         Ok(())
     }
+    fn sources(&self, plugs: Option<&Plugs>) -> equipment::Sources {
+        equipment::Sources {
+            plugs: plugs.cloned(),
+            socket: self.socket.clone(),
+        }
+    }
+    pub fn socket(&self) -> equipment::Socket {
+        self.socket.clone()
+    }
     /// Players that are prepared with this pool find these plug-ins.
-    pub fn equip(plugs: Option<&Plugs>, pool: &mut MediaPool) {
-        pool.hosts = plugs.cloned().map(|p| Arc::new(p) as _);
+    pub fn equip(&self, plugs: Option<&Plugs>, pool: &mut MediaPool) {
+        pool.hosts = Some(Arc::new(self.sources(plugs)));
     }
     /// The plug-ins for the session that is taken up. Another one gets its own, which
     /// `install` puts in place once nothing can fail any more.
@@ -253,7 +266,7 @@ impl Hosts {
     }
     /// What players were made with. Another one means that they are to be made anew.
     pub fn stamp(&self) -> u64 {
-        self.plugs.as_ref().map_or(0, Plugs::stamp)
+        self.sources(self.plugs.as_ref()).stamp()
     }
     /// For this copy of the open session, or for a part of it.
     pub fn capture(&self, doc: &Session) -> Capture {
@@ -426,8 +439,10 @@ fn fresh(found: &scan::Found, file: &Path) -> Insert {
 }
 /// The found effects by their makers, and the scan. Returns what was chosen.
 pub(super) fn menu(ui: &mut egui::Ui) -> Option<Insert> {
-    let offer = ui.data(|d| d.get_temp::<Arc<Offer>>(offer_id()))?;
-    let mut chosen = None;
+    let mut chosen = equipment::menu(ui);
+    let Some(offer) = ui.data(|d| d.get_temp::<Arc<Offer>>(offer_id())) else {
+        return chosen;
+    };
     let mut makers = std::collections::BTreeMap::<&str, Vec<(&scan::Found, &Path)>>::new();
     for (found, file) in offer.list.found().filter(|f| !f.0.instrument) {
         let maker = match found.vendor.trim() {
@@ -621,8 +636,9 @@ impl Studio {
             self.hosts.notes.push((note, Instant::now()));
         }
         self.hosts.notes.retain(|n| n.1.elapsed() < TELLS);
+        self.offer_hardware(ctx);
         let Some(plugs) = self.hosts.plugs.clone() else {
-            return;
+            return self.follow_sources(ctx, false);
         };
         let waits = self.rendering() || self.collection.is_some() || self.suites.busy();
         let Some(doc) = &mut self.doc else { return };
@@ -637,7 +653,9 @@ impl Studio {
         let takes = self.tape.live.is_some() || self.recording.is_some();
         if takes && let Some(play) = &self.playback {
             // A take keeps to what it was prepared with.
-            let missing = plugs.missing(doc, play.stamp).into_iter();
+            let missing = plugs
+                .missing(doc, play.stamp & equipment::LOWER)
+                .into_iter();
             let why = "The plug-in was not open when the take began, and is not heard in it";
             told.now
                 .extend(missing.map(|label| format!("{label}: {why}")));
@@ -649,9 +667,18 @@ impl Studio {
         if !busy && plugs.note(doc) {
             self.recovery.changed_by_itself();
         }
-        let foreign = |t: &brotools_engine::Track| t.inserts.iter().any(|i| i.foreign.is_some());
-        let any = doc.tracks.iter().any(foreign);
-        if told.anew {
+        self.follow_sources(ctx, told.anew);
+    }
+    /// Makes anew what plays with plug-ins or equipment that is another by now.
+    fn follow_sources(&mut self, ctx: &egui::Context, anew: bool) {
+        let takes = self.tape.live.is_some() || self.recording.is_some();
+        let waits = self.rendering() || self.collection.is_some() || self.suites.busy();
+        let Some(doc) = &self.doc else { return };
+        let outside = |i: &Insert| i.foreign.is_some() || i.hardware.is_some();
+        let mut all = doc.tracks.iter().flat_map(|t| &t.inserts);
+        let any = all.any(outside);
+        let wired = self.hosts.stamp() & !equipment::LOWER;
+        if anew || std::mem::replace(&mut self.hosts.wired, wired) != wired {
             self.ears.stale();
             ctx.request_repaint();
         }
