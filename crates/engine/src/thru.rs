@@ -131,7 +131,10 @@ impl Hand {
                     while let Some(i) = self.keys.iter().position(|k| own(k) && !k.up) {
                         self.raise(i, RELEASE, &mut to);
                     }
-                    if key == 120 && self.keys.iter().any(own) {
+                    if key == 120 && !self.keys.iter().any(|k| k.channel == channel && !own(k)) {
+                        self.keys.retain(|k| !own(k));
+                        to(true, Act::Control(channel, 120, value));
+                    } else if key == 120 && self.keys.iter().any(own) {
                         // What the pedal holds only ends with that.
                         self.end_if(|k| k.channel == channel && k.up, &mut to);
                         let last = self.pedals.iter().rfind(|p| p.1 == channel);
