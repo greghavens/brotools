@@ -455,6 +455,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     let none = Rect::NOTHING;
     let places = match low {
         true => [none, none, button(0.), button(1.)],
+        false if kind == Kind::Vca => [none, button(1.), button(2.), button(3.)],
         false if !sounds || track.props.folder.is_some() => [none, none, button(2.), button(3.)],
         false => [0., 1., 2., 3.].map(button),
     };
@@ -885,7 +886,7 @@ pub(super) fn switches(
     let label = |ui: &egui::Ui, at: Rect, ink: C, name: &str| {
         text(ui, at.center(), Align2::CENTER_CENTER, 11., ink, name);
     };
-    if record.is_positive() {
+    if record.is_positive() || input.is_positive() {
         ask = arm::buttons(ui, [record, input], track, lamp).map(Ask::Arm);
     }
     let yellow = C::from_rgb(232, 196, 60);
