@@ -5,6 +5,8 @@ use skin::*;
 
 #[cfg(target_os = "linux")]
 mod clock;
+#[cfg(target_os = "linux")]
+mod levels;
 
 const SIZE: egui::Vec2 = vec2(620., 300.);
 
@@ -14,6 +16,8 @@ pub(super) struct Hardware {
     chosen: Option<String>,
     #[cfg(target_os = "linux")]
     clock: clock::Panel,
+    #[cfg(target_os = "linux")]
+    levels: levels::Panel,
 }
 fn khz(rate: u32) -> String {
     format!("{}", f64::from(rate) / 1000.)
@@ -28,6 +32,10 @@ impl Studio {
     }
     /// It may open devices, which no recording should notice.
     fn look_for_hardware(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.hardware.levels.busy() {
+            return;
+        }
         if self.tape.live.is_none() && self.recording.is_none() {
             self.io.scan();
         }
@@ -57,6 +65,10 @@ impl Studio {
                 ui.vertical(|ui| {
                     ui.set_width(230.);
                     ui.strong("Peripherals");
+                    #[cfg(target_os = "linux")]
+                    if self.hardware.levels.busy() {
+                        ui.disable();
+                    }
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for d in &self.io.endpoints {
                             let on = self.hardware.chosen.as_ref() == Some(&d.id);
@@ -77,6 +89,8 @@ impl Studio {
             ui.horizontal(|ui| {
                 let still = self.tape.live.is_none() && self.recording.is_none();
                 let ready = still && self.io.pending.is_none();
+                #[cfg(target_os = "linux")]
+                let ready = ready && !self.hardware.levels.busy();
                 if ui
                     .add_enabled(ready, egui::Button::new("Refresh"))
                     .clicked()
@@ -166,6 +180,8 @@ impl Studio {
         });
         #[cfg(target_os = "linux")]
         self.hardware.clock.show(ui, &clock_id, idle);
+        #[cfg(target_os = "linux")]
+        self.hardware.levels.show(ui, &clock_id, idle);
         ui.label("Choose the devices to play and record with in Setup > Playback Engine.");
     }
 }

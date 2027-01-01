@@ -16,7 +16,7 @@ pub struct Clock {
     selected: u32,
 }
 
-fn card(endpoint: &str) -> Option<&str> {
+pub(super) fn card(endpoint: &str) -> Option<&str> {
     let id = endpoint
         .strip_prefix("alsa:hw:")
         .or_else(|| endpoint.strip_prefix("alsa:plughw:"))?;
