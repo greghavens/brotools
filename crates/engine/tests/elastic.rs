@@ -1,6 +1,7 @@
 //! Elastic Audio through the public session API.
 use brotools_engine::{
-    Elastic, MediaPool, NewFile, Reserved, Result, Session, WarpEdit, Watch, open_audio,
+    Elastic, Lines, MediaPool, NewFile, Quantize, Reserved, Result, Session, Shape, WarpEdit,
+    Watch, open_audio,
 };
 use std::path::Path;
 
@@ -153,5 +154,136 @@ fn a_moved_warp_marker_stretches_both_sides_and_nothing_else() -> Result<()> {
     let far = warp(&mut doc, &[WarpEdit::Stretch(false, 1_000)]);
     assert!(far.unwrap_err().to_string().contains("further"));
     assert_eq!(std::fs::read(&file)?, bytes);
+    Ok(())
+}
+/// What is stretched while it plays has every sample of the file that is written
+/// otherwise, in a bounce, from any place while it streams, and after an edit. Sounds
+/// that are quantized are heard on the grid.
+#[test]
+fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (path, file) = (dir.path().join("Song.brotools"), dir.path().join("Kit.wav"));
+    recording(&file, &[(10_000, 0.5), (26_000, 0.9), (60_000, 0.7)])?;
+    let mut start = Session::stems(&path, std::slice::from_ref(&file))?;
+    start.bind_media(&path)?;
+    let mut pool = MediaPool::default();
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let own = (0, 0);
+    let files = || Ok::<_, std::io::Error>(std::fs::read_dir(dir.path())?.count());
+    let heard = |doc: &Session, pool: &mut MediaPool, from: usize, live: bool| {
+        let mut player = doc.audition(&path, pool)?;
+        player.seek(from as u64);
+        if live {
+            player.stream()?;
+        }
+        player.play();
+        let mut out = vec![[0f32; 2]; if live { 8_192 } else { 130_000 - from }];
+        out.chunks_mut(512).for_each(|block| player.render(block));
+        assert_eq!(player.take_gaps(), 0);
+        Ok::<_, Box<dyn std::error::Error>>(out)
+    };
+    for (how, _) in Elastic::ALL {
+        let mut written = start.clone();
+        written.set_elastic(&[0].into(), Some(how))?;
+        let mut live = written.clone();
+        live.stretch_live(&[0].into(), true)?;
+        let mut edits = vec![
+            WarpEdit::Move(26_000, 36_000),
+            WarpEdit::Stretch(false, 120_000),
+        ];
+        if how != Elastic::Varispeed {
+            edits.extend([WarpEdit::Tune(300, 110_000), WarpEdit::Tune(-500, 110_000)]);
+        }
+        for edit in edits {
+            let edit = [(own, edit)];
+            written.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
+            let before = files()?;
+            live.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
+            assert_eq!(files()?, before);
+            let (a, b) = (&written.tracks[0].clips[0], &live.tracks[0].clips[0]);
+            assert_eq!((a.start, a.offset, a.frames), (b.start, b.offset, b.frames));
+            assert_eq!(b.media, start.tracks[0].clips[0].media);
+            let all = heard(&written, &mut pool, 0, false)?;
+            assert!(
+                heard(&live, &mut pool, 0, false)? == all,
+                "{how:?} {edit:?}"
+            );
+            assert!(heard(&live, &mut pool, 50_001, true)? == all[50_001..58_193]);
+        }
+        // It opens as it was, and becomes a file when that is asked for.
+        let saved = dir.path().join(format!("Live {how:?}.brotools"));
+        live.save_new(&saved)?;
+        assert_eq!(Session::load(&saved)?, live);
+        assert!(live.set_elastic(&[0].into(), None).is_err());
+        live.stretch_live(&[0].into(), false)?;
+        let again = [(own, WarpEdit::How(how))];
+        let made = live.warp_clips(&path, &mut pool, &again, &reserved, &watch)?;
+        assert!(made.len() == 1 && live.tracks[0].clips[0].media != Path::new("Kit.wav"));
+    }
+    // A file that was rendered before stays in the list, and only from there it can go.
+    let mut doc = start.clone();
+    doc.set_elastic(&[0].into(), Some(Elastic::Rhythmic))?;
+    let mut old = vec![];
+    for (from, to) in [(26_000, 36_000), (36_000, 40_000)] {
+        let before = doc.clone();
+        let edit = [(own, WarpEdit::Move(from, to))];
+        doc.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
+        doc.keep_listed(&before);
+        old.push(doc.tracks[0].clips[0].media.clone());
+    }
+    let (rows, spare) = doc.spare_renders(&doc.clip_list().into_keys().collect());
+    assert!(rows.len() == 1 && spare.keys().eq(&old[..1]));
+    assert!(dir.path().join(&old[0]).exists());
+    // The clicks go to the quarters, 24,000 frames apart, and are found there again.
+    let file = dir.path().join("Late.wav");
+    recording(&file, &[(22_000, 0.5), (50_000, 0.9), (75_000, 0.7)])?;
+    let mut doc = Session::stems(&path, &[file])?;
+    doc.bind_media(&path)?;
+    doc.set_elastic(&[0].into(), Some(Elastic::Rhythmic))?;
+    doc.stretch_live(&[0].into(), true)?;
+    let to = Quantize {
+        starts: false,
+        ends: false,
+        keep: false,
+        lines: Lines {
+            note: 4,
+            kind: Shape::Straight,
+            tuplet: None,
+            offset: 0,
+            swing: 0,
+        },
+        include: None,
+        exclude: None,
+        strength: 100,
+        random: 0,
+    };
+    doc.audition(&path, &mut pool)?;
+    let clip = &doc.tracks[0].clips[0];
+    let sounds = pool.sounds(&path, 48_000, clip)?;
+    let found = sounds.iter().map(|s| s.source().transients(48_000));
+    let found = vec![found.collect::<Result<Vec<_>>>()?];
+    let places = |doc: &Session| {
+        let all = doc.tracks[0].transients(&found).into_iter();
+        // Without the one that the tone itself begins with.
+        let mut all = all
+            .map(|t| t.at)
+            .filter(|at| *at > 1_000)
+            .collect::<Vec<_>>();
+        all.dedup();
+        all
+    };
+    assert_eq!(places(&doc).len(), 3);
+    let all = [(0, found.clone())].into();
+    let area = (&[own].into(), &(0..96_000));
+    let (moves, stay) = doc.quantize_events(area, &all, &to, 1)?;
+    assert_eq!((moves[&own].len(), stay), (3, 0));
+    doc.move_warps(&path, &mut pool, &moves, &reserved, &watch)?;
+    assert_eq!(places(&doc), [24_000, 48_000, 72_000]);
+    let all = heard(&doc, &mut pool, 0, false)?;
+    for (line, level) in [(24_000, 0.5), (48_000, 0.9), (72_000, 0.7)] {
+        let loud = all[line - 20..line + 60].iter().map(|f| f[0]);
+        assert!((loud.fold(0., f32::max) - level).abs() < 0.1);
+        assert!(all[line - 400..line - 20].iter().all(|f| f[0].abs() < 0.1));
+    }
     Ok(())
 }
