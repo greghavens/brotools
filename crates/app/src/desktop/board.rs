@@ -872,6 +872,7 @@ impl Studio {
         let Some(mut dialog) = self.board.dialog.take() else {
             return;
         };
+        let mut save = None;
         let mut done = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut ok = ctx.input(|i| i.key_pressed(Key::Enter));
         // The other of two answers.
@@ -963,7 +964,15 @@ impl Studio {
             }
             Dialog::Group(draft) => draft.show(ui, doc, &mut ok, &mut done),
             Dialog::Name(naming) => naming.show(ui, doc, &mut ok, &mut done),
-            Dialog::Batch(how) => names::batch(ui, how, None, &mut ok, &mut done),
+            Dialog::Batch(how) => names::batch(
+                ui,
+                how,
+                None,
+                &self.preferences.rename,
+                &mut save,
+                &mut ok,
+                &mut done,
+            ),
             Dialog::Playlist(naming) => naming.show(ui, &mut ok, &mut done),
             Dialog::Unused(unused) => unused.show(ui, &mut ok, &mut done),
             Dialog::Either(e) => {
@@ -984,6 +993,9 @@ impl Studio {
                 });
             }
         });
+        if let Some((i, rule)) = save {
+            self.keep_rename(i, rule);
+        }
         if done {
             self.choose_again();
             return;
