@@ -1,6 +1,7 @@
 //! What the Edit and Clip menus hold, and the shortcuts of their commands.
 use super::*;
 use brotools_engine::{Moves, Snap};
+use clip_effects::Edit as Effect;
 use edits::{Command, Cut, Select};
 use egui::{Key, Modifiers};
 use gain_commands::Gain;
@@ -416,7 +417,13 @@ impl Studio {
             later(ui, &["Plugin Automation"]);
             let cut = Do::Ask(|s| s.copy_gain(true));
             p.item(ui, any, "Cut Clip Gain", "", cut);
-            later(ui, &["Cut Clip Effects"]);
+            p.item(
+                ui,
+                any,
+                "Cut Clip Effects",
+                "",
+                Do::Ask(|s| s.copy_effects(true)),
+            );
         });
         ui.menu_button("Copy Special", |ui| {
             for (name, what) in kinds {
@@ -425,9 +432,22 @@ impl Studio {
             later(ui, &["Plugin Automation"]);
             let copy = Do::Ask(|s| s.copy_gain(false));
             p.item(ui, any, "Copy Clip Gain", "", copy);
-            later(ui, &["Copy Clip Effects"]);
+            p.item(
+                ui,
+                any,
+                "Copy Clip Effects",
+                "",
+                Do::Ask(|s| s.copy_effects(false)),
+            );
         });
         ui.menu_button("Paste Special", |ui| {
+            p.item(
+                ui,
+                any && self.effects.copied.is_some(),
+                "Paste Clip Effects",
+                "",
+                Effect::Paste.command(),
+            );
             let notes = self.clipboard.as_ref().is_some_and(|c| c.has_notes());
             let merge = Command::Special(Special::Merge);
             p.item(ui, open && notes, "Merge MIDI", "", merge);
@@ -456,7 +476,7 @@ impl Studio {
             }
             later(ui, &["Plugin Automation"]);
             p.item(ui, any, "Clear Clip Gain", "", Command::ClearGain);
-            later(ui, &["Clear Clip Effects"]);
+            p.item(ui, any, "Clear Clip Effects", "", Effect::Clear.command());
         });
         ui.separator();
         p.item(ui, open, "Select All", "Ctrl+A", Do::Ask(Self::select_all));
@@ -659,6 +679,38 @@ impl Studio {
             "",
             Do::Ask(Self::ask_elastic),
         );
+        ui.menu_button("Clip Effects", |ui| {
+            p.item(
+                ui,
+                any,
+                "Edit Clip Effects…",
+                "",
+                Do::Ask(Self::ask_effects),
+            );
+            p.item(
+                ui,
+                any,
+                "Bypass/Unbypass Clip Effects",
+                "",
+                Effect::Bypass.command(),
+            );
+            p.item(
+                ui,
+                any,
+                "Copy Clip Effects",
+                "",
+                Do::Ask(|s| s.copy_effects(false)),
+            );
+            p.item(
+                ui,
+                any && self.effects.copied.is_some(),
+                "Paste Clip Effects",
+                "",
+                Effect::Paste.command(),
+            );
+            p.item(ui, any, "Clear Clip Effects", "", Effect::Clear.command());
+            p.item(ui, any, "Render Clip Effects", "", Effect::Render.command());
+        });
         ui.menu_button("Clip Gain", |ui| {
             p.item(ui, any, "Clear Clip Gain", "", Command::ClearGain);
             let copy = Do::Ask(|s| s.copy_gain(false));

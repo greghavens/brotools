@@ -482,6 +482,77 @@ fn names_follow_clips() -> Result<()> {
     Ok(())
 }
 #[test]
+fn clip_effects_follow_the_source_before_gain() -> Result<()> {
+    use brotools_engine::ClipEffects;
+    let mut b = bench(48_000, &[])?;
+    b.pool.limit = Some(0);
+    let one = Clips::from([(2, 0)]);
+    let gain = 0.25;
+    b.doc.tracks[2].clips[0].gain = gain;
+    let dry = b.render(&[2])?;
+    let mut fx = ClipEffects::default();
+    fx.controls.insert("trim".into(), 6.);
+    b.doc.set_clip_effects(&one, Some(&fx))?;
+    let louder = b.render(&[2])?;
+    assert!((louder[3000][0] / dry[3000][0] - 10f32.powf(6. / 20.)).abs() < 0.0001);
+    fx.controls.insert("comp_on".into(), 1.);
+    fx.controls.insert("comp_threshold".into(), -50.);
+    b.doc.set_clip_effects(&one, Some(&fx))?;
+    let wet = b.render(&[2])?;
+    assert!(wet[3000][0] < louder[3000][0]);
+    b.doc.bypass_clip_effects(&one)?;
+    assert_eq!(b.render(&[2])?, dry);
+    b.doc.bypass_clip_effects(&one)?;
+    b.doc.separate_clips(&one, 1600)?;
+    assert_eq!(b.render(&[2])?, wet);
+    b.doc.trim_clips(&BTreeSet::from([2]), Trim::StartTo(120))?;
+    assert_eq!(&b.render(&[2])?[120..], &wet[120..]);
+    b.doc.save_new(&b.path)?;
+    b.doc = Session::load(&b.path)?;
+    let mut player = b.doc.audition(&b.path, &mut b.pool)?;
+    player.seek(1525);
+    player.play();
+    let mut heard = [[0.; 2]; 200];
+    player.render(&mut heard);
+    assert_eq!(&heard[..], &wet[1525..1725]);
+    let bounced = b.dir.path().join("Effects.wav");
+    b.doc
+        .audition(&b.path, &mut b.pool)?
+        .bounce_range(&bounced, 1525..1725)?;
+    let mut wave = hound::WavReader::open(bounced)?;
+    assert!(
+        wave.samples::<f32>()
+            .map(|s| s.unwrap())
+            .eq(heard.into_iter().flatten())
+    );
+    let both = Clips::from([(2, 0), (2, 1)]);
+    b.doc.tracks[2].clips[1].props.lock.edit = true;
+    assert!(b.doc.set_clip_effects(&both, None).is_err());
+    b.doc.tracks[2].clips[1].props.lock.edit = false;
+    assert!(
+        b.doc
+            .render_clip_gain(&b.path, &mut b.pool, &both, &Default::default())
+            .is_err()
+    );
+    assert_eq!(
+        b.doc
+            .render_clip_effects(&b.path, &mut b.pool, &both, &Default::default())?
+            .len(),
+        2
+    );
+    assert!(
+        b.doc.tracks[2]
+            .clips
+            .iter()
+            .all(|c| c.props.effects.is_none() && c.gain == gain)
+    );
+    assert_eq!(&b.render(&[2])?[120..], &wet[120..]);
+    fx.controls.insert("unknown".into(), 1.);
+    assert!(b.doc.set_clip_effects(&one, Some(&fx)).is_err());
+    Ok(())
+}
+
+#[test]
 fn clip_gain_and_its_line_are_exact() -> Result<()> {
     let mut b = bench(48_000, &[(100, 50, 200)])?;
     let one = at(&[0]);

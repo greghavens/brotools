@@ -660,7 +660,7 @@ const DATA: [(Option<TrackData>, &str); 28] = [
     (Some(TrackData::Alternates), "Alternate Playlists"),
     (Some(TrackData::Media), "Clips and Media"),
     (Some(TrackData::ClipGain), "Clip Gain"),
-    (None, "Clip Effects"),
+    (Some(TrackData::ClipEffects), "Clip Effects"),
     (
         Some(TrackData::Volume),
         "Main Volume Automation and Setting",

@@ -63,6 +63,20 @@ pub use tempo::{Now, Spot};
 
 pub const MAX_INSERTS: usize = 10;
 
+pub(super) fn clip_strip(rate: u32, settings: &super::ClipEffects) -> impl FnMut(&mut [Frame]) {
+    let mut processor = dynamics::Strip::new(f64::from(rate));
+    let values = super::ClipEffects::parameters()
+        .iter()
+        .map(|p| settings.value(p))
+        .collect::<Vec<_>>();
+    processor.set(&values);
+    move |frames| {
+        for block in frames.chunks_mut(TILE) {
+            processor.run(block, None);
+        }
+    }
+}
+
 /// The plug-in a foreign session asked for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

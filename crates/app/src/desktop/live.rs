@@ -1211,6 +1211,7 @@ impl Studio {
         self.routes.is_some()
             || self.locations.is_some()
             || self.tempo.is_some()
+            || self.effects.open
             || self.gain_editor.is_some()
             || self.suites.busy()
             || self.synth.is_some()
@@ -1270,6 +1271,7 @@ impl Studio {
         if self.tape.live.is_some() && self.drafting() {
             // Its copy would lack the take, and undo it when applied.
             (self.routes, self.locations, self.tempo) = (None, None, None);
+            self.effects.open = false;
             self.gain_editor = None;
             (self.synth, self.inspector) = (None, None);
             self.editing.dialog = None;
