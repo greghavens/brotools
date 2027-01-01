@@ -94,6 +94,28 @@ impl Live {
 fn peak(out: &[Frame]) -> f32 {
     out.iter().flatten().fold(0., |m, x| x.abs().max(m))
 }
+#[test]
+fn live_drum_patterns_repeat_until_their_own_key_is_released() -> Result<()> {
+    let mut drums = Insert::new("drums");
+    let steps = drums.sequence.get_or_insert_with(Default::default);
+    steps.on = true;
+    steps.swing = 100;
+    steps.set(1, 0, 1, 120);
+    let mut live = Live::new(&session(vec![drums], &[]))?;
+    live.play([0x90, 61, 90]);
+    live.play([0x90, 60, 90]);
+    live.play([0x80, 60, 0]);
+    assert_eq!(peak(&live.blocks(16)), 0.);
+    assert!(peak(&live.blocks(1)) > 0.001);
+    live.blocks(191);
+    assert!(peak(&live.blocks(1)) > 0.001);
+    live.play([0x80, 61, 0]);
+    live.blocks(191);
+    assert!(peak(&live.blocks(1)) < 0.0001);
+    live.play([0x90, 36, 100]);
+    assert!(peak(&live.blocks(1)) > 0.001);
+    Ok(())
+}
 fn timeline(doc: &Session, blocks: usize) -> Result<Vec<Frame>> {
     let dir = tempfile::tempdir()?;
     let mut player = doc.prepare(&dir.path().join("mix.json"))?;
