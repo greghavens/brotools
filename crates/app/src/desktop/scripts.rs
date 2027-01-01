@@ -27,6 +27,7 @@ enum Wait {
     Save,
     Bounce,
     Take,
+    Import,
 }
 /// How a command ends.
 enum Made {
@@ -135,6 +136,10 @@ impl Studio {
             }
         };
         self.answer_waiting(Wait::Bounce, done);
+    }
+    pub(super) fn end_script_import(&mut self, done: Result<()>) {
+        let done = done.and_then(|()| self.script_tracks());
+        self.answer_waiting(Wait::Import, done);
     }
     /// A take is over. Nobody waits for one that ended by itself.
     pub(super) fn end_script_take(&mut self, said: std::result::Result<String, String>) {
@@ -290,6 +295,9 @@ impl Studio {
                 let path = |v: &Value| file(v.as_str().ok_or("a file has to be a text")?);
                 let files = files.iter().map(path).collect::<Result<Vec<_>>>()?;
                 self.run(Action::Import(files, false))?;
+                if self.rates.works() {
+                    return Ok(Made::Later(Wait::Import));
+                }
                 self.script_tracks()?
             }
             "save" => {

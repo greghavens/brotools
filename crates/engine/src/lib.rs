@@ -10,12 +10,16 @@ pub use assets::{file_sha256, publish_folder, sha256};
 mod automation;
 mod backups;
 pub use automation::{Curves, Delays, GainPoint, MutePoint, PanPoint, Points};
+mod carry;
 mod clip_gain;
 pub use clip_gain::{Bypassed, CopiedGain};
 mod clips;
+pub use carry::Carry;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
 pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
+mod masters;
+pub use masters::{MasterFader, MasterPath, MasterWay};
 mod mixdown;
 pub use mixdown::{MOST_SOURCES, MixSource, Mixdown};
 mod consolidate;
@@ -83,7 +87,9 @@ pub mod plugins;
 mod ranges;
 pub use pan::{Pan, PanDepth};
 mod render;
+mod resample;
 pub use render::{Cancelled, Depth, NewFile, Noted, Watch, base as file_base, discard};
+pub use resample::{Converted, Quality, Resampler, convert_file, frames_at};
 mod routing;
 pub use routing::{Routing, Send};
 mod restore;
@@ -747,7 +753,7 @@ impl Session {
                 return Err("invalid mixer settings".into());
             }
             if t.routing.wide.is_some() {
-                if !t.routing.auxiliary {
+                if !t.routing.auxiliary && !t.is_master() {
                     return Err(format!("{} cannot be a surround bus", t.name).into());
                 }
                 plugins::check_wide(&t.inserts, &t.name)?;

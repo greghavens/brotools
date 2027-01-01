@@ -454,6 +454,7 @@ pub fn export(
             }
             Kind::Folder => "as it is a folder",
             Kind::Vca => "as it is a VCA Master",
+            Kind::Master => "as it is a Master Fader",
         };
         missing.push(Notice::of(n - 1, &t.name, What::Whole(what)));
         false

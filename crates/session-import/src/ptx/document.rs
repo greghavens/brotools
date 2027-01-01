@@ -2,7 +2,7 @@
 use super::{
     container::{Block, Container, Cursor},
     gain, looks,
-    mixer::{Mixer, TAG},
+    mixer::{BYPASS, Mixer, TAG},
 };
 use brotools_engine::Result;
 use serde::Serialize;
@@ -120,6 +120,9 @@ pub(crate) struct Unread {
     pub comments: bool,
     pub folders: bool,
     pub colors: bool,
+    pub groups: bool,
+    /// The bypass of plug-ins, where it moves.
+    pub bypasses: bool,
 }
 /// The moves of a chunk of notes in time, and what is left out: other controllers by their
 /// numbers, and None for anything else.
@@ -231,6 +234,14 @@ impl Document {
             }
             if unread.folders {
                 mixer.folders.clear();
+            }
+            if unread.groups {
+                (mixer.groups, mixer.ungrouped) = (None, None);
+            }
+            if unread.bypasses {
+                let slots = mixer.strips.iter_mut().flat_map(|s| &mut s.inserts);
+                let lanes = slots.filter_map(|s| s.controls.get_mut(BYPASS));
+                lanes.for_each(|l| l.points.truncate(1));
             }
         }
         if unread.colors {

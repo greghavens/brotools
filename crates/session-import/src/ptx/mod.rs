@@ -8,6 +8,7 @@ mod document;
 pub(crate) mod export;
 mod fresh;
 mod gain;
+mod grouped;
 mod index;
 mod lanes;
 mod levels;
@@ -224,6 +225,16 @@ fn describe_mixer(v: &Value) -> Option<String> {
         format!("Mixer settings were not applied: {reason}")
     } else if let Some(names) = list("folders_unread") {
         format!("Folders and what is in them, which cannot be told apart: {names}")
+    } else if let Some(names) = list("folders_partly_read") {
+        format!("Whether these folders are muted, soloed or inactive is not known: {names}")
+    } else if let Some(names) = list("groups_unread") {
+        let all = if names.is_empty() { "all" } else { &names };
+        format!("Groups, which cannot be read and stay in the file: {all}")
+    } else if let Some(names) = list("groups_partly_read") {
+        format!(
+            "These groups are switched off. Whether they were on, whether they are for editing \
+             or mixing, and what they link is not known: {names}"
+        )
     } else if let Some(why) = v["comments_unread"].as_str() {
         format!("{track}: comments, which {why} and stay in the file")
     } else if let Some(names) = list("alternate_playlists") {
@@ -272,7 +283,7 @@ fn spend(budget: &mut usize, amount: usize) -> Result<()> {
     Ok(())
 }
 
-const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. What holds clip gain is inferred from the document corpus, and its lines are taken as straight in decibels. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume, mute, pan and send automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the knob scales of older delays, reverbs and hardware models are estimates. Plug-in automation, solo, groups and VCA masters, surround positions, controllers but the sustain pedal and the modulation wheel, MIDI channels, meter, colors and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
+const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. What holds clip gain is inferred from the document corpus, and its lines are taken as straight in decibels. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume, mute, pan and send automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the knob scales of older delays, reverbs and hardware models are estimates. Plug-in automation but that of the bypass, solo, what groups are for and link, VCA masters, surround positions, controllers but the sustain pedal and the modulation wheel, MIDI channels, meter, colors and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
 
 pub(super) fn is_document(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -1294,7 +1305,9 @@ fn write_edits(
             }
             (lost, undone)
         };
-        let held = save::fall_back(now, last, &lost, &before.homes);
+        let mut held = save::fall_back(now, last, &lost, &before.homes);
+        let table = refused.contains(&save::GROUPS.into());
+        grouped::fall_back(&mut held, last, &parted, table);
         let gone = save::only_saved(now, last, &before.session);
         let (mut wish, after) = (Order::of(last), Order::after(now, last));
         // An order that cannot be written must not undo the one before it. With
@@ -1372,6 +1385,11 @@ fn write_edits(
                  to have the others saved"
                     .into(),
             );
+        }
+        if !grouped::stays(&parted, &held, last) {
+            let why = "The groups that were saved before cannot be written any more. Undo the \
+                       last change of a group";
+            return Err(why.into());
         }
     }
     if ours {
@@ -1678,6 +1696,28 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
     }
     let homes;
     (session.tracks, homes) = strips(doc, audio, score, &clock, &mut warnings, &mut budget)?;
+    // Without the mixer nobody knows who is in them.
+    if let (Ok(Some(mixer)), false) = (&doc.mixer, homes.is_empty()) {
+        let rows = mixer.groups.iter().flatten();
+        for row in rows {
+            session.grouping.groups.push(row.shown());
+            let inside = homes.iter().filter(|h| row.tracks.contains(&h.strip));
+            for home in inside {
+                let mut tracks = session.tracks.iter_mut();
+                if let Some(t) = tracks.find(|t| t.origin == Some(home.origin)) {
+                    t.props.groups.insert(row.number);
+                }
+            }
+        }
+        let names = session.grouping.groups.iter().map(|g| &g.name);
+        let names = names.collect::<Vec<_>>();
+        if !names.is_empty() {
+            warnings.push(json!({"groups_partly_read":names}));
+        }
+        if let Some(names) = &mixer.ungrouped {
+            warnings.push(json!({"groups_unread":names}));
+        }
+    }
     let steady = matches!(doc.tempos.as_slice(), [] | [Tempo { bpm: 120., .. }]);
     if doc.midi_playlists.is_empty() && !steady {
         // Keep the grid on the session tempo when there is no MIDI to carry it.

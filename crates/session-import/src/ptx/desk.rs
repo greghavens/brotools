@@ -2,13 +2,13 @@
 use super::{
     Clock, Position, Warnings,
     document::{Document, PluginRef},
-    mixer::{Feed, Id, Kind, Lane, Mixer, PathRef, Slot, Strip},
+    mixer::{BYPASS, Feed, Id, Kind, Lane, Mixer, PathRef, Slot, Strip},
     save::{Home, Homes, Origin, origin},
     settings, spend,
 };
 use brotools_engine::{
     Folder, GainPoint, MutePoint, Pan, PanPoint, Result, Send, Track,
-    plugins::{Identity, Insert, spec},
+    plugins::{self, Identity, Insert, Role, spec},
 };
 use serde_json::json;
 use std::{
@@ -184,13 +184,26 @@ fn mutes(
     warnings: &mut Warnings,
     budget: &mut usize,
 ) -> Result<(bool, Arc<[MutePoint]>)> {
-    let mut out = Vec::<MutePoint>::new();
     if !feed.mutes.moves() {
-        return Ok((feed.mute, out.into()));
+        return Ok((feed.mute, Arc::default()));
     }
-    spend(budget, feed.mutes.points.len())?;
+    let (mut out, backwards) = switches(&feed.mutes, clock, budget)?;
+    if backwards {
+        warnings.push(json!({"track":name,"mute_automation_runs_backwards":true}));
+    }
+    // All of the moves can lie ahead of the session.
+    // One that differs from the button stays, as live inputs follow the button.
+    if matches!(out[..], [one] if one.mute == feed.mute) {
+        out.clear();
+    }
+    Ok((feed.mute, out.into()))
+}
+/// A lane that is on or off, and whether its points run backwards.
+fn switches(lane: &Lane, clock: &Clock, budget: &mut usize) -> Result<(Vec<MutePoint>, bool)> {
+    let mut out = Vec::<MutePoint>::new();
+    spend(budget, lane.points.len())?;
     let (mut before, mut backwards) = (None, false);
-    for &(at, v) in &feed.mutes.points {
+    for &(at, v) in &lane.points {
         let (frame, mute) = (frame(at, clock)?, v != 0);
         // Places that differ can be the same frame, so they are compared as stored.
         backwards |= match (before.replace(at), at) {
@@ -207,11 +220,8 @@ fn mutes(
             out.push(MutePoint { frame, mute });
         }
     }
-    if backwards {
-        warnings.push(json!({"track":name,"mute_automation_runs_backwards":true}));
-    }
     // The first value counts ahead of the first point, also if that is a jump.
-    let first = feed.mutes.points[0].1 != 0;
+    let first = lane.points[0].1 != 0;
     if !backwards && out.first().is_some_and(|p| p.frame > 0 && p.mute != first) {
         let anchor = MutePoint {
             frame: 0,
@@ -219,12 +229,27 @@ fn mutes(
         };
         out.insert(0, anchor);
     }
-    // All of the moves can lie ahead of the session.
-    // One that differs from the button stays, as live inputs follow the button.
-    if matches!(out[..], [one] if one.mute == feed.mute) {
-        out.clear();
+    Ok((out, backwards))
+}
+/// The moves of the bypass of a plug-in, if one of ours stands in for it and they say
+/// nothing else than on and off.
+fn bypasses(
+    lane: &Lane,
+    to: &Insert,
+    clock: &Clock,
+    budget: &mut usize,
+) -> Result<Option<Arc<[GainPoint]>>> {
+    let known = spec(&to.plugin).is_some_and(|s| s.role != Role::Notes);
+    if !known || lane.odd || lane.points.iter().any(|p| !matches!(p.1, 0 | 1)) {
+        return Ok(None);
     }
-    Ok((feed.mute, out.into()))
+    let (all, backwards) = switches(lane, clock, budget)?;
+    let points = all.iter().map(|p| GainPoint {
+        frame: p.frame,
+        gain: f32::from(u8::from(p.mute)),
+        step: true,
+    });
+    Ok((!backwards).then(|| points.collect::<Vec<_>>().into()))
 }
 /// Position of a panner in the engine's range.
 fn spot(at: i32) -> f32 {
@@ -316,6 +341,10 @@ fn keyed(row: &PluginRef) -> bool {
 }
 
 struct Desk<'a> {
+    /// Bypasses that move: the strip, the slot there, and how.
+    turning: Vec<(usize, usize, &'a Lane)>,
+    /// How many controls of plug-ins move on each strip and are not applied.
+    moving: BTreeMap<usize, u64>,
     mixer: &'a Mixer,
     plugins: &'a [PluginRef],
     /// Bus name of each auxiliary with an input, in mixer order.
@@ -339,7 +368,7 @@ struct Desk<'a> {
     missing: BTreeMap<String, u64>,
     unread: BTreeMap<String, (u64, BTreeSet<String>)>,
 }
-impl Desk<'_> {
+impl<'a> Desk<'a> {
     fn channels(&self, id: &Id) -> &[u16] {
         self.mixer.paths.get(id).map_or(&[], |p| &p.channels)
     }
@@ -481,7 +510,11 @@ impl Desk<'_> {
         self.sink.clone().unwrap_or_default()
     }
 
-    fn rack(&mut self, strip: &Strip, warnings: &mut Warnings) -> Result<Vec<Insert>> {
+    fn rack(
+        &mut self,
+        (place, strip): (usize, &'a Strip),
+        warnings: &mut Warnings,
+    ) -> Result<Vec<Insert>> {
         let mut out = Vec::new();
         let (mut moving, mut inactive) = (0u64, 0u64);
         for slot in &strip.inserts {
@@ -491,18 +524,40 @@ impl Desk<'_> {
                 .ok_or("insert references an unknown plug-in")?;
             let mut insert = Insert::standing_in(identity(row));
             self.settings(slot, &row.name, &mut insert);
-            insert.bypass = !slot.active || slot.control("MasterBypassID").is_some_and(|v| v != 0);
+            insert.bypass = !slot.active || slot.control(BYPASS).is_some_and(|v| v != 0);
             inactive += u64::from(!slot.active);
             moving += slot.controls.values().filter(|l| l.moves()).count() as u64;
+            let lane = slot.controls.get(BYPASS);
+            if let Some(lane) = lane.filter(|l| slot.active && l.moves()) {
+                self.turning.push((place, out.len(), lane));
+            }
             out.push(insert);
         }
         if inactive > 0 {
             warnings.push(json!({"track":strip.name,"inactive_inserts":inactive}));
         }
         if moving > 0 {
-            warnings.push(json!({"track":strip.name,"plugin_automation":moving}));
+            self.moving.insert(place, moving);
         }
         Ok(out)
+    }
+    /// The moves of bypasses, once all else has its room. One that cannot be used costs
+    /// only itself.
+    fn turn(&mut self, homes: &Homes, tracks: &mut [Track], clock: &Clock, budget: &mut usize) {
+        for (place, n, lane) in std::mem::take(&mut self.turning) {
+            let home = homes.iter().find(|h| h.strip == place).map(|h| h.origin);
+            let own = [home, Some(origin(Origin::Rack, place))];
+            let mut tracks = tracks.iter_mut().filter(|t| own.contains(&t.origin));
+            let mut left = *budget;
+            if let Some(insert) = tracks.find_map(|t| t.inserts.get_mut(n))
+                && let Ok(Some(points)) = bypasses(lane, insert, clock, &mut left)
+                && let Some(moving) = self.moving.get_mut(&place)
+            {
+                insert.moves.insert(plugins::BYPASS.into(), points);
+                *moving -= 1;
+                *budget = left;
+            }
+        }
     }
     fn settings(&mut self, slot: &Slot, name: &str, insert: &mut Insert) {
         insert.original_state = Some(slot.state.iter().map(|b| format!("{b:02x}")).collect());
@@ -690,6 +745,8 @@ pub(super) fn build(
         outputs: BTreeSet::new(),
         missing: BTreeMap::new(),
         unread: BTreeMap::new(),
+        turning: vec![],
+        moving: BTreeMap::new(),
     };
     for strip in &mixer.strips {
         if let Some(why) = strip.look.unread {
@@ -698,6 +755,12 @@ pub(super) fn build(
     }
     if !mixer.unfolded.is_empty() {
         warnings.push(json!({"folders_unread":mixer.unfolded}));
+    }
+    // All that were seen have the same bytes, so none tells where this would be.
+    let basic = mixer.strips.iter().filter(|s| s.kind == Kind::Folder);
+    let basic = basic.map(|s| &s.name).collect::<Vec<_>>();
+    if !basic.is_empty() {
+        warnings.push(json!({"folders_partly_read":basic}));
     }
     // Buses need their names before anything can point at them.
     let mut sources = sources.iter();
@@ -762,7 +825,7 @@ pub(super) fn build(
         track.routing.auxiliary &= !basic;
         let inserts = match basic {
             true => vec![],
-            false => desk.rack(strip, warnings)?,
+            false => desk.rack((place, strip), warnings)?,
         };
         let pans = !basic && desk.fill(&mut track, strip, clock, warnings, budget)?;
         track.props.comments.clone_from(&strip.look.comments);
@@ -815,6 +878,11 @@ pub(super) fn build(
         let mut sink = Track::auxiliary(name);
         sink.mute = true;
         out.push(sink);
+    }
+    desk.turn(&homes, &mut out, clock, budget);
+    for (place, moving) in desk.moving.iter().filter(|m| *m.1 > 0) {
+        let name = &mixer.strips[*place].name;
+        warnings.push(json!({"track":name,"plugin_automation":moving}));
     }
     desk.report(warnings);
     Ok((out, homes))

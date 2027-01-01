@@ -97,11 +97,13 @@ pub struct SessionRow {
     names: Vec<String>,
     /// How many takes are heard at once.
     heard: usize,
+    /// The surround format of a Master Fader, which goes with that of its path.
+    wide: Option<Layout>,
 }
 impl SessionRow {
     /// Only such tracks can take each other's data.
     pub fn fits(&self, other: &Self) -> bool {
-        (self.kind, self.width) == (other.kind, other.width)
+        (self.kind, self.width, self.wide) == (other.kind, other.width, other.wide)
     }
     fn all(&self, lanes: bool) -> impl Iterator<Item = usize> {
         let more = self.lanes.iter().filter(move |_| lanes);
@@ -148,7 +150,9 @@ impl Session {
         for (i, track) in self.tracks.iter().enumerate() {
             let kind = track.kind();
             let Some(take) = track.take else {
+                let master = track.routing.master.as_ref();
                 let mono = track.pan.is_some_and(|p| p.right.is_none());
+                let mono = master.map_or(mono, |m| m.mono);
                 rows.push(SessionRow {
                     name: track.name.clone(),
                     kind,
@@ -157,6 +161,7 @@ impl Session {
                     lanes: vec![],
                     names: vec![track.name.clone()],
                     heard: 1,
+                    wide: track.routing.wide.filter(|_| master.is_some()),
                 });
                 continue;
             };
@@ -194,6 +199,7 @@ impl Session {
                 tracks,
                 lanes: lanes.into_values().flatten().collect(),
                 names,
+                wide: None,
             });
         }
         rows
@@ -221,6 +227,95 @@ impl Session {
         rows.flat_map(|(row, _)| row.all(lanes).collect::<Vec<_>>())
             .collect()
     }
+    /// This source with all of its places at another rate. Its recordings are still to be
+    /// converted. What a tempo had moved is taken as it is now. Also tells what has become
+    /// shorter than a frame, which is left out.
+    ///
+    /// Each time goes to the nearest frame, so what touched still does. What belongs to a
+    /// recording goes there by its time as well, and counts from where the recording begins
+    /// then. `frames_at` is never less than the last of these.
+    pub fn at_rate(&self, rate: u32, what: &SessionData) -> Result<(Self, Vec<String>)> {
+        let mut gone = vec![];
+        let mut doc = self.without_note_clips();
+        let (from, to) = (i128::from(self.sample_rate.max(1)), i128::from(rate));
+        let turn = |at: i128| (at * to + from / 2).div_euclid(from);
+        let go = |at: u64| Ok(u64::try_from(turn(at.into()))?);
+        doc.sample_rate = rate;
+        doc.video = None;
+        doc.minimum_frames = doc.minimum_frames.map(go).transpose()?;
+        for spot in &mut doc.locations {
+            spot.start = go(spot.start)?;
+            spot.end = spot.end.map(go).transpose()?;
+        }
+        doc.locations.retain(|spot| {
+            let stays = spot.end.is_none_or(|end| end > spot.start);
+            if !stays && what.memory {
+                let name = &spot.name;
+                gone.push(format!(
+                    "Memory location {name}: shorter than a frame at {rate} Hz"
+                ));
+            }
+            stays
+        });
+        if let Some(song) = &mut doc.song {
+            let song = Arc::make_mut(song);
+            song.start = go(song.start)?;
+            song.was.clear();
+        }
+        for t in &mut doc.tracks {
+            t.homeless();
+        }
+        for i in self.chosen_tracks(what) {
+            let track = &mut doc.tracks[i];
+            track.frozen = None;
+            track.props.delay.offset = i64::try_from(turn(track.props.delay.offset.into()))?;
+            track.each_line(&mut |line| timebase::shift_line(line, &go))?;
+            for clip in &mut track.clips {
+                if clip.props.warp.is_some() {
+                    return Err(format!(
+                        "{} has clips that are stretched by Elastic Audio, which cannot be converted to another sample rate yet. Commit them in the source session first, or leave the track out.",
+                        track.name
+                    )
+                    .into());
+                }
+                let corners = clip.corners();
+                let zero = i128::from(clip.start) - i128::from(clip.offset);
+                let own = |at: u64| Ok(u64::try_from(turn(zero + i128::from(at)) - turn(zero))?);
+                let end = go(clip.end())?;
+                clip.offset = own(clip.offset)?;
+                clip.start = go(clip.start)?;
+                clip.frames = end - clip.start;
+                if let Some(f) = &mut clip.fades {
+                    let (rises, falls) = (own(f.first + f.fade_in)?, own(f.end - f.fade_out)?);
+                    (f.first, f.end) = (own(f.first)?, own(f.end)?);
+                    (f.fade_in, f.fade_out) = (rises - f.first, f.end - falls);
+                }
+                clip.fades = clip.fades.filter(|f| f.end > f.first);
+                let all = corners.iter().map(|c| c.map(turn));
+                clip.put_corners(&all.collect::<Vec<_>>())?;
+                let props = &mut clip.props;
+                props.ungrouped.clear();
+                props.sync = props.sync.map(own).transpose()?;
+                props.moved = i64::try_from(turn(props.moved.into()))?;
+                let kept = props.bypassed.iter_mut().map(|b| &mut b.line);
+                for line in kept.chain([&mut props.line]) {
+                    let places = line.iter().map(|p| p.frame).collect::<Vec<_>>();
+                    let places = timebase::shift_line(&places, &own)?;
+                    let points = line.iter().zip(places);
+                    *line = points.map(|(p, frame)| GainPoint { frame, ..*p }).collect();
+                }
+            }
+            let (name, all) = (&track.name, track.clips.len());
+            track.clips.retain(|c| c.frames > 0);
+            if all > track.clips.len() {
+                let count = all - track.clips.len();
+                gone.push(format!(
+                    "{name}: {count} clips shorter than a frame at {rate} Hz"
+                ));
+            }
+        }
+        Ok((doc, gone))
+    }
     /// Take these data of another session in, all of them or none. The paths of
     /// its recordings have to lead there from this session.
     pub fn import_session(&mut self, source: &Self, what: &SessionData) -> Result<Imported> {
@@ -228,7 +323,7 @@ impl Session {
         let source = &source.without_note_clips();
         if source.sample_rate != self.sample_rate {
             return Err(format!(
-                "The source session has {} Hz and this one {} Hz. Its sample rate has to be converted first.",
+                "The source session has {} Hz and this one {} Hz",
                 source.sample_rate, self.sample_rate
             )
             .into());
@@ -906,6 +1001,8 @@ impl<'a> Import<'a> {
         let count = self.doc.tracks.len();
         let mut made = Vec::new();
         let mut anchors = Vec::new();
+        // The Master Faders here, with those of the source that they get their paths from.
+        let mut masters = Vec::new();
         let last = count.saturating_sub(1);
         let after = self.what.after.filter(|&i| i < count).unwrap_or(last);
         let after = self.doc.sides(after).last().copied().unwrap_or(after);
@@ -938,6 +1035,7 @@ impl<'a> Import<'a> {
                             new.mute = true;
                         }
                         new.props.within = self.around(i);
+                        masters.push((count + made.len(), i));
                         made.push(new);
                         anchors.push(after);
                     }
@@ -946,6 +1044,7 @@ impl<'a> Import<'a> {
                     let to = self.own[n].tracks.clone();
                     for (&i, &target) in row.tracks.iter().zip(&to) {
                         self.replace(i, target)?;
+                        masters.push((target, i));
                     }
                     if !lanes || row.lanes.is_empty() {
                         continue;
@@ -984,11 +1083,38 @@ impl<'a> Import<'a> {
             }
         }
         self.doc.tracks.extend(made);
+        for (to, from) in masters {
+            self.lead(to, from);
+        }
         if count == 0 {
             let places = self.doc.arrange();
             return Ok(places.into_iter().collect());
         }
         Ok(self.doc.weave(count, &anchors))
+    }
+    /// Gives a Master Fader the path that one of the source has, if that is free here and
+    /// has its channels. Otherwise it keeps its own.
+    fn lead(&mut self, to: usize, from: usize) {
+        let Some(master) = &self.src.tracks[from].routing.master else {
+            return;
+        };
+        if !self.has(TrackData::Output) {
+            return;
+        }
+        let name = master.path.name();
+        let path = match &master.path {
+            MasterPath::To(name) => self.bus(name).map(MasterPath::To),
+            path => Some(path.clone()),
+        };
+        let done = path
+            .ok_or_else(|| format!("{name} is not here").into())
+            .and_then(|path| self.doc.lead_path(to, path));
+        if let Err(why) = done {
+            let own = &self.doc.tracks[to];
+            let kept = own.routing.master.as_ref().map_or("", |m| m.path.name());
+            self.notes
+                .push(format!("{}: its path stays {kept}, as {why}", own.name));
+        }
     }
     /// Free names for whole lanes, with both sides of each together.
     fn name_lanes(
@@ -1108,6 +1234,10 @@ impl<'a> Import<'a> {
         }
         (t.routing.auxiliary, t.routing.wide) = (from.routing.auxiliary, from.routing.wide);
         t.routing.pair = from.routing.pair;
+        t.routing.master = from.routing.master.clone().map(|m| MasterFader {
+            path: MasterPath::Nothing,
+            ..m
+        });
         t.props.vca = from.props.vca.map(|_| Vca::default());
         t.props.playlist = from.props.playlist;
         if let Some(f) = from.props.folder {
@@ -1342,7 +1472,7 @@ impl<'a> Import<'a> {
         if has(TrackData::Active) {
             t.props.inactive = from.props.inactive;
         }
-        if has(TrackData::Output) {
+        if has(TrackData::Output) && !from.is_master() {
             let bus = from.routing.output.as_ref();
             let here = bus.and_then(|b| self.bus(b));
             match bus.filter(|_| here.is_none()) {
