@@ -49,9 +49,9 @@ pub(super) fn show(
             ctx.set_style(style);
         }
         keypad::claim(ctx);
-        let (typing, free) = (ctx.wants_keyboard_input(), hears_places(ctx));
+        let (typing, place) = (ctx.wants_keyboard_input(), place_key(ctx));
         ctx.input_mut(|i| {
-            let key = session_key(i, typing).or_else(|| place_key(i).filter(|_| free));
+            let key = session_key(i, typing).or(place);
             (!i.viewport().close_requested(), key)
         })
     })
@@ -71,8 +71,16 @@ pub(super) fn session_key(i: &mut egui::InputState, typing: bool) -> Option<Acti
 }
 /// The end of the session, for who does not know where that is.
 const END: u64 = u64::MAX;
-/// The keys that send the cursor to either end.
-pub(super) fn place_key(i: &egui::InputState) -> Option<Action> {
+/// The keys that send the cursor to either end, for every window of its own. Enter
+/// belongs to a question, and to what had the keys as it went down.
+pub(super) fn place_key(ctx: &egui::Context) -> Option<Action> {
+    let asked = ctx.memory(|m| m.top_modal_layer().is_some());
+    match asked || keypad::had_focus(ctx) {
+        true => None,
+        false => ctx.input(place_struck),
+    }
+}
+fn place_struck(i: &egui::InputState) -> Option<Action> {
     let enter = struck(i, egui::Key::Enter);
     if presses(i, egui::Key::Enter) > 0 {
         Some(Action::Seek(0))
@@ -81,11 +89,6 @@ pub(super) fn place_key(i: &egui::InputState) -> Option<Action> {
     } else {
         (presses(i, egui::Key::Home) > 0).then_some(Action::Home)
     }
-}
-/// Whether those are free here. Enter belongs to a question, and to what had the keys as
-/// it went down.
-pub(super) fn hears_places(ctx: &egui::Context) -> bool {
-    !keypad::had_focus(ctx) && ctx.memory(|m| m.top_modal_layer().is_none())
 }
 /// The keys for recording, which every window of its own hears, also while
 /// something is typed.
