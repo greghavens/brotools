@@ -3963,11 +3963,13 @@ impl Studio {
                 }
                 if self.drag.is_none() && !noted {
                     let tool = self.tool;
+                    let pencil = tool == tools::Tool::Pencil
+                        && start::exact(start::pressed_with(ui.ctx()), start::START);
                     let hand = detective::Hand {
                         touch: &touch,
                         grabs: &|at| {
                             let zone = tools::zone(tool, find(at).map(|h| h.1), at);
-                            tool == tools::Tool::Grab || zone == tools::Zone::Grab
+                            pencil || tool == tools::Tool::Grab || zone == tools::Zone::Grab
                         },
                         x: &x,
                         frame: &frame,
