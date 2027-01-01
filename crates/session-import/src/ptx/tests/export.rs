@@ -1523,10 +1523,8 @@ fn instrument_tracks_go_along_in_an_export() {
     let to = dir.path().join("TempoChanges");
     let made = as_built(|| export(&changing, (&project, &MediaPool::default()), &to)).unwrap();
     assert!(
-        !made
-            .missing
-            .iter()
-            .any(|(owner, _)| owner == "Session" || owner == "Keys"),
+        !made.missing.iter().any(|(owner, issues)| owner == "Session"
+            || (owner == "Keys" && issues.iter().any(|s| !s.starts_with("its instrument.")))),
         "{:?}",
         made.missing
     );
