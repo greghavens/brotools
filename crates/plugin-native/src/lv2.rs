@@ -5,7 +5,7 @@ use super::{
     host::{ENDED, Word},
     lv2c::{Instance, Memory, Property, WAITS, check, find},
     lv2u::{NONE, Values, Window},
-    pane::{Line, Opened, Size, View},
+    pane::{Line, Opened, Said, Size, TAKES, View},
     vst3::there,
 };
 use brotools_hosting::{
@@ -13,12 +13,8 @@ use brotools_hosting::{
     clap::{Found, LONG, LV2, parts_of},
     helper::{News, Opening},
     lv2::{self, Kind, Plugin},
-    wire::{
-        self, BLOCK, HandMove, KNOBS, Knob, LATEST, Pane, Places, STATE, Saved, Show, Spot,
-        accepted,
-    },
+    wire::{self, BLOCK, HandMove, KNOBS, Knob, LATEST, Pane, Places, STATE, Saved, Show, Spot},
 };
-use rtrb::{Consumer, RingBuffer};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -35,8 +31,6 @@ use std::{
 const HEAD: &[u8; 4] = b"LV2\x01";
 /// How long one is heard that rings on without telling for how long.
 const RINGS: u32 = 10;
-/// A window can say so much between two blocks.
-const HANDS: usize = 1024;
 /// A hand that does not move for so long has let go, if nobody tells.
 const RESTS: Duration = Duration::from_millis(300);
 
@@ -184,8 +178,8 @@ struct Audio {
     /// What its window has to know of the ports, and where the bundle is.
     values: Values,
     bundle: PathBuf,
-    /// What a hand does in the window, by the ports.
-    hands: Option<Consumer<HandMove>>,
+    /// The control of each port, if that is one.
+    heads: Vec<Option<usize>>,
     /// The ports that a hand is on. Many windows do not tell when it lets go, and then
     /// this is when it moved them last.
     held: Vec<(u32, Option<Instant>)>,
@@ -268,6 +262,12 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         Kind::Control => Memory::new(8),
         Kind::Events(room) => Memory::events(room, port.input),
     };
+    let line = Line::new(&main);
+    let heads = plugin.ports.iter().map(|p| {
+        let own = p.input && p.kind == Kind::Control;
+        all.iter().position(|k| own && k.id == p.id)
+    });
+    let heads = heads.collect();
     let values = plugin.ports.iter().map(|_| AtomicU32::new(NONE)).collect();
     let mut unit = Audio {
         core: Some(core),
@@ -288,10 +288,10 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         broken: None,
         values,
         bundle: folder,
-        hands: None,
-        held: vec![],
-        news: vec![],
-        line: Line::default(),
+        held: Vec::with_capacity(KNOBS),
+        news: Vec::with_capacity(KNOBS),
+        line,
+        heads,
     };
     unit.begin(&controls, how.values)?;
     Ok(Box::new(unit))
@@ -409,12 +409,8 @@ impl Unit for Audio {
         self.omitted
     }
     fn set(&mut self, id: u32, value: f64) {
-        for (id, value) in accepted(&self.knobs, &[(id, value)]) {
-            let knob = self.knobs.iter_mut().find(|k| k.id == id);
-            knob.into_iter().for_each(|k| k.now = value);
-            if let Some(n) = self.port(id) {
-                self.ports[n].floats()[0] = value as f32;
-            }
+        if let Some(n) = self.knobs.iter().position(|k| k.id == id) {
+            self.put(n, value);
         }
     }
     fn ride(&mut self, knob: usize, _: usize, value: f64) {
@@ -432,7 +428,6 @@ impl Unit for Audio {
         self.places = *places;
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
-        self.line.check()?;
         if let Some(why) = self.broken.take() {
             return Err(why.into());
         }
@@ -450,7 +445,6 @@ impl Unit for Audio {
             }
         }
         self.tell();
-        self.heed();
         self.core().instance.run(BLOCK)?;
         let sides = match self.ways[1][..] {
             [left, right] => [left, right],
@@ -464,35 +458,43 @@ impl Unit for Audio {
         self.show_values();
         Ok(())
     }
-    fn show(&mut self, show: &Show) -> bool {
-        // All that one window says ends with it.
-        let (to, hands) = RingBuffer::new(HANDS);
-        self.hands = Some(hands);
-        self.show_values();
+    fn check(&self) -> Result<()> {
+        self.line.check()
+    }
+    fn door(&mut self) -> Option<brotools_hosting::Door> {
         let own = (self.plugin.uri.clone(), self.bundle.clone());
         let (face, values) = (self.plugin.face.clone(), self.values.clone());
-        let (rate, core) = (self.rate as u32, self.core());
-        let make = Box::new(move || {
-            let window = Window::new(face?, own, rate, values, to);
-            Ok(Box::new(Kept {
-                window,
-                _core: core,
-            }) as Box<dyn View>)
-        });
-        let word = Word::Show(show.clone(), Some(make), self.line.show());
-        let _ = self.main.send(word);
-        true
-    }
-    fn hide(&mut self) {
-        self.line.hide(&self.main);
+        let (rate, talk) = (self.rate as u32, self.line.talk.clone());
+        let core = Arc::downgrade(&self.core());
+        Some(self.line.door(&self.main, move || {
+            let (face, own, values) = (face.clone(), own.clone(), values.clone());
+            let (core, talk) = (core.clone(), talk.clone());
+            Some(Box::new(move || {
+                let core = core.upgrade().ok_or(ENDED)?;
+                let window = Window::new(face?, own, rate, values, talk);
+                Ok(Box::new(Kept {
+                    window,
+                    _core: core,
+                }) as Box<dyn View>)
+            }))
+        }))
     }
     fn news(&mut self, to: &mut Vec<News>) {
-        while let Some(pane) = self.line.said() {
-            if pane != Pane::Open {
-                self.held.clear();
-                self.news.push(News::Hand(HandMove::AllOff));
+        for _ in 0..TAKES {
+            match self.line.said() {
+                None => break,
+                Some(Said::Hand(hand)) => self.heed(hand),
+                Some(Said::Pane(number, pane)) => {
+                    if pane != Pane::Open {
+                        self.held.clear();
+                        self.news.push(News::Hand(HandMove::AllOff));
+                    }
+                    self.news.push(News::Window(number, pane));
+                }
             }
-            self.news.push(News::Window(pane));
+        }
+        if self.line.open {
+            self.show_values();
         }
         let over = |h: &mut (u32, Option<Instant>)| h.1.is_some_and(|t| t.elapsed() > RESTS);
         for (port, _) in self.held.extract_if(.., over) {
@@ -548,8 +550,11 @@ impl View for Kept {
     fn attach(&mut self, frame: &super::frame::Frame) -> Result<()> {
         self.window.attach(frame)
     }
-    fn fit(&mut self, size: Size) -> Size {
-        self.window.fit(size)
+    fn scale(&mut self, by: f32) {
+        self.window.scale(by);
+    }
+    fn fit(&mut self, size: Size, asked: bool) -> Size {
+        self.window.fit(size, asked)
     }
     fn wants(&mut self) -> Option<Size> {
         self.window.wants()
@@ -574,49 +579,50 @@ impl Audio {
             }
         }
     }
-    /// Takes what a hand did in the window.
-    fn heed(&mut self) {
-        let Some(mut hands) = self.hands.take() else {
+    /// Sets one of the controls, by its place.
+    fn put(&mut self, n: usize, value: f64) {
+        let line = self.lines.get(n).copied().flatten();
+        if let Some((knob, line)) = self.knobs.get_mut(n).zip(line)
+            && !knob.kind.shows
+            && value.is_finite()
+        {
+            knob.now = knob.fits(value);
+            self.ports[line].floats()[0] = knob.now as f32;
+        }
+    }
+    /// Takes what a hand did in the window to a port.
+    fn heed(&mut self, hand: HandMove) {
+        let (HandMove::On(port) | HandMove::To(port, _) | HandMove::Off(port)) = hand else {
             return;
         };
-        while let Ok(hand) = hands.pop() {
-            let (HandMove::On(port) | HandMove::To(port, _) | HandMove::Off(port)) = hand else {
-                continue;
-            };
-            let Some(own) = self.plugin.ports.get(port as usize) else {
-                continue;
-            };
-            let id = own.id;
-            if !own.input || !self.knobs.iter().any(|k| k.id == id) {
-                continue;
+        let Some(n) = self.heads.get(port as usize).copied().flatten() else {
+            return;
+        };
+        let id = self.knobs[n].id;
+        let at = self.held.iter().position(|h| h.0 == port);
+        match (hand, at) {
+            (HandMove::Off(_), None) => {}
+            (HandMove::Off(_), Some(at)) => {
+                self.held.swap_remove(at);
+                self.news.push(News::Hand(HandMove::Off(id)));
             }
-            let at = self.held.iter().position(|h| h.0 == port);
-            match (hand, at) {
-                (HandMove::Off(_), None) => {}
-                (HandMove::Off(_), Some(at)) => {
-                    self.held.swap_remove(at);
-                    self.news.push(News::Hand(HandMove::Off(id)));
-                }
-                (HandMove::On(_), Some(at)) => self.held[at].1 = None,
-                (HandMove::To(..), Some(at)) => {
-                    let since = &mut self.held[at].1;
-                    *since = since.map(|_| Instant::now());
-                }
-                (_, None) => {
-                    let moves = matches!(hand, HandMove::To(..));
-                    self.held.push((port, moves.then(Instant::now)));
-                    self.news.push(News::Hand(HandMove::On(id)));
-                }
-                _ => {}
+            (HandMove::On(_), Some(at)) => self.held[at].1 = None,
+            (_, Some(at)) => {
+                let since = &mut self.held[at].1;
+                *since = since.map(|_| Instant::now());
             }
-            if let HandMove::To(_, value) = hand {
-                self.set(id, value);
-                let now = self.knobs.iter().find(|k| k.id == id).map(|k| k.now);
-                let now = now.map(|now| News::Hand(HandMove::To(id, now)));
-                self.news.extend(now);
+            (_, None) if self.held.len() < KNOBS => {
+                let moves = matches!(hand, HandMove::To(..));
+                self.held.push((port, moves.then(Instant::now)));
+                self.news.push(News::Hand(HandMove::On(id)));
             }
+            _ => return,
         }
-        self.hands = Some(hands);
+        if let HandMove::To(_, value) = hand {
+            self.put(n, value);
+            let to = HandMove::To(id, self.knobs[n].now);
+            self.news.push(News::Hand(to));
+        }
     }
     /// Has the main thread ask it for its state.
     fn say(&mut self) {
@@ -645,7 +651,7 @@ impl Drop for Audio {
     fn drop(&mut self) {
         // It ends on the main thread, behind all that was sent before, and its ports lead
         // somewhere until then. If that thread is gone there is no place where it could.
-        let _ = self.main.send(Word::Hide);
+        let _ = self.main.send(Word::Hide(None));
         let all = (self.core.take(), std::mem::take(&mut self.ports));
         let end = Box::new(move || {
             let (core, ports) = all;
