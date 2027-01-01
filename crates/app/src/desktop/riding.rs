@@ -165,6 +165,11 @@ impl What {
             // It holds other tracks and has no sound of its own.
             Kind::Folder => Vec::new(),
             Kind::Vca => vec![Self::Volume, Self::Mute],
+            Kind::Master => {
+                let all = Self::all(track).into_iter();
+                let own = |w: &Self| *w == Self::Volume || w.is_plugin();
+                all.filter(|w| own(w) && w.is_there(track)).collect()
+            }
             _ => {
                 let all = Self::all(track).into_iter();
                 all.filter(|w| w.is_there(track)).collect()
