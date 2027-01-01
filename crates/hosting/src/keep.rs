@@ -5,8 +5,8 @@ use super::{
     helper::LAST,
     link::{self, Stream},
     settings::{Base, FAREWELL, Heard, Last, Ledger, Request, Settings, Truth, lock},
-    window::{self, Guest, Window},
-    wire::{Answer, Ask, BLOCK, Block, HandMove, Inbox, Knob, Pane, Saved, Show, VERSION, greeted},
+    window::{Event, Window},
+    wire::{Answer, Ask, BLOCK, Block, Inbox, Knob, Pane, Saved, Show, VERSION, greeted},
 };
 use brotools_engine::plugins::{
     Foreign, Host, Hosted, Insert, Outside, State as PluginState, Values,
@@ -117,6 +117,17 @@ pub(crate) struct Faults {
     /// The tail in frames that was told last, by the settings of then.
     tail: AtomicU32,
 }
+/// The callback's ends of the rings, and the turn and the number of its last block.
+struct Left {
+    to: Producer<Block>,
+    from: Consumer<Back>,
+    last: (u32, u64),
+}
+impl std::fmt::Debug for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Left").field(&self.last).finish()
+    }
+}
 /// What a plug-in is up to in one place that plays it. Anyone may read it at any time.
 #[derive(Debug, Default)]
 pub struct Status {
@@ -137,6 +148,14 @@ pub struct Status {
     /// It has said its last as well.
     ended: AtomicBool,
     again: AtomicBool,
+    /// Its helper has the window of the plug-in, or is to open it.
+    pub(crate) hosts: AtomicBool,
+    /// It runs at the rate of the session, as the window has to.
+    able: AtomicBool,
+    /// What the last to play has left.
+    left: Mutex<Option<Left>>,
+    /// Another plays it now, which the helper has not heard of.
+    anew: AtomicBool,
     why: Mutex<Option<String>>,
 }
 impl Status {
@@ -145,31 +164,22 @@ impl Status {
         let state = all.get(usize::from(self.state.load(Relaxed)));
         state.copied().unwrap_or(State::Changed)
     }
-    pub(crate) fn is_running(&self) -> bool {
-        self.state() == State::Running
+    /// Whoever played it is gone. The rings are left for the next one.
+    pub(crate) fn put_down(&self, to: Producer<Block>, from: Consumer<Back>, last: (u32, u64)) {
+        *lock(&self.left) = Some(Left { to, from, last });
+        self.gone.store(true, Relaxed);
     }
-    pub(crate) fn is_gone(&self) -> bool {
-        self.gone.load(Relaxed)
-    }
-    pub(crate) fn has_ended(&self) -> bool {
-        self.ended.load(Relaxed)
-    }
-    pub(crate) fn end(&self) {
-        self.ended.store(true, Relaxed);
-    }
-    /// Stands as another one does, whose helper it is heard by.
-    pub(crate) fn follow(&self, other: &Self) {
-        if self.state.swap(other.state.load(Relaxed), Relaxed) != other.state.load(Relaxed) {
-            let why = lock(&other.why).clone();
-            *lock(&self.why) = why;
+    /// Whether nobody plays it, and somebody does from here on.
+    pub(crate) fn take_over(&self) -> bool {
+        let bad = matches!(self.state(), State::Off | State::Changed);
+        let free = !bad && self.gone.load(Relaxed) && lock(&self.left).is_some();
+        if free {
+            self.missed.store(0, Relaxed);
+            self.tail.store(0, Relaxed);
+            self.anew.store(true, Relaxed);
+            self.gone.store(false, Relaxed);
         }
-        self.restarts.store(other.restarts.load(Relaxed), Relaxed);
-        self.tail.fetch_max(other.tail.load(Relaxed), Relaxed);
-        self.helper.store(other.helper.load(Relaxed), Relaxed);
-        self.ready.store(other.ready.load(Relaxed), Relaxed);
-        if self.again.swap(false, Relaxed) {
-            other.again.store(true, Relaxed);
-        }
+        free
     }
     fn set(&self, state: State) {
         self.state.store(state as u8, Relaxed);
@@ -227,9 +237,9 @@ impl Status {
 }
 
 /// The threads' ends of the rings.
-pub(crate) struct Ends {
-    pub to: Consumer<Block>,
-    pub from: Producer<Back>,
+struct Ends {
+    to: Consumer<Block>,
+    from: Producer<Back>,
 }
 impl Ends {
     /// Drops what cannot be back in time any more, and nothing else.
@@ -353,8 +363,7 @@ pub(crate) struct Listener {
     changed: AtomicBool,
     /// It has said all that it will.
     done: AtomicBool,
-    /// It has the window of the plug-in.
-    window: Option<Arc<Window>>,
+    window: Arc<Window>,
 }
 /// A helper that is ready.
 pub(crate) struct Ready {
@@ -511,16 +520,11 @@ fn hear(
                 settings.with(|l| l.moved(own.generation, id, value, seen));
             }
             Ok(Answer::Knobs(knobs)) => settings.with(|l| l.rescanned(own.generation, knobs)),
-            Ok(Answer::Window(pane)) => {
-                if let Some(window) = &own.window {
-                    window.tell(pane);
-                }
+            Ok(Answer::Window(number, pane)) if own.status.hosts.load(Relaxed) => {
+                own.window.tell(number, pane);
             }
-            Ok(Answer::Hand(hand)) => {
-                if let Some(window) = &own.window {
-                    window.hand(hand);
-                }
-            }
+            Ok(Answer::Hand(hand)) if own.status.hosts.load(Relaxed) => own.window.hand(hand),
+            Ok(Answer::Window(..) | Answer::Hand(_)) => {}
             // Only matters where it goes into a file.
             Ok(Answer::Tail(tail)) => {
                 own.status.tail.fetch_max(tail, Relaxed);
@@ -540,7 +544,7 @@ fn hear(
 }
 /// An error once nobody does.
 fn plays(status: &Status) -> Result<()> {
-    match status.gone.load(Relaxed) {
+    match status.gone.load(Relaxed) && !status.hosts.load(Relaxed) {
         true => Err("nobody plays it any more".into()),
         false => Ok(()),
     }
@@ -566,6 +570,16 @@ fn say(
     let mut turns = 0u32;
     // The first without a gap, and the one that would go on from there.
     let mut run = None;
+    // Returns up to where that went, unless nobody takes it.
+    let feed = |edit: u64, ask: &mut Stream| {
+        let (new, last) = settings.with(|l| l.since(edit, EDITS));
+        // Each with its number. Of all together only the last one matters.
+        let from = last - new.len() as u64;
+        let new = (from + 1..).zip(new);
+        let mut new = new.map(|(n, (id, value))| Ask::Set(id, value, n));
+        let stuck = new.any(|a| owed.write(&a, ask).is_err());
+        (!stuck).then_some(last)
+    };
     while stop.load(Relaxed) == PLAYS {
         turns = turns.wrapping_add(1);
         if turns.is_multiple_of(4)
@@ -574,10 +588,18 @@ fn say(
         {
             return to;
         }
-        if let Some(window) = &own.window {
-            let mut all = window.take_asks().into_iter();
+        let hosts = own.status.hosts.load(Relaxed);
+        if hosts {
+            let mut all = own.window.take_asks().into_iter();
             if all.any(|a| owed.write(&a, &mut ask).is_err()) {
                 return to;
+            }
+        }
+        // The window shows what is set, also while nothing plays.
+        if hosts && settings.edits() != edit && to.is_empty() {
+            match feed(edit, &mut ask) {
+                Some(last) => edit = last,
+                None => return to,
             }
         }
         let Ok(block) = to.pop() else {
@@ -600,18 +622,17 @@ fn say(
             continue;
         }
         run = Some((from, (number.wrapping_add(1), turn)));
+        let other = own.status.anew.swap(false, Relaxed);
+        if other && owed.write(&Ask::Anew, &mut ask).is_err() {
+            return to;
+        }
         // They wait here and not in the helper, so none is there without a block
         // that takes it.
         if settings.edits() != edit {
-            let (new, last) = settings.with(|l| l.since(edit, EDITS));
-            // Each with its number. Of all together only the last one matters.
-            let from = last - new.len() as u64;
-            let new = (from + 1..).zip(new);
-            let mut new = new.map(|(n, (id, value))| Ask::Set(id, value, n));
-            if new.any(|a| owed.write(&a, &mut ask).is_err()) {
-                return to;
+            match feed(edit, &mut ask) {
+                Some(last) => edit = last,
+                None => return to,
             }
-            edit = last;
         }
         if owed.write(&Ask::Audio(block), &mut ask).is_err() {
             return to;
@@ -655,7 +676,7 @@ impl Serving {
         ends: Ends,
         settings: &Arc<Settings>,
         status: &Arc<Status>,
-        window: Option<Arc<Window>>,
+        window: &Arc<Window>,
     ) -> Result<Self> {
         let line = ready.line.clone();
         let own = Arc::new(Listener {
@@ -666,7 +687,7 @@ impl Serving {
             edit: ready.base.edit,
             changed: AtomicBool::new(false),
             done: AtomicBool::new(false),
-            window,
+            window: window.clone(),
         });
         let stop = Arc::new(AtomicU8::new(PLAYS));
         let Ends { to, from } = ends;
@@ -766,10 +787,6 @@ struct Keeper {
     place: u64,
     prep: Prep,
     window: Arc<Window>,
-    /// This one has the window of the plug-in, and is not heard by itself.
-    home: bool,
-    /// Its rings went to the one that has.
-    given: bool,
 }
 impl Drop for Keeper {
     fn drop(&mut self) {
@@ -778,12 +795,22 @@ impl Drop for Keeper {
         }
         self.settle();
         self.settings.with(|l| l.rests(self.place));
-        if !self.given {
-            self.status.end();
-        }
+        let changed = self.status.state() == State::Changed;
+        self.lose(changed);
+        self.window.leave(&self.status, true);
+        self.status.ended.store(true, Relaxed);
     }
 }
 impl Keeper {
+    /// The window has gone with the helper. One that was `replaced` comes back by itself.
+    fn lose(&self, replaced: bool) {
+        let why = "the plug-in has failed, so its window was closed";
+        let pane = match replaced {
+            true => Pane::Coming,
+            false => Pane::None(why.into()),
+        };
+        self.window.lose(&self.status, pane);
+    }
     /// Another helper is wanted. First of all whoever owns the insert says its last.
     fn prepare(&mut self) {
         self.settle();
@@ -834,14 +861,16 @@ impl Keeper {
                 // An answer that says why not is the trouble already.
                 let silent = waits.then(|| "the plug-in did not say its state in time".to_owned());
                 // The one with the window stays the owner.
-                let aside = !self.home && self.window.there.load(Relaxed);
+                let aside = self.window.is_elsewhere(&self.status);
                 let base = self.settings.with(|l| match aside {
                     true => l.beside(),
                     false => l.reserve(silent),
                 });
                 let ready = lock(&self.spare).ready.take();
                 match ready {
-                    Some(mut ready) if self.settings.with(|l| l.fits(&ready.base)) => {
+                    Some(mut ready)
+                        if ready.line.runs() && self.settings.with(|l| l.fits(&ready.base)) =>
+                    {
                         ready.base.generation = base.generation;
                         self.prep = Prep::Rests;
                         self.meet(ready, base, 1)
@@ -919,7 +948,10 @@ impl Keeper {
         let mut failed: Vec<Instant> = vec![];
         self.prepare();
         loop {
-            if status.gone.load(Relaxed) {
+            let hosts = status.hosts.load(Relaxed);
+            if (status.gone.load(Relaxed) || hosts && !self.window.is_live())
+                && self.window.leave(&status, false)
+            {
                 if let Some(plays) = plays {
                     let own = plays.own.generation;
                     settings.with(|l| l.close(own));
@@ -928,36 +960,13 @@ impl Keeper {
                 }
                 return;
             }
-            // Whoever has the window makes the sound as well, once it can.
-            if !self.home
-                && matches!(self.prep, Prep::Rests)
-                && self.window.is_free()
-                && let Some(old) = plays.take()
+            if let Some(serving) = &plays
+                && !hosts
+                && status.able.load(Relaxed)
+                && self.window.is_live()
             {
-                let own = old.own.generation;
-                settings.with(|l| l.close(own));
-                let back = old.rest();
-                settings.with(|l| l.gone(own, Last::Said));
-                let Some(mut rings) = back else {
-                    status.fail("a thread is stuck");
-                    return status.set(State::Off);
-                };
-                rings.catch_up(status.now.load(Relaxed));
-                let guest = Guest {
-                    ends: rings,
-                    status: status.clone(),
-                };
-                match self.window.attach(guest) {
-                    Ok(()) => {
-                        self.given = true;
-                        return;
-                    }
-                    // Somebody else was faster.
-                    Err(guest) => {
-                        ends = Some(guest.ends);
-                        self.prepare();
-                    }
-                }
+                let first = settings.with(|l| l.leads(serving.own.generation));
+                self.window.claim(&status, first);
             }
             let mut fault = None;
             match self.look() {
@@ -977,8 +986,7 @@ impl Keeper {
                         return status.set(State::Off);
                     };
                     rings.catch_up(status.now.load(Relaxed));
-                    let window = self.home.then(|| self.window.clone());
-                    match Serving::begin(*ready, rings, &settings, &status, window) {
+                    match Serving::begin(*ready, rings, &settings, &status, &self.window) {
                         Ok(new) => {
                             plays = Some(new);
                             status.set(State::Running);
@@ -1024,9 +1032,7 @@ impl Keeper {
                             _ => (State::Crashed, "the plug-in crashed"),
                         };
                         status.set(state);
-                        if self.home {
-                            self.window.lose();
-                        }
+                        self.lose(false);
                         // It is started again, so nothing is over yet.
                         settings.with(|l| {
                             l.tries(self.place);
@@ -1053,8 +1059,9 @@ impl Keeper {
                     if failed.len() > TRIES {
                         status.set(State::Off);
                         settings.with(|l| l.rests(self.place));
+                        self.lose(false);
                         while !status.again.swap(false, Relaxed) {
-                            if status.gone.load(Relaxed) {
+                            if self.window.leave(&status, false) {
                                 return;
                             }
                             thread::sleep(Duration::from_millis(20));
@@ -1104,9 +1111,6 @@ pub struct Hosting {
     faults: Arc<Faults>,
     places: AtomicU64,
     window: Arc<Window>,
-    /// Whether it is to be open, and how it was asked for last.
-    shown: Arc<AtomicBool>,
-    how: Mutex<Option<Show>>,
 }
 impl Hosting {
     /// Takes as long as the plug-in takes to open, but not forever.
@@ -1170,75 +1174,63 @@ impl Hosting {
             all: Mutex::default(),
             places: AtomicU64::new(0),
             window: Arc::default(),
-            shown: Arc::default(),
-            how: Mutex::default(),
         }))
     }
-    /// Opens the plug-in's own window, or brings it to the front. `pane` tells what comes of
-    /// it.
+    /// Opens the plug-in's own window, in the helper that plays it if one does. `events`
+    /// tells what comes of it.
     pub fn show(&self, show: Show) {
-        self.shown.store(true, Relaxed);
-        *lock(&self.how) = Some(show.clone());
-        self.window.ask(Ask::Show(show));
-        if self.window.there.swap(true, Relaxed) {
-            return;
-        }
-        let (to, asks) = RingBuffer::new(ROOM);
-        let (answers, from) = RingBuffer::new(ROOM);
-        let status = self.status();
-        let ends = Ends {
-            to: asks,
-            from: answers,
-        };
-        self.keep(self.rate, ends, &status, true);
-        let (window, shown) = (self.window.clone(), self.shown.clone());
-        let mut again = self.keeper(self.rate, &status, false);
-        let thread = thread::Builder::new().name("plug-in window".into());
-        let begun = thread.spawn(move || {
-            let guest = window::serve(&window, (to, from), &status, || shown.load(Relaxed));
-            if status.has_ended() {
-                // It is off, and comes back only if somebody asks for it once more.
-                shown.store(false, Relaxed);
-                window.lose();
-            }
-            status.gone.store(true, Relaxed);
-            // The next one begins behind its last word.
-            wait(LAST.max(FAREWELL) + LEAVE, || status.has_ended());
-            window.there.store(false, Relaxed);
-            if let Some(Guest { ends, status }) = guest {
-                again.status = status;
-                again.run(ends);
-            }
-        });
-        if begun.is_err() {
-            self.window.there.store(false, Relaxed);
-            self.window
-                .tell(Pane::None("the system starts no thread".into()));
+        self.window.show(show);
+        match self.is_outdated() {
+            // It is opened again in a moment.
+            true => self.window.wait(),
+            false => self.seat(),
         }
     }
     /// Closes it. What plays goes on.
     pub fn hide(&self) {
-        if self.shown.swap(false, Relaxed) {
-            self.window.ask(Ask::Hide);
-        }
+        self.window.hide();
     }
     pub fn pane(&self) -> Pane {
         self.window.pane()
     }
-    /// What a hand did in the window since this was asked last.
-    pub fn take_hands(&self) -> Vec<HandMove> {
-        self.window.take_hands()
+    /// What has happened in the window since this was asked last, in order.
+    pub fn events(&self) -> Vec<Event> {
+        self.window.take()
     }
-    fn status(&self) -> Arc<Status> {
+    /// If nobody who plays it can open the window, the helper that waits does.
+    fn seat(&self) {
+        let plays = |s: &Arc<Status>| {
+            let bad = matches!(s.state(), State::Off | State::Changed);
+            s.able.load(Relaxed) && !bad
+        };
+        if self.window.has_host() || self.statuses().iter().any(plays) {
+            return;
+        }
+        let status = self.status(self.rate);
+        let (to, asks) = RingBuffer::new(ROOM);
+        let (answers, from) = RingBuffer::new(ROOM);
+        status.put_down(to, from, (0, 0));
+        if self.window.seat(&status) {
+            let ends = Ends {
+                to: asks,
+                from: answers,
+            };
+            self.keep(self.rate, ends, &status);
+        } else {
+            status.ended.store(true, Relaxed);
+        }
+    }
+    fn status(&self, rate: u32) -> Arc<Status> {
         let status = Arc::new(Status {
             faults: self.faults.clone(),
+            able: (rate == self.rate).into(),
             ..Status::default()
         });
         lock(&self.all).push(status.clone());
         status
     }
-    fn keeper(&self, rate: u32, status: &Arc<Status>, home: bool) -> Keeper {
-        Keeper {
+    fn keep(&self, rate: u32, ends: Ends, status: &Arc<Status>) {
+        let keeper = Keeper {
             helper: self.helper.clone(),
             id: self.id.clone(),
             rate,
@@ -1254,12 +1246,7 @@ impl Hosting {
             place: self.places.fetch_add(1, Relaxed) + 1,
             prep: Prep::Rests,
             window: self.window.clone(),
-            home,
-            given: false,
-        }
-    }
-    fn keep(&self, rate: u32, ends: Ends, status: &Arc<Status>, home: bool) {
-        let keeper = self.keeper(rate, status, home);
+        };
         let thread = thread::Builder::new().name("plug-in keeper".into());
         if thread.spawn(move || keeper.run(ends)).is_err() {
             status.fail("the system starts no thread");
@@ -1395,10 +1382,9 @@ impl Hosting {
     /// Has one wait that has the last settings, so that the next to play has them from its
     /// first block on. To be called now and then.
     pub fn tend(&self) {
-        // It was asked for just as its helper left.
-        let late = self.shown.load(Relaxed) && !self.window.there.load(Relaxed);
-        if let Some(how) = late.then(|| lock(&self.how).clone()).flatten() {
-            self.show(how);
+        // It was asked for just as the one that played it left.
+        if self.window.is_live() && !self.is_outdated() {
+            self.seat();
         }
         let plays = !self.statuses().is_empty();
         let edits = self.settings.edits();
@@ -1466,7 +1452,7 @@ impl Hosting {
 }
 impl Drop for Hosting {
     fn drop(&mut self) {
-        self.shown.store(false, Relaxed);
+        self.window.hide();
         // Its end is waited for, and this may be the thread of the window.
         if let Some(ready) = lock(&self.spare).ready.take() {
             let end = thread::Builder::new().name("plug-in end".into());
@@ -1482,26 +1468,28 @@ impl Host for Hosting {
         self.tail
     }
     fn start(&self, rate: u32) -> Box<dyn Outside> {
+        // The helper with the window plays it, unless it does already.
+        let seat = (rate == self.rate)
+            .then(|| self.window.take_seat())
+            .flatten();
+        let left = seat.and_then(|s| {
+            let left = lock(&s.left).take();
+            left.map(|l| (l, s))
+        });
+        if let Some((Left { to, from, last }, status)) = left {
+            let mut far = Far::new(to, from, status, LEAD, self.latency(), rate);
+            far.go_on(last.0, last.1);
+            return Box::new(far);
+        }
         let (to, asks) = RingBuffer::new(ROOM);
         let (answers, from) = RingBuffer::new(ROOM);
-        let status = self.status();
+        let status = self.status(rate);
         let far = Far::new(to, from, status.clone(), LEAD, self.latency(), rate);
         let ends = Ends {
             to: asks,
             from: answers,
         };
-        let guest = Guest {
-            ends,
-            status: status.clone(),
-        };
-        // With a window its helper plays it.
-        let left = match rate == self.rate {
-            true => self.window.attach(guest).err(),
-            false => Some(guest),
-        };
-        if let Some(Guest { ends, .. }) = left {
-            self.keep(rate, ends, &status, false);
-        }
+        self.keep(rate, ends, &status);
         Box::new(far)
     }
 }
@@ -1536,7 +1524,7 @@ mod tests {
             edit: 0,
             changed: AtomicBool::new(false),
             done: AtomicBool::new(false),
-            window: None,
+            window: Arc::default(),
         };
         for number in 0..4 {
             assert!(heard.owed.add(sent(number, Instant::now())));
