@@ -163,8 +163,13 @@ fn streams(session: &Session, track: usize) -> Result<(Moves, Vec<String>)> {
 /// A muted clip can be stored without placing it on a playlist. Read its
 /// own window so a different layer cannot supply its notes. If any visible
 /// event cannot be stored faithfully, leave the clip out and explain why.
-fn unplaced(clip: &brotools_engine::Clip, fallback: String, ppq: u64) -> Result<Phrase> {
-    let source = clip.props.notes.as_ref().ok_or("missing note data")?;
+fn unplaced(
+    clip: &brotools_engine::Clip,
+    fallback: String,
+    ppq: u64,
+    score: &Score,
+) -> Result<Phrase> {
+    let source = clip.note_window(score)?;
     let ticks = source.window_ticks();
     let (at, end) = (fine(ticks.start, ppq)?, fine(ticks.end, ppq)?);
     let name = clip
@@ -359,7 +364,7 @@ pub(super) fn part(
         .filter(|(_, c)| c.muted && c.holds_notes())
     {
         let label = format!("{}-{:02}", t.name, index + 1);
-        match unplaced(clip, label, ppq) {
+        match unplaced(clip, label, ppq, score) {
             Ok(phrase) => unplaced_clips.push(phrase),
             Err(why) => unlisted.push(format!(
                 "muted MIDI clip {} left out because of {why}",
