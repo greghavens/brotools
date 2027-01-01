@@ -311,6 +311,11 @@ fn a_session_becomes_a_new_ptx_session() {
     let mut blank = now.clone();
     blank.tracks = vec![now.tracks[1].clone()];
     blank.tracks[0].clips.clear();
+    blank.tracks[0].pan = Some(Pan {
+        left: -1.,
+        right: Some(1.),
+        center: -3.,
+    });
     let blank_path = dir.path().join("Armed");
     let made = as_built(|| export(&blank, (&project, &MediaPool::default()), &blank_path)).unwrap();
     assert_eq!(made.missing, []);
