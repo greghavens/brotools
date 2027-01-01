@@ -310,6 +310,9 @@ struct Node {
     offset: f64,
     /// Holds local audio until the slowest input of the strip arrives.
     entry: Pad,
+    // Last frames of the empty entry delay when starting at session zero.
+    prefix: Vec<Frame>,
+    prefix_left: usize,
     /// Automation travels with the audio it belongs to, through loops too.
     level: Pad,
     /// Automation of the placement, in place of the live pan.
@@ -475,6 +478,7 @@ impl Node {
     /// of lines that belong together.
     fn trade(&mut self, other: &mut Self, lines: &[(usize, usize)]) {
         std::mem::swap(&mut self.entry, &mut other.entry);
+        std::mem::swap(&mut self.prefix_left, &mut other.prefix_left);
         std::mem::swap(&mut self.master, &mut other.master);
         for &(own, its) in lines {
             let (own, its) = (&mut self.edges[own], &mut other.edges[its]);
@@ -927,6 +931,8 @@ impl Graph {
                 over: 0.,
                 offset: 0.,
                 entry: Pad::new(0),
+                prefix: Vec::new(),
+                prefix_left: 0,
                 level: Pad::new(0),
                 path: Path::from(lanes.pan(&t.pan_points, t.pan.map_or(0., |p| p.center))?),
                 gate: Path::from(lanes.gain(&t.routing.gate)?),
@@ -1570,6 +1576,16 @@ impl Graph {
         }
         longest
     }
+    /// Plan-time access to the sound that preceded timeline zero.
+    pub fn prefix(&mut self, track: usize, len: usize) -> Result<&mut [Frame]> {
+        let node = &mut self.nodes[track];
+        if len > node.entry.len() {
+            return Err("frozen prefix exceeds input delay".into());
+        }
+        node.prefix.resize(len, [0.; 2]);
+        node.prefix_left = node.entry.len();
+        Ok(&mut node.prefix)
+    }
     /// Silence every delay and envelope. The cost does not depend on delay length.
     /// What moves by itself starts out from this frame.
     pub fn reset(&mut self, frame: u64) {
@@ -1580,6 +1596,11 @@ impl Graph {
         self.listen.iter_mut().for_each(|path| path.reset());
         for node in &mut self.nodes {
             node.entry.reset();
+            node.prefix_left = if frame == 0 && !node.prefix.is_empty() {
+                node.entry.len()
+            } else {
+                0
+            };
             node.level.reset();
             node.path.reset();
             node.gate.reset();
@@ -1671,6 +1692,12 @@ impl Graph {
             if !node.entry.is_empty() {
                 for x in &mut strip[..out.len()] {
                     *x = node.entry.step(*x);
+                    if node.prefix_left > 0 {
+                        if node.prefix_left <= node.prefix.len() {
+                            *x = node.prefix[node.prefix.len() - node.prefix_left];
+                        }
+                        node.prefix_left -= 1;
+                    }
                 }
             }
         }
