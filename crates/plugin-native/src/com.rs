@@ -5,6 +5,7 @@
 //! table of functions, which begins with the three of `Unknown`. `tables!` writes these
 //! down. Nothing can prove that a plug-in keeps to them, so all this runs only in the
 //! helper, a process of its own that has nothing to lose.
+use brotools_hosting::wire::HandMove;
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::{CStr, CString, c_char, c_void},
@@ -18,6 +19,7 @@ use std::{
             Ordering::{self, Relaxed},
         },
     },
+    time::{Duration, Instant},
 };
 
 pub type Iid = [u8; 16];
@@ -188,6 +190,38 @@ tables! {
         name(*mut u16) -> i32;
         make(*const Iid, *const Iid, *mut This) -> i32;
     }
+    Look 0x5BC32507 0xD06049EA 0xA6151B52 0x2B755B29 {
+        fits(*const c_char) -> i32;
+        attach(This, *const c_char) -> i32;
+        remove() -> i32;
+        wheel(f32) -> i32;
+        key_down(u16, i16, i16) -> i32;
+        key_up(u16, i16, i16) -> i32;
+        size(*mut Area) -> i32;
+        resize(*mut Area) -> i32;
+        focus(u8) -> i32;
+        frame(This) -> i32;
+        resizes() -> i32;
+        check(*mut Area) -> i32;
+    }
+    Scaled 0x65ED9690 0x8AC44525 0x8AADEF7A 0x72EA703F {
+        scale(f32) -> i32;
+    }
+    FrameTable 0x367FAF01 0xAFA94693 0x8D4DA2A0 0xED0882A3 {
+        resize(This, *mut Area) -> i32;
+    }
+    LoopTable 0x18C35366 0x97764F1A 0x9C5B8385 0x7A871389 {
+        add_file(This, i32) -> i32;
+        remove_file(This) -> i32;
+        add_timer(This, u64) -> i32;
+        remove_timer(This) -> i32;
+    }
+    FileHandler 0x561E65C9 0x13A0496F 0x813A2C35 0x654D7983 {
+        ready(i32);
+    }
+    TimerHandler 0x10BDD94F 0x41424774 0x821FAD8F 0xECA72CA9 {
+        due();
+    }
     StreamTable 0xC3BF6EA2 0x30994752 0x9B6BF990 0x1EE33E9B {
         read(This, i32, *mut i32) -> i32;
         write(This, i32, *mut i32) -> i32;
@@ -277,6 +311,28 @@ pub struct Setup {
     pub most: i32,
     pub rate: f64,
 }
+/// From the left and the top to the right and the bottom.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Area {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+impl Area {
+    pub fn of((wide, high): (u32, u32)) -> Self {
+        Self {
+            right: wide as i32,
+            bottom: high as i32,
+            ..Self::default()
+        }
+    }
+    pub fn size(&self) -> (u32, u32) {
+        let long = |a: i32, b: i32| u32::try_from(b.saturating_sub(a)).unwrap_or(0);
+        (long(self.left, self.right), long(self.top, self.bottom))
+    }
+}
 #[repr(C)]
 pub struct Channels {
     pub count: i32,
@@ -353,6 +409,17 @@ impl<T: Table> Ptr<T> {
     #[allow(unsafe_code)]
     unsafe fn taken(this: This) -> Option<Self> {
         NonNull::new(this.cast()).map(Self)
+    }
+    /// The same where the plug-in keeps its own count.
+    ///
+    /// # Safety
+    /// As for `taken`.
+    // SAFETY: the same.
+    #[allow(unsafe_code)]
+    unsafe fn shared(this: This) -> Option<Self> {
+        let own = unsafe { Self::taken(this) }?;
+        unsafe { (own.unknown().add)(this) };
+        Some(own)
     }
     #[allow(unsafe_code)]
     fn unknown(&self) -> &Unknown {
@@ -574,6 +641,193 @@ impl Ptr<Controller> {
         call!(self, handler, own.map_or(null_mut(), Ours::this));
     }
 }
+/// What a window is called here.
+const PLATFORM: &CStr = if cfg!(windows) {
+    c"HWND"
+} else if cfg!(target_os = "macos") {
+    c"NSView"
+} else {
+    c"X11EmbedWindowID"
+};
+impl Ptr<Controller> {
+    /// The window of the plug-in, if it has one for this system.
+    #[allow(unsafe_code)]
+    pub fn look(&self) -> Option<Ptr<Look>> {
+        let there = call!(self, view, c"editor".as_ptr());
+        // SAFETY: it is null or a view, by the rules of VST3, and counted for us.
+        let own = unsafe { Ptr::<Look>::taken(there) }?;
+        (call!(own, fits, PLATFORM.as_ptr()) == OK).then_some(own)
+    }
+}
+impl Ptr<Look> {
+    pub fn size(&self) -> Option<(u32, u32)> {
+        let mut area = Area::default();
+        (call!(self, size, &mut area) == OK).then(|| area.size())
+    }
+    pub fn scale(&self, by: f32) {
+        if let Some(own) = self.query::<Scaled>() {
+            call!(own, scale, by);
+        }
+    }
+    pub fn frame(&self, frame: Option<&Ours<Sill>>) {
+        call!(self, frame, frame.map_or(null_mut(), Ours::this));
+    }
+    /// The window has to be there until `remove`.
+    pub fn attach(&self, window: u64) -> bool {
+        let window = window as usize as This;
+        call!(self, attach, window, PLATFORM.as_ptr()) == OK
+    }
+    pub fn remove(&self) {
+        call!(self, remove);
+    }
+    pub fn resizes(&self) -> bool {
+        call!(self, resizes) == OK
+    }
+    /// The size nearest to this one that it can have.
+    pub fn check(&self, size: (u32, u32)) -> (u32, u32) {
+        let mut area = Area::of(size);
+        call!(self, check, &mut area);
+        area.size()
+    }
+    pub fn resize(&self, size: (u32, u32)) {
+        call!(self, resize, &mut Area::of(size));
+    }
+}
+/// The timers and files of the window of a plug-in, which it wants to be called for.
+#[derive(Default)]
+pub struct Loop {
+    files: Mutex<Vec<(Ptr<FileHandler>, i32)>>,
+    timers: Mutex<Vec<(Ptr<TimerHandler>, Duration, Instant)>>,
+}
+/// More make no sense.
+const CHORES: usize = 256;
+// Only Linux has windows that ask for it.
+#[cfg_attr(not(unix), allow(dead_code))]
+impl Loop {
+    pub fn files(&self) -> Vec<i32> {
+        lock(&self.files).iter().map(|f| f.1).collect()
+    }
+    /// Calls it for these files, and for the timers that are due. It can take any back
+    /// meanwhile, so nothing is locked then.
+    pub fn turn(&self, ready: &[i32]) {
+        let files = lock(&self.files)
+            .iter()
+            .filter(|f| ready.contains(&f.1))
+            .filter_map(|f| Some((f.0.query::<FileHandler>()?, f.1)))
+            .collect::<Vec<_>>();
+        for (own, file) in files {
+            call!(own, ready, file);
+        }
+        let now = Instant::now();
+        let due = lock(&self.timers)
+            .iter_mut()
+            .filter(|t| t.2 <= now)
+            .filter_map(|t| {
+                t.2 = now + t.1;
+                t.0.query::<TimerHandler>()
+            })
+            .collect::<Vec<_>>();
+        for own in due {
+            call!(own, due);
+        }
+    }
+    pub fn clear(&self) {
+        let files = std::mem::take(&mut *lock(&self.files));
+        let timers = std::mem::take(&mut *lock(&self.timers));
+        drop((files, timers));
+    }
+}
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn add_file(this: This, to: This, file: i32) -> i32 {
+    let mut all = lock(unsafe { &own::<Loop>(this).files });
+    match unsafe { Ptr::shared(to) } {
+        Some(own) if all.len() < CHORES => {
+            all.push((own, file));
+            OK
+        }
+        _ => WRONG,
+    }
+}
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn remove_file(this: This, to: This) -> i32 {
+    let own = unsafe { own::<Loop>(this) };
+    let gone = {
+        let mut all = lock(&own.files);
+        all.extract_if(.., |f| f.0.this() == to).collect::<Vec<_>>()
+    };
+    if gone.is_empty() { WRONG } else { OK }
+}
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn add_timer(this: This, to: This, every: u64) -> i32 {
+    let mut all = lock(unsafe { &own::<Loop>(this).timers });
+    match unsafe { Ptr::shared(to) } {
+        Some(own) if all.len() < CHORES => {
+            let every = Duration::from_millis(every.clamp(5, 3_600_000));
+            all.push((own, every, Instant::now() + every));
+            OK
+        }
+        _ => WRONG,
+    }
+}
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn remove_timer(this: This, to: This) -> i32 {
+    let own = unsafe { own::<Loop>(this) };
+    let gone = {
+        let mut all = lock(&own.timers);
+        all.extract_if(.., |t| t.0.this() == to).collect::<Vec<_>>()
+    };
+    if gone.is_empty() { WRONG } else { OK }
+}
+impl Give for Loop {
+    type Table = LoopTable;
+    const TABLE: &'static LoopTable = &LoopTable {
+        unknown: unknown::<Self>(),
+        add_file,
+        remove_file,
+        add_timer,
+        remove_timer,
+    };
+}
+/// What the window of a plug-in stands in.
+#[derive(Default)]
+pub struct Sill {
+    pub wanted: Mutex<Option<(u32, u32)>>,
+    pub chores: Option<Ours<Loop>>,
+}
+impl Sill {
+    pub fn take(&self) -> Option<(u32, u32)> {
+        lock(&self.wanted).take()
+    }
+}
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn sill_resize(this: This, _: This, to: *mut Area) -> i32 {
+    if to.is_null() {
+        return WRONG;
+    }
+    let size = unsafe { (*to).size() };
+    *lock(unsafe { &own::<Sill>(this).wanted }) = Some(size);
+    OK
+}
+impl Give for Sill {
+    type Table = FrameTable;
+    const TABLE: &'static FrameTable = &FrameTable {
+        unknown: unknown::<Self>(),
+        resize: sill_resize,
+    };
+    fn other(&self, id: &Iid) -> Option<This> {
+        // Only Linux has no such thing of its own.
+        let own = self.chores.as_ref().filter(|_| *id == LoopTable::IID)?;
+        let own = own.clone();
+        let this = own.this();
+        std::mem::forget(own);
+        Some(this)
+    }
+}
 impl Ptr<Point> {
     pub fn connect(&self, other: &Self) {
         call!(self, connect, other.this());
@@ -753,33 +1007,40 @@ unsafe fn put<T>(to: *mut T, what: T) {
 /// What a controller tells Bro Tools.
 #[derive(Default)]
 pub struct Handler {
-    /// Controls that it has moved.
-    pub moved: Mutex<Vec<(u32, f64)>>,
+    /// What a hand does with controls in its window, from 0 to 1.
+    moved: Mutex<Vec<HandMove>>,
     /// Whether there are any, for a look without the lock.
     any: AtomicBool,
     /// What it wants to be read again, by its bits.
     pub again: AtomicU32,
 }
 impl Handler {
-    pub fn take(&self) -> Vec<(u32, f64)> {
+    pub fn take(&self) -> Vec<HandMove> {
         match self.any.swap(false, Ordering::Acquire) {
             true => std::mem::take(&mut lock(&self.moved)),
             false => vec![],
         }
     }
+    fn note(&self, hand: HandMove) -> i32 {
+        lock(&self.moved).push(hand);
+        self.any.store(true, Ordering::Release);
+        OK
+    }
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
-unsafe extern "system" fn nothing(_: This, _: u32) -> i32 {
-    OK
+unsafe extern "system" fn hand_on(this: This, id: u32) -> i32 {
+    unsafe { own::<Handler>(this) }.note(HandMove::On(id))
+}
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn hand_off(this: This, id: u32) -> i32 {
+    unsafe { own::<Handler>(this) }.note(HandMove::Off(id))
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn perform(this: This, id: u32, value: f64) -> i32 {
-    let own = unsafe { own::<Handler>(this) };
-    lock(&own.moved).push((id, value));
-    own.any.store(true, Ordering::Release);
-    OK
+    unsafe { own::<Handler>(this) }.note(HandMove::To(id, value))
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
@@ -792,9 +1053,9 @@ impl Give for Handler {
     type Table = HandlerTable;
     const TABLE: &'static HandlerTable = &HandlerTable {
         unknown: unknown::<Self>(),
-        begin: nothing,
+        begin: hand_on,
         perform,
-        end: nothing,
+        end: hand_off,
         restart,
     };
 }
