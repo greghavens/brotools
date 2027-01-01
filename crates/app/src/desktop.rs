@@ -68,6 +68,7 @@ mod nudge;
 mod overwrite;
 mod palette;
 mod paths;
+mod pdf;
 mod picker;
 mod playlists;
 mod plugins;
