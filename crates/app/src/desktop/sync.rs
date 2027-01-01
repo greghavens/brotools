@@ -44,6 +44,8 @@ pub(super) struct Setup {
     /// from zero. One that is read takes the place of MTC.
     ltc_in: Option<u16>,
     ltc_out: Option<u16>,
+    /// The device that this is a channel of. None is the system's default.
+    ltc_device: Option<String>,
     generates_ltc: bool,
     generator: String,
     generates: bool,
@@ -63,6 +65,7 @@ impl Default for Setup {
             reader: String::new(),
             ltc_in: None,
             ltc_out: None,
+            ltc_device: None,
             generates_ltc: false,
             generator: String::new(),
             generates: false,
@@ -85,6 +88,7 @@ impl Setup {
             "mtc_reader": self.reader,
             "ltc_input": self.ltc_in,
             "ltc_output": self.ltc_out,
+            "ltc_output_device": self.ltc_device,
             "generate_ltc": self.generates_ltc,
             "mtc_generator": self.generator,
             "generate_mtc": self.generates,
@@ -119,6 +123,7 @@ impl Setup {
             reader: text("mtc_reader"),
             ltc_in: channel("ltc_input"),
             ltc_out: channel("ltc_output"),
+            ltc_device: file["ltc_output_device"].as_str().map(str::to_owned),
             generates_ltc: on("generate_ltc"),
             generator: text("mtc_generator"),
             generates: on("generate_mtc"),
@@ -172,11 +177,19 @@ impl Chase {
     /// One that `tells` the time exactly is as good as all before it together.
     fn hear(own: &mut Option<Self>, place: f64, at: Instant, (rate, hz): (Rate, u32), tells: bool) {
         let day = day(rate, hz);
+        let frame = f64::from(hz) * f64::from(kind(rate).1) / f64::from(rate.count());
         // Midnight is not a jump.
         let fit = |from: (Instant, f64)| {
             let wanted = ahead(from, at, hz);
             let place = place + ((wanted - place) / day).round() * day;
-            let near = (place - wanted).abs() < f64::from(hz) / 25.;
+            // Linear code goes on by a frame with each that is read. One that says the same
+            // again, or less, does not run.
+            let most = if tells {
+                frame / 2.
+            } else {
+                f64::from(hz) / 25.
+            };
+            let near = (place - wanted).abs() < most && (!tells || place > from.1);
             near.then_some((wanted, place))
         };
         let Some(chase) = own else {
@@ -462,6 +475,10 @@ pub(super) struct Sync {
     pub due: Option<Instant>,
     /// Only the selection was to be recorded, so the code is left after it.
     once: bool,
+    /// Its end was reached.
+    done: bool,
+    /// The code went away ahead of a take, which is to be recorded once it is back.
+    again: Option<u64>,
     /// What comes of the input with timecode, its way and its channel.
     linear: Option<(u64, u16, crate::ltc::Heard)>,
     /// Milliseconds that playback is ahead of the code.
@@ -496,9 +513,15 @@ impl Sync {
     pub fn code_input(&self) -> Option<u16> {
         self.setup.ltc_in.filter(|_| self.online)
     }
-    /// The output channel that it is generated on.
-    pub fn code_output(&self) -> Option<u16> {
-        self.setup.ltc_out.filter(|_| self.setup.generates_ltc)
+    /// The output channel that it is to be generated on, and of which device.
+    pub fn coded_output(&self) -> Option<(&Option<String>, u16)> {
+        let own = self.setup.ltc_out.filter(|_| self.setup.generates_ltc);
+        own.map(|n| (&self.setup.ltc_device, n))
+    }
+    /// The same, if it is one of this device.
+    pub fn code_output(&self, device: Option<&String>) -> Option<u16> {
+        let own = self.coded_output();
+        own.filter(|(d, _)| d.as_ref() == device).map(|(_, n)| n)
     }
     /// Reads from the input that is open now.
     pub fn tap(
@@ -557,7 +580,7 @@ impl Sync {
     }
     /// Nothing that was heard counts any more.
     fn forget(&mut self) {
-        self.once = false;
+        (self.once, self.again) = (false, None);
         (self.chase, self.still) = (None, None);
         (self.follow, self.reader) = (Follow::Waits, Reader::default());
     }
@@ -671,6 +694,14 @@ impl Studio {
         let linear = self.sync.linear.as_ref();
         let linear = linear.map(|l| l.2.words.try_iter().collect::<Vec<_>>());
         for (at, own) in linear.unwrap_or_default() {
+            let Some(own) = own else {
+                // What runs goes on for as long as it may, and all else begins anew.
+                match &mut self.sync.chase {
+                    Some(chase) if self.sync.follow == Follow::Runs => chase.other = None,
+                    chase => *chase = None,
+                }
+                continue;
+            };
             if let Some((code, hz)) = clock.filter(|_| self.sync.online) {
                 self.sync.take_in(at, &own, (code.rate, hz), true);
             }
@@ -714,6 +745,8 @@ impl Studio {
         self.tell_others(ctx);
     }
     fn stop_by_code(&mut self) {
+        let live = self.tape.live.as_ref();
+        self.sync.again = live.filter(|l| l.unused()).map(|l| l.start);
         self.by_code(|s| s.action(Action::Stop));
         self.sync.follow = Follow::Waits;
     }
@@ -722,11 +755,21 @@ impl Studio {
         let idle = self.playback.is_none() && !busy;
         if idle {
             self.sync.follow = Follow::Waits;
-            if std::mem::take(&mut self.sync.once) {
+            let end = self.sync.range.as_ref().map(|r| r.end);
+            let done = self.sync.done || end.is_some_and(|end| self.cursor >= end);
+            if std::mem::take(&mut self.sync.once) && done {
                 // The selection is recorded.
                 self.sync.online = false;
                 return self.sync.forget();
             }
+            if let Some(at) = self.sync.again.take() {
+                if self.preferences.insertion {
+                    self.set_out_from(at);
+                }
+                self.tape.ready = true;
+            }
+        } else if let Some((live, range)) = self.tape.live.as_ref().zip(self.sync.range.as_ref()) {
+            self.sync.done |= live.at >= range.end;
         }
         let runs = self.sync.follow == Follow::Runs;
         if self.sync.silent(now, rate) {
@@ -764,8 +807,8 @@ impl Studio {
                 self.sync.drift = (heard - place) / f64::from(hz) * 1_000.;
             }
             let clock = self.playback.as_ref().and_then(|p| p.clock());
-            if let Some(late) = clock.map(|c| c.slipped()).filter(|n| *n > 0) {
-                let late = late as f64 / f64::from(hz) * 1_000.;
+            if let Some(late) = clock.map(|c| c.before()).filter(|n| *n < 0) {
+                let late = -late as f64 / f64::from(hz) * 1_000.;
                 self.sync.trouble = format!("the take began {late:.0} ms late");
             }
             return;
@@ -813,7 +856,7 @@ impl Studio {
         self.sync.follow = Follow::Runs;
         let done = if self.tape.ready {
             (self.sync.takes, self.sync.due) = (true, due);
-            self.sync.once = self.sync.range.is_some();
+            (self.sync.once, self.sync.done) = (self.sync.range.is_some(), false);
             // The code has begun it, and no note has to.
             let done = self.begin_recording(true, None);
             (self.sync.takes, self.sync.due) = (false, None);
@@ -989,7 +1032,11 @@ impl Studio {
             ui.end_row();
             channel(ui, "LTC Input", &mut own.ltc_in, self.io.channels(true));
             ui.end_row();
+            let old = own.ltc_out;
             channel(ui, "LTC Output", &mut own.ltc_out, self.io.channels(false));
+            if own.ltc_out != old {
+                own.ltc_device = self.io.output.clone();
+            }
             ui.end_row();
             ui.label("");
             ui.checkbox(
