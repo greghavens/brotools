@@ -1,8 +1,7 @@
 //! Movement in pitch, place and tone. Original designs.
 use super::{
-    Act, Frame, Process,
+    Frame, Process,
     dynamics::{peak, rest},
-    feed::Pace,
     filter::{Line, Section, db, gain, narrow, pole, settle},
     harmonic::Noise,
     pedals::{Soft, fade, swing},
@@ -287,12 +286,6 @@ pub struct AutoPan {
     follow: bool,
     back: bool,
     step: f64,
-    /// Goes along with the beats of the session, as far as any are known.
-    paced: bool,
-    beat: Option<Pace>,
-    /// How much of the beat has passed.
-    part: f64,
-    length: usize,
     wave: u8,
     once: bool,
     trigger: bool,
@@ -320,10 +313,6 @@ impl AutoPan {
             follow: false,
             back: false,
             step: 0.,
-            paced: false,
-            beat: None,
-            part: 0.,
-            length: 0,
             wave: 0,
             once: false,
             trigger: false,
@@ -343,33 +332,9 @@ impl AutoPan {
 }
 /// Quarter notes in each duration.
 const LENGTHS: [f64; 7] = [0.25, 0.5, 1., 2., 4., 8., 16.];
-/// Where a beat begins in the movement, in turns, and how many it takes. Durations are
-/// notes, beats or bars.
-fn turns(beat: &Pace, length: usize) -> [f64; 2] {
-    let quarters = 4. / f64::from(1u32 << beat.unit.min(31));
-    let count = f64::from(beat.count.max(1));
-    let (at, all) = (f64::from(beat.beat), f64::from(beat.bar));
-    let bars = |n: f64| {
-        [
-            ((all % n) * count + f64::from(beat.place)) / (n * count),
-            1. / (n * count),
-        ]
-    };
-    match length {
-        0 | 1 => {
-            let share = quarters / LENGTHS[length];
-            [at * share, share]
-        }
-        2 => [0., 1.],
-        3 => [(at % 2.) / 2., 0.5],
-        4 => bars(1.),
-        5 => bars(2.),
-        _ => bars(4.),
-    }
-}
 impl Process for AutoPan {
     // output, width, manual, source, path, tempo, duration, wave, single, trigger,
-    // threshold, attack, release, follow tempo
+    // threshold, attack, release
     fn set(&mut self, p: &[f32]) {
         let v = |i: usize| f64::from(p[i]);
         self.level = gain(v(0));
@@ -377,9 +342,7 @@ impl Process for AutoPan {
         self.manual = v(2) / 100.;
         self.follow = p[3] > 0.5;
         self.back = p[4] > 0.5;
-        self.length = (p[6] as usize).min(6);
-        self.step = v(5) / 60. / LENGTHS[self.length] / self.rate;
-        self.paced = p[13] > 0.5;
+        self.step = v(5) / 60. / LENGTHS[(p[6] as usize).min(6)] / self.rate;
         self.wave = p[7] as u8;
         self.once = p[8] > 0.5;
         self.trigger = p[9] > 0.5;
@@ -387,18 +350,7 @@ impl Process for AutoPan {
         self.attack = pole(v(11) / 1000., self.rate);
         self.release = pole(v(12) / 1000., self.rate);
     }
-    fn cue(&mut self, act: Act) {
-        if let Act::Pace(beat) = act {
-            self.part = f64::from(beat.into) / f64::from(beat.frames);
-            self.beat = Some(beat);
-        }
-    }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
-        let beat = self.beat.filter(|_| self.paced);
-        let beat = beat.map(|b| (turns(&b, self.length), f64::from(b.frames)));
-        // One that waits for its start runs by itself, at the tempo there is.
-        let free = self.once || self.trigger;
-        let step = beat.map_or(self.step, |([_, share], frames)| share / frames);
         for (i, f) in audio.iter_mut().enumerate() {
             let over = db(peak(key.map_or(*f, |k| k[i]))) - self.threshold;
             // Twenty decibels over the threshold cross the whole field.
@@ -414,15 +366,8 @@ impl Process for AutoPan {
             } else if self.held < 1e-3 && over <= 0. {
                 self.armed = true;
             }
-            if let Some(([from, share], frames)) = beat.filter(|_| !free) {
-                let at = (from + self.part * share).fract();
-                self.part += 1. / frames;
-                if at < self.phase {
-                    self.random = self.noise.next() * 0.5 + 0.5;
-                }
-                (self.phase, self.done) = (at, false);
-            } else if !self.done {
-                self.phase += step;
+            if !self.done {
+                self.phase += self.step;
                 if self.phase >= 1. {
                     self.phase = self.phase.fract();
                     self.random = self.noise.next() * 0.5 + 0.5;
