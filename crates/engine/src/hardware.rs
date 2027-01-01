@@ -108,7 +108,7 @@ impl Session {
         let mut out = vec![];
         for (track, t) in self.tracks.iter().enumerate() {
             let gone = t.frozen.as_ref().map_or(0, |f| f.inserts);
-            for (slot, insert) in t.inserts.iter().enumerate() {
+            for (slot, insert) in t.inserts.iter().enumerate().skip(gone) {
                 let Some(name) = insert.hardware.as_ref().filter(|_| self.is_active(track)) else {
                     continue;
                 };
@@ -118,8 +118,7 @@ impl Session {
                 let path = match path {
                     None => named("is not in I/O Setup, and passes audio".into()),
                     Some(p) if p.off => named("is inactive, and passes audio".into()),
-                    // What is frozen sends nothing.
-                    Some(p) if slot < gone => Ok(p.clone()),
+
                     Some(p) => match taken.iter().find(|o| o.0.meets(p.first, p.last())) {
                         Some((own, other)) => named(format!(
                             "is inactive, as {} on {other} has the same channels",
