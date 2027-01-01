@@ -134,7 +134,7 @@ struct Sound {
     kept: (u64, BTreeSet<usize>),
     stale: bool,
     /// The plug-ins that they were made with, see `hosts::Hosts::stamp`.
-    stamp: u64,
+    stamp: brotools_engine::SourceStamp,
     /// What is still right while they are stale and others have to wait.
     right: BTreeSet<usize>,
 }
@@ -160,7 +160,7 @@ impl Sound {
         &self,
         (made, reached): (&Session, &BTreeSet<usize>),
         (way, routes): (u64, &[Channels]),
-        stamp: u64,
+        stamp: brotools_engine::SourceStamp,
     ) -> BTreeSet<usize> {
         let mut same = self.made.same_strips(made);
         if self.stamp != stamp {
