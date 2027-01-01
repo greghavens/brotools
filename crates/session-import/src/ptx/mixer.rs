@@ -6,7 +6,7 @@ use super::{
     order,
 };
 use brotools_engine::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Identifies tracks and signal paths across tables.
 pub(super) type Id = [u8; 8];
@@ -111,6 +111,10 @@ pub(super) struct Mixer {
     pub strips: Vec<Strip>,
     /// Folders and the strips right inside, if all of them can be told.
     pub folders: Vec<order::Folder>,
+    /// There are some, and what is in them cannot be told.
+    pub unfolded: bool,
+    /// The numbers that the session calls them by, for their identifiers.
+    pub numbers: BTreeMap<Id, u32>,
 }
 
 impl Mixer {
@@ -152,18 +156,45 @@ impl Mixer {
             })
             .collect::<Result<Vec<_>>>()?;
         let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
-        let folders = order::folders(c, &ids).unwrap_or_default();
-        // The others of this kind hold nothing that shows.
-        let known = order::nested(count, &folders).is_some();
-        let folders = if known { folders } else { vec![] };
+        let folders = order::folders(c, &ids).ok().filter(|all| {
+            let is = |n: &usize, kinds: &[Kind]| kinds.contains(&strips[*n].kind);
+            let held = |n: usize| all.iter().any(|f| f.0 == n);
+            let mut basic = (0..count).filter(|n| is(n, &[Kind::Folder]));
+            ids.iter().collect::<BTreeSet<_>>().len() == count
+                && order::nested(count, all).is_some()
+                && all
+                    .iter()
+                    .all(|f| is(&f.0, &[Kind::Folder, Kind::Auxiliary]))
+                && basic.all(held)
+        });
+        let unfolded = folders.is_none();
+        let folders = folders.unwrap_or_default();
+        let numbers = numbers(folders.iter().map(|f| ids[f.0]).collect());
         Ok(Some(Self {
             paths,
             strips,
             folders,
+            unfolded,
+            numbers,
         }))
     }
 }
 
+/// Numbers that fit into a session. They are made from the identifiers, so that they are
+/// the same in every file with the same ones, and no two are the same.
+fn numbers(mut ids: Vec<Id>) -> BTreeMap<Id, u32> {
+    ids.sort_unstable();
+    let mut taken = BTreeSet::new();
+    let number = |id: Id| {
+        let hash = u64::from_le_bytes(id).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut number = (hash >> 33) as u32;
+        while number == 0 || !taken.insert(number) {
+            number = (number + 1) & 0x7fff_ffff;
+        }
+        (id, number)
+    };
+    ids.into_iter().map(number).collect()
+}
 fn tagged(r: &mut Cursor) -> Result<Id> {
     if r.u32()? != TAG {
         return Err("missing identifier in the mixer".into());
