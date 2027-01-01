@@ -599,7 +599,8 @@ pub(super) fn path_menu(
     let mut ask = None;
     // The master takes no sends.
     let chosen = paths.menu(ui, track, now.map(|s| Some(s.bus.as_str())), false);
-    if let Some(Some(bus)) = chosen {
+    let track = paths.track_menu(ui, track, now.map(|s| s.bus.as_str()));
+    if let Some(bus) = chosen.flatten().or(track) {
         ask = Some(match now {
             Some(now) => Ask::Send(slot, BusSend { bus, ..now.clone() }),
             None => Ask::Wire(mix::Wire::Send(usize::MAX, bus)),
@@ -613,6 +614,14 @@ pub(super) fn path_menu(
         }
     } else if ui.button("New auxiliary").clicked() {
         ask = Some(Ask::Wire(mix::Wire::Bus(usize::MAX)));
+        ui.close();
+    }
+    if ui.button("New Track…").clicked() {
+        ask = Some(Ask::Wire(mix::Wire::NewAux(
+            usize::MAX,
+            now.map(|_| slot),
+            None,
+        )));
         ui.close();
     }
     ask
