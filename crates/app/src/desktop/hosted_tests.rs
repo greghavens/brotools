@@ -877,7 +877,9 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
     let track = &desk.studio.doc.as_ref().unwrap().tracks[0];
     let mut all = track.inserts.iter().filter_map(|i| i.foreign.as_ref());
     let failing = all.next_back().unwrap().instance;
-    desk.until("opened", |_| plugs.hosting(failing).is_some());
+    // hosting() may still expose the previous instance while a replacement opens.
+    // A take uses only the generation that was open when recording started.
+    desk.until("opened", |_| plugs.is_open(failing));
     let hosting = plugs.hosting(failing).unwrap();
     desk.record()?;
     desk.until("has failed", |s| {
