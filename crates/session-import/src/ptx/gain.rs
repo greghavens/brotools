@@ -201,7 +201,6 @@ impl Texts {
     pub fn of(&mut self, clip: &Clip) -> String {
         let mut bare = clip.clone();
         (bare.props.color, bare.props.moved) = (None, 0);
-        bare.props.file_color = None;
         bare.props.line = Arc::default();
         format!("{} {bare:?}", self.number(&clip.props.line, digest))
     }

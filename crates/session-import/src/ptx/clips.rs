@@ -79,9 +79,9 @@ impl Heard {
 enum Row {
     /// An event of the playlist, unchanged.
     Kept(usize),
-    /// A clip record, the event whose look it takes over, or else its color, and whether
-    /// it is muted.
-    Clip(usize, std::result::Result<usize, Option<i16>>, bool),
+    /// A clip record, the event whose look it takes over, whether it is muted, and the
+    /// number of its color.
+    Clip(usize, Option<usize>, bool, i16),
     Fade(usize),
 }
 struct Event {
@@ -825,8 +825,8 @@ impl Lane<'_> {
             }
             edges.push((start, end));
             let record = book.clip(base, (offset, end - start), &clip.gain)?;
-            let look = look.ok_or(self.now[n].props.file_color);
-            let row = Row::Clip(record, look, clip.muted);
+            let color = self.now[n].props.file_color.unwrap_or(looks::NONE);
+            let row = Row::Clip(record, look, clip.muted, color);
             out.push(Event { at: start, row });
         }
         if self.caught(&dropped, &edges) {
@@ -849,22 +849,22 @@ const NEXT: usize = 1 << (usize::BITS - 1);
 
 /// One row of a playlist, in the timebase the playlist keeps.
 fn row(
-    look: std::result::Result<&Node, Option<i16>>,
+    look: Option<&Node>,
     index: usize,
     at: Position,
     flags: [u8; 3],
+    color: Option<i16>,
 ) -> Option<Node> {
     let raw = at.encode()?.to_le_bytes();
     let index = u32::try_from(index).ok()?.to_le_bytes();
-    let color = match look {
-        Ok(_) => None,
-        Err(color) => color,
-    };
-    if let Ok(look) = look {
+    if let Some(look) = look {
         let mut row = look.clone();
-        let core = row.child(0x104f).ok()?.head(15).ok()?;
+        let core = row.child(0x104f).ok()?.head(18).ok()?;
         core[2..6].copy_from_slice(&index);
         core[7..15].copy_from_slice(&raw);
+        if let Some(color) = color {
+            core[16..18].copy_from_slice(&color.to_le_bytes());
+        }
         let Some(Part::Bytes(tail)) = row.parts.last_mut() else {
             return None;
         };
@@ -1040,9 +1040,8 @@ pub(super) fn relay(
                 Row::Kept(n) => old.get(n).map(|&n| n.clone()),
                 Row::Fade(n) => book
                     .reserve(0)
-                    .and_then(|()| row(Err(None), n, place(e.at)?, [1, 1, 1])),
-                Row::Clip(n, look, muted) => {
-                    let (look, color) = (look.ok(), look.err().flatten());
+                    .and_then(|()| row(None, n, place(e.at)?, [1, 1, 1], None)),
+                Row::Clip(n, look, muted, color) => {
                     let look = look.and_then(|l| Some((l, *old.get(l)?)));
                     let before = |l: usize| doc.playlists[lane.placed.list].events[l].index;
                     // Stretch marks belong to exactly the clip they are on.
@@ -1051,8 +1050,11 @@ pub(super) fn relay(
                         return None;
                     }
                     book.reserve(look.map_or(0, |l| l.1.size()))?;
+                    // One that an earlier version did not see stays.
+                    let old = look.map(|(l, _)| doc.playlists[lane.placed.list].events[l].color);
+                    let color = Some(color).filter(|c| old != Some(*c));
                     let flags = [0, u8::from(!muted), 1];
-                    row(look.map(|l| l.1).ok_or(color), n, place(e.at)?, flags)
+                    row(look.map(|l| l.1), n, place(e.at)?, flags, color)
                 }
             };
             let rows = events.iter().map(make).collect::<Option<_>>()?;
@@ -1106,7 +1108,6 @@ pub(super) fn uncolored(clips: &[Clip]) -> Vec<Clip> {
     let mut clips = clips.to_vec();
     for clip in &mut clips {
         (clip.props.color, clip.props.moved) = (None, 0);
-        clip.props.file_color = None;
     }
     clips
 }
