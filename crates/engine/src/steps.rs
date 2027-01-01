@@ -47,8 +47,11 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
     if before.locations != after.locations {
         kinds.push("Memory Locations");
     }
-    if before.grouping != after.grouping {
+    if before.grouping.uncolored() != after.grouping.uncolored() {
         kinds.push("Groups");
+    }
+    if before.grouping.coding != after.grouping.coding {
+        kinds.push("Color Coding");
     }
     if changed.is_empty() && before.loose != after.loose {
         kinds.push("Clip List");

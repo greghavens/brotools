@@ -1063,8 +1063,11 @@ pub(super) fn unwritten(now: &Session, (reopened, list): (&Session, &List), was:
     if now.minimum_frames != reopened.minimum_frames {
         out.push("Session length".into());
     }
-    if now.grouping != reopened.grouping {
+    if now.grouping.uncolored() != reopened.grouping.uncolored() {
         out.push("Groups".into());
+    }
+    if now.grouping.coding != reopened.grouping.coding {
+        out.push("Color coding of tracks and clips".into());
     }
     if now.timecode != reopened.timecode {
         out.push("Timecode rate and session start".into());
