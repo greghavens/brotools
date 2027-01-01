@@ -225,6 +225,19 @@ fn a_drag_is_one_step_and_takes_the_group_along() -> Result<()> {
         rest(&mut w);
         let (steps, at) = (w.studio.history.done(), slot(&w, 0));
         let (from, to) = (cap(at, 0.5), cap(at, 0.2));
+        w.frame(vec![Event::PointerMoved(from)]);
+        w.frame(vec![button(from, true, start::START)]);
+        for part in [0.4, 0.7, 1.] {
+            w.frame(vec![Event::PointerMoved(from.lerp(to, part))]);
+        }
+        w.button(to, false);
+        rest(&mut w);
+        let now = gains(&w);
+        assert!(now[0][0] < 0.45 && now[1][0] == 0.5, "{now:?}");
+        assert_eq!(w.studio.history.done(), steps + 1);
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(gains(&w), [vec![0.5; 2], vec![0.5], vec![]]);
+        rest(&mut w);
         pull(&mut w, from, to);
         assert_eq!(w.studio.history.done(), steps);
         w.button(to, false);
