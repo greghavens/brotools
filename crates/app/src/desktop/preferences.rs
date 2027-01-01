@@ -149,6 +149,7 @@ pub(super) struct Preferences {
     pub filter: input_filter::Filter,
     pub rename: names::Slots,
     pub bounce: [Option<freeze::Preset>; 5],
+    pub crossfades: [Option<(brotools_engine::FadeShape, bool)>; 5],
     pub dynamic: bool,
     pub tool_lock: bool,
     pub compact_transport: bool,
@@ -204,6 +205,9 @@ impl Preferences {
         let marker = &saved["operation"][MARKER];
         self.stays = !marker.as_bool().unwrap_or(!self.stays);
         let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
+        for (i, slot) in self.crossfades.iter_mut().enumerate() {
+            *slot = serde_json::from_value(saved["crossfades"][&(i + 1).to_string()].clone()).ok();
+        }
         for (i, slot) in self.bounce.iter_mut().enumerate() {
             *slot = serde_json::from_value(saved["bounce"][&(i + 1).to_string()].clone()).ok();
         }
