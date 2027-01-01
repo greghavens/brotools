@@ -25,6 +25,7 @@ struct Offer {
     when: Instant,
     clipboard: Option<Arc<Groove>>,
     files: Vec<PathBuf>,
+    root: PathBuf,
 }
 fn offer_id() -> egui::Id {
     egui::Id::new("groove templates")
@@ -33,13 +34,33 @@ fn name_of(path: &Path) -> String {
     let name = path.file_stem().unwrap_or_default();
     name.to_string_lossy().into()
 }
-fn list(folder: &Path) -> Vec<PathBuf> {
-    let all = fs::read_dir(folder).into_iter().flatten().flatten();
-    let all = all.map(|e| e.path()).take(4_000);
-    let ours = |p: &PathBuf| p.extension().is_some_and(|e| e == ENDING);
-    let mut all = all.filter(ours).collect::<Vec<_>>();
-    all.sort_by_key(|p| name_of(p).to_lowercase());
-    all
+const DEPTH: usize = 8;
+pub(super) fn list(folder: &Path) -> Vec<PathBuf> {
+    let mut left = 4000;
+    let mut files = Vec::new();
+    let mut pending = vec![(folder.to_owned(), 0)];
+    while let Some((dir, depth)) = pending.pop() {
+        if left == 0 {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.take(left) {
+            left -= 1;
+            let Ok(entry) = entry else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && depth < DEPTH {
+                pending.push((entry.path(), depth + 1));
+            } else if kind.is_file() && entry.path().extension().is_some_and(|e| e == ENDING) {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
+    files
 }
 pub(super) fn read(path: &Path) -> Result<Groove> {
     let name = name_of(path);
@@ -54,15 +75,28 @@ pub(super) fn read(path: &Path) -> Result<Groove> {
     Ok(groove)
 }
 fn write(folder: &Path, name: &str, groove: &Groove) -> Result<()> {
-    let name = name.trim();
-    if !presets::usable(name) {
-        return Err("this name cannot be used for a file".into());
+    let mut parts = name.trim().split('/').collect::<Vec<_>>();
+    let name = parts.pop().unwrap_or_default();
+    if !presets::usable(name) || parts.iter().any(|s| !presets::usable(s)) || parts.len() > DEPTH {
+        return Err("Use a file name with up to eight folders separated by /".into());
     }
     if !folder.is_absolute() {
         return Err("no folder for groove templates".into());
     }
     fs::create_dir_all(folder)?;
-    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
+    let root = folder.canonicalize()?;
+    let mut folder = root.clone();
+    for part in parts {
+        folder.push(part);
+        match fs::create_dir(&folder) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        if !folder.symlink_metadata()?.is_dir() || !folder.canonicalize()?.starts_with(&root) {
+            return Err("Choose a folder inside Grooves".into());
+        }
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(&folder)?;
     serde_json::to_writer(temp.as_file_mut(), groove)?;
     temp.as_file_mut().flush()?;
     temp.as_file().sync_all()?;
@@ -91,7 +125,7 @@ pub(super) fn menu(ui: &mut egui::Ui, chosen: &mut Option<Chosen>) -> Option<Str
     }
     for path in &offer.files {
         // With its ending, so that no two read the same.
-        let name = path.file_name().unwrap_or_default();
+        let name = path.strip_prefix(&offer.root).unwrap_or(path);
         let name = name.to_string_lossy().into_owned();
         if ui.selectable_label(on(Some(path)), &name).clicked() {
             let groove = read(path).map(Arc::new);
@@ -138,7 +172,7 @@ impl Extract {
             ui.add(comment.desired_rows(3).desired_width(310.));
             ui.horizontal(|ui| {
                 let label = ui.label("Name on disk:");
-                ui.text_edit_singleline(&mut self.name)
+                ui.add(egui::TextEdit::singleline(&mut self.name).hint_text("Folder/Name"))
                     .labelled_by(label.id);
             });
             if !self.error.is_empty() {
@@ -175,6 +209,7 @@ impl Studio {
                 when: Instant::now(),
                 clipboard: clipboard.clone(),
                 files: list(&self.rack.shelf.grooves),
+                root: self.rack.shelf.grooves.clone(),
             };
             ctx.data_mut(|d| d.insert_temp(offer_id(), Arc::new(offer)));
         }
