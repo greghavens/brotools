@@ -961,6 +961,24 @@ fn beats_are_collected_from_one_track_after_the_other() -> Result<()> {
     assert!(wanted.len() > first.len() && wanted.len() < first.len() + second.len());
     let shown = d.shown.iter().map(|l| l.at).collect::<Vec<_>>();
     assert_eq!(shown, wanted);
+    let original = d.collected.take().unwrap();
+    let expected = original.beats.clone();
+    let colors = original.passes.clone();
+    d.collected = Some(original);
+    w.studio.save_collection(&d)?;
+    let json = serde_json::to_vec(w.studio.doc.as_ref().unwrap())?;
+    w.studio.doc = Some(serde_json::from_slice(&json)?);
+    d.collected = None;
+    select(&mut w, 0..24000, (0, 1));
+    assert!(w.studio.recall_collection(&mut d).is_err());
+    assert!(d.collected.is_none());
+    select(&mut w, 0..48000, (0, 1));
+    w.studio.recall_collection(&mut d)?;
+    w.studio.follow_beats(&mut d);
+    let restored = d.collected.as_ref().unwrap();
+    assert_eq!(restored.beats, expected);
+    assert_eq!(restored.passes, colors);
+    assert_eq!(d.shown.iter().map(|l| l.at).collect::<Vec<_>>(), wanted);
     let passes = &d.collected.as_ref().unwrap().passes;
     assert!(
         shown
