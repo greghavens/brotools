@@ -271,7 +271,7 @@ fn suspended_lanes_rest_independently_and_retain_their_points() -> Result<()> {
     room.set_line(Axis::Lfe, vec![point(0, 0.75)].into());
     send.surround = Some(Box::new(room));
     vox.routing.sends.push(send);
-    let mut insert = Insert::new("gain");
+    let mut insert = Insert::new("limiter");
     insert
         .moves
         .insert(BYPASS.into(), vec![point(0, 1.)].into());
