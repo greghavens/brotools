@@ -3,7 +3,7 @@ use super::{
     Result,
     clap::{LONG, MOST, is_here},
     presets::Preset,
-    turtle::{Facts, Term},
+    turtle::{Facts, Literal, Term},
     wire::{Room, STEP, Words},
 };
 use std::{
@@ -266,10 +266,92 @@ pub fn read(folder: &Path) -> Result<Vec<Plugin>> {
     let known = known.filter_map(|p| plugin(&own, p, &mut room));
     Ok(known.collect())
 }
-/// The presets for this plug-in in its own bundle and in those beside it, where hands and
-/// other programs put theirs. One that has more in it than controls is left out, and so is
-/// one that cannot be read as a whole or sets what the plug-in does not have.
+/// A portable state property with its key, atom type, flags and payload.
+pub type Property = (String, String, u32, Vec<u8>);
+
+fn scalar(value: &Term) -> Option<(&'static str, Vec<u8>)> {
+    let Term::Text(text, kind) = value else {
+        return None;
+    };
+    let kind = match kind {
+        Literal::Typed(uri) => uri.strip_prefix("http://www.w3.org/2001/XMLSchema#")?,
+        Literal::Plain => "string",
+        Literal::Bare if matches!(&**text, "true" | "false") => "boolean",
+        // Do not guess the width of an untyped number.
+        _ => return None,
+    };
+    Some(match kind {
+        "int" => ("Int", text.parse::<i32>().ok()?.to_le_bytes().to_vec()),
+        "long" => ("Long", text.parse::<i64>().ok()?.to_le_bytes().to_vec()),
+        "float" => (
+            "Float",
+            text.parse::<f32>()
+                .ok()
+                .filter(|n| n.is_finite())?
+                .to_le_bytes()
+                .to_vec(),
+        ),
+        "double" => (
+            "Double",
+            text.parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())?
+                .to_le_bytes()
+                .to_vec(),
+        ),
+        "boolean" => {
+            let bit = match &**text {
+                "false" | "0" => 0i32,
+                "true" | "1" => 1,
+                _ => return None,
+            };
+            ("Bool", bit.to_le_bytes().to_vec())
+        }
+        "string" => (
+            "String",
+            std::ffi::CString::new(text.as_bytes())
+                .ok()?
+                .into_bytes_with_nul(),
+        ),
+        _ => return None,
+    })
+}
+
+fn properties(facts: &Facts, node: &Term) -> Option<Vec<Property>> {
+    let Term::Blank(_) = node else { return None };
+    let fields = facts.properties(node);
+    if fields.is_empty() || fields.len() > super::wire::KNOBS {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut room = super::wire::SAYS / 2;
+    let mut all = Vec::new();
+    for (key, term) in fields {
+        if !seen.insert(key) {
+            return None;
+        }
+        let (kind, bytes) = scalar(term)?;
+        let atom = format!("http://lv2plug.in/ns/ext/atom#{kind}");
+        room = room.checked_sub(key.len() + atom.len() + bytes.len() + 20)?;
+        // LV2_STATE_IS_POD | LV2_STATE_IS_PORTABLE
+        all.push((key.to_string(), atom, 3, bytes));
+    }
+    Some(all)
+}
+
+/// Presets that need only controls.
 pub fn presets(folder: &Path, uri: &str) -> Result<Vec<Preset>> {
+    presets_with_state(folder, uri, |_| None)
+}
+
+/// Presets in the plug-in bundle and its neighbors. The helper checks and packages
+/// the properties with the same codec it uses to save a session.
+pub fn presets_with_state(
+    folder: &Path,
+    uri: &str,
+    encode: impl Fn(Vec<Property>) -> Option<super::presets::State>,
+) -> Result<Vec<Preset>> {
+    let mut room = super::wire::SAYS - 64;
     const SETS: &str = "http://lv2plug.in/ns/ext/presets#";
     let plugin = read(folder)?.into_iter().find(|p| p.uri == uri);
     let ports = plugin.ok_or("the bundle has no such plug-in")?.ports;
@@ -282,6 +364,9 @@ pub fn presets(folder: &Path, uri: &str) -> Result<Vec<Preset>> {
     let others = around.take(MOST).filter(|p| p != folder);
     let (mut made, kind) = (vec![], format!("{SETS}Preset"));
     for folder in std::iter::once(folder.to_path_buf()).chain(others) {
+        if made.len() == super::presets::MOST {
+            break;
+        }
         let Ok(mut own) = Bundle::open(&folder) else {
             continue;
         };
@@ -308,8 +393,17 @@ pub fn presets(folder: &Path, uri: &str) -> Result<Vec<Preset>> {
             }
             let (facts, more) = (&own.facts, "http://lv2plug.in/ns/ext/state#state");
             let name = facts.text(&one, "http://www.w3.org/2000/01/rdf-schema#label");
-            let Some(name) = name.filter(|_| facts.of(&one, more).next().is_none()) else {
-                continue;
+            let Some(name) = name else { continue };
+            let mut states = facts.of(&one, more);
+            let state = match (states.next(), states.next()) {
+                (None, None) => None,
+                (Some(node), None) => {
+                    let Some(saved) = properties(facts, node).and_then(&encode) else {
+                        continue;
+                    };
+                    Some(saved)
+                }
+                _ => continue,
             };
             let mut seen = BTreeSet::new();
             let (number, symbol) = (format!("{SETS}value"), core("symbol"));
@@ -329,12 +423,23 @@ pub fn presets(folder: &Path, uri: &str) -> Result<Vec<Preset>> {
             };
             let port = core("port");
             let values = facts.of(&one, &port).map(value).collect::<Option<Vec<_>>>();
-            if let Some(values) = values.filter(|v| !v.is_empty()) {
-                made.push(Preset {
+            if let Some(values) = values
+                .filter(|v| v.len() <= super::wire::KNOBS && (!v.is_empty() || state.is_some()))
+            {
+                let preset = Preset {
                     name: name.chars().filter(|c| !c.is_control()).collect(),
                     values: values.into_iter().collect(),
-                    state: None,
-                });
+                    state,
+                };
+                let needed = serde_json::to_vec(&preset)?.len() + 1;
+                if needed > room {
+                    continue;
+                }
+                room -= needed;
+                made.push(preset);
+                if made.len() == super::presets::MOST {
+                    break;
+                }
             }
         }
     }
