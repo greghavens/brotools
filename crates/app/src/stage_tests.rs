@@ -813,6 +813,28 @@ fn bused() -> Result<(Desk, Session)> {
     Ok((desk, doc))
 }
 #[test]
+fn a_live_bus_is_heard_once_during_insert_handoffs() -> Result<()> {
+    for command in [0, PAUSE, 501] {
+        let (mut desk, mut doc) = bused()?;
+        let project = desk.dir.path().join("Chain.brotools");
+        doc.tracks[0].mute = true;
+        desk.rig.late[1] = 0;
+        desk.constant = Some(0.5);
+        desk.steps(20);
+        let mut pool = MediaPool::default();
+        let mut old = desk.out.play(doc.metered(&project, &mut pool)?, None)?;
+        desk.steps(15);
+        let next = desk
+            .out
+            .following(doc.metered(&project, &mut pool)?, &mut old, true)?;
+        next.ctrl.command.store(command, SeqCst);
+        for x in desk.steps(12) {
+            assert!((x - 0.5).abs() < 1e-4, "{command} {x}");
+        }
+    }
+    Ok(())
+}
+#[test]
 fn a_live_bus_keeps_its_level_through_any_change_of_players() -> Result<()> {
     let (mut desk, mut doc) = bused()?;
     let project = desk.dir.path().join("Bused.brotools");
