@@ -728,6 +728,7 @@ impl Serving {
         let way = Way {
             own: own.clone(),
             to,
+            wish: None,
         };
         let own = Self {
             line,
@@ -844,7 +845,7 @@ struct Keeper {
     spare: Arc<Mutex<Spare>>,
     /// See `Hosting::plan` and `Hosting::wish`.
     plan: Plans,
-    wish: Arc<AtomicU64>,
+    wish: Arc<Mutex<u64>>,
     /// Of the settings that it has, see `Hosting::tail`.
     tail: Arc<AtomicU32>,
     words: SyncSender<Word>,
@@ -1057,14 +1058,15 @@ impl Keeper {
         }
     }
     /// Has this one go on in the place of the one that plays.
-    fn follow(&self, ready: Ready) -> Result<Serving> {
-        let (new, way) = Serving::begin(
+    fn follow(&self, ready: Ready, wish: Option<u64>) -> Result<Serving> {
+        let (new, mut way) = Serving::begin(
             ready,
             &self.words,
             &self.settings,
             &self.status,
             &self.window,
         )?;
+        way.wish = wish;
         let sent = self.words.send(Word::Next(way));
         sent.map_err(|_| "nobody gives out the blocks")?;
         Ok(new)
@@ -1116,7 +1118,7 @@ impl Keeper {
             }
             let mut fault = None;
             let stands = |n: &Serving| n.own.stands.load(Relaxed);
-            let wish = self.wish.load(Relaxed);
+            let wish = *lock(&self.wish);
             let old = |n: &(_, Option<Plan>)| n.1.as_ref().is_some_and(|p| p.wish != wish);
             if let Some(new) = next.take_if(|n| stands(&n.0) == give::PLAYS) {
                 self.change(&mut plays, new);
@@ -1143,7 +1145,7 @@ impl Keeper {
                 ready.base = settings.with(|l| l.beside());
                 // It is heard with these, and gets no edit that is made until then.
                 ready.base.laid += 1;
-                match self.follow(ready) {
+                match self.follow(ready, Some(plan.wish)) {
                     Ok(new) => next = Some((new, Some(plan))),
                     Err(e) => plan.ends(Err(e.to_string())),
                 }
@@ -1153,7 +1155,7 @@ impl Keeper {
                 Came::Next(ready) => {
                     let own = ready.base.generation;
                     let begun = match &plays {
-                        Some(_) => self.follow(*ready).map(|n| next = Some((n, None))),
+                        Some(_) => self.follow(*ready, None).map(|n| next = Some((n, None))),
                         None => {
                             let window = &self.window;
                             let new =
@@ -1308,7 +1310,7 @@ pub struct Hosting {
     plan: Plans,
     /// The number of the last wish for other settings. Whatever is done for an older one ends,
     /// wherever it is.
-    wish: Arc<AtomicU64>,
+    wish: Arc<Mutex<u64>>,
     /// Controls that it left out, and settings that it has no place for.
     left: [usize; 2],
     /// What its key input is called, and whether that is there and has a source.
@@ -1430,7 +1432,7 @@ impl Hosting {
             wish,
         };
         let mut place = lock(&self.plan);
-        let late = match self.wish.load(Relaxed) == wish {
+        let late = match *lock(&self.wish) == wish {
             true => place.replace(plan),
             false => Some(plan),
         };
@@ -1444,14 +1446,18 @@ impl Hosting {
     /// that are on their way are not heard any more, unless they are already.
     pub(crate) fn withdraw(&self) -> u64 {
         let mut place = lock(&self.plan);
-        let wish = self.wish.fetch_add(1, Relaxed) + 1;
+        let wish = {
+            let mut wish = lock(&self.wish);
+            *wish += 1;
+            *wish
+        };
         let old = place.take();
         drop(place);
         thread::spawn(move || drop(old));
         wish
     }
     pub(crate) fn wish(&self) -> u64 {
-        self.wish.load(Relaxed)
+        *lock(&self.wish)
     }
     /// Automation will have these controls elsewhere at rest. Whoever plays now does not hear
     /// of that.
@@ -1548,7 +1554,7 @@ impl Hosting {
     }
     fn keep(&self, rate: u32, to: Consumer<Block>, from: Producer<Back>, status: &Arc<Status>) {
         let (words, heard) = sync_channel(4 * ROOM);
-        let giver = Giver::new(to, from, status.clone(), rate);
+        let giver = Giver::new(to, from, status.clone(), self.wish.clone(), rate);
         let thread = thread::Builder::new().name("plug-in blocks".into());
         if thread.spawn(move || giver.run(&heard)).is_err() {
             status.fail("the system starts no thread");
@@ -1977,7 +1983,7 @@ mod tests {
             let (mut to, asks) = RingBuffer::new(ROOM);
             let (from, _back) = RingBuffer::new(ROOM);
             (0..10).for_each(|n| to.push(block(n, 0)).unwrap());
-            let mut giver = Giver::new(asks, from, Arc::default(), 48_000);
+            let mut giver = Giver::new(asks, from, Arc::default(), Arc::default(), 48_000);
             giver.catch_up(now);
             assert_eq!(giver.to.pop().unwrap().number, first, "{now}");
         }
