@@ -45,6 +45,8 @@ pub(super) struct Phrase {
 /// What a track has in the file, and all notes that the engine plays.
 pub(super) struct Part {
     phrases: Vec<Phrase>,
+    /// Rows in the clip list only. No playlist may refer to them.
+    unplaced: Vec<Phrase>,
     played: Vec<Note>,
     controls: Vec<Control>,
 }
@@ -156,6 +158,76 @@ fn streams(session: &Session, track: usize) -> Result<(Moves, Vec<String>)> {
     let lost = lost.into_iter().filter(|l| l.0).map(|l| l.1.to_owned());
     let own = if pedal.is_empty() { wheel } else { pedal };
     Ok((own, lost.collect()))
+}
+
+/// A muted clip can be stored without placing it on a playlist. Read its
+/// own window so a different layer cannot supply its notes. If any visible
+/// event cannot be stored faithfully, leave the clip out and explain why.
+fn unplaced(clip: &brotools_engine::Clip, fallback: String, ppq: u64) -> Result<Phrase> {
+    let source = clip.props.notes.as_ref().ok_or("missing note data")?;
+    let ticks = source.window_ticks();
+    let (at, end) = (fine(ticks.start, ppq)?, fine(ticks.end, ppq)?);
+    let name = clip
+        .props
+        .name
+        .clone()
+        .filter(|n| !n.is_empty())
+        .unwrap_or(fallback);
+    if name.len() > 255 || name.chars().any(char::is_control) {
+        return Err("unsupported clip name".into());
+    }
+    if at >= end || end >= 1 << 48 {
+        return Err("unsupported clip range".into());
+    }
+    let mut notes = Vec::new();
+    let mut controls = Vec::<Control>::new();
+    for item in source.window_events() {
+        let (event, off) = item?;
+        if event.muted() {
+            return Err("individually muted notes".into());
+        }
+        if event.has_performance() {
+            return Err("stored performance edits".into());
+        }
+        let on = fine(event.tick, ppq)?;
+        match (event.status, event.data.as_slice(), off) {
+            (0x90, [key, velocity], Some(off)) if *velocity > 0 => {
+                let stop = fine(off.tick, ppq)?;
+                if stop <= on || stop > end {
+                    return Err("a note has no length or rings past the clip".into());
+                }
+                notes.push(Note {
+                    at: on,
+                    end: stop,
+                    key: *key,
+                    velocity: *velocity,
+                    release: off.data[1],
+                    channel: 0,
+                    stop: 0,
+                });
+            }
+            (0xb0, [number, value], None)
+                if CONTROLS.contains(number)
+                    && controls.first().is_none_or(|c| c.number == *number) =>
+            {
+                controls.push(Control {
+                    at: i64::try_from(on)?,
+                    number: *number,
+                    value: *value,
+                });
+            }
+            _ => return Err("unsupported MIDI events or channels".into()),
+        }
+    }
+    notes.sort_by_key(|n| n.at);
+    controls.sort_by_key(|c| c.at);
+    Ok(Phrase {
+        name,
+        at,
+        end,
+        notes,
+        controls,
+    })
 }
 
 /// What the file has of a track, and what not. `parts` are its clips as they are heard.
@@ -278,15 +350,35 @@ pub(super) fn part(
         ),
     ];
     let lost = lost.into_iter().filter(|l| l.0).map(|l| l.1.to_owned());
-    let muted = t.clips.iter().filter(|c| c.muted && c.holds_notes());
+    let mut unlisted = Vec::new();
+    let mut unplaced_clips = Vec::new();
+    for (index, clip) in t
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.muted && c.holds_notes())
+    {
+        let label = format!("{}-{:02}", t.name, index + 1);
+        match unplaced(clip, label, ppq) {
+            Ok(phrase) => unplaced_clips.push(phrase),
+            Err(why) => unlisted.push(format!(
+                "muted MIDI clip {} left out because of {why}",
+                index + 1
+            )),
+        }
+    }
     let counted = [
         (short, "notes without any length, which are left out"),
         (joined, "edges between MIDI clips that a note rings across"),
-        (muted.count(), "muted MIDI clips, which are left out"),
     ];
-    let lost = lost.chain(unmoved).chain(counts(&counted)).collect();
+    let lost = lost
+        .chain(unmoved)
+        .chain(counts(&counted))
+        .chain(unlisted)
+        .collect();
     let part = Part {
         phrases,
+        unplaced: unplaced_clips,
         played,
         controls,
     };
@@ -353,6 +445,10 @@ pub(super) fn differences(opened: &Session, track: usize, part: &Part) -> Result
         }
     }
     Ok(counts(&[
+        (
+            part.unplaced.len(),
+            "muted MIDI clip placements and mute states. These clips are in the Clip List only",
+        ),
         (missing, "notes, which are missing or end elsewhere there"),
         (
             sounding,
@@ -625,7 +721,16 @@ pub(super) fn write(raw: &[u8], tracks: &mut [(String, Part)]) -> Result<Vec<u8>
     let place = |name: &String| mixer.strips.iter().position(|s| s.name == *name);
     tracks.sort_by_key(|t| place(&t.0));
     let (mut chunks, mut clips, mut lists) = (vec![], vec![], vec![]);
-    for (row, (name, Part { phrases, .. })) in tracks.iter().enumerate() {
+    for (
+        row,
+        (
+            name,
+            Part {
+                phrases, unplaced, ..
+            },
+        ),
+    ) in tracks.iter().enumerate()
+    {
         let n = place(name).ok_or("a strip has no name of its own")?;
         let own = tree.table(0x2624)?.nodes().nth(n);
         let own = own.ok_or("a strip is missing")?;
@@ -635,7 +740,7 @@ pub(super) fn write(raw: &[u8], tracks: &mut [(String, Part)]) -> Result<Vec<u8>
         looks::put(own, Some(&look.comments), Some(color))?;
         listed(&mut tree, &mixer.strips[n].id)?;
         lists.push(playlist(name, phrases, clips.len(), origin)?);
-        for phrase in phrases {
+        for phrase in phrases.iter().chain(unplaced) {
             let n = clips.len();
             let id = super::add::identifier(&format!("{seed} notes {n}"));
             chunks.push(chunk(phrase, &id)?);
