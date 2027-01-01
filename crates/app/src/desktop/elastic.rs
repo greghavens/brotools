@@ -7,6 +7,8 @@ use brotools_engine::{
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const NAME: &str = "Elastic Audio";
+/// The same for clips that sound that way already.
+pub(super) const FILES: &str = "Elastic Audio Files";
 /// Pixels beside a line that count as on it.
 const NEAR: f32 = 5.;
 
@@ -37,6 +39,8 @@ pub(super) struct Warps {
     drag: Option<Drag>,
     /// Sounds to quantize once they are found.
     waits: Option<Asked>,
+    /// Clips that went along with the tempo wait for their files.
+    render: bool,
     /// What the render under way has to say beside what it does.
     pub said: Option<String>,
     /// The Trim tool stretches clips.
@@ -53,6 +57,16 @@ impl Warps {
         let props = &doc.tracks[track].props;
         let id = props.mark.id();
         props.elastic.is_some() && id.is_some_and(|id| self.shown.contains(&id))
+    }
+    /// Clips that have just gone along with the tempo. What plays goes on with them, and
+    /// those that belong into files are written next.
+    pub fn follow(&mut self, old: &Session, new: &Session, carry: &mut bool) {
+        let bent = |(a, b): (&brotools_engine::Track, &brotools_engine::Track)| {
+            b.props.real_time && a.clips != b.clips
+        };
+        let mut all = old.tracks.iter().zip(&new.tracks);
+        *carry |= old.song != new.song && all.any(bent);
+        self.render = !new.to_render().is_empty();
     }
     pub fn let_go(&mut self) {
         self.drag = None;
@@ -271,6 +285,11 @@ impl Studio {
             }
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        if std::mem::take(&mut self.warps.render)
+            && let Err(e) = self.render_bent()
+        {
+            self.status = format!("Error · {e}");
+        }
         let Some(doc) = &self.doc else { return };
         let rows = (0..doc.tracks.len()).filter(|&t| self.warps.shows(doc, t));
         let sight = (self.edits, rows.collect::<BTreeSet<_>>());
@@ -306,6 +325,21 @@ impl Studio {
         let now = self.stretch_live(&tracks);
         self.stretch_by(now, move |doc, path, pool, reserved, watch| {
             doc.warp_clips(path, pool, &edits, reserved, watch)
+        })
+    }
+    /// Writes the files of clips that went along with the tempo. Until then they are made
+    /// while they play.
+    fn render_bent(&mut self) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let clips = doc.to_render();
+        if clips.is_empty() {
+            return Ok(());
+        }
+        self.render(FILES, move |doc, path, pool, reserved, watch| {
+            Ok(Committed {
+                files: doc.process_clips(path, pool, &clips, reserved, watch)?,
+                ..Default::default()
+            })
         })
     }
     /// All of these tracks stretch in real time.
