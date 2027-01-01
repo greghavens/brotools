@@ -681,6 +681,64 @@ impl Session {
         let edits = edits.iter().map(|(own, e)| (*own, Change::Edit(*e)));
         self.warp_all(project, pool, &edits.collect::<Vec<_>>(), (reserved, watch))
     }
+    /// Makes what these tracks have in a range last that many frames from its start on. All
+    /// clips keep their places within it. What lay where it is longer now gives way.
+    pub fn fit_range(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        (tracks, range, frames): (&BTreeSet<usize>, std::ops::Range<u64>, u64),
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Vec<NewFile>> {
+        let length = range.end.saturating_sub(range.start);
+        if length == 0 || frames == 0 {
+            return Err("select a range first".into());
+        }
+        let last = range.start.checked_add(frames);
+        let last = last.ok_or("the selection would leave the session")?;
+        let mut files = vec![];
+        self.staged(|doc| {
+            let tracks = doc.linked(tracks.iter().copied());
+            if tracks.iter().any(|&t| doc.elastic(t).0.is_some()) {
+                return Err("tracks with Elastic Audio are warped instead".into());
+            }
+            doc.separate_range(&tracks, range.clone())?;
+            if last > range.end {
+                doc.clear_range(&tracks, range.end..last, false)?;
+            }
+            let to = |at: u64| {
+                let by = u128::from(at - range.start) * u128::from(frames);
+                let by = (by + u128::from(length) / 2) / u128::from(length);
+                range.start + by as u64
+            };
+            let (mut moves, mut edits) = (ClipMoves::new(), vec![]);
+            for &t in &tracks {
+                let upper = doc.linked([t]).first() == Some(&t);
+                for (c, clip) in doc.tracks[t].clips.iter().enumerate() {
+                    let end = clip.start + clip.frames;
+                    if clip.start < range.start || end > range.end || clip.holds_notes() {
+                        continue;
+                    }
+                    if !clip.props.groups.is_empty() {
+                        return Err("ungroup the clips first".into());
+                    }
+                    let by = to(clip.start) as i64 - clip.start as i64;
+                    moves.insert((t, c), by);
+                    if upper {
+                        edits.push(((t, c), WarpEdit::Stretch(false, to(end))));
+                    }
+                }
+            }
+            if edits.is_empty() {
+                return Err("select audio clips first".into());
+            }
+            doc.displace(&moves)?;
+            files = doc.warp_clips(project, pool, &edits, reserved, watch)?;
+            Ok(())
+        })?;
+        Ok(files)
+    }
     /// The same for several warp markers of each clip at once.
     pub fn move_warps(
         &mut self,
