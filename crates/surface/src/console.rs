@@ -1,7 +1,7 @@
 //! The control port of a Digi 002 or 003 console on Linux, byte for byte. The
 //! sequencer that other MIDI goes through splits the pairs of bytes that move
 //! the faders of a Digi 002.
-use crate::Port;
+use crate::{Port, Protocol};
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read, Write},
@@ -35,6 +35,16 @@ fn list() -> Vec<(String, String)> {
 
 pub(crate) fn owns(name: &str) -> bool {
     name.ends_with(LABEL)
+}
+/// Whether this is the port of a console that speaks so. Only its model counts, and not
+/// what the system calls its card.
+pub(crate) fn serves(name: &str, protocol: Protocol) -> bool {
+    let card = name.strip_suffix(LABEL).and_then(|n| n.rsplit_once(" ["));
+    card.is_some_and(|(model, _)| match protocol {
+        Protocol::Digi002 => model.contains("002"),
+        Protocol::Digi003 => model.contains("003"),
+        _ => false,
+    })
 }
 pub(crate) fn names() -> Vec<String> {
     list().into_iter().map(|(name, _)| name).collect()
