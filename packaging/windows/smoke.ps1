@@ -14,7 +14,16 @@ function Run($file) {
     $process = Start-Process -FilePath $file -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
     Check "$(Split-Path -Leaf $file) exits cleanly" ($process.ExitCode -eq 0)
 }
+$ptxId = 'BroTools.PtxSession'
+$previous = 'BroTools.PreviousSession'
 foreach ($pass in 'install', 'upgrade in place') {
+    if ($pass -eq 'upgrade in place') {
+        # Emulate an older installation with a different PTX identifier.
+        Check 'the test identifier is free' (-not (Test-Path "$classes\$previous"))
+        Rename-Item -LiteralPath "$classes\$ptxId" -NewName $previous
+        Rename-ItemProperty -LiteralPath "$classes\.ptx\OpenWithProgids" -Name $ptxId -NewName $previous
+        $ptxId = $previous
+    }
     Run (Resolve-Path -LiteralPath $Setup).Path
     Check "$pass runs" ((& "$app\brotools.exe" --version) -eq "Bro Tools $Version")
     # Alone it only says that Bro Tools has to start it, so it runs here.
@@ -23,7 +32,9 @@ foreach ($pass in 'install', 'upgrade in place') {
     Check "$pass has the plug-in helper" ((Get-Content -Raw $told) -match 'only Bro Tools')
     Check "$pass has a Start menu entry" (Test-Path -LiteralPath $menu)
     Check "$pass opens .brotools files" ((Get-Item "$classes\.brotools").GetValue('') -eq 'BroTools.Session')
-    Check "$pass offers to open .ptx files" ((Get-Item "$classes\.ptx\OpenWithProgids").GetValueNames() -contains 'BroTools.PtxSession')
+    Check "$pass offers to open .ptx files" ((Get-Item "$classes\.ptx\OpenWithProgids").GetValueNames() -contains $ptxId)
+    $ptxIds = @((Get-Item "$classes\.ptx\OpenWithProgids").GetValueNames() | Where-Object { $_ -like 'BroTools.*Session' })
+    Check "$pass has one PTX registration" ($ptxIds.Count -eq 1)
     Check "$pass uses the installed program" ((Get-Item "$classes\BroTools.Session\shell\open\command").GetValue('') -eq "`"$app\Bro Tools.exe`" `"%1`"")
     $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Bro Tools')
     Check "$pass leaves one installed version" ($entries.Count -eq 1 -and $entries[0].DisplayVersion -eq $Version)
@@ -60,6 +71,6 @@ Run "$app\unins000.exe"
 for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $app); $i++) { Start-Sleep -Milliseconds 500 }
 Check 'uninstall removes the program' (-not (Test-Path -LiteralPath $app))
 Check 'uninstall removes the Start menu entry' (-not (Test-Path -LiteralPath $menu))
-foreach ($key in 'BroTools.Session', 'BroTools.PtxSession', '.brotools') {
+foreach ($key in 'BroTools.Session', 'BroTools.PtxSession', $previous, '.brotools') {
     Check "uninstall removes $key" (-not (Test-Path -LiteralPath "$classes\$key"))
 }
