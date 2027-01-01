@@ -38,23 +38,29 @@ const CLOSES: usize = 64;
 /// One after the other, as it happened.
 #[derive(Debug)]
 pub enum Said {
-    Hand(HandMove),
+    /// In the window with this number, or in none.
+    Hand(u64, HandMove),
     /// With the number of the opening, or of the closing that asked for it.
     Pane(u64, Told),
 }
 struct Row {
+    /// The window that is open. Nothing is said for it behind its end.
+    window: u64,
     left: VecDeque<Said>,
     ring: Producer<Said>,
 }
 impl Row {
     /// Values are merged, and nothing else is ever left out.
     fn say(&mut self, said: Said) {
-        if let Said::Hand(HandMove::To(id, to)) = said {
+        if let Said::Pane(number, pane) = &said {
+            self.window = if *pane == Told::Open { *number } else { 0 };
+        }
+        if let Said::Hand(_, HandMove::To(id, to)) = said {
             let last = self.left.iter_mut().rev().find(|s| match s {
-                Said::Hand(HandMove::On(n) | HandMove::To(n, _) | HandMove::Off(n)) => *n == id,
+                Said::Hand(_, HandMove::On(n) | HandMove::To(n, _) | HandMove::Off(n)) => *n == id,
                 _ => true,
             });
-            if let Some(Said::Hand(HandMove::To(_, old))) = last {
+            if let Some(Said::Hand(_, HandMove::To(_, old))) = last {
                 *old = to;
                 return;
             }
@@ -77,6 +83,10 @@ impl Talk {
         let mut own = lock(&self.0);
         own.say(said);
         own.flush();
+    }
+    pub fn hand(&self, hand: HandMove) {
+        let window = lock(&self.0).window;
+        self.say(Said::Hand(window, hand));
     }
     /// Passes on what had no room. Returns whether anybody still listens.
     pub fn flush(&self) -> bool {
@@ -132,13 +142,18 @@ pub struct Line {
     pub talk: Talk,
     /// The window is open, as far as this thread has heard.
     pub open: bool,
+    window: u64,
 }
 impl Line {
     /// The main thread looks after it from now on.
     pub fn new(main: &Sender<Word>) -> Self {
         let (ring, told) = RingBuffer::new(READY);
         let left = VecDeque::new();
-        let talk = Talk(Arc::new(Mutex::new(Row { left, ring })));
+        let talk = Talk(Arc::new(Mutex::new(Row {
+            window: 0,
+            left,
+            ring,
+        })));
         let own = talk.clone();
         let _ = main.send(Word::Watch(Box::new(move || own.flush())));
         Self {
@@ -151,6 +166,7 @@ impl Line {
                 done: AtomicU64::new(0),
             }),
             open: false,
+            window: 0,
         }
     }
     /// Takes what Bro Tools asks for the window, on the thread that reads it. `make` is for
@@ -176,11 +192,20 @@ impl Line {
         })
     }
     pub fn said(&mut self) -> Option<Said> {
-        let said = self.told.pop().ok()?;
-        if let Said::Pane(_, pane) = &said {
-            self.open = *pane == Told::Open;
+        loop {
+            let said = self.told.pop().ok()?;
+            match &said {
+                Said::Pane(number, pane) => {
+                    self.open = *pane == Told::Open;
+                    self.window = if self.open { *number } else { 0 };
+                }
+                // Without a window only values count, as what the plug-in does by itself.
+                Said::Hand(0, HandMove::To(..)) => {}
+                Said::Hand(window, _) if *window != 0 && *window == self.window => {}
+                Said::Hand(..) => continue,
+            }
+            return Some(said);
         }
-        Some(said)
     }
     /// The sound goes on while a window does nothing, which may be a menu or a question of
     /// its own. Only once it is to close it has to answer.
