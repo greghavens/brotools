@@ -179,6 +179,14 @@ impl What {
     pub fn on(self, lead: &Track, track: &Track) -> Option<Self> {
         self.playlist().on(lead, track).map(Self::from)
     }
+    /// Where the plug-in in this slot is on a track that follows this one.
+    pub fn slot_on(slot: usize, lead: &Track, track: &Track) -> Option<usize> {
+        let own = Self::Plugin(slot.try_into().ok()?, plugs::BYPASSED).on(lead, track)?;
+        let Self::Plugin(slot, _) = own else {
+            return None;
+        };
+        Some(slot.into())
+    }
     /// Whether some lane of this track is of the same kind, for any of its sends.
     pub fn has_kind(self, track: &Track) -> bool {
         let same = |other: &Self| match (self, *other) {
@@ -1521,8 +1529,10 @@ impl Studio {
         };
         let mut began = false;
         for n in doc.followers(i, what.attribute()) {
-            let alike = what.is_alike(&doc.tracks[i], &doc.tracks[n]);
-            if !self.riding.may_write(doc, n, what) || !fits(&doc.tracks[n]) || !alike {
+            let Some(what) = what.on(&doc.tracks[i], &doc.tracks[n]) else {
+                continue;
+            };
+            if !self.riding.may_write(doc, n, what) || !fits(&doc.tracks[n]) {
                 continue;
             }
             if self.riding.open(n, what).is_none() {
@@ -1546,7 +1556,12 @@ impl Studio {
         let hand = self.riding.hand;
         let rest = self.riding.rest();
         let open = self.riding.holds.iter_mut();
-        for hold in open.filter(|h| h.open && h.what == what) {
+        // The group can have the plug-in in other slots.
+        let same = |own: What| match (own, what) {
+            (What::Plugin(_, a), What::Plugin(_, b)) => a == b,
+            (a, b) => a == b,
+        };
+        for hold in open.filter(|h| h.open && same(h.what)) {
             if let Some(Some(until)) = hold.hands.get_mut(&hand) {
                 *until = rest;
             }
@@ -1614,7 +1629,16 @@ impl Studio {
         // The group moves from where its controls are now.
         let before = doc.clone();
         let mut moved = doc.clone();
+        // Each with its own control, as a plug-in can be in another slot there.
+        let group = doc.followers(i, what.attribute()).into_iter();
+        let group = group.filter_map(|n| {
+            let track = &doc.tracks[n];
+            let own = what.on(&doc.tracks[i], track)?;
+            (!own.is_spot() || !own.is_frozen(track)).then_some((n, own))
+        });
+        let group = group.collect::<BTreeMap<_, _>>();
         for (n, track) in moved.tracks.iter_mut().enumerate() {
+            let what = group.get(&n).copied().unwrap_or(what);
             if what.side().is_none() {
                 if let Some(own) = self.riding.own(doc, n, what, at) {
                     what.stand(track, own);
@@ -1631,15 +1655,9 @@ impl Studio {
             }
         }
         let mut kept = None;
-        let mut group = doc.followers(i, what.attribute());
         if what.is_spot() {
-            let own = |&n: &usize| {
-                let track = &doc.tracks[n];
-                what.is_alike(&doc.tracks[i], track) && !what.is_frozen(track)
-            };
-            group.retain(own);
-            for &n in &group {
-                what.set(&mut moved.tracks[n], At::Spot(goal));
+            for (&n, own) in &group {
+                own.set(&mut moved.tracks[n], At::Spot(goal));
             }
         } else {
             let knob = what.knob().ok_or("a button cannot be turned")?;
@@ -1651,17 +1669,19 @@ impl Studio {
                     1.
                 });
                 let above = above.into_inner().into_iter();
-                for n in above.filter(|n| !group.contains(n)) {
+                for n in above.filter(|n| !group.contains_key(n)) {
                     moved.tracks[n].stand(1.);
                 }
             }
             moved.turn(i, knob, goal, false)?;
         }
-        let writes = group.iter().any(|&n| self.riding.open(n, what).is_some());
-        let trimmed = group.iter().copied();
-        let trimmed = trimmed.filter(|&n| self.riding.trims(doc, n, what));
-        let trimmed = trimmed.collect::<BTreeSet<_>>();
-        for &n in &trimmed {
+        let writes = group
+            .iter()
+            .any(|(&n, &what)| self.riding.open(n, what).is_some());
+        let trimmed = group.iter().map(|(&n, &what)| (n, what));
+        let trimmed = trimmed.filter(|&(n, what)| self.riding.trims(doc, n, what));
+        let trimmed = trimmed.collect::<BTreeMap<_, _>>();
+        for (&n, &what) in &trimmed {
             // Others of the group take no part in it.
             let hold = self.riding.open(n, what);
             let hold = hold.filter(|_| !self.riding.leaves(doc, n, what));
@@ -1674,7 +1694,7 @@ impl Studio {
                 return Err(format!("{name} cannot be that loud with its automation").into());
             }
         }
-        for &n in &group {
+        for (&n, &what) in &group {
             // It is still played, but takes no more moves.
             if self.riding.leaves(doc, n, what) {
                 continue;
@@ -1689,7 +1709,7 @@ impl Studio {
                 track.props.over.clone_from(&moved.tracks[n].props.over);
                 continue;
             };
-            let trims = trimmed.contains(&n);
+            let trims = trimmed.contains_key(&n);
             let level = match level {
                 At::Level(level) if trims => At::Trim(level),
                 level => level,
@@ -1719,11 +1739,11 @@ impl Studio {
             track.props.over.clone_from(&moved.tracks[n].props.over);
         }
         if self.keep_step(before, writes) {
-            let own = |h: &&mut Hold| h.open && group.contains(&h.track) && h.what == what;
+            let own = |h: &&mut Hold| h.open && group.get(&h.track) == Some(&h.what);
             let holds = self.riding.holds.iter_mut().filter(own);
             holds.for_each(|h| h.grouped = true);
         }
-        Ok(kept.map(|n| self.tell_kept(n, what)))
+        Ok(kept.map(|n| self.tell_kept(n, group.get(&n).copied().unwrap_or(what))))
     }
     /// A group was moved. What was simply set goes into one step with what the
     /// others write, also if that begins later. Returns whether it did.

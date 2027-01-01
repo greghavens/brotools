@@ -366,9 +366,9 @@ pub(super) fn explain(plugs: &Plugs, doc: &mut Session, track: usize, slot: usiz
     };
     all.insert(track);
     for i in all {
-        if doc.tracks[i].holds_insert(slot) {
-            continue;
-        }
+        let slot = riding::What::slot_on(slot, &doc.tracks[track], &doc.tracks[i]);
+        let slot = slot.filter(|&slot| !doc.tracks[i].holds_insert(slot));
+        let Some(slot) = slot else { continue };
         let insert = doc.tracks[i].inserts.get_mut(slot);
         let kept = insert.and_then(|i| i.foreign.as_mut());
         let Some(kept) = kept.filter(|k| (&k.format, &k.id) == (&own.0, &own.1)) else {
