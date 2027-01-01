@@ -8,6 +8,10 @@ use std::{borrow::Cow, fmt, sync::Arc};
 pub trait Outside: Send {
     /// Replaces the audio with what was made of it, as late as `Host::latency`.
     fn run(&mut self, audio: &mut [Frame]);
+    /// The same with the sound of its key input at the same samples, if that has a source.
+    fn run_keyed(&mut self, audio: &mut [Frame], _key: Option<&[Frame]>) {
+        self.run(audio);
+    }
     /// The controls that `ride` counts. Called once, ahead of the audio.
     fn drive(&mut self, _ids: &[u32]) {}
     /// Has this one of them go to this place between its least and its most value, from the
@@ -78,6 +82,8 @@ pub struct Place<'a> {
     pub track: &'a str,
     pub rate: u32,
     pub how: Use,
+    /// Its key input has a source.
+    pub keyed: bool,
     /// Whoever waits for the file can give up on it.
     pub watch: Option<&'a Arc<Watch>>,
 }
@@ -164,6 +170,7 @@ impl Session {
                                 track: &track.name,
                                 rate: self.sample_rate,
                                 how,
+                                keyed: insert.key.is_some(),
                                 watch: pool.watch.as_ref(),
                             },
                         ),
@@ -225,6 +232,7 @@ pub(super) fn refuse<S: serde::Serializer>(
 pub(super) static OUTSIDE: Spec = Spec {
     id: "outside",
     name: "Outside",
+    keyed: true,
     ..PLAIN
 };
 pub(super) struct Far {
@@ -234,8 +242,8 @@ pub(super) struct Far {
 }
 impl Process for Far {
     fn set(&mut self, _: &[f32]) {}
-    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
-        self.own.run(audio);
+    fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        self.own.run_keyed(audio, key);
         0.
     }
     fn ride(&mut self, n: usize, spot: f32) {

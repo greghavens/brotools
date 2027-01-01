@@ -261,6 +261,8 @@ pub(super) type Stopped = StoppedPluginAudioProcessor<Tools>;
 pub(super) struct Ports {
     pub channels: Vec<usize>,
     pub main: usize,
+    /// The first that is beside the way of the track, and what it is called.
+    pub key: Option<(usize, String)>,
 }
 /// A plug-in that is ready to play.
 pub(super) struct Ready {
@@ -268,6 +270,36 @@ pub(super) struct Ready {
     pub latency: u32,
     pub ports: [Ports; 2],
     pub table: Arc<Table>,
+}
+/// What a key input is called, which is never nothing.
+pub(super) fn key_name(name: &[u8]) -> String {
+    let name = String::from_utf8_lossy(name);
+    let name = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(brotools_hosting::clap::LONG);
+    let name = name.collect::<String>();
+    match name.trim() {
+        "" => "Side Chain".into(),
+        name => name.into(),
+    }
+}
+/// Puts the sound of a track into the first channels that there are.
+pub(super) fn spread<T: AsMut<[f32]>>(to: &mut [T], from: &[[f32; 2]; BLOCK]) {
+    match to {
+        [] => {}
+        [one] => {
+            for (x, frame) in one.as_mut().iter_mut().zip(from) {
+                *x = (frame[0] + frame[1]) / 2.;
+            }
+        }
+        [left, right, ..] => {
+            for (side, to) in [left, right].into_iter().enumerate() {
+                let to = to.as_mut().iter_mut().zip(from);
+                to.for_each(|(x, frame)| *x = frame[side]);
+            }
+        }
+    }
 }
 /// Sets a control, from this frame of the next block on.
 pub(super) fn turn(id: u32, at: usize, value: f64) -> Option<ParamValueEvent> {
@@ -629,7 +661,7 @@ impl One {
             return Err(format!("it has {count} audio {way}s").into());
         }
         let mut ports = Ports::default();
-        let mut main = vec![];
+        let (mut main, mut names) = (vec![], vec![]);
         for n in 0..count {
             let mut room = AudioPortInfoBuffer::new();
             let port = all.get(&plugin, n, input, &mut room);
@@ -640,6 +672,7 @@ impl One {
             if port.flags.contains(AudioPortFlags::IS_MAIN) {
                 main.push(n as usize);
             }
+            names.push(key_name(port.name));
             ports.channels.push(port.channel_count as usize);
         }
         ports.main = match (&main[..], count) {
@@ -651,6 +684,10 @@ impl One {
                 return Err(format!("{many} of its {count} audio {way}s are the main one").into());
             }
         };
+        // Only another one can be for a key.
+        let others = names.into_iter().enumerate();
+        let mut others = others.filter(|(n, _)| *n != ports.main && ports.channels[*n] > 0);
+        ports.key = others.next();
         match ports.channels[ports.main] {
             1 | 2 => Ok(ports),
             n => Err(format!("its main {way} has {n} channels, not one or two").into()),

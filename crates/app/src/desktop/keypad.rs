@@ -134,7 +134,7 @@ fn stroke(event: &egui::Event, locked: bool) -> Option<Stroke> {
         return None;
     };
     let pad = PADS.iter().find(|p| Some(p.0) == *physical_key);
-    let start = edit_menus::START.is_some_and(|s| modifiers.matches_exact(s));
+    let start = start::exact(*modifiers, start::START);
     let plain = locked && modifiers.is_none();
     let own = match (pad.map(|p| p.1), key) {
         (Some(Pad::Digit(n)), _) if start || plain => Stroke::Digit(n, start),
@@ -317,7 +317,7 @@ fn is_automation(event: &egui::Event) -> bool {
         pressed: true,
         modifiers,
         ..
-    } if modifiers.matches_exact(egui::Modifiers::COMMAND))
+    } if start::exact(*modifiers, egui::Modifiers::COMMAND))
 }
 fn automation_id() -> egui::Id {
     egui::Id::new("the key of the automation window")

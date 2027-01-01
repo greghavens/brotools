@@ -87,6 +87,7 @@ impl Talk {
             version: VERSION,
             rate: 48_000,
             offline: false,
+            keyed: false,
             id: name.into(),
             state: state.map(Into::into),
             values: values.into(),

@@ -123,26 +123,25 @@ impl Studio {
             (Key::Num3, Focus::Groups),
         ] {
             let held = ctx.input(|i| window::struck(i, key));
-            if held.is_some_and(|m| m.matches_exact(ask)) {
+            if held.is_some_and(|m| start::exact(m, ask)) {
                 self.board.focus_on(to);
                 return true;
             }
         }
         match self.board.focus {
-            Focus::Off => self.command_keys(ctx, edit_menus::START),
+            Focus::Off => self.command_keys(ctx, start::START),
             Focus::Commands => {
-                self.command_keys(ctx, Some(Modifiers::NONE));
-                self.command_keys(ctx, edit_menus::START);
+                self.command_keys(ctx, Modifiers::NONE);
+                self.command_keys(ctx, start::START);
             }
             Focus::Clips => self.clip_keys(ctx),
             Focus::Groups => self.group_keys(ctx),
         }
         false
     }
-    /// The single keys, while this is held with them. A Mac also has them on
-    /// Control without the focus.
-    fn command_keys(&mut self, ctx: &egui::Context, held: Option<Modifiers>) {
-        let Some(held) = held else { return };
+    /// The single keys, while this is held with them. With the Start key they need no
+    /// focus.
+    fn command_keys(&mut self, ctx: &egui::Context, held: Modifiers) {
         let struck = ctx.input_mut(|i| {
             let find = |e: &egui::Event| match e {
                 egui::Event::Key {
@@ -154,8 +153,8 @@ impl Studio {
                 } => {
                     // That of the keypad nudges.
                     if *key == Key::Minus && *physical_key == Some(Key::Minus) {
-                        let all = modifiers.matches_exact(held | Modifiers::ALT);
-                        let hit = all || modifiers.matches_exact(held);
+                        let all = start::exact(*modifiers, held | Modifiers::ALT);
+                        let hit = all || start::exact(*modifiers, held);
                         return hit.then_some((Press::Views(all), *repeat));
                     }
                     let shift = modifiers.shift;
@@ -166,7 +165,7 @@ impl Studio {
                     // With Start it makes a playlist.
                     let taken = *key == Key::Backslash && !held.is_none();
                     let what = press(*key, shift).filter(|_| !taken)?;
-                    let what = modifiers.matches_exact(with).then_some(what)?;
+                    let what = start::exact(*modifiers, with).then_some(what)?;
                     Some((what, *repeat))
                 }
                 _ => None,
@@ -182,11 +181,12 @@ impl Studio {
                 Press::Zoom(_) | Press::Track(_) | Press::Edit(_) | Press::Nudge { .. }
             );
             if self.doc.is_some() && (moves || !repeat) {
-                self.strike(what);
+                self.strike(what, start::is_held(held));
             }
         }
     }
-    fn strike(&mut self, what: Press) {
+    /// With Start, Cut and Copy take all automation.
+    fn strike(&mut self, what: Press, start: bool) {
         let action = match what {
             Press::Trim(cut) => Command::Trim(cut).into(),
             Press::Fade(ahead) => Command::Fade(ahead).into(),
@@ -194,6 +194,7 @@ impl Studio {
             Press::Snap(to) => Command::Snap(to(self.cursor)).into(),
             Press::Track(how) => Action::Select(how),
             Press::Undo(again) => Action::Undo(again),
+            Press::Copy(cut) if start => return self.copy_whole(cut),
             Press::Copy(cut) => Action::Copy(cut),
             Press::Paste => Action::Paste,
             Press::Separate => self.separation(),
@@ -210,11 +211,11 @@ impl Studio {
             }
             Press::ZoomToggle => return self.look(zooming::Look::Toggle),
             Press::Follow => return self.follow_playback(!self.preferences.follows),
-            Press::Show(start) => {
+            Press::Show(ahead) => {
                 let range = self.time_range();
                 let range = range.or_else(|| Some(self.area().ok()?.span().range()));
                 let range = range.unwrap_or(self.cursor..self.cursor);
-                return self.magnify(if start { range.start } else { range.end }, 1.);
+                return self.magnify(if ahead { range.start } else { range.end }, 1.);
             }
             Press::Nudge { later, far } => {
                 let code = self.doc.as_ref().map(|d| d.timecode).unwrap_or_default();
@@ -260,7 +261,7 @@ impl Studio {
                     modifiers,
                     ..
                 } => {
-                    let plain = modifiers.is_none() || modifiers.matches_exact(Modifiers::SHIFT);
+                    let plain = modifiers.is_none() || start::exact(*modifiers, Modifiers::SHIFT);
                     let part = match key {
                         Key::Space => !word.is_empty(),
                         key => key.symbol_or_name().chars().count() == 1 && types(*key),

@@ -56,8 +56,8 @@ struct Worker {
 }
 const LATE: usize = 32;
 struct Soft {
-    /// In, out, the control, how late it is, and a list of events.
-    ports: [*mut f32; 5],
+    /// In, out, the control, how late it is, a list of events, and the key input.
+    ports: [*mut f32; 6],
     line: Vec<f32>,
     times: f32,
     names: [u32; 2],
@@ -117,7 +117,7 @@ unsafe extern "C" fn make(
             return std::ptr::null_mut();
         };
         Box::into_raw(Box::new(Soft {
-            ports: [null::<f32>().cast_mut(); 5],
+            ports: [null::<f32>().cast_mut(); 6],
             line: vec![0.; LATE],
             times: 1.,
             names,
@@ -187,7 +187,7 @@ unsafe extern "C" fn run(this: This, frames: u32) {
         (*own).asked += 1;
         let (to, wanted) = (&*(*own).schedule, [(*own).asked, 2, 3]);
         (to.schedule)(to.own, 12, wanted.as_ptr().cast());
-        let [input, output, level, late, events] = (*own).ports;
+        let [input, output, level, late, events, side] = (*own).ports;
         *late = LATE as f32;
         let list = events.cast::<u32>();
         if tells::asked() {
@@ -219,6 +219,11 @@ unsafe extern "C" fn run(this: This, frames: u32) {
         // All else can be read meanwhile by whoever saves.
         let (line, times) = (&mut (*own).line, (*own).times);
         for n in 0..frames as usize {
+            if tells::keyed() {
+                line.push(*input.add(n) + *side.add(n));
+                *output.add(n) = line.remove(0);
+                continue;
+            }
             line.push(*input.add(n));
             *output.add(n) = line.remove(0) * *level * times * heard;
         }

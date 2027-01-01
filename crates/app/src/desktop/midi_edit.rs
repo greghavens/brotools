@@ -93,63 +93,63 @@ impl Spot {
 
 /// The command a key stands for while notes have the focus.
 pub(super) fn key_command(i: &egui::InputState, any: bool) -> Option<Do> {
-    use egui::{Event as E, Key};
-    let m = i.modifiers;
-    for event in &i.events {
-        match event {
-            E::Copy if any => return Some(Do::Copy),
-            E::Cut if any => return Some(Do::Cut),
-            E::Paste(_) => return Some(Do::Paste),
-            _ => {}
-        }
+    use egui::Event as E;
+    i.events.iter().find_map(|event| match event {
+        E::Copy => any.then_some(Do::Copy),
+        E::Cut => any.then_some(Do::Cut),
+        E::Paste(_) => Some(Do::Paste),
+        E::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } => struck(*key, *modifiers, any),
+        _ => None,
+    })
+}
+/// The same for one key, with what was held as it went down.
+fn struck(key: egui::Key, m: egui::Modifiers, any: bool) -> Option<Do> {
+    use egui::Key;
+    let start = start::is_held(m);
+    if start && any && !m.alt && !m.shift && matches!(key, Key::C | Key::X) {
+        return Some(if key == Key::C { Do::Copy } else { Do::Cut });
     }
-    let down = |key| i.key_pressed(key);
-    // Only a Mac tells Control and Command apart.
-    let start = m.ctrl && !m.command;
-    if m.command && !m.alt && !m.shift {
-        for (key, act, needs) in [
-            (Key::C, Do::Copy, true),
-            (Key::X, Do::Cut, true),
-            (Key::B, Do::Clear, true),
-            (Key::D, Do::Duplicate, true),
-            (Key::V, Do::Paste, false),
-            (Key::E, Do::Separate, false),
-        ] {
-            if down(key) && (any || !needs) {
-                return Some(act);
-            }
+    if m.command && !m.alt && !m.shift && !start {
+        match key {
+            Key::V => return Some(Do::Paste),
+            Key::E => return Some(Do::Separate),
+            Key::C if any => return Some(Do::Copy),
+            Key::X if any => return Some(Do::Cut),
+            Key::B if any => return Some(Do::Clear),
+            Key::D if any => return Some(Do::Duplicate),
+            _ => {}
         }
     }
     if !any {
         return None;
     }
-    if !m.command && (down(Key::Delete) || down(Key::Backspace)) {
-        return Some(Do::Clear);
-    }
-    let up = match (down(Key::ArrowUp), down(Key::ArrowDown)) {
-        (true, _) => 1,
-        (_, true) => -1,
-        _ => 0,
-    };
-    if up != 0 && !start {
-        return Some(match (m.command, m.shift) {
-            (true, large) => Do::Louder(i32::from(up) * if large { 15 } else { 5 }),
-            (_, true) => Do::Octave(up, m.alt),
-            _ => Do::Transpose(up, m.alt),
-        });
-    }
-    let later = match (down(Key::ArrowRight), down(Key::ArrowLeft)) {
-        (true, _) => true,
-        (_, true) => false,
-        _ => return None,
-    };
-    match (m.alt, m.command) {
-        (true, false) => Some(Do::Trim {
-            end: !start,
-            later,
-            large: m.shift,
-        }),
-        (false, false) => Some(Do::Step(later, m.shift)),
+    match key {
+        Key::Delete | Key::Backspace if !m.command && !start => Some(Do::Clear),
+        Key::ArrowUp | Key::ArrowDown if !start => {
+            let up = if key == Key::ArrowUp { 1 } else { -1 };
+            Some(match (m.command, m.shift) {
+                (true, large) => Do::Louder(i32::from(up) * if large { 15 } else { 5 }),
+                (_, true) => Do::Octave(up, m.alt),
+                _ => Do::Transpose(up, m.alt),
+            })
+        }
+        Key::ArrowLeft | Key::ArrowRight if !m.command => {
+            let later = key == Key::ArrowRight;
+            match (m.alt, start) {
+                (true, true) => None,
+                (false, false) => Some(Do::Step(later, m.shift)),
+                _ => Some(Do::Trim {
+                    end: !start,
+                    later,
+                    large: m.shift,
+                }),
+            }
+        }
         _ => None,
     }
 }

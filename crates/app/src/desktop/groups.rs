@@ -854,7 +854,9 @@ impl Studio {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &name)
                     });
                     if press.clicked() {
-                        act = Some(Do::Group(Act::Toggle(g.id)));
+                        let only = start::is_held(window::click_keys(&press));
+                        let act_ = if only { Act::Only } else { Act::Toggle };
+                        act = Some(Do::Group(act_(g.id)));
                     }
                     egui::Popup::context_menu(&press).show(|ui| {
                         act = menu(ui, doc, &g).or(act);

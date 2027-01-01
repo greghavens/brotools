@@ -776,7 +776,9 @@ impl Studio {
         if let Some(n) = pressed {
             let shown = &rows[n];
             let keys = zooming::clicked_with(ui.ctx());
-            if keys.alt {
+            if keys.alt && start::is_held(keys) {
+                self.spot_listed(&shown.row);
+            } else if keys.alt {
                 self.hear_listed(&shown.row);
             } else if keys.shift || keys.command {
                 let mut chosen = self.listed_rows();
@@ -1312,6 +1314,22 @@ impl Studio {
         });
         self.editing.carry = false;
         out
+    }
+    /// Puts the clip of this row at the cursor, or all that are selected with it.
+    fn spot_listed(&mut self, row: &Row) {
+        let mut rows = self.listed_rows();
+        if !rows.contains(row) {
+            rows = BTreeSet::from([row.clone()]);
+        }
+        self.commit_pending_mix();
+        let target = self.paste_target.ok_or("select a track first".into());
+        let done = target.and_then(|onto| {
+            let held = self.grip(self.clips_of_rows(&rows))?;
+            self.put_listed(&held, Some(onto), self.cursor)
+        });
+        if let Err(e) = done {
+            self.status = format!("Error · {e}");
+        }
     }
     /// A clip from the Clip List is let go wherever the button comes up, also
     /// where no track could take it.

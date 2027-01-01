@@ -697,6 +697,15 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
+            Ask::BypassFrom { slot, every, on } => {
+                let tracks = match every {
+                    true => doc.rows().collect(),
+                    false => BTreeSet::from([i]),
+                };
+                if let Err(e) = self.bypass_from(&tracks, slot, on) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::Solo(how) => {
                 self.solo.press(doc, i, how);
                 self.mix();
@@ -829,6 +838,28 @@ impl Studio {
         self.mix();
     }
     /// Prepares the session with another wiring, as one undo step.
+    /// This insert and all below it on these tracks, in one step.
+    fn bypass_from(&mut self, tracks: &BTreeSet<usize>, slot: usize, on: bool) -> Result<()> {
+        self.commit_pending_mix();
+        let before = self.doc.clone().ok_or("open a session")?;
+        let mut next = before.clone();
+        for &i in tracks {
+            for n in slot..before.tracks[i].inserts.len() {
+                // What is frozen stays as it was printed.
+                if !before.tracks[i].holds_insert(n) {
+                    next.set_bypass(i, n, on)?;
+                }
+            }
+        }
+        if next != before {
+            self.doc = Some(next);
+            self.mix_before.get_or_insert(before);
+            self.recovery.changed();
+            self.update_inserts();
+            self.mix();
+        }
+        Ok(())
+    }
     pub(super) fn rewire(&mut self, wire: Wire) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;

@@ -87,7 +87,8 @@ pub struct Insert {
     /// No automation mode writes its controls.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub safe: bool,
-    /// Track whose signal drives the detector.
+    /// Track whose signal drives the detector, or goes to the key input of a plug-in of
+    /// somebody else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     /// Sound file a convolution plays through, relative to the session.
@@ -152,6 +153,7 @@ impl Insert {
             let same = (&own.format, &own.id, own.instance) == (&old.format, &old.id, old.instance);
             // Its controls go to it another way.
             return same
+                && self.key == other.key
                 && (own.instance != 0 || own == old)
                 && (&self.outside, &self.moves) == (&other.outside, &other.moves);
         }

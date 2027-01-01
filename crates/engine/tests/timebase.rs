@@ -312,3 +312,59 @@ fn elastic_audio_by_ticks_stays_on_the_beat() -> Result<()> {
     }
     Ok(())
 }
+/// A stretched clip is one clip in the list, before a change of tempo and after it. What is
+/// used elsewhere or was removed stays there.
+#[test]
+fn a_change_of_tempo_leaves_one_clip_in_the_list() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Song.brotools");
+    let file = dir.path().join("Kit.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut wav = hound::WavWriter::create(&file, spec)?;
+    (0..12 * BEAT).try_for_each(|n| wav.write_sample(if n % BEAT < 40 { 0.8 } else { 0_f32 }))?;
+    wav.finalize()?;
+    for live in [true, false] {
+        let mut doc = Session::stems(&path, std::slice::from_ref(&file))?;
+        doc.bind_media(&path)?;
+        doc.song = Some(serde_json::from_str(r#"{"ppq": 480}"#)?);
+        let clips = &mut doc.tracks[0].clips;
+        clips[0].frames = 4 * BEAT;
+        let mut next = clips[0].clone();
+        (next.start, next.offset) = (6 * BEAT, 6 * BEAT);
+        clips.push(next);
+        doc.set_elastic(&[0].into(), Some(Elastic::Rhythmic))?;
+        doc.set_timebase(&[0].into(), Timebase::Ticks)?;
+        doc.stretch_live(&[0].into(), live)?;
+        // The second clip also lies on a track that stays as it is.
+        let mut still = track("Still", vec![doc.tracks[0].clips[1].clone()]);
+        still.gain_points = [].into();
+        doc.tracks.push(still);
+        doc.settle(None)?;
+        doc.mark_clips();
+        let mut pool = MediaPool::default();
+        let (reserved, watch) = Default::default();
+        for micros in [400_000, 700_000] {
+            let before = doc.clone();
+            doc.set_tempo(0, Some(micros))?;
+            doc.settle_in(Some(&before), &path, &mut pool)?;
+            doc.keep_listed(&before);
+            let before = doc.clone();
+            let waits = doc.to_render();
+            doc.process_clips(&path, &mut pool, &waits, &reserved, &watch)?;
+            doc.keep_listed(&before);
+            assert_eq!((doc.loose.len(), doc.clip_list().len()), (0, 3), "{live}");
+        }
+        let before = doc.clone();
+        doc.set_tempo(0, Some(500_000))?;
+        doc.tracks[0].clips.remove(0);
+        doc.settle_in(Some(&before), &path, &mut pool)?;
+        doc.keep_listed(&before);
+        assert_eq!(doc.loose.len(), 1);
+    }
+    Ok(())
+}

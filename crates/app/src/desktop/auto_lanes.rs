@@ -53,6 +53,10 @@ pub(super) enum Do {
     View(Option<What>),
     /// The one that it showed before.
     LastView,
+    /// The next one in the menu, or the one ahead of it.
+    NextView(bool),
+    /// Makes this lane one step of the menu higher, or lower.
+    Step(u64, bool),
 }
 /// What the timeline knows and every lane needs.
 pub(super) struct Sight<'a> {
@@ -202,6 +206,12 @@ impl Lanes {
         let id = self.next;
         Lane { id, what, high }
     }
+    /// Whether this is a lane below the track, and not the track itself.
+    pub fn is_below(&self, i: usize, id: u64) -> bool {
+        self.own
+            .get(&i)
+            .is_some_and(|o| o.lanes.iter().any(|l| l.id == id))
+    }
     /// Shows these, each as high as it was, or as high as the others.
     fn put(&mut self, i: usize, all: &[What]) {
         let was = self.own.get(&i).map(|o| o.lanes.clone());
@@ -298,6 +308,16 @@ impl Lanes {
                     return self.act(doc, i, Do::View(last), None);
                 }
             }
+            Do::NextView(later) => {
+                let all = std::iter::once(None).chain(can.iter().copied().map(Some));
+                let all = all.collect::<Vec<_>>();
+                let now = all.iter().position(|w| *w == self.view(i)).unwrap_or(0);
+                let next = match later {
+                    true => (now + 1) % all.len(),
+                    false => (now + all.len() - 1) % all.len(),
+                };
+                return self.act(doc, i, Do::View(all[next]), None);
+            }
             Do::Only(what) => self.put(i, &[what]),
             Do::All => self.put(i, &can),
             Do::Automated | Do::Within => {
@@ -311,6 +331,12 @@ impl Lanes {
                     return Err("There is no automation to show");
                 }
                 self.put(i, &all);
+            }
+            Do::Step(id, up) => {
+                let own = self.own.get_mut(&i).into_iter();
+                if let Some(lane) = own.flat_map(|o| &mut o.lanes).find(|l| l.id == id) {
+                    lane.high = tracks::stepped(lane.high, up);
+                }
             }
             Do::High(id, high) => {
                 let own = self.own.get_mut(&i).into_iter();
@@ -430,8 +456,13 @@ fn controls(
     };
     egui::Popup::context_menu(&back).show(|ui| heights(ui, &mut act));
 
-    let place = at(3., 17., 15., 95.);
     let name = lane.what.name(track);
+    // A long name takes more of the head, as long as there is room for the buttons.
+    let font = egui::FontId::proportional(10.);
+    let long = ui.painter().layout_no_wrap(name.clone(), font, LABEL);
+    let most = (area.width() - 52.).max(95.);
+    let wide = (long.size().x + 21.).clamp(95., most);
+    let place = at(3., 17., 15., wide);
     let press = tracks::field(ui, place, "Automation Type", "", true);
     let ink = match lane.what.is_automated(track, None, sums) {
         true => ORANGE,
@@ -445,7 +476,12 @@ fn controls(
     window::choices(&press, |ui| {
         for what in What::lanes(track) {
             let own = what == lane.what;
-            if ui.selectable_label(own, named(what, track, sums)).clicked() {
+            // On the colour of what is chosen, orange cannot be read.
+            let name = match own {
+                true => what.name(track).into(),
+                false => named(what, track, sums),
+            };
+            if ui.selectable_label(own, name).clicked() {
                 act = Some(Do::Turn(lane.id, what));
             }
         }
@@ -467,7 +503,7 @@ fn controls(
         "Remove Lane",
         "Remove this lane · Ctrl hides the lanes of this track, Alt those of all tracks",
     );
-    if window::plate(ui, at(3., 114., 15., 12.), less, "−").clicked() {
+    if window::plate(ui, at(3., 19. + wide, 15., 12.), less, "−").clicked() {
         let held = zooming::clicked_with(ui.ctx());
         act = Some(match (held.alt, held.command) {
             (true, _) => Do::HideAll,
@@ -476,7 +512,7 @@ fn controls(
         });
     }
     let more = Key::new("Add Lane", "Add a lane");
-    if window::plate(ui, at(3., 128., 15., 12.), more, "+").clicked() {
+    if window::plate(ui, at(3., 33. + wide, 15., 12.), more, "+").clicked() {
         act = Some(Do::Add(lane.id));
     }
     if lane.high >= USUAL
@@ -507,11 +543,10 @@ fn controls(
     }
     act
 }
-/// Control on a Mac means this lane alone. Elsewhere that is the Windows key,
-/// which the toolkit does not tell of.
+/// The Start key means this lane alone.
 fn alone(ui: &egui::Ui) -> bool {
-    let held = ui.input(|i| i.modifiers);
-    held.ctrl && !held.command
+    let held = ui.input(window::mouse_keys);
+    start::is_held(held) && !held.command
 }
 fn paint(
     ui: &egui::Ui,
@@ -704,7 +739,7 @@ impl Studio {
         // The lane that shows another control now.
         let turned = match act {
             Do::Turn(id, what) => Some((id, what)),
-            Do::View(_) | Do::LastView => shown.zip(self.auto_lanes.view(i)),
+            Do::View(_) | Do::LastView | Do::NextView(_) => shown.zip(self.auto_lanes.view(i)),
             _ => None,
         };
         let was = self.span.clone();

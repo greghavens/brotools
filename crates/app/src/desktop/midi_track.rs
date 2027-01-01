@@ -100,7 +100,7 @@ impl Strip<'_> {
         if rolls && zooming::clicked_with(ui.ctx()).alt {
             return false;
         }
-        let m = ui.input(|i| i.modifiers);
+        let m = ui.input(window::mouse_keys);
         let origin = ui.input(|i| i.pointer.press_origin());
         let at = origin.or(touch.hover_pos());
         let busy = hand.dragging();
