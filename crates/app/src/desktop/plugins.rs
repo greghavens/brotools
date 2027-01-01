@@ -466,8 +466,8 @@ impl Studio {
         if let Change::Found(_, new) = &mut change {
             host_presets::begin(self.rack.shelf.root(), new)?;
         }
-        // Another pattern is heard at once, and so are other settings.
-        self.editing.carry = matches!(change, Change::Steps(..) | Change::Hosted(..));
+        // Another pattern is heard at once.
+        self.editing.carry = matches!(change, Change::Steps(..));
         let before = self.reshape(track, change);
         self.editing.carry = false;
         let before = before?;
