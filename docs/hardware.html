@@ -93,7 +93,7 @@
 </ul>
 <h2 id="control-surfaces">Control surfaces</h2>
 <p>Choose your board in <strong>Setup → Peripherals…</strong> on <strong>MIDI Controllers</strong>, pick its ports and click <strong>Connect</strong>. Bro Tools remembers it. Up to eight boards can be connected, and one of them can have up to 16 units side by side, each with eight strips and ports of its own. The <a href="getting-started.html#quickstart-board">Quickstart</a> has two worked examples.</p>
-<figure class="shot"><img src="img/board-list-1160.webp" srcset="img/board-list-1000.webp 1000w, img/board-list-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="640" alt="The MIDI Controllers page with its list of boards open." loading="lazy"></figure>
+
 <p>What a board can do depends on the language it speaks:</p>
 <table>
 <thead><tr><th scope="col">Language</th><th scope="col">Faders</th><th scope="col">Display and meters</th><th scope="col">Transport and more</th></tr></thead>
@@ -147,10 +147,10 @@
 <tr><th scope="row">Allen &amp; Heath SQ or Qu-5, 6, 7 over USB</th><td>USB, without the maker's app. See <a href="#allen-heath">below</a></td><td>MIDI</td></tr>
 <tr><th scope="row">Allen &amp; Heath SQ</th><td>Mac and Windows, through the maker's MIDI control app set to Mackie Control</td><td>Mackie Control</td></tr>
 <tr><th scope="row">Allen &amp; Heath Qu</th><td>Mac and Windows, through the maker's MIDI control app set to Mackie Control</td><td>Mackie Control</td></tr>
-<tr><th scope="row">Avid S1</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
-<tr><th scope="row">Avid S3</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
-<tr><th scope="row">Avid Dock</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
-<tr><th scope="row">Avid Artist series</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
+<tr><th scope="row">S1</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
+<tr><th scope="row">S3</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Dock</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Artist series</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
 <tr><th scope="row">Digidesign Command 8</th><td>MIDI, or experimental direct USB on Linux. For direct USB select the same Command|8 (direct USB …) port for both directions. The app requires access to a free interface and leaves busy drivers attached. Physical console verification is pending.</td><td>Command 8</td></tr>
 <tr><th scope="row">Digidesign Command 8 in stand-alone mode</th><td>MIDI, with its switches set to Momentary</td><td>MIDI</td></tr>
 <tr><th scope="row">Digidesign Digi 002</th><td>Linux, over FireWire with the driver that Linux brings along. Choose the port that ends with “console (direct)”. It answers after 15 seconds. Never tried with a real console</td><td>Digi 002 and 003</td></tr>
@@ -183,7 +183,7 @@
 <p>The maker's documents have no pan, no track names and no meters for the MIDI strips. They ask for firmware 1.5 or later on an SQ and 1.1 or later on a Qu. Nobody has tried this with a real mixer yet. The older Qu-16, 24, 32, Pac and SB are not meant here. With the maker's app on a Mac or on Windows you can also use the mixer as Mackie Control, by the entries <strong>Allen &amp; Heath SQ</strong> and <strong>Allen &amp; Heath Qu</strong>.</p>
 <h3 id="digidesign">Desks by Digidesign</h3>
 <p>ProControl, Control 24, C24 and D-Command have a network protocol of their own. Bro Tools does not speak it. They are meant to be used through V-Control Pro by Neyrinck, a separate program for Mac and Windows. How to set it up is in <a href="recording.html#digidesign-desks">Recording</a>.</p>
-<figure class="shot"><img src="img/board-units-1180.webp" srcset="img/board-units-1000.webp 1000w, img/board-units-1180.webp 1180w" sizes="(max-width: 860px) 92vw, 720px" width="1180" height="670" alt="Control 24 through a bridge, set up as three units with a port of V-Control for each." loading="lazy"></figure>
+<p>For example, choose three units for Control 24 and assign a separate bridge port to each unit.</p>
 <h3 id="osc-tablet">A tablet as a board</h3>
 <p>With an app such as TouchOSC or Open Stage Control you build a board of your own. Choose <strong>OSC tablet</strong> and type the address and port that Bro Tools listens on, and those of the tablet. It has eight strips, and each control has an address:</p>
 <figure class="shot"><img src="img/osc-tablet-1160.webp" srcset="img/osc-tablet-1000.webp 1000w, img/osc-tablet-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="560" alt="OSC tablet with the address and port that Bro Tools listens on, and those of the tablet." loading="lazy"></figure>
@@ -218,13 +218,13 @@
 <figure class="shot"><img src="img/machine-control-1160.webp" srcset="img/machine-control-1000.webp 1000w, img/machine-control-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="612" alt="The Machine Control page: Bro Tools runs the machine on the chosen port and gives it 60 frames of preroll." loading="lazy"></figure>
 <h2 id="not-working">What does not work, and why</h2>
 <ul>
-  <li><strong>EUCON.</strong> Bro Tools does not speak this language of the boards by Avid. On Mac and Windows, S1, S3, Dock and the Artist series can be used all the same, as Avid's EuControl translates for them. We know of no EuControl for Linux. S4 and S6 use other software by Avid, and we do not know whether they work.</li>
-  <li><strong>The network of the Digidesign desks.</strong> Bro Tools does not speak it. See <a href="#digidesign">above</a> for the way through V-Control Pro. That program takes a D-Control with Pro Tools only, and its guide describes a second Fader Module of a D-Command with Pro Tools only. This is a limit of V-Control Pro and not of the desks.</li>
+  <li><strong>EUCON.</strong> Bro Tools has no native EUCON driver. On Mac and Windows, S1, S3, Dock and the Artist series can be used all the same, as EuControl translates for them. We know of no EuControl for Linux. S4 and S6 use different software, and we do not know whether they work.</li>
+  <li><strong>The network of the Digidesign desks.</strong> Bro Tools does not speak it. See <a href="#digidesign">above</a> for the way through V-Control Pro. This bridge cannot connect a D-Control or a second D-Command Fader Module to Bro Tools.</li>
   <li><strong>Digi 002 and 003 as boards on Mac and Windows.</strong> Bro Tools reaches their controls <a href="#boards">on Linux</a> only. Elsewhere a 003 can be used in its MIDI mode or through V-Control Pro, and a Digi 002 cannot. A Digi 002 Rack has no faders anywhere. The inputs and outputs of all of them work wherever your system has a driver.</li>
-  <li><strong>The signal processors on HDX, HD Accel and Carbon.</strong> They run plug-ins for Avid's own programs. We know of no way that Avid gives other programs to use them. In Bro Tools your computer does that work.</li>
-  <li><p><strong>The inputs and outputs of Avid's cards and of Carbon.</strong> These depend on a driver:</p>
-    <p>On a Mac, Avid's driver offers HDX, HD Native and Carbon to every program through Core Audio, so also to Bro Tools. We know of no current driver for HD Accel.</p>
-    <p>On Windows, Avid's driver for HDX and HD Native is an ASIO driver. Bro Tools as you download it has no ASIO, so it cannot use these cards there. Carbon came out for the Mac only, and we know of no Windows driver for it.</p>
+  <li><strong>The signal processors on HDX, HD Accel and Carbon.</strong> Bro Tools runs plug-ins on the computer’s CPU. It cannot use the processors on these devices.</li>
+  <li><p><strong>The inputs and outputs of HDX, HD Native, HD Accel and Carbon.</strong> These depend on a driver:</p>
+    <p>On a Mac, the manufacturer’s driver offers HDX, HD Native and Carbon to every program through Core Audio, so also to Bro Tools. We know of no current driver for HD Accel.</p>
+    <p>On Windows, the manufacturer’s driver for HDX and HD Native is an ASIO driver. Bro Tools as you download it has no ASIO, so it cannot use these cards there. Carbon came out for the Mac only, and we know of no Windows driver for it.</p>
     <p>On Linux, others have made an experimental driver for HD Native. For HDX, HD Accel and Carbon we know of none.</p>
   </li>
   <li><strong>Preamps, phantom power and the mixer inside an interface.</strong> Bro Tools cannot set them. This is a limit of Bro Tools, as many interfaces let other programs do so. Use the maker's program or the controls on the interface.</li>
@@ -252,7 +252,7 @@
   </div>
   <footer class="foot">
     <div class="wrap">
-      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <p>Bro Tools is free, open-source software under the MIT license. Bro Tools is an independent project.</p>
       <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
     </div>
   </footer>
