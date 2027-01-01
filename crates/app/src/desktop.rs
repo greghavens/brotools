@@ -983,6 +983,7 @@ impl Studio {
         bound: bool,
     ) -> Result<()> {
         if let Some(old) = self.doc.as_ref().filter(|_| self.path == path) {
+            doc.end_masters();
             if let Err(e) = old.check_frozen(&doc) {
                 self.editing.steady = Default::default();
                 return Err(e);
