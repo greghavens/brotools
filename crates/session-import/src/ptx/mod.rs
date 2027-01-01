@@ -151,6 +151,12 @@ fn describe(v: &Value) -> String {
             text("midi_track"),
             v["omitted_notes"]
         )
+    } else if v.get("omitted_controllers").is_some() {
+        format!(
+            "{}: controllers of {} MIDI clips left out",
+            text("midi_track"),
+            v["omitted_controllers"]
+        )
     } else if v.get("clip_edge_slivers").is_some() {
         format!(
             "{}: {} notes under one tick at a clip edge left out",
@@ -857,6 +863,8 @@ fn midi(
     let mut dropped = 0u64;
     let mut slivers = 0u64;
     let mut lengthened = 0u64;
+    let mut unread = 0u64;
+    let mut moves = Vec::new();
     let mut held = Vec::<(u64, u64, u8, u8)>::new();
     for placed in &list.events {
         spend(budget, 1)?;
@@ -869,6 +877,17 @@ fn midi(
             .checked_add(i64::try_from(clip.ticks)?)
             .ok_or("MIDI clip overflow")?;
         // A clip exposes attacks inside its window and cuts held notes.
+        let all = doc.controls[clip.chunk].as_deref();
+        unread += u64::from(all.is_none());
+        let all = all.unwrap_or_default();
+        spend(budget, all.len())?;
+        for c in all.iter().filter(|c| (clip.offset..end).contains(&c.at)) {
+            let to = at.checked_add(c.at - clip.offset);
+            let to = to.ok_or("MIDI position overflow")?;
+            if to >= 0 {
+                moves.push((reduce(to)?, vec![c.number, c.value]));
+            }
+        }
         let notes = &doc.notes[clip.chunk];
         let from = notes.partition_point(|n| n.at < clip.offset);
         let to = notes.partition_point(|n| n.at < end).max(from);
@@ -903,7 +922,7 @@ fn midi(
     // A note that ends inside a longer one of the same key needs its own channel.
     held.sort_by_key(|n| (n.0, n.1));
     let mut release = vec![[0u64; 16]; 128];
-    let mut crowded = 0u64;
+    let (mut crowded, mut channels) = (0u64, 1);
     for (on, off, key, velocity) in held {
         let lanes = &mut release[usize::from(key)];
         let channel = lanes
@@ -914,8 +933,19 @@ fn midi(
                 0
             });
         lanes[channel] = lanes[channel].max(off);
-        push(on, 3, 0x90 | channel as u8, None, vec![key, velocity]);
+        channels = channels.max(channel + 1);
+        push(on, 4, 0x90 | channel as u8, None, vec![key, velocity]);
         push(off, 2, 0x80 | channel as u8, None, vec![key, 0]);
+    }
+    // They are for all notes of the track.
+    spend(budget, moves.len().saturating_mul(channels - 1))?;
+    for (tick, data) in moves {
+        for channel in 0..channels {
+            push(tick, 3, 0xb0 | channel as u8, None, data.clone());
+        }
+    }
+    if unread > 0 {
+        warnings.push(json!({"midi_track":list.name,"omitted_controllers":unread}));
     }
     if crowded > 0 {
         warnings.push(json!({"midi_track":list.name,"approximate_note_lengths":crowded}));
