@@ -408,6 +408,7 @@ fn listed_sessions_match_a_separate_reading() {
         drop(dir);
         assert!(rewritten(&raw) == raw, "{song} changed");
         index::is_rebuilt(&raw);
+        export::is_laid_out_as_real(&raw);
         gain::is_read(&raw);
         gain::is_told(Path::new(song), Path::new(audio), &raw);
         stale::is_told_only_if_it_is_there(&raw);
