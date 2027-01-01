@@ -1678,7 +1678,7 @@ pub(super) mod tests {
             window.frame(vec![]);
             assert_eq!(window.ctx.pixels_per_point(), scale);
             let at = window.at(0.3, track, 0.7);
-            window.drag(at, at);
+            window.hit(at, egui::PointerButton::Primary);
             assert_eq!(window.studio.selection, Some((track, 0)));
         }
         window.studio.mode = Mode::Grid;
