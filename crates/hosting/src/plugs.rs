@@ -203,19 +203,18 @@ impl Plugs {
     pub fn list(&self) -> Arc<List> {
         lock(&self.0.list).clone()
     }
-    /// After a scan. Those that could not be opened are tried again.
+    /// After a scan. Those that could not be opened are opened now, if they can be, also
+    /// where nobody prepares a player.
     pub fn set_list(&self, list: List) {
         *lock(&self.0.list) = Arc::new(list);
         self.retry();
     }
     pub fn retry(&self) {
         let mut all = lock(&self.0.all);
-        let failed = |e: &Entry| matches!(e.what, What::Failed(_));
-        let any = all.values().any(failed);
-        all.retain(|_, e| !failed(e));
-        drop(all);
-        if any {
-            self.tell();
+        let failed = all.values().filter(|e| matches!(e.what, What::Failed(_)));
+        let failed = failed.map(|e| (e.want.clone(), e.rate)).collect::<Vec<_>>();
+        for (kept, rate) in failed {
+            self.open(&mut all, &kept, rate);
         }
     }
     /// What finds the file of a plug-in, and makes sure that it still is the one that
@@ -267,7 +266,7 @@ impl Plugs {
         all.insert(kept.instance, entry);
         let (own, instance) = (Arc::downgrade(&self.0), kept.instance);
         let helper = self.0.helper.clone();
-        let find = self.finder(kept);
+        let (mut list, mut find) = (self.list(), self.finder(kept));
         let opener = thread::Builder::new().name("plug-in opener".into());
         let begun = opener.spawn(move || {
             loop {
@@ -295,6 +294,12 @@ impl Plugs {
                 // Nobody may wait for it any more. It ends here then.
                 let entry = all.get_mut(&instance).filter(|e| e.turn == turn);
                 let Some(entry) = entry else { return };
+                let found = inner.list();
+                if made.is_err() && !Arc::ptr_eq(&list, &found) {
+                    // A scan has ended meanwhile, and may know of it.
+                    (list, find) = (found, inner.finder(&want));
+                    continue;
+                }
                 if let Ok(hosting) = &made {
                     // Only one that is opened anew takes another state, or lets go of a
                     // control that it was opened with.
