@@ -962,9 +962,11 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
             ..send("Echo", 0.25)
         },
         send("One side", 1.),
+        send("Cinema", 0.4),
     ];
     now.tracks[1].routing.sends = vec![Send {
         pan: Some(pan(-0.5, Some(0.75))),
+        surround: Some(Box::default()),
         gain_points: points([(0, 1.), (40_000, 0.1)]),
         mute_points: mutes.to_vec().into(),
         ..send("Hall", 0.5)
@@ -973,24 +975,41 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
         ["Group", "Hall", "Echo", "One side"].map(|n| Track::auxiliary(n.into()));
     (group.gain, group.pan) = (0.7, Some(pan(-0.5, Some(0.5))));
     group.gain_points = points([(0, 1.), (50_000, 0.2)]);
+    hall.props.folder = Some(brotools_engine::Folder {
+        id: 17,
+        closed: false,
+    });
     hall.routing.output = Some("Group".into());
     hall.routing.sends = vec![send("Echo", 0.3)];
     echo.mute = true;
     one.pan = Some(pan(0., None));
     now.tracks.splice(1..1, [group, hall]);
-    now.tracks.extend([echo, one]);
+    let mut cinema = Track::auxiliary("Cinema".into());
+    cinema.routing.wide = Some(brotools_engine::Layout::Five);
+    now.tracks.extend([echo, one, cinema]);
     now.bind_media(&project).unwrap();
 
     let to = dir.path().join("Song");
     let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
     let missing = [
-        ("Voice", "its send to One side"),
+        ("Voice", vec!["its send to One side", "its send to Cinema"]),
+        ("Hall", vec!["its folder. It is an Aux Input there"]),
+        ("Keys", vec!["its surround position of the send to Hall"]),
         (
             "One side",
-            "the whole track, as it is an Aux Input with one channel",
+            vec!["the whole track, as it is an Aux Input with one channel"],
+        ),
+        (
+            "Cinema",
+            vec!["the whole track, as it is a bus with more than two channels"],
         ),
     ];
-    let missing = missing.map(|(track, what)| (track.to_owned(), vec![what.to_owned()]));
+    let missing = missing.map(|(track, what)| {
+        (
+            track.to_owned(),
+            what.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+        )
+    });
     assert_eq!(made.missing, missing);
     let path = made.finish().unwrap();
     let raw = fs::read(&path).unwrap();
@@ -1022,6 +1041,11 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
     near(sends[2].gain, 0.25 * 1.4125);
     near(track("Hall").routing.sends[0].gain, 0.3);
     let send = &track("Keys").routing.sends[0];
+    assert!(now.tracks[3].routing.sends[0].surround.is_some());
+    assert_eq!(now.tracks[2].kind(), brotools_engine::Kind::RoutingFolder);
+    assert_eq!(track("Hall").kind(), brotools_engine::Kind::Auxiliary);
+    assert_eq!(send.bus, "Hall");
+    assert!(send.surround.is_none());
     near(send.pan.unwrap().right.unwrap(), 0.75);
     assert!(!send.gain_points.is_empty() && send.mute_points.len() == 2);
 }

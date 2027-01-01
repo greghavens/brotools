@@ -549,8 +549,13 @@ pub fn export(
         if let Some(bus) = lead.output.take_if(|bus| !there(bus)) {
             lost.push(format!("output to {bus}. It plays into the main output"));
         }
-        lead.sends.retain(|send| {
+        lead.sends.retain_mut(|send| {
             let stays = there(&send.bus);
+            // Every bus made here is stereo. The native mixer uses this
+            // separate position only for a destination wider than stereo.
+            if stays && send.surround.take().is_some() {
+                lost.push(format!("surround position of the send to {}", send.bus));
+            }
             if !stays {
                 lost.push(format!("send to {}", send.bus));
             }
