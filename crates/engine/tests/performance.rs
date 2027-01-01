@@ -135,7 +135,10 @@ fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
     loaded.tracks[0].clips[1].muted = true;
     assert_eq!(pitches(loaded.heard()?.as_ref()), [48, 50]);
     loaded.tracks[0].clips[1].muted = false;
+    loaded.tracks[0].clips[0].muted = true;
+    assert_eq!(pitches(loaded.heard()?.as_ref()), [66, 67]);
     loaded.write_midi_properties(0)?;
+    loaded.tracks[0].clips[0].muted = false;
     assert_eq!(pitches(&loaded), [48, 50, 66, 67]);
     assert!(!loaded.has_midi_properties());
     Ok(())
