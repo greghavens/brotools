@@ -20,14 +20,6 @@ pub(super) enum Position {
     Ticks(i64),
 }
 impl Position {
-    pub fn song_tick(&self) -> i64 {
-        if self.song_start == 0 {
-            0
-        } else {
-            self.tempos[0].at
-        }
-    }
-
     pub fn decode(raw: u64) -> Result<Self> {
         if raw & MUSICAL != 0 {
             Ok(Self::Ticks(musical(raw & !MUSICAL)?))
@@ -192,6 +184,14 @@ pub(super) struct Document {
 }
 
 impl Document {
+    pub fn song_tick(&self) -> i64 {
+        if self.song_start == 0 {
+            0
+        } else {
+            self.tempos[0].at
+        }
+    }
+
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let c = Container::parse(raw)?;
         let format = c.top(0x1028)?.ok_or("session lacks a format record")?;
