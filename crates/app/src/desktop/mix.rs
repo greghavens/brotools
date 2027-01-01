@@ -470,6 +470,7 @@ impl Studio {
                         folders: &folders,
                         color: tracks::color(doc, i),
                         solo: self.solo.has(i),
+                        momentary: self.solo.momentary,
                         safe: self.solo.safe(i, track),
                         arm: arm::Lamp {
                             picked,
@@ -1003,6 +1004,7 @@ struct Strip<'a> {
     folders: &'a board::Folders,
     color: C,
     solo: bool,
+    momentary: bool,
     safe: bool,
     arm: arm::Lamp,
     picked: bool,
@@ -1156,7 +1158,7 @@ fn strip(
             ]
         },
         track,
-        (look.solo, look.safe),
+        (look.solo, look.safe, look.momentary),
         look.arm,
     )
     .or(ask);
