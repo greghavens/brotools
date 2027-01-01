@@ -4691,7 +4691,7 @@ impl Studio {
             self.spot_clip(one);
         }
         if let Some((i, ask)) = asked {
-            self.answer_mouse(i, ask);
+            self.answer_mouse(ui.ctx(), i, ask);
         }
         if let Some((i, act)) = lanes_asked {
             self.do_lanes(i, act);
