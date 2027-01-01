@@ -99,6 +99,28 @@ fn each_track_gets_what_its_keyboard_played() {
     assert!(events.iter().any(|e| e.status == 0xd0 && e.data == [5]));
 }
 #[test]
+fn input_filter_is_fixed_for_the_take_and_filters_held_keys() {
+    let (mut room, mut doc) = (Room::new(), doc());
+    let filter = serde_json::json!(["Only", [false, false, true, false, false, false], 64]);
+    room.keys.filter = input_filter::Filter::read(&filter).unwrap();
+    room.play("Left", -80, &[0x90, 60, 12]);
+    room.keys.begin();
+    room.keys.filter = Default::default();
+    room.play("Left", 50, &[0x80, 60, 0]);
+    room.play("Left", 100, &[0xb0, 1, 23]);
+    room.play("Left", 120, &[0xb0, 64, 127]);
+    room.play("Left", 140, &[0xc0, 9]);
+    room.play("Left", 180, &[0xb0, 64, 0]);
+    room.write(&mut doc, &[0], None);
+    assert!(notes(&doc, 0).is_empty());
+    let all = &doc.tracks[0].midi.as_ref().unwrap().events;
+    assert!(all.iter().any(|e| e.status == 0xb0 && e.data == [64, 127]));
+    assert!(
+        !all.iter()
+            .any(|e| e.status == 0xc0 || (e.status == 0xb0 && e.data == [1, 23]))
+    );
+}
+#[test]
 fn a_key_that_was_down_before_begins_with_the_take() {
     let (mut room, mut doc) = (Room::new(), doc());
     room.play("Left", -900, &[0x90, 60, 9]);
