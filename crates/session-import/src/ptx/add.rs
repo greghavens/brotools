@@ -342,7 +342,7 @@ fn own_marks(
     Ok(out)
 }
 
-/// The document with a copy of this audio track behind all others, or an error if
+/// The document with a copy of this audio track or Aux Input behind all others, or an error if
 /// some list cannot have one more. What the copy has for itself comes from `seed`.
 pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Result<Vec<u8>> {
     let c = Container::parse(raw)?;
@@ -358,9 +358,11 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     let kind = mixer.strips.get(model).map(|s| s.kind);
     // A path with the same identifier could be meant as well.
     let path = mixer.paths.contains_key(&ids[model]);
-    if !plain || !single || path || kind != Some(Kind::Audio) {
+    let kind = kind.filter(|k| matches!(k, Kind::Audio | Kind::Auxiliary));
+    if !plain || !single || path || kind.is_none() {
         return Err(unknown());
     }
+    let sounds = kind == Some(Kind::Audio);
     let ahead = mixer.strips[..model].iter();
     let own = ahead.filter(|s| s.kind == Kind::Audio).count();
     let mut out = Pieces {
@@ -397,7 +399,9 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     r.text()?;
     r.skip(7)?;
     out.identified(&mut r, title.body.end)?;
-    out.own.extend(numbers::listed(c, rows[model])?);
+    if sounds {
+        out.own.extend(numbers::listed(c, rows[model])?);
+    }
     let numbers = Numbers::read(c, doc)?;
     if numbers.several.contains(&model) {
         return Err(unknown());
@@ -412,7 +416,9 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     let mut changes = changes.map(|(at, b)| (at, b.to_vec())).collect::<Vec<_>>();
     changes.extend(own_marks(c, &rows, model, seed)?);
     out.rows(c, strips, &rows, &[model], &changes)?;
-    audio(c, doc, own, &mut out)?;
+    if sounds {
+        audio(c, doc, own, &mut out)?;
+    }
     let mut markers = Vec::new();
     for (list, rows) in order::marks_and_layouts(c, all)? {
         let mut changes = Vec::new();
@@ -555,12 +561,16 @@ pub(super) fn placed(
     let doc = Document::decode(&long)?;
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = &mixer.ok_or_else(unknown)?.strips;
-    let (last, row) = (strips.len() - 1, doc.tracks.last().ok_or_else(unknown)?);
+    let last = strips.len() - 1;
+    // An Aux Input has no playlists.
+    let sounds = strips[last].kind == Kind::Audio;
+    let channels = doc.tracks.last().filter(|_| sounds);
+    let channels = channels.map_or(&[][..], |t| &t.channels);
     let mut tree = tree::Document::read(&long)?;
     unplug(&mut tree, last)?;
     let playlists = tree.table(0x1054)?.nodes().filter(|n| n.kind == 0x1052);
     for (n, list) in playlists.enumerate() {
-        if row.channels.contains(&n) {
+        if channels.contains(&n) {
             let size = u32::from_le_bytes(list.head(4)?[..4].try_into()?);
             list.refill(4 + size as usize, 0x1050, vec![], true)?;
         }
@@ -588,8 +598,7 @@ pub(super) fn placed(
     let made = Document::decode(&bytes)?;
     let mixer = made.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let own = mixer.and_then(|m| m.strips.last()).ok_or_else(unknown)?;
-    let empty = row
-        .channels
+    let empty = channels
         .iter()
         .all(|&n| made.playlists[n].events.is_empty());
     let there = Some(leads(own)) == output;
