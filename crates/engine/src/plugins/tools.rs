@@ -163,6 +163,7 @@ pub struct Dither {
     steps: f64,
     shape: u8,
     noise: [Noise; 2],
+    seeds: [Noise; 2],
     past: [[f64; 3]; 2],
 }
 impl Dither {
@@ -172,6 +173,7 @@ impl Dither {
             steps: 1.,
             shape: 0,
             noise: Self::SEEDS,
+            seeds: Self::SEEDS,
             past: [[0.; 3]; 2],
         }
     }
@@ -207,7 +209,12 @@ impl Process for Dither {
         0.
     }
     fn reset(&mut self) {
-        (self.noise, self.past) = (Self::SEEDS, [[0.; 3]; 2]);
+        (self.noise, self.past) = (self.seeds, [[0.; 3]; 2]);
+    }
+    fn seat(&mut self, pair: usize) {
+        // No two channels get the same noise, or it would add up where they meet.
+        self.seeds = Self::SEEDS.map(|seed| seed.apart(pair as u32));
+        self.noise = self.seeds;
     }
 }
 
