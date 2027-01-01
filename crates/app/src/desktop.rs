@@ -5745,7 +5745,20 @@ mod tests {
                 .is_err()
         );
         assert_eq!(studio.playback_warning, "possible gap");
-        studio.run(Action::Open(path))?;
+        assert!(studio.preferences.recent.is_empty());
+        studio.preferences.file = Some(dir.path().join("preferences.json"));
+        studio.run(Action::Open(path.clone()))?;
+        studio.remember_project(&path);
+        let mut loaded = Studio::default();
+        loaded.preferences.file = studio.preferences.file.clone();
+        loaded
+            .preferences
+            .load(&mut Default::default(), &mut false, &mut Default::default());
+        assert_eq!(loaded.preferences.recent, [path]);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| loaded.dashboard_page(ui));
+        });
         assert!(studio.playback_warning.is_empty() && studio.transport_status.is_empty());
         Ok(())
     }
