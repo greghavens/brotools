@@ -144,6 +144,8 @@ const PALETTE: [C; 6] = [
 
 /// The look and the key rules of every window.
 fn prepare(ctx: &egui::Context) {
+    // There is one look, whatever the system has or changes to.
+    ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     skin::dress(&mut style);
