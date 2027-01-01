@@ -866,6 +866,16 @@ fn what_follows_the_tempo_is_where_the_session_is() -> Result<()> {
     ] {
         near(place(whole[at]), wanted, 0.005);
     }
+    let mut curved = doc.clone();
+    curved.connect_tempo(0, true)?;
+    let played = play(&curved, &path, 0, 20_000, 512)?;
+    let sought = play(&curved, &path, 8_701, 7000, 67)?;
+    for frame in [9000, 12_000, 15_000] {
+        // 120 to 60 BPM over half a quarter note.
+        let expected = 1. - (-2. * frame as f32 / 48_000.).exp();
+        near(place(played[frame]), expected, 0.001);
+        near(place(sought[frame - 8701]), place(played[frame]), 0.0001);
+    }
     let late = play(&doc, &path, 24_000, 2_000, 300)?;
     near(place(late[0]), 0.75, 0.001);
     near(place(late[1_900]), place(whole[25_900]), 0.001);
