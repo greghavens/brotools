@@ -12,7 +12,7 @@ use super::{
 };
 use brotools_engine::{
     Session, Track,
-    plugins::{Absent, Foreign, Host, Hosted, Hosts, Outside, Place, State, Use},
+    plugins::{Absent, Foreign, Host, Hosted, Hosts, Outside, Place, State, Use, Values},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,8 +33,6 @@ const WITHIN: Duration = Duration::from_secs(60);
 const TELLS: Duration = Duration::from_secs(20);
 /// How often one is opened again for its key input because it has changed meanwhile.
 const LOOKS: u32 = 2;
-/// How long the settings from before are waited for where others are laid.
-const WAITS: Duration = Duration::from_secs(1);
 
 enum What {
     /// The one from before plays on meanwhile, if there is one.
@@ -55,6 +53,8 @@ struct Entry {
     /// more it goes on without that.
     unsaid: Option<String>,
     what: What,
+    /// The settings that it plays already, and that the session is still to get.
+    ahead: Option<(Values, Option<State>)>,
     /// Which opening this waits for.
     turn: u64,
     /// When it was opened again for another delay.
@@ -296,6 +296,7 @@ impl Plugs {
             keyed,
             unsaid,
             what: What::Opening(hosting),
+            ahead: None,
             turn,
             changes: changes.unwrap_or_default(),
             since: 0,
@@ -430,7 +431,10 @@ impl Plugs {
     fn own(&self, kept: &Foreign, rate: u32) -> Option<Arc<Hosting>> {
         let all = lock(&self.0.all);
         let entry = all.get(&kept.instance).filter(|e| e.is_for(kept, rate));
-        entry?.hosting().cloned()
+        entry?
+            .hosting()
+            .filter(|_| entry.is_some_and(|e| e.ahead.is_none()))
+            .cloned()
     }
     /// Why it does not play now, or what the user should know of it.
     pub fn trouble(&self, instance: u64) -> Option<String> {
@@ -576,7 +580,8 @@ impl Plugs {
             };
             let fits = entry.is_for(insert.foreign.as_ref()?, new.sample_rate)
                 && hosting.fits(insert.key.is_some());
-            if *n < held(track) || !fits || !hosting.is_well() {
+            let well = entry.ahead.is_some() || hosting.is_well();
+            if *n < held(track) || !fits || !well {
                 return None;
             }
         }
@@ -612,6 +617,12 @@ impl Plugs {
             let turn = self.0.turns.fetch_add(1, Relaxed) + 1;
             entry.turn = turn;
             entry.want = own.clone();
+            let ahead = entry.ahead.take();
+            if ahead.is_some_and(|a| (&a.0, &a.1) == (&own.values, &own.state)) {
+                entry.what = What::Open(hosting);
+                all.insert(own.instance, entry);
+                continue;
+            }
             let (rate, keyed) = (entry.rate, entry.keyed);
             entry.what = What::Laying(hosting.clone());
             all.insert(own.instance, entry);
@@ -620,8 +631,6 @@ impl Plugs {
             let want = own.clone();
             let begun = thread::Builder::new().name("plug-in settings".into());
             let begun = begun.spawn(move || {
-                // Whoever has asked for the settings from before gets them.
-                let _ = hosting.fetch(WAITS);
                 let made = find(&|| Ok(())).and_then(|name| {
                     let next = Self::next(&helper, &name, rate, &want, keyed)?;
                     match hosting.refuses(&next.0) {
@@ -632,16 +641,17 @@ impl Plugs {
                 let Some(own) = inner.upgrade().map(Self) else {
                     return;
                 };
+                let done = made.and_then(|(ready, state)| {
+                    let wanted = |e: &Entry| e.turn == turn;
+                    own.take_on(&hosting, instance, (ready, state, want.values), &wanted)
+                });
                 let mut all = lock(&own.0.all);
                 let entry = all.get_mut(&instance).filter(|e| e.turn == turn);
                 let Some(entry) = entry else { return };
-                let done = made.and_then(|(ready, state)| {
-                    hosting.lay(ready, state, &want.values);
-                    // What was set meanwhile comes last.
-                    match hosting.follow(&entry.want.values) {
-                        true => Ok(()),
-                        false => Err("what was set meanwhile cannot be taken back".into()),
-                    }
+                // What was set meanwhile comes last.
+                let done = done.and_then(|()| match hosting.follow(&entry.want.values) {
+                    true => Ok(()),
+                    false => Err("what was set meanwhile cannot be taken back".into()),
                 });
                 match done {
                     Ok(()) => entry.what = What::Open(hosting),
@@ -684,8 +694,37 @@ impl Plugs {
             _ => Err("it does not say its state".into()),
         }
     }
-    /// Whether this one could go on with these settings in its place, or why not. Opens it
-    /// with them, so it takes a while, and changes nothing.
+    /// Has one that plays go on with these settings, and waits until they are heard. On an
+    /// error it plays as before. So it does also if its entry is not `wanted` any more.
+    fn take_on(
+        &self,
+        hosting: &Arc<Hosting>,
+        instance: u64,
+        (ready, state, values): (Ready, Arc<[u8]>, Values),
+        wanted: &dyn Fn(&Entry) -> bool,
+    ) -> Result<(), String> {
+        let is = |all: &All| all.get(&instance).is_some_and(wanted);
+        let done = {
+            // In the order in which they were asked for.
+            let all = lock(&self.0.all);
+            if !is(&all) {
+                return Err("it is not wanted any more".into());
+            }
+            hosting.plan(ready, state, values)
+        };
+        loop {
+            if let Some(how) = lock(&done).take() {
+                return how;
+            }
+            hosting.tend_plan();
+            if !hosting.is_well() || !is(&lock(&self.0.all)) {
+                hosting.give_up(&done);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    /// Has this one go on with these settings, and waits until they are heard. Only then the
+    /// session is to get them. On an error nothing has changed.
     pub fn tries(
         &self,
         now: &Foreign,
@@ -695,10 +734,28 @@ impl Plugs {
     ) -> Result<(), String> {
         let hosting = self.own(now, rate).ok_or("it is not open")?;
         let name = self.finder(&self.list(), want)(&|| Ok(()))?;
-        let (ready, _) = Self::next(&self.0.helper, &name, rate, want, keyed)?;
-        hosting
-            .refuses(&ready)
-            .map_or(Ok(()), |why| Err(why.into()))
+        let (ready, state) = Self::next(&self.0.helper, &name, rate, want, keyed)?;
+        if let Some(why) = hosting.refuses(&ready) {
+            return Err(why.into());
+        }
+        let same = |e: &Entry| e.hosting().is_some_and(|h| Arc::ptr_eq(h, &hosting));
+        self.take_on(
+            &hosting,
+            now.instance,
+            (ready, state, want.values.clone()),
+            &same,
+        )?;
+        if let Some(entry) = lock(&self.0.all).get_mut(&now.instance) {
+            entry.ahead = Some((want.values.clone(), want.state.clone()));
+        }
+        Ok(())
+    }
+    /// Whether all is paused, so that nothing could be heard of a change.
+    pub fn still(&self, on: bool) {
+        let all = lock(&self.0.all);
+        all.values()
+            .filter_map(Entry::shown)
+            .for_each(|h| h.still(on));
     }
     /// Where a control of this stands now.
     pub fn value(&self, kept: &Foreign, id: u32) -> Option<f64> {
