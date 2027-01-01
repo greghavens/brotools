@@ -1022,7 +1022,9 @@ impl Studio {
                 self.meters.follow_sends(&places, old, &doc);
             }
             if let Some(old) = self.doc.as_ref().filter(|_| self.rack.plan.is_some()) {
-                self.rack.follow(&solo::Solo::places(old, &doc), old, &doc);
+                let places = solo::Solo::places(old, &doc);
+                self.surfaces
+                    .follow_inserts(&self.rack.follow(&places, old, &doc));
             }
             self.doc = Some(doc);
             self.edits += 1;
@@ -1124,7 +1126,9 @@ impl Studio {
                 self.riding.check_sends(old, &doc, &places, trail);
                 self.riding.note_choices(old, &doc, &places);
                 self.riding.follow(&places);
-                self.counted.follow(&self.rack.follow(&places, old, &doc));
+                let trail = self.rack.follow(&places, old, &doc);
+                self.surfaces.follow_inserts(&trail);
+                self.counted.follow(&trail);
                 self.sends.follow(&places, old, &doc);
                 self.meters.follow_sends(&places, old, &doc);
                 // A session that was read again still has the same tracks.
