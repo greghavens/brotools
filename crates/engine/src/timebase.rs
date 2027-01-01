@@ -6,6 +6,7 @@
 //! tempo rounds that. So a track remembers its places as they were before, which are its
 //! home. What it has now is always worked out from there, never from the last result, and
 //! back in the tempo of its home it is exactly what it was. An edit makes a home void.
+mod reclock;
 use super::*;
 use elastic::Bend;
 use midi::{Clock, Event, Score};

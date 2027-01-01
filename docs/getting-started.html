@@ -93,6 +93,8 @@
   <li><strong>Setup → Session</strong> shows the name, sample rate and length of the session, and sets the format of new recordings, the session start and the timecode rate.
 <figure class="shot"><img src="img/session-setup-1294.webp" srcset="img/session-setup-1000.webp 1000w, img/session-setup-1294.webp 1294w" sizes="(max-width: 860px) 92vw, 720px" width="1294" height="288" alt="The Session Setup window with the sample rate, the format, the session start and the timecode rate." loading="lazy"></figure></li>
 </ul>
+<p>Use <strong>Setup → Session → Re-Clock Session…</strong> for steady drift against picture or another reference. Align the start first. From sample zero, divide the time the cue should take by the time it takes now, subtract one and multiply by a million. Enter the result in parts per million (ppm), from −2,000 to +2,000. For example, if a cue at 100 seconds should land at 100.1 seconds, enter +1,000. Check the predicted shift, then click <strong>Re-Clock</strong>.</p>
+<p>Picture, session timecode, sample rate and original recordings stay fixed. Audio tracks use real-time Varispeed, so lengthening lowers pitch slightly. Automation and memory locations move with the audio. The active tempo changes with it, rounded to whole microseconds per quarter note. With Manual Tempo on, the inactive conductor map stays as it was. Unfreeze tracks, release time locks and commit other Elastic Audio processing before correcting drift. Check a late cue against picture and use Undo to reverse the correction.</p>
 <p><strong>Setup → Preferences…</strong> has these settings among others. Bro Tools remembers them:</p>
 <ul>
   <li><strong>Display</strong>: whether help shows beside the mouse.</li>

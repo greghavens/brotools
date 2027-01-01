@@ -289,6 +289,111 @@ fn a_track_by_ticks_keeps_its_bars_and_one_by_samples_its_time() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn reclock_matches_picture_without_moving_it_or_the_source() -> Result<()> {
+    use brotools_engine::{Shot, Video};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Sync.brotools");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let files = ["A.wav", "B.wav"].map(|name| dir.path().join(name));
+    for file in &files {
+        let mut wave = hound::WavWriter::create(file, spec)?;
+        for n in 0..96000 {
+            wave.write_sample(if n == 48000 { 0.75f32 } else { 0. })?;
+        }
+        wave.finalize()?;
+    }
+    let mut doc = Session::stems(&path, &files)?;
+    doc.bind_media(&path)?;
+    doc.tracks.push(keys("Keys"));
+    doc.tracks[0].gain_points = vec![GainPoint {
+        frame: 48000,
+        gain: 1.,
+        step: false,
+    }]
+    .into();
+    for (i, left) in [-1., 1.].into_iter().enumerate() {
+        doc.tracks[i].pan = Some(brotools_engine::Pan {
+            left,
+            right: None,
+            center: -3.,
+        });
+    }
+    doc.tracks[2].mute = true;
+    doc.set_timebase(&[1].into(), Timebase::Ticks)?;
+    doc.show_note_clips(2, true)?;
+    doc.settle(None)?;
+    doc.video = Some(Box::new(Video {
+        name: "Picture".into(),
+        clips: vec![Shot {
+            media: "reference.mov".into(),
+            start: 48,
+            first: 0,
+            count: 100,
+            whole: 100,
+            pace: [25, 1],
+            muted: false,
+        }],
+        ..Default::default()
+    }));
+    let mut pool = MediaPool::default();
+    let before = doc.clone();
+    assert!(doc.reclock(2001, &path, &mut pool).is_err());
+    assert_eq!(doc, before);
+    // The first track has already been bent in memory when the one-sample
+    // clip on the second track collapses from 250..251 to 250..250.
+    let originals = files.each_ref().map(|file| std::fs::read(file).unwrap());
+    let mut late = before.clone();
+    late.tracks[1].clips[0].start = 250;
+    late.tracks[1].clips[0].frames = 1;
+    let untouched = late.clone();
+    let error = late.reclock(-2000, &path, &mut pool).unwrap_err();
+    assert!(error.to_string().contains("erase a clip"), "{error}");
+    assert_eq!(late, untouched);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    assert_eq!(
+        files.each_ref().map(|file| std::fs::read(file).unwrap()),
+        originals
+    );
+    doc.reclock(1000, &path, &mut pool)?;
+    doc.settle_in(Some(&before), &path, &mut pool)?;
+    assert_eq!(doc.video, before.video);
+    assert_eq!(doc.timecode, before.timecode);
+    let picture = doc.video.as_ref().unwrap().clips[0].since(25, 48000);
+    assert_eq!(picture, 48048);
+    assert_eq!(doc.tracks[0].gain_points[0].frame, picture);
+    for t in 0..2 {
+        assert_eq!(doc.tracks[t].clips[0].frames, 96096);
+    }
+    let score = Score::compile(&doc)?;
+    assert_eq!(score.frame_at_tick(960)?, picture);
+    assert_eq!(score.notes[2][2].start, score.frame_at_tick(967)?);
+    doc.save_new(&path)?;
+    let loaded = Session::load(&path)?;
+    let mut player = loaded.audition(&path, &mut pool)?;
+    player.play();
+    let mut out = vec![[0.; 2]; 60000];
+    out.chunks_mut(257).for_each(|buf| player.render(buf));
+    for channel in 0..2 {
+        let peak = out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1[channel].abs().total_cmp(&b.1[channel].abs()))
+            .unwrap();
+        assert!(peak.1[channel].abs() > 0.3);
+        assert_eq!(peak.0, picture as usize);
+    }
+    for file in files {
+        assert_eq!(hound::WavReader::open(file)?.duration(), 96000);
+    }
+    Ok(())
+}
+
 /// Every sound of a stretched clip stays on its beat, also where the tempo changes within
 /// it, and nothing is rounded on the way back. What needs more than can be stretched is
 /// refused.

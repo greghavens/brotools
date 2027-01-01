@@ -598,7 +598,9 @@ impl Studio {
                 Command::Special(Special::Paste { .. }) => !self.holds_curves(),
                 Command::Special(Special::Clear(_) | Special::Thin | Special::ToCurrent) => false,
                 Command::Color(Paint::Tracks, _) | Command::Move(..) => false,
-                Command::Clock(..) | Command::Depth(_) | Command::Bits(_) => false,
+                Command::Clock(..) | Command::Reclock(_) | Command::Depth(_) | Command::Bits(_) => {
+                    false
+                }
                 Command::Interleaved(_) | Command::Container(_) => false,
                 Command::Compensate(_) | Command::Delay(..) | Command::Video(_) => false,
                 Command::Coding(_) => false,
