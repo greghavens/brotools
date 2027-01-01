@@ -994,14 +994,22 @@ impl Studio {
     /// Files on the disk keep their names.
     fn batch_listed(&mut self, how: &brotools_engine::BatchRename, timeline: bool) -> Result<()> {
         let rows = self.listed_rows();
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let clip = |&(t, c): &(usize, usize)| doc.tracks.get(t)?.clips.get(c);
+        // Clip groups and what is in them keep their names.
+        let grouped = |at: &(usize, usize)| {
+            clip(at).is_some_and(|c| c.props.groups.iter().any(|g| g.pass.is_none()))
+        };
         let shown = self.clip_list.rows.iter();
-        let mut shown = shown.filter(|s| rows.contains(&s.row)).collect::<Vec<_>>();
+        let shown = shown.filter(|s| rows.contains(&s.row) && !s.spots.iter().any(grouped));
+        let mut shown = shown.collect::<Vec<_>>();
+        if shown.is_empty() {
+            return Err("select clips that are in no clip group".into());
+        }
         if timeline {
             // Those on no track come last, as they stand in the list.
             shown.sort_by_key(|s| {
-                let doc = self.doc.as_ref();
-                let place =
-                    |&(t, c): &(usize, usize)| Some((doc?.tracks.get(t)?.clips.get(c)?.start, t));
+                let place = |at: &(usize, usize)| Some((clip(at)?.start, at.0));
                 let first = s.spots.iter().filter_map(place).min();
                 (first.is_none(), first)
             });
