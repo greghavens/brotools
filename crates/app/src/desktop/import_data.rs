@@ -830,7 +830,7 @@ impl Studio {
                 brotools_engine::Depth::Float => "32-bit float",
             };
             w.gone.push(format!(
-                "Convert to {format}, {depth}, {} Hz. Matching files are copied unchanged. Conversion can round samples and leave unsupported metadata in the originals. Changing between WAV and AIFF keeps the time reference but leaves markers, loops and other file metadata behind.",doc.sample_rate
+                "Convert to {format}, {depth}, {} Hz. Files matching the container, bit depth and sample rate are copied unchanged. Conversion can round samples and leave unsupported metadata in the originals. Changing between WAV and AIFF keeps the time reference but leaves markers, loops and other file metadata behind.",doc.sample_rate
             ));
         }
         let folder = if w.audio != AudioMedia::Link && !wanted.is_empty() {
