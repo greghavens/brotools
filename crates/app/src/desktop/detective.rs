@@ -771,6 +771,7 @@ impl Studio {
     /// it asks first what becomes of them.
     fn beat_marks(&mut self, d: &Detective) -> Result<Option<Action>> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
+        doc.require_conductor()?;
         let (Some((passage, ..)), Some(all)) = (&d.made, d.beats_shown()) else {
             return Err(CHANGED.into());
         };

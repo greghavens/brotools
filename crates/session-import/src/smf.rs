@@ -210,6 +210,27 @@ pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
         );
     }
     Score::compile(doc)?;
+    // A MIDI file has one active map. Supply a fixed event only if it
+    // displaces no original tempo changes.
+    let mut fixed;
+    let doc = if let Some(micros) = doc.manual_tempo() {
+        fixed = doc.clone();
+        fixed.set_manual_tempo(None)?;
+        let clock = Score::compile(&fixed)?;
+        if clock
+            .tempo_events()
+            .iter()
+            .any(|&(_, _, value)| value != micros)
+        {
+            if fixed.has_tempo_events() {
+                return Err("Enable the Conductor before MIDI export to preserve the tempo map. A MIDI file cannot retain both that map and Manual Tempo.".into());
+            }
+            fixed.set_tempo(0, Some(micros))?;
+        }
+        &fixed
+    } else {
+        doc
+    };
     let tracks = doc
         .tracks
         .iter()

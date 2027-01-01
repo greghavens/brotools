@@ -329,6 +329,7 @@ impl Session {
     /// one that began there before still does. With `stay` notes are heard where
     /// they were, to the closest tick, and get other bars and beats.
     pub fn mark_beats(&mut self, marks: &[(u64, Place)], meter: Meter, stay: bool) -> Result<()> {
+        self.require_conductor()?;
         let [first, between @ .., last] = marks else {
             return Err("there are too few beats for a tempo".into());
         };
@@ -365,6 +366,7 @@ impl Session {
         to: Beat,
         between: &[(u64, Place)],
     ) -> Result<()> {
+        self.require_conductor()?;
         let one = range.start == range.end;
         if range.start > range.end {
             return Err("select a range first".into());

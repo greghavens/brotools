@@ -100,6 +100,29 @@ fn a_session_becomes_a_new_ptx_session() {
         &*annotated.grouping.project_notes,
         "Keep this in the native session"
     );
+    let mut fixed = now.clone();
+    fixed.set_tempo(960, Some(400_000)).unwrap();
+    fixed.set_manual_tempo(Some(600_000)).unwrap();
+    let fixed_path = dir.path().join("Fixed");
+    let save = as_built(|| export(&fixed, (&project, &MediaPool::default()), &fixed_path)).unwrap();
+    assert_eq!(
+        save.missing,
+        vec![(
+            "Session".into(),
+            vec![
+                "Inactive conductor tempo map".into(),
+                "Manual Tempo mode and remembered BPM".into()
+            ]
+        )]
+    );
+    assert_eq!(fixed.manual_tempo(), Some(600_000));
+    fixed.set_manual_tempo(None).unwrap();
+    assert_eq!(fixed.song.as_ref().unwrap().events.len(), 1);
+    let path = save.finish().unwrap();
+    let reopened = open(&path, &Choices::default()).unwrap().session;
+    let score = brotools_engine::midi::Score::compile(&reopened).unwrap();
+    assert_eq!(score.tempo_events(), [(0, 0, 600_000)]);
+    assert!(!to.exists());
     let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
     assert_eq!(made.missing, []);
     assert!(!to.exists());

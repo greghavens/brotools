@@ -137,6 +137,7 @@ struct Seen {
     range: std::ops::Range<u64>,
     bars: (u64, u64),
     song: Option<Arc<brotools_engine::Song>>,
+    manual: Option<u32>,
     first: i64,
 }
 impl Seen {
@@ -145,6 +146,7 @@ impl Seen {
             bars: (bars.near(range.start), bars.near(range.end)),
             range,
             song: doc.song.clone(),
+            manual: doc.manual_tempo(),
             first: doc.first_bar(),
         }
     }
@@ -854,6 +856,20 @@ mod tests {
             };
             assert_eq!(range, 48_000..240_000);
             w.studio.editing.times = None;
+        }
+        Ok(())
+    }
+    #[test]
+    fn manual_clock_refreshes_a_selection_within_the_same_bar() -> Result<()> {
+        let mut window = Window::default();
+        let mut doc = blank();
+        for tempo in [None, Some(1_000_000), None] {
+            doc.set_manual_tempo(tempo)?;
+            let score = brotools_engine::midi::Score::compile(&doc)?;
+            let bars = Bars::new(&doc, &score);
+            window.follow(&doc, &bars, 0..24_000, Units::Bars);
+            assert_eq!(window.until, rulers::show(Units::Bars, 24_000, &bars));
+            assert_eq!(window.frames, Some(0..24_000));
         }
         Ok(())
     }

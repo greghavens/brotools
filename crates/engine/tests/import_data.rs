@@ -774,6 +774,16 @@ fn bars_go_along_only_if_asked_for() -> Result<()> {
 
     two.here = start.clone();
     what.tempo = true;
+    two.here.set_manual_tempo(Some(600_000))?;
+    let fixed = two.here.clone();
+    assert!(two.import(&what, false).is_err());
+    assert_eq!(two.here, fixed);
+    two.here = start.clone();
+    let source = two.there.clone();
+    two.there.set_manual_tempo(Some(600_000))?;
+    assert!(two.import(&what, false).is_err());
+    assert_eq!(two.here, start);
+    two.there = source;
     let done = two.import(&what, false)?;
     assert!(done.notes.is_empty(), "{:?}", done.notes);
     assert_eq!(notes(&two.here, "Keys"), notes(&two.there, "Keys"));

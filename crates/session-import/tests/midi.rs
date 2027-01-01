@@ -202,6 +202,31 @@ fn instrument_automation_respects_absolute_time_across_block_boundaries() -> Res
 }
 
 #[test]
+fn manual_tempo_exports_only_when_the_midi_map_can_be_kept() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("notes.mid");
+    fs::write(
+        &source,
+        file(&[0, 0x90, 60, 100, 10, 0x80, 60, 0, 0, 255, 47, 0]),
+    )?;
+    let mut doc = read_midi(&source, 48000)?;
+    doc.set_manual_tempo(Some(600_000))?;
+    let saved = dir.path().join("fixed.mid");
+    export_midi(&doc, &saved)?;
+    assert_eq!(
+        Score::compile(&read_midi(&saved, 48000)?)?.tempo_events(),
+        [(0, 0, 600_000)]
+    );
+    assert_eq!(doc.manual_tempo(), Some(600_000));
+    doc.set_manual_tempo(None)?;
+    doc.set_tempo(3, Some(400_000))?;
+    doc.set_manual_tempo(Some(600_000))?;
+    let conflict = dir.path().join("conflict.mid");
+    assert!(export_midi(&doc, &conflict).is_err());
+    assert!(!conflict.exists());
+    Ok(())
+}
+#[test]
 fn exported_retriggers_release_before_attack_without_reordering_other_events() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("before.mid");
