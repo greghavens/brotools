@@ -1,13 +1,17 @@
 //! Bounce Mix: what the master, outputs and buses carry, or each track that plays
 //! into them, written to files in one pass.
 use super::{
-    Container, Quality,
+    Quality,
+    adm::Pick,
     commit::Format,
     printing::{self, Device},
-    render::{self, LONGEST, Mode, Piece, float},
+    render::{self, Mode},
     resample, *,
 };
-use std::ops::Range;
+use std::{
+    io::{BufReader, Read},
+    ops::Range,
+};
 
 /// Most of them in one bounce.
 pub const MOST_SOURCES: usize = 16;
@@ -39,30 +43,64 @@ pub struct Mixdown {
     /// The sample rate of the files, if that is not the one of the session.
     pub rate: Option<(u32, Quality)>,
 }
+impl Mixdown {
+    fn output_frames(&self, source: u32, length: u64) -> Result<u64> {
+        let rate = self.rate.map_or(source, |r| r.0);
+        if source.min(rate) == 0 || u64::from(source.max(rate)) > 64 * u64::from(source.min(rate)) {
+            return Err("this sample rate cannot be converted".into());
+        }
+        let frames = frames_at(length, source, rate);
+        if self.flac && frames >= 1 << 36 {
+            return Err("too many frames for FLAC".into());
+        }
+        if frames > i64::MAX as u64 / 8 {
+            return Err("the resampled stereo reel is too long".into());
+        }
+        Ok(frames)
+    }
+    fn shape<'a>(
+        &self,
+        rate: u32,
+        frames: u64,
+        mask: Option<u32>,
+        path: &'a Path,
+    ) -> adm::Shape<'a> {
+        adm::Shape {
+            rate,
+            frames,
+            depth: self.depth,
+            mask,
+            flac: self.flac.then_some(path),
+            chunks: vec![],
+        }
+    }
+}
+
 struct Reel {
     file: tempfile::TempPath,
-    writer: ReelWriter,
+    writer: BufWriter<File>,
 }
-/// Surround delivery reads stereo floats directly. Other paths, including
-/// the sample rate converter, take a WAV reader.
-enum ReelWriter {
-    Raw(BufWriter<File>),
-    Wave(hound::WavWriter<BufWriter<File>>),
-}
-impl ReelWriter {
+impl Reel {
     fn write_sample(&mut self, sample: f32) -> Result<()> {
-        match self {
-            Self::Raw(file) => file.write_all(&sample.to_le_bytes())?,
-            Self::Wave(wav) => wav.write_sample(sample)?,
-        }
+        self.writer.write_all(&sample.to_le_bytes())?;
         Ok(())
     }
-    fn finalize(self) -> Result<()> {
-        match self {
-            Self::Raw(mut file) => file.flush()?,
-            Self::Wave(wav) => wav.finalize()?,
+}
+
+/// Stereo floats in little endian, with the length checked before any conversion.
+pub(super) struct ReelInput(BufReader<File>);
+impl ReelInput {
+    pub fn new(path: &Path, frames: u64) -> Result<Self> {
+        let file = File::open(path)?;
+        if frames.checked_mul(8) != Some(file.metadata()?.len()) {
+            return Err("wrong length for a stereo render".into());
         }
-        Ok(())
+        Ok(Self(BufReader::new(file)))
+    }
+    pub fn stereo(&mut self) -> Result<Frame> {
+        let mut pair = [[0u8; 4]; 2];
+        self.0.read_exact(pair.as_flattened_mut())?;
+        Ok(pair.map(f32::from_le_bytes))
     }
 }
 #[test]
@@ -70,7 +108,7 @@ fn long_surround_reels_can_start_and_cancel_past_riff_capacity() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let project = folder.path().join("Long.brotools");
     let stem = folder.path().join("Short.wav");
-    let mut writer = hound::WavWriter::create(&stem, float(2, 48_000))?;
+    let mut writer = hound::WavWriter::create(&stem, render::float(2, 48_000))?;
     for _ in 0..32 {
         writer.write_sample(0f32)?;
     }
@@ -78,22 +116,16 @@ fn long_surround_reels_can_start_and_cancel_past_riff_capacity() -> Result<()> {
     let doc = Session::stems(&project, &[stem])?;
     let watch = Watch::default();
     watch.cancel();
-    for raw in [true, false] {
-        let error = doc
-            .reels(
-                &project,
-                &mut MediaPool::default(),
-                &[None],
-                (Some(0..(1 << 30)), folder.path(), raw),
-                (&watch, None),
-            )
-            .unwrap_err();
-        if raw {
-            assert!(error.is::<Cancelled>(), "{error}");
-        } else {
-            assert!(error.to_string().contains("too long"), "{error}");
-        }
-    }
+    let error = doc
+        .reels(
+            &project,
+            &mut MediaPool::default(),
+            &[None],
+            (Some(0..(1 << 30)), folder.path()),
+            (&watch, None),
+        )
+        .unwrap_err();
+    assert!(error.is::<Cancelled>(), "{error}");
     assert_eq!(folder.path().read_dir()?.count(), 1);
     Ok(())
 }
@@ -334,13 +366,12 @@ impl Session {
         let count = jobs.len();
         let froms = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
         let other = options.rate.filter(|r| r.0 != self.sample_rate);
-        let pairs = wides
-            .iter()
-            .map(|(_, layout, _)| layout.speakers().len() / 2)
-            .sum::<usize>();
-        let raw = other.is_none() && !options.flac && pairs == count;
-        let range = (options.range.clone(), &*options.folder, raw);
+        if let Some(range) = &options.range {
+            options.output_frames(self.sample_rate, range.end - range.start)?;
+        }
+        let range = (options.range.clone(), &*options.folder);
         let (mut reels, range) = doc.reels(project, pool, &froms, range, (watch, start))?;
+        let source_frames = range.end - range.start;
         let played = if start.is_some() {
             printing::SHARE
         } else {
@@ -348,13 +379,20 @@ impl Session {
         };
         // Ahead of the last rounding, so that is done once.
         let rate = other.map_or(self.sample_rate, |r| r.0);
+        let frames = options.output_frames(self.sample_rate, source_frames)?;
         if let Some(how) = other {
             for (n, reel) in reels.iter_mut().enumerate() {
                 let done = played + n as f32 / count as f32 * (1. - played) / 2.;
                 watch.reach(done)?;
                 let file = tempfile::NamedTempFile::new_in(&options.folder)?;
-                let kind = (Container::Wav, Depth::Float);
-                resample::write_at(reel, file.as_file(), kind, how, (watch, [done; 2]))?;
+                resample::stereo_reel(
+                    reel,
+                    file.as_file(),
+                    source_frames,
+                    self.sample_rate,
+                    how,
+                    watch,
+                )?;
                 *reel = file.into_temp_path();
             }
         }
@@ -365,23 +403,21 @@ impl Session {
             let own = first..first + layout.speakers().len() / 2;
             jobs.drain(own.clone());
             let own = reels.drain(own).collect::<Vec<_>>();
-            let shape = |mask| adm::Shape {
-                allow_rf64: !options.flac,
-                raw_frames: raw.then_some(range.end - range.start),
-                rate,
-                depth: options.depth,
-                mask,
-                chunks: vec![],
-            };
             let all = layout.speakers().iter().enumerate();
             let files = match adm::split(options.format)? {
                 true => all
-                    .map(|(n, s)| (format!("{name}.{}", s.name), vec![(n / 2, n % 2)], None))
+                    .map(|(n, s)| {
+                        (
+                            format!("{name}.{}", s.name),
+                            vec![Pick::Side(n / 2, n % 2)],
+                            None,
+                        )
+                    })
                     .collect::<Vec<_>>(),
                 false => {
                     // 5.1 and 7.1 use the same order in FLAC, with rear before side.
                     let (order, mask) = adm::wave_order(layout);
-                    let picks = order.into_iter().map(|n| (n / 2, n % 2));
+                    let picks = order.into_iter().map(|n| Pick::Side(n / 2, n % 2));
                     vec![(name, picks.collect(), Some(mask))]
                 }
             };
@@ -389,7 +425,13 @@ impl Session {
             for (name, picks, mask) in files {
                 let [path, ..] = render::paths(&options.folder, &name, ending);
                 render::claim(&path, reserved)?;
-                let file = adm::combine(&options.folder, &own, &picks, &shape(mask), watch)?;
+                let file = adm::combine(
+                    &options.folder,
+                    &own,
+                    &picks,
+                    &options.shape(rate, frames, mask, &path),
+                    watch,
+                )?;
                 done.push((file.into_temp_path(), path, false));
             }
             apart.push(done);
@@ -397,13 +439,6 @@ impl Session {
         ready.extend(apart.into_iter().rev().flatten());
         for (n, (reel, (_, mono, paths))) in reels.into_iter().zip(jobs).enumerate() {
             watch.reach(played + n as f32 / count as f32 * (1. - played))?;
-            let piece = Piece {
-                file: tempfile::NamedTempFile::from_parts(File::open(&reel)?, reel),
-                more: vec![],
-                start: range.start,
-                parts: vec![],
-                wide: true,
-            };
             let [whole, left, right] = paths;
             let wanted = match options.format {
                 _ if mono => vec![(Mode::Mean, whole)],
@@ -415,16 +450,25 @@ impl Session {
             for (n, (mode, path)) in wanted.into_iter().enumerate() {
                 render::claim(&path, reserved)?;
                 let halved = sides == 2 && n == 0;
-                let depth = options.depth;
-                let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
-                file.as_file().sync_all()?;
+                let picks: &[Pick] = match mode {
+                    Mode::Stereo => &[Pick::Side(0, 0), Pick::Side(0, 1)],
+                    Mode::Left => &[Pick::Side(0, 0)],
+                    Mode::Right => &[Pick::Side(0, 1)],
+                    Mode::Sum => &[Pick::Sum],
+                    Mode::Mean => &[Pick::Mean],
+                };
+                let shape = options.shape(rate, frames, None, &path);
+                let file = adm::combine(
+                    &options.folder,
+                    std::slice::from_ref(&reel),
+                    picks,
+                    &shape,
+                    watch,
+                )?;
                 ready.push((file.into_temp_path(), path, halved));
             }
         }
         watch.reach(1.)?;
-        if options.flac {
-            ready = packed::pack(ready, &options.folder, options.depth, watch)?;
-        }
         render::publish_all(ready, watch)
     }
     /// A strip whose sound is noted under this number, and its name.
@@ -442,7 +486,7 @@ impl Session {
         project: &Path,
         pool: &mut MediaPool,
         froms: &[Option<usize>],
-        (range, folder, raw): (Option<Range<u64>>, &Path, bool),
+        (range, folder): (Option<Range<u64>>, &Path),
         (watch, start): (&Watch, Option<Device>),
     ) -> Result<(Vec<tempfile::TempPath>, Range<u64>)> {
         if range.as_ref().is_some_and(Range::is_empty) {
@@ -460,19 +504,14 @@ impl Session {
             return Err("there is nothing to write".into());
         }
         let frames = range.end - range.start;
-        if frames > if raw { i64::MAX as u64 / 8 } else { LONGEST } {
-            return Err("the mix is too long for one WAV file".into());
+        if frames > i64::MAX as u64 / 8 {
+            return Err("the stereo reel is too long".into());
         }
         // Nothing shows in the folder before all of it is there.
         let reel = |_| -> Result<Reel> {
             // All of them are open at once, each only here.
             let (open, file) = tempfile::NamedTempFile::new_in(folder)?.into_parts();
-            let file_out = BufWriter::new(open);
-            let writer = if raw {
-                ReelWriter::Raw(file_out)
-            } else {
-                ReelWriter::Wave(hound::WavWriter::new(file_out, float(2, self.sample_rate))?)
-            };
+            let writer = BufWriter::new(open);
             Ok(Reel { file, writer })
         };
         let mut reels = froms.iter().map(reel).collect::<Result<Vec<_>>>()?;
@@ -503,8 +542,8 @@ impl Session {
                     if !frame.iter().all(|x| x.is_finite()) {
                         return Err("the mix is too loud to render".into());
                     }
-                    reel.writer.write_sample(frame[0])?;
-                    reel.writer.write_sample(frame[1])?;
+                    reel.write_sample(frame[0])?;
+                    reel.write_sample(frame[1])?;
                 }
             }
             Ok(())
@@ -517,7 +556,7 @@ impl Session {
                     if !x.is_finite() {
                         return Err("the mix is too loud to render".into());
                     }
-                    reels[n].writer.write_sample(x)
+                    reels[n].write_sample(x)
                 })?;
             }
         }
@@ -526,12 +565,12 @@ impl Session {
                 if n.is_multiple_of(BLOCK as u64) {
                     watch.go_on()?;
                 }
-                reel.writer.write_sample(0f32)?;
-                reel.writer.write_sample(0f32)?;
+                reel.write_sample(0f32)?;
+                reel.write_sample(0f32)?;
             }
         }
-        let done = reels.into_iter().map(|reel| {
-            reel.writer.finalize()?;
+        let done = reels.into_iter().map(|mut reel| {
+            reel.writer.flush()?;
             Ok(reel.file)
         });
         Ok((done.collect::<Result<_>>()?, range))

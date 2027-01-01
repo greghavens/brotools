@@ -62,6 +62,82 @@ fn directional_speakers_snap_and_width_leaves_legacy_positions_alone() -> Result
     Ok(())
 }
 #[test]
+fn mixed_surround_and_stereo_bounces_resample_every_reel() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Song.brotools");
+    let files = ["Wide", "Main"].map(|n| dir.path().join(format!("{n}.wav")));
+    tone(&files[0], 440.)?;
+    tone(&files[1], 1000.)?;
+    let mut doc = Session::stems(&path, &files)?;
+    doc.outputs = vec![HardwareOutput {
+        name: "Room".into(),
+        stereo: true,
+        wide: Some(Layout::Five),
+        ..Default::default()
+    }];
+    doc.tracks[0].routing.output = Some("Room".into());
+    let mut export = Mixdown {
+        sources: vec![MixSource::Master, MixSource::Output(0)],
+        flac: false,
+        range: Some(20..20 + 16_385),
+        rate: Some((44_100, Quality::Good)),
+        depth: Depth::Int24,
+        folder: dir.path().join("out"),
+        name: "Mixed".into(),
+        format: Format::Interleaved,
+        stems: false,
+    };
+    let bounce = |options: &Mixdown, watch: &Watch| {
+        doc.bounce_mix(
+            &path,
+            &mut MediaPool::default(),
+            options,
+            &Reserved::default(),
+            watch,
+        )
+    };
+    let watch = Watch::default();
+    let wav = bounce(&export, &watch)?;
+    export.flac = true;
+    let flac = bounce(&export, &watch)?;
+    assert_eq!((wav.len(), flac.len()), (2, 2));
+    for ((plain, packed), channels) in wav.iter().zip(&flac).zip([6, 2]) {
+        let mut a = open_audio(plain)?;
+        let mut b = open_audio(packed)?;
+        for reader in [&a, &b] {
+            assert_eq!(
+                (reader.spec().channels, reader.spec().sample_rate),
+                (channels, 44_100)
+            );
+            assert_eq!(
+                u64::from(reader.duration()),
+                frames_at(16_385, 48_000, 44_100)
+            );
+        }
+        let all = a
+            .samples::<i32>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(all.iter().any(|s| *s != 0));
+        assert!(all.into_iter().eq(b.samples::<i32>().map(|s| s.unwrap())));
+    }
+    export.range = Some(0..1 << 37);
+    export.name = "Too Long".into();
+    let error = bounce(&export, &watch).unwrap_err();
+    assert_eq!(error.to_string(), "too many frames for FLAC");
+    export.range = Some(0..1 << 30);
+    export.name = "Cancelled".into();
+    let count = || std::fs::read_dir(dir.path().join("out")).unwrap().count();
+    let before = count();
+    watch.cancel();
+    for flac in [false, true] {
+        export.flac = flac;
+        let error = bounce(&export, &watch).unwrap_err();
+        assert!(error.is::<Cancelled>(), "{error}");
+        assert_eq!(count(), before);
+    }
+    Ok(())
+}
+#[test]
 fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Song.brotools");
@@ -128,8 +204,13 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     let mut bounce = |session: &Session, out: &Mixdown| {
         session.bounce_mix(&path, &mut pool, out, &reserved, &watch)
     };
-    assert!(bounce(&surround, &export).is_err());
-    assert!(!export.folder.join("Mix.flac").exists());
+    let err = bounce(&surround, &export).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("FLAC holds up to eight channels. Choose Multiple Mono or WAV for 7.1.4."),
+        "{err}"
+    );
+    assert!(!export.folder.exists());
     export.format = Format::MultipleMono;
     assert_eq!(bounce(&surround, &export)?.len(), 12);
     export.format = Format::Interleaved;
