@@ -87,6 +87,9 @@ pub struct General {
     /// It recalls no place, only the rest of this.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub timeless: bool,
+    /// Optional local display scope. Follows track names like stored heights.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker_folder: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoom: Option<Zoom>,
     /// Frames before and after.
@@ -138,6 +141,7 @@ impl General {
             let old = std::mem::take(all).into_iter();
             *all = old.filter_map(|(n, v)| Some((new(&n)?, v))).collect();
         }
+        self.marker_folder = self.marker_folder.as_deref().and_then(&new);
         self.hidden.iter_mut().for_each(|all| named(all, &new));
         self.heights.iter_mut().for_each(|all| named(all, &new));
     }
@@ -247,6 +251,12 @@ impl Session {
         if own.count() == 0 {
             return;
         }
+        let folders = self
+            .tracks
+            .iter()
+            .filter(|t| t.props.folder.is_some())
+            .map(|t| t.name.as_str())
+            .collect::<BTreeSet<_>>();
         let names = self.tracks.iter().filter(|t| !t.props.aside);
         let names = names.map(|t| t.name.clone());
         let names = names.collect::<BTreeSet<_>>();
@@ -254,6 +264,9 @@ impl Session {
         let ids = ids.collect::<BTreeSet<_>>();
         for general in self.locations.iter_mut().map(|l| &mut l.general) {
             general.rename(|n| names.contains(n).then(|| n.to_owned()));
+            general
+                .marker_folder
+                .take_if(|n| !folders.contains(n.as_str()));
             if let Some(on) = &mut general.groups {
                 on.retain(|id, _| ids.contains(id));
             }
