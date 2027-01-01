@@ -1391,7 +1391,6 @@ fn each_output_plays_on_its_own_channels() -> Result<()> {
     }
     Ok(())
 }
-#[test]
 fn delayed_player(desk: &Desk, inserts: usize, repeat: bool) -> Result<Player> {
     let path = desk.dir.path().join("Backing.brotools");
     let mut doc = Session::stems(&path, &[desk.dir.path().join("Backing.wav")])?;
