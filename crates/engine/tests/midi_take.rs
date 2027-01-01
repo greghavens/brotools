@@ -370,6 +370,7 @@ fn notes_ahead_of_bar_one_are_counted() {
         ppq: 480,
         events: vec![],
         spread: vec![],
+        was: vec![],
     }));
     let played = [
         // Ahead of the range, ahead of bar 1, across it and behind it.
@@ -806,6 +807,7 @@ fn a_gap_can_need_many_events() {
             ppq: 32_767,
             events: vec![tempo],
             spread: vec![],
+            was: vec![],
         }));
         let midi = doc.tracks[0].midi.as_mut().unwrap();
         let end = (count + 1) * step;
@@ -898,6 +900,7 @@ fn a_key_struck_twice_ahead_of_bar_one_counts_twice() {
             ppq: 480,
             events: vec![],
             spread: vec![],
+            was: vec![],
         }));
         let played = [
             (600, [0x90, 60, 9]),
@@ -1226,6 +1229,7 @@ fn any_take_fits_any_track() {
                 ppq,
                 events: vec![tempo],
                 spread: vec![],
+                was: vec![],
             }));
         }
         let how = [Overdub::Replace, LATCH, NEXT][dice.below(3) as usize];

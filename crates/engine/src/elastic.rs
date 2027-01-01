@@ -398,11 +398,15 @@ impl Session {
     pub fn set_elastic(&mut self, tracks: &BTreeSet<usize>, how: Option<Elastic>) -> Result<()> {
         self.staged(|doc| {
             for t in doc.linked(tracks.iter().copied()) {
+                let by_ticks = doc.timebase(t) == Timebase::Ticks;
                 let track = &mut doc.tracks[t];
                 if track.midi.is_some() || track.routing.auxiliary {
                     return Err("only audio tracks can be Elastic Audio tracks".into());
                 }
                 track.thawed()?;
+                if how.is_some() && by_ticks {
+                    return Err("give the track the timebase Samples first".into());
+                }
                 track.props.elastic = how;
                 if how.is_none() {
                     track.clips.iter_mut().for_each(|c| c.props.warp = None);

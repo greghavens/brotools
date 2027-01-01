@@ -110,6 +110,8 @@ mod strips;
 pub use routing::Feed;
 pub use stereo::Side;
 mod bars;
+mod timebase;
+pub use timebase::{Home, Placed, Tempo, Timebase};
 mod beat_detective;
 mod conform;
 pub use beat_detective::{Heard, Passage, Pulse, beat_cuts, beats_later, beats_of};

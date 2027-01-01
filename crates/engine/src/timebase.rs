@@ -1,0 +1,696 @@
+//! Tracks by samples or by ticks. What is on a track by ticks keeps its bars and beats when
+//! the tempo changes, and the rest stays at its time. Audio keeps its length either way.
+//!
+//! Everything in a session has its place in frames, or notes in ticks. Going to another
+//! tempo rounds that. So a track remembers its places as they were before, which are its
+//! home. What it has now is always worked out from there, never from the last result, and
+//! back in the tempo of its home it is exactly what it was. An edit makes a home void.
+use super::*;
+use midi::{Clock, Event, Score};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Timebase {
+    Samples,
+    Ticks,
+}
+/// See `TrackProps::placed`. It is no part of what a session holds, so all are equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Placed(pub(super) bool);
+impl PartialEq for Placed {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+/// Parts of a tick, for each tick of a quarter note on the other side.
+const PARTS: u128 = 1 << 20;
+
+/// Where a track has its places from.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Home {
+    /// The number of the tempo then, which `Song::was` has.
+    tempo: u64,
+    places: Places,
+    /// Tells whether the track is still what was made of these places.
+    made: u64,
+}
+/// A tempo that a session had.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Tempo {
+    start: u64,
+    rate: u32,
+    ppq: u16,
+    /// Ticks, and microseconds per quarter from there on.
+    changes: Vec<(u64, u32)>,
+}
+/// What has a home of its own.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Part {
+    Automation,
+    Notes,
+    /// Of audio.
+    Clips,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Places {
+    /// The frames of every line.
+    Automation(Vec<Vec<u64>>),
+    Notes {
+        events: Arc<Vec<Event>>,
+        clips: Vec<Clip>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<u64>,
+    },
+    Clips(Vec<Shape>),
+}
+/// All of a clip of audio that another tempo can change, and what it goes by.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Shape {
+    start: u64,
+    frames: u64,
+    layer: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fades: Option<Fades>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<ClipGroup>,
+    /// How far into the clip its sync point is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync: Option<u64>,
+}
+fn mark(of: &impl Serialize) -> Result<u64> {
+    let next = |n: u64, b: &u8| (n ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+    let all = serde_json::to_vec(of)?;
+    Ok(all.iter().fold(0xcbf2_9ce4_8422_2325, next))
+}
+impl Tempo {
+    fn of(score: &Score, rate: u32) -> Self {
+        let clock = score.timing(rate);
+        Self {
+            start: clock.start,
+            rate,
+            ppq: clock.ppq,
+            changes: clock.segments.iter().map(|s| (s.0, s.2)).collect(),
+        }
+    }
+    fn clock(&self) -> Result<Clock> {
+        let mut segments = Vec::<(u64, u128, u32)>::with_capacity(self.changes.len());
+        for &(tick, micros) in &self.changes {
+            let base = match segments.last() {
+                Some(&(last, base, tempo)) => {
+                    let ticks = tick.checked_sub(last).filter(|n| *n > 0);
+                    let ticks = ticks.ok_or("an earlier tempo makes no sense")?;
+                    base + u128::from(ticks) * u128::from(tempo)
+                }
+                None => 0,
+            };
+            segments.push((tick, base, micros));
+        }
+        let sound = segments.first().is_some_and(|s| s.0 == 0) && self.ppq > 0;
+        match sound && segments.iter().all(|s| s.2 > 0) {
+            true => Ok(Clock {
+                start: self.start,
+                rate: self.rate,
+                ppq: self.ppq,
+                segments,
+            }),
+            false => Err("an earlier tempo makes no sense".into()),
+        }
+    }
+}
+/// The frame that has the same bar and beat in another tempo.
+fn there(from: &Clock, to: &Clock, frame: u64) -> Result<u64> {
+    let [a, b] = [from.ppq, to.ppq].map(|n| u128::from(n) * PARTS);
+    let place = from.place(frame, b)?;
+    Ok(to.frame_at(place, a)?.unwrap_or(0))
+}
+impl Places {
+    fn of(track: &mut Track, part: Part) -> Result<Self> {
+        Ok(match part {
+            Part::Notes => {
+                let midi = track.midi.as_ref().ok_or("not a MIDI track")?;
+                Self::Notes {
+                    events: midi.events.clone(),
+                    clips: track.clips.clone(),
+                    end: track.props.notes_end,
+                }
+            }
+            Part::Clips => {
+                let shape = |c: &Clip| Shape {
+                    start: c.start,
+                    frames: c.frames,
+                    layer: c.props.layer,
+                    fades: c.fades,
+                    groups: c.props.groups.clone(),
+                    sync: c.sync_point().map(|at| at - c.start),
+                };
+                Self::Clips(track.clips.iter().map(shape).collect())
+            }
+            Part::Automation => {
+                let mut lines = Vec::new();
+                track.each_line(&mut |line| {
+                    lines.push(line.to_vec());
+                    Ok(line.to_vec())
+                })?;
+                Self::Automation(lines)
+            }
+        })
+    }
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Automation(lines) => lines.is_empty(),
+            Self::Clips(clips) => clips.is_empty(),
+            Self::Notes { events, clips, .. } => clips.is_empty() && events.len() < 2,
+        }
+    }
+    /// Only for a track that still is what was made of these.
+    fn put(&self, track: &mut Track) -> Result<()> {
+        match self {
+            Self::Notes { events, clips, end } => {
+                let midi = track.midi.as_mut().ok_or("not a MIDI track")?;
+                midi.events = events.clone();
+                track.clips.clone_from(clips);
+                track.props.notes_end = *end;
+            }
+            Self::Clips(all) => {
+                for (clip, shape) in track.clips.iter_mut().zip(all) {
+                    (clip.start, clip.frames) = (shape.start, shape.frames);
+                    (clip.props.layer, clip.fades) = (shape.layer, shape.fades);
+                    clip.props.groups.clone_from(&shape.groups);
+                }
+            }
+            Self::Automation(lines) => {
+                let mut lines = lines.iter();
+                track.each_line(&mut |line| {
+                    let own = lines.next().filter(|own| own.len() == line.len());
+                    Ok(own.ok_or("automation has lost its places")?.clone())
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Track {
+    fn usual_timebase(&self) -> Timebase {
+        match self.midi {
+            Some(_) => Timebase::Ticks,
+            None => Timebase::Samples,
+        }
+    }
+    fn home(&mut self, part: Part) -> &mut Option<Box<Home>> {
+        match part {
+            Part::Clips => &mut self.props.clips_home,
+            _ => &mut self.props.home,
+        }
+    }
+    fn homeless(&mut self) {
+        (self.props.home, self.props.clips_home) = (None, None);
+    }
+}
+/// The homes that an edit works with, and their tempos.
+type Homes = BTreeMap<(usize, Part), (Home, Arc<Tempo>)>;
+/// The groups around each clip of each track, and where the clip is.
+type Around = Vec<Vec<(Vec<[i128; 4]>, Range<u64>)>>;
+impl Session {
+    /// The choice is on the main lane. All lanes and sides of a track go by it.
+    pub fn timebase(&self, track: usize) -> Timebase {
+        let own = &self.tracks[track];
+        let first = own.take.and_then(|take| {
+            let mut all = self.tracks.iter();
+            all.find(|t| t.take.is_some_and(|t| (t.group, t.lane) == (take.group, 0)))
+        });
+        let own = first.unwrap_or(own);
+        own.props.timebase.unwrap_or(own.usual_timebase())
+    }
+    fn by_ticks(&self, track: usize) -> bool {
+        self.timebase(track) == Timebase::Ticks
+    }
+    /// Nothing moves by that. It counts for the next change of tempo.
+    pub fn set_timebase(&mut self, tracks: &BTreeSet<usize>, to: Timebase) -> Result<()> {
+        self.staged(|doc| {
+            let of = |i: &usize| doc.tracks.get(*i).and_then(|t| t.take).map(|t| t.group);
+            let groups = tracks.iter().filter_map(of).collect::<BTreeSet<_>>();
+            for (i, track) in doc.tracks.iter_mut().enumerate() {
+                let lane = track.take.filter(|t| groups.contains(&t.group));
+                if lane.is_none() && !tracks.contains(&i) {
+                    continue;
+                }
+                track.thawed()?;
+                if to == Timebase::Ticks && track.props.elastic.is_some() {
+                    return Err("Elastic Audio tracks stay by samples".into());
+                }
+                let main = lane.is_none_or(|t| t.lane == 0);
+                let own = Some(to).filter(|to| main && *to != track.usual_timebase());
+                track.props.timebase = own;
+                track.homeless();
+            }
+            Ok(())
+        })
+    }
+    /// The tracks that go along with the bars, and with `samples` all others.
+    pub(super) fn framed(&self, notes: bool, samples: bool) -> BTreeSet<usize> {
+        let goes = |i: &usize| if self.by_ticks(*i) { notes } else { samples };
+        (0..self.tracks.len()).filter(goes).collect()
+    }
+    /// An edit of time has put these where they belong.
+    pub(super) fn set_placed(&mut self, tracks: impl IntoIterator<Item = usize>) {
+        for i in tracks {
+            self.tracks[i].props.placed.0 = true;
+        }
+    }
+    /// Brings everything together after an edit: clips of notes with their notes, and if
+    /// the tempo changed, tracks by ticks with the bars and notes by samples with their
+    /// time.
+    pub fn settle(&mut self, before: Option<&Self>) -> Result<()> {
+        let Some(before) = before else {
+            return self.settle_note_clips(None);
+        };
+        // Those have other bars by now than at home.
+        let mut placed = BTreeSet::new();
+        for (t, track) in self.tracks.iter_mut().enumerate() {
+            if std::mem::take(&mut track.props.placed.0) {
+                track.homeless();
+                placed.insert(t);
+            }
+        }
+        // Most edits leave the tempo alone.
+        let same = before.sample_rate == self.sample_rate && before.says_tempo(self);
+        let other =
+            |old: &Score, new: &Score| (old.start(), old.tempos()) != (new.start(), new.tempos());
+        let scores = match same {
+            true => None,
+            false => Some((Score::compile(before)?, Score::compile(self)?)),
+        };
+        if let Some((old, new)) = scores.filter(|s| other(&s.0, &s.1)) {
+            let mut doc = self.clone();
+            doc.retime(before, &placed, &old, &new)?;
+            *self = doc;
+        } else {
+            self.settle_note_clips(Some(before))?;
+        }
+        self.leave_homes(before)
+    }
+    /// Gives up homes that an edit has made void, and tempos that are nobody's home.
+    fn leave_homes(&mut self, before: &Self) -> Result<()> {
+        let mut used = BTreeSet::new();
+        for t in 0..self.tracks.len() {
+            let parts = [self.part(t), Part::Clips];
+            let track = &mut self.tracks[t];
+            if track.props.home.is_none() && track.props.clips_home.is_none() {
+                continue;
+            }
+            let same = before.tracks.contains(track);
+            for part in parts {
+                let Some(made) = track.home(part).as_ref().map(|h| h.made) else {
+                    continue;
+                };
+                if !same && made != mark(&Places::of(track, part)?)? {
+                    *track.home(part) = None;
+                }
+                used.extend(track.home(part).as_ref().map(|h| h.tempo));
+            }
+        }
+        if let Some(song) = &mut self.song {
+            let mut keep = Vec::new();
+            for tempo in &song.was {
+                keep.push(used.remove(&mark(tempo)?));
+            }
+            if keep.contains(&false) {
+                let mut keep = keep.into_iter();
+                let song = Arc::make_mut(song);
+                song.was.retain(|_| keep.next() == Some(true));
+            }
+        }
+        Ok(())
+    }
+    /// What `TrackProps::home` is for on this track.
+    fn part(&self, t: usize) -> Part {
+        match self.tracks[t].midi.is_some() && !self.by_ticks(t) {
+            true => Part::Notes,
+            false => Part::Automation,
+        }
+    }
+    /// Whether the tempo is written in both in the very same way.
+    fn says_tempo(&self, other: &Self) -> bool {
+        fn said(doc: &Session) -> impl Iterator<Item = (u64, &[u8])> {
+            let song = doc.song.iter().flat_map(|s| &s.events);
+            let midi = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
+            let all = song.chain(midi.flat_map(|m| m.events.iter()));
+            let all = all.filter(|e| e.meta == Some(0x51));
+            all.map(|e| (e.tick, &e.data[..]))
+        }
+        let start = |doc: &Self| doc.song.as_ref().map(|s| (s.start, s.ppq));
+        start(self) == start(other) && said(self).eq(said(other))
+    }
+    /// Takes all tracks from one tempo to another.
+    fn retime(
+        &mut self,
+        before: &Self,
+        placed: &BTreeSet<usize>,
+        old: &Score,
+        new: &Score,
+    ) -> Result<()> {
+        let mut parts = Vec::new();
+        for t in 0..self.tracks.len() {
+            let track = &self.tracks[t];
+            let known = before.tracks.iter().any(|o| o.is(track));
+            let holds = track.midi.is_some() || self.by_ticks(t);
+            if !holds || placed.contains(&t) || track.frozen.is_some() {
+                continue;
+            }
+            if !known {
+                self.tracks[t].homeless();
+                continue;
+            }
+            parts.push((t, self.part(t)));
+            if track.midi.is_none() {
+                parts.push((t, Part::Clips));
+            }
+        }
+        // Tracks may hold the tempo in events of their own, which do not go along with it.
+        if self.song.is_none() && !parts.is_empty() {
+            self.put_song(self.gathered())?;
+        }
+        let around = |doc: &Self| -> Around {
+            let one = |c: &Clip| (c.corners(), c.start..c.end());
+            let all = doc.tracks.iter();
+            all.map(|t| t.clips.iter().map(one).collect()).collect()
+        };
+        let was = around(self);
+        let mut known = BTreeMap::new();
+        for tempo in self.song.iter().flat_map(|s| &s.was) {
+            known.insert(mark(tempo)?, tempo.clone());
+        }
+        let last = Arc::new(Tempo::of(old, before.sample_rate));
+        known.insert(mark(&last)?, last.clone());
+        let now = Tempo::of(new, self.sample_rate);
+        let to = now.clock()?;
+        // All go home first, as the clips of notes change the groups of others too.
+        let mut homes = Homes::new();
+        for &(t, part) in &parts {
+            homes.insert((t, part), self.go_home(t, part, &known, &last)?);
+        }
+        for (&(t, _), (_, tempo)) in homes.iter().filter(|h| h.0.1 == Part::Notes) {
+            let own = Score::timed(self, tempo.clock()?, t..t + 1)?;
+            self.hold_sheet(t, &own, new)?;
+            self.tracks[t].props.sheet_rules = true;
+        }
+        self.settle_note_clips(Some(before))?;
+        // Where clips of audio are at home.
+        let mut first = BTreeMap::new();
+        for (&(t, part), (home, tempo)) in homes.iter().filter(|h| h.0.1 != Part::Notes) {
+            let from = tempo.clock()?;
+            let go = |frame: u64| there(&from, &to, frame);
+            let track = &mut self.tracks[t];
+            home.places.put(track)?;
+            if part == Part::Clips {
+                first.insert(t, track.clips.iter().map(Clip::corners).collect::<Vec<_>>());
+                shift_clips(&mut track.clips, &go)?;
+            } else {
+                track.each_line(&mut |line| shift_line(line, &go))?;
+            }
+        }
+        for (&(t, _), (home, _)) in homes.iter().filter(|h| *h.1.1 == now) {
+            // It is back, with the clips of its notes as they were too.
+            home.places.put(&mut self.tracks[t])?;
+        }
+        self.place_groups(&was, &first, &homes, &now)?;
+        let mut kept = false;
+        for ((t, part), (mut home, tempo)) in homes {
+            let track = &mut self.tracks[t];
+            if *tempo != now && !home.places.is_empty() {
+                home.made = mark(&Places::of(track, part)?)?;
+                kept |= tempo == last;
+                *track.home(part) = Some(Box::new(home));
+            }
+        }
+        if let Some(song) = self.song.as_mut().filter(|_| kept)
+            && !song.was.contains(&last)
+        {
+            Arc::make_mut(song).was.push(last);
+        }
+        Ok(())
+    }
+    /// Puts a part of a track back to its home, or makes one of what it has in the last
+    /// tempo.
+    fn go_home(
+        &mut self,
+        t: usize,
+        part: Part,
+        known: &BTreeMap<u64, Arc<Tempo>>,
+        last: &Arc<Tempo>,
+    ) -> Result<(Home, Arc<Tempo>)> {
+        let track = &mut self.tracks[t];
+        let places = Places::of(track, part)?;
+        if let Some(home) = track.home(part).take()
+            && let Some(tempo) = known.get(&home.tempo)
+            && home.made == mark(&places)?
+        {
+            home.places.put(track)?;
+            return Ok((*home, tempo.clone()));
+        }
+        let home = Home {
+            tempo: mark(last)?,
+            places,
+            made: 0,
+        };
+        Ok((home, last.clone()))
+    }
+    /// Groups come last, once all of their clips are in place. `was` is from before, and
+    /// `first` has clips of audio at home. Every clip of a group gets the same place for
+    /// it, but for those that stay where they were.
+    fn place_groups(
+        &mut self,
+        was: &Around,
+        first: &BTreeMap<usize, Vec<Vec<[i128; 4]>>>,
+        homes: &Homes,
+        now: &Tempo,
+    ) -> Result<()> {
+        struct Member {
+            at: (usize, usize),
+            old: [i128; 4],
+            was: Range<u64>,
+        }
+        let near = |a: i128, b: i128| a.abs_diff(b) <= u128::from(self.sample_rate / 100);
+        let mut all = BTreeMap::<(usize, u32), Vec<Member>>::new();
+        for (t, track) in self.tracks.iter().enumerate() {
+            let moves = first.contains_key(&t) || track.midi.is_some();
+            if !moves || was[t].len() != track.clips.len() {
+                continue;
+            }
+            for (c, (clip, (corners, span))) in track.clips.iter().zip(&was[t]).enumerate() {
+                let groups = clip.props.groups.iter().zip(corners).enumerate();
+                for (depth, (group, &old)) in groups {
+                    all.entry((depth, group.id)).or_default().push(Member {
+                        at: (t, c),
+                        old,
+                        was: span.clone(),
+                    });
+                }
+            }
+        }
+        let to = now.clock()?;
+        let mut places = BTreeMap::<(usize, usize), Vec<[i128; 4]>>::new();
+        for ((depth, _), mut members) in all {
+            members.sort_by_key(|m| m.old[0]);
+            // Copies can share a number, and are told apart by time.
+            for own in members.chunk_by(|a, b| near(a.old[0], b.old[0])) {
+                let Some(audio) = own.iter().find(|m| first.contains_key(&m.at.0)) else {
+                    continue;
+                };
+                let (t, c) = audio.at;
+                let (_, tempo) = homes.get(&(t, Part::Clips)).ok_or("unknown track")?;
+                let from = tempo.clock()?;
+                let home = first[&t][c][depth];
+                let mut place = home;
+                let back = own.iter().all(|m| {
+                    let parts = [Part::Clips, Part::Notes];
+                    let mut homes = parts.iter().filter_map(|p| homes.get(&(m.at.0, *p)));
+                    homes.all(|(_, tempo)| **tempo == *now)
+                });
+                if !back {
+                    for at in &mut place {
+                        if let Ok(frame) = u64::try_from(*at) {
+                            *at = there(&from, &to, frame)?.into();
+                        }
+                    }
+                    // Audio keeps its length, so a group reaches from its first clip to
+                    // the end of its last one if it did so before.
+                    let clip = |m: &Member| &self.tracks[m.at.0].clips[m.at.1];
+                    let start = own.iter().map(|m| (m.was.start, clip(m).start)).min();
+                    let end = own.iter().map(|m| m.was.end).max();
+                    let last = own.iter().map(|m| clip(m).end()).max();
+                    if start.is_some_and(|s| near(s.0.into(), audio.old[0])) {
+                        let start = own.iter().map(|m| clip(m).start).min();
+                        place[0] = start.unwrap_or_default().into();
+                    }
+                    if end.is_some_and(|end| near(end.into(), audio.old[1])) {
+                        place[1] = last.unwrap_or_default().into();
+                    }
+                    // A full pass can begin and end with the group.
+                    for n in [0, 1] {
+                        if home[2] == home[n] {
+                            place[2] = place[n];
+                        }
+                    }
+                }
+                for m in own {
+                    let corners = || self.tracks[m.at.0].clips[m.at.1].corners();
+                    places.entry(m.at).or_insert_with(corners)[depth] = place;
+                }
+            }
+        }
+        for ((t, c), corners) in places {
+            self.tracks[t].clips[c].put_corners(&corners)?;
+        }
+        Ok(())
+    }
+}
+/// No two points may come to one frame that were apart.
+fn shift_line(line: &[u64], go: &impl Fn(u64) -> Result<u64>) -> Result<Vec<u64>> {
+    let mut out = Vec::<u64>::with_capacity(line.len());
+    for (n, &frame) in line.iter().enumerate() {
+        let least = n.checked_sub(1).map_or(0, |last| {
+            let apart = u64::from(line[last] < frame);
+            out[last] + apart
+        });
+        out.push(go(frame)?.max(least));
+    }
+    Ok(out)
+}
+/// Every clip goes with its sync point or its start. Crossfades stay as long as they were,
+/// or go if there is too little left for them.
+fn shift_clips(clips: &mut [Clip], go: &impl Fn(u64) -> Result<u64>) -> Result<()> {
+    let was = clips.to_vec();
+    let pairs = |all: &[Clip]| {
+        let mut order = (0..all.len()).collect::<Vec<_>>();
+        order.sort_by_key(|&n| (all[n].start, n));
+        let mut out = Vec::new();
+        for (i, &a) in order.iter().enumerate() {
+            let later = order[i + 1..].iter().copied();
+            let later = later.take_while(|&b| all[b].start < all[a].end());
+            out.extend(
+                later
+                    .filter(|&b| all[b].end() > all[a].start)
+                    .map(|b| (a, b)),
+            );
+        }
+        out
+    };
+    for clip in clips.iter_mut() {
+        let point = clip.sync_point().unwrap_or(clip.start);
+        clip.start = go(point)?
+            .checked_sub(point - clip.start)
+            .ok_or("a clip would lie before the session")?;
+        let end = clip.start.checked_add(clip.frames);
+        end.ok_or("clips exceed the timeline")?;
+    }
+    for (a, b) in pairs(&was) {
+        let meets = |all: &[Clip]| clips::hands_over(&all[a], &all[b]);
+        if !meets(&was) || meets(clips) {
+            continue;
+        }
+        let Some((mut out, mut rise)) = clips[a].fades.zip(clips[b].fades) else {
+            continue;
+        };
+        let wanted = clips[b].start.saturating_add(out.fade_out);
+        let frames = wanted.checked_sub(clips[a].start).filter(|&n| {
+            let sync = clips[a].sync_point().map(|at| at - clips[a].start);
+            let room = out.fade_in.saturating_add(out.fade_out);
+            n <= clips[a].frames && n >= room && sync.is_none_or(|sync| sync < n)
+        });
+        if let Some(frames) = frames {
+            clips[a].frames = frames;
+            out.end = clips[a].offset + frames;
+        } else {
+            (out.fade_out, rise.fade_in) = (0, 0);
+        }
+        (clips[a].fades, clips[b].fades) = (Some(out), Some(rise));
+    }
+    let now = pairs(clips);
+    stack(clips, &was, &now);
+    Ok(())
+}
+/// Gives clips that overlap now layers: who covered whom before still does, those that
+/// played together still do, and of two that have just met the later one covers.
+fn stack(clips: &mut [Clip], was: &[Clip], pairs: &[(usize, usize)]) {
+    // Clips that play together share a place in the order.
+    let mut one = (0..clips.len()).collect::<Vec<_>>();
+    fn find(one: &mut [usize], n: usize) -> usize {
+        let mut root = n;
+        while one[root] != root {
+            root = one[root];
+        }
+        one[n] = root;
+        root
+    }
+    let met = |a: usize, b: usize| {
+        was[a].overlaps(&(was[b].start..was[b].end())) && !clips::hands_over(&was[a], &was[b])
+    };
+    let layer = |n: usize| was[n].props.layer;
+    let apart = pairs.iter().copied();
+    let apart = apart.filter(|&(a, b)| !clips::joined(&clips[a], &clips[b]));
+    let (old, new) = apart.partition::<Vec<_>, _>(|&(a, b)| met(a, b) || met(b, a));
+    for &(a, b) in old.iter().filter(|p| layer(p.0) == layer(p.1)) {
+        let (a, b) = (find(&mut one, a), find(&mut one, b));
+        one[a] = b;
+    }
+    // Those that each one covers.
+    let mut below = vec![BTreeSet::new(); clips.len()];
+    for &(a, b) in old.iter().filter(|p| layer(p.0) != layer(p.1)) {
+        let (low, high) = if layer(a) < layer(b) { (a, b) } else { (b, a) };
+        let (low, high) = (find(&mut one, low), find(&mut one, high));
+        below[high].insert(low);
+    }
+    for &(a, b) in &new {
+        let (a, b) = (find(&mut one, a), find(&mut one, b));
+        // Unless the earlier one covers it by way of others, as it did before.
+        let (mut seen, mut open) = (BTreeSet::new(), vec![a]);
+        while let Some(n) = open.pop() {
+            if seen.insert(n) {
+                open.extend(&below[n]);
+            }
+        }
+        if !seen.contains(&b) {
+            below[b].insert(a);
+        }
+    }
+    // From the lowest on, each above all that it covers.
+    let mut ready = vec![None::<i64>; clips.len()];
+    for n in 0..one.len() {
+        let mut open = vec![find(&mut one, n)];
+        while let Some(&top) = open.last() {
+            let waits = below[top].iter().copied().filter(|&n| ready[n].is_none());
+            let waits = waits.collect::<Vec<_>>();
+            if waits.is_empty() || ready[top].is_some() {
+                let least = below[top].iter().filter_map(|&n| ready[n]).max();
+                let own = i64::from(layer(top));
+                ready[top] = Some(own.max(least.map_or(own, |n| n + 1)));
+                open.pop();
+            } else {
+                open.extend(waits);
+            }
+        }
+    }
+    let layers = (0..one.len()).map(|n| ready[find(&mut one, n)].unwrap_or(0));
+    let layers = layers.collect::<Vec<_>>();
+    // Without room above they are numbered anew in the same order.
+    let order = layers.iter().copied().collect::<BTreeSet<_>>();
+    let full = order.last().is_some_and(|n| i32::try_from(*n).is_err());
+    for (clip, n) in clips.iter_mut().zip(layers) {
+        let n = if full {
+            order.range(..n).count() as i64
+        } else {
+            n
+        };
+        clip.props.layer = i32::try_from(n).unwrap_or(i32::MAX);
+    }
+}

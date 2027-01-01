@@ -1115,15 +1115,15 @@ impl Session {
             })
         })
     }
-    /// Clear these ticks on every MIDI track, and give what begins later other
+    /// Clear these ticks on these MIDI tracks, and give what begins later other
     /// places in the same order. Cues, lyrics and keys go along, and the key
     /// that counts behind these ticks still does, as do the controllers. The
-    /// notes or the keys can stay as they are.
+    /// keys can stay as they are, or go along on every track.
     pub(super) fn slide_ticks(
         &mut self,
         ticks: Range<u64>,
         place: impl Fn(u64) -> Result<u64>,
-        notes: bool,
+        notes: &BTreeSet<usize>,
         keys: bool,
     ) -> Result<bool> {
         if keys {
@@ -1133,10 +1133,10 @@ impl Session {
         let tracks = tracks.collect();
         let shows = self.tracks.iter().map(Track::shows_note_clips);
         let shows = shows.collect::<Vec<_>>();
-        if notes {
-            self.carry_windows(&ticks, &place)?;
-        }
+        let score = Score::compile(self)?;
+        self.carry_windows(notes, &ticks, &place, &score)?;
         self.each_sheet(&tracks, |i, _, sheet| {
+            let notes = notes.contains(&i);
             if notes {
                 sheet.clear_sounds(&ticks);
             }
@@ -1179,16 +1179,67 @@ impl Session {
             })
         })
     }
-    /// Whether each note that starts outside these ticks lasts any sample.
-    pub(super) fn lasting(&self, but: &Range<u64>) -> Result<Vec<Vec<bool>>> {
+    /// Gives the notes of one track the ticks that are at their time by the clock of a new
+    /// score, which the session has by now. No note that was heard goes silent by that.
+    pub(super) fn hold_sheet(&mut self, i: usize, old: &Score, new: &Score) -> Result<()> {
+        let place = song::held(old, new)?;
+        self.carry_windows(&[i].into(), &(0..0), &place, old)?;
+        let mut sheet = Sheet::new(self, old, i)?;
+        let long = sheet.notes.iter().map(|n| n.start < n.stop);
+        let long = long.collect::<Vec<_>>();
+        // Which note each one of a score is, as they can change their order.
+        let begun = |sheet: &Sheet| {
+            let all = sheet.events.iter().filter(|(e, _)| e.on());
+            all.map(|(_, n)| *n).collect::<Vec<_>>()
+        };
+        let first = begun(&sheet);
+        for (e, _) in sheet.events.iter_mut().filter(|(e, _)| is_mark(e)) {
+            e.tick = place(e.tick)?;
+        }
+        sheet.shift(0, |t| place(t).ok())?;
+        let mut short = BTreeSet::new();
+        for (n, note) in sheet.notes.iter_mut().enumerate() {
+            if long[n] && note.stop <= note.start {
+                note.stop = note.start + 1;
+                short.insert(n);
+            }
+        }
+        sheet.renew(&short);
+        let last = begun(&sheet);
+        let wanted = sheet.write(self, i)?;
+        let name = self.tracks[i].name.clone();
+        let after = Score::compile(self)?;
+        let mut made = Sheet::new(self, &after, i)?.notes;
+        made.sort();
+        if made != wanted {
+            return Err(format!("a note on {name} would lie inside another of its key").into());
+        }
+        let heard = |s: &Score, ids: &[Option<usize>]| {
+            let all = s.notes[i].iter().zip(ids);
+            let all = all.filter(|(n, _)| n.start < n.stop);
+            all.map(|(_, id)| *id).collect::<BTreeSet<_>>()
+        };
+        if !heard(old, &first).is_subset(&heard(&after, &last)) {
+            return Err(format!("a note on {name} would become too short to be heard").into());
+        }
+        Ok(())
+    }
+    /// Whether each note lasts any sample, but for those that start in these ticks on
+    /// these tracks.
+    pub(super) fn lasting(
+        &self,
+        but: &Range<u64>,
+        cut: &BTreeSet<usize>,
+    ) -> Result<Vec<Vec<bool>>> {
         let score = Score::compile(self)?;
-        let tracks = self.tracks.iter().zip(&score.notes);
-        let tracks = tracks.map(|(track, notes)| {
+        let tracks = self.tracks.iter().zip(&score.notes).enumerate();
+        let tracks = tracks.map(|(i, (track, notes))| {
             let Some(midi) = &track.midi else {
                 return vec![];
             };
             let notes = notes.iter();
-            let notes = notes.filter(|n| !but.contains(&midi.events[n.on].tick));
+            let gone = |n: &midi::Note| but.contains(&midi.events[n.on].tick);
+            let notes = notes.filter(|n| !cut.contains(&i) || !gone(n));
             notes.map(|n| n.start < n.stop).collect()
         });
         Ok(tracks.collect())

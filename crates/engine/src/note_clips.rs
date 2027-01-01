@@ -688,11 +688,14 @@ impl Session {
     /// `place` says. The windows go along with the notes, and are cut where time was.
     pub(super) fn carry_windows(
         &mut self,
+        tracks: &BTreeSet<usize>,
         ticks: &Range<u64>,
         place: impl Fn(u64) -> Result<u64>,
+        score: &Score,
     ) -> Result<()> {
-        let score = Score::compile(self)?;
-        for track in self.tracks.iter_mut().filter(|t| t.midi.is_some()) {
+        let all = self.tracks.iter_mut().enumerate();
+        let all = all.filter(|(i, t)| tracks.contains(i) && t.midi.is_some());
+        for (_, track) in all {
             if let Some(end) = track.props.notes_end.as_mut().filter(|e| **e > ticks.start) {
                 *end = place((*end).max(ticks.end))?;
             }
@@ -728,7 +731,7 @@ impl Session {
                     let by = score.frame_at_tick(part.start)? - score.frame_at_tick(from)?;
                     // All that is in a group gets the same places for it.
                     let corners = each(&clip.corners(), |n, at| {
-                        let (tick, by) = spot(&score, at)?;
+                        let (tick, by) = spot(score, at)?;
                         let ends = n == 1 || n == 2;
                         if tick < ticks.start || ends && tick == ticks.start {
                             return Ok((tick, by));

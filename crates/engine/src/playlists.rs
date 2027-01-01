@@ -105,6 +105,7 @@ impl Track {
             color: props.color,
             hidden: props.hidden,
             inactive: props.inactive,
+            clips_home: props.clips_home.clone(),
             ..Default::default()
         };
         **props == own
@@ -560,6 +561,10 @@ impl Session {
                 true => self.tracks[from].clips.clone(),
                 false => std::mem::take(&mut self.tracks[from].clips),
             };
+            self.tracks[to].props.clips_home = match copy {
+                true => self.tracks[from].props.clips_home.clone(),
+                false => self.tracks[from].props.clips_home.take(),
+            };
             self.tracks[from].props.playlist = Some(number);
             added.left.insert(to);
         }
@@ -669,6 +674,7 @@ impl Session {
         for (a, b) in pairs {
             let [a, b] = self.tracks.get_disjoint_mut([a, b])?;
             std::mem::swap(&mut a.clips, &mut b.clips);
+            std::mem::swap(&mut a.props.clips_home, &mut b.props.clips_home);
             std::mem::swap(&mut a.props.playlist, &mut b.props.playlist);
         }
         added.left.extend(self.lane_sides(group, lane));
