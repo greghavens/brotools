@@ -196,6 +196,9 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio
                 .preferences
                 .load(zoom, &mut studio.inputs.thru_off, keypad);
+            if studio.preferences.dynamic {
+                studio.turn_dynamic();
+            }
             studio.preferences.load_devices(&mut studio.io);
             if studio.io.restored() {
                 studio.io.scan();
