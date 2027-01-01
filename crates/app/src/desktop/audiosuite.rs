@@ -188,6 +188,7 @@ struct Suite {
     job: AudioSuite,
     /// Takes the next plug-in that is chosen in the menu.
     target: bool,
+    playlist: bool,
     whole: bool,
     /// Seconds.
     handle: f64,
@@ -207,7 +208,7 @@ struct Work {
     taken: Arc<AtomicBool>,
 }
 enum Done {
-    Render(Session, Vec<PathBuf>, MediaPool),
+    Render(Session, Vec<PathBuf>, MediaPool, bool),
     /// With the frame of the session that it begins at.
     Preview((Session, u64), MediaPool, tempfile::TempDir, u64),
 }
@@ -240,6 +241,7 @@ impl Suite {
                 ..AudioSuite::new("")
             },
             target: true,
+            playlist: true,
             whole: false,
             handle: 2.,
             volume: 0.,
@@ -572,6 +574,7 @@ impl Studio {
             path.clone(),
         );
         let owner = own.id;
+        let playlist = own.playlist;
         // It prints with the sound that the plug-in has by now.
         let capture = self.hosts.capture_of(plugs.as_ref(), &part);
         let taken = Arc::new(AtomicBool::new(other.is_none()));
@@ -607,7 +610,7 @@ impl Studio {
                         *doc = next;
                         Ok(files)
                     })?;
-                    Ok(Done::Render(made, files, pool))
+                    Ok(Done::Render(made, files, pool, playlist))
                 };
                 run().map_err(|e| e.to_string())
             })?;
@@ -716,7 +719,7 @@ impl Studio {
         let result = match done {
             // The thread may have finished before it saw the request.
             done if cancelled => {
-                if let Ok(Done::Render(_, files, _)) = done {
+                if let Ok(Done::Render(_, files, _, _)) = done {
                     discard(&files);
                 }
                 self.status = "Rendering cancelled · nothing was changed".into();
@@ -731,8 +734,8 @@ impl Studio {
                     self.play_preview(owner, job, doc, Some(folder), None)
                 })
             }
-            Ok(Done::Render(doc, files, pool)) => {
-                let result = self.place_render(&doc, &before, &path, pool, &files);
+            Ok(Done::Render(doc, files, pool, playlist)) => {
+                let result = self.place_render(&doc, &before, &path, pool, &files, playlist);
                 if result.is_err() {
                     discard(&files);
                 }
@@ -754,6 +757,7 @@ impl Studio {
         path: &PathBuf,
         pool: MediaPool,
         files: &[PathBuf],
+        playlist: bool,
     ) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
@@ -765,6 +769,45 @@ impl Studio {
             return Err("The session changed while rendering. Render again.".into());
         }
         let mut next = before.clone();
+        if !playlist {
+            let root = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .canonicalize()?;
+            let mut pending = files
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            if pending.is_empty() {
+                return Err("no files rendered".into());
+            }
+            let mut chosen = std::collections::BTreeSet::new();
+            for (row, listed) in done.clip_list() {
+                let owns = |p: &PathBuf| root.join(p);
+                let left = owns(&row.media);
+                if !files.contains(&left) {
+                    continue;
+                }
+                pending.remove(&left);
+                if let Some(right) = &row.right {
+                    pending.remove(&owns(right));
+                }
+                next.loose.push(listed.clip.off_track());
+                chosen.insert(row);
+            }
+            if !pending.is_empty() {
+                return Err("could not identify all rendered files".into());
+            }
+            let span = self.span.clone();
+            let selection = self.selection;
+            self.refresh(next, self.path.clone(), pool)?;
+            self.history.record(before);
+            self.span = span;
+            self.selection = selection;
+            self.clip_list.chosen = chosen;
+            return Ok(());
+        }
         for (track, done) in next.tracks.iter_mut().zip(&done.tracks) {
             track.clips.clone_from(&done.clips);
         }
@@ -1093,12 +1136,12 @@ impl Studio {
             _ = ui.selectable_label(true, "playlist");
             ui.add_enabled(false, egui::Button::new("clip list"));
         });
-        // New clips always take the place of the old ones, as nothing else
-        // would hold them.
         let place = at(o, 20., 200., 17., 98.);
         let help = "Use Processed Output In Playlist";
-        let look = Key::new("USE IN PLAYLIST", help).lit(true, PICKED);
-        word(ui, place, look.enabled(false));
+        let look = Key::new("USE IN PLAYLIST", help).lit(own.playlist, PICKED);
+        if word(ui, place, look).clicked() {
+            own.playlist = !own.playlist;
+        }
 
         let files = match own.job.files {
             Files::Individual => "create individual files",
