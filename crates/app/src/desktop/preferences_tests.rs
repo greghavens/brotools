@@ -6,6 +6,7 @@ fn draft(follows: bool) -> Draft {
     Draft {
         follows,
         marker: true,
+        jump: false,
         disarms: false,
         mutes: false,
         scripts: false,
@@ -19,6 +20,29 @@ fn draft(follows: bool) -> Draft {
         usual: Default::default(),
         coding: None,
     }
+}
+#[test]
+fn dynamic_choices_survive_a_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    let mut studio = Studio::default();
+    studio.preferences.file = Some(file.clone());
+    studio.turn_dynamic();
+    let mut now = draft(false);
+    now.jump = true;
+    studio.take_preferences(draft(false), now);
+    for enabled in [true, false] {
+        let mut prefs = Preferences {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        prefs.load(&mut Default::default(), &mut false, &mut Default::default());
+        assert_eq!((prefs.dynamic, prefs.jump), (enabled, true));
+        if enabled {
+            studio.turn_dynamic();
+        }
+    }
+    Ok(())
 }
 #[test]
 fn what_is_chosen_comes_back_and_leaves_the_rest_alone() -> Result<()> {
