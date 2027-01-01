@@ -263,9 +263,18 @@ impl Session {
             return Err("no track plays into these sources".into());
         }
         if options.flac {
-            let wide = wides.iter().any(|_| options.format == Format::Interleaved);
-            if wide || options.depth == Depth::Float {
-                return Err("FLAC takes mono and stereo in 16 or 24 bits".into());
+            if options.depth == Depth::Float {
+                return Err("FLAC takes 16 or 24 bits".into());
+            }
+            if options.format == Format::Interleaved
+                && wides
+                    .iter()
+                    .any(|(_, layout, _)| layout.speakers().len() > 8)
+            {
+                return Err(
+                    "FLAC holds up to eight channels. Choose Multiple Mono or WAV for 7.1.4."
+                        .into(),
+                );
             }
         }
         let count = jobs.len();
@@ -309,6 +318,7 @@ impl Session {
                     .map(|(n, s)| (format!("{name}.{}", s.name), vec![(n / 2, n % 2)], None))
                     .collect::<Vec<_>>(),
                 false => {
+                    // 5.1 and 7.1 use the same order in FLAC, with rear before side.
                     let (order, mask) = adm::wave_order(layout);
                     let picks = order.into_iter().map(|n| (n / 2, n % 2));
                     vec![(name, picks.collect(), Some(mask))]
