@@ -1110,7 +1110,7 @@ impl Studio {
         let (mut asked, mut rows) = (None, Vec::new());
         // Over the heading is ahead of all tracks.
         let view = ui.available_rect_before_wrap().union(head);
-        egui::ScrollArea::vertical()
+        let pane = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
@@ -1176,6 +1176,11 @@ impl Studio {
                     }
                 }
             });
+        let area = pane.inner_rect;
+        let top = rows.last().map_or(area.top(), |(_, r)| r.bottom());
+        if self.aux_in_space(ui, area, top, "list") {
+            return;
+        }
         self.drop_tracks(ui, view, &rows, false);
         self.drop_on_list(ui, view);
         if let Some(what) = act {
