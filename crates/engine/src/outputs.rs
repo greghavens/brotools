@@ -72,7 +72,9 @@ impl Session {
         for &(i, _) in &buses {
             let name = &doc.tracks[i].name;
             let mut keys = doc.tracks.iter().flat_map(|t| &t.inserts);
-            if keys.any(|insert| insert.key.as_ref() == Some(name)) {
+            // With several by this name, whoever plays it says so.
+            let all = doc.tracks[..count].iter().filter(|t| t.answers_to(name));
+            if all.count() == 1 && keys.any(|insert| insert.key.as_ref() == Some(name)) {
                 doc.lend_ear(i);
             }
         }
