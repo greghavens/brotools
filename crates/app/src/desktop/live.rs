@@ -142,6 +142,8 @@ pub(super) struct Live {
     pub at: u64,
     /// Nothing of the take itself was heard yet.
     early: bool,
+    /// Something of the take itself was heard.
+    pub begun: bool,
     /// The count-off is still heard.
     counting: bool,
     /// Frames captured by then.
@@ -310,7 +312,7 @@ impl Live {
     }
     /// Whether this is a pass that was never punched, or a take that ended
     /// before its start.
-    pub(super) fn unused(&self) -> bool {
+    fn unused(&self) -> bool {
         match self.button {
             Some(_) => !self.keys.any() && !self.lanes.iter().any(|l| l.punches.any()),
             None => self.early,
@@ -323,6 +325,7 @@ impl Live {
         self.taken = take.frames();
         let (at, pass) = take.pass_position();
         (self.at, self.early) = (at, take.early());
+        self.begun |= take.begun();
         self.counting = take.counting();
         let pass = pass.map_or(1, |p| p.0);
         if pass != self.pass {
@@ -1045,6 +1048,7 @@ impl Studio {
             cue,
             at: first,
             early: first < start || count > 0,
+            begun: false,
             counting: count > 0,
             taken: 0,
             rate: doc.sample_rate,
