@@ -610,6 +610,17 @@ impl Studio {
                 }
             }
             Ask::Warps(on) => self.view_warps(i, on),
+            Ask::Timebase(to) => {
+                let mut tracks = doc.edit_tracks(&[i].into());
+                tracks.insert(i);
+                let done = match to {
+                    brotools_engine::Timebase::Samples => "The track goes by samples",
+                    brotools_engine::Timebase::Ticks => "The track goes by bars and beats",
+                };
+                if let Err(e) = self.arrange(done, |doc| doc.set_timebase(&tracks, to)) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::View(what) => self.do_lanes(i, auto_lanes::Do::View(what)),
             Ask::Safe(part, on) => {
                 if let Err(e) = self.set_safe(i, part, on) {

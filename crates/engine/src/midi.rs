@@ -137,11 +137,11 @@ pub struct Score {
 #[derive(Clone, PartialEq)]
 pub(super) struct Clock {
     /// The frame of the first tick.
-    start: u64,
-    rate: u32,
-    ppq: u16,
+    pub start: u64,
+    pub rate: u32,
+    pub ppq: u16,
     // Tick, accumulated microseconds times PPQ, microseconds per quarter.
-    segments: Vec<(u64, u128, u32)>,
+    pub segments: Vec<(u64, u128, u32)>,
 }
 
 impl Clock {
@@ -436,14 +436,26 @@ fn nearest(frame: u64, before: u64, after: Option<u64>) -> u64 {
 
 impl Score {
     pub fn compile(doc: &Session) -> Result<Self> {
+        match Clock::new(doc)? {
+            Some(clock) => Self::timed(doc, clock, 0..doc.tracks.len()),
+            None => Ok(Self {
+                notes: vec![vec![]; doc.tracks.len()],
+                ..Self::default()
+            }),
+        }
+    }
+    /// These tracks by this clock, whatever the session has.
+    pub(super) fn timed(
+        doc: &Session,
+        clock: Clock,
+        tracks: std::ops::Range<usize>,
+    ) -> Result<Self> {
         let mut score = Self {
             notes: vec![vec![]; doc.tracks.len()],
             ..Self::default()
         };
-        let Some(clock) = Clock::new(doc)? else {
-            return Ok(score);
-        };
-        for (index, track) in doc.tracks.iter().enumerate() {
+        let all = doc.tracks.iter().enumerate();
+        for (index, track) in all.filter(|t| tracks.contains(&t.0)) {
             let Some(m) = &track.midi else { continue };
             let notes = &mut score.notes[index];
             let mut active = BTreeMap::<(usize, u8), VecDeque<usize>>::new();

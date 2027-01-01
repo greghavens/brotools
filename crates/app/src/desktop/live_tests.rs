@@ -3099,6 +3099,7 @@ fn paced(desk: &mut Desk, ppq: u16, [first, then]: [u32; 2]) -> Result<()> {
         start: 0,
         events: vec![tempo(0, first), tempo(4 * u64::from(ppq), then)],
         spread: vec![],
+        was: vec![],
     }));
     studio.refresh(doc, studio.path.clone(), studio.pool.clone())
 }

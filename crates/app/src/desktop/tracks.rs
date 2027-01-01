@@ -1,7 +1,7 @@
 //! What stands to the left of every track, and the lists at the window's sides.
 use super::*;
 use brotools_engine::{
-    AutomationMode, ClipCoding, Kind, Pan, Part, Track, TrackCoding,
+    AutomationMode, ClipCoding, Kind, Pan, Part, Timebase, Track, TrackCoding,
     plugins::{Insert, spec},
 };
 use skin::*;
@@ -155,6 +155,8 @@ pub(super) enum Ask {
     /// What it stretches is made while it plays.
     RealTime(bool),
     Warps(bool),
+    /// Whether the track goes by samples or by ticks, with its edit group.
+    Timebase(Timebase),
     /// Shows a control on the track itself, or its clips alone again.
     View(Option<riding::What>),
     Routes,
@@ -265,6 +267,17 @@ pub(super) fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) 
     );
 }
 
+fn timebases(ui: &mut egui::Ui, now: Timebase) -> Option<Ask> {
+    let all = [(Timebase::Samples, "Samples"), (Timebase::Ticks, "Ticks")];
+    let mut ask = None;
+    for (to, name) in all {
+        if skin::radio(ui, now == to, name).clicked() {
+            ask = Some(Ask::Timebase(to));
+            ui.close();
+        }
+    }
+    ask
+}
 pub(super) fn art(track: &Track) -> &'static str {
     match track.kind() {
         Kind::Audio => "track-audio",
@@ -324,6 +337,9 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             .map(Ask::Track)
             .or(ask.take());
         ui.menu_button("Track Height", |ui| sizes(ui, &mut ask));
+        ui.menu_button("Track Timebase", |ui| {
+            ask = timebases(ui, look.doc.timebase(look.track)).or(ask.take());
+        });
         if track.midi.is_some() && ui.button("Open in MIDI Editor").clicked() {
             ask = Some(Ask::Roll);
         }
@@ -465,10 +481,14 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         ask = freeze::button(ui, place, look.doc, look.track).or(ask);
         ask = automated(ui, at(58., 63., 17., 59.), track, Some(Part::Output)).or(ask);
         let place = at(76., 17., 17., 13.);
-        let art = match track.midi {
-            Some(_) => "timebase-ticks",
-            None => "timebase-samples",
+        let now = look.doc.timebase(look.track);
+        let (word, art) = match now {
+            Timebase::Ticks => ("Ticks", "timebase-ticks"),
+            Timebase::Samples => ("Samples", "timebase-samples"),
         };
+        let press = ui.interact(place, ui.id().with("timebase"), egui::Sense::click());
+        let press = press.on_hover_text(format!("Track Timebase: {word}"));
+        super::window::choices(&press, |ui| ask = timebases(ui, now).or(ask.take()));
         icons::mark(ui, place, art, LABEL);
         icons::mark(ui, at(76., 34., 17., 13.), self::art(track), LABEL);
     }
