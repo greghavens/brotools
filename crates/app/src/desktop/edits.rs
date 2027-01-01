@@ -483,42 +483,36 @@ pub(super) fn top(clips: &[Clip], at: u64) -> Option<usize> {
         .max_by_key(|(j, c)| (holds(c), c.props.layer, *j))
         .map(|(j, _)| j)
 }
-/// An edge that goes there, or ends at the clip beside it on any side of its track.
-pub(super) fn up_to_next(doc: &Session, (t, c): (usize, usize), zone: tools::Zone, to: u64) -> u64 {
-    let Some(own) = doc.tracks.get(t).and_then(|t| t.clips.get(c)) else {
-        return to;
-    };
-    let end = own.start + own.frames;
-    let rows = doc.linked([t]).into_iter();
-    let others = rows.flat_map(|t| &doc.tracks[t].clips);
+/// An edge that goes there, or as far as each edge that moves along has room until the next
+/// clip on its track.
+pub(super) fn up_to_next(doc: &Session, own: (usize, usize), zone: tools::Zone, to: u64) -> u64 {
+    let all = moving(doc, own, zone).unwrap_or_default();
+    all.into_iter().fold(to, |to, (t, c)| {
+        let clips = &doc.tracks[t].clips;
+        let (start, end) = (clips[c].start, clips[c].start + clips[c].frames);
+        let others = clips.iter();
+        match zone {
+            tools::Zone::TrimStart => {
+                let ends = others.map(|c| c.start + c.frames);
+                ends.filter(|e| *e <= start).fold(to, u64::max)
+            }
+            _ => {
+                let starts = others.map(|c| c.start);
+                starts.filter(|s| *s >= end).fold(to, u64::min)
+            }
+        }
+    })
+}
+/// Where the edge of a clip is that is dragged by this part of it.
+fn edge_of(zone: tools::Zone) -> fn(&Clip) -> u64 {
     match zone {
-        tools::Zone::TrimStart => {
-            let ends = others.map(|c| c.start + c.frames);
-            ends.filter(|e| *e <= own.start).fold(to, u64::max)
-        }
-        _ => {
-            let starts = others.map(|c| c.start);
-            starts.filter(|s| *s >= end).fold(to, u64::min)
-        }
+        tools::Zone::TrimStart | tools::Zone::FadeIn => |c| c.start,
+        _ => |c| c.start + c.frames,
     }
 }
-
-/// A dragged end or fade of a clip, with the clips that end or start with it
-/// on the other tracks of its edit group. All ends move alike, as far as each
-/// of them can go.
-pub(super) fn edges(
-    doc: &Session,
-    (pool, path): (&MediaPool, &std::path::Path),
-    (t, c): (usize, usize),
-    zone: tools::Zone,
-    to: u64,
-) -> Result<Vec<((usize, usize), Clip)>> {
-    use tools::Zone::{FadeIn, TrimEnd, TrimStart};
-    let ahead = matches!(zone, TrimStart | FadeIn);
-    let edge = |c: &Clip| match ahead {
-        true => c.start,
-        false => c.start + c.frames,
-    };
+/// The clips whose edge or fade moves with this one.
+fn moving(doc: &Session, (t, c): (usize, usize), zone: tools::Zone) -> Result<Clips> {
+    let edge = edge_of(zone);
     let own = doc.tracks.get(t).and_then(|t| t.clips.get(c));
     let from = edge(own.ok_or("choose a clip")?);
     let pair = |(t, c)| -> Result<Clips> {
@@ -536,6 +530,23 @@ pub(super) fn edges(
             all.extend(pair((n, c))?);
         }
     }
+    Ok(all)
+}
+
+/// A dragged end or fade of a clip, with the clips that end or start with it
+/// on the other tracks of its edit group. All ends move alike, as far as each
+/// of them can go.
+pub(super) fn edges(
+    doc: &Session,
+    (pool, path): (&MediaPool, &std::path::Path),
+    (t, c): (usize, usize),
+    zone: tools::Zone,
+    to: u64,
+) -> Result<Vec<((usize, usize), Clip)>> {
+    use tools::Zone::{TrimEnd, TrimStart};
+    let edge = edge_of(zone);
+    let all = moving(doc, (t, c), zone)?;
+    let from = edge(&doc.tracks[t].clips[c]);
     let drag = |to| {
         let one = |&(t, c): &(usize, usize)| {
             let clip = &doc.tracks[t].clips[c];
