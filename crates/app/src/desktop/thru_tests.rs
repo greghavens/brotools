@@ -53,6 +53,85 @@ fn an_armed_track_plays_what_a_keyboard_does() -> Result<()> {
     assert!(!keys.silent());
     keys.play([0x80, 60, 0]);
     assert!(keys.silent());
+    let ctx = egui::Context::default();
+    let frame = |keys: &mut Keys, events: Vec<egui::Event>, focused: bool| {
+        let raw = egui::RawInput {
+            events,
+            focused,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960., 600.),
+            )),
+            ..Default::default()
+        };
+        let out = ctx.run(raw, |ctx| keys.room.studio.inputs.perform(ctx, true));
+        let heard = keys
+            .room
+            .studio
+            .inputs
+            .hear()
+            .into_iter()
+            .map(|m| m.bytes().to_vec())
+            .collect::<Vec<_>>();
+        (out, heard)
+    };
+    use egui::{Event, Key, Modifiers};
+    let key = |key, pressed| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: if key == Key::K {
+            Modifiers::SHIFT
+        } else {
+            Modifiers::NONE
+        },
+    };
+    frame(&mut keys, vec![key(Key::K, true), key(Key::K, false)], true);
+    assert!(keys.room.studio.inputs.keyboard.open);
+    let (out, heard) = frame(&mut keys, vec![key(Key::A, true), key(Key::T, true)], true);
+    assert_eq!(heard, [[0x90, 60, 100], [0x90, 66, 100]]);
+    assert!(keys.sounds());
+    let at = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "A" => {
+                Some(t.pos + t.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        })
+        .unwrap();
+    let (_, heard) = frame(
+        &mut keys,
+        vec![key(Key::X, true), key(Key::V, true), key(Key::A, false)],
+        true,
+    );
+    assert_eq!(heard, [[0x80, 60, 0]]);
+    let (_, heard) = frame(&mut keys, vec![Event::WindowFocused(false)], false);
+    assert_eq!(heard, [[0x80, 66, 0]]);
+    assert!(keys.silent());
+    frame(
+        &mut keys,
+        vec![Event::WindowFocused(true), Event::PointerMoved(at)],
+        true,
+    );
+    let mouse = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(
+        frame(&mut keys, vec![mouse(true)], true).1,
+        [[0x90, 72, 101]]
+    );
+    assert!(keys.sounds());
+    assert_eq!(
+        frame(&mut keys, vec![mouse(false)], true).1,
+        [[0x80, 72, 0]]
+    );
+    assert!(keys.silent());
     // The window hangs, and the keyboard is heard all the same.
     keys.play([0x90, 60, 100]);
     assert!(keys.room.stall(2).iter().any(|x| *x != 0.));
