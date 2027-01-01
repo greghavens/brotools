@@ -4687,7 +4687,7 @@ impl Studio {
         } else if self.fetching() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Import still running · cancel it or wait".into();
-        } else if self.is_exporting() {
+        } else if self.is_exporting() || self.editors.printing.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Export still writing · close when it completes".into();
         } else if !self.drop_session_data() {
