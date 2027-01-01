@@ -103,6 +103,13 @@ impl Riding {
             }
         }
     }
+    pub(super) fn restore_primes(&mut self) {
+        for hold in self.holds.iter().filter(|h| h.fresh && h.primed) {
+            self.memory
+                .prime
+                .insert((hold.track, hold.what), hold.level);
+        }
+    }
     pub(super) fn prime_pass(&mut self, doc: &Session, at: u64) -> bool {
         if self.spent || self.memory.prime.is_empty() {
             return false;
@@ -112,6 +119,9 @@ impl Riding {
             if self.eligible(doc, i, w, false) && !self.is_held(i, w) && !self.memory.isolated(i, w)
             {
                 self.hold(doc, i, w, value, at);
+                if let Some(hold) = self.holds.last_mut() {
+                    hold.primed = true;
+                }
                 any = true;
             }
         }
