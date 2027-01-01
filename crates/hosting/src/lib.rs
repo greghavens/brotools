@@ -11,6 +11,7 @@ pub mod helper;
 mod keep;
 pub mod link;
 pub mod lv2;
+pub mod notes;
 mod plist;
 mod plugs;
 pub mod presets;
