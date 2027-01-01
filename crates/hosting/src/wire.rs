@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -371,6 +371,9 @@ pub enum Ask {
     Fix(u32),
     /// Another plays it from the next block on. What automation has moved goes back.
     Anew,
+    /// Takes this state while it plays, and then what is set behind it. The numbers only go
+    /// up.
+    Lay(u64, Arc<[u8]>),
 }
 /// What a plug-in wants to be given back when it is opened again.
 #[derive(Clone, Debug, PartialEq)]
@@ -414,6 +417,8 @@ pub enum Answer {
     Hand(HandMove),
     /// What a file has, see `clap::Told`.
     Told(Arc<[u8]>),
+    /// From here on it has the settings of the `Ask::Lay` with this number.
+    Laid(u64),
     /// The state is said, and the helper ends.
     Done,
 }
@@ -759,6 +764,13 @@ impl Ask {
             Self::Hide(number) => send(to, 7, |all| all.extend(number.to_le_bytes())),
             Self::Anew => send(to, 8, |_| {}),
             Self::Fix(id) => send(to, 9, |all| all.extend(id.to_le_bytes())),
+            Self::Lay(number, state) => {
+                Self::check("", Some(state), 0)?;
+                send(to, 10, |all| {
+                    all.extend(number.to_le_bytes());
+                    all.extend(&**state);
+                })
+            }
         }
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
@@ -771,6 +783,7 @@ impl Ask {
             6 => (20..=20 + TEXT).contains(&length),
             7 => length == 8,
             9 => length == 4,
+            10 => (8..=8 + STATE).contains(&length),
             _ => false,
         };
         let (kind, body) = Body::read(from, fits)?;
@@ -817,6 +830,7 @@ impl Ask {
             7 => Self::Hide(u64::from_le_bytes(body.part(0)?)),
             8 => Self::Anew,
             9 => Self::Fix(u32::from_le_bytes(body.part(0)?)),
+            10 => Self::Lay(u64::from_le_bytes(body.part(0)?), body.0[8..].into()),
             _ => {
                 let (id, value) = body.value(0)?;
                 Self::Set(id, value, u64::from_le_bytes(body.part(SET)?))
@@ -948,6 +962,7 @@ impl Answer {
                 all.push(kind);
                 put_value(all, (id, value));
             }),
+            Self::Laid(number) => send(to, 11, |all| all.extend(number.to_le_bytes())),
             _ => send(to, 8, |_| {}),
         }
     }
@@ -968,6 +983,7 @@ impl Inbox {
                 8 => length == 0,
                 9 => (9..=9 + TEXT).contains(&length),
                 10 => length == 1 + SET,
+                11 => length == 8,
                 _ => false,
             };
             let (kind, body) = Body::read(from, fits)?;
@@ -992,6 +1008,7 @@ impl Inbox {
                     Answer::Moved(id, value, u64::from_le_bytes(body.part(SET)?))
                 }
                 8 => Answer::Done,
+                11 => Answer::Laid(u64::from_le_bytes(body.part(0)?)),
                 9 => {
                     let pane = match body.part(8)? {
                         [0] => Pane::Closed,
