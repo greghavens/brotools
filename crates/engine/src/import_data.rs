@@ -365,6 +365,18 @@ impl<'a> Import<'a> {
                     format!("{} and {} are different kinds of track", row.name, to.name).into(),
                 );
             }
+            // Its recordings are of certain speakers.
+            let pair = |doc: &Session, row: &SessionRow| {
+                let first = row.tracks.first().and_then(|i| doc.tracks.get(*i));
+                first.and_then(|t| t.routing.pair)
+            };
+            if what.main != MainPlaylist::Leave && pair(&src, row) != pair(doc, to) {
+                return Err(format!(
+                    "{} and {} are for different speakers. Import the recordings as a new track.",
+                    row.name, to.name
+                )
+                .into());
+            }
             if !taken.insert(n) {
                 return Err(format!("two source tracks go to {}", to.name).into());
             }
@@ -1094,6 +1106,7 @@ impl<'a> Import<'a> {
             return Ok(t);
         }
         (t.routing.auxiliary, t.routing.wide) = (from.routing.auxiliary, from.routing.wide);
+        t.routing.pair = from.routing.pair;
         t.props.vca = from.props.vca.map(|_| Vca::default());
         t.props.playlist = from.props.playlist;
         if let Some(f) = from.props.folder {

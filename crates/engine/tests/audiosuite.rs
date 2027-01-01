@@ -671,6 +671,7 @@ fn frozen_tracks_are_refused_before_any_file() {
             }
         }
         rig.doc.tracks[1].frozen = Some(Box::new(Frozen {
+            more: vec![],
             made: 1,
             lead: 0,
             shift: 0,

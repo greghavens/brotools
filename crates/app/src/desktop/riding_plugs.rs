@@ -3,7 +3,7 @@
 //! points it was made with, so what was written since goes along by hand.
 use super::*;
 use brotools_engine::{
-    PointEdit, edit_spots,
+    PointEdit, Surround, edit_spots,
     plugins::{BYPASS, Control, Insert, Param, Paths, Role, spec},
 };
 
@@ -118,6 +118,31 @@ pub(in crate::desktop) fn turned(track: &Track, slot: usize, next: &Insert) -> V
     all.collect()
 }
 impl What {
+    /// Its points hold where it stands on its way.
+    pub fn is_spot(self) -> bool {
+        matches!(self, Self::Plugin(..) | Self::Room(..))
+    }
+    /// The surround panner that it belongs to.
+    fn room(self, track: &Track) -> Option<(&Surround, Axis)> {
+        let Self::Room(place, axis) = self else {
+            return None;
+        };
+        let own = match place {
+            None => &track.props.surround,
+            Some(n) => &track.routing.sends.get(usize::from(n))?.surround,
+        };
+        Some((own.as_deref()?, axis))
+    }
+    fn room_mut(self, track: &mut Track) -> Option<(&mut Surround, Axis)> {
+        let Self::Room(place, axis) = self else {
+            return None;
+        };
+        let own = match place {
+            None => &mut track.props.surround,
+            Some(n) => &mut track.routing.sends.get_mut(usize::from(n))?.surround,
+        };
+        Some((own.as_deref_mut()?, axis))
+    }
     pub fn is_plugin(self) -> bool {
         matches!(self, Self::Plugin(..))
     }
@@ -168,6 +193,12 @@ impl What {
         format!("{slot} {} {name}", insert.title())
     }
     pub(super) fn plug_reads(self, track: &Track, spot: f32) -> String {
+        match self {
+            Self::Room(_, Axis::Front) => return tracks::pan_text(1. - 2. * spot),
+            Self::Room(_, Axis::Depth) => return format!("{:.0} %", 200. * spot - 100.),
+            Self::Room(..) => return format!("{:.0} %", 100. * spot),
+            _ => {}
+        }
         match self.plug(track) {
             Some((_, Own::Ours(p))) => faces::written(p, p.at(spot)),
             Some((_, Own::Theirs(_, c))) => c.reads(spot),
@@ -176,6 +207,13 @@ impl What {
         }
     }
     pub(super) fn plug_line(self, track: &Track) -> Option<Line> {
+        if let Some((own, axis)) = self.room(track) {
+            return Some(Line::Spot(Spots {
+                rest: own.spot(axis),
+                points: own.line(axis),
+                switch: false,
+            }));
+        }
         let (insert, p) = self.plug(track)?;
         let points = insert.moves.get(&p.id())?.clone();
         Some(Line::Spot(Spots {
@@ -185,6 +223,9 @@ impl What {
         }))
     }
     pub(super) fn plug_rest(self, track: &Track) -> Option<f32> {
+        if let Some((own, axis)) = self.room(track) {
+            return Some(own.spot(axis));
+        }
         let (insert, p) = self.plug(track)?;
         Some(match p {
             Own::Ours(p) => p.spot(insert.value(p)),
@@ -193,6 +234,9 @@ impl What {
         })
     }
     pub(super) fn plug_set(self, track: &mut Track, spot: f32) {
+        if let Some((own, axis)) = self.room_mut(track) {
+            return own.set_spot(axis, spot);
+        }
         let (Self::Plugin(slot, _), Some((_, p))) = (self, self.plug(track)) else {
             return;
         };
@@ -218,6 +262,9 @@ impl What {
         }
     }
     pub(super) fn plug_give(self, track: &mut Track, points: Points) {
+        if let Some((own, axis)) = self.room_mut(track) {
+            return own.set_line(axis, points);
+        }
         let (Self::Plugin(slot, _), Some((_, p))) = (self, self.plug(track)) else {
             return;
         };

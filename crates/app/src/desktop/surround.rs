@@ -2,8 +2,7 @@
 //! panner of the tracks and sends that play into it, and the ADM file of an output.
 use super::*;
 use brotools_engine::{
-    Committed, Depth, Format, Layout, MixSource, Mixdown, Position, Surround, SurroundPoint,
-    WideStrips,
+    Axis, Committed, Depth, Format, Layout, MixSource, Mixdown, Surround, WideStrips,
 };
 use skin::*;
 use std::collections::BTreeMap;
@@ -24,6 +23,8 @@ pub(super) struct Window {
     source: Option<Source>,
     /// What is being changed on it, until the mouse lets go.
     draft: Option<(Source, Surround)>,
+    /// The controls that a hand is on, and where it has them.
+    rides: Vec<(Axis, f32)>,
     /// The strips of each output and bus while it plays, a pair of channels in each.
     pub strips: BTreeMap<WideStrips, Vec<usize>>,
     levels: BTreeMap<WideStrips, Vec<f32>>,
@@ -51,6 +52,27 @@ impl Window {
         }
     }
 }
+/// The track of this source and the other side of its pair, each with the place of the
+/// send. The other side has one of its own to the same bus, in the same order.
+fn sides(doc: &Session, (id, send): Source) -> Result<Vec<(usize, Option<usize>)>> {
+    let own = |t: &brotools_engine::Track| t.props.mark.id() == Some(id);
+    let t = doc.tracks.iter().position(own);
+    let t = t.ok_or("this track is gone")?;
+    let all = doc.sides(t).into_iter();
+    let Some(send) = send else {
+        return Ok(all.map(|side| (side, None)).collect());
+    };
+    let sends = &doc.tracks[t].routing.sends;
+    let n = sends.iter().position(|s| s.mark.id() == Some(send));
+    let n = n.ok_or("this send is gone")?;
+    let before = sends[..n].iter().filter(|s| s.bus == sends[n].bus).count();
+    let slot = |side: usize| {
+        let all = doc.tracks[side].routing.sends.iter().enumerate();
+        let mut same = all.filter(|(_, s)| s.bus == sends[n].bus);
+        same.nth(before).map(|(n, _)| (side, Some(n)))
+    };
+    Ok(all.filter_map(slot).collect())
+}
 impl Studio {
     pub(super) fn open_surround(&mut self) {
         self.surround.open = true;
@@ -73,46 +95,36 @@ impl Studio {
         let (open, key) = window::show(ctx, &shell, |ui| {
             ui.add_enabled_ui(free, |ui| {
                 egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
-                    if let Some(doc) = &self.doc {
-                        (done, export) = own.face(ui, doc, self.cursor, self.ears.channels());
+                    // While something is written, that is not in the session yet.
+                    if let Some(doc) = self.doc.as_ref().map(|d| self.riding.staged(d)) {
+                        let doc = &doc;
+                        let plays = self.playback.is_some() && !self.paused;
+                        let device = self.ears.channels();
+                        (done, export) = own.face(ui, doc, (self.cursor, plays), device);
                     }
                 });
             });
         });
         own.open = open;
+        let rides = std::mem::take(&mut own.rides);
+        let source = own.source;
         self.surround = own;
         let mut told = Ok(());
+        if let Some(source) = source.filter(|_| !rides.is_empty()) {
+            told = self.ride_room(source, &rides);
+        }
+        if tools::let_go(ctx) && !self.holding() {
+            self.rest_mix();
+        }
         if let Some(((id, send), new)) = done {
             told = self.arrange("Surround panner", |doc| {
-                let own = |t: &brotools_engine::Track| t.props.mark.id() == Some(id);
-                let t = doc
-                    .tracks
-                    .iter()
-                    .position(own)
-                    .ok_or("this track is gone")?;
-                // The other side has a send of its own to the same bus, in the same order.
-                let way = send.map(|id| {
-                    let sends = &doc.tracks[t].routing.sends;
-                    let n = sends.iter().position(|s| s.mark.id() == Some(id));
-                    let n = n.ok_or("this send is gone")?;
-                    let bus = sends[n].bus.clone();
-                    let before = sends[..n].iter().filter(|s| s.bus == bus).count();
-                    Ok::<_, &str>((bus, before))
-                });
-                let way = way.transpose()?;
-                for side in doc.sides(t) {
+                for (side, slot) in sides(doc, (id, send))? {
                     let track = &mut doc.tracks[side];
-                    let to = match &way {
-                        None => Some(&mut track.props.surround),
-                        Some((bus, before)) => {
-                            let mut sends = track.routing.sends.iter_mut();
-                            let same = sends.by_ref().filter(|s| s.bus == *bus);
-                            same.map(|s| &mut s.surround).nth(*before)
-                        }
+                    let to = match slot {
+                        None => &mut track.props.surround,
+                        Some(n) => &mut track.routing.sends[n].surround,
                     };
-                    if let Some(to) = to {
-                        *to = Some(Box::new(new.clone()));
-                    }
+                    *to = Some(Box::new(new.clone()));
                 }
                 Ok(())
             });
@@ -123,6 +135,19 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
         key
+    }
+    /// A hand moves these controls of a panner, as it does a pan: by themselves, or into
+    /// the automation.
+    fn ride_room(&mut self, source: Source, rides: &[(Axis, f32)]) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        for (side, slot) in sides(doc, source)? {
+            let slot = slot.map(u8::try_from).transpose()?;
+            for &(axis, spot) in rides {
+                self.turn_control(side, riding::What::Room(slot, axis), spot)?;
+            }
+        }
+        self.mix();
+        Ok(())
     }
     fn export_adm(&mut self, output: usize) -> Result<()> {
         let folder = self.path.parent().unwrap_or(std::path::Path::new(""));
@@ -157,7 +182,7 @@ impl Window {
         &mut self,
         ui: &mut egui::Ui,
         doc: &Session,
-        cursor: u64,
+        now: (u64, bool),
         device: Option<usize>,
     ) -> (Option<(Source, Surround)>, Option<usize>) {
         let outputs = doc.outputs.iter().enumerate();
@@ -210,7 +235,7 @@ impl Window {
                 }
             });
             ui.separator();
-            ui.vertical(|ui| done = self.panner(ui, doc, name, cursor));
+            ui.vertical(|ui| done = self.panner(ui, doc, name, now));
         });
         (done, export)
     }
@@ -240,7 +265,7 @@ impl Window {
         ui: &mut egui::Ui,
         doc: &Session,
         name: &str,
-        cursor: u64,
+        (cursor, plays): (u64, bool),
     ) -> Option<(Source, Surround)> {
         // One side of a pair stands for both.
         let tracks = (0..doc.tracks.len())
@@ -248,32 +273,33 @@ impl Window {
             .filter(|t| doc.sides(*t).first() == Some(t));
         let ways = tracks.flat_map(|t| {
             let (own, id) = (&doc.tracks[t], doc.tracks[t].props.mark.id());
+            let off = own.is_automation_off();
             let plays = own.routing.output.as_deref() == Some(name);
             let sends = own.routing.sends.iter().enumerate();
             let sends = sends.filter(|(_, s)| s.bus == name);
             let sends = sends.filter_map(move |(n, s)| {
                 let title = format!("{} · Send {}", own.name, n + 1);
-                Some(((id?, Some(s.mark.id()?)), title, s.surround.as_deref()))
+                Some(((id?, Some(s.mark.id()?)), title, s.surround.as_deref(), off))
             });
             let place = own.props.surround.as_deref();
             let track = id.filter(|_| plays);
-            let track = track.map(|id| ((id, None), own.name.clone(), place));
+            let track = track.map(|id| ((id, None), own.name.clone(), place, off));
             track.into_iter().chain(sends)
         });
         let ways = ways.collect::<Vec<_>>();
         let known = ways.iter().find(|w| Some(w.0) == self.source);
-        let Some((own_id, title, now)) = known.or(ways.first()) else {
+        let Some((own_id, title, now, off)) = known.or(ways.first()) else {
             self.forget();
             ui.label("No track plays or sends into it.");
             return None;
         };
-        let own_id = *own_id;
+        let (own_id, off) = (*own_id, *off);
         self.source = Some(own_id);
         egui::ComboBox::from_id_salt("surround track")
             .width(200.)
             .selected_text(title)
             .show_ui(ui, |ui| {
-                for (id, title, _) in &ways {
+                for (id, title, ..) in &ways {
                     ui.selectable_value(&mut self.source, Some(*id), title);
                 }
             });
@@ -285,66 +311,95 @@ impl Window {
             return place.clicked().then(|| (own_id, Surround::default()));
         };
         let mut own = draft.map_or_else(|| now.clone(), |d| d.1);
-        let mut at = own.at(cursor);
+        // With its automation off it stands where it was set, and its points rest.
+        let live = if off { own.held() } else { own.now(cursor) };
+        let mut at = live.at;
+        let mut levels = [live.center, live.lfe];
         let (pad, touch) = ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
         ui.painter().rect_filled(pad, 2., WELL);
         let thin = Stroke::new(1_f32, LABEL.gamma_multiply(0.4));
         ui.painter().vline(pad.center().x, pad.y_range(), thin);
         ui.painter().hline(pad.x_range(), pad.center().y, thin);
-        let mut moved = false;
+        let mut rides = Vec::new();
         if let Some(mouse) = touch.interact_pointer_pos()
             && (touch.dragged() || touch.clicked())
         {
             at.x = ((mouse.x - pad.center().x) / pad.width() * 2.).clamp(-1., 1.);
             at.y = ((pad.center().y - mouse.y) / pad.height() * 2.).clamp(-1., 1.);
-            moved = true;
+            rides.extend([Axis::Front, Axis::Depth]);
         }
         let spot = pos2(
             pad.center().x + at.x * pad.width() / 2.,
             pad.center().y - at.y * pad.height() / 2.,
         );
         ui.painter().circle_filled(spot, 5., ACCENT);
-        let mut settled = touch.drag_stopped() || touch.clicked();
+        let mut settled = false;
         egui::Grid::new("surround panner").show(ui, |ui| {
-            let mut row = |ui: &mut egui::Ui, name: &str, value: &mut f32, from: f32| {
+            let row = |ui: &mut egui::Ui, name: &str, value: &mut f32, from: f32| {
                 let label = ui.label(name);
                 let mut shown = *value * 100.;
                 let slider = egui::Slider::new(&mut shown, from..=100.).suffix(" %");
                 let slider = ui.add(slider.fixed_decimals(0)).labelled_by(label.id);
                 ui.end_row();
-                let changed = slider.changed();
+                // It also rounds what it shows, which is no change by anybody.
+                let same = shown.round() == (*value * 100.).round();
+                let changed = slider.changed() && (slider.dragged() || !same);
                 if changed {
                     *value = shown / 100.;
                 }
-                settled |= slider.drag_stopped() || changed && !slider.dragged();
-                changed
+                let ends = slider.drag_stopped() || changed && !slider.dragged();
+                (changed || slider.dragged(), ends)
             };
-            moved |= row(ui, "Left/Right", &mut at.x, -100.);
-            moved |= row(ui, "Front/Rear", &mut at.y, -100.);
-            moved |= row(ui, "Height", &mut at.z, 0.);
-            row(ui, "Width", &mut own.width, 0.);
-            row(ui, "Center %", &mut own.center, 0.);
-            row(ui, "LFE", &mut own.lfe, 0.);
+            let [center, lfe] = &mut levels;
+            for (axis, name, value, from) in [
+                (Axis::Front, "Left/Right", &mut at.x, -100.),
+                (Axis::Depth, "Front/Rear", &mut at.y, -100.),
+                (Axis::Height, "Height", &mut at.z, 0.),
+                (Axis::Center, "Center %", center, 0.),
+                (Axis::Lfe, "LFE", lfe, 0.),
+            ] {
+                rides.extend(row(ui, name, value, from).0.then_some(axis));
+            }
+            settled |= row(ui, "Width", &mut own.width, 0.).1;
         });
-        if moved {
-            put(&mut own, cursor, at);
+        let to = Surround {
+            at,
+            center: levels[0],
+            lfe: levels[1],
+            ..live.clone()
+        };
+        let rides = rides.into_iter().map(|a| (a, to.spot(a)));
+        if plays || off || !own.is_ridden() {
+            self.rides = rides.collect();
+        } else {
+            // What moves over time gets a point where the cursor stands.
+            for (axis, spot) in rides {
+                match own.line(axis).is_empty() {
+                    true => own.set_spot(axis, spot),
+                    false => own.keep(axis, cursor, spot),
+                }
+            }
+            settled |= tools::let_go(ui.ctx());
         }
         ui.horizontal(|ui| {
             // Only what plays into an output can be one in its file.
             if own_id.1.is_none() && matches!(self.chosen, Some(WideStrips::Output(_))) {
                 settled |= ui.checkbox(&mut own.object, "Object").changed();
             }
-            let point = ui.button("Set Point").on_hover_text(
-                "Keeps this place at the cursor. From the first point on, moves count at the cursor",
+            let point = ui.add_enabled(!off, egui::Button::new("Set Point"));
+            let point = point.on_hover_text(
+                "Keeps this place at the cursor. From the first point on, moves while it stands still count at the cursor",
             );
             if point.clicked() {
-                write(&mut own, cursor, at);
+                for axis in [Axis::Front, Axis::Depth, Axis::Height] {
+                    own.keep(axis, cursor, to.spot(axis));
+                }
                 settled = true;
             }
-            let any = !own.points.is_empty();
+            let any = !off && own.is_ridden();
             let clear = ui.add_enabled(any, egui::Button::new("Clear Points"));
             if clear.clicked() {
-                (own.at, own.points) = (at, Default::default());
+                own = live.clone();
                 settled = true;
             }
         });
@@ -357,20 +412,4 @@ impl Window {
         self.draft = Some((own_id, own));
         None
     }
-}
-/// Puts it there. Once it moves over time, that counts at the cursor.
-fn put(own: &mut Surround, cursor: u64, at: Position) {
-    match own.points.is_empty() {
-        true => own.at = at,
-        false => write(own, cursor, at),
-    }
-}
-fn write(own: &mut Surround, frame: u64, at: Position) {
-    let mut all = own.points.to_vec();
-    let n = all.partition_point(|p| p.frame < frame);
-    match all.get_mut(n).filter(|p| p.frame == frame) {
-        Some(p) => p.at = at,
-        None => all.insert(n, SurroundPoint { frame, at }),
-    }
-    own.points = all.into();
 }

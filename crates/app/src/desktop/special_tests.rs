@@ -260,6 +260,7 @@ fn a_frozen_track_without_controllers_is_no_obstacle() -> Result<()> {
     let mut w = window()?;
     let freeze = |d: &mut Session| {
         d.tracks[3].frozen = Some(Box::new(Frozen {
+            more: vec![],
             made: 1,
             lead: 0,
             shift: 0,
@@ -500,6 +501,7 @@ fn a_frozen_instrument_keeps_its_notes() -> Result<()> {
     let mut w = two_keys()?;
     let freeze = |d: &mut Session| {
         d.tracks[3].frozen = Some(Box::new(Frozen {
+            more: vec![],
             made: 1,
             lead: 0,
             shift: 0,

@@ -20,6 +20,8 @@ pub struct Mixer(
 /// The strips of a wide bus share one fader. This is what each has for itself.
 struct Side {
     lead: usize,
+    /// It is only there for key inputs.
+    ear: bool,
     peaks: [AtomicU32; 2],
 }
 /// Which strips play into the AFL/PFL path.
@@ -114,11 +116,15 @@ impl Mixer {
             })
         };
         let strips = tracks.iter().zip(asleep).map(strip).collect::<Vec<_>>();
-        let lead = |i: usize| tracks[i].routing.led_by.unwrap_or(i);
+        let lead = |i: usize| {
+            let own = &tracks[i].routing;
+            own.led_by.or(own.ear).unwrap_or(i)
+        };
         let strips = (0..strips.len()).map(|i| strips[lead(i)].clone());
         let side = |(i, t): (usize, &Track)| {
-            let wide = t.routing.wide.is_some() || t.routing.led_by.is_some();
+            let wide = t.routing.wide.is_some() || lead(i) != i;
             wide.then(|| Side {
+                ear: t.routing.ear.is_some(),
                 lead: lead(i),
                 peaks: Default::default(),
             })
@@ -145,8 +151,10 @@ impl Mixer {
     /// session then has to be prepared again. A strip without sends takes any, as
     /// a live input plays them in its place.
     pub fn fits(&self, i: usize, t: &Track) -> bool {
+        // What only key inputs hear has no sends of its own, while its leader has some.
+        let ear = self.side(i).is_some_and(|s| s.ear);
         let strip = self.0.get(i);
-        strip.is_some_and(|s| {
+        ear || strip.is_some_and(|s| {
             let sends = &t.routing.sends;
             s.placed == t.pan.is_some()
                 && (t.routing.shut || !s.asleep)
@@ -212,6 +220,9 @@ impl Mixer {
         }
     }
     pub(super) fn is_listened(&self, i: usize) -> bool {
+        if self.side(i).is_some_and(|s| s.ear) {
+            return false;
+        }
         let i = self.lead(i);
         self.2.on.get(i).is_some_and(|on| on.load(Relaxed))
     }
@@ -313,6 +324,9 @@ impl Mixer {
     /// Called while the device plays. Peaks are magnitudes, and the bits of
     /// those sort like the numbers.
     pub(super) fn meter(&self, i: usize, peaks: [Frame; 2]) {
+        if self.side(i).is_some_and(|s| s.ear) {
+            return;
+        }
         for (kept, peak) in self.0[i].peaks.iter().flatten().zip(peaks.iter().flatten()) {
             kept.fetch_max(peak.to_bits(), Relaxed);
         }

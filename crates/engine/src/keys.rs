@@ -83,6 +83,9 @@ impl Session {
         let own = self.hosted(pool, pool.how);
         let files = assets::listed(&own)?;
         let mut doc = own.heard()?.played()?.into_owned();
+        // Of a surround bus they hear a strip that is made for them.
+        let ear = |i: usize| doc.tracks.iter().position(|t| t.routing.ear == Some(i));
+        let sources = &sources.iter().map(|&i| ear(i).unwrap_or(i)).collect();
         // Lanes that nobody hears have no plug-ins in the player either.
         let asleep = takes::asleep(&doc.tracks);
         for (t, asleep) in std::iter::zip(&mut doc.tracks, asleep) {

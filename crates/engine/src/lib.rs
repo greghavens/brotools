@@ -104,7 +104,7 @@ pub mod stepping;
 mod steps;
 mod stereo;
 mod surround;
-pub use surround::{Layout, Position, Speaker, Surround, SurroundPoint, WideStrips};
+pub use surround::{Axis, Layout, Position, Speaker, Surround, SurroundPoint, WideStrips};
 mod stretch;
 mod strips;
 pub use routing::Feed;
@@ -722,20 +722,12 @@ impl Session {
     /// Everything about strips and clips that shows without their files.
     fn check_strips(&self) -> Result<()> {
         takes::validate_lanes(&self.tracks)?;
-        for t in self.tracks.iter().filter(|t| t.routing.wide.is_some()) {
-            // It would hear no more than the front pair.
-            let mut keys = self.tracks.iter().flat_map(|t| &t.inserts);
-            if keys.any(|i| i.key.as_ref() == Some(&t.name)) {
-                let why = "is a surround bus, which no key input can listen to";
-                return Err(format!("{} {why}", t.name).into());
-            }
-        }
         for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
             }
             if t.routing.wide.is_some() {
-                if !t.routing.auxiliary || t.frozen.is_some() {
+                if !t.routing.auxiliary {
                     return Err(format!("{} cannot be a surround bus", t.name).into());
                 }
                 plugins::check_wide(&t.inserts, &t.name)?;

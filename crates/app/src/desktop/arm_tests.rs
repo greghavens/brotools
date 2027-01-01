@@ -645,6 +645,7 @@ fn a_frozen_track_records_nothing() -> Result<()> {
     assert_eq!(w.armed(), [0, 1, 2]);
     let mut next = w.studio.doc.clone().unwrap();
     next.tracks[1].frozen = Some(Box::new(brotools_engine::Frozen {
+        more: vec![],
         made: 1,
         lead: 0,
         shift: 0,
