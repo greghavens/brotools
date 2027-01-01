@@ -5,39 +5,62 @@ use tools::tests::Window;
 
 #[test]
 fn six_flac_channels_are_imported_together() -> Result<()> {
-    let mut w = Window::new()?;
-    let home = w.studio.path.parent().unwrap().to_owned();
-    let path = home.join("Room.flac");
-    let mut output = brotools_engine::FlacTake::new(
-        std::fs::File::create(&path)?,
-        6,
-        48000,
-        brotools_engine::Depth::Int16,
-        "Room",
-    )?;
-    for n in 0..6000 {
-        output.write_sample((n % 6) as f32 / 8.)?;
+    for rate in [48000, 44100] {
+        let mut w = Window::new()?;
+        let home = w.studio.path.parent().unwrap().to_owned();
+        let path = home.join("Room.flac");
+        let mut output = brotools_engine::FlacTake::new(
+            std::fs::File::create(&path)?,
+            6,
+            rate,
+            brotools_engine::Depth::Int16,
+            "Room",
+        )?;
+        for n in 0..6000 {
+            output.write_sample((n % 6) as f32 / 8.)?;
+        }
+        output.finalize()?;
+        drop(output);
+        let original = std::fs::read(&path)?;
+        let before = w.studio.doc.clone().unwrap();
+        w.studio.run(Action::Import(vec![path.clone()], false))?;
+        let end = Instant::now() + Duration::from_secs(20);
+        while w.studio.rates.works() && Instant::now() < end {
+            w.studio.follow_rates();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let after = &w.studio.doc.as_ref().unwrap().tracks[before.tracks.len()..];
+        assert_eq!(after.len(), 6, "{}", w.studio.status);
+        for (n, track) in after.iter().enumerate() {
+            assert_eq!(track.name, format!("Room-ch{:02}", n + 1));
+            let (spec, frames) = brotools_engine::inspect_wav(&home.join(&track.clips[0].media))?;
+            assert_eq!(
+                (spec.channels, u64::from(frames)),
+                (1, frames_at(1000, rate, 48000))
+            );
+        }
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(w.studio.doc.as_ref(), Some(&before));
+        assert_eq!(std::fs::read(&path)?, original);
+        let folder = home.join("Audio Files");
+        let entries = || -> Result<_> {
+            Ok(std::fs::read_dir(&folder)?
+                .map(|item| item.map(|e| e.path()))
+                .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?)
+        };
+        let saved = entries()?;
+        let damaged = home.join("Damaged.flac");
+        std::fs::write(&damaged, &original[..original.len() - 3])?;
+        w.studio.run(Action::Import(vec![path, damaged], false))?;
+        let end = Instant::now() + Duration::from_secs(20);
+        while w.studio.rates.works() && Instant::now() < end {
+            w.studio.follow_rates();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(w.studio.status.contains("Error"), "{}", w.studio.status);
+        assert_eq!(entries()?, saved);
+        assert_eq!(w.studio.doc.as_ref(), Some(&before));
     }
-    output.finalize()?;
-    drop(output);
-    let original = std::fs::read(&path)?;
-    let before = w.studio.doc.clone().unwrap();
-    w.studio.run(Action::Import(vec![path.clone()], false))?;
-    let end = Instant::now() + Duration::from_secs(20);
-    while w.studio.rates.works() && Instant::now() < end {
-        w.studio.follow_rates();
-        thread::sleep(Duration::from_millis(5));
-    }
-    let after = &w.studio.doc.as_ref().unwrap().tracks[before.tracks.len()..];
-    assert_eq!(after.len(), 6, "{}", w.studio.status);
-    for (n, track) in after.iter().enumerate() {
-        assert_eq!(track.name, format!("Room-ch{:02}", n + 1));
-        let (spec, frames) = brotools_engine::inspect_wav(&home.join(&track.clips[0].media))?;
-        assert_eq!((spec.channels, frames), (1, 1000));
-    }
-    w.studio.run(Action::Undo(false))?;
-    assert_eq!(w.studio.doc.as_ref(), Some(&before));
-    assert_eq!(std::fs::read(path)?, original);
     Ok(())
 }
 fn tone(hz: f64, rate: u32, n: u64) -> Vec<f32> {
