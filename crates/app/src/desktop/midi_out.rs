@@ -57,10 +57,11 @@ pub(super) struct Own {
     later: i32,
     /// The keyboard of this name does not sound by itself, so it hears what is played on it.
     silent: bool,
+    beat: bool,
 }
 type Setup = BTreeMap<String, Own>;
 fn written(setup: &Setup) -> Value {
-    let own = |o: &Own| json!({"offset": o.later, "local_off": o.silent});
+    let own = |o: &Own| json!({"offset": o.later, "local_off": o.silent,"beat_clock":o.beat});
     let all = setup.iter().filter(|s| *s.1 != Own::default());
     all.map(|(name, o)| (name.clone(), own(o))).collect()
 }
@@ -72,6 +73,7 @@ fn understood(file: &Value) -> Setup {
             .as_i64()
             .map_or(0, |n| n.clamp(-most, most) as i32),
         silent: v["local_off"].as_bool().unwrap_or_default(),
+        beat: v["beat_clock"].as_bool().unwrap_or_default(),
     };
     all.map(|(name, v)| (name.clone(), own(v))).collect()
 }
@@ -306,6 +308,7 @@ pub(super) struct MidiOut {
     pub mouth: Mouth,
     pub(super) wall: Wall,
     setup: Setup,
+    beat: Option<Arc<brotools_engine::midi::BeatClock>>,
     file: Option<PathBuf>,
     /// The ports as they were listed last, and the list that was asked for.
     listed: Option<Names>,
@@ -582,6 +585,11 @@ impl Studio {
             return;
         }
         self.midi_out.from = Some(from);
+        self.midi_out.beat = self
+            .doc
+            .as_ref()
+            .filter(|_| self.midi_out.setup.values().any(|o| o.beat))
+            .map(|d| Arc::new(self.score.beat_clock(d.sample_rate)));
         let all = match (self.midi_out.backing.clone(), &self.doc) {
             (Some(backing), _) => Ok(backing),
             (None, Some(doc)) => doc.spoken(),
@@ -607,7 +615,8 @@ impl Studio {
         let speaks = |d: &Session| d.tracks.iter().any(|t| !t.props.outlets.is_empty());
         let speaks = self.doc.as_ref().is_some_and(speaks);
         let idle = self.midi_out.mouth.tubes().is_empty();
-        if idle && !shown && !speaks {
+        let clocks = self.doc.is_some() && self.midi_out.setup.values().any(|o| o.beat);
+        if idle && !shown && !speaks && !clocks {
             return;
         }
         self.midi_out.look(ctx);
@@ -660,6 +669,7 @@ impl Studio {
                     lanes: vec![],
                     hears: hears.clone(),
                     echo: self.midi_out.echo(&port),
+                    beat: None,
                     hz,
                 });
                 view.lanes.push(Lane {
@@ -668,6 +678,17 @@ impl Studio {
                     on,
                     later: spoken.later + i64::from(own) + self.prepared.5,
                 });
+            }
+        }
+        if let Some(map) = &self.midi_out.beat {
+            for (port, own) in &self.midi_out.setup {
+                if own.beat && !taken.contains_key(port) {
+                    let view = views.entry(port.clone()).or_insert_with(|| View {
+                        hz,
+                        ..Default::default()
+                    });
+                    view.beat = Some((map.clone(), own.later));
+                }
             }
         }
         let known = self.midi_out.listed.as_ref().is_some_and(|l| l.is_ok());
@@ -750,7 +771,7 @@ impl Studio {
         let mut next = self.midi_out.setup.clone();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Modal::new("midi outputs".into()).show(ctx, |ui| {
-            ui.set_width(620.);
+            ui.set_width(700.);
             ui.heading("MIDI Output Devices");
 if ui.button("Reconnect outputs").on_hover_text("Reopen devices after a quick unplug and reconnect").clicked(){
 for tube in self.midi_out.mouth.tubes().values(){tube.want().gone=true;let _=tube.say.try_send(Say::Wake);}
@@ -758,8 +779,8 @@ for tube in self.midi_out.mouth.tubes().values(){tube.want().gone=true;let _=tub
             let all = names.iter().chain(next.keys()).chain(&wanted).cloned().collect::<BTreeSet<_>>();
             let list = egui::ScrollArea::vertical().max_height(320.);
             list.show(ui, |ui| {
-                egui::Grid::new("midi outputs").num_columns(4).striped(true).show(ui, |ui| {
-                    for head in ["Port", "Sample Offset", "Local Off", ""] {
+                egui::Grid::new("midi outputs").num_columns(5).striped(true).show(ui, |ui| {
+                    for head in ["Port", "Sample Offset", "Local Off", "Beat Clock", ""] {
                         ui.strong(head);
                     }
                     ui.end_row();
@@ -777,6 +798,10 @@ for tube in self.midi_out.mouth.tubes().values(){tube.want().gone=true;let _=tub
                             ui.add_enabled(free, tick).on_hover_text(
                                 "The keyboard of this name is set to Local Off, so it is to hear what is played on it",
                             )
+                        });
+                        ui.push_id((id,2),|ui|{
+                            let tick=egui::Checkbox::without_text(&mut own.beat);
+                            ui.add_enabled(free,tick).on_hover_text("Send Start, 24 clocks per quarter note, and Stop")
                         });
                         match (taken.get(name), errors.get(name)) {
                             (Some(user), _) => _ = ui.weak(format!("Used by {user}")),
@@ -801,6 +826,7 @@ for tube in self.midi_out.mouth.tubes().values(){tube.want().gone=true;let _=tub
         next.retain(|_, own| *own != Own::default());
         if next != self.midi_out.setup {
             self.midi_out.setup = next;
+            self.midi_out.from = None;
             self.midi_out.keep();
         }
         self.midi_out.window = !close;
