@@ -217,6 +217,7 @@ fn tapped(held: &[f32], taps: &[f64]) -> f64 {
 
 /// What was made of a file, and what it is now.
 pub struct Converted {
+    pub comments: String,
     pub file: NewFile,
     pub sha256: String,
     pub frames: u64,
@@ -275,6 +276,7 @@ fn convert_inner(
         false => Container::Wav,
     };
     let packed = Packing::of(from)?;
+    let comments = packed.map(|_| packed::comments(from)).unwrap_or_default();
     let outputs = if split && packed == Some(Packing::Flac) && spec.channels > 2 {
         usize::from(spec.channels)
     } else {
@@ -336,6 +338,7 @@ fn convert_inner(
             match NewFile::publish(ready, path) {
                 Ok(file) => {
                     return Ok(Converted {
+                        comments: comments.clone(),
                         file,
                         sha256,
                         frames,
