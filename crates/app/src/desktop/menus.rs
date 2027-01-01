@@ -257,6 +257,15 @@ impl Studio {
                 let playing = self.playback.is_some() && !self.paused;
                 self.cycle.controls(ui, self.end, self.cursor, playing);
                 ui.checkbox(&mut self.meters.ahead, "Pre-Fader Metering");
+                if ui
+                    .checkbox(
+                        &mut self.preferences.tool_lock,
+                        "Edit/Tool Mode Keyboard Lock",
+                    )
+                    .changed()
+                {
+                    self.keep_tool_lock();
+                }
                 let mut on = !self.editing.apart;
                 if ui.checkbox(&mut on, follow::NAME).changed() {
                     self.editing.apart = !on;
