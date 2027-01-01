@@ -316,8 +316,13 @@ fn reclock_matches_picture_without_moving_it_or_the_source() -> Result<()> {
         gain: 1.,
         step: false,
     }];
-    doc.tracks[0].pan = -1.;
-    doc.tracks[1].pan = 1.;
+    for (i, left) in [-1., 1.].into_iter().enumerate() {
+        doc.tracks[i].pan = Some(brotools_engine::Pan {
+            left,
+            right: None,
+            center: -3.,
+        });
+    }
     doc.tracks[2].mute = true;
     doc.set_timebase(&[1].into(), Timebase::Ticks)?;
     doc.show_note_clips(2, true)?;
