@@ -438,7 +438,15 @@ fn preview_starts_follows_and_stops() {
 fn compare_goes_back_and_forth() {
     let mut rig = Rig::new("trim");
     let p = &brotools_engine::plugins::spec("trim").unwrap().params[0];
-    rig.own().job.insert.set(p, -6.);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trim.bropreset");
+    let settings = serde_json::json!({"version":1,"plugin":"trim","params":{(p.id):-6.0}});
+    std::fs::write(&path, settings.to_string()).unwrap();
+    rig.own().import_settings(&path).unwrap();
+    assert_eq!(rig.own().job.insert.value(p), -6.);
+    std::fs::write(&path, r#"{"version":1,"plugin":"comp","params":{}}"#).unwrap();
+    assert!(rig.own().import_settings(&path).is_err());
+    assert_eq!(rig.own().job.insert.value(p), -6.);
     rig.frame(vec![]);
     rig.click(pos2(385., 46.));
     assert_eq!(rig.own().job.insert.value(p), p.default);
