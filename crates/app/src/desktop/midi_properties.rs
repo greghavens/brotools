@@ -2,6 +2,25 @@
 use super::*;
 use brotools_engine::MidiProperties;
 
+pub(super) fn delay(ui: &mut egui::Ui, p: &mut MidiProperties) {
+    ui.horizontal(|ui| {
+        let mut ms = p.delay_ms.is_some();
+        if ui
+            .checkbox(&mut ms, "Milliseconds")
+            .on_hover_text("Changing units resets Delay")
+            .changed()
+        {
+            p.delay = 0;
+            p.delay_ms = ms.then_some(0);
+        }
+        if let Some(ms) = &mut p.delay_ms {
+            ui.add(egui::Slider::new(ms, -2000..=2000).text("Delay (ms)"));
+        } else {
+            ui.add(egui::Slider::new(&mut p.delay, -38400..=38400).text("Delay (ticks)"));
+        }
+    });
+}
+
 pub(super) fn duration(ui: &mut egui::Ui, p: &mut MidiProperties) {
     use brotools_engine::MidiLength::*;
     egui::ComboBox::from_label("Duration mode")
@@ -255,10 +274,7 @@ impl Studio {
                             });
                         }
                         duration(ui, &mut controls);
-                        ui.add(
-                            egui::Slider::new(&mut controls.delay, -38400..=38400)
-                                .text("Delay (ticks)"),
-                        );
+                        delay(ui, &mut controls);
                         ui.add(
                             egui::Slider::new(&mut controls.velocity, -127..=127).text("Velocity"),
                         );
