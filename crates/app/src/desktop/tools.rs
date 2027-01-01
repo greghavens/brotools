@@ -686,7 +686,9 @@ pub(super) mod tests {
             modifiers: egui::Modifiers,
         ) -> egui::FullOutput {
             self.time += 0.4;
+            let focused = !events.contains(&egui::Event::WindowFocused(false));
             let input = egui::RawInput {
+                focused,
                 modifiers,
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(Self::WIDTH, 600.))),
                 time: Some(self.time),
@@ -695,6 +697,7 @@ pub(super) mod tests {
             };
             let (studio, list) = (&mut self.studio, self.list);
             self.ctx.run(input, |ctx| {
+                studio.poll_solo(ctx);
                 studio.heed_escape(ctx);
                 // As the window does, with one dialog at a time.
                 if studio.dialog.is_some() {
