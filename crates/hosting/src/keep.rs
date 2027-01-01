@@ -123,6 +123,8 @@ pub struct Status {
     pub(crate) tail: AtomicU32,
     faults: Arc<Faults>,
     restarts: AtomicU32,
+    /// The number of the helper that plays. It only grows.
+    pub(crate) helper: AtomicU64,
     /// The block that the callback fills.
     pub(crate) now: AtomicU64,
     /// A helper that fits is there, or none will be.
@@ -865,6 +867,8 @@ impl Keeper {
                 Came::Nothing => {}
                 Came::Next(ready) => {
                     let own = ready.base.generation;
+                    // From its next block on the callback sends what this one cannot know.
+                    status.helper.store(own, Relaxed);
                     if let Some(old) = plays.take() {
                         let before = old.own.generation;
                         ends = old.rest();

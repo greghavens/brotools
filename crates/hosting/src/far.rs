@@ -69,6 +69,8 @@ pub struct Far {
     rate: u32,
     rests: bool,
     drive: Drive,
+    /// The helper that was told where the controls are.
+    helper: u64,
 }
 impl Far {
     /// `lead` is in blocks, and `late` all of the delay in frames.
@@ -105,6 +107,7 @@ impl Far {
             rate,
             rests: false,
             drive: Drive::default(),
+            helper: 0,
         }
     }
     /// What was begun is not sent, and what is on its way not heard.
@@ -121,6 +124,10 @@ impl Far {
     /// Chooses what is heard for the next block.
     fn turn_over(&mut self) {
         self.status.now.store(self.fill.number, Relaxed);
+        let helper = self.status.helper.load(Relaxed);
+        if std::mem::replace(&mut self.helper, helper) != helper {
+            self.drive.forget();
+        }
         for _ in 0..ROOM {
             let Ok(back) = self.from.pop() else { break };
             self.back[(back.block.number % ROOM as u64) as usize] = back;
