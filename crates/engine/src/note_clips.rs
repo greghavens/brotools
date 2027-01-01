@@ -965,7 +965,7 @@ impl Clip {
     }
     /// Finds the ticks of a window that an edit moved or cut. One that no edit touched
     /// stays on its ticks, wherever the tempo puts them.
-    fn settle_ticks(&mut self, score: &Score) -> Result<()> {
+    pub(super) fn settle_ticks(&mut self, score: &Score) -> Result<()> {
         let by = self.moved();
         let Some(notes) = &mut self.props.notes else {
             return Ok(());

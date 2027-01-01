@@ -3483,7 +3483,7 @@ impl Studio {
             }
         }
         let mut zoom_to = None;
-        let (mut spot, mut spotted) = (None, false);
+        let (mut spot, mut spotted, mut refused) = (None, false, None);
         let mut notes_did = Vec::new();
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let marked = match self.span.as_ref().filter(|s| !s.range().is_empty()) {
@@ -3790,6 +3790,12 @@ impl Studio {
                         (tools::Zone::Zoom | tools::Zone::Nothing, _) => None,
                         (tools::Zone::Scrub, _) => {
                             scrub_from = Some((i, from));
+                            None
+                        }
+                        // The other buttons move nothing.
+                        (tools::Zone::Grab, Some(_))
+                            if !touch.drag_started_by(egui::PointerButton::Primary) =>
+                        {
                             None
                         }
                         (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
@@ -4107,76 +4113,90 @@ impl Studio {
                 && let Some(held) = doc.tracks.get(track).and_then(|t| t.clips.get(clip))
             {
                 let released = ui.input(zooming::released);
-                let over = released.is_some() || !ui.input(|i| i.pointer.primary_down());
+                // Only its own button ends it, and not where the window lost it.
+                let lost = ui.input(|i| {
+                    let left = egui::Event::WindowFocused(false);
+                    released.is_none() && !i.pointer.primary_down() || i.events.contains(&left)
+                });
                 let at = released.map(|r| r.0).or(pointer);
-                let at = at.unwrap_or(pos2(left, r.bottom()));
-                let keys = zooming::clicked_with(ui.ctx());
-                let moved = start + f64::from(at.x - left) / scale - hold;
-                let moved = moved.round() as i64;
-                // The sync point meets the grid in place of the start.
-                let lead = clip_view::lead(held);
-                let to = from.saturating_add_signed(lead.saturating_add(moved));
-                let to = snap(to).saturating_add_signed(-lead);
-                // With Start it keeps its time.
-                let to = if start::is_held(keys) { from } else { to };
-                let onto = carry::row_at(&drops, at.y).unwrap_or(track);
-                let goal = carry::Goal {
-                    one: (track, clip),
-                    onto,
-                    by: to as i64 - from as i64,
-                    copy: keys.alt,
-                    shuffle: self.mode == tools::Mode::Shuffle,
-                    follow: !self.editing.apart,
-                };
-                let dragged = &mut self.editing.dragged;
-                let plan = dragged.plan(doc, goal);
-                match &plan {
-                    Ok(made) => {
-                        let first = made.iter().map(|m| m.1.start).min();
-                        for (_, row) in rows.iter().filter(|row| made.iter().any(|m| m.0 == row.0))
-                        {
-                            let at = x(first.unwrap_or(to));
-                            p.vline(at, row.y_range(), Stroke::new(2_f32, C::WHITE));
-                        }
-                        ghosts.extend(made.iter().cloned());
-                        if (goal.onto, goal.copy) != (track, false) {
-                            ui.ctx().set_cursor_icon(match goal.copy {
-                                true => egui::CursorIcon::Copy,
-                                false => egui::CursorIcon::Grabbing,
-                            });
-                        }
-                    }
-                    // The status line says why once it is let go.
-                    Err(_) => {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
-                        if let Some((_, row)) = rows.iter().find(|row| row.0 == onto) {
-                            let end = to.saturating_add(held.frames);
-                            let on = Rect::from_x_y_ranges(x(to)..=x(end), row.y_range());
-                            let edge = Stroke::new(2_f32, C::from_rgb(220, 70, 60));
-                            p.rect_stroke(on, 0., edge, egui::StrokeKind::Inside);
-                        }
-                    }
-                }
-                if over {
+                if lost {
                     self.drag = None;
-                    action = Some(self.editing.dragged.drop(doc, goal, to));
-                    spotted = self.mode == tools::Mode::Spot;
-                } else {
-                    // At an edge the view goes along.
-                    let view = ui.clip_rect();
-                    let pull =
-                        |at: f32, from: f32, to: f32| (at - to).max(0.) + (at - from).min(0.);
-                    let down = pull(at.y, view.top() + 12., view.bottom() - 12.);
-                    if down != 0. {
-                        ui.scroll_with_delta(vec2(0., -down.clamp(-16., 16.)));
+                    self.editing.dragged = Default::default();
+                } else if let Some(at) = at {
+                    let keys = zooming::clicked_with(ui.ctx());
+                    let moved = start + f64::from(at.x - left) / scale - hold;
+                    let moved = moved.round() as i64;
+                    // The sync point meets the grid in place of the start.
+                    let lead = clip_view::lead(held);
+                    let to = from.saturating_add_signed(lead.saturating_add(moved));
+                    let to = snap_with(to, keys).saturating_add_signed(-lead);
+                    // With Start it keeps its time.
+                    let still = start::is_held(keys);
+                    let to = if still { from } else { to };
+                    let onto = carry::row_at(&drops, at.y).unwrap_or(track);
+                    let goal = carry::Goal {
+                        one: (track, clip),
+                        onto,
+                        by: to as i64 - from as i64,
+                        copy: keys.alt,
+                        still,
+                        shuffle: self.mode == tools::Mode::Shuffle,
+                        follow: !self.editing.apart,
+                    };
+                    let dragged = &mut self.editing.dragged;
+                    let plan = dragged.plan(doc, &self.path, goal);
+                    match &plan {
+                        Ok(made) => {
+                            let first = made.iter().map(|m| m.1.start).min();
+                            for (_, row) in
+                                rows.iter().filter(|row| made.iter().any(|m| m.0 == row.0))
+                            {
+                                let at = x(first.unwrap_or(to));
+                                p.vline(at, row.y_range(), Stroke::new(2_f32, C::WHITE));
+                            }
+                            ghosts.extend(made.iter().cloned());
+                            if (goal.onto, goal.copy) != (track, false) {
+                                ui.ctx().set_cursor_icon(match goal.copy {
+                                    true => egui::CursorIcon::Copy,
+                                    false => egui::CursorIcon::Grabbing,
+                                });
+                            }
+                        }
+                        // The status line says why once it is let go.
+                        Err(_) => {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                            if let Some((_, row)) = rows.iter().find(|row| row.0 == onto) {
+                                let end = to.saturating_add(held.frames);
+                                let on = Rect::from_x_y_ranges(x(to)..=x(end), row.y_range());
+                                let edge = Stroke::new(2_f32, C::from_rgb(220, 70, 60));
+                                p.rect_stroke(on, 0., edge, egui::StrokeKind::Inside);
+                            }
+                        }
                     }
-                    let side = pull(at.x, left, r.right());
-                    if side != 0. && hidden > 0. {
-                        let by = f64::from(side.clamp(-24., 24.)) / scale / hidden;
-                        self.scroll = (self.scroll + by).clamp(0., 1.);
-                    }
-                    if down != 0. || side != 0. {
-                        ui.ctx().request_repaint();
+                    if released.is_some() {
+                        self.drag = None;
+                        match dragged.drop(doc, &self.path, goal, to) {
+                            Ok(done) => action = Some(done),
+                            Err(e) => refused = Some(e),
+                        }
+                        spotted = self.mode == tools::Mode::Spot;
+                    } else {
+                        // At an edge the view goes along.
+                        let view = ui.clip_rect();
+                        let pull =
+                            |at: f32, from: f32, to: f32| (at - to).max(0.) + (at - from).min(0.);
+                        let down = pull(at.y, view.top() + 12., view.bottom() - 12.);
+                        if down != 0. {
+                            ui.scroll_with_delta(vec2(0., -down.clamp(-16., 16.)));
+                        }
+                        let side = pull(at.x, left, r.right());
+                        if side != 0. && hidden > 0. {
+                            let by = f64::from(side.clamp(-24., 24.)) / scale / hidden;
+                            self.scroll = (self.scroll + by).clamp(0., 1.);
+                        }
+                        if down != 0. || side != 0. {
+                            ui.ctx().request_repaint();
+                        }
                     }
                 }
             }
@@ -4363,6 +4383,9 @@ impl Studio {
         }
         if let Some(range) = time_to {
             self.set_time(range, true);
+        }
+        if let Some(e) = refused {
+            self.status = format!("Error · {e}");
         }
         if let Some(a) = action {
             let edits = self.edits;

@@ -12,6 +12,8 @@ pub(super) struct Goal {
     pub onto: usize,
     pub by: i64,
     pub copy: bool,
+    /// It keeps its time.
+    pub still: bool,
     pub shuffle: bool,
     pub follow: bool,
 }
@@ -20,12 +22,17 @@ type Outline = std::result::Result<Vec<(usize, Clip)>, String>;
 pub(super) struct Dragged {
     /// All that are selected, if the one that was taken is among them.
     many: Option<Clips>,
+    /// Those of them that are stereo, once their recordings were asked.
+    wide: Option<std::result::Result<Clips, String>>,
     /// What came of the last place of the mouse, as the tracks were then.
     plan: Option<(Goal, Outline)>,
 }
 impl Dragged {
     pub fn new(many: Option<Clips>) -> Self {
-        Self { many, plan: None }
+        Self {
+            many,
+            ..Self::default()
+        }
     }
     fn clips(&self, doc: &Session, goal: &Goal) -> Result<Clips> {
         match &self.many {
@@ -33,56 +40,82 @@ impl Dragged {
             None => edits::picked(doc, goal.one),
         }
     }
+    /// How they go there.
+    fn how(
+        &mut self,
+        doc: &Session,
+        project: &std::path::Path,
+        goal: &Goal,
+    ) -> Result<(Clips, Carry)> {
+        let clips = self.clips(doc, goal)?;
+        let wide = self.wide.get_or_insert_with(|| {
+            let mut out = Clips::new();
+            for &(t, c) in &clips {
+                let clip = &doc.tracks[t].clips[c];
+                let wide = clip.is_wide(project);
+                let why = |_| format!("the audio file of {} cannot be read", clip.title());
+                if wide.map_err(why)? {
+                    out.insert((t, c));
+                }
+            }
+            Ok(out)
+        });
+        let wide = wide.clone()?;
+        let how = how(doc, &clips, goal, wide)?;
+        Ok((clips, how))
+    }
     /// It only goes along its track, as one clip or group.
     fn stays(&self, goal: &Goal) -> bool {
         goal.onto == goal.one.0 && !goal.copy && !goal.shuffle && self.many.is_none()
     }
     /// Their places there, or why they cannot go. Worked out once for each place.
-    pub fn plan(&mut self, doc: &Session, goal: Goal) -> Outline {
+    pub fn plan(&mut self, doc: &Session, project: &std::path::Path, goal: Goal) -> Outline {
         if let Some((_, made)) = self.plan.as_ref().filter(|p| p.0 == goal) {
             return made.clone();
         }
-        let made = self.outline(doc, &goal).map_err(|e| e.to_string());
+        let made = self.outline(doc, project, &goal).map_err(|e| e.to_string());
         self.plan = Some((goal, made.clone()));
         made
     }
-    fn outline(&self, doc: &Session, goal: &Goal) -> Result<Vec<(usize, Clip)>> {
-        let clips = self.clips(doc, goal)?;
+    fn outline(
+        &mut self,
+        doc: &Session,
+        project: &std::path::Path,
+        goal: &Goal,
+    ) -> Result<Vec<(usize, Clip)>> {
         if self.stays(goal) {
-            let moved = clips.into_iter().map(|(t, c)| {
+            let moved = self.clips(doc, goal)?.into_iter().map(|(t, c)| {
                 let clip = shifted(&doc.tracks[t].clips[c], goal.by.into());
                 Ok((t, clip.ok_or("it cannot go there")?))
             });
             return moved.collect();
         }
-        let how = how(doc, &clips, goal)?;
+        let (clips, how) = self.how(doc, project, goal)?;
         let mut next = doc.clone();
         // A lock is asked about once they are let go.
         let (made, _) = next.allow_locked(|doc| doc.carry_clips(&clips, &how))?;
-        let clip = |(t, c): (usize, usize)| (t, next.tracks[t].clips[c].clone());
-        Ok(made.into_iter().map(clip).collect())
+        let notes = |&(t, c): &(usize, usize)| next.tracks[t].clips[c].holds_notes();
+        if made.iter().any(notes) {
+            // As long as they are at the tempo there.
+            next.settle(Some(doc))?;
+        }
+        let clip = |(t, c): (usize, usize)| Some((t, next.tracks[t].clips.get(c)?.clone()));
+        Ok(made.into_iter().filter_map(clip).collect())
     }
-    /// What letting go of them there does.
-    pub fn drop(&mut self, doc: &Session, goal: Goal, to: u64) -> Action {
+    /// What letting go of them there does, or why nothing can.
+    pub fn drop(
+        &mut self,
+        doc: &Session,
+        project: &std::path::Path,
+        goal: Goal,
+        to: u64,
+    ) -> Result<Action> {
         self.plan = None;
         if self.stays(&goal) {
-            return Action::Move(goal.one.0, goal.one.1, to);
+            return Ok(Action::Move(goal.one.0, goal.one.1, to));
         }
-        let clips = self.clips(doc, &goal).unwrap_or_default();
-        match how(doc, &clips, &goal) {
-            Ok(how) => Action::Carry(clips, Box::new(how)),
-            // That says why.
-            Err(_) => Action::Carry(
-                clips,
-                Box::new(Carry {
-                    onto: Default::default(),
-                    by: 0,
-                    copy: goal.copy,
-                    shuffle: false,
-                    follow: false,
-                }),
-            ),
-        }
+        let (clips, how) = self.how(doc, project, &goal)?;
+        Ok(Action::Carry(clips, Box::new(how)))
     }
 }
 /// The track at this height, or the nearest one.
@@ -92,7 +125,7 @@ pub(super) fn row_at(rows: &[(usize, Rect)], y: f32) -> Option<usize> {
     near.map(|r| r.0)
 }
 /// Each track goes as far down or up the tracks that show as the one under the mouse.
-fn how(doc: &Session, clips: &Clips, goal: &Goal) -> Result<Carry> {
+fn how(doc: &Session, clips: &Clips, goal: &Goal, wide: Clips) -> Result<Carry> {
     const NONE: &str = "there are not enough tracks for these clips";
     let shown = (0..doc.tracks.len()).filter(|&i| board::seen(doc, i));
     let shown = shown.collect::<Vec<_>>();
@@ -108,8 +141,10 @@ fn how(doc: &Session, clips: &Clips, goal: &Goal) -> Result<Carry> {
         onto,
         by: goal.by,
         copy: goal.copy,
+        still: goal.still,
         shuffle: goal.shuffle,
         follow: goal.follow,
+        wide,
     })
 }
 impl Studio {
@@ -249,6 +284,61 @@ mod tests {
         let near = w.at(0.12, 1, 0.5);
         drag(&mut w, from, near, none);
         assert_eq!(all(&w)[..2], [vec![], vec![120, 0]], "{}", status(&w));
+        // A bar of notes takes twice as long at half the tempo, and has the room for it.
+        let mut w = made()?;
+        w.studio.mode = tools::Mode::Shuffle;
+        w.studio.rework("", |d, _, _| {
+            let event = |tick, kind: u8, data: &[u8]| {
+                let event =
+                    serde_json::json!({"tick": tick, "status": 255, "meta": kind, "data": data});
+                serde_json::from_value::<brotools_engine::midi::Event>(event)
+            };
+            let mut all = Vec::new();
+            for name in ["Ia", "Ib"] {
+                let mut track = row(name, None);
+                let mut midi = brotools_engine::midi::MidiTrack::empty(480, name);
+                let tempo = [
+                    event(0, 0x51, &[7, 161, 32])?,
+                    event(1_920, 0x51, &[15, 66, 64])?,
+                ];
+                let end = event(7_680, 0x2f, &[])?;
+                let note = |tick, on: u8| {
+                    let event = serde_json::json!({"tick": tick, "status": on, "data": [60, 100]});
+                    serde_json::from_value::<brotools_engine::midi::Event>(event)
+                };
+                let at = if name == "Ia" { 0 } else { 1_920 };
+                let mut events = vec![note(at, 0x90)?, note(at + 480, 0x80)?, end];
+                if name == "Ia" {
+                    events.extend(tempo);
+                }
+                events.sort_by_key(|e| e.tick);
+                midi.events = std::sync::Arc::new(events);
+                track.midi = Some(midi);
+                all.push(track);
+            }
+            d.tracks = all;
+            d.show_note_clips(0, true)?;
+            d.show_note_clips(1, true)?;
+            Ok(Default::default())
+        })?;
+        let (clips, from) = (Clips::from([(0, 0)]), |w: &Window| {
+            let clips = w.studio.doc.as_ref().unwrap().tracks[1].clips.iter();
+            let mut all = clips.map(|c| (c.start, c.frames)).collect::<Vec<_>>();
+            all.sort_unstable();
+            all
+        });
+        assert_eq!(from(&w), [(96_000, 192_000)]);
+        let how = Carry {
+            onto: [(0, 1)].into(),
+            by: 90_000,
+            copy: false,
+            still: false,
+            shuffle: true,
+            follow: true,
+            wide: Clips::new(),
+        };
+        w.studio.run(Action::Carry(clips, Box::new(how)))?;
+        assert_eq!(from(&w), [(96_000, 192_000), (288_000, 192_000)]);
         Ok(())
     }
 }
