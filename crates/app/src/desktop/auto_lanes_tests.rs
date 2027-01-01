@@ -114,6 +114,14 @@ fn the_buttons_of_a_lane_add_and_remove() -> Result<()> {
 fn a_track_offers_what_it_has() -> Result<()> {
     let mut track = Track::auxiliary("Bus".into());
     track.pan = None;
+    let mut lanes = Lanes::default();
+    let mut session = blank();
+    session.tracks = vec![track.clone()];
+    lanes.initial_views(&session);
+    assert_eq!(lanes.view(0), Some(What::Volume));
+    lanes.act(&session, 0, Do::View(None), None)?;
+    lanes.initial_views(&session);
+    assert_eq!(lanes.view(0), None);
     assert_eq!(What::lanes(&track), [What::Volume, What::Mute]);
     let one = Pan {
         left: 0.,
