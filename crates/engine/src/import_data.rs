@@ -848,6 +848,26 @@ impl<'a> Import<'a> {
             for tick in &mut song.spread {
                 *tick = scaled(*tick)?;
             }
+            // A valid pair can still acquire another BPM if an unrelated
+            // event lands on its endpoint before the last-change pass.
+            if ppq < from && !self.src.grouping.tempo_links.is_empty() {
+                let endpoints: BTreeSet<_> = self
+                    .src
+                    .grouping
+                    .tempo_links
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                for pair in before.tempo_events().windows(2) {
+                    let (a, b) = (pair[0].0, pair[1].0);
+                    if scaled(a)? == scaled(b)?
+                        && (endpoints.contains(&a) || endpoints.contains(&b))
+                    {
+                        return Err("The destination tick resolution would merge a continuous tempo endpoint with another tempo event".into());
+                    }
+                }
+            }
             // Of changes that fall together the last one counts.
             let all = std::mem::take(&mut song.events);
             for event in all {
