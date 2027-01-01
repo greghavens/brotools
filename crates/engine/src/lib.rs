@@ -33,11 +33,13 @@ pub use follow::Moved;
 mod freeze;
 pub use freeze::Frozen;
 mod grouping;
-pub use grouping::{Attribute, Control, Group, Grouping};
+pub use grouping::{Attribute, ClipCoding, Coding, Control, Group, Grouping, TrackCoding};
 mod groups;
 pub use groups::{ClipGroup, LoopTo, Origin, Pass, Unloop};
 mod import_data;
 mod import_media;
+mod key_names;
+pub use key_names::{MiddleC, call_middle_c, key_name, lowest_octave};
 mod keys;
 pub use import_data::{
     Destination, Imported, MainPlaylist, SessionData, SessionRow, TimeMap, TrackData, Width,
@@ -135,7 +137,7 @@ pub use trim::{Edge, Trim};
 pub mod video;
 pub use video::{Cut, Shot, Video};
 mod wav;
-pub use editor::{History, MediaPool, Mixer, Reserved, Step, replace_file};
+pub use editor::{History, MediaPool, Mixer, Reserved, Step, prune_backups, replace_file};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -541,6 +543,7 @@ impl Session {
             graph.place_outputs(&self.outputs);
         }
         let mixer = Mixer::new(&self.tracks);
+        let later = pool.midi_offset;
         let mut regions = Vec::new();
         // Resolve each logical path once per plan. Repeated edits share one
         // snapshot even when a source changes during a later compile.
@@ -564,8 +567,12 @@ impl Session {
         let mut room = plugins::ROOM;
         let mut parts = Vec::with_capacity(self.tracks.len());
         let mut end = end;
+        // The last notes are heard to their ends.
+        if later > 0 && self.tracks.iter().any(|t| t.midi.is_some()) {
+            end = end.saturating_add_signed(later);
+        }
         for (index, t) in self.tracks.iter().enumerate() {
-            let (notes, cues) = self.perform(index, &score, &scales, &mut room)?;
+            let (notes, cues) = self.perform(index, &score, &scales, &mut room, later)?;
             parts.push(cues);
             for note in &notes {
                 regions.push(Region {
@@ -759,22 +766,32 @@ impl Session {
         }
         Ok(())
     }
-    /// Notes for the built-in voice of a track, or for its own instrument.
+    /// Notes for the built-in voice of a track, or for its own instrument. They
+    /// come so many frames later, or earlier below zero.
     fn perform(
         &self,
         track: usize,
         score: &midi::Score,
         scales: &[(u64, u16)],
         room: &mut usize,
+        later: i64,
     ) -> Result<(Vec<midi::Note>, plugins::Cues)> {
         if !self.is_active(track) {
             return Ok(Default::default());
         }
         let inserts = &self.tracks[track].inserts;
         let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
-        let notes = plugins::sequenced(inserts, notes, score, room)?;
+        let mut notes = plugins::sequenced(inserts, notes, score, room)?;
+        if later != 0 {
+            for note in &mut notes {
+                note.start = note.start.saturating_add_signed(later);
+                note.stop = note.stop.saturating_add_signed(later);
+            }
+            // These would be over before the session begins.
+            notes.retain(|n| n.stop > n.start);
+        }
         if inserts.iter().any(plugins::Insert::plays) {
-            return Ok((vec![], plugins::cues(self, track, &notes, score)?));
+            return Ok((vec![], plugins::cues(self, track, &notes, score, later)?));
         }
         Ok((notes, Default::default()))
     }
@@ -804,7 +821,7 @@ impl Session {
         heard.beats(&score, end)?;
         let mut room = plugins::ROOM;
         for i in 0..heard.tracks.len() {
-            heard.perform(i, &score, &scales, &mut room)?;
+            heard.perform(i, &score, &scales, &mut room, 0)?;
         }
         Ok(())
     }

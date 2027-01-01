@@ -76,7 +76,14 @@ impl Held {
 }
 
 /// Everything an instrument on this track plays, in order.
-pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Result<Cues> {
+/// Bends and wheels come so many frames later, as the notes do already.
+pub fn cues(
+    doc: &Session,
+    track: usize,
+    notes: &[Note],
+    score: &Score,
+    later: i64,
+) -> Result<Cues> {
     let most = peak(notes);
     if most > TOGETHER {
         let name = &doc.tracks[track].name;
@@ -113,7 +120,9 @@ pub fn cues(doc: &Session, track: usize, notes: &[Note], score: &Score) -> Resul
             _ => continue,
         };
         out.push(Cue {
-            frame: score.frame_at_tick(event.tick)?,
+            frame: score
+                .frame_at_tick(event.tick)?
+                .saturating_add_signed(later),
             act,
         });
     }

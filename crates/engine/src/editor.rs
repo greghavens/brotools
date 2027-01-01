@@ -366,6 +366,8 @@ pub struct MediaPool {
     /// Where the plug-ins of others come from, and what players are made for.
     pub hosts: Option<Arc<dyn plugins::Hosts>>,
     pub how: plugins::Use,
+    /// Frames that notes play later than they are written, or earlier below zero.
+    pub midi_offset: i64,
     /// Whoever waits for a file can give up on the plug-ins with this.
     pub watch: Option<Arc<Watch>>,
 }
@@ -898,6 +900,45 @@ fn turn(path: &Path) -> Result<std::fs::File> {
     file.lock()?;
     Ok(file)
 }
+/// What the names of backups of this file begin with. Only a name that is too long
+/// is left out.
+fn backup_name(path: &Path) -> String {
+    let own = path.file_name().and_then(|n| n.to_str());
+    let own = own.filter(|n| n.len() <= 150);
+    own.map_or("brotools-backup-".into(), |n| {
+        format!("brotools-backup-{n}-")
+    })
+}
+/// Removes the oldest backups of this file, so that so many stay. Those of other files
+/// and those whose names do not tell stay as they are. `newest` is never removed.
+pub fn prune_backups(path: &Path, newest: &Path, most: usize) -> Result<usize> {
+    let name = backup_name(path);
+    let suffix = newest.extension().and_then(|e| e.to_str());
+    let suffix = format!(".{}", suffix.unwrap_or_default());
+    if name == "brotools-backup-" {
+        return Ok(0);
+    }
+    let mut old = Vec::new();
+    for file in std::fs::read_dir(parent(path))? {
+        let file = file?;
+        let own = file.file_name();
+        let random = own.to_str().and_then(|n| n.strip_prefix(&name));
+        let random = random.and_then(|n| n.strip_suffix(&suffix));
+        let alike = |r: &str| r.len() == 6 && r.bytes().all(|b| b.is_ascii_alphanumeric());
+        if random.is_some_and(alike)
+            && file.file_type()?.is_file()
+            && Some(own.as_os_str()) != newest.file_name()
+        {
+            old.push((file.metadata()?.modified()?, file.path()));
+        }
+    }
+    old.sort();
+    let spare = (old.len() + 1).saturating_sub(most.max(1));
+    for (_, file) in old.iter().take(spare) {
+        std::fs::remove_file(file)?;
+    }
+    Ok(spare)
+}
 
 /// Puts new contents in place of the known ones. The previous file becomes a
 /// backup next to it, which is returned.
@@ -907,7 +948,7 @@ pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Res
     }
     // Trading places with the file turns this one into the backup.
     let mut temp = tempfile::Builder::new()
-        .prefix("brotools-backup-")
+        .prefix(&backup_name(path))
         .suffix(suffix)
         .tempfile_in(std::path::absolute(parent(path))?)?;
     temp.write_all(next)?;
@@ -976,7 +1017,8 @@ fn step_aside(
     suffix: &str,
 ) -> Result<PathBuf> {
     let mut backup = tempfile::Builder::new();
-    let backup = backup.prefix("brotools-backup-").suffix(suffix);
+    let name = backup_name(path);
+    let backup = backup.prefix(&name).suffix(suffix);
     let backup = backup.make_in(parent(path), |to| match to.symlink_metadata() {
         Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
         Err(_) => std::fs::rename(path, to),
