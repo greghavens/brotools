@@ -23,7 +23,7 @@ foreach ($pass in 'install', 'upgrade in place') {
     Check "$pass has the plug-in helper" ((Get-Content -Raw $told) -match 'only Bro Tools')
     Check "$pass has a Start menu entry" (Test-Path -LiteralPath $menu)
     Check "$pass opens .brotools files" ((Get-Item "$classes\.brotools").GetValue('') -eq 'BroTools.Session')
-    Check "$pass offers to open .ptx files" ((Get-Item "$classes\.ptx\OpenWithProgids").GetValueNames() -contains 'BroTools.ProToolsSession')
+    Check "$pass offers to open .ptx files" ((Get-Item "$classes\.ptx\OpenWithProgids").GetValueNames() -contains 'BroTools.PtxSession')
     Check "$pass uses the installed program" ((Get-Item "$classes\BroTools.Session\shell\open\command").GetValue('') -eq "`"$app\Bro Tools.exe`" `"%1`"")
     $entries = @(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -eq 'Bro Tools')
     Check "$pass leaves one installed version" ($entries.Count -eq 1 -and $entries[0].DisplayVersion -eq $Version)
@@ -60,6 +60,6 @@ Run "$app\unins000.exe"
 for ($i = 0; $i -lt 60 -and (Test-Path -LiteralPath $app); $i++) { Start-Sleep -Milliseconds 500 }
 Check 'uninstall removes the program' (-not (Test-Path -LiteralPath $app))
 Check 'uninstall removes the Start menu entry' (-not (Test-Path -LiteralPath $menu))
-foreach ($key in 'BroTools.Session', 'BroTools.ProToolsSession', '.brotools') {
+foreach ($key in 'BroTools.Session', 'BroTools.PtxSession', '.brotools') {
     Check "uninstall removes $key" (-not (Test-Path -LiteralPath "$classes\$key"))
 }
