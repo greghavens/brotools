@@ -404,6 +404,7 @@ type Loaded = std::result::Result<(Player, f64, Track, Option<tempfile::TempDir>
 /// How files are played from here.
 struct Preview {
     gain: f32,
+    looping: bool,
     /// One is heard as soon as it is selected.
     auto: bool,
     /// The space bar is for the files while a browser is in front.
@@ -413,9 +414,18 @@ impl Default for Preview {
     fn default() -> Self {
         Self {
             gain: 1.,
+            looping: false,
             auto: false,
             space: false,
         }
+    }
+}
+impl Preview {
+    fn prepare(&self, player: &mut Player) -> Result<()> {
+        if self.looping {
+            player.set_loop(Some(0..player.end()))?;
+        }
+        Ok(())
     }
 }
 /// One that is heard, with the fader that it goes through.
@@ -838,7 +848,7 @@ impl Browser {
             ask = file.map(Ask::Hear);
         }
         egui::Popup::context_menu(&press).show(|ui| {
-            menus::later(ui, &["Loop Preview"]);
+            ui.checkbox(&mut own.looping, "Loop Preview");
             ui.checkbox(&mut own.auto, "Auto-Preview");
             ui.checkbox(&mut own.space, "Spacebar Toggles File Preview");
         });
@@ -1364,6 +1374,7 @@ impl Studio {
         } = &mut self.workspace;
         let (mut closed, mut asked) = (None, None);
         let was = preview.gain;
+        let looped = preview.looping;
         let several = all.len() > 1;
         let mut busy = finding.is_some();
         for own in all.iter_mut() {
@@ -1419,6 +1430,7 @@ impl Studio {
         if busy || playing.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        let restart = looped != preview.looping;
         let gain = preview.gain;
         if let Some(heard) = self.workspace.heard.as_mut().filter(|_| gain != was) {
             heard.fade(gain);
@@ -1432,6 +1444,13 @@ impl Studio {
             if own.last == Some(id) {
                 own.lead(None);
             }
+        }
+        if restart
+            && asked.is_none()
+            && let Some(file) = playing
+        {
+            self.hush_file();
+            self.hear_file(file);
         }
         match asked {
             Some(Ask::Open(path)) => self.open_browsed(path),
@@ -1682,7 +1701,8 @@ impl Studio {
             return;
         }
         let done = loaded.map_err(Box::<dyn std::error::Error>::from);
-        let done = done.and_then(|(player, length, strip, aside)| {
+        let done = done.and_then(|(mut player, length, strip, aside)| {
+            self.workspace.preview.prepare(&mut player)?;
             let mixer = player.mixer();
             let mut heard = (mixer, strip);
             heard.1.gain = self.workspace.preview.gain;
@@ -1728,6 +1748,28 @@ mod tests {
     }
     /// Files below a folder are found, come to the tracks and the Clip List, and a
     /// session opens once the changes may go.
+    #[test]
+    fn workspace_preview_repeats_at_the_file_boundary() -> Result<()> {
+        let w = Window::new()?;
+        let path = &w.studio.path;
+        let file = path.parent().unwrap().join("one.wav");
+        let doc = Session::stems(path, &[file])?;
+        let mut player = doc.audition(path, &mut MediaPool::default())?;
+        Preview::default().prepare(&mut player)?;
+        assert!(player.repeats().is_none());
+        let preview = Preview {
+            looping: true,
+            ..Preview::default()
+        };
+        preview.prepare(&mut player)?;
+        let end = player.end();
+        assert_eq!(player.repeats(), Some(0..end));
+        let mut audio = vec![[0.; 2]; end as usize * 2];
+        player.render(&mut audio);
+        let (one, two) = audio.split_at(end as usize);
+        assert_eq!(one, two);
+        Ok(())
+    }
     #[test]
     fn the_workspace_finds_files_and_brings_them_to_the_session() -> Result<()> {
         let mut w = Window::new()?;
