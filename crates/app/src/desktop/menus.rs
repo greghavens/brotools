@@ -216,8 +216,27 @@ impl Studio {
             ui.menu_button("Track", |ui| self.track_menu(ui));
             ui.menu_button("Clip", |ui| self.clip_menu(ui));
             ui.menu_button("Event", |ui| {
+                let conductor = self.conductor();
+                let can_change = open && !self.takes() && !self.waiting();
                 if ui
-                    .add_enabled(open, egui::Button::new("Tempo Operations…"))
+                    .add_enabled(
+                        can_change,
+                        egui::Button::new("Conductor").selected(conductor),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.turn_conductor();
+                }
+                if ui
+                    .add_enabled(can_change, egui::Button::new("Manual Tempo…"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_manual();
+                }
+                if ui
+                    .add_enabled(conductor, egui::Button::new("Tempo Operations…"))
                     .clicked()
                 {
                     ui.close();
@@ -278,7 +297,7 @@ impl Studio {
                     self.open_detective();
                 }
                 let identify = key_table::button(ui, "Identify Beat…", "Ctrl+I");
-                if ui.add_enabled(open, identify).clicked() {
+                if ui.add_enabled(conductor, identify).clicked() {
                     ui.close();
                     self.ask_beat();
                 }
