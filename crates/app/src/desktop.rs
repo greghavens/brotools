@@ -328,6 +328,7 @@ struct Studio {
     delays: delay_view::Delays,
     scripts: scripts::Scripts,
     mode: tools::Mode,
+    relative_grid: bool,
     tool: tools::Tool,
     scrub: Option<scrub::Scrub>,
     span: Option<tools::Span>,
@@ -4191,11 +4192,22 @@ impl Studio {
                     // The sync point meets the grid in place of the start.
                     let lead = clip_view::lead(held);
                     let to = from.saturating_add_signed(lead.saturating_add(moved));
-                    let to = snap_with(to, keys).saturating_add_signed(-lead);
+                    let to = if gridded && self.relative_grid && !keys.shift {
+                        let anchor = snap_with(from.saturating_add_signed(lead), keys);
+                        let landed = snap_with(anchor.saturating_add_signed(moved), keys);
+                        from.saturating_add_signed(landed as i64 - anchor as i64)
+                    } else {
+                        snap_with(to, keys).saturating_add_signed(-lead)
+                    };
                     // With Start it keeps its time.
                     let still = start::is_held(keys);
                     let to = if still { from } else { to };
-                    let onto = carry::row_at(&drops, at.y).unwrap_or(track);
+                    let below = at.y > bottom && vacant.contains(at) && at.x >= left;
+                    let onto = if below {
+                        doc.tracks.len()
+                    } else {
+                        carry::row_at(&drops, at.y).unwrap_or(track)
+                    };
                     let goal = carry::Goal {
                         one: (track, clip),
                         onto,
@@ -4215,6 +4227,20 @@ impl Studio {
                             {
                                 let at = x(first.unwrap_or(to));
                                 p.vline(at, row.y_range(), Stroke::new(2_f32, C::WHITE));
+                            }
+                            if below {
+                                for (t, _) in made {
+                                    if !rows.iter().any(|r| r.0 == *t) {
+                                        let top = bottom + (*t - doc.tracks.len()) as f32 * 32.;
+                                        rows.push((
+                                            *t,
+                                            Rect::from_x_y_ranges(
+                                                left..=r.right(),
+                                                top..=top + 32.,
+                                            ),
+                                        ));
+                                    }
+                                }
                             }
                             ghosts.extend(made.iter().cloned());
                             if (goal.onto, goal.copy) != (track, false) {
