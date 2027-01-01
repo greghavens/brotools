@@ -1328,7 +1328,8 @@ fn batch_headers_report_every_issue_and_gate_the_two_placements() -> Result<()> 
     let report = WavBatch::inspect(&[valid.clone(), ordinary, invalid.clone()]);
     assert!(report.compatible(Some(48000), false));
     assert!(!report.compatible(None, true));
-    assert!(!report.compatible(Some(44100), false));
+    // A session converts them to its rate.
+    assert!(report.compatible(Some(44100), false));
     let timed = WavBatch::inspect(std::slice::from_ref(&valid));
     assert!(timed.compatible(None, true));
     assert!(!WavBatch::inspect(&[]).compatible(None, false));
