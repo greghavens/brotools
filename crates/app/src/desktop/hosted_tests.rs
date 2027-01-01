@@ -1043,6 +1043,25 @@ fn settings_have_files_and_drums_have_steps() -> Result<()> {
     });
     let mut doc = desk.studio.doc.clone().unwrap();
     doc.tracks = vec![drums];
+    for (swing, expected) in [(0, 6000), (50, 7000), (100, 8000)] {
+        let mut test = doc.clone();
+        let sequence = test.tracks[0].inserts[0].sequence.as_mut().unwrap();
+        sequence.swing = swing;
+        sequence.set(1, 0, 1, 100);
+        let saved: Session = serde_json::from_slice(&serde_json::to_vec(&test)?)?;
+        assert_eq!(saved, test);
+        let score = midi::Score::compile(&saved)?;
+        let hits = brotools_engine::plugins::sequenced(
+            &saved.tracks[0].inserts,
+            score.notes[0].clone(),
+            &score,
+            &mut 100,
+        )?;
+        assert_eq!(
+            (hits[0].stop, hits[1].start, hits[1].stop),
+            (expected, expected, 12000)
+        );
+    }
     let text = serde_json::to_string(&doc)?;
     assert_eq!(serde_json::from_str::<Session>(&text)?, doc);
     let out = dir.path().join("Beat.wav");
