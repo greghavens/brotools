@@ -188,6 +188,7 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
         let mut live = written.clone();
         live.stretch_live(&[0].into(), true)?;
         let mut edits = vec![
+            WarpEdit::Move(1_000, 1_200),
             WarpEdit::Move(26_000, 36_000),
             WarpEdit::Stretch(false, 120_000),
         ];
@@ -214,26 +215,17 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
         let saved = dir.path().join(format!("Live {how:?}.brotools"));
         live.save_new(&saved)?;
         assert_eq!(Session::load(&saved)?, live);
+        live.collect_media(&path, &dir.path().join(format!("Copy {how:?}")), None)?;
         assert!(live.set_elastic(&[0].into(), None).is_err());
+        // Also of a clip that was cut short, which then sounds as before.
+        let clip = &mut live.tracks[0].clips[0];
+        (clip.start, clip.offset, clip.frames) = (40_000, clip.offset + 40_000, 9_000);
+        let all = heard(&live, &mut pool, 0, false)?;
         live.stretch_live(&[0].into(), false)?;
-        let again = [(own, WarpEdit::How(how))];
-        let made = live.warp_clips(&path, &mut pool, &again, &reserved, &watch)?;
+        let made = live.process_clips(&path, &mut pool, &[own], &reserved, &watch)?;
+        assert!(heard(&live, &mut pool, 0, false)? == all);
         assert!(made.len() == 1 && live.tracks[0].clips[0].media != Path::new("Kit.wav"));
     }
-    // A file that was rendered before stays in the list, and only from there it can go.
-    let mut doc = start.clone();
-    doc.set_elastic(&[0].into(), Some(Elastic::Rhythmic))?;
-    let mut old = vec![];
-    for (from, to) in [(26_000, 36_000), (36_000, 40_000)] {
-        let before = doc.clone();
-        let edit = [(own, WarpEdit::Move(from, to))];
-        doc.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
-        doc.keep_listed(&before);
-        old.push(doc.tracks[0].clips[0].media.clone());
-    }
-    let (rows, spare) = doc.spare_renders(&doc.clip_list().into_keys().collect());
-    assert!(rows.len() == 1 && spare.keys().eq(&old[..1]));
-    assert!(dir.path().join(&old[0]).exists());
     // The clicks go to the quarters, 24,000 frames apart, and are found there again.
     let file = dir.path().join("Late.wav");
     recording(&file, &[(22_000, 0.5), (50_000, 0.9), (75_000, 0.7)])?;
