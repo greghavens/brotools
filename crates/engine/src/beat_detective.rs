@@ -269,6 +269,28 @@ pub struct Heard {
     /// Where that begins in the recording.
     pub from: u64,
 }
+impl Session {
+    /// Paired attacks that sound within the selection, excluding muted MIDI clips.
+    /// Keep the highest velocity of simultaneous notes in a chord.
+    pub fn note_attacks(
+        &self,
+        tracks: &BTreeSet<usize>,
+        range: &Range<u64>,
+    ) -> Result<BTreeMap<u64, u8>> {
+        let mut attacks = BTreeMap::<u64, u8>::new();
+        let played = self.hushed()?;
+        let score = midi::Score::compile(&played)?;
+        for &t in tracks {
+            for note in score.notes.get(t).ok_or("missing MIDI track")? {
+                if note.off.is_some() && note.start < note.stop && range.contains(&note.start) {
+                    let velocity = attacks.entry(note.start).or_default();
+                    *velocity = (*velocity).max(note.velocity);
+                }
+            }
+        }
+        Ok(attacks)
+    }
+}
 impl Track {
     /// What is heard of its clips in a range, in order.
     pub fn heard_in(&self, range: &Range<u64>) -> Vec<Heard> {
