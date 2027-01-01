@@ -28,6 +28,10 @@ pub(super) struct Mail {
     record: Option<(u64, Instant)>,
     /// It was told to play or record, and not yet to stop.
     runs: bool,
+    /// A Record has gone out, and its end has not.
+    records: bool,
+    /// The last run that failed, until the deck has heard of it.
+    broke: Option<u64>,
     /// Something of this run was lost, which nobody has been told.
     lost: bool,
 }
@@ -57,7 +61,7 @@ impl Mail {
                 self.fail();
                 return self.next(now);
             }
-            self.runs = true;
+            (self.runs, self.records) = (true, true);
             Machine::Record
         };
         Some((self.run, what, command(self.id, what, kind)))
@@ -68,7 +72,7 @@ impl Mail {
             return;
         }
         match what {
-            Machine::RecordEnd => self.ends.exit = false,
+            Machine::RecordEnd => (self.ends.exit, self.records) = (false, false),
             Machine::Stop | Machine::Pause => (self.ends.how, self.runs) = (None, false),
             _ => {}
         }
@@ -83,6 +87,7 @@ impl Mail {
     }
     /// Something did not go out. Nothing of it comes later but the end.
     fn fail(&mut self) {
+        self.broke = Some(self.run);
         self.lost |= self.play || self.record.is_some() || self.owes() || self.runs;
         match self.runs {
             true => self.end(Machine::Stop),
@@ -107,17 +112,6 @@ impl Mail {
     pub fn told(&mut self) -> Option<bool> {
         std::mem::take(&mut self.lost).then(|| self.owes())
     }
-    /// The same machine, by another thread. Only what it still owes goes along.
-    pub fn handed_on(&mut self, id: u8) -> Self {
-        Self {
-            id,
-            run: self.run,
-            ends: std::mem::take(&mut self.ends),
-            runs: std::mem::take(&mut self.runs),
-            lost: std::mem::take(&mut self.lost),
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -137,10 +131,20 @@ pub(super) struct Deck {
     pub ready: bool,
     /// It was told to stop while the session followed it, which goes on until it has.
     pub halts: bool,
+    /// The run that this is about.
+    run: u64,
 }
 impl Deck {
     pub fn records(&self) -> bool {
         self.state == State::Records
+    }
+    /// A failure ends what was asked for by then, and nothing that began since. Whatever
+    /// begins hears of it first, while it has the mail to itself.
+    pub fn hear(&mut self, mail: &mut Mail) {
+        if mail.broke.take().is_some_and(|run| run >= self.run) {
+            (self.state, self.ready) = (State::Rests, false);
+        }
+        self.run = mail.run;
     }
     pub fn locate(&mut self, mail: &mut Mail, label: Label, kind: Kind) {
         self.end_record(mail);
@@ -150,23 +154,31 @@ impl Deck {
         mail.place = Some((label, kind));
     }
     pub fn play(&mut self, mail: &mut Mail) {
+        self.hear(mail);
         (mail.play, self.state, self.halts) = (true, State::Rolls, false);
     }
     /// Right now, wherever it is. One that rests begins to play with it.
     pub fn record(&mut self, mail: &mut Mail) {
+        self.hear(mail);
         mail.record = Some((mail.run, Instant::now() + LATE));
         (self.state, self.ready, self.halts) = (State::Records, false, false);
     }
     pub fn end_record(&mut self, mail: &mut Mail) {
+        self.hear(mail);
         mail.record = None;
         if self.records() {
+            self.state = State::Rolls;
+            mail.ends.exit = true;
+        }
+        if mail.records || mail.ends.exit {
+            mail.ends.exit = true;
             mail.run += 1;
-            (mail.ends.exit, self.state) = (true, State::Rolls);
+            self.run = mail.run;
         }
     }
     pub fn stop(&mut self, mail: &mut Mail, how: Machine) {
         // One that is still owed stays so.
-        let exit = mail.ends.exit || self.records();
+        let exit = mail.ends.exit || mail.records || self.records();
         mail.end(how);
         mail.ends.exit = exit;
         (self.state, self.ready) = (State::Rests, false);
@@ -175,7 +187,7 @@ impl Deck {
     pub fn leave(&mut self, mail: &mut Mail) {
         mail.clear();
         self.ready = false;
-        if self.state != State::Rests {
+        if self.state != State::Rests || mail.records {
             self.stop(mail, Machine::Stop);
         }
     }
