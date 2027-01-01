@@ -1,4 +1,4 @@
-//! The Pro Tools file an open session came from, and goes back into.
+//! The PTX file an open session came from, and goes back into.
 use super::notice::Notice;
 use super::{
     Before, Earlier, FileId, Place, Sources, container,
@@ -643,7 +643,7 @@ impl Original {
         )?;
         Ok(vec![document, note])
     }
-    /// The file an autosaved session belongs to, if it is a Pro Tools one.
+    /// The file an autosaved session belongs to, if it is a PTX session.
     pub fn of_snapshot(snapshot: &Path) -> Result<Option<Self>> {
         let [document, note] = Self::beside(snapshot);
         if !note.try_exists()? {
