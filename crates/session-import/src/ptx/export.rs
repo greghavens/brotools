@@ -2,7 +2,7 @@
 //! its edits into. That is a generated one with a mono and a stereo audio track and
 //! nothing else of note, whose tracks go again.
 use super::{
-    newcomers,
+    fresh, newcomers,
     notice::{Notice, Owner, What},
     original::{Original, publish},
     recordings, simple, tree,
@@ -112,13 +112,21 @@ fn taken(to: &Path) -> Box<dyn std::error::Error> {
     format!("{} exists already, choose a new name", to.display()).into()
 }
 
-/// The skeleton at another sample rate.
-fn skeleton(depths: usize, rate: u32) -> Result<Vec<u8>> {
-    let own = SKELETONS[depths - 1];
-    if rate == RATE {
-        return Ok(own.to_vec());
+/// What all lanes of real sessions begin with. The skeletons have zeros there.
+fn begin_lanes(node: &mut tree::Node) -> Result<()> {
+    if node.kind == 0x260a {
+        node.head(4)?[..4].copy_from_slice(&[1, 0x46, 1, 0]);
+        return Ok(());
     }
-    let mut tree = tree::Document::read(own)?;
+    node.nodes().try_for_each(begin_lanes)
+}
+/// The skeleton at this sample rate.
+fn skeleton(depths: usize, rate: u32) -> Result<Vec<u8>> {
+    let mut tree = tree::Document::read(SKELETONS[depths - 1])?;
+    tree.table(0x2624)?.nodes().try_for_each(begin_lanes)?;
+    if rate == RATE {
+        return tree.write();
+    }
     let format = tree.table(0x1028)?.flat()?;
     format[2..6].copy_from_slice(&rate.to_le_bytes());
     for record in tree.table(0x1004)?.nodes().filter(|n| n.kind == 0x1003) {
@@ -280,6 +288,27 @@ pub fn export(
         }
     });
     let mut missing = aside.collect::<Vec<_>>();
+    // It is named here if it stays out.
+    now.song = None;
+    let tempos = fresh::tempos(&session).unwrap_or_else(|why| {
+        missing.push(format!("Tempo map, {why}").into());
+        vec![]
+    });
+    if fresh::has_meters(&session) {
+        missing.push("Meters".to_owned().into());
+    }
+    let mut markers = Vec::new();
+    for mut place in std::mem::take(&mut now.locations) {
+        let name = &place.name;
+        if place.end.is_some() {
+            missing.push(format!("Memory location {name}, as it has a selection").into());
+            continue;
+        }
+        if !std::mem::take(&mut place.comments).is_empty() {
+            missing.push(format!("Comments of marker {name}").into());
+        }
+        markers.push(place);
+    }
     let heard = now.chosen();
     let mut n = 0;
     // The places that the remaining tracks had.
@@ -355,8 +384,14 @@ pub fn export(
 
     let path = home.join(name).with_added_extension("ptx");
     let project = path.with_extension("brotools");
-    let raw = skeleton(depths, rate)?;
-    let out = Original::blank(&path, raw, &project).rewrite(&now)?;
+    let mut raw = skeleton(depths, rate)?;
+    if !tempos.is_empty() {
+        match fresh::write_tempos(&raw, &tempos) {
+            Ok(bytes) => raw = bytes,
+            Err(e) => missing.push(format!("Tempo map, because {e}").into()),
+        }
+    }
+    let mut out = Original::blank(&path, raw, &project).rewrite(&now)?;
     missing.extend(out.notices.into_iter().map(|mut notice| {
         if let Some(owner) = &mut notice.owner {
             owner.at = owner.at.map(|at| rows[at]);
@@ -365,8 +400,10 @@ pub fn export(
     }));
     // Those that the document was made with go, as far as others take their places.
     let own = |t: &&brotools_engine::Track| newcomers::is_new(t);
-    let all = &out.reopened.tracks;
-    match all.iter().filter(own).count() {
+    // Opening makes one up for a tempo that changes, which the file does not have.
+    let all = out.reopened.tracks.iter();
+    let all = all.filter(|t| t.origin.is_some()).collect::<Vec<_>>();
+    match all.iter().copied().filter(own).count() {
         n if n == all.len() => {}
         0 => {
             let empty = "No audio track goes along, so the new session has an empty one";
@@ -377,6 +414,12 @@ pub fn export(
                 .to_owned()
                 .into(),
         ),
+    }
+    if !markers.is_empty() {
+        match fresh::write_markers(&out.bytes, &markers) {
+            Ok(bytes) => out.bytes = bytes,
+            Err(e) => missing.push(format!("Markers, because {e}").into()),
+        }
     }
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
