@@ -633,6 +633,7 @@ impl Studio {
                 }
             }
             Ask::Warps(on) => self.view_warps(i, on),
+            Ask::Analysis(on) => self.marker_view(i, on, true),
             Ask::Timebase(to) => {
                 let mut tracks = doc.edit_tracks(&[i].into());
                 tracks.insert(i);
