@@ -696,10 +696,8 @@ pub(super) fn build(
             warnings.push(json!({"track":strip.name,"comments_unread":why}));
         }
     }
-    if mixer.unfolded {
-        let all = mixer.strips.iter().filter(|s| s.kind == Kind::Folder);
-        let all = all.map(|s| &s.name).collect::<Vec<_>>();
-        warnings.push(json!({"folders_unread":all}));
+    if !mixer.unfolded.is_empty() {
+        warnings.push(json!({"folders_unread":mixer.unfolded}));
     }
     // Buses need their names before anything can point at them.
     let mut sources = sources.iter();
@@ -768,6 +766,7 @@ pub(super) fn build(
         };
         let pans = !basic && desk.fill(&mut track, strip, clock, warnings, budget)?;
         track.props.comments.clone_from(&strip.look.comments);
+        track.props.comments_unread = strip.look.unread.is_some();
         track.props.file_color = strip.look.color;
         let own = track.origin.get_or_insert(origin(Origin::Strip, place));
         homes.push(Home {

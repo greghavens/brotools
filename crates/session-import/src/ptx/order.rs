@@ -15,7 +15,7 @@ use super::{
     desk,
     document::Document,
     index, marks,
-    mixer::{Id, Kind, Mixer, TAG},
+    mixer::{Id, Kind, Mixer, Strip, TAG},
     numbers::{Numbers, Of},
     save::Homes,
     seen,
@@ -684,6 +684,52 @@ fn put_groups(groups: &[Group], order: &[usize], out: &mut Moves) -> Result<()> 
     Ok(())
 }
 
+/// The names of all folders and of the tracks in them, as far as a list can be read that
+/// does not fit.
+pub(super) fn in_folders(c: &Container, strips: &[Strip]) -> Vec<String> {
+    let basic = |s: &&Strip| s.kind == Kind::Folder;
+    let mut found = strips
+        .iter()
+        .filter(basic)
+        .map(|s| s.id)
+        .collect::<Vec<_>>();
+    let mut read = || -> Result<()> {
+        let list = c.top(0x210c)?.ok_or_else(unknown)?;
+        let mut r = c.read(list);
+        for _ in 0..r.u32()? {
+            let mut left = 1;
+            let mut folder = true;
+            while left > 0 {
+                r.skip(5)?;
+                if r.u32()? != TAG {
+                    return Err(unknown());
+                }
+                found.push(r.take(size_of::<Id>())?.try_into()?);
+                left += if std::mem::take(&mut folder) {
+                    r.u32()?
+                } else {
+                    0
+                };
+                left -= 1;
+            }
+        }
+        Ok(())
+    };
+    let cut = read().is_err();
+    let named = strips.iter().filter(|s| found.contains(&s.id));
+    let mut out = named.map(|s| s.name.clone()).collect::<Vec<_>>();
+    let strange = found
+        .iter()
+        .filter(|id| strips.iter().all(|s| s.id != **id));
+    let strange = strange.collect::<BTreeSet<_>>().len();
+    if strange > 0 {
+        out.push(format!("{strange} that the file does not name"));
+    }
+    if cut || out.is_empty() {
+        out.push("others that cannot be read".into());
+    }
+    out
+}
 /// Folders in the order of their tracks, each `0u8, 0u32, tag, identifier`, a
 /// count, and the tracks right inside in the same form.
 pub(super) fn folders(c: &Container, ids: &[Id]) -> Result<Vec<Folder>> {

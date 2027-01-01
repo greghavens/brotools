@@ -223,7 +223,7 @@ fn describe_mixer(v: &Value) -> Option<String> {
     Some(if let Some(reason) = v["mixer_not_applied"].as_str() {
         format!("Mixer settings were not applied: {reason}")
     } else if let Some(names) = list("folders_unread") {
-        format!("Folders, as what is in them cannot be told: {names}")
+        format!("Folders and what is in them, which cannot be told apart: {names}")
     } else if let Some(why) = v["comments_unread"].as_str() {
         format!("{track}: comments, which {why} and stay in the file")
     } else if let Some(names) = list("alternate_playlists") {
