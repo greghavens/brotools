@@ -1758,8 +1758,7 @@ pub(super) mod tests {
                 modifiers: egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | start::START,
             };
             window.frame(vec![egui::Event::PointerMoved(pos)]);
-            window.frame(vec![button(true)]);
-            window.frame(vec![button(false)]);
+            window.frame(vec![button(true), button(false)]);
             assert_eq!(window.studio.auto_lanes.view(0), Some(what), "{pos:?}");
             assert_eq!(window.studio.doc, before);
         }
