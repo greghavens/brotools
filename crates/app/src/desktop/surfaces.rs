@@ -18,6 +18,8 @@ use std::sync::{
 mod knobs;
 
 const MOST: usize = 8;
+/// Events of one desk in a frame.
+const AT_ONCE: usize = 64;
 /// A knob has no touch sensor. Its moves join into one edit until it rests.
 pub(super) const REST: Duration = Duration::from_millis(600);
 /// How long a winding button is down before it goes on, like on the screen.
@@ -39,6 +41,8 @@ fn open(board: &Mutex<Board>) -> MutexGuard<'_, Board> {
 /// One surface on a thread of its own, because ports can be slow.
 struct Worker {
     events: Receiver<Vec<Event>>,
+    /// The batch that is worked off.
+    batch: std::collections::VecDeque<Event>,
     heard: u64,
     board: Arc<Mutex<Board>>,
     stop: Arc<AtomicBool>,
@@ -61,15 +65,27 @@ impl Worker {
             .spawn(move || run(driver, units, &send, &theirs, &ended, &ctx))?;
         Ok(Self {
             events,
+            batch: Default::default(),
             heard: 0,
             board,
             stop,
         })
     }
+    /// What came since, in order and no more than a frame can do. The rest waits for
+    /// the next one, and a batch counts once all of it was taken.
     fn hear(&mut self) -> Vec<Event> {
-        let batches: Vec<_> = self.events.try_iter().collect();
-        self.heard += batches.len() as u64;
-        batches.into_iter().flatten().collect()
+        let mut all = vec![];
+        while all.len() < AT_ONCE {
+            if self.batch.is_empty() {
+                let Ok(batch) = self.events.try_recv() else {
+                    break;
+                };
+                self.batch = batch.into();
+            }
+            all.extend(self.batch.pop_front());
+            self.heard += u64::from(self.batch.is_empty());
+        }
+        all
     }
 }
 impl Drop for Worker {
@@ -302,6 +318,8 @@ pub(super) struct Surfaces {
     pub(super) winding: Option<(usize, Button, Instant)>,
     /// What the knobs of each desk turn.
     reach: std::collections::BTreeMap<usize, knobs::Reach>,
+    /// The controls of inserts that they can turn.
+    lists: knobs::Lists,
     panel: Option<Panel>,
     /// One at a time, also if the window closes and opens again.
     asked: Asked,
@@ -324,13 +342,11 @@ impl Surfaces {
     }
     /// This fader tells when it is touched and let go, and is touched now.
     pub fn feels(&self, desk: usize, id: u64) -> bool {
-        let on = [Target::Track(id), Target::Pot(id)];
-        on.iter().any(|on| self.held.contains(&(desk, *on)))
+        self.holds(desk, Target::Track(id))
     }
-    /// The same for any fader of a desk that has a control of a plug-in.
-    pub fn has_dials(&self, desk: usize) -> bool {
-        let dial = |h: &(usize, Target)| h.0 == desk && matches!(h.1, Target::Knob(_));
-        self.held.iter().any(dial)
+    /// Whether a hand is on the fader that has this.
+    pub fn holds(&self, desk: usize, on: Target) -> bool {
+        self.held.contains(&(desk, on))
     }
     /// Tracks keep their numbers wherever they went. `places` has the new
     /// place of each old track.
@@ -440,7 +456,11 @@ impl Studio {
         let mut heard = Vec::new();
         for (n, desk) in self.surfaces.desks.iter_mut().enumerate() {
             if let Ok(worker) = &mut desk.worker {
-                heard.extend(worker.hear().into_iter().map(|e| (n, e)));
+                let events = worker.hear();
+                if events.len() == AT_ONCE {
+                    ctx.request_repaint();
+                }
+                heard.extend(events.into_iter().map(|e| (n, e)));
             }
         }
         let stop = self.heed_all(heard, free);
@@ -544,22 +564,24 @@ impl Studio {
         match event {
             Event::Touch { on, held } => {
                 self.surfaces.held.retain(|h| *h != (desk, on));
-                if held {
-                    self.surfaces.held.push((desk, on));
-                    self.take_fader(desk, on, free);
-                } else {
-                    let over = match on {
-                        Target::Track(id) | Target::Pot(id) => Some(Hand::Desk(desk, id)),
-                        _ => None,
-                    };
-                    // Which control of a plug-in a fader had does not matter, once no
-                    // fader has one.
-                    let last = !self.surfaces.has_dials(desk);
-                    let dials = last && matches!(on, Target::Knob(_));
-                    self.let_go(|hand, _| match hand {
-                        Hand::Dial(own, _) => dials && own == desk,
-                        hand => Some(hand) == over,
-                    });
+                let hand = match on {
+                    Target::Track(id) => Hand::Desk(desk, id),
+                    Target::Bond(bond) => Hand::Fader(desk, bond),
+                    Target::Master => return,
+                };
+                if !held {
+                    self.let_go(|own, _| own == hand);
+                    return;
+                }
+                self.surfaces.held.push((desk, on));
+                match on {
+                    Target::Bond(bond) if free => self.take_bond(desk, bond),
+                    Target::Track(id) if free => {
+                        if let Some(i) = self.surfaces.track(id) {
+                            self.by(hand, |studio| studio.touch(i, riding::What::Volume));
+                        }
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -907,6 +929,8 @@ impl Studio {
                     name: t.name.clone(),
                     value: mix::written(gain),
                     fader: mix::throw(gain),
+                    fader_on: Default::default(),
+                    pot_on: Default::default(),
                     pot: match pan {
                         Some(p) => match p.right {
                             Some(right) => Pot::Pan((p.left + right) / 2.),
@@ -1067,7 +1091,7 @@ impl Studio {
             self.surfaces.desks.remove(n);
             self.surfaces.held.clear();
             self.surfaces.reach.clear();
-            let own = |hand| matches!(hand, Hand::Desk(..) | Hand::Knob(..) | Hand::Dial(..));
+            let own = |hand| !matches!(hand, Hand::Window | Hand::Send(_) | Hand::Plugin(_));
             self.let_go(|hand, _| own(hand));
             self.surfaces.winding = None;
         }
@@ -1280,7 +1304,7 @@ mod tests {
         press(&mut studio, &[0x90, 0x32, 127, 0x90, 0x32, 0]);
         // The first EQ, whose controls lie on all eight knobs, with their names.
         let out = press(&mut studio, &[0x90, 0x2c, 127, 0x90, 0x2c, 0]);
-        let first = studio.shown().knobs.unwrap()[0].clone();
+        let first = studio.shown().knobs.ok_or("no knobs")?[0].clone();
         let name = first.name.chars().take(3).collect::<String>();
         assert!(holds(&out, name.as_bytes()), "{first:?}");
         let before = vox(&studio).inserts.clone();
