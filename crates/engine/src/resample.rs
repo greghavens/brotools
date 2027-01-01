@@ -378,21 +378,42 @@ fn convert_inner(
     }
     Ok(out)
 }
-/// Returns how many frames were written, or None if whole numbers cannot hold a peak.
-pub(super) fn write_at(
+/// Convert a stereo float mix reel without a container size limit.
+pub(super) fn stereo_reel(
     from: &Path,
     to: &File,
-    (container, depth): (Container, Depth),
+    frames: u64,
+    source: u32,
     (rate, quality): (u32, Quality),
-    (watch, [begin, end]): (&Watch, [f32; 2]),
-) -> Result<Option<u64>> {
-    write_outputs(
-        from,
-        &[to],
-        (container, depth),
-        (rate, quality),
-        (watch, [begin, end]),
-    )
+    watch: &Watch,
+) -> Result<()> {
+    let mut reader = mixdown::ReelInput::new(from, frames)?;
+    let mut writer = BufWriter::new(to);
+    let mut turn = Resampler::new(source, rate, 2, quality, watch)?;
+    let mut held = Vec::with_capacity(BLOCK * 2);
+    let mut ready = Vec::new();
+    let mut left = frames;
+    while left > 0 {
+        watch.go_on()?;
+        let count = left.min(BLOCK as u64);
+        held.clear();
+        for _ in 0..count {
+            held.extend(reader.stereo()?);
+        }
+        left -= count;
+        turn.push(&held, &mut ready);
+        if left == 0 {
+            turn.finish(&mut ready);
+        }
+        for sample in ready.drain(..) {
+            if !sample.is_finite() {
+                return Err("non-finite sample".into());
+            }
+            writer.write_all(&sample.to_le_bytes())?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
 }
 fn write_outputs(
     from: &Path,
