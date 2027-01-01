@@ -45,7 +45,7 @@ use std::{
         },
     },
 };
-pub(super) use tempo::{Map, Stretch};
+pub(super) use tempo::{Map, Meter, Stretch};
 
 pub const MAX_INSERTS: usize = 10;
 
@@ -572,20 +572,50 @@ struct Paced {
     map: Option<Arc<Map>>,
     times: Times,
     echoes: Vec<tempo::Echo>,
-    rate: f64,
-    /// Where the next samples lie if its strip has no timeline.
-    from: Option<u64>,
+    /// `times` has been told already where the next samples lie.
+    told: bool,
+    /// The last sample, and its stretch.
+    last: Option<(i64, usize)>,
+}
+/// Frames can lie ahead of the session, and `Times` only has whole numbers.
+const ZERO: u64 = 1 << 62;
+fn counted(frame: i64) -> u64 {
+    ZERO.wrapping_add_signed(frame)
+}
+fn frame_of(count: u64) -> Option<i64> {
+    (count != NONE).then(|| count.wrapping_sub(ZERO) as i64)
 }
 impl Paced {
     /// Delay times as they are at this frame.
-    fn set(&self, frame: u64, params: &[Param], set: &mut [f32]) {
-        let Some(place) = self.map.as_ref().map(|m| m.place(frame)) else {
-            return;
-        };
+    fn set(&self, frame: i64, params: &[Param], set: &mut [f32]) {
+        let Some(map) = &self.map else { return };
+        let on = &map.all[map.stretch(frame)];
         for echo in &self.echoes {
             let p = &params[echo.time];
-            set[echo.time] = p.tidy(echo.time(set, &place, self.rate, p.max));
+            set[echo.time] = p.tidy(echo.time(set, on, p.max));
         }
+    }
+    /// How many of these samples follow each other in one stretch, by the same step, and
+    /// where they are. Before any have arrived they are nowhere.
+    fn run(&self, map: &Map, now: &[u64]) -> (usize, Option<(i64, tempo::Place)>) {
+        let Some(first) = frame_of(now[0]) else {
+            let empty = now.iter().take_while(|n| **n == NONE);
+            return (empty.count(), None);
+        };
+        let next = |n: usize| now.get(n).and_then(|f| frame_of(*f));
+        let step = next(1).map(|b| b - first);
+        let step = step.filter(|d| (-1..=1).contains(d));
+        let on = map.stretch(first);
+        // The first frames of this stretch and of the one behind it.
+        let from = if on == 0 { None } else { map.first(on) };
+        let to = map.first(on + 1);
+        let inside = |f: i64| from.is_none_or(|a| f >= a) && to.is_none_or(|b| f < b);
+        let follows = |n: &usize| {
+            let wanted = step.map(|d| first + d * *n as i64);
+            next(*n).is_some_and(|f| Some(f) == wanted && inside(f))
+        };
+        let count = 1 + (1..now.len()).take_while(follows).count();
+        (count, Some((first, map.place(first, step.unwrap_or(1)))))
     }
 }
 struct Slot {
@@ -680,8 +710,8 @@ impl Rack {
                         map: None,
                         times: Times::new(late),
                         echoes: tempo::Echo::all(spec),
-                        rate: f64::from(rate),
-                        from: None,
+                        told: false,
+                        last: None,
                     })
                 }),
                 lines: Lines::new(insert, spec),
@@ -760,12 +790,42 @@ impl Rack {
             pace.map = Some(map.clone());
         }
     }
-    /// The next samples are heard at this frame of the session, whatever they are
-    /// counted by here.
-    pub fn pace_from(&mut self, frame: u64) {
+    /// The samples of the next `run` are these frames of the session, whatever they are
+    /// counted by there.
+    pub fn place(&mut self, frames: impl Iterator<Item = i64> + Clone) {
         for pace in self.slots.iter_mut().filter_map(|s| s.pace.as_mut()) {
-            pace.from = Some(frame);
+            pace.times.take(frames.clone().map(counted));
+            pace.told = true;
         }
+    }
+    /// How long it is heard behind its last input at this frame, in seconds, if time then
+    /// goes on by this step. For one plug-in that follows the tempo by itself.
+    pub fn rings_from(&mut self, edge: i64, step: i64, rate: u32) -> f64 {
+        let rate = f64::from(rate);
+        let mut ring = 0f64;
+        for slot in &mut self.slots {
+            let map = slot.pace.as_ref().and_then(|p| p.map.clone());
+            let changes = map.iter().flat_map(|m| m.changes());
+            // Right behind each, the way it goes. What was set shortly before still counts.
+            let glide = (rate / 4.) as i64;
+            let places = changes.map(|f| if step < 0 { f - 1 } else { f });
+            let mut places = places
+                .map(|f| (f - edge) * step)
+                .filter(|n| *n > 0)
+                .chain([-glide, 0])
+                .collect::<Vec<_>>();
+            places.sort_unstable();
+            for past in places {
+                let late = past.max(0) as f64 / rate;
+                if late > ring.min(MAX_TAIL) {
+                    break;
+                }
+                slot.keep_pace(edge + past * step);
+                slot.steer(1.);
+                ring = ring.max(late + slot.process.tail());
+            }
+        }
+        ring.min(MAX_TAIL)
     }
     /// Which plug-ins it is made of, and how they were prepared.
     pub fn kinds(&self) -> Vec<Kind> {
@@ -862,13 +922,14 @@ impl Rack {
                 times.reset();
                 slot.last = NONE;
                 slot.look(frame);
-                slot.keep_pace(frame);
+                slot.keep_pace(frame as i64);
                 slot.steer(1.);
             }
             if let Some(pace) = &mut slot.pace {
                 pace.times.reset();
+                pace.last = None;
             }
-            slot.keep_pace(frame);
+            slot.keep_pace(frame as i64);
             slot.process.reset();
             slot.dry.reset();
             if let Some(feed) = &mut slot.feed {
@@ -982,7 +1043,7 @@ impl Slot {
         pace.is_some_and(|p| p.map.is_some() && p.echoes.iter().any(|e| e.time == n))
     }
     /// The same for what the tempo sets.
-    fn keep_pace(&mut self, frame: u64) {
+    fn keep_pace(&mut self, frame: i64) {
         if let Some(pace) = &self.pace {
             pace.set(frame, self.spec.params, &mut self.want);
         }
@@ -1041,14 +1102,16 @@ impl Slot {
         let mut last_two = [None::<u64>; 2];
         let mut moments = self.lines.moments(first..=last, input);
         if let Some(map) = self.pace.as_ref().and_then(|p| p.map.as_ref()) {
-            moments.extend(map.changes().filter(|f| (first..=last).contains(f)));
+            let all = map.changes().filter_map(|f| u64::try_from(f).ok());
+            let all = all.flat_map(|f| [f.saturating_sub(1), f]);
+            moments.extend(all.filter(|f| (first..=last).contains(f)));
             moments.sort_unstable();
             moments.dedup();
         }
         for frame in moments {
             self.lines.read(frame, self.spec.params, &mut set, &mut on);
             if let Some(pace) = &self.pace {
-                pace.set(frame, self.spec.params, &mut set);
+                pace.set(frame as i64, self.spec.params, &mut set);
             }
             let same = known.as_ref().filter(|k| k.0 == set[..]).map(|k| k.2);
             // Whether what is inside rings in another way from here on.
@@ -1160,9 +1223,13 @@ impl Slot {
             }
         }
         if let Some(pace) = &mut self.pace {
+            let count = audio.len();
             match places {
-                Some(places) => pace.times.take(places.iter().copied().take(audio.len())),
-                None => pace.times.enter(pace.from.unwrap_or(frame), audio.len()),
+                _ if std::mem::take(&mut pace.told) => {}
+                Some(places) => pace
+                    .times
+                    .take(places.iter().take(count).map(|f| counted(*f as i64))),
+                None => pace.times.enter(counted(frame as i64), count),
             }
         }
         if let Some(feed) = &mut self.feed {
@@ -1170,6 +1237,21 @@ impl Slot {
         }
         while !audio.is_empty() {
             let mut count = audio.len();
+            let (mut place, mut jumps) = (None, false);
+            if let Some(pace) = &self.pace
+                && let Some(map) = &pace.map
+            {
+                let now = &pace.times.now[from..from + count];
+                (count, place) = pace.run(map, now);
+                if let Some((frame, _)) = place {
+                    let last = pace.last;
+                    jumps = last.is_none_or(|l| (frame - l.0).abs() > 1);
+                    if jumps || last.is_some_and(|l| l.1 != map.stretch(frame)) {
+                        // Between two looks at the controls as well.
+                        self.clock = 0;
+                    }
+                }
+            }
             if let Some(times) = &self.times {
                 let now = &times.now[from..from + count];
                 // Under a hand no two have to be neighbours.
@@ -1188,25 +1270,14 @@ impl Slot {
                     self.look(now[0]);
                 }
             }
-            let mut place = None;
-            if let Some(pace) = &self.pace
-                && let Some(map) = &pace.map
-            {
-                // One frame behind the other, and all in one stretch.
-                let now = &pace.times.now[from..from + count];
-                let apart = |w: &[u64]| match w[0] {
-                    NONE => w[1] != NONE,
-                    a => w[1] != a + 1 && places.is_none(),
-                };
-                count = now.windows(2).position(apart).map_or(count, |n| n + 1);
-                if now[0] != NONE {
-                    let rest = map.next(now[0]).saturating_sub(now[0]).max(1);
-                    count = count.min(usize::try_from(rest).unwrap_or(count));
-                    place = Some((now[0], map.place(now[0])));
-                }
-            }
             if let Some((frame, _)) = place.filter(|_| self.clock == 0) {
                 self.keep_pace(frame);
+                if jumps {
+                    // Only what plays on glides to its new length.
+                    let echoes = self.pace.iter().flat_map(|p| &p.echoes);
+                    echoes.for_each(|e| self.current[e.time] = self.want[e.time]);
+                    self.process.set(&self.current);
+                }
             }
             if self.clock == 0 {
                 self.steer(0.2);
@@ -1233,6 +1304,12 @@ impl Slot {
             self.part(part, key, own);
             if let Some(times) = &self.times {
                 self.last = times.now[from + count - 1];
+            }
+            if let Some(pace) = &mut self.pace
+                && let Some(map) = &pace.map
+                && let Some(frame) = frame_of(pace.times.now[from + count - 1])
+            {
+                pace.last = Some((frame, map.stretch(frame)));
             }
             self.clock -= count;
             from += count;
