@@ -399,6 +399,17 @@ impl Session {
         let clips = tracks.iter().flat_map(|&i| &self.tracks[i].clips);
         clips.filter(|c| c.end() > at).try_for_each(|c| c.movable())
     }
+    /// MIDI windows have already been cut in ticks. Their group identities
+    /// and original recording origins still identify the audio that shares
+    /// those groups. Other audio groups split normally at the edit.
+    fn window_groups(&self, tracks: &BTreeSet<usize>) -> BTreeSet<groups::Key> {
+        tracks
+            .iter()
+            .flat_map(|&t| &self.tracks[t].clips)
+            .filter(|c| c.holds_notes())
+            .flat_map(Clip::group_keys)
+            .collect()
+    }
     pub(super) fn put_frames(
         &mut self,
         at: u64,
@@ -414,7 +425,8 @@ impl Session {
         // Playlists that are not showing stay in time with the song.
         // Clips of notes have gone with their notes.
         let sounds = self.with_sounds(tracks);
-        self.on_all_lanes(|doc| doc.make_room(&sounds, at, length).map(drop))?;
+        let groups = self.window_groups(tracks);
+        self.on_all_lanes(|doc| doc.room_with_groups(&sounds, at, length, &groups).map(drop))?;
         self.open_automation(tracks, at, length)?;
         if samples {
             let late = |frame: &mut u64| -> Result<()> {
@@ -447,7 +459,11 @@ impl Session {
         }
         self.free_from(tracks, range.end)?;
         let sounds = self.with_sounds(tracks);
-        self.on_all_lanes(|doc| doc.clear_range(&sounds, range.clone(), true).map(drop))?;
+        let groups = self.window_groups(tracks);
+        self.on_all_lanes(|doc| {
+            doc.clear_with_groups(&sounds, range.clone(), true, &groups)
+                .map(drop)
+        })?;
         self.close_automation(tracks, range.clone())?;
         if samples {
             let place = |frame: u64| match frame < range.end {
