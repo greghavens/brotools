@@ -682,6 +682,13 @@ impl Studio {
         p.item(
             ui,
             self.selection.is_some(),
+            "Match Alternates…",
+            "",
+            Do::Ask(Self::ask_alternates),
+        );
+        p.item(
+            ui,
+            self.selection.is_some(),
             "Matching Field Recorder Channels…",
             "",
             Do::Ask(Self::ask_field),
