@@ -27,6 +27,9 @@ impl Studio {
         let own = self.suites.open[0].job.insert.foreign.as_mut();
         own.unwrap().values.insert(id, value);
     }
+    pub(in crate::desktop) fn turn_first(&mut self, reverse: bool) {
+        self.suites.open[0].job.reverse = reverse;
+    }
     /// Render with the first window, and maybe change one's mind.
     pub(in crate::desktop) fn render_first(&mut self, cancel: bool) -> Result<()> {
         let id = self.suites.open[0].id;

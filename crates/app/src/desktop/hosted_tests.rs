@@ -1124,6 +1124,48 @@ fn audiosuite_prints_plug_ins_of_others_and_lives_through_their_failures() -> Re
     assert!(desk.studio.suites.previews(), "{}", desk.studio.status);
     desk.studio.quiet_audiosuite();
 
+    // Each clip begins with the settings of the window, which this one leaves after three
+    // blocks. From then on it also rings for longer, into the blank time.
+    let mut doc = desk.studio.doc.clone().unwrap();
+    let mut two = [
+        doc.tracks[0].clips[0].clone(),
+        doc.tracks[0].clips[0].clone(),
+    ];
+    for (clip, at) in two.iter_mut().zip([6_000, 20_000]) {
+        (clip.start, clip.offset, clip.frames) = (at, at, 5_000);
+    }
+    let was = samples(&folder.join(&two[0].media))?;
+    doc.tracks[0].clips = two.into();
+    let (path, pool) = (desk.studio.path.clone(), desk.studio.pool.clone());
+    for reverse in [false, true] {
+        desk.studio
+            .refresh(doc.clone(), path.clone(), pool.clone())?;
+        let mut span = tools::Span::new(0, 0);
+        span.extend(0, 30_000);
+        desk.studio.span = Some(span);
+        desk.studio.turn_first(reverse);
+        assert_eq!(choose(&mut desk, "test/moves/3")?, "");
+        assert_eq!(wait(&mut desk), "Rendered 2 new audio files");
+        for (clip, at) in desk.clips(0).iter().zip([6_000, 20_000]) {
+            assert_eq!(clip.frames, 9_800);
+            assert_eq!(clip.start, if reverse { at - 4_800 } else { at });
+            let now = samples(&folder.join(&clip.media))?;
+            // With the handle at the side where it does not ring.
+            let (now, from) = (now.as_chunks::<2>().0, clip.start - clip.offset);
+            let input = match reverse {
+                true => 4_800..now.len(),
+                false => 0..now.len() - 4_800,
+            };
+            for n in input {
+                let turn = if reverse { now.len() - 1 - n } else { n };
+                let level = if turn < 3 * 128 { 0.25 } else { 0.125 };
+                let was = was[(from as usize + n) * 2] * level;
+                assert!((now[n][0] - was).abs() < 1e-6, "{reverse} {at} {n}");
+            }
+        }
+    }
+    desk.studio.span = None;
+
     let (doc, files) = (desk.studio.doc.clone(), count()?);
     let told = choose(&mut desk, "test/nothing")?;
     assert!(told.contains("there is no plug-in"), "{told}");

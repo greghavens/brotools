@@ -164,6 +164,8 @@ struct Work {
     progress: Arc<Progress>,
     before: Session,
     path: PathBuf,
+    /// The settings that it prints with are there. Until then the plug-in gets no others.
+    taken: Arc<AtomicBool>,
 }
 enum Done {
     Render(Session, Vec<PathBuf>, MediaPool),
@@ -177,6 +179,8 @@ struct Preview {
     job: AudioSuite,
     /// The state of the history it was made from.
     seen: (u64, PathBuf),
+    /// How long one of others was known to ring.
+    ring: f64,
     levels: [f32; 2],
     _folder: Option<tempfile::TempDir>,
 }
@@ -372,6 +376,10 @@ impl Studio {
     /// Keeps the plug-ins of others in these windows open and in step with their
     /// controls, once a frame.
     fn tend_suites(&mut self) {
+        let taken = |w: &Work| w.taken.load(Relaxed);
+        if !self.suites.work.as_ref().is_none_or(taken) {
+            return;
+        }
         let of_others = |s: &&mut Suite| s.job.insert.foreign.is_some();
         if !self.suites.open.iter_mut().any(|s| of_others(&&mut *s)) {
             // They end with their windows.
@@ -456,10 +464,23 @@ impl Studio {
         let rate = before.sample_rate;
         let other = job.insert.foreign.clone();
         let plugs = self.suites.plugs.clone().filter(|_| other.is_some());
+        let part = bench(
+            rate,
+            other.is_some().then(|| job.insert.clone()).into_iter(),
+        );
         if let Some(kept) = &other {
             let closed = "The plug-in is not open yet";
             let plugs = plugs.as_ref().ok_or(closed)?;
-            if plugs.hosting(kept.instance).is_none() {
+            let live = preview && !job.reverse;
+            if !live {
+                // The window may have been ahead of it.
+                plugs.follow(&part);
+            }
+            let there = match live {
+                true => plugs.hosting(kept.instance).is_some(),
+                false => plugs.is_open(kept.instance),
+            };
+            if !there {
                 let why = plugs.trouble(kept.instance);
                 return Err(why.unwrap_or_else(|| closed.into()).into());
             }
@@ -488,18 +509,21 @@ impl Studio {
         );
         let owner = own.id;
         // It prints with the sound that the plug-in has by now.
-        let part = bench(
-            rate,
-            other.is_some().then(|| job.insert.clone()).into_iter(),
-        );
         let capture = self.hosts.capture_of(plugs.as_ref(), &part);
+        let taken = Arc::new(AtomicBool::new(other.is_none()));
+        let has = taken.clone();
         let thread = thread::Builder::new()
             .name("audiosuite".into())
             .spawn(move || {
                 let run = || -> Result<Done> {
                     if let Some(plugs) = &plugs {
                         let mut part = part;
-                        capture.insist(&mut part, Some(told.watch()))?;
+                        let silent = capture.fetch(&mut part, &|| told.watch().go_on());
+                        has.store(true, Relaxed);
+                        told.watch().go_on()?;
+                        if let [name, ..] = &silent[..] {
+                            return Err(format!("{name} did not say its settings").into());
+                        }
                         job.insert = part.tracks.remove(0).inserts.remove(0);
                         let kept = job.insert.foreign.as_ref().ok_or("choose a plug-in")?;
                         let own = hosted(plugs, kept, rate, Use::Print, &told);
@@ -527,6 +551,7 @@ impl Studio {
             progress,
             before,
             path,
+            taken,
         });
         Ok(())
     }
@@ -542,6 +567,9 @@ impl Studio {
             player.follow_tempo_of(session, from)?;
         }
         player.set_loop(Some(0..player.end()))?;
+        let heard = doc.tracks.last().and_then(|t| t.inserts.first());
+        let outside = heard.and_then(|i| i.outside.as_ref());
+        let ring = outside.map_or(0., |o| o.0.tail());
         let play = if self.deaf() {
             None
         } else {
@@ -554,6 +582,7 @@ impl Studio {
             doc,
             job,
             seen: (self.history.revision(), self.path.clone()),
+            ring,
             levels: [0.; 2],
             _folder: folder,
         });
@@ -612,6 +641,7 @@ impl Studio {
             progress: Default::default(),
             before: self.doc.clone().unwrap(),
             path: self.path.clone(),
+            taken: Default::default(),
         });
     }
     fn finish_audiosuite(&mut self) {
@@ -853,6 +883,7 @@ impl Studio {
     /// Controls reach a playing preview at once. What cannot starts it again,
     /// and a reversed one, which has to be printed, ends.
     fn follow_preview(&mut self, own: &Suite) {
+        let at = self.audiosuite_target();
         let Some(preview) = self.suites.preview.as_mut() else {
             return;
         };
@@ -875,7 +906,21 @@ impl Studio {
         {
             let rate = preview.doc.sample_rate;
             let there = hosted(plugs, kept, rate, Use::Play, &Progress::default());
-            if there != *played {
+            let mut anew = there != *played;
+            let tail = played.0.tail();
+            if tail > preview.ring && now == preview.job {
+                preview.ring = tail;
+                let long = preview.doc.minimum_frames;
+                let mut live = now.clone();
+                live.insert.outside = Some(there);
+                if let (Ok(at), Some(doc)) = (at, &self.doc) {
+                    let (nowhere, quick) = (std::path::Path::new(""), Progress::default());
+                    let pool = &mut self.pool;
+                    let made = live.preview_at(doc, &self.path, pool, &at, nowhere, &quick);
+                    anew |= made.is_ok_and(|m| m.0.minimum_frames != long);
+                }
+            }
+            if anew {
                 self.quiet_audiosuite();
                 if let Err(e) = self.begin_audiosuite(own, true) {
                     self.status = format!("Error · {e}");
@@ -1306,6 +1351,7 @@ impl Studio {
             progress: Default::default(),
             before: self.doc.clone().unwrap(),
             path: self.path.clone(),
+            taken: Default::default(),
         });
     }
 }

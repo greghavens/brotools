@@ -354,6 +354,13 @@ impl Plugs {
         let what = all.get(&instance).map(|e| &e.what);
         matches!(what, None | Some(What::Opening(None)))
     }
+    /// Whether it is there with the settings that it has to have, and not only the one from
+    /// before.
+    pub fn is_open(&self, instance: u64) -> bool {
+        let all = lock(&self.0.all);
+        let what = all.get(&instance).map(|e| &e.what);
+        matches!(what, Some(What::Open(_)))
+    }
     /// Notes what the session has, for one that is still being opened.
     fn want(&self, kept: &Foreign, rate: u32) {
         let mut all = lock(&self.0.all);

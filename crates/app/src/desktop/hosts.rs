@@ -79,7 +79,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 impl Capture {
     /// What was said last is in it even if nobody plays any more.
-    fn fetch(&self, doc: &mut Session, stop: &dyn Fn() -> Result<()>) -> Vec<String> {
+    pub fn fetch(&self, doc: &mut Session, stop: &dyn Fn() -> Result<()>) -> Vec<String> {
         let stop = || stop().map_err(|e| e.to_string().into());
         self.pins.fetch(doc, WAIT, &stop)
     }
