@@ -210,25 +210,32 @@ impl Session {
         let mut moves = ClipMoves::new();
         let mut paired = false;
         for (span, members) in units {
-            let prior = members
-                .iter()
-                .filter_map(|(t, _)| ends.get(t))
-                .max()
-                .copied();
-            let start = if let Some(end) = prior {
-                paired = true;
-                end.checked_add(gap).ok_or("gap exceeds the timeline")?
-            } else {
-                span.start
-            };
-            let end = start
-                .checked_add(span.end - span.start)
-                .ok_or("clips exceed the timeline")?;
-            let by = between(span.start, start)?;
-            for at in members {
-                moves.insert(at, by);
-                ends.insert(at.0, end);
+            let mut target = None;
+            for &at in &members {
+                if let Some(end) = ends.get(&at.0) {
+                    paired = true;
+                    let offset = self.clip(at)?.start - span.start;
+                    let next = end
+                        .checked_add(gap)
+                        .ok_or("gap exceeds the timeline")?
+                        .saturating_sub(offset);
+                    target = Some(next.max(target.unwrap_or(0)));
+                }
             }
+            let by = between(span.start, target.unwrap_or(span.start))?;
+            let mut own = BTreeMap::<usize, u64>::new();
+            for at in members {
+                let end = self
+                    .clip(at)?
+                    .end()
+                    .checked_add_signed(by)
+                    .ok_or("clips exceed the timeline")?;
+                own.entry(at.0)
+                    .and_modify(|v| *v = (*v).max(end))
+                    .or_insert(end);
+                moves.insert(at, by);
+            }
+            ends.extend(own);
         }
         if !paired {
             return Err("select at least two clips on the same track".into());
