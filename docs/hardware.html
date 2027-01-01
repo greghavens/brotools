@@ -197,7 +197,8 @@
 <p>If yours is not in the list and has a Mackie Control mode, choose <strong>Mackie Control</strong>. If it has a HUI mode, choose <strong>HUI</strong>. You can teach a controller that has neither:</p>
 <ol>
   <li>In <strong>Setup → Peripherals… → MIDI Controllers</strong>, choose <strong>My own controller</strong>, its ports and <strong>Connect</strong>. <strong>Send to</strong> can stay empty.</li>
-  <li>Click what you want to teach, for example the fader of strip 1, and move that control. The page shows what it sends, such as <code>CC 7, channel 1</code>. Turn a knob to the right and back, so that Bro Tools can tell whether it has ends. Where that is not certain, as with most wheels, it asks how the knob turns, and the knob does nothing until you choose.</li>
+  <li>Click what you want to teach, for example the fader of strip 1, and move that control. The page shows what it sends, such as <code>CC 7, channel 1</code>. Turn a knob to the right and back, so that Bro Tools can tell whether it has ends. Where that is not certain, as with most wheels, it asks how the knob turns, and the knob does nothing until you choose.
+<figure class="shot"><img src="img/teach-controller-1470.webp" srcset="img/teach-controller-1000.webp 1000w, img/teach-controller-1470.webp 1470w" sizes="(max-width: 860px) 92vw, 720px" width="1470" height="1012" alt="Teach a Controller: four strips have their fader, knob and mute, the transport has its buttons, and knob 5 waits to be moved." loading="lazy"></figure></li>
   <li>If a knob or a button does not work as it should, choose another way to read it beside <strong>Clear</strong>.</li>
   <li>Type a name and click <strong>Done</strong>.</li>
 </ol>
@@ -214,7 +215,7 @@
 </ul>
 <p>They are in <strong>Setup → Peripherals…</strong>, on <strong>Synchronization</strong> and <strong>Machine Control</strong>. <a href="recording.html#timecode">Follow timecode, and lead others</a> explains them. MIDI Beat Clock is not there yet.</p>
 <figure class="shot"><img src="img/synchronization-1160.webp" srcset="img/synchronization-1000.webp 1000w, img/synchronization-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="632" alt="The Synchronization page with a port to read timecode from, LTC Input and Output, and a freewheel of 8 frames." loading="lazy"></figure>
-<figure class="shot"><img src="img/machine-control-1160.webp" srcset="img/machine-control-1000.webp 1000w, img/machine-control-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="590" alt="The Machine Control page: Bro Tools runs the machine on the chosen port." loading="lazy"></figure>
+<figure class="shot"><img src="img/machine-control-1160.webp" srcset="img/machine-control-1000.webp 1000w, img/machine-control-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="612" alt="The Machine Control page: Bro Tools runs the machine on the chosen port and gives it 60 frames of preroll." loading="lazy"></figure>
 <h2 id="not-working">What does not work, and why</h2>
 <ul>
   <li><strong>EUCON.</strong> Bro Tools does not speak this language of the boards by Avid. On Mac and Windows, S1, S3, Dock and the Artist series can be used all the same, as Avid's EuControl translates for them. We know of no EuControl for Linux. S4 and S6 use other software by Avid, and we do not know whether they work.</li>
