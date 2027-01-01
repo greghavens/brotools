@@ -125,7 +125,7 @@ pub(super) struct Hosts {
     /// Leads to equipment outside.
     socket: equipment::Socket,
     /// What was last known of that.
-    wired: u64,
+    wired: u32,
     /// Those of the open session.
     plugs: Option<Plugs>,
     capture: Capture,
@@ -144,7 +144,7 @@ pub(super) struct Hosts {
     failed: Vec<String>,
     now: Vec<String>,
     /// What playback was prepared again for, successfully or not.
-    tried: Option<u64>,
+    tried: Option<brotools_engine::SourceStamp>,
 }
 impl Drop for Hosts {
     fn drop(&mut self) {
@@ -265,7 +265,7 @@ impl Hosts {
         self.plugs = plugs;
     }
     /// What players were made with. Another one means that they are to be made anew.
-    pub fn stamp(&self) -> u64 {
+    pub fn stamp(&self) -> brotools_engine::SourceStamp {
         self.sources(self.plugs.as_ref()).stamp()
     }
     /// For this copy of the open session, or for a part of it.
@@ -667,9 +667,7 @@ impl Studio {
         let takes = self.tape.live.is_some() || self.recording.is_some();
         if takes && let Some(play) = &self.playback {
             // A take keeps to what it was prepared with.
-            // Hardware may have changed since the take began. Recover the host
-            // identity without relying on the current hardware configuration.
-            let generation = (plugs.stamp() & !equipment::LOWER) | (play.stamp & equipment::LOWER);
+            let generation = play.stamp.plugins;
             let missing = plugs.missing(doc, generation).into_iter();
             let why = "The plug-in was not open when the take began, and is not heard in it";
             told.now
@@ -692,7 +690,7 @@ impl Studio {
         let outside = |i: &Insert| i.foreign.is_some() || i.hardware.is_some();
         let mut all = doc.tracks.iter().flat_map(|t| &t.inserts);
         let any = all.any(outside);
-        let wired = self.hosts.stamp() & !equipment::LOWER;
+        let wired = self.hosts.stamp().hardware;
         if anew || std::mem::replace(&mut self.hosts.wired, wired) != wired {
             self.ears.stale();
             ctx.request_repaint();
