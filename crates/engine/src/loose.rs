@@ -16,6 +16,9 @@ pub struct Row {
     pub frames: u64,
     /// Tells clips of other notes apart, as those have no recording.
     pub notes: Option<u64>,
+    /// The warp markers and the pitch of one that is stretched while it plays, as it has
+    /// the file of others.
+    pub live: Option<(Vec<(u64, u64)>, i32)>,
 }
 /// One row of the Clip List.
 pub struct Listed<'a> {
@@ -99,6 +102,10 @@ impl Clip {
             offset: self.offset,
             frames: self.frames,
             notes: self.props.notes.as_ref().map(|n| n.identity()),
+            live: self.live().map(|(warp, _)| {
+                let marks = warp.marks.iter().map(|m| (m.source, m.at));
+                (marks.collect(), warp.cents)
+            }),
         }
     }
     /// The clip as the list keeps it, without what it had from its track.
@@ -322,6 +329,39 @@ impl Session {
         });
         count
     }
+    /// Which of these rows are files that Elastic Audio has rendered and that nothing uses
+    /// any more, and those files with their identities. Everything else stays out.
+    pub fn spare_renders(
+        &self,
+        rows: &BTreeSet<Row>,
+    ) -> (BTreeSet<Row>, BTreeMap<PathBuf, String>) {
+        let rendered = |clip: &Clip| {
+            let warp = clip.props.warp.as_ref().filter(|w| w.live.is_none());
+            let made = |(path, hash): (&Path, Option<&str>)| {
+                hash.is_some() && warp.is_some_and(|w| w.files().all(|f| f.0 != path))
+            };
+            clip.files().all(made)
+        };
+        let list = self.clip_list().into_iter();
+        let spare =
+            list.filter(|(row, had)| rows.contains(row) && !had.is_used() && rendered(&had.clip));
+        let mut spare = spare.collect::<Vec<_>>();
+        let mut rest = self.clone();
+        rest.remove_listed(&spare.iter().map(|s| s.0.clone()).collect());
+        let used = assets::sources(&rest).map(|f| f.0.to_owned());
+        let used = used.collect::<BTreeSet<_>>();
+        spare.retain(|(_, had)| had.clip.files().all(|f| !used.contains(f.0)));
+        let files = spare.iter().flat_map(|(_, had)| had.clip.files());
+        let files = files.filter_map(|(path, hash)| Some((path.to_owned(), hash?.to_owned())));
+        let files = files.collect();
+        (spare.into_iter().map(|s| s.0).collect(), files)
+    }
+    /// Whether a track has a clip of any of these files, or one made from them.
+    pub fn plays_any(&self, files: &BTreeMap<PathBuf, String>) -> bool {
+        let clips = self.tracks.iter().flat_map(|t| t.recordings());
+        let mut all = clips.flat_map(Clip::sources);
+        all.any(|f| files.contains_key(f.0))
+    }
     /// A clip for each finished sound, be it in one file or in one for each side.
     pub fn clips_of(
         &self,
@@ -391,6 +431,7 @@ impl Session {
                     if spec.sample_rate != self.sample_rate {
                         return Err("another sample rate".into());
                     }
+                    let frames = clip.live().map_or(frames, |(_, live)| live.frames);
                     let end = clip.offset.checked_add(clip.frames);
                     if end.is_none_or(|end| end > frames) {
                         return Err("shorter than its clip".into());
