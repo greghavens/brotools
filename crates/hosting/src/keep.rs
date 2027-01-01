@@ -340,12 +340,13 @@ pub(crate) struct Ready {
 }
 /// Starts a helper with this base. `first` asks for its state too, as
 /// nobody knows it yet. All of it has one deadline, and `stop` can end it earlier.
+/// With `first` it also says its state, and `offline` nobody waits for its audio.
 pub(crate) fn start(
     helper: &Helper,
     id: &str,
     rate: u32,
     base: Base,
-    first: bool,
+    (first, offline): (bool, bool),
     stop: &dyn Fn() -> Result<()>,
 ) -> Result<Ready> {
     let until = Instant::now() + READY;
@@ -384,6 +385,7 @@ pub(crate) fn start(
     let open = Ask::Open {
         version: VERSION,
         rate,
+        offline,
         id: id.into(),
         state: base.state.clone(),
         values: base.values.clone(),
@@ -743,7 +745,7 @@ impl Keeper {
         let (say, next) = sync_channel(1);
         let thread = thread::Builder::new().name("plug-in start".into());
         let begun = thread.spawn(move || {
-            let made = start(&helper, &id, rate, own, false, &|| plays(&status));
+            let made = start(&helper, &id, rate, own, (false, false), &|| plays(&status));
             let _ = say.send(made);
         });
         self.prep = Prep::Comes(base, next, times);
@@ -1032,7 +1034,7 @@ impl Hosting {
     fn open_with(helper: Helper, id: &str, rate: u32, settings: Settings) -> Result<Arc<Self>> {
         let base = settings.with(|l| l.base());
         let first = base.state.is_none();
-        let mut ready = start(&helper, id, rate, base, first, &|| Ok(()))?;
+        let mut ready = start(&helper, id, rate, base, (first, false), &|| Ok(()))?;
         let (knobs, saved) = (ready.knobs.clone(), ready.saved.take());
         let lost = settings.with(|l| {
             let lost = l.open(knobs, saved);
@@ -1205,7 +1207,7 @@ impl Hosting {
                 _ => Ok(()),
             };
             let base = settings.with(|l| l.base());
-            let ready = start(&helper, &id, rate, base, false, &wanted).ok();
+            let ready = start(&helper, &id, rate, base, (false, false), &wanted).ok();
             if ready.as_ref().is_some_and(|r| r.latency != latency) {
                 settings.outdated.store(true, Relaxed);
             }
