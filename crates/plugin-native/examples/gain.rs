@@ -61,6 +61,18 @@ impl Shared<'_> {
     }
 }
 impl Shared<'_> {
+    /// What a hand did in the window.
+    fn tell(&self, output: &mut OutputEvents) {
+        for (on, to) in self.hands.lock().unwrap().drain(..) {
+            let id = ClapId::new(LEVEL);
+            let all = clack_plugin::events::Pckn::match_all();
+            let _ = match (on, to) {
+                (_, Some(to)) => (output).try_push(ParamValueEvent::new(0, id, all, to)),
+                (true, None) => output.try_push(ParamGestureBeginEvent::new(0, id)),
+                (false, None) => output.try_push(ParamGestureEndEvent::new(0, id)),
+            };
+        }
+    }
     fn take(&self, events: &InputEvents) {
         for event in events {
             let Some(event) = event.as_event::<ParamValueEvent>() else {
@@ -127,8 +139,9 @@ impl PluginMainThreadParams for Main<'_> {
     }
 }
 impl PluginAudioProcessorParams for Audible<'_> {
-    fn flush(&mut self, input: &InputEvents, _: &mut OutputEvents) {
+    fn flush(&mut self, input: &InputEvents, output: &mut OutputEvents) {
         self.shared.take(input);
+        self.shared.tell(output);
     }
 }
 impl<'a> PluginShared<'a> for Shared<'a> {}
@@ -450,15 +463,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
             );
             let _ = events.output.try_push(moved);
         }
-        for (on, to) in self.shared.hands.lock().unwrap().drain(..) {
-            let id = ClapId::new(LEVEL);
-            let all = clack_plugin::events::Pckn::match_all();
-            let _ = match (on, to) {
-                (_, Some(to)) => (events.output).try_push(ParamValueEvent::new(0, id, all, to)),
-                (true, None) => events.output.try_push(ParamGestureBeginEvent::new(0, id)),
-                (false, None) => events.output.try_push(ParamGestureEndEvent::new(0, id)),
-            };
-        }
+        self.shared.tell(events.output);
         if self.count == 60 && asked("fail") {
             return Err(PluginError::Message("it has failed"));
         }
