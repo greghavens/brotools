@@ -725,7 +725,24 @@ fn notes_split_and_join() {
 #[test]
 fn mute_and_solo_reach_every_shown_track() {
     let mut rig = Rig::new(&[note(60, 0, 960)]);
+    let record = pos2(19., 23.);
+    rig.click(record);
+    assert_eq!(rig.studio.arm.keys(), &[0].into());
     rig.ed.shown.insert(1);
+    rig.click(record);
+    assert_eq!(rig.studio.arm.keys(), &[0, 1].into());
+    rig.ed.shown.remove(&0);
+    rig.click(record);
+    assert_eq!(rig.studio.arm.keys(), &[0].into());
+    rig.studio
+        .press_arm(1, arm::Press::Safe(arm::Reach::Isolated))
+        .unwrap();
+    rig.ed.shown.insert(0);
+    rig.click(record);
+    assert!(rig.studio.arm.keys().is_empty());
+    rig.click(record);
+    assert_eq!(rig.studio.arm.keys(), &[0].into());
+    assert_eq!(rig.steps(), 0);
     rig.click(pos2(80., 23.));
     let muted = |rig: &Rig| {
         let doc = rig.studio.doc.as_ref().unwrap();
