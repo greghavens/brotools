@@ -3,7 +3,7 @@
 //! put behind the tracks before a session is prepared, so that playback itself knows
 //! nothing of it, and a session without surround is just what it was.
 use super::*;
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
 /// Numbers of the outputs that are pairs of a wider one begin here.
 pub(super) const PAIRS: usize = 1024;
@@ -226,6 +226,35 @@ pub struct SurroundPoint {
     pub frame: u64,
     pub at: Position,
 }
+/// A control of the surround panner that automation can move. Its points hold where it
+/// stands on its way, from zero to one.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Axis {
+    Front,
+    Depth,
+    Height,
+    Center,
+    Lfe,
+}
+impl Axis {
+    pub const ALL: [Self; 5] = [
+        Self::Front,
+        Self::Depth,
+        Self::Height,
+        Self::Center,
+        Self::Lfe,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Front => "pan front",
+            Self::Depth => "pan F/R",
+            Self::Height => "pan height",
+            Self::Center => "pan center %",
+            Self::Lfe => "pan LFE",
+        }
+    }
+}
 /// The surround panner of a track. It counts where the track plays into an output that
 /// is wider than stereo, in place of its pan.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -244,6 +273,9 @@ pub struct Surround {
     /// Moves it over time, in a straight line from each to the next.
     #[serde(default, skip_serializing_if = "<[SurroundPoint]>::is_empty")]
     pub points: Arc<[SurroundPoint]>,
+    /// The same for each control by itself. With any of them there are no points for all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lines: BTreeMap<Axis, Points>,
     /// Only its part of the LFE is wanted, as the rest is in a file by itself.
     #[serde(skip)]
     pub bare: bool,
@@ -261,6 +293,7 @@ impl Default for Surround {
             lfe: 0.,
             object: false,
             points: Default::default(),
+            lines: Default::default(),
             bare: false,
         }
     }
@@ -273,9 +306,141 @@ impl Surround {
             && place(&self.at)
             && self.points.iter().all(|p| place(&p.at))
             && self.points.windows(2).all(|p| p[0].frame < p[1].frame)
+            && (self.points.is_empty() || self.lines.is_empty())
+            && self.lines.values().all(|l| automation::valid(l, 1.))
+    }
+    /// Whether anything of it moves.
+    pub fn is_ridden(&self) -> bool {
+        !self.points.is_empty() || self.lines.values().any(|l| !l.is_empty())
+    }
+    /// Where a control stands without its points, from zero to one. Left is up, as on
+    /// other pans.
+    pub fn spot(&self, axis: Axis) -> f32 {
+        Self::spot_of(axis, &self.at, [self.center, self.lfe])
+    }
+    fn spot_of(axis: Axis, at: &Position, [center, lfe]: [f32; 2]) -> f32 {
+        match axis {
+            Axis::Front => (1. - at.x) / 2.,
+            Axis::Depth => (1. + at.y) / 2.,
+            Axis::Height => at.z,
+            Axis::Center => center,
+            Axis::Lfe => lfe,
+        }
+    }
+    pub fn set_spot(&mut self, axis: Axis, spot: f32) {
+        let spot = spot.clamp(0., 1.);
+        match axis {
+            Axis::Front => self.at.x = 1. - 2. * spot,
+            Axis::Depth => self.at.y = 2. * spot - 1.,
+            Axis::Height => self.at.z = spot,
+            Axis::Center => self.center = spot,
+            Axis::Lfe => self.lfe = spot,
+        }
+    }
+    /// The points of one control.
+    pub fn line(&self, axis: Axis) -> Points {
+        let level = [Axis::Center, Axis::Lfe].contains(&axis);
+        if self.points.is_empty() || level {
+            return self.lines.get(&axis).cloned().unwrap_or_default();
+        }
+        let point = |p: &SurroundPoint| GainPoint {
+            frame: p.frame,
+            gain: Self::spot_of(axis, &p.at, [0.; 2]),
+            step: false,
+        };
+        self.points.iter().map(point).collect()
+    }
+    /// Gives one control these points. The others keep theirs, from now on for themselves.
+    pub fn set_line(&mut self, axis: Axis, points: Points) {
+        self.part();
+        match points.is_empty() {
+            true => self.lines.remove(&axis),
+            false => self.lines.insert(axis, points),
+        };
+    }
+    fn part(&mut self) {
+        if !self.points.is_empty() {
+            for axis in [Axis::Front, Axis::Depth, Axis::Height] {
+                self.lines.insert(axis, self.line(axis));
+            }
+            self.points = Default::default();
+        }
+    }
+    /// The points of all controls, to change them.
+    pub(super) fn every_line(&mut self) -> impl Iterator<Item = &mut Points> {
+        self.part();
+        self.lines.values_mut()
+    }
+    /// Gives a control a point at this frame, where it stands as told.
+    pub fn keep(&mut self, axis: Axis, frame: u64, spot: f32) {
+        let gain = spot.clamp(0., 1.);
+        let mut all = self.line(axis).to_vec();
+        let n = all.partition_point(|p| p.frame < frame);
+        match all.get_mut(n).filter(|p| p.frame == frame) {
+            Some(p) => p.gain = gain,
+            None => all.insert(
+                n,
+                GainPoint {
+                    frame,
+                    gain,
+                    step: false,
+                },
+            ),
+        }
+        self.set_line(axis, all.into());
+    }
+    /// It stays as it is at this frame. Its points are kept for later.
+    pub(super) fn settle(&mut self, frame: u64) {
+        let own = self.now(frame);
+        (self.at, self.center, self.lfe) = (own.at, own.center, own.lfe);
+    }
+    /// It stays as it was set.
+    pub(super) fn rest(&mut self) {
+        (self.points, self.lines) = Default::default();
+    }
+    /// All of it as it is at this frame, without points.
+    pub fn now(&self, frame: u64) -> Self {
+        let mut own = Self {
+            at: self.at_points(frame),
+            points: Default::default(),
+            lines: Default::default(),
+            ..self.clone()
+        };
+        for (axis, line) in self.lines.iter().filter(|l| !l.1.is_empty()) {
+            own.set_spot(*axis, automation::Curve::new(line, frame).sample());
+        }
+        own
     }
     /// Where it is at this frame.
     pub fn at(&self, frame: u64) -> Position {
+        match self.lines.is_empty() {
+            true => self.at_points(frame),
+            false => self.now(frame).at,
+        }
+    }
+    /// Its way from place to place, in straight lines.
+    pub(super) fn way(&self) -> Vec<SurroundPoint> {
+        if self.lines.is_empty() {
+            return self.points.to_vec();
+        }
+        let place = |frame| SurroundPoint {
+            frame,
+            at: self.at(frame),
+        };
+        self.turns().into_iter().map(place).collect()
+    }
+    /// The frames between which every control goes straight.
+    fn turns(&self) -> BTreeSet<u64> {
+        let mut out = self.points.iter().map(|p| p.frame).collect::<BTreeSet<_>>();
+        for line in self.lines.values() {
+            out.extend(line.iter().map(|p| p.frame));
+            // One that stays until the next one jumps there.
+            let jumps = line.windows(2).filter(|p| p[0].step);
+            out.extend(jumps.map(|p| p[1].frame - 1));
+        }
+        out
+    }
+    fn at_points(&self, frame: u64) -> Position {
         let n = self.points.partition_point(|p| p.frame <= frame);
         let last = n.checked_sub(1).map(|n| self.points[n]);
         match (last, self.points.get(n)) {
@@ -305,14 +470,22 @@ impl Surround {
     fn frames(&self) -> Vec<u64> {
         const PIECES: u64 = 16;
         let mut out = Vec::new();
-        for p in self.points.windows(2) {
-            let long = p[1].frame - p[0].frame;
-            let count = if p[0].at == p[1].at { 1 } else { PIECES };
+        let turns = self.turns().into_iter().collect::<Vec<_>>();
+        let spots = |frame: u64| {
+            let own = self.now(frame);
+            (own.at, own.center, own.lfe)
+        };
+        for p in turns.windows(2) {
+            let long = p[1] - p[0];
+            let count = match spots(p[0]) == spots(p[1]) {
+                true => 1,
+                false => PIECES,
+            };
             // Points can be as far apart as frames can be counted.
             let part = |n| (u128::from(long) * u128::from(n) / u128::from(count)) as u64;
-            out.extend((0..count).map(|n| p[0].frame + part(n)));
+            out.extend((0..count).map(|n| p[0] + part(n)));
         }
-        out.extend(self.points.last().map(|p| p.frame));
+        out.extend(turns.last());
         out.dedup();
         out
     }
@@ -391,8 +564,9 @@ impl Session {
     /// Sends the left input of a strip to the speakers.
     fn feed(&mut self, from: usize, layout: Layout, pairs: &[usize], own: &Surround, side: f32) {
         let frames = own.frames();
-        let gains = |at: Position| {
-            let at = own.side(at, side);
+        let gains = |frame: u64| {
+            let own = own.now(frame);
+            let at = own.side(own.at, side);
             // Both sides are as loud in the LFE as one.
             let lfe = if side == 0. { own.lfe } else { own.lfe * 0.5 };
             let mut all = layout.gains(&at, own.center, lfe);
@@ -401,8 +575,8 @@ impl Session {
             }
             all
         };
-        let still = gains(own.at(0));
-        let moves = frames.iter().map(|f| gains(own.at(*f))).collect::<Vec<_>>();
+        let still = gains(0);
+        let moves = frames.iter().map(|f| gains(*f)).collect::<Vec<_>>();
         for (n, gain) in still.into_iter().enumerate() {
             let line = frames.iter().zip(&moves).map(|(frame, all)| GainPoint {
                 frame: *frame,
