@@ -13,6 +13,8 @@ const GRAY: C = C::from_rgb(120, 120, 120);
 pub(super) struct Delays {
     seen: Option<(u64, brotools_engine::SourceStamp)>,
     pub now: Timing,
+    over: bool,
+    unavailable: bool,
     pub draft: Option<Draft>,
 }
 /// An offset that a hand is on. It goes to its own track once the hand is gone,
@@ -88,11 +90,33 @@ impl Studio {
         }
         let made = self.doc.as_ref().map(|d| d.timing(&self.pool));
         // What cannot play says so elsewhere.
+        self.delays.unavailable = matches!(made, Some(Err(_)));
         self.delays.now = made.and_then(|t| t.ok()).unwrap_or_default();
+        self.delays.over = self.doc.as_ref().is_some_and(|doc| {
+            self.delays
+                .now
+                .tracks
+                .iter()
+                .zip(&doc.tracks)
+                .any(|(waits, t)| {
+                    waits.own > delay_limit(doc.sample_rate) && !t.props.delay.unreported
+                })
+        });
         self.delays.seen = Some(key);
     }
 }
 impl Delays {
+    pub fn indicator(&self, on: bool) -> (C, &'static str) {
+        if !on {
+            (GRAY, "Delay Compensation off")
+        } else if self.unavailable {
+            (ORANGE, "Delay Compensation on · timing unavailable")
+        } else if self.over {
+            (RED, "Delay Compensation on · track delay exceeds limit")
+        } else {
+            (NUMBER, "Delay Compensation on")
+        }
+    }
     fn draft_of(&self, track: Option<&Track>, ms: bool) -> Option<f64> {
         let mark = track?.props.mark.id();
         let own = self.draft.filter(|d| mark.is_some() && d.track == mark);
