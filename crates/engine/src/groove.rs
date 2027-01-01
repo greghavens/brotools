@@ -14,7 +14,7 @@ const PARTS: u128 = 16;
 const MOST: usize = 65_536;
 pub const COMMENT: usize = 255;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hit {
     /// Ticks behind its line, or ahead of it.
@@ -23,7 +23,7 @@ pub struct Hit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<u64>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Groove {
     pub version: u32,
@@ -39,7 +39,7 @@ pub struct Groove {
     pub hits: Vec<Hit>,
 }
 /// Saved controls include slider positions even when switched off.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrooveOptions {
     pub timing: (bool, u16),
@@ -69,6 +69,48 @@ fn toward(from: f64, to: f64, percent: u16) -> f64 {
     from + (to - from) * f64::from(percent) / 100.
 }
 impl Groove {
+    pub(super) fn project_note(
+        &self,
+        note: &mut phrases::Held,
+        ticks: f64,
+        feel: &Feel,
+    ) -> Result<()> {
+        let place = note.start as f64 / ticks;
+        let (to, level, duration) = self.target(feel.first(place));
+        let long = note.stop - note.start;
+        // Audio tells no lengths, so each is half of a line's.
+        let target_length = duration.map_or(f64::from(self.step) / 2., |n| n as f64);
+        let long = match feel.duration {
+            None | Some(0) => long,
+            Some(p) => toward(long as f64, target_length * ticks, p)
+                .round()
+                .max(1.) as u64,
+        };
+        // No note begins ahead of the song.
+        note.start = (feel.moved(place, to).max(0.) * ticks).round() as u64;
+        let stop = note.start.checked_add(long);
+        note.stop = stop.ok_or("a note ends beyond the timeline")?;
+        if let Some(p) = feel.velocity {
+            let new = toward(note.velocity.into(), level.into(), p);
+            note.velocity = new.round().clamp(1., 127.) as u8;
+        }
+
+        Ok(())
+    }
+    pub(super) fn playback_feel(&self) -> Feel {
+        self.options.map_or(
+            Feel {
+                timing: Some(100),
+                ..Default::default()
+            },
+            |o| Feel {
+                timing: o.timing.0.then_some(o.timing.1),
+                duration: o.duration.0.then_some(o.duration.1),
+                velocity: o.velocity.0.then_some(o.velocity.1),
+                pre: o.pre,
+            },
+        )
+    }
     /// Whether a file holds one that makes sense.
     pub fn check(&self) -> Result<()> {
         if self.version != 1 {
@@ -307,25 +349,7 @@ impl Session {
             let ticks = f64::from(ppq) / QUARTER;
             for &n in all {
                 let note = &mut sheet.notes[n];
-                let place = note.start as f64 / ticks;
-                let (to, level, duration) = groove.target(feel.first(place));
-                let long = note.stop - note.start;
-                // Audio tells no lengths, so each is half of a line's.
-                let target_length = duration.map_or(f64::from(groove.step) / 2., |n| n as f64);
-                let long = match feel.duration {
-                    None | Some(0) => long,
-                    Some(p) => toward(long as f64, target_length * ticks, p)
-                        .round()
-                        .max(1.) as u64,
-                };
-                // No note begins ahead of the song.
-                note.start = (feel.moved(place, to).max(0.) * ticks).round() as u64;
-                let stop = note.start.checked_add(long);
-                note.stop = stop.ok_or("a note ends beyond the timeline")?;
-                if let Some(p) = feel.velocity {
-                    let new = toward(note.velocity.into(), level.into(), p);
-                    note.velocity = new.round().clamp(1., 127.) as u8;
-                }
+                groove.project_note(note, ticks, feel)?;
             }
             let free = all.iter().copied().collect::<BTreeSet<_>>();
             quantize::settle(&score, sheet, all, (&old, &before), free, BTreeSet::new())?;
