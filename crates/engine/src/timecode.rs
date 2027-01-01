@@ -100,6 +100,20 @@ impl Rate {
         u64::try_from((u128::from(frame) * down).div_ceil(up)).unwrap_or(u64::MAX)
     }
 
+    /// Convert a frame and its hundredths only when the boundary is on a sample.
+    pub fn exact_sample(self, frame: u64, hundredths: u8, hz: u32) -> Option<u64> {
+        if hz == 0 || hundredths >= 100 {
+            return None;
+        }
+        let (up, down) = self.ratio(hz);
+        let numerator = (u128::from(frame) * 100 + u128::from(hundredths)) * down;
+        let denominator = up * 100;
+        if !numerator.is_multiple_of(denominator) {
+            return None;
+        }
+        u64::try_from(numerator / denominator).ok()
+    }
+
     /// Hours, minutes, seconds and frames. It starts over at midnight.
     pub fn label(self, frame: u64) -> [u32; 4] {
         let frame = frame % self.day();
