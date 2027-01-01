@@ -9,6 +9,7 @@ use skin::*;
 pub(super) enum Dialog {
     /// An action that needs leave to change locked clips.
     Locked(Box<edits::Waiting>),
+    Space(u64),
     Repeat(u32),
     Shift(Shift),
     Loop(Loop),
@@ -38,6 +39,7 @@ impl Dialog {
     fn title(&self) -> &'static str {
         match self {
             Self::Locked(_) => "Bro Tools",
+            Self::Space(_) => "Space Clips",
             Self::Repeat(_) => "Repeat",
             Self::Shift(_) => "Shift",
             Self::Loop(l) if l.settings => "Loop Crossfade",
@@ -240,6 +242,9 @@ impl Studio {
             false => self.open_edit(Dialog::Repeat(1)),
         }
     }
+    pub(super) fn ask_space(&mut self) {
+        self.open_edit(Dialog::Space(0));
+    }
     pub(super) fn ask_shift(&mut self) {
         let from = self.area().map_or(0, |a| a.range.start);
         self.open_edit(Dialog::Shift(Shift {
@@ -356,6 +361,21 @@ impl Studio {
                     label(ui, place, Align2::LEFT_CENTER, "Allow this edit anyway?");
                     done |= press(ui, at(ui, 63., 152., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 63., 237., 17., 78.), "Allow", true);
+                }),
+                Dialog::Space(gap) => sized(ui, 87., 210., |ui| {
+                    label(
+                        ui,
+                        at(ui, 17., 12., 18., 95.),
+                        Align2::LEFT_CENTER,
+                        "Gap (samples)",
+                    );
+                    let edit = ui.put(
+                        at(ui, 18., 107., 17., 90.),
+                        egui::DragValue::new(gap).range(0..=u32::MAX as u64),
+                    );
+                    first(ui, &edit);
+                    done |= press(ui, at(ui, 58., 25., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 58., 109., 17., 78.), "OK", true);
                 }),
                 Dialog::Repeat(times) => sized(ui, 87., 188., |ui| {
                     let place = at(ui, 17., 16., 18., 100.);
@@ -544,6 +564,7 @@ impl Studio {
             Dialog::Beat(ask) => return self.identify(ask),
             Dialog::Number(from, to) => Command::Renumber(from, to),
             Dialog::Trigger { at, place } => return self.set_trigger(at, place),
+            Dialog::Space(gap) => Command::Space(gap),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
             Dialog::Transients(ms) => return self.separate_at_transients(ms),
