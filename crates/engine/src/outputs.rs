@@ -50,22 +50,40 @@ impl Session {
     /// The same tracks, and behind them a strip for each output that is reached, or that
     /// soloed tracks can play into.
     pub(super) fn with_outputs<'a>(doc: Cow<'a, Self>) -> Cow<'a, Self> {
-        let there = doc.tracks.iter().any(|t| t.routing.exit.is_some());
+        let routing = || doc.tracks.iter().map(|t| &t.routing);
+        let there = routing().any(|r| r.exit.is_some() || r.led_by.is_some());
+        let buses = routing().enumerate();
+        let buses = buses.filter_map(|(i, r)| Some((i, r.wide?)));
+        let buses = buses.collect::<Vec<_>>();
         let mut reached = doc.reached();
         reached.extend(doc.grouping.listen.output(&doc.outputs));
-        if there || reached.is_empty() {
+        if there || reached.is_empty() && buses.is_empty() {
             return doc;
         }
         let mut doc = doc.into_owned();
         let count = doc.tracks.len();
+        let (mut wide, mut ways) = (BTreeMap::new(), Vec::new());
+        for &(i, layout) in &buses {
+            let (pairs, leave) = doc.widen_bus(i, layout);
+            ways.extend(leave);
+            wide.insert(doc.tracks[i].name.clone(), (layout, pairs));
+        }
+        for (i, layout) in buses {
+            let name = doc.tracks[i].name.clone();
+            doc.gather(&name, layout, &wide[&name].1, count);
+        }
         for i in reached {
             if let Some(layout) = doc.outputs[i].wide {
-                doc.widen_output(i, layout, count);
+                let pairs = doc.widen_output(i, layout, count);
+                wide.insert(doc.outputs[i].name.clone(), (layout, pairs));
                 continue;
             }
             let mut strip = Track::auxiliary(doc.outputs[i].name.clone());
             strip.routing.exit = Some(i);
             doc.tracks.push(strip);
+        }
+        for way in ways {
+            doc.connect(way, &wide);
         }
         Cow::Owned(doc)
     }
