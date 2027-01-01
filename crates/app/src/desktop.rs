@@ -4730,6 +4730,16 @@ impl Studio {
                 Err(e) => self.status = format!("Error · {e}"),
             }
         }
+        if let Some(when) = self.riding.join_marker() {
+            let at = x(when).round() + 0.5;
+            if (left..=r.right()).contains(&at) {
+                floor.vline(
+                    at,
+                    r.bottom()..=bottom,
+                    Stroke::new(1., C::from_rgb(254, 60, 60)),
+                );
+            }
+        }
         if let Some(at) = pointer {
             self.move_scrub(at.x, 1. / scale, now);
         }
