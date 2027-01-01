@@ -16,6 +16,7 @@ mod hui;
 mod identity;
 mod inputs;
 pub mod keys;
+pub mod ltc;
 mod mcu;
 mod midi;
 mod model;
