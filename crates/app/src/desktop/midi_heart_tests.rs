@@ -88,10 +88,20 @@ fn notes_reach_a_port_in_time_and_none_hangs() -> Result<()> {
                 later: 480,
             }],
             hears: vec![(Listen::default(), 1)],
-            echo: Some("Module".into()),
+            echo: vec!["Module".into()],
             hz: 48_000,
         })
     };
+    {
+        let (port, mut heart) = (Port::default(), Heart::new("Module"));
+        let mut lane = view(&doc, true)?;
+        lane.lanes[0].later = -48;
+        heart.take(lane)?;
+        let place = Some((line(1, 0, None), 48.));
+        heart.open(port.sink(), place.clone())?;
+        heart.turn(place)?;
+        assert!(port.got().contains(&vec![0x95, 60, 100]));
+    }
     let (port, mut heart) = (Port::default(), Heart::new("Module"));
     heart.take(view(&doc, true)?)?;
     heart.open(port.sink(), None)?;
