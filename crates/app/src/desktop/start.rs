@@ -524,6 +524,7 @@ mod tests {
         assert_eq!(lines(&mut w), 0);
         let mut w = tools::tests::Window::new()?;
         let double = |w: &mut tools::tests::Window, pos, held| {
+            w.time += 0.4;
             w.frame(vec![Event::PointerMoved(pos)]);
             for pressed in [true, false, true, false] {
                 w.time -= 0.36;
