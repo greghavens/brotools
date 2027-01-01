@@ -88,6 +88,18 @@ fn cut_and_paste_take_automation_along_or_leave_it() -> Result<()> {
     Ok(())
 }
 #[test]
+fn spacing_clips_follows_the_automation_preference() -> Result<()> {
+    for follow in [true, false] {
+        let mut w = window(follow)?;
+        select(&mut w, 12000..24000);
+        w.studio.run(Action::ClearRange)?;
+        select(&mut w, 0..48000);
+        w.studio.command(Command::Space(1000))?;
+        assert_eq!(heard(&w, &[14000]), [if follow { 25000 } else { 14000 }]);
+    }
+    Ok(())
+}
+#[test]
 fn moves_repeats_and_silence_take_automation_along() -> Result<()> {
     for follow in [true, false] {
         let pick = |on: [u64; 2], off: [u64; 2]| if follow { on } else { off };
