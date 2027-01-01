@@ -31,8 +31,19 @@ pub struct Groove {
     /// Ticks from line to line.
     pub step: u32,
     pub comment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<GrooveOptions>,
     /// One for each line, from the first downbeat on.
     pub hits: Vec<Hit>,
+}
+/// Saved controls include slider positions even when switched off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrooveOptions {
+    pub timing: (bool, u16),
+    pub duration: (bool, u16),
+    pub velocity: (bool, u16),
+    pub pre: bool,
 }
 /// How much a template does, up to 200 percent of the way to it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,6 +71,11 @@ impl Groove {
     pub fn check(&self) -> Result<()> {
         if self.version != 1 {
             return Err("it needs another version of Bro Tools".into());
+        }
+        if let Some(o) = self.options
+            && [o.timing, o.duration, o.velocity].iter().any(|v| v.1 > 200)
+        {
+            return Err("groove options exceed 200 percent".into());
         }
         let meter = song::Meter {
             beats: self.beats,
@@ -162,6 +178,7 @@ impl Groove {
         });
         let new = Self {
             version: 1,
+            options: None,
             bars: (long / bar) as u32,
             beats: meter.beats,
             unit: meter.unit,
