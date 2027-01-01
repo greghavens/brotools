@@ -446,7 +446,7 @@ impl Studio {
         p.item(ui, any, "Duplicate", "Ctrl+D", Action::Duplicate);
         p.item(ui, any, "Repeat…", "Alt+R", Do::Ask(Self::ask_repeat));
         p.item(ui, any, "Shift…", "", Do::Ask(Self::ask_shift));
-        later(ui, &["Space Clips…"]);
+        p.item(ui, any, "Space Clips…", "", Do::Ask(Self::ask_space));
         p.item(ui, ranged, "Insert Silence", "", Command::Silence);
         ui.menu_button("Snap To", |ui| {
             p.item(ui, any, "Next", "", Command::Snap(Snap::Next));
