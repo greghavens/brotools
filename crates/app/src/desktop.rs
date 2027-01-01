@@ -973,6 +973,13 @@ impl Studio {
                 self.editing.steady = Default::default();
                 return Err(e);
             }
+            if !std::mem::take(&mut self.warps.searched)
+                && !old.says_tempo(&doc)
+                && !doc.stretch_ready(&path, &pool)
+            {
+                self.editing.steady = Default::default();
+                return Err(self.lay_later(doc, pool)?.into());
+            }
             doc.settle_in(Some(old), &path, &mut pool)?;
             doc.keep_listed(old);
             self.warps.follow(old, &doc, &mut self.editing.carry);
