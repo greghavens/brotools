@@ -731,30 +731,24 @@ impl Studio {
         let Some(source) = doc.tracks.get(i) else {
             return;
         };
-        let mut rows = doc.edit_tracks(&[i].into());
-        rows.retain(|&j| {
-            let track = &doc.tracks[j];
-            if track.kind() == brotools_engine::Kind::Folder {
-                return false;
-            }
-            view.is_none_or(|what| {
-                if let What::Plugin(slot, _) = what {
-                    let slot = usize::from(slot);
-                    let Some((a, b)) = source.inserts.get(slot).zip(track.inserts.get(slot)) else {
-                        return false;
-                    };
-                    let kind = |p: &brotools_engine::plugins::Insert| {
-                        p.foreign.as_ref().map(|f| (f.format.clone(), f.id.clone()))
-                    };
-                    if a.plugin != b.plugin || kind(a) != kind(b) {
-                        return false;
-                    }
+        let rows = doc.edit_tracks(&[i].into());
+        let peers = rows
+            .into_iter()
+            .filter_map(|j| {
+                let track = &doc.tracks[j];
+                if track.kind() == brotools_engine::Kind::Folder {
+                    return None;
                 }
-                What::lanes(track).contains(&what)
+                let next = match view {
+                    Some(what) if j != i => Some(what.on(source, track)?),
+                    _ => view,
+                };
+                next.is_none_or(|what| What::lanes(track).contains(&what))
+                    .then_some((j, next))
             })
-        });
-        for row in rows {
-            self.do_lanes(row, Do::View(view));
+            .collect::<Vec<_>>();
+        for (row, what) in peers {
+            self.do_lanes(row, Do::View(what));
         }
     }
     pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
