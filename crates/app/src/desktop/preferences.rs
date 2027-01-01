@@ -85,6 +85,8 @@ pub(super) struct Draft {
     pub delay_ms: bool,
     pub zoom: Choices,
     pub usual: Usual,
+    /// Of the session that is open.
+    pub coding: Option<brotools_engine::Coding>,
 }
 #[derive(Default)]
 pub(super) struct Preferences {
@@ -249,6 +251,7 @@ impl Studio {
             delay_ms: self.preferences.delay_ms,
             zoom: self.zooming.toggle.choices,
             usual: self.preferences.usual,
+            coding: self.doc.as_ref().map(|d| d.grouping.coding),
         };
         self.preferences.open = Some((now, now));
     }
@@ -309,6 +312,10 @@ impl Studio {
             }
         }
         brotools_engine::hold_recordings(self.preferences.usual.cache << 20);
+        self.follow_usual();
+        if let Some(coding) = now.coding.filter(|_| now.coding != was.coding) {
+            self.action(edits::Command::Coding(coding).into());
+        }
         if now.zoom != was.zoom {
             self.zooming.toggle.choices = now.zoom;
             let mut new = now.zoom.written();
@@ -317,6 +324,14 @@ impl Studio {
             }
             self.keep_preference("editing", "zoom_toggle", new);
         }
+    }
+    /// Tells those who work by these preferences.
+    pub(super) fn follow_usual(&mut self) {
+        let usual = self.preferences.usual;
+        brotools_engine::call_middle_c(usual.middle_c);
+        self.pool.midi_offset = usual.midi_offset.into();
+        self.riding.usual = usual;
+        self.meters.hold = usual.peaks;
     }
     /// The Preferences window. Returns a key meant for the session.
     pub(super) fn preferences_window(&mut self, ctx: &egui::Context) -> Option<Action> {
@@ -372,21 +387,21 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
     }
     draft.usual.page(ui, all, *page);
     match page {
-        Page::Display => {}
+        Page::Display => usual::coding(ui, all, &mut draft.coding),
         Page::Operation => {
             let head = at(40., 14., 16., 200.).left_center();
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Transport");
-            let place = at(64., 14., 20., 530.);
+            let place = at(62., 14., 20., 530.);
             let name = "Timeline Insertion/Play Start Marker Follows Playback";
             check(ui, place, &mut draft.follows, name);
             keypad::page(ui, all, &mut draft.keypad);
-            let place = at(152., 14., 20., 400.);
+            let place = at(82., 14., 20., 400.);
             check(ui, place, &mut draft.marker, dynamic::FOLLOWS);
             let name = "Disable \"Input\" When Disarming Track (In \"Stop\")";
-            check(ui, at(230., 14., 20., 400.), &mut draft.disarms, name);
+            check(ui, at(188., 14., 20., 400.), &mut draft.disarms, name);
             let name = "Mute Record-Armed Tracks While Stopped";
-            check(ui, at(252., 14., 20., 400.), &mut draft.mutes, name);
-            let place = at(286., 14., 20., 400.);
+            check(ui, at(208., 14., 20., 400.), &mut draft.mutes, name);
+            let place = at(382., 14., 20., 340.);
             check(ui, place, &mut draft.scripts, scripts::NAME);
         }
         Page::Editing => {
@@ -397,7 +412,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             check(ui, at(252., 152., 20., 380.), &mut draft.points, name);
         }
         Page::Mixing => {
-            let head = at(40., 14., 16., 300.).left_center();
+            let head = at(120., 14., 16., 262.).left_center();
             let name = "Coalesce Trim Automation";
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, name);
             let all = [
@@ -406,17 +421,17 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
                 ("Manually", false),
             ];
             for (n, (name, on)) in all.into_iter().enumerate() {
-                let place = at(64. + 22. * n as f32, 14., 20., 300.);
+                let place = at(142. + 22. * n as f32, 14., 20., 262.);
                 ui.add_enabled_ui(on, |ui| ui.put(place, egui::RadioButton::new(on, name)));
             }
-            let head = at(150., 14., 16., 300.).left_center();
+            let head = at(220., 14., 16., 262.).left_center();
             let name = "Delay Compensation Time Mode";
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, name);
             for (n, (name, ms)) in [("Milliseconds", true), ("Samples", false)]
                 .into_iter()
                 .enumerate()
             {
-                let place = at(174. + 22. * n as f32, 14., 20., 300.);
+                let place = at(242. + 22. * n as f32, 14., 20., 262.);
                 let on = egui::RadioButton::new(draft.delay_ms == ms, name);
                 if ui.put(place, on).clicked() {
                     draft.delay_ms = ms;

@@ -184,6 +184,7 @@ fn preferences_take_effect_with_ok_only() {
         delay_ms: false,
         zoom: Choices::default(),
         usual: Default::default(),
+        coding: None,
     };
     let mut page = preferences::Page::Editing;
     let mut answers = Vec::new();
