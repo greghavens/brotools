@@ -129,6 +129,29 @@ fn selected_clips_export_without_touching_existing_files() -> Result<()> {
     Ok(())
 }
 #[test]
+fn listed_ratings_round_trip_and_undo() -> Result<()> {
+    let mut w = listed()?;
+    let before = doc(&w).clone();
+    let rows = [before.loose[0].row()].into();
+    w.studio.sync_list();
+    w.studio.clip_list.chosen = rows;
+    w.studio.clip_list_do(Do::Rate(Some(5)));
+    let mut saved: Session = serde_json::from_slice(&serde_json::to_vec(doc(&w))?)?;
+    assert_eq!(saved.loose[0].props.rating, Some(5), "{}", w.studio.status);
+    let rows = [saved.loose[0].row()].into();
+    assert!(saved.rate_listed(&rows, Some(6)).is_err());
+    saved.rate_listed(&rows, None)?;
+    assert_eq!(saved.loose[0].props.rating, None);
+    saved.loose[1].props.lock.edit = true;
+    let all = saved.clip_list().into_keys().collect();
+    let locked = saved.clone();
+    assert!(saved.rate_listed(&all, Some(3)).is_err());
+    assert_eq!(saved, locked);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
 fn listed_time_stamps_follow_source_trims_and_spot_without_changing_media() -> Result<()> {
     let mut w = listed()?;
     let before = doc(&w).clone();
