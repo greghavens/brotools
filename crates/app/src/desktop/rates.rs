@@ -2,7 +2,7 @@
 //! MP3: what Import Audio offers for them, and the work of converting, which the window only watches. The files themselves stay as
 //! they are. What the session gets is a copy in its Audio Files folder.
 use super::*;
-use brotools_engine::{Converted, Packing, Quality, Watch, convert_file, discard, inspect_wav};
+use brotools_engine::{Converted, Packing, Quality, Watch, convert_file, discard, glance, told};
 
 type Made = std::result::Result<Vec<Option<Converted>>, String>;
 /// Files that were chosen with Import Audio, some of them at another rate.
@@ -36,7 +36,7 @@ impl Rates {
 /// What an empty list of files would give as well as one that cannot be read is told by the
 /// import itself.
 fn rate_of(file: &Path) -> Option<u32> {
-    inspect_wav(file).ok().map(|f| f.0.sample_rate)
+    glance(file).ok().map(|f| f.0)
 }
 /// One that is packed becomes another file at any rate.
 pub(super) fn is_packed(file: &Path) -> bool {
@@ -130,10 +130,17 @@ impl Studio {
             });
             done.map_err(|e| drop_made(&made, e))
         });
-        if let Err(e) = &done {
-            self.status = format!("Error · {e}");
+        match &done {
+            Ok(()) => self.tell_damage(own.files.iter()),
+            Err(e) => self.status = format!("Error · {e}"),
         }
         self.end_script_import(done);
+    }
+    /// Names the files that came in with silence where they are damaged.
+    pub(super) fn tell_damage<'a>(&mut self, files: impl Iterator<Item = &'a PathBuf>) {
+        for what in files.filter_map(|f| told(f)) {
+            self.status = format!("{} · {what}", self.status);
+        }
     }
     /// Either of the two windows.
     pub(super) fn rates_window(&mut self, ctx: &egui::Context) {

@@ -305,6 +305,9 @@ impl<W: Write + Seek> FlacTake<W> {
     }
     fn block(&mut self) -> Result<()> {
         let long = self.held.len() / self.channels;
+        if !self.held.len().is_multiple_of(self.channels) {
+            return Err("the last frame is not complete".into());
+        }
         if long == 0 {
             return Ok(());
         }

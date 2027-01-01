@@ -52,7 +52,7 @@ impl Session {
             let fetched = step.and_then(|()| {
                 let full = editor::whole(&parent(from).join(media));
                 let identity = known.get(media).cloned().flatten();
-                let form = wav::open(&full).map(|r| r.spec().sample_rate).ok();
+                let form = packed::glance(&full).ok().map(|f| f.0);
                 // What is packed becomes a file that plays as it is, at any rate.
                 let packed = matches!(Packing::of(&full), Ok(Some(_)));
                 let other = form.filter(|hz| packed || *hz != self.sample_rate);
@@ -128,6 +128,7 @@ fn check(path: &Path, identity: Option<&str>, rate: u32, watch: &Watch) -> Resul
     if !path.try_exists()? {
         return Err("missing".into());
     }
+    packed::learn(path, &|| watch.go_on().is_err()).map_err(|e| format!("cannot be read ({e})"))?;
     let form = wav::open(path)
         .map_err(|e| format!("cannot be read ({e})"))?
         .spec();

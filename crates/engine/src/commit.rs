@@ -345,7 +345,11 @@ impl Session {
                 1 => base.to_owned(),
                 _ => format!("{base}_{}_{}", render::safe(&track.name), n + 1),
             };
-            let paths = render::claim(&options.folder, &name, reserved)?;
+            let paths = render::claim(
+                &options.folder,
+                &name,
+                (reserved, render::ending(options.flac)),
+            )?;
             let job = Job {
                 volume: options.volume,
                 // A mute button does not empty the file, but moves belong to the mix.
@@ -363,11 +367,8 @@ impl Session {
         if jobs.is_empty() {
             return Err("select a track first".into());
         }
-        if options.flac {
-            if options.depth == Depth::Float {
-                return Err("FLAC takes mono and stereo in 16 or 24 bits".into());
-            }
-            packed::free(jobs.iter().flat_map(|j| &j.1))?;
+        if options.flac && options.depth == Depth::Float {
+            return Err("FLAC takes mono and stereo in 16 or 24 bits".into());
         }
         std::fs::create_dir_all(&options.folder)?;
         // Nothing shows in the folder before all of it is there.

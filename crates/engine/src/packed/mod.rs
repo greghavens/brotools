@@ -5,6 +5,7 @@ use super::*;
 use std::{
     io::{Cursor, Read, Seek, SeekFrom},
     path::PathBuf,
+    sync::Mutex,
 };
 
 mod flac;
@@ -96,37 +97,143 @@ impl Read for Wave {
 }
 /// The most frames of a file that does not say how many it has.
 const UNTOLD: u64 = 1 << 29;
+/// What a file has to be gone through for.
+#[derive(Clone, Copy)]
+enum Facts {
+    /// Its frames.
+    Flac(u64),
+    Mp3(mp3::Layout),
+}
+/// How a file was as it was gone through.
+type Stamp = (u64, std::time::SystemTime);
+/// Of files that were gone through before, so that nobody does it twice.
+static KNOWN: Mutex<BTreeMap<PathBuf, (Stamp, Facts)>> = Mutex::new(BTreeMap::new());
+const MOST_KNOWN: usize = 1 << 16;
+fn known() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, (Stamp, Facts)>> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+impl Facts {
+    fn stamp(path: &Path) -> Result<Stamp> {
+        let meta = path.metadata()?;
+        Ok((meta.len(), meta.modified()?))
+    }
+    fn kept(path: &Path) -> Option<Self> {
+        let now = Self::stamp(path).ok()?;
+        known().get(path).filter(|k| k.0 == now).map(|k| k.1)
+    }
+    fn of(
+        mut file: impl Read + Seek,
+        kind: Packing,
+        path: Option<&Path>,
+        go_on: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        file.rewind()?;
+        if kind == Packing::Flac {
+            let count = flac::Flac::new(&mut file)?;
+            if let Some(frames) = count.form().frames {
+                return Ok(Self::Flac(frames));
+            }
+        }
+        if let Some(own) = path.and_then(Self::kept) {
+            return Ok(own);
+        }
+        let stamp = path.map(Self::stamp).transpose()?;
+        file.rewind()?;
+        let own = match kind {
+            Packing::Mp3 => Self::Mp3(mp3::Layout::of(file, go_on)?),
+            Packing::Flac => {
+                let mut count = flac::Flac::new(file)?;
+                let channels = u64::from(count.form().channels);
+                let (mut all, mut held) = (0, vec![]);
+                while count.next(&mut held)? {
+                    go_on()?;
+                    all += held.len() as u64 / channels;
+                    held.clear();
+                    if all > UNTOLD {
+                        return Err("the file is too long".into());
+                    }
+                }
+                Self::Flac(all)
+            }
+        };
+        if let (Some(path), Some(stamp)) = (path, stamp) {
+            let mut all = known();
+            if all.len() >= MOST_KNOWN {
+                all.clear();
+            }
+            all.insert(path.into(), (stamp, own));
+        }
+        Ok(own)
+    }
+}
+/// Goes through a packed file, if nobody has yet and if that takes time. Whoever opens it
+/// later has to wait no more. `stop` ends it.
+pub fn learn(path: &Path, stop: &dyn Fn() -> bool) -> Result<()> {
+    let mut file = File::open(path)?;
+    let Some(kind) = Packing::within(&mut file)? else {
+        return Ok(());
+    };
+    let go_on = || {
+        if stop() {
+            Err("cancelled".into())
+        } else {
+            Ok(())
+        }
+    };
+    Facts::of(file, kind, Some(path), &go_on).map(|_| ())
+}
+/// Whether it can be opened at once.
+pub fn is_learned(path: &Path) -> bool {
+    let quick = || -> Result<bool> {
+        Ok(match Packing::of(path)? {
+            None => true,
+            Some(_) if Facts::kept(path).is_some() => true,
+            Some(Packing::Flac) => flac::Flac::new(File::open(path)?)?.form().frames.is_some(),
+            Some(Packing::Mp3) => false,
+        })
+    };
+    quick().unwrap_or(false)
+}
+/// The rate and the channels of an audio file, by its beginning alone.
+pub fn glance(path: &Path) -> Result<(u32, u16)> {
+    Ok(match Packing::of(path)? {
+        None => {
+            let spec = wav::open(path)?.spec();
+            (spec.sample_rate, spec.channels)
+        }
+        Some(Packing::Flac) => {
+            let own = flac::Flac::new(File::open(path)?)?;
+            (own.form().rate, own.form().channels)
+        }
+        Some(Packing::Mp3) => mp3::glance(File::open(path)?)?,
+    })
+}
+/// What is to be said of a file that was gone through, if some of it is silent.
+pub fn told(path: &Path) -> Option<String> {
+    let Some(Facts::Mp3(own)) = Facts::kept(path) else {
+        return None;
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let what = format!("{name} is damaged, and silent in {} places", own.damaged);
+    (own.damaged > 0).then_some(what)
+}
 /// None for a file that is not packed.
-pub(super) fn stream(mut file: impl Read + Seek + 'static) -> Result<Option<Box<dyn Read>>> {
+pub(super) fn stream(
+    mut file: impl Read + Seek + 'static,
+    path: Option<&Path>,
+) -> Result<Option<Box<dyn Read>>> {
     let Some(kind) = Packing::within(&mut file)? else {
         return Ok(None);
     };
+    let facts = Facts::of(&mut file, kind, path, &|| Ok(()))?;
     file.rewind()?;
-    let own: Box<dyn Unpacks> = match kind {
-        Packing::Flac => {
-            let mut count = flac::Flac::new(&mut file)?;
-            let form = count.form().clone();
-            let frames = match form.frames {
-                Some(frames) => frames,
-                // It has to be gone through to know.
-                None => {
-                    let (mut all, mut held) = (0, vec![]);
-                    while count.next(&mut held)? {
-                        all += held.len() as u64 / u64::from(form.channels);
-                        held.clear();
-                        if all > UNTOLD {
-                            return Err("the file is too long".into());
-                        }
-                    }
-                    all
-                }
-            };
-            file.rewind()?;
+    let own: Box<dyn Unpacks> = match facts {
+        Facts::Flac(frames) => {
             let mut own = flac::Flac::new(file)?;
             own.counted(frames);
             Box::new(own)
         }
-        Packing::Mp3 => Box::new(mp3::Mp3::new(file)?),
+        Facts::Mp3(own) => Box::new(mp3::Mp3::new(file, own)?),
     };
     let form = own.form().clone();
     let size = match form.bits {
@@ -188,7 +295,6 @@ pub(super) fn pack(
     let pack = |(from, path, halved): (tempfile::TempPath, PathBuf, bool)| {
         let mut wav = wav::open(&from)?;
         let (spec, file) = (wav.spec(), tempfile::NamedTempFile::new_in(folder)?);
-        let path = named(&path);
         let title = path
             .file_stem()
             .unwrap_or_default()
@@ -209,20 +315,4 @@ pub(super) fn pack(
         Ok((file.into_temp_path(), path, halved))
     };
     ready.into_iter().map(pack).collect()
-}
-/// How the file is called that a WAV of this name becomes.
-fn named(wav: &Path) -> PathBuf {
-    let name = wav.file_name().unwrap_or_default().to_string_lossy();
-    wav.with_file_name(format!(
-        "{}.flac",
-        name.strip_suffix(".wav").unwrap_or(&name)
-    ))
-}
-/// Refuses names that are taken, ahead of all the work.
-pub(super) fn free<'a>(wavs: impl IntoIterator<Item = &'a PathBuf>) -> Result<()> {
-    let mut all = wavs.into_iter().map(|w| named(w));
-    match all.find(|p| p.symlink_metadata().is_ok()) {
-        Some(path) => Err(format!("{} already exists", path.display()).into()),
-        None => Ok(()),
-    }
 }

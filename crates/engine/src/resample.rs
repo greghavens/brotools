@@ -240,6 +240,7 @@ pub fn convert_file(
         Ok((now.len(), now.modified()?))
     };
     let before = seen(from)?;
+    packed::learn(from, &|| watch.go_on().is_err())?;
     let spec = wav::open(from)?.spec();
     let container = match wav::holds_aiff(from)? {
         true => Container::Aiff,

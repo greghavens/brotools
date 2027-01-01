@@ -90,11 +90,24 @@ fn packed_files_become_the_audio_they_hold() -> Result<()> {
         )?;
         assert_eq!(Packing::of(&made.file)?, None);
         assert_eq!(inspect_wav(&made.file)?.1, 9_188);
-        let mut bytes = std::fs::read(&path)?;
-        let middle = bytes.len() / 2;
-        bytes[middle] ^= 4;
-        std::fs::write(&path, bytes)?;
-        assert!(heard(&path).is_err());
+        let bytes = std::fs::read(&path)?;
+        let mut broken = vec![bytes.clone(), bytes.clone(), bytes.clone()];
+        broken[0][bytes.len() / 2] ^= 4;
+        // Another checksum of the audio, and no length or checksum where a block is gone.
+        broken[1][26] ^= 1;
+        broken[2][21] &= 0xf0;
+        broken[2][22..42].fill(0);
+        let blocks = bytes.windows(3).enumerate();
+        let blocks = blocks.filter(|b| b.1 == [0xff, 0xf8, 0x70]).map(|b| b.0);
+        let blocks = blocks.collect::<Vec<_>>();
+        let open = broken[2].clone();
+        broken[2].drain(blocks[1]..blocks[2]);
+        for bytes in broken {
+            std::fs::write(&path, bytes)?;
+            assert!(heard(&path).is_err());
+        }
+        std::fs::write(&path, open)?;
+        assert!(heard(&path)? == all);
     }
     // One line of an MP3 is a tone, at the place of the line.
     let path = dir.path().join("line.mp3");
@@ -108,5 +121,18 @@ fn packed_files_become_the_audio_they_hold() -> Result<()> {
     let turns = steady.windows(2).filter(|w| w[0] * w[1] < 0.).count();
     // 20.5 of 576 parts of 22,050 Hz, with two turns for each wave.
     assert!((80..=84).contains(&turns), "{turns}");
+    // A first frame that tells of the others, by a program that is known or not, and a last
+    // one that is cut off.
+    for (maker, long) in [(b"LAME", 4 * 1_152 - 576 - 1_000), (b"Odd ", 4 * 1_152)] {
+        let mut first = frame(20);
+        first[21..].fill(0);
+        first[21..25].copy_from_slice(b"Info");
+        first[29..33].copy_from_slice(maker);
+        first[50..53].copy_from_slice(&[0x24, 0x03, 0xe8]);
+        let cut = frame(20)[..300].to_vec();
+        let all = [first, frame(20), frame(20), frame(20), frame(20), cut];
+        std::fs::write(&path, all.concat())?;
+        assert_eq!(heard(&path)?.len(), long);
+    }
     Ok(())
 }

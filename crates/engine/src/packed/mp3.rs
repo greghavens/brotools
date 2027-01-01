@@ -1,6 +1,7 @@
 //! Reading MP3: Layer III after ISO/IEC 11172-3 and, for lower rates, 13818-3. What cannot be
 //! read of a damaged file is silent for as long as it lasts.
 use super::{
+    flac::sixteen,
     mp3_tables::{LONG, PAIRS, QUADS_A, QUADS_B, SHORT, WINDOW},
     *,
 };
@@ -88,6 +89,15 @@ impl Head {
             _ => 9,
         }
     }
+    /// Whether the checksum of a frame is right, if it has one.
+    fn is_sound(&self, bytes: &[u8]) -> bool {
+        let Some(own) = bytes.get(..6 + self.side()).filter(|_| self.guarded) else {
+            return !self.guarded;
+        };
+        let all = own[2..4].iter().chain(&own[6..]);
+        let sum = all.fold(0xffff, |sum, b| sixteen(sum, *b));
+        sum.to_be_bytes() == own[4..6]
+    }
     /// Where that begins.
     fn start(&self) -> usize {
         if self.guarded { 6 } else { 4 }
@@ -98,6 +108,8 @@ struct Frames<R> {
     file: R,
     held: Vec<u8>,
     at: usize,
+    /// Where `held` begins in the file.
+    from: u64,
     over: bool,
     first: Option<Head>,
     /// Bytes of a frame without padding where the bit rate has no name.
@@ -110,10 +122,12 @@ struct Frames<R> {
 impl<R: Read + Seek> Frames<R> {
     fn new(mut file: R) -> Result<Self> {
         skip_tag(&mut file)?;
+        let from = file.stream_position()?;
         Ok(Self {
             file,
             held: vec![],
             at: 0,
+            from,
             over: false,
             first: None,
             free: None,
@@ -125,6 +139,7 @@ impl<R: Read + Seek> Frames<R> {
     fn fill(&mut self, count: usize) -> Result<&[u8]> {
         if self.held.len() - self.at < count && !self.over {
             self.held.drain(..self.at);
+            self.from += self.at as u64;
             self.at = 0;
             let more = (&mut self.file).take(1 << 16);
             let before = self.held.len();
@@ -136,7 +151,7 @@ impl<R: Read + Seek> Frames<R> {
     /// How long the frame is that would begin here, if the next one shows that it does.
     fn here(&mut self) -> Result<Option<(Head, usize)>> {
         let (first, free, sure) = (self.first, self.free, self.sure);
-        let rest = self.fill(2 * MOST + 8)?;
+        let rest = self.fill(5 * MOST)?;
         let Some(head) = Head::read(rest) else {
             return Ok(None);
         };
@@ -156,7 +171,18 @@ impl<R: Read + Seek> Frames<R> {
             let good = bytes >= least && (sure || alone || goes(bytes));
             return Ok(good.then_some((head, bytes)));
         }
-        let found = (least..MOST).find(|&n| goes(n));
+        // What looks like a header can be audio. All that follow have to be as far apart.
+        let apart = |n: usize| {
+            let (free, mut at) = (n - usize::from(head.padded), n);
+            goes(n)
+                && (0..3).all(|_| {
+                    let rest = rest.get(at..).unwrap_or_default();
+                    let next = Head::read(rest).filter(|h| h.goes_with(&head));
+                    at += next.map_or(0, |h| free + usize::from(h.padded));
+                    next.is_some() || rest.is_empty() || rest.starts_with(b"TAG")
+                })
+        };
+        let found = (least..MOST).find(|&n| apart(n));
         Ok(found.map(|n| (head, n)))
     }
     /// The next frame, from its first byte on.
@@ -164,13 +190,17 @@ impl<R: Read + Seek> Frames<R> {
         let mut stray = 0;
         loop {
             if let Some((head, bytes)) = self.here()? {
+                if self.fill(bytes)?.len() < bytes {
+                    // The file was cut off in it.
+                    self.at = self.held.len();
+                    return Ok(None);
+                }
                 if head.bits == 0 {
                     self.free.get_or_insert(bytes - usize::from(head.padded));
                 }
                 self.first.get_or_insert(head);
-                let rest = self.fill(bytes)?;
-                let own = rest[..bytes.min(rest.len())].to_vec();
-                self.at += own.len();
+                let own = self.fill(bytes)?[..bytes].to_vec();
+                self.at += bytes;
                 self.sure = true;
                 return Ok(Some((head, own)));
             }
@@ -386,24 +416,45 @@ pub fn begins(file: &mut (impl Read + Seek)) -> Result<bool> {
     frames.most = 1 << 12;
     Ok(frames.next()?.is_some())
 }
-impl<R: Read + Seek> Mp3<R> {
-    pub fn new(mut file: R) -> Result<Self> {
-        // All of it is looked through first, to know how long it is.
-        let mut frames = Frames::new(&mut file)?;
-        let (mut count, mut notes) = (0u64, None);
+/// What is known of a file once it was gone through.
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    /// Where the first frame begins.
+    start: u64,
+    first: Head,
+    free: Option<usize>,
+    told: bool,
+    skip: u64,
+    left: u64,
+    /// Frames whose checksum is wrong.
+    pub damaged: u64,
+}
+/// Its rate and its channels, by its first frame alone.
+pub fn glance(file: impl Read + Seek) -> Result<(u32, u16)> {
+    let mut frames = Frames::new(file)?;
+    frames.most = 1 << 12;
+    let (head, _) = frames.next()?.ok_or(NONE)?;
+    Ok((head.hertz(), if head.mono { 1 } else { 2 }))
+}
+const NONE: &str = "this is no MP3 file, or a damaged one";
+impl Layout {
+    /// Goes through all of it, to know how long it is.
+    pub fn of(file: impl Read + Seek, go_on: &dyn Fn() -> Result<()>) -> Result<Self> {
+        let mut frames = Frames::new(file)?;
+        let (mut count, mut notes, mut damaged, mut start) = (0u64, None, 0, 0);
         while let Some((head, bytes)) = frames.next()? {
+            go_on()?;
             if count == 0 {
+                start = frames.from + (frames.at - bytes.len()) as u64;
                 notes = Notes::read(&head, &bytes);
             }
+            let plays = count > 0 || notes.is_none();
+            damaged += u64::from(plays && !head.is_sound(&bytes));
             count += 1;
         }
-        let head = frames
-            .first
-            .ok_or("this is no MP3 file, or a damaged one")?;
+        let first = frames.first.ok_or(NONE)?;
         let told = notes.is_some();
-        let count = count - u64::from(told);
-        let each = (head.granules() * LINES) as u64;
-        let whole = count * each;
+        let whole = (count - u64::from(told)) * (first.granules() * LINES) as u64;
         let (mut skip, mut left) = (0, whole);
         if let Some([ahead, behind]) = notes.and_then(|n| n.room) {
             let own = whole.saturating_sub(ahead + behind);
@@ -415,31 +466,43 @@ impl<R: Read + Seek> Mp3<R> {
         if left == 0 {
             return Err("the MP3 file has no audio".into());
         }
-        let (first, free) = (frames.first, frames.free);
+        Ok(Self {
+            start,
+            first,
+            free: frames.free,
+            told,
+            skip,
+            left,
+            damaged,
+        })
+    }
+}
+impl<R: Read + Seek> Mp3<R> {
+    pub fn new(file: R, known: Layout) -> Result<Self> {
+        let mut frames = Frames::new(file)?;
+        frames.file.seek(SeekFrom::Start(known.start))?;
+        (frames.first, frames.free) = (Some(known.first), known.free);
+        frames.sure = true;
         let past = || Past {
             over: [[0.; 18]; 32],
             turns: vec![0.; 1024],
             at: 0,
         };
-        let channels = if head.mono { 1 } else { 2 };
+        let channels = if known.first.mono { 1 } else { 2 };
         Ok(Self {
-            frames: Frames {
-                first,
-                free,
-                ..Frames::new(file)?
-            },
+            frames,
             form: Form {
-                rate: head.hertz(),
+                rate: known.first.hertz(),
                 channels,
                 bits: None,
-                frames: Some(left),
+                frames: Some(known.left),
             },
             room: vec![],
             past: (0..channels).map(|_| past()).collect(),
             factors: Default::default(),
-            skip,
-            left,
-            told,
+            skip: known.skip,
+            left: known.left,
+            told: known.told,
         })
     }
     /// The audio of a frame, a list for each side. Silence where it cannot be read.
@@ -452,6 +515,7 @@ impl<R: Read + Seek> Mp3<R> {
         let mut bits = bytes
             .get(begin..)
             .map_or(empty, |bytes| Bits { bytes, at: 0 });
+        let sound = head.is_sound(bytes);
         let back = bits.take(if head.low == 0 { 9 } else { 8 }) as usize;
         bits.take(match (head.low, head.mono) {
             (0, true) => 5,
@@ -468,7 +532,7 @@ impl<R: Read + Seek> Mp3<R> {
         let bands = &all.bands[head.low * 3 + head.rate];
         let mut packed = [[Side::default(); 2]; 2];
         for granule in &mut packed[..head.granules()] {
-            for side in &mut granule[..sides] {
+            for side in granule[..sides].iter_mut().filter(|_| sound) {
                 *side = Side::read(&mut bits, head, bands);
             }
         }
@@ -478,6 +542,7 @@ impl<R: Read + Seek> Mp3<R> {
         self.room.extend_from_slice(own);
         let room = std::mem::take(&mut self.room);
         let mut at = had.checked_sub(back).map(|from| from * 8);
+        at = at.filter(|_| sound);
         for (n, granule) in packed[..head.granules()].iter().enumerate() {
             let mut lines = [[0.; LINES]; 2];
             let mut good = at.is_some();
@@ -913,6 +978,7 @@ impl<R: Read + Seek> Unpacks for Mp3<R> {
         }
         let sides = match next {
             Some((head, bytes)) => self.unpack(&head, &bytes),
+            None if self.left > LATE => return Err("the MP3 file ends too early".into()),
             None => {
                 // What is still on its way through the bands.
                 let bands = &tables().bands[0];
@@ -958,11 +1024,14 @@ impl Notes {
             .enumerate()
             .filter(|(n, _)| flags >> n & 1 == 1);
         let maker = own.get(8 + sizes.map(|s| s.1).sum::<usize>()..);
-        let maker = maker.filter(|m| m.first().is_some_and(u8::is_ascii_alphabetic));
+        // These are known to tell it, at the same place.
+        let known = [&b"LAME"[..], b"L3.9", b"Lavf", b"Lavc"];
+        let maker = maker.filter(|m| known.iter().any(|k| m.starts_with(k)));
         let room = maker.and_then(|m| m.get(21..24)).map(|b| {
             let [a, b, c] = [0, 1, 2].map(|n| u64::from(b[n]));
             [a << 4 | b >> 4, (b & 15) << 8 | c]
         });
+        let room = room.filter(|r| *r != [0; 2]);
         Some(Self { room })
     }
 }

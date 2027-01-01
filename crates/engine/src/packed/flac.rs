@@ -84,6 +84,8 @@ impl<R: Read> Bits<R> {
         if empty { Ok(()) } else { Err(DAMAGED.into()) }
     }
 }
+/// No file has more notes ahead of its audio.
+const MOST_NOTES: usize = 1 << 10;
 pub struct Flac<R> {
     bits: Bits<R>,
     form: Form,
@@ -91,6 +93,11 @@ pub struct Flac<R> {
     /// What the digest of the audio should come to, if the file says so.
     sum: Option<(Md5, [u8; 16])>,
     done: u64,
+    blocks: u64,
+    /// Whether its blocks are counted by their frames, and not one by one.
+    varies: Option<bool>,
+    /// All of it was checked.
+    over: bool,
     sides: Vec<Vec<i64>>,
 }
 impl<R: Read + Seek> Flac<R> {
@@ -100,7 +107,10 @@ impl<R: Read + Seek> Flac<R> {
         let mut head = [0; 4];
         file.read_exact(&mut head)?;
         let mut info = None;
-        loop {
+        for n in 0.. {
+            if n > MOST_NOTES {
+                return Err(DAMAGED.into());
+            }
             file.read_exact(&mut head).map_err(|_| DAMAGED)?;
             let long = u32::from_be_bytes([0, head[1], head[2], head[3]]);
             match head[0] & 0x7f {
@@ -142,6 +152,9 @@ impl<R: Read + Seek> Flac<R> {
             depth,
             sum: (digest != [0; 16]).then(|| (Md5::default(), digest)),
             done: 0,
+            blocks: 0,
+            varies: None,
+            over: false,
             sides: vec![vec![]; channels.into()],
         })
     }
@@ -159,16 +172,22 @@ impl<R: Read + Seek> Flac<R> {
             Ok(one)
         };
         let bits = &mut self.bits;
-        // The last bit says how frames are counted, which makes no difference here.
-        if first != 0xff || next(bits)? & 0xfe != 0xf8 {
+        let second = next(bits)?;
+        if first != 0xff || second & 0xfe != 0xf8 {
             return Err(DAMAGED.into());
         }
+        // The last bit says how frames are counted.
+        let varies = second & 1 == 1;
         let (sizes, kinds) = (next(bits)?, next(bits)?);
         // Its number, in the form of UTF-8.
-        let more = (next(bits)? as u8).leading_ones();
+        let lead = next(bits)? as u8;
+        let more = lead.leading_ones();
+        let mut number = u64::from(lead) & (0x7f >> more);
         for _ in 1..more.max(1) {
-            next(bits)?;
+            number = number << 6 | u64::from(next(bits)? & 0x3f);
         }
+        let wanted = if varies { self.done } else { self.blocks };
+        let follows = number == wanted && *self.varies.get_or_insert(varies) == varies;
         let long = match sizes >> 4 {
             1 => 192,
             n @ 2..=5 => 144 << n,
@@ -198,7 +217,7 @@ impl<R: Read + Seek> Flac<R> {
         let same = rate == self.form.rate && depth == self.depth;
         let same = same && channels == u32::from(self.form.channels) && sides < 11;
         // With its own checksum behind it, what it comes to is nothing.
-        if sum != 0 || !same || kinds & 1 == 1 {
+        if sum != 0 || !same || !follows || kinds & 1 == 1 {
             return Err(DAMAGED.into());
         }
         Ok((long as usize, sides))
@@ -302,16 +321,13 @@ impl<R: Read + Seek> Unpacks for Flac<R> {
         &self.form
     }
     fn next(&mut self, out: &mut Vec<f32>) -> Result<bool> {
-        // Others can have put a tag behind it.
-        if self.form.frames == Some(self.done) {
-            return self.end();
+        if self.over {
+            return Ok(false);
         }
-        let mut first = Vec::new();
-        self.bits.file.by_ref().take(1).read_to_end(&mut first)?;
-        let Some(&first) = first.first() else {
+        let Some(first) = self.more()? else {
             return match self.form.frames {
                 Some(_) => Err("the FLAC file ends too early".into()),
-                None => self.end(),
+                None => self.end().map(|()| false),
             };
         };
         self.bits.sum = sixteen(0, first);
@@ -340,6 +356,7 @@ impl<R: Read + Seek> Unpacks for Flac<R> {
             }
         }
         self.done += long as u64;
+        self.blocks += 1;
         if self.form.frames.is_some_and(|f| self.done > f) {
             return Err(DAMAGED.into());
         }
@@ -356,17 +373,39 @@ impl<R: Read + Seek> Unpacks for Flac<R> {
         if let Some((sum, _)) = &mut self.sum {
             sum.update(&raw);
         }
+        if self.form.frames == Some(self.done) {
+            // Ahead of the last audio, as nobody has to ask for more.
+            if self.more()?.is_some() {
+                return Err(DAMAGED.into());
+            }
+            self.end()?;
+        }
         Ok(true)
     }
 }
 impl<R: Read + Seek> Flac<R> {
-    fn end(&mut self) -> Result<bool> {
+    /// The first byte of the next block. None at the end, or at a tag that others can have
+    /// put behind it.
+    fn more(&mut self) -> Result<Option<u8>> {
+        let mut next = Vec::new();
+        self.bits.file.by_ref().take(1).read_to_end(&mut next)?;
+        if matches!(next[..], [b'T' | b'I' | b'A']) {
+            self.bits.file.by_ref().take(2).read_to_end(&mut next)?;
+            return match &next[..] {
+                b"TAG" | b"ID3" | b"APE" => Ok(None),
+                _ => Err(DAMAGED.into()),
+            };
+        }
+        Ok(next.first().copied())
+    }
+    fn end(&mut self) -> Result<()> {
+        self.over = true;
         let whole = self
             .sum
             .take()
             .is_none_or(|(sum, told)| sum.finish() == told);
         match whole {
-            true => Ok(false),
+            true => Ok(()),
             false => Err("the audio of the FLAC file is not what its checksum says".into()),
         }
     }

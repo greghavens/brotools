@@ -845,10 +845,17 @@ impl Piece {
     }
 }
 
+pub(super) fn ending(flac: bool) -> &'static str {
+    if flac { "flac" } else { "wav" }
+}
 /// The files that a bounce under this name may write: all of it, or its sides. None of
 /// them is there yet.
-pub(super) fn claim(folder: &Path, name: &str, reserved: &Reserved) -> Result<[PathBuf; 3]> {
-    let paths = [".wav", ".L.wav", ".R.wav"].map(|end| folder.join(format!("{name}{end}")));
+pub(super) fn claim(
+    folder: &Path,
+    name: &str,
+    (reserved, ending): (&Reserved, &str),
+) -> Result<[PathBuf; 3]> {
+    let paths = ["", ".L", ".R"].map(|side| folder.join(format!("{name}{side}.{ending}")));
     if let Some(path) = paths.iter().find(|p| p.symlink_metadata().is_ok()) {
         return Err(format!("{} already exists", path.display()).into());
     }
@@ -872,7 +879,7 @@ pub fn base(name: &str) -> Result<&str> {
 }
 const LONG: &str = "this name is too long for a file";
 /// Bytes of a file name, with room for the longest ending.
-const LONGEST_NAME: usize = 255 - ".L.wav".len();
+const LONGEST_NAME: usize = 255 - ".L.flac".len();
 /// The chosen name with what the file is of and its number. What it is of is cut
 /// short where the whole would be too long.
 pub(super) fn labeled(base: &str, labels: [&str; 2], number: usize) -> Result<String> {
