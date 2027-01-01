@@ -356,6 +356,52 @@ fn a_control_moves_with_its_group_and_undo_moves_it_back() -> Result<()> {
     let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
     let ctx = egui::Context::default();
     let mut seen = String::new();
+    let original = insert.clone();
+    let mut actions = Vec::new();
+    for enable in [false, true] {
+        for y in 0..40 {
+            let pos = pos2(30., 20. + 5. * y as f32);
+            let keys = egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD | start::START;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: if enable {
+                    keys | egui::Modifiers::ALT
+                } else {
+                    keys
+                },
+            };
+            for events in [
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(true)],
+                vec![button(false)],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(453., 260.))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            actions.extend(hosts::slider_controls(
+                                ui,
+                                &mut insert,
+                                Some(&plugs),
+                                true,
+                            ));
+                        });
+                });
+                assert_eq!(insert, original);
+            }
+            if actions.contains(&(LEVEL, enable)) {
+                break;
+            }
+        }
+        assert!(actions.contains(&(LEVEL, enable)));
+    }
     for y in 0..40 {
         let place = pos2(30., 20. + 5. * y as f32);
         let click = |pressed| match press.clone() {
