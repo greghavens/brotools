@@ -411,6 +411,12 @@ impl Surround {
         }
         own
     }
+    /// The same as it was set, whatever its points say.
+    pub fn held(&self) -> Self {
+        let mut own = self.clone();
+        own.rest();
+        own
+    }
     /// Where it is at this frame.
     pub fn at(&self, frame: u64) -> Position {
         match self.lines.is_empty() {
