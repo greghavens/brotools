@@ -8,7 +8,7 @@ use super::{
     },
     frame::Frame as Window,
     host::{ENDED, Maker, Word},
-    pane::{Line, Opened, Size, View},
+    pane::{Line, Opened, Said, Size, TAKES, Talk, View},
 };
 use brotools_hosting::{
     Frame, Result, Unit,
@@ -20,9 +20,9 @@ use brotools_hosting::{
         accepted,
     },
 };
-use rtrb::{Consumer, RingBuffer};
+use rtrb::Consumer;
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -48,8 +48,6 @@ const STEREO: u64 = 3;
 /// More buses than this, or channels in one, make no sense here.
 const BUSES: i32 = 32;
 const CHANNELS: i32 = 64;
-/// So many edits of the controller can be on their way to the audio.
-const EDITS: usize = 256;
 /// So many blocks that fail one after the other are the end of it.
 const FAILS: u32 = 64;
 /// Ahead of a state, which is that of the component and then that of its controller.
@@ -457,21 +455,26 @@ impl Kit {
         }
     }
 }
+/// What a hand did in the window goes on in its order.
+fn pass(core: &Core, talk: &Talk) {
+    for hand in core.handler.take() {
+        talk.say(Said::Hand(hand));
+    }
+}
 /// What the main thread does for the audio again and again: it has the controller hear of
 /// what moved, passes on what that has moved, and reads the controls where they are others.
-/// Returns the first kit, later ones, and the edits of the controller.
+/// Returns the first kit and later ones.
 #[allow(clippy::type_complexity)]
 fn attend(
     core: &Arc<Core>,
     main: &Sender<Word>,
     knobs: (Vec<Knob>, u32),
     had: Arc<AtomicU64>,
-) -> Result<(Arc<Kit>, Consumer<Arc<Kit>>, Consumer<HandMove>)> {
+    talk: Talk,
+) -> Result<(Arc<Kit>, Consumer<Arc<Kit>>)> {
     let (mut maker, kits) = Maker::new(had);
     let stamp = maker.stamp();
     let first = maker.keep(Kit::new(knobs, stamp));
-    let (mut edit, edits) = RingBuffer::new(EDITS);
-    let mut left = VecDeque::new();
     let core = Arc::downgrade(core);
     let look = Box::new(move || {
         let Some(core) = core.upgrade() else {
@@ -482,12 +485,7 @@ fn attend(
         for kit in &maker.kept {
             kit.pass(&core);
         }
-        left.extend(core.handler.take());
-        while !edit.is_full()
-            && let Some(one) = left.pop_front()
-        {
-            let _ = edit.push(one);
-        }
+        pass(&core, &talk);
         let again = &core.handler.again;
         if again.fetch_and(!VALUES, Relaxed) & VALUES != 0
             && !maker.give(|| Kit::new(core.knobs(), stamp))
@@ -498,7 +496,7 @@ fn attend(
         true
     });
     main.send(Word::Watch(look)).map_err(|_| ENDED)?;
-    Ok((first, kits, edits))
+    Ok((first, kits))
 }
 /// The window of the plug-in.
 struct Face {
@@ -506,21 +504,26 @@ struct Face {
     sill: Ours<Sill>,
     attached: bool,
     /// What it belongs to ends behind it.
-    _core: Arc<Core>,
+    core: Arc<Core>,
+    talk: Talk,
 }
 impl View for Face {
     fn open(&mut self, show: &Show) -> Result<Opened> {
         let look = self.look.as_ref().ok_or("there is no window")?;
         look.frame(Some(&self.sill));
-        // On a Mac the system does that.
-        if !cfg!(target_os = "macos") {
-            look.scale(show.scale);
-        }
+        self.scale(show.scale);
+        let look = self.look.as_ref().ok_or("there is no window")?;
         Ok(Opened {
             size: look.size().filter(|s| s.0 > 0 && s.1 > 0),
             resizes: look.resizes(),
             floats: false,
         })
+    }
+    fn scale(&mut self, by: f32) {
+        // On a Mac the system does that.
+        if let Some(look) = self.look.as_ref().filter(|_| !cfg!(target_os = "macos")) {
+            look.scale(by);
+        }
     }
     fn attach(&mut self, frame: &Window) -> Result<()> {
         let look = self.look.as_ref().ok_or("there is no window")?;
@@ -530,14 +533,18 @@ impl View for Face {
             false => Err("the plug-in does not open its window".into()),
         }
     }
-    fn fit(&mut self, size: Size) -> Size {
+    fn fit(&mut self, size: Size, asked: bool) -> Size {
         let Some(look) = &self.look else { return size };
         let size = match look.resizes() {
             true => look.check(size),
+            // It has asked for it, so that is how large it can be.
+            false if asked => size,
             false => look.size().unwrap_or(size),
         };
-        look.resize(size);
-        size
+        match look.resize(size) {
+            true => size,
+            false => look.size().unwrap_or(size),
+        }
     }
     fn wants(&mut self) -> Option<Size> {
         self.sill.take()
@@ -547,10 +554,10 @@ impl View for Face {
         if let Some(own) = &self.sill.chores {
             let files = own.files();
             let wanted = rustix::event::PollFlags::IN;
-            let all = files.iter().map(|f| (*f, wanted)).collect::<Vec<_>>();
+            let all = files.iter().map(|f| (f.1, wanted)).collect::<Vec<_>>();
             let ready = super::gui::ready(&all).into_iter().zip(files);
             let ready = ready.filter(|(is, _)| is.contains(wanted));
-            own.turn(&ready.map(|r| r.1).collect::<Vec<_>>());
+            own.turn(&ready.map(|r| r.1.0).collect::<Vec<_>>());
         }
     }
     fn close(&mut self) {
@@ -562,6 +569,7 @@ impl View for Face {
         if let Some(own) = &self.sill.chores {
             own.clear();
         }
+        pass(&self.core, &self.talk);
     }
 }
 /// The audio of one plug-in.
@@ -576,10 +584,8 @@ struct Audio {
     kit: Arc<Kit>,
     /// Later ones.
     kits: Consumer<Arc<Kit>>,
-    /// Controls that the controller has moved.
-    edits: Consumer<HandMove>,
-    /// So many controls a hand is on, in its window.
-    held: usize,
+    /// The controls that a hand is on, in its window.
+    held: Vec<u32>,
     line: Line,
     /// The last edit of a control, and the last that the plug-in has.
     edit: u64,
@@ -625,20 +631,21 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     })?;
     let (core, shape, knobs, omitted, tail, values) = made?;
     let had = Arc::<AtomicU64>::default();
-    let (kit, kits, edits) = attend(&core, &main, (knobs, omitted), had.clone())?;
+    let line = Line::new(&main);
+    let knobs = (knobs, omitted);
+    let (kit, kits) = attend(&core, &main, knobs, had.clone(), line.talk.clone())?;
     let mut own = Audio {
         core: Some(core),
         main,
+        line,
         buses: buses(&shape.sides),
         sides: shape.sides,
         latency: shape.latency,
         tail,
         kit,
         kits,
-        edits,
         edit: 0,
-        held: 0,
-        line: Line::default(),
+        held: Vec::with_capacity(KNOBS),
         had,
         context: Context {
             rate: rate.into(),
@@ -711,7 +718,7 @@ impl Audio {
         let kit = self.kit.clone();
         kit.said.each(|id, points| {
             if let Some((_, value)) = points.last() {
-                self.moved(id, value, false);
+                self.moved(id, value);
                 // The controller hears of it a little later.
                 if let Some(place) = kit.table.place(id) {
                     kit.note(place, value);
@@ -721,7 +728,7 @@ impl Audio {
         kit.said.clear();
     }
     /// It has moved one by itself.
-    fn moved(&mut self, id: u32, value: f64, by_hand: bool) {
+    fn moved(&mut self, id: u32, value: f64) {
         let table = &self.kit.table;
         let Some(place) = table.place(id) else { return };
         let Some(knob) = table.get(place) else { return };
@@ -730,8 +737,8 @@ impl Audio {
         if value.is_finite() && table.now(place) != now {
             self.edit += 1;
             table.stand(place, now, self.edit);
-            // With a hand in its window it is an edit, and else its own doing.
-            self.news.push(match by_hand && self.held > 0 {
+            // With a hand on this one it is an edit, and else its own doing.
+            self.news.push(match self.held.contains(&id) {
                 true => News::Hand(HandMove::To(id, now)),
                 false => News::Moved(id, now),
             });
@@ -788,6 +795,24 @@ impl Audio {
         done
     }
 }
+impl Audio {
+    fn hand(&mut self, hand: HandMove) {
+        let at = |id: u32| self.held.iter().position(|h| *h == id);
+        match hand {
+            HandMove::To(id, value) => {
+                self.kit.changes.set(id, value);
+                return self.moved(id, value);
+            }
+            HandMove::On(id) if at(id).is_none() && self.held.len() < KNOBS => self.held.push(id),
+            HandMove::Off(id) => match at(id) {
+                Some(at) => _ = self.held.swap_remove(at),
+                None => return,
+            },
+            _ => return,
+        }
+        self.news.push(News::Hand(hand));
+    }
+}
 impl Unit for Audio {
     fn latency(&self) -> u32 {
         self.latency
@@ -828,7 +853,6 @@ impl Unit for Audio {
         self.places = *places;
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
-        self.line.check()?;
         if let Some(why) = self.broken.take() {
             return Err(why.into());
         }
@@ -840,21 +864,6 @@ impl Unit for Audio {
         }
         if again & (BUS | LATE) != 0 {
             self.restart()?;
-        }
-        while let Ok(hand) = self.edits.pop() {
-            match hand {
-                HandMove::To(id, value) => {
-                    self.kit.changes.set(id, value);
-                    self.moved(id, value, true);
-                }
-                _ => {
-                    self.held = match hand {
-                        HandMove::On(_) => self.held + 1,
-                        _ => self.held.saturating_sub(1),
-                    };
-                    self.news.push(News::Hand(hand));
-                }
-            }
         }
         if !self.process(audio) {
             self.fails += 1;
@@ -873,28 +882,30 @@ impl Unit for Audio {
         }
         Ok(())
     }
-    fn show(&mut self, show: &Show) -> bool {
-        let core = self.core();
-        let make = Box::new(move || {
-            let own = core.controller.as_ref().and_then(Ptr::look);
-            let look = own.ok_or("the plug-in has no window for this system")?;
-            Ok(Box::new(Face {
-                look: Some(look),
-                sill: Ours::new(Sill {
-                    chores: cfg!(all(unix, not(target_os = "macos")))
-                        .then(|| Ours::new(Loop::default())),
-                    ..Sill::default()
-                }),
-                attached: false,
-                _core: core,
-            }) as Box<dyn View>)
-        });
-        let word = Word::Show(show.clone(), Some(make), self.line.show());
-        let _ = self.main.send(word);
-        true
+    fn check(&self) -> Result<()> {
+        self.line.check()
     }
-    fn hide(&mut self) {
-        self.line.hide(&self.main);
+    fn door(&mut self) -> Option<brotools_hosting::Door> {
+        let (core, talk) = (Arc::downgrade(&self.core()), self.line.talk.clone());
+        Some(self.line.door(&self.main, move || {
+            let (core, talk) = (core.clone(), talk.clone());
+            Some(Box::new(move || {
+                let core = core.upgrade().ok_or(ENDED)?;
+                let own = core.controller.as_ref().and_then(Ptr::look);
+                let look = own.ok_or("the plug-in has no window for this system")?;
+                Ok(Box::new(Face {
+                    look: Some(look),
+                    sill: Ours::new(Sill {
+                        chores: cfg!(all(unix, not(target_os = "macos")))
+                            .then(|| Ours::new(Loop::default())),
+                        ..Sill::default()
+                    }),
+                    attached: false,
+                    core,
+                    talk,
+                }) as Box<dyn View>)
+            }))
+        }))
     }
     fn reset(&mut self) {
         // The next block tells.
@@ -925,12 +936,18 @@ impl Unit for Audio {
         while let Ok(kit) = self.kits.pop() {
             self.renew(kit);
         }
-        while let Some(pane) = self.line.said() {
-            if pane != Pane::Open {
-                self.held = 0;
-                self.news.push(News::Hand(HandMove::AllOff));
+        for _ in 0..TAKES {
+            match self.line.said() {
+                None => break,
+                Some(Said::Hand(hand)) => self.hand(hand),
+                Some(Said::Pane(number, pane)) => {
+                    if pane != Pane::Open {
+                        self.held.clear();
+                        self.news.push(News::Hand(HandMove::AllOff));
+                    }
+                    self.news.push(News::Window(number, pane));
+                }
             }
-            self.news.push(News::Window(pane));
         }
         to.append(&mut self.news);
     }
@@ -941,7 +958,7 @@ impl Drop for Audio {
         // thread has ended there is no place where it could end.
         let core = self.core.take();
         // Its window goes first.
-        let _ = self.main.send(Word::Hide);
+        let _ = self.main.send(Word::Hide(None));
         if let Err(e) = self.main.send(Word::Call(Box::new(move || drop(core)))) {
             std::mem::forget(e);
         }
