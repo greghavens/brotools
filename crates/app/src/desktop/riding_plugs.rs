@@ -289,9 +289,12 @@ impl What {
         others: &BTreeSet<usize>,
         edit: &PointEdit,
     ) -> Result<usize> {
-        let own = |doc: &Session, i: usize| match self.plug_line(&doc.tracks[i]) {
-            Some(Line::Spot(own)) => Some(own),
-            _ => None,
+        let own = |doc: &Session, i: usize| {
+            let what = self.on(&doc.tracks[lead], &doc.tracks[i])?;
+            match what.plug_line(&doc.tracks[i]) {
+                Some(Line::Spot(own)) => Some((what, own)),
+                _ => None,
+            }
         };
         let takes = |line: &Spots| match *edit {
             PointEdit::Move { from: frame, .. } | PointEdit::Remove { frame } => {
@@ -302,19 +305,18 @@ impl What {
             }
             _ => true,
         };
-        let first = own(doc, lead).ok_or("this track has no such control")?;
-        let mut all = vec![(lead, first.clone())];
+        let (_, first) = own(doc, lead).ok_or("this track has no such control")?;
+        let mut all = vec![(lead, self, first.clone())];
         for &i in others {
-            let same = self.is_alike(&doc.tracks[lead], &doc.tracks[i]);
-            let line = own(doc, i).filter(|line| same && takes(line));
-            all.extend(line.map(|line| (i, line)));
+            let line = own(doc, i).filter(|(_, line)| takes(line));
+            all.extend(line.map(|(what, line)| (i, what, line)));
         }
         let apart = others.len() + 1 - all.len();
-        for (i, line) in &all {
+        for (i, what, line) in &all {
             let own = match *edit {
                 PointEdit::Move { from, to, at } => PointEdit::Move {
                     from,
-                    to: all.iter().fold(to, |to, (_, line)| line.within(from, to)),
+                    to: all.iter().fold(to, |to, (.., line)| line.within(from, to)),
                     at: line.beside(&first, from, at),
                 },
                 PointEdit::Add {
@@ -327,7 +329,7 @@ impl What {
                 ref edit => edit.clone(),
             };
             let points = edit_spots(&line.points, line.rest, line.switch, &own)?;
-            self.plug_give(&mut doc.tracks[*i], points);
+            what.plug_give(&mut doc.tracks[*i], points);
         }
         Ok(apart)
     }

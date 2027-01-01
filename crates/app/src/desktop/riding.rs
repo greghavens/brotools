@@ -175,14 +175,16 @@ impl What {
     pub fn has_lane(self, track: &Track) -> bool {
         Self::lanes(track).contains(&self)
     }
+    /// The same control on a track that follows this one.
+    pub fn on(self, lead: &Track, track: &Track) -> Option<Self> {
+        self.playlist().on(lead, track).map(Self::from)
+    }
     /// Whether some lane of this track is of the same kind, for any of its sends.
     pub fn has_kind(self, track: &Track) -> bool {
         let same = |other: &Self| match (self, *other) {
             (Self::Send(_), Self::Send(_)) | (Self::SendMute(_), Self::SendMute(_)) => true,
             (Self::SendPan(_, a), Self::SendPan(_, b)) => a == b,
             (Self::Room(Some(_), a), Self::Room(Some(_), b)) => a == b,
-            // It is found by its plug-in and not by the slot.
-            (Self::Plugin(..), Self::Plugin(..)) => true,
             (a, b) => a == b,
         };
         Self::lanes(track).iter().any(same)

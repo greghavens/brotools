@@ -1129,6 +1129,24 @@ fn curves_of_plug_ins_and_of_surround_places_go_where_they_belong() -> Result<()
     act(&mut w, Action::Paste);
     near(depth(doc(&w), 1, 35_000), 0.8);
 
+    // In a group each has the second copy changed, whatever slot it is in.
+    w.studio.doc = Some(first.clone());
+    let inserts = &mut w.studio.doc.as_mut().unwrap().tracks[1].inserts;
+    for insert in &mut inserts[1..] {
+        insert.moves.insert("mix".into(), curve.clone());
+    }
+    group(&mut w, 2);
+    w.studio.do_lanes(0, auto_lanes::Do::Only(mix));
+    w.frame(vec![]);
+    choose(&mut w, 0, mix, 5_000..15_000);
+    act(&mut w, Action::Copy(true));
+    near(at(doc(&w), 1, 1, 10_000), 0.8);
+    near(at(doc(&w), 1, 2, 10_000), 0.55);
+    w.studio.paste_target = Some(0);
+    act(&mut w, Action::Paste);
+    near(at(doc(&w), 1, 1, 10_000), 0.8);
+    near(at(doc(&w), 1, 2, 10_000), 0.8);
+
     // A range of the track takes both along.
     let held = first.copy_automation(0, 5_000..15_000, brotools_engine::Moves::All)?;
     let mut next = first.clone();

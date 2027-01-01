@@ -3,12 +3,12 @@
 //! copied goes to the same curve of the track it is pasted on, or with "To
 //! Current Automation Type" into the lane that is selected.
 use super::*;
-use brotools_engine::{CurveOf, Kind, Piece};
+use brotools_engine::{CurveOf, Kind, Piece, Track};
 use edits::Command;
 use lane_edit::{held_by, others};
 use riding::What;
 use special::Special;
-use std::{collections::BTreeSet, ops::Range};
+use std::{borrow::Cow, collections::BTreeSet, ops::Range};
 
 const NOTHING: &str = "copy automation in a lane first";
 
@@ -29,8 +29,13 @@ pub(super) struct Points {
 /// The ones that were chosen stay in any case, so that each gets the row that is
 /// meant for it, and only basic folders have no part in anything. Also how many
 /// are left out. Copying and pasting go by the same list, so that what was cut
-/// fits its place again.
-fn taking_part(doc: &Session, tracks: &BTreeSet<usize>, what: What) -> (BTreeSet<usize>, usize) {
+/// fits its place again. `place` finds the control of a plug-in, enabled or not.
+fn taking_part(
+    doc: &Session,
+    tracks: &BTreeSet<usize>,
+    what: What,
+    place: &dyn Fn(&Track) -> Option<What>,
+) -> (BTreeSet<usize>, usize) {
     let mut all = tracks.clone();
     for &i in tracks {
         all.extend(doc.point_followers(i, what.attribute(), false));
@@ -39,22 +44,23 @@ fn taking_part(doc: &Session, tracks: &BTreeSet<usize>, what: What) -> (BTreeSet
     all.retain(|&i| {
         let track = &doc.tracks[i];
         let own = tracks.contains(&i) && track.kind() != Kind::Folder;
-        own || what.has_kind(track)
+        let follows = || match what {
+            What::Plugin(..) => place(track).is_some(),
+            _ => what.has_kind(track),
+        };
+        own || follows()
     });
     let left = count - all.len();
     (all, left)
 }
 impl Points {
     fn copy(doc: &Session, track: usize, what: What, range: &Range<u64>) -> Result<Self> {
-        let (all, _) = taking_part(doc, &BTreeSet::from([track]), what);
-        let curve = what.playlist();
-        let lead = &doc.tracks[track];
-        let rows = all
-            .iter()
-            .map(|&i| match what.is_alike(lead, &doc.tracks[i]) {
-                true => doc.copy_curve(i, curve, range),
-                false => Ok(None),
-            });
+        let place = |t: &Track| what.on(&doc.tracks[track], t);
+        let (all, _) = taking_part(doc, &BTreeSet::from([track]), what, &place);
+        let rows = all.iter().map(|&i| match place(&doc.tracks[i]) {
+            Some(own) => doc.copy_curve(i, own.playlist(), range),
+            None => Ok(None),
+        });
         let rows = rows.collect::<Result<Vec<_>>>()?;
         if rows.iter().all(Option::is_none) {
             return Err("there is no automation in this lane to copy".into());
@@ -79,6 +85,23 @@ impl Points {
         let all = all.map(|(n, &i)| Some((i, self.rows[row(n)?].as_ref())));
         let all = all.collect::<Option<Vec<_>>>();
         all.ok_or_else(|| "the tracks here do not match the copied ones".into())
+    }
+}
+
+/// For another control of this track, with each value by how high it is in its lane.
+fn exchanged(
+    piece: &Piece,
+    from: What,
+    to: What,
+    track: &Track,
+) -> std::result::Result<Piece, &'static str> {
+    let pan = |level| 1. - 2. * mix::throw(level);
+    let level = |pan| mix::gain_at((1. - pan) / 2.);
+    match to.is_spot() || from.is_spot() {
+        true => (piece.exchanged(to.playlist(), track))
+            .ok_or("the values of these two controls have another range or meaning"),
+        false => (piece.turned(to.playlist(), pan, level))
+            .ok_or("mutes and controls that move gradually cannot be exchanged"),
     }
 }
 
@@ -131,20 +154,25 @@ impl Studio {
     /// The tracks that an edit of this lane changes, and how many of the group
     /// stay as they are. Fails if the lane cannot be edited, or if any of them is
     /// being written.
-    fn free_tracks(&self, track: usize, what: What) -> Result<(BTreeSet<usize>, usize)> {
+    fn free_tracks(&self, track: usize, what: What) -> Result<(Vec<(usize, CurveOf)>, usize)> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         if let Some(why) = held_by(doc, &self.riding, self.tape.live.is_some(), track, what) {
             return Err(why.into());
         }
         let (mut all, left) = others(doc, track, what, false);
         all.insert(track);
-        Ok((all, left))
+        let own = |&i: &usize| Some((i, what.on(&doc.tracks[track], &doc.tracks[i])?.playlist()));
+        Ok((all.iter().filter_map(own).collect(), left))
     }
     /// The end of the session, or behind the last point of this curve on the
     /// track and its group if that comes later.
     pub(super) fn points_end(&self, doc: &Session, track: usize, what: What) -> u64 {
-        let (all, _) = taking_part(doc, &BTreeSet::from([track]), what);
-        let last = all.iter().map(|&i| doc.last_point(i, what.playlist()));
+        let place = |t: &Track| what.on(&doc.tracks[track], t);
+        let (all, _) = taking_part(doc, &BTreeSet::from([track]), what, &place);
+        let last = all.iter().map(|&i| {
+            let own = place(&doc.tracks[i])?;
+            doc.last_point(i, own.playlist())
+        });
         let last = last.max().flatten();
         last.map_or(self.end, |f| self.end.max(f.saturating_add(1)))
     }
@@ -158,7 +186,7 @@ impl Studio {
         if cut {
             let (all, left) = self.free_tracks(track, what)?;
             let mut next = doc.clone();
-            let apart = next.clear_curve(&all, what.playlist(), &range, true)?;
+            let apart = next.clear_curves(&all, &range, true)?;
             self.put_curves(next)?;
             told += &lane_edit::apart(apart + left);
         }
@@ -173,7 +201,7 @@ impl Studio {
         let (track, what, range) = self.chosen_points()?;
         let (all, left) = self.free_tracks(track, what)?;
         let mut next = self.doc.clone().ok_or("open a session")?;
-        let apart = next.clear_curve(&all, what.playlist(), &range, false)?;
+        let apart = next.clear_curves(&all, &range, false)?;
         let name = what.name(&next.tracks[track]);
         self.status = match self.put_curves(next)? {
             true => format!("Automation points deleted · {name}"),
@@ -232,21 +260,8 @@ impl Studio {
     }
     /// In the lane that is selected, whatever it was copied from.
     fn paste_in_lane(&mut self) -> Result<()> {
-        let mut held = self.held_points()?.clone();
+        let held = self.held_points()?.clone();
         let (track, what, _) = self.chosen_points()?;
-        // By how high it is in its lane.
-        let pan = |level| 1. - 2. * mix::throw(level);
-        let level = |pan| mix::gain_at((1. - pan) / 2.);
-        let doc = self.doc.as_ref().ok_or("open a session")?;
-        let on = &doc.tracks[track];
-        for row in held.rows.iter_mut().flatten() {
-            *row = match what.is_spot() || held.what.is_spot() {
-                true => (row.exchanged(what.playlist(), on))
-                    .ok_or("the values of these two controls have another range or meaning"),
-                false => (row.turned(what.playlist(), pan, level))
-                    .ok_or("mutes and controls that move gradually cannot be exchanged"),
-            }?;
-        }
         let (tracks, range) = (BTreeSet::from([track]), self.pasted(&held)?);
         self.lay_points(&held, &tracks, Some(what), &range, "Pasted automation")
     }
@@ -263,7 +278,14 @@ impl Studio {
         done: &str,
     ) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let (all, mut apart) = taking_part(doc, tracks, into.unwrap_or(new.what));
+        // All rows are of the same control.
+        let any = new.rows.iter().flatten().next();
+        let lead = tracks.first().map(|&i| &doc.tracks[i]);
+        let place = |t: &Track| match into {
+            Some(what) => what.on(lead?, t),
+            None => any?.place(t).map(What::from),
+        };
+        let (all, mut apart) = taking_part(doc, tracks, into.unwrap_or(new.what), &place);
         if tracks.is_disjoint(&all) {
             return Err("the track here does not have the control that was copied".into());
         }
@@ -275,16 +297,25 @@ impl Studio {
                 continue;
             };
             let track = &doc.tracks[i];
+            // A control of our own plug-ins is enabled by what is pasted.
             let own = match into {
-                Some(what) => Some(what),
+                Some(_) => place(track),
                 None => piece.place(track).map(What::from),
             };
-            let lead = tracks.first().map(|&i| &doc.tracks[i]);
-            let own = own.filter(|what| match into {
-                Some(_) => what.has_lane(track) && lead.is_some_and(|l| what.is_alike(l, track)),
-                // A control of our own plug-ins is enabled by what is pasted.
-                None => what.has_lane(track) || what.is_plugin(),
-            });
+            let own = own.filter(|what| what.has_lane(track) || what.is_plugin());
+            // Into another control it goes if the values mean the same there.
+            let fits = own
+                .filter(|_| into.is_some())
+                .map(|what| exchanged(piece, new.what, what, track).map(|piece| (what, piece)));
+            let (own, piece) = match fits {
+                Some(Ok((what, piece))) => (Some(what), Cow::Owned(piece)),
+                Some(Err(why)) if tracks.contains(&i) => return Err(why.into()),
+                Some(Err(_)) => {
+                    apart += 1;
+                    continue;
+                }
+                None => (own, Cow::Borrowed(piece)),
+            };
             let why = match own {
                 None if new.what.is_plugin() => Some(format!(
                     "{} has no such plug-in here, or the control is not enabled for automation",
@@ -309,7 +340,7 @@ impl Studio {
         let any = own.or(rows.first().map(|r| (r.0, r.1)));
         let (first, what) = any.ok_or("there is nothing to paste on this track")?;
         let name = what.name(&doc.tracks[first]);
-        let rows = rows.iter().map(|r| (r.0, r.1.playlist(), r.2));
+        let rows = rows.iter().map(|r| (r.0, r.1.playlist(), &*r.2));
         let mut next = doc.clone();
         next.paste_curves(&rows.collect::<Vec<_>>(), range)?;
         self.put_curves(next)?;
