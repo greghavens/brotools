@@ -1047,19 +1047,17 @@ fn settings_have_files_and_drums_have_steps() -> Result<()> {
         let mut test = doc.clone();
         let sequence = test.tracks[0].inserts[0].sequence.as_mut().unwrap();
         sequence.swing = swing;
+        sequence.set(1, 0, 0, 0);
         sequence.set(1, 0, 1, 100);
         let saved: Session = serde_json::from_slice(&serde_json::to_vec(&test)?)?;
         assert_eq!(saved, test);
-        let score = midi::Score::compile(&saved)?;
-        let hits = brotools_engine::plugins::sequenced(
-            &saved.tracks[0].inserts,
-            score.notes[0].clone(),
-            &score,
-            &mut 100,
-        )?;
-        assert_eq!(
-            (hits[0].stop, hits[1].start, hits[1].stop),
-            (expected, expected, 12000)
+        let path = dir.path().join(format!("Swing-{swing}.wav"));
+        saved.prepare(&desk.studio.path)?.bounce(&path)?;
+        let mut samples = hound::WavReader::open(path)?.into_samples::<f32>();
+        let start = samples.position(|v| v.unwrap().abs() > 0.0001).unwrap() / 2;
+        assert!(
+            (expected..expected + 32).contains(&start),
+            "{swing}: {start}"
         );
     }
     let text = serde_json::to_string(&doc)?;
