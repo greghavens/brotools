@@ -362,7 +362,11 @@ impl Studio {
         } else {
             let area = self.work()?;
             Ok(BeatArea {
-                tracks: area.tracks,
+                tracks: self
+                    .doc
+                    .as_ref()
+                    .ok_or("open a session")?
+                    .linked(area.tracks),
                 range: area.range,
             })
         }
@@ -407,7 +411,7 @@ impl Studio {
             tracks: BTreeMap::new(),
         };
         let mut all = Vec::new();
-        for t in doc.linked(area.tracks) {
+        for t in area.tracks {
             let track = &doc.tracks[t];
             let own = if d.midi {
                 vec![]
@@ -484,7 +488,7 @@ impl Studio {
         let same = d.job.as_mut().is_none_or(|j| {
             let ids = |a: &BeatArea| {
                 let all = doc.into_iter().flat_map(|d| {
-                    let own = d.linked(a.tracks.iter().copied()).into_iter();
+                    let own = a.tracks.iter().copied();
                     own.filter_map(|t| d.tracks[t].props.mark.id())
                 });
                 all.collect::<BTreeSet<_>>()
@@ -532,14 +536,14 @@ impl Studio {
             (false, _, Some(found)) => Some((&found.source.path, &found.source.range)),
             _ => None,
         };
-        if let (Some(from), Some(doc), Some(area)) = (from, doc, area)
+        if let (Some(from), Some(area)) = (from, area)
             && matches!(d.mode, Mode::Separate | Mode::Mark | Mode::Groove)
             && from == (&self.path, &area.range)
         {
             match self.passage(d, area.range) {
                 Ok(passage) => {
                     made = Some((passage, d.sensitivity, d.down_to));
-                    tracks = doc.linked(area.tracks);
+                    tracks = area.tracks;
                 }
                 Err(e) => d.fault = Some(e.to_string()),
             }
