@@ -527,7 +527,7 @@ impl Setup {
         let (count, skipped) = (found.endpoints.len(), found.skipped);
         self.status = counted(count, "audio device");
         if skipped > 0 {
-            self.status += &format!(" · {skipped} cannot be used");
+            self.status += &format!(" · {skipped} more without an ID, left out");
         }
         self.endpoints = found.endpoints;
         self.defaults = found.defaults;
