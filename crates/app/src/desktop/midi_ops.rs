@@ -555,20 +555,7 @@ impl Settings {
                 }
                 if grooves {
                     ui.separator();
-                    let was = self.groove.clone();
-                    let refused = grooves::menu(ui, &mut self.groove);
-                    if refused.is_some() {
-                        self.refused = refused;
-                    } else if let Some(now) = &self.groove
-                        && was
-                            .as_ref()
-                            .is_none_or(|old| !Arc::ptr_eq(&old.groove, &now.groove))
-                    {
-                        self.refused = None;
-                        self.copy_name.clear();
-                        self.copy_comment.clone_from(&now.groove.comment);
-                        self.recall_options();
-                    }
+                    self.template_menu(ui);
                 }
             });
         ui.end_row();
@@ -576,6 +563,22 @@ impl Settings {
             ui.label("");
             ui.colored_label(skin::RED, refused);
             ui.end_row();
+        }
+    }
+    fn template_menu(&mut self, ui: &mut egui::Ui) {
+        let was = self.groove.clone();
+        let refused = grooves::menu(ui, &mut self.groove);
+        if refused.is_some() {
+            self.refused = refused;
+        } else if let Some(now) = &self.groove
+            && was
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(&old.groove, &now.groove))
+        {
+            self.refused = None;
+            self.copy_name.clear();
+            self.copy_comment.clone_from(&now.groove.comment);
+            self.recall_options();
         }
     }
     fn recall_options(&mut self) {
