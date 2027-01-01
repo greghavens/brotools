@@ -18,10 +18,18 @@ impl Values {
             .events
             .clone();
         let mut lengths = vec![None; events.len()];
-        for n in &Score::compile(&played)?.notes[track] {
-            lengths[n.on] = n
-                .off
-                .map(|off| events[off].tick.saturating_sub(events[n.on].tick));
+        let score = Score::compile(&played)?;
+        let notes = score.notes.get(track).ok_or("missing projected track")?;
+        let tick = |index: usize| {
+            events
+                .get(index)
+                .map(|e| e.tick)
+                .ok_or("invalid projected event")
+        };
+        for n in notes {
+            let start = tick(n.on)?;
+            let end = n.off.map(tick).transpose()?;
+            lengths[n.on] = end.map(|stop| stop.saturating_sub(start));
         }
         Ok(Self { events, lengths })
     }
