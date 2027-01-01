@@ -214,6 +214,17 @@ impl Session {
                         let digest =
                             assets::drain(&std::fs::File::open(&from)?, &from, tmp.as_file_mut())?;
                         tmp.as_file().sync_all()?;
+                        {
+                            let reader = wav::open(tmp.path())?;
+                            if reader.spec().sample_rate != self.sample_rate
+                                || row.offset.saturating_add(row.frames)
+                                    > u64::from(reader.duration())
+                            {
+                                return Err(
+                                    "recording does not fit this clip or session rate".into()
+                                );
+                            }
+                        }
                         let file = NewFile::publish(tmp, to).map_err(|e| e.error)?;
                         made.insert(path.clone(), (portable_path(&file, &root), digest));
                         files.push(file);
