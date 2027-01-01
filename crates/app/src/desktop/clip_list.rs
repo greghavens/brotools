@@ -1233,6 +1233,7 @@ impl Studio {
         let Some(mut dialog) = self.clip_list.dialog.take() else {
             return;
         };
+        let mut save = None;
         let mut done = ctx.input(|i| i.key_pressed(Key::Escape));
         let mut ok = ctx.input(|i| i.key_pressed(Key::Enter));
         let name = match dialog {
@@ -1312,7 +1313,15 @@ impl Studio {
                     inner.show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
                         let (how, timeline) = &mut **how;
-                        names::batch(ui, how, Some(timeline), &mut ok, &mut done);
+                        names::batch(
+                            ui,
+                            how,
+                            Some(timeline),
+                            &self.preferences.rename,
+                            &mut save,
+                            &mut ok,
+                            &mut done,
+                        );
                     });
                 }
                 Dialog::Stamp {
@@ -1366,6 +1375,9 @@ impl Studio {
                 }),
             }
         });
+        if let Some((i, rule)) = save {
+            self.keep_rename(i, rule);
+        }
         if done {
             return;
         }
