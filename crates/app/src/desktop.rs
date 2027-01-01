@@ -332,6 +332,7 @@ struct Studio {
     routes: Option<routes::Editor>,
     recovery: recovery::Recovery,
     collection: Option<media::Job>,
+    candidates: Option<media::Candidates>,
     freezer: freeze::Freezer,
     hosts: hosts::Hosts,
     io: audio_io::Setup,
@@ -5286,6 +5287,8 @@ impl eframe::App for Studio {
             self.clip_list_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
+        } else if self.candidates.is_some() {
+            self.candidates_dialog(ctx);
         } else if self.project_notes.is_some() {
             self.project_notes_dialog(ctx);
         } else if self.memory.dialog.is_some() {
@@ -5485,6 +5488,7 @@ impl Studio {
             || self.workspace.asks()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
+            || self.candidates.is_some()
             || self.project_notes.is_some()
             || self.memory.dialog.is_some()
             || self.configurations.dialog.is_some()
