@@ -101,10 +101,17 @@ fn the_buttons_of_a_lane_add_and_remove() -> Result<()> {
     };
     let before = ids(&w);
     let first = pos2(6., top() + MEDIUM + 8.);
-    let last = pos2(6., top() + MEDIUM + 3. * USUAL - 8.);
+    w.drag(first, pos2(6., top() + MEDIUM - 20.));
+    assert_eq!(ids(&w), before);
+    let taller = USUAL + 16.;
+    w.studio.do_lanes(0, Do::High(Some(before[0]), taller));
+
+    let last = pos2(6., top() + MEDIUM + 2. * USUAL + taller - 8.);
     w.drag(first, last);
     assert_eq!(ids(&w), [before[1], before[2], before[0]]);
+    assert_eq!(w.studio.auto_lanes.shown(0)[2].high, taller);
     w.drag(last, first);
+    w.studio.do_lanes(0, Do::High(Some(before[0]), USUAL));
     assert_eq!(ids(&w), before);
     assert!(shown.iter().all(|what| all.contains(what)));
     assert_eq!(shown.iter().filter(|w| **w == What::Volume).count(), 1);
