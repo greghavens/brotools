@@ -640,7 +640,7 @@ impl Studio {
             None
         } else {
             self.editors.ringing.clear();
-            Some(self.start_audition(player)?)
+            Some(self.preview_audio(player)?)
         };
         self.suites.preview = Some(Preview {
             owner,
