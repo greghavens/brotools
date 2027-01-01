@@ -248,6 +248,15 @@ tables! {
         queue(i32) -> This;
         add(*const u32, *mut i32) -> This;
     }
+    // Which control a controller of MIDI moves.
+    Mapping 0xDF0FF9F7 0x49B74669 0xB63AB732 0x7ADBF5E5 {
+        control(i32, i16, i16, *mut u32) -> i32;
+    }
+    EventsTable 0x3A2C4214 0x346349FE 0xB2C4F397 0xB9695A44 {
+        count() -> i32;
+        event(i32, *mut Event) -> i32;
+        add(*mut Event) -> i32;
+    }
     QueueTable 0x01263A18 0xED074F6F 0x98C9D356 0x4686F9BA {
         id() -> u32;
         count() -> i32;
@@ -331,6 +340,33 @@ impl Area {
     pub fn size(&self) -> (u32, u32) {
         let long = |a: i32, b: i32| u32::try_from(b.saturating_sub(a)).unwrap_or(0);
         (long(self.left, self.right), long(self.top, self.bottom))
+    }
+}
+/// One of an event list. What it says begins at a place of eight bytes, as it can have
+/// pointers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Event {
+    pub bus: i32,
+    pub at: i32,
+    pub quarter: f64,
+    pub flags: u16,
+    pub kind: u16,
+    pub none: u32,
+    pub body: [u32; 6],
+}
+impl Event {
+    /// Kinds of them.
+    pub const ON: u16 = 0;
+    pub const OFF: u16 = 1;
+    pub const TOUCH: u16 = 3;
+    /// As its channel and its key lie there.
+    pub fn of(channel: u8, key: u8) -> u32 {
+        let ([a, b], [c, d]) = (
+            u16::from(channel).to_ne_bytes(),
+            u16::from(key).to_ne_bytes(),
+        );
+        u32::from_ne_bytes([a, b, c, d])
     }
 }
 #[repr(C)]
@@ -522,6 +558,10 @@ impl Ptr<Component> {
         let mut id = [0; 16];
         (call!(self, controller, &mut id) == OK && id != [0; 16]).then_some(id)
     }
+    /// Whether it has an input for notes, which is opened or shut by this.
+    pub fn notes(&self, on: bool) -> bool {
+        call!(self, buses, 1, INPUT) > 0 && call!(self, open_bus, 1, INPUT, 0, on.into()) == OK
+    }
     /// Those for audio.
     pub fn buses(&self, way: i32) -> i32 {
         call!(self, buses, 0, way)
@@ -589,6 +629,7 @@ impl Ptr<Processor> {
         (from, frames): (usize, usize),
         buses: [&mut Buses; 2],
         changes: [&Ours<Changes>; 2],
+        events: [&Ours<Events>; 2],
         context: &mut Context,
     ) -> bool {
         let [i, o] = buses;
@@ -600,10 +641,18 @@ impl Ptr<Processor> {
             counts: [i.table.len() as i32, o.table.len() as i32],
             buses: [i.table(from), o.table(from)],
             changes: changes.map(Ours::this),
-            events: [null_mut(); 2],
+            events: events.map(Ours::this),
             context,
         };
         call!(self, process, &mut data) == OK
+    }
+}
+impl Ptr<Mapping> {
+    /// The control that this controller of this channel moves. Behind those of MIDI come the
+    /// pressure of the channel and its bend.
+    pub fn control(&self, channel: i16, controller: i16) -> Option<u32> {
+        let mut id = 0;
+        (call!(self, control, 0, channel, controller, &mut id) == OK).then_some(id)
     }
 }
 impl Ptr<Controller> {
@@ -1637,6 +1686,78 @@ impl Give for Queue {
         count: queue_count,
         point: queue_point,
         add: queue_add,
+    };
+}
+
+/// The notes of a block. It is made ahead of the audio too, and only that uses it.
+pub struct Events {
+    all: Box<[[AtomicU64; 6]]>,
+    count: AtomicUsize,
+}
+impl Events {
+    pub fn new(room: usize) -> Self {
+        let none = |_| std::array::from_fn(|_| AtomicU64::new(0));
+        Self {
+            all: (0..room).map(none).collect(),
+            count: AtomicUsize::new(0),
+        }
+    }
+    pub fn clear(&self) {
+        self.count.store(0, Relaxed);
+    }
+    pub fn add(&self, own: &Event) {
+        let count = self.count.load(Relaxed);
+        let Some(to) = self.all.get(count) else {
+            return;
+        };
+        let pair = |a: u32, b: u32| {
+            let ([a, b, c, d], [e, f, g, h]) = (a.to_ne_bytes(), b.to_ne_bytes());
+            u64::from_ne_bytes([a, b, c, d, e, f, g, h])
+        };
+        let ([a, b], [c, d]) = (own.flags.to_ne_bytes(), own.kind.to_ne_bytes());
+        let [e, f, g, h, i, j] = own.body;
+        let all = [
+            pair(own.bus.cast_unsigned(), own.at.cast_unsigned()),
+            own.quarter.to_bits(),
+            pair(u32::from_ne_bytes([a, b, c, d]), 0),
+            pair(e, f),
+            pair(g, h),
+            pair(i, j),
+        ];
+        to.iter().zip(all).for_each(|(to, x)| to.store(x, Relaxed));
+        self.count.store(count + 1, Relaxed);
+    }
+}
+// SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn events_count(this: This) -> i32 {
+    unsafe { own::<Events>(this) }.count.load(Relaxed) as i32
+}
+// SAFETY: the same, and an event is as long as these, all of whose bytes may be anything.
+#[allow(unsafe_code)]
+unsafe extern "system" fn events_event(this: This, n: i32, to: *mut Event) -> i32 {
+    let own = unsafe { own::<Events>(this) };
+    let all = &own.all[..own.count.load(Relaxed)];
+    let one = usize::try_from(n).ok().and_then(|n| all.get(n));
+    let Some(one) = one.filter(|_| !to.is_null()) else {
+        return NO;
+    };
+    let all = [0, 1, 2, 3, 4, 5].map(|n: usize| one[n].load(Relaxed));
+    unsafe { to.cast::<[u64; 6]>().write(all) };
+    OK
+}
+/// Notes that a plug-in plays go nowhere.
+extern "system" fn events_add(_: This, _: *mut Event) -> i32 {
+    OK
+}
+const _: () = assert!(size_of::<Event>() == 48);
+impl Give for Events {
+    type Table = EventsTable;
+    const TABLE: &'static EventsTable = &EventsTable {
+        unknown: unknown::<Self>(),
+        count: events_count,
+        event: events_event,
+        add: events_add,
     };
 }
 
