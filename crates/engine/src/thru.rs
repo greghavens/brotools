@@ -16,13 +16,13 @@ struct Key {
     /// Let go, but held by the pedal.
     up: bool,
 }
-/// Where a keyboard has put a wheel of one channel.
+/// Where a keyboard has put a wheel, or whatever else goes back once it is let go.
 #[derive(Clone, Copy, PartialEq)]
 struct Wheel {
     port: u16,
-    /// The channel, and whether it bends the pitch.
-    of: (u8, bool),
-    at: f32,
+    /// The channel, and which one.
+    of: (u8, u16),
+    at: u16,
 }
 /// A note of the built-in sound.
 struct Ring {
@@ -44,16 +44,14 @@ pub(super) struct Hand {
     pub waves: Arc<Instrument>,
     touch: Touch,
     keys: Vec<Key>,
-    /// Sustain pedals that are down, by keyboard and channel.
-    pedals: Vec<(u16, u8)>,
+    /// Sustain pedals that are down, by keyboard and channel, and how far.
+    pedals: Vec<(u16, u8, u8)>,
     /// The last place of each wheel, in the order they were moved.
     wheels: Vec<Wheel>,
     /// Notes that sound or are held.
     count: u32,
     next: u32,
     own: Option<Own>,
-    /// The instrument is one of somebody else, which gets the pedal and all else as it comes.
-    whole: bool,
     /// Notes begun, ended and gone through by effects, ever.
     pub work: usize,
     /// See `Cuts`.
@@ -90,19 +88,19 @@ impl Hand {
             count: 0,
             next: 0,
             own,
-            whole: (t.inserts.iter().find(|i| i.plays())).is_some_and(|i| i.foreign.is_some()),
             work: 0,
             cut: 0,
         }
     }
-    /// Takes one message of a channel. `to` is the instrument of the track.
+    /// Takes one message of a channel. `to` is the instrument of the track, or with `true`
+    /// all plug-ins of others there. Those get the pedal and all else as it comes.
     pub fn play(
         &mut self,
         port: u16,
         [status, key, value]: [u8; 3],
         now: u64,
         scales: &[(u64, u16)],
-        mut to: impl FnMut(Act),
+        mut to: impl FnMut(bool, Act),
     ) {
         let channel = status & 15;
         match status >> 4 {
@@ -114,61 +112,49 @@ impl Hand {
                 let Some(i) = self.keys.iter().position(same) else {
                     return;
                 };
-                if self.pedal(channel) && !self.whole {
-                    self.keys[i].up = true;
-                } else {
-                    let key = self.keys.remove(i);
-                    let release = if status >> 4 == 8 { value } else { RELEASE };
-                    self.end(key, release, &mut to);
-                }
+                let release = if status >> 4 == 8 { value } else { RELEASE };
+                self.raise(i, release, &mut to);
             }
             11 => match key {
-                1 => self.wheel(port, (channel, false), f32::from(value) / 127., &mut to),
                 64 if value >= 64 => {
-                    let down = (port, channel);
-                    if !self.pedals.contains(&down) && self.pedals.len() < TOGETHER {
-                        self.pedals.push(down);
+                    self.pedals.retain(|p| (p.0, p.1) != (port, channel));
+                    if self.pedals.len() < TOGETHER {
+                        self.pedals.push((port, channel, value));
                     }
-                    if self.whole {
-                        to(Act::Control(channel, 64, value));
-                    }
+                    to(true, Act::Control(channel, 64, value));
                 }
-                64 => {
-                    self.lift(port, channel, &mut to);
-                    if self.whole && value > 0 && !self.pedal(channel) {
-                        to(Act::Control(channel, 64, value));
-                    }
-                }
-                // All sound off, and all notes off. A change of mode is one too.
+                64 => self.lift(port, channel, value, &mut to),
+                // All sound off, and all notes off. A change of mode is one too. They are
+                // passed on as the ends of these keys, or others would be cut as well.
                 120 | 123..=127 => {
-                    let held = key != 120 && self.pedal(channel) && !self.whole;
-                    for k in &mut self.keys {
-                        k.up |= held && (k.port, k.channel) == (port, channel);
+                    let own = |k: &Key| (k.port, k.channel) == (port, channel);
+                    while let Some(i) = self.keys.iter().position(|k| own(k) && !k.up) {
+                        self.raise(i, RELEASE, &mut to);
                     }
-                    if !held {
-                        self.end_if(|k| (k.port, k.channel) == (port, channel), &mut to);
-                    }
-                    if self.whole && key == 120 {
-                        to(Act::Control(channel, 120, 0));
+                    if key == 120 && self.keys.iter().any(own) {
+                        // What the pedal holds only ends with that.
+                        self.end_if(|k| k.channel == channel && k.up, &mut to);
+                        let last = self.pedals.iter().rfind(|p| p.1 == channel);
+                        let last = last.map_or(0, |p| p.2);
+                        to(true, Act::Control(channel, 64, 0));
+                        to(true, Act::Control(channel, 64, last));
                     }
                 }
                 121 => {
-                    self.lift(port, channel, &mut to);
+                    self.lift(port, channel, 0, &mut to);
                     self.give_back(port, channel, &mut to);
-                    if self.whole {
-                        to(Act::Control(channel, 121, 0));
-                    }
                 }
-                _ if self.whole => to(Act::Control(channel, key, value)),
-                _ => {}
+                _ => {
+                    let act = Act::Control(channel, key, value);
+                    self.wheel(port, act, &mut to);
+                }
             },
-            10 if self.whole => to(Act::Press(channel, Some(key), value)),
-            12 if self.whole => to(Act::Program(channel, key)),
-            13 if self.whole => to(Act::Press(channel, None, key)),
+            10 => to(true, Act::Press(channel, Some(key), value)),
+            12 => to(true, Act::Program(channel, key)),
+            13 => self.wheel(port, Act::Press(channel, None, key), &mut to),
             14 => {
-                let at = i32::from(value) * 128 + i32::from(key) - 8192;
-                let at = (at as f32 / 8191.).max(-1.);
-                self.wheel(port, (channel, true), at, &mut to);
+                let at = u16::from(value) * 128 + u16::from(key);
+                self.wheel(port, Act::Bend(channel, at), &mut to);
             }
             _ => {}
         }
@@ -180,7 +166,7 @@ impl Hand {
         [key, velocity]: [u8; 2],
         now: u64,
         scales: &[(u64, u16)],
-        mut to: impl FnMut(Act),
+        mut to: impl FnMut(bool, Act),
     ) {
         let note = Note {
             on: 0,
@@ -206,13 +192,14 @@ impl Hand {
             if let Some(own) = &mut self.own {
                 own.strike(id, note);
             }
-            // An effect can go by them beside that.
-            to(Act::On {
+            let on = Act::On {
                 id,
                 channel: note.channel,
                 key: note.key,
                 velocity: note.velocity,
-            });
+            };
+            to(false, on);
+            to(true, on);
         }
         self.next = first.wrapping_add(many);
         self.count += many;
@@ -226,11 +213,16 @@ impl Hand {
         });
     }
     /// Where the wheel is: where it was put last, by whichever keyboard.
-    fn wheel_now(&self, of: (u8, bool)) -> f32 {
+    fn wheel_now(&self, of: (u8, u16)) -> u16 {
         let last = self.wheels.iter().rfind(|w| w.of == of);
-        last.map_or(0., |w| w.at)
+        let rest = Act::moved(of, 0).rest().and_then(|a| a.moves());
+        last.map_or(rest.map_or(0, |r| r.1), |w| w.at)
     }
-    fn wheel(&mut self, port: u16, of: (u8, bool), at: f32, to: &mut impl FnMut(Act)) {
+    fn wheel(&mut self, port: u16, act: Act, to: &mut impl FnMut(bool, Act)) {
+        let Some((of, at)) = act.moves().filter(|_| act.rest().is_some()) else {
+            // It stays where it is.
+            return to(true, act);
+        };
         self.wheels.retain(|w| (w.port, w.of) != (port, of));
         if self.wheels.len() == TOGETHER {
             // There are fewer wheels than places, so one of them has two.
@@ -241,17 +233,19 @@ impl Hand {
             self.wheels.remove(old.unwrap_or(0));
         }
         self.wheels.push(Wheel { port, of, at });
-        to(turned(of, at));
+        turned(act, to);
     }
     /// The wheels of this keyboard no longer count, as in a take. Those of
     /// another do again.
-    fn give_back(&mut self, port: u16, channel: u8, to: &mut impl FnMut(Act)) {
-        for of in [(channel, true), (channel, false)] {
+    fn give_back(&mut self, port: u16, channel: u8, to: &mut impl FnMut(bool, Act)) {
+        let own = |w: &Wheel| w.port == port && w.of.0 == channel;
+        while let Some(i) = self.wheels.iter().position(own) {
+            let of = self.wheels[i].of;
             let was = self.wheel_now(of);
-            self.wheels.retain(|w| (w.port, w.of) != (port, of));
+            self.wheels.remove(i);
             let now = self.wheel_now(of);
             if now != was {
-                to(turned(of, now));
+                turned(Act::moved(of, now), to);
             }
         }
     }
@@ -259,16 +253,28 @@ impl Hand {
         self.pedals.iter().any(|p| p.1 == channel)
     }
     /// One keyboard lets go of its pedal. Another may still hold its own.
-    fn lift(&mut self, port: u16, channel: u8, to: &mut impl FnMut(Act)) {
-        self.pedals.retain(|p| *p != (port, channel));
+    fn lift(&mut self, port: u16, channel: u8, value: u8, to: &mut impl FnMut(bool, Act)) {
+        self.pedals.retain(|p| (p.0, p.1) != (port, channel));
         if !self.pedal(channel) {
             self.end_if(|k| k.up && k.channel == channel, to);
-            if self.whole {
-                to(Act::Control(channel, 64, 0));
-            }
+            to(true, Act::Control(channel, 64, value));
         }
     }
-    fn end(&mut self, key: Key, release: u8, to: &mut impl FnMut(Act)) {
+    /// A key goes up. The pedal may hold its notes.
+    fn raise(&mut self, i: usize, release: u8, to: &mut impl FnMut(bool, Act)) {
+        let key = self.keys[i];
+        for n in 0..key.notes {
+            let id = key.first.wrapping_add(n);
+            to(true, Act::Off { id, release });
+        }
+        self.keys[i].up = true;
+        if !self.pedal(key.channel) {
+            self.keys.remove(i);
+            self.end(key, release, to);
+        }
+    }
+    /// What others get of that they have had as the key went up.
+    fn end(&mut self, key: Key, release: u8, to: &mut impl FnMut(bool, Act)) {
         self.count -= key.notes;
         self.work += key.notes as usize;
         for n in 0..key.notes {
@@ -276,10 +282,10 @@ impl Hand {
             if let Some(own) = &mut self.own {
                 own.end(id);
             }
-            to(Act::Off { id, release });
+            to(false, Act::Off { id, release });
         }
     }
-    fn end_if(&mut self, which: impl Fn(&Key) -> bool, to: &mut impl FnMut(Act)) {
+    fn end_if(&mut self, which: impl Fn(&Key) -> bool, to: &mut impl FnMut(bool, Act)) {
         let mut i = 0;
         while let Some(key) = self.keys.get(i).copied() {
             if which(&key) {
@@ -291,16 +297,15 @@ impl Hand {
         }
     }
     /// A keyboard has gone, and with it all that it holds.
-    pub fn leave(&mut self, port: u16, mut to: impl FnMut(Act)) {
-        self.end_if(|k| k.port == port, &mut to);
-        while let Some(&(_, channel)) = self.pedals.iter().find(|p| p.0 == port) {
-            self.lift(port, channel, &mut to);
+    pub fn leave(&mut self, port: u16, mut to: impl FnMut(bool, Act)) {
+        while let Some(i) = self.keys.iter().position(|k| k.port == port && !k.up) {
+            self.raise(i, RELEASE, &mut to);
+        }
+        while let Some(&(_, channel, _)) = self.pedals.iter().find(|p| p.0 == port) {
+            self.lift(port, channel, 0, &mut to);
         }
         for channel in 0..16 {
             self.give_back(port, channel, &mut to);
-            if self.whole {
-                to(Act::Press(channel, None, 0));
-            }
         }
     }
     /// Lets go of everything. The instrument has to be told as well.
@@ -332,11 +337,12 @@ impl Hand {
 }
 /// Nobody holds a key this long, and nothing overflows on the way there.
 const OPEN: u64 = u64::MAX / 4;
-fn turned((channel, bends): (u8, bool), at: f32) -> Act {
-    match bends {
-        true => Act::Bend(channel, at),
-        false => Act::Wheel(channel, at),
+/// Ours know the bend and the modulation wheel.
+fn turned(act: Act, to: &mut impl FnMut(bool, Act)) {
+    if matches!(act, Act::Bend(..) | Act::Control(_, 1, _)) {
+        to(false, act);
     }
+    to(true, act);
 }
 impl Own {
     fn strike(&mut self, id: u32, note: &Note) {
@@ -389,10 +395,10 @@ mod tests {
     #[test]
     fn wheels_go_back_once_every_keyboard_has_gone() {
         let mut hand = Hand::new(0, &track(vec![]), 48_000, &mut Instrument::default());
-        let (size, mut now) = (hand.wheels.capacity(), [[0f32; 2]; 16]);
-        let mut to = |act| match act {
+        let (size, mut now) = (hand.wheels.capacity(), [[8192u16, 0]; 16]);
+        let mut to = |_, act| match act {
             Act::Bend(c, x) => now[usize::from(c)][0] = x,
-            Act::Wheel(c, x) => now[usize::from(c)][1] = x,
+            Act::Control(c, 1, x) => now[usize::from(c)][1] = x.into(),
             _ => {}
         };
         // The first is the only one on its channel, and counts to the end.
@@ -407,7 +413,7 @@ mod tests {
             hand.leave(port, &mut to);
         }
         assert!(hand.wheels.is_empty() && hand.wheels.capacity() == size);
-        assert_eq!(now, [[0.; 2]; 16]);
+        assert_eq!(now, [[8192, 0]; 16]);
     }
     /// Whatever is played, nothing grows, and every note that began has an end.
     #[test]
@@ -430,18 +436,24 @@ mod tests {
             assert_eq!(hand.touch.strike(NOTE, &[]).len(), many);
             // Far more keys at once than can sound, on many keyboards.
             for n in 0..4000u16 {
-                hand.play(n / 128 + 9, [0x90, (n % 128) as u8, 100], 0, &[], |act| {
-                    if let Act::On { id, .. } = act {
-                        assert!(sounding.insert(id));
-                    }
-                });
+                hand.play(
+                    n / 128 + 9,
+                    [0x90, (n % 128) as u8, 100],
+                    0,
+                    &[],
+                    |others, act| {
+                        if let (false, Act::On { id, .. }) = (others, act) {
+                            assert!(sounding.insert(id));
+                        }
+                    },
+                );
                 assert!(sounding.len() <= TOGETHER);
             }
             assert!(hand.count as usize > TOGETHER - 32);
             assert_eq!(size(&hand), before);
             for port in 9..41 {
-                hand.leave(port, |act| {
-                    if let Act::Off { id, .. } = act {
+                hand.leave(port, |others, act| {
+                    if let (false, Act::Off { id, .. }) = (others, act) {
                         assert!(sounding.remove(&id));
                     }
                 });
@@ -457,9 +469,9 @@ mod tests {
                 } else {
                     c & 127
                 };
-                let act = |act| match act {
-                    Act::On { id, .. } => assert!(sounding.insert(id)),
-                    Act::Off { id, .. } => assert!(sounding.remove(&id)),
+                let act = |others, act| match (others, act) {
+                    (false, Act::On { id, .. }) => assert!(sounding.insert(id)),
+                    (false, Act::Off { id, .. }) => assert!(sounding.remove(&id)),
                     _ => {}
                 };
                 if a == 255 {
@@ -472,8 +484,8 @@ mod tests {
             }
             assert_eq!(size(&hand), before);
             for port in 0..4 {
-                hand.leave(port, |act| {
-                    if let Act::Off { id, .. } = act {
+                hand.leave(port, |others, act| {
+                    if let (false, Act::Off { id, .. }) = (others, act) {
                         assert!(sounding.remove(&id));
                     }
                 });
