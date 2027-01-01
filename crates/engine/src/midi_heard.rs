@@ -306,9 +306,19 @@ pub struct Ears {
 impl Ears {
     /// Each keyboard's messages in the order they were played.
     pub fn hear(&mut self, played: impl IntoIterator<Item = Played>) {
+        self.hear_if(played, |_| true);
+    }
+    /// Keep the keyboard state independent of the recording filter.
+    pub fn hear_if(
+        &mut self,
+        played: impl IntoIterator<Item = Played>,
+        mut keep: impl FnMut(&Played) -> bool,
+    ) {
         for one in played {
             self.hands.play(&one.port, one.at, one.bytes, |_| {});
-            if let Some(take) = &mut self.take {
+            if let Some(take) = &mut self.take
+                && keep(&one)
+            {
                 self.full |= take.len() >= MOST;
                 if !self.full {
                     take.push(one);
@@ -318,13 +328,17 @@ impl Ears {
     }
     /// A take begins with what is held now.
     pub fn begin(&mut self) {
+        self.begin_if(|_| true);
+    }
+    /// Filter notes already down at the capture boundary too.
+    pub fn begin_if(&mut self, keep: impl FnMut(&Played) -> bool) {
         self.full = false;
         let held = self.hands.all().into_iter().map(|d| Played {
             port: d.port.clone(),
             at: d.at,
             bytes: d.bytes,
         });
-        self.take = Some(held.collect());
+        self.take = Some(held.filter(keep).collect());
     }
     /// All that was played since then, in order. Refused if not all of it could
     /// be kept, along with what could.
