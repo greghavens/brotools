@@ -736,7 +736,8 @@ impl Studio {
             .into_iter()
             .filter_map(|j| {
                 let track = &doc.tracks[j];
-                if track.kind() == brotools_engine::Kind::Folder {
+                if (j != i && !board::seen(doc, j)) || track.kind() == brotools_engine::Kind::Folder
+                {
                     return None;
                 }
                 let next = match view {
