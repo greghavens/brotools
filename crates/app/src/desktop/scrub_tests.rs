@@ -22,6 +22,42 @@ fn the_scrubber_plays_under_the_hand_both_ways_and_leaves_the_insertion_there() 
     ];
     assert_eq!(under(&rows, 0, egui::pos2(5., 48.), None, None), [0, 1]);
 
+    let mut trim = Window::new()?;
+    trim.studio.tool = Tool::Trim;
+    trim.studio.warps.scrub_trim = true;
+    let original = trim.studio.doc.clone();
+    let edge = |w: &Window, i: usize| w.studio.doc.as_ref().unwrap().tracks[i].clips[0].start;
+    for (height, both) in [(0.5, false), (0.97, true)] {
+        let from = trim.at(0.2, 0, height);
+        let to = trim.at(0.4, 0, height);
+        trim.drag(from, to);
+        assert!(
+            edge(&trim, 0).abs_diff(19200) < 100,
+            "{} {}",
+            edge(&trim, 0),
+            trim.studio.status
+        );
+        assert_eq!(edge(&trim, 1) > 0, both);
+        trim.studio.run(Action::Undo(false))?;
+        assert_eq!(trim.studio.doc, original);
+    }
+    let from = trim.at(0.72, 0, 0.5);
+    let to = trim.at(0.58, 0, 0.5);
+    trim.frame(vec![egui::Event::PointerMoved(from)]);
+    trim.button(from, true);
+    trim.frame(vec![egui::Event::PointerMoved(to)]);
+    assert!(trim.studio.scrub.as_ref().is_some_and(|s| s.trim.is_some()));
+    assert_eq!(trim.studio.doc, original);
+    trim.frame(vec![egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    }]);
+    trim.button(to, false);
+    assert_eq!(trim.studio.doc, original);
+
     // A recording that only rises falls while it is played backwards.
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("rise.wav");
