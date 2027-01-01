@@ -16,17 +16,17 @@ fn batch_preset_menus_replace_and_recall_across_both_dialogs() -> Result<()> {
     };
     let mut rule = brotools_engine::BatchRename::default();
     rule.replace.with = "New rule".into();
-    w.studio.clip_list.dialog = Some(Dialog::Batch(Box::new((rule.clone(), false))));
+    w.studio.clip_list.dialog = Some(Dialog::Batch(Box::new((rule.clone(), false)), false));
     click(&mut w, "Save Preset");
     click(&mut w, "Replace Preset 1");
     assert_eq!(
         w.studio.preferences.rename[0],
         Some((rule.clone(), Some(false)))
     );
-    w.studio.clip_list.dialog = Some(Dialog::Batch(Box::new((Default::default(), true))));
+    w.studio.clip_list.dialog = Some(Dialog::Batch(Box::new((Default::default(), true)), false));
     click(&mut w, "Load Preset");
     click(&mut w, "Preset 1");
-    let Some(Dialog::Batch(clip)) = w.studio.clip_list.dialog.take() else {
+    let Some(Dialog::Batch(clip, false)) = w.studio.clip_list.dialog.take() else {
         panic!("missing clip dialog")
     };
     assert_eq!(*clip, (rule.clone(), false));
@@ -260,7 +260,11 @@ fn compact_refresh_refusal_removes_published_media() -> Result<()> {
     staged.minimum_frames = Some(brotools_engine::LATEST + 1);
     let revision = w.studio.revision();
     let job = std::thread::spawn(move || Ok((staged, files)));
-    w.studio.exporting = Some(super::super::export_ptx::Exporting::Compact(revision, job));
+    w.studio.exporting = Some(super::super::export_ptx::Exporting::Compact(
+        revision,
+        job,
+        "Compacted",
+    ));
     let ctx = egui::Context::default();
     let until = Instant::now() + Duration::from_secs(20);
     while w.studio.is_exporting() {
@@ -307,6 +311,31 @@ fn compact_makes_new_media_and_keeps_the_original_and_undo() -> Result<()> {
     let mut w = listed()?;
     let home = w.studio.path.parent().unwrap().to_owned();
     let original = std::fs::read(home.join("one.wav"))?;
+    let mut renamed = doc(&w).clone();
+    let row = renamed.loose[0].row();
+    let second = renamed.loose[1].row();
+    let folder = home.join("Audio Files");
+    std::fs::create_dir_all(&folder)?;
+    let existing = folder.join("Existing.wav");
+    std::fs::write(&existing, b"retain")?;
+    let reserved = Default::default();
+    let named = [(row.clone(), "New".into()), (second, "Existing".into())].into();
+    assert!(
+        renamed
+            .name_recordings(&w.studio.path, &named, &reserved)
+            .is_err()
+    );
+    assert_eq!(&renamed, doc(&w));
+    assert!(!folder.join("New.wav").exists());
+    assert_eq!(std::fs::read(&existing)?, b"retain");
+    std::fs::remove_file(existing)?;
+    let named = [(row, "New".into())].into();
+    let copies = renamed.name_recordings(&w.studio.path, &named, &reserved)?;
+    assert_eq!(copies.len(), 1);
+    assert_eq!(home.join(&renamed.loose[0].media), folder.join("New.wav"));
+    assert_eq!(std::fs::read(folder.join("New.wav"))?, original);
+    assert_eq!(std::fs::read(home.join("one.wav"))?, original);
+    std::fs::remove_file(folder.join("New.wav"))?;
     let d = w.studio.doc.as_mut().unwrap();
     let clip = &mut d.loose[0];
     clip.offset = 1200;
