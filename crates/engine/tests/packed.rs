@@ -129,10 +129,16 @@ fn packed_files_become_the_audio_they_hold() -> Result<()> {
         first[21..25].copy_from_slice(b"Info");
         first[29..33].copy_from_slice(maker);
         first[50..53].copy_from_slice(&[0x24, 0x03, 0xe8]);
-        let cut = frame(20)[..300].to_vec();
-        let all = [first, frame(20), frame(20), frame(20), frame(20), cut];
+
+        let all = [first, frame(20), frame(20), frame(20), frame(20)];
         std::fs::write(&path, all.concat())?;
         assert_eq!(heard(&path)?.len(), long);
+        for bytes in [4, 300] {
+            let mut truncated = all.concat();
+            truncated.extend_from_slice(&frame(20)[..bytes]);
+            std::fs::write(&path, truncated)?;
+            assert!(heard(&path).is_err());
+        }
     }
     Ok(())
 }
