@@ -2,6 +2,30 @@ use super::tools::tests::Window;
 use super::*;
 use serde_json::json;
 
+#[test]
+fn rename_presets_keep_clip_order_and_isolate_bad_slots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    let mut studio = Studio::default();
+    studio.preferences.file = Some(file.clone());
+    let mut how = brotools_engine::BatchRename::default();
+    how.extend.on = true;
+    how.extend.prefix = Some("Gtr ".into());
+    studio.keep_rename(0, (how.clone(), None));
+    studio.keep_rename(7, (how.clone(), Some(false)));
+    how.numbers.places = usize::MAX;
+    studio.keep_rename(0, (how.clone(), Some(true)));
+    let mut read = Preferences {
+        file: Some(file),
+        ..Default::default()
+    };
+    read.load(&mut Default::default(), &mut false, &mut Default::default());
+    assert!(read.rename[0].is_none());
+    let (saved, order) = read.rename[7].as_ref().ok_or("missing preset")?;
+    assert_eq!(*order, Some(false));
+    assert_eq!(saved.run(&["One"])?, ["Gtr One"]);
+    Ok(())
+}
 fn draft(follows: bool) -> Draft {
     Draft {
         follows,
