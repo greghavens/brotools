@@ -344,8 +344,6 @@ type Opened = (Ready, Arc<Wishes>, Consumer<Arc<Table>>);
 pub(super) enum Word {
     Open(Whole, SyncSender<Result<Opened>>),
     Save(SyncSender<Saved>),
-    /// Takes back a state while it plays, and answers with its controls by then.
-    Lay(Arc<[u8]>, SyncSender<Result<Arc<Table>>>),
     /// Stop it here, start it again and give it back.
     Again(Stopped, SyncSender<Result<Ready>>),
     Close(Stopped),
@@ -466,10 +464,6 @@ impl Main {
                     let saved = own.as_mut().map_or(Saved::Nothing, One::save);
                     let _ = answer.send(saved);
                 }
-                Ok(Word::Lay(state, answer)) => {
-                    let one = own.as_mut().ok_or("there is no plug-in".into());
-                    let _ = answer.send(one.and_then(|one| one.lay(&state)));
-                }
                 Ok(Word::Show(show, make, talk)) => open.show(&mut own, &show, make, talk),
                 Ok(Word::Hide(close)) => {
                     open.hide(&mut own);
@@ -560,14 +554,6 @@ impl One {
         let own = plugin.get_extension::<PluginState>();
         let own = own.ok_or("the plug-in takes back no state")?;
         Ok(own.load(&plugin, &mut state)?)
-    }
-    /// CLAP lets the main thread do that while it plays.
-    fn lay(&mut self, state: &[u8]) -> Result<Arc<Table>> {
-        self.load(state)?;
-        self.wishes.scan.store(false, Relaxed);
-        let stamp = self.maker.stamp();
-        let (knobs, omitted) = self.knobs();
-        Ok(self.maker.keep(Table::new(knobs, omitted, stamp)))
     }
     /// Sets controls before it starts, as its delay can depend on them.
     /// They keep to the same rule as those that a hand moves.
