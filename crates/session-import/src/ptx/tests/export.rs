@@ -714,12 +714,23 @@ fn instrument_tracks_go_along_in_an_export() {
     now.tracks.insert(0, keys);
     now.tracks.push(Track::auxiliary("Hall".into()));
     now.bind_media(&project).unwrap();
+    // The last note is under a muted clip, which the view of the notes does not change.
+    now.show_note_clips(0, true).unwrap();
+    now.settle_note_clips(None).unwrap();
+    let whole = now.tracks[0].clips.clone();
+    now.split(0, 0, 96_000).unwrap();
+    let mut upper = now.tracks[0].clips.pop().unwrap();
+    (upper.muted, upper.props.layer) = (true, 1);
+    now.tracks[0].clips = [whole, vec![upper]].concat();
+    now.show_note_clips(0, false).unwrap();
 
     let to = dir.path().join("Song");
     let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
     let lost = [
         "its instrument. It is silent there until you insert one",
         "its controllers, like the sustain pedal",
+        "its muted MIDI clips, which are left out (1)",
+        "its release velocities, which do not come back (1)",
     ];
     assert_eq!(
         made.missing,
@@ -746,8 +757,6 @@ fn instrument_tracks_go_along_in_an_export() {
             (600 * q, 9, 64, 100),
             (960 * q, 8, 90, 0),
             (1_441 * q + 160, 8, 64, 0),
-            (1_920 * q, 9, 60, 1),
-            (2_880 * q, 8, 60, 0),
         ]
     );
 }
