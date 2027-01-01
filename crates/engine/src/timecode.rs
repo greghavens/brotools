@@ -360,11 +360,15 @@ impl Session {
                     late(&mut point.frame)?;
                 }
             }
+            let places = track.routing.sends.iter_mut().map(|s| &mut s.surround);
+            let places = places.chain([&mut track.props.surround]).flatten();
+            let places = places.filter(|s| s.is_ridden());
+            let places = places.flat_map(|s| s.every_line());
             let moves = track.inserts.iter_mut().flat_map(|i| i.moves.values_mut());
-            for point in moves.flat_map(Arc::make_mut) {
+            for point in moves.chain(places).flat_map(Arc::make_mut) {
                 late(&mut point.frame)?;
             }
-            let frozen = track.frozen.iter_mut().flat_map(|f| &mut f.clips);
+            let frozen = track.frozen.iter_mut().flat_map(|f| f.every_mut());
             for clip in track.clips.iter_mut().chain(frozen) {
                 late(&mut clip.start)?;
                 let end = clip.start.checked_add(clip.frames);

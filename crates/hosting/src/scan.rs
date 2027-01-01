@@ -38,6 +38,9 @@ const FILES: usize = 4096;
 /// The largest list that is written or read.
 const STORE: usize = 256 << 20;
 const VERSION: u32 = 2;
+/// Goes up when more plug-ins can be opened than before. What was refused with a lower one
+/// is looked at once more. What crashed or hung is not.
+const ABLE: u32 = 1;
 /// Ahead of what the first version of the list knew a file by.
 const BEFORE: &str = "1:";
 
@@ -343,6 +346,9 @@ pub struct Entry {
     /// It was there the last time, and could be read. Only then it is offered.
     pub here: bool,
     pub outcome: Outcome,
+    /// What the scan that looked into it could open, see `ABLE`.
+    #[serde(default)]
+    able: u32,
 }
 impl Entry {
     fn is(&self, own: &Identity) -> bool {
@@ -413,6 +419,7 @@ impl List {
             sha256: format!("{BEFORE}{}", o.sha256),
             here: o.here,
             outcome: o.outcome,
+            able: 0,
         });
         Some(Self {
             version: VERSION,
@@ -703,6 +710,7 @@ impl Scan<'_> {
             sha256: own.sha256,
             here: true,
             outcome,
+            able: ABLE,
         };
         // Nothing is known of it now, which is no news of what was.
         let unread = |why: String| match old {
@@ -727,8 +735,17 @@ impl Scan<'_> {
             let as_before = |o: &Entry| o.before().is_some() && o.size == own.size;
             let same = old.filter(|o| o.is(&own) || as_before(o));
             let same = same.or_else(|| known.bad(&own));
-            if let Some(same) = same.filter(|s| !matches!(s.outcome, Outcome::Refused(_))) {
-                return Ok(entry(own, same.outcome.clone()));
+            let again = |s: &Entry| match &s.outcome {
+                Outcome::Refused(_) => true,
+                Outcome::Foreign => s.able < ABLE,
+                Outcome::Found(all) => s.able < ABLE && all.iter().any(|f| f.not.is_some()),
+                _ => false,
+            };
+            if let Some(same) = same.filter(|s| !again(s)) {
+                return Ok(Entry {
+                    able: same.able,
+                    ..entry(own, same.outcome.clone())
+                });
             }
         }
         // One that cannot be named to a helper later is of no use now.
@@ -942,6 +959,7 @@ mod tests {
             file: "/a".into(),
             size: 1,
             sha256: String::new(),
+            able: ABLE,
             here: true,
             outcome: Outcome::Refused("x".repeat(size)),
         };

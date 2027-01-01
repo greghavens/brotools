@@ -399,6 +399,7 @@ fn curves_of_a_session_that_is_gone_are_let_go_of() -> Result<()> {
 fn a_frozen_track_shows_its_curve_and_keeps_it() -> Result<()> {
     let mut w = window(Tool::Grab)?;
     w.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(brotools_engine::Frozen {
+        more: vec![],
         made: 1,
         lead: 0,
         shift: 0,
@@ -762,6 +763,7 @@ fn a_nudge_is_refused_where_an_edit_is() -> Result<()> {
     let (a, b) = (at(&w, 0.4, 0.1), at(&w, 0.6, 0.1));
     drag(&mut w, a, b, Modifiers::NONE);
     w.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(brotools_engine::Frozen {
+        more: vec![],
         made: 1,
         lead: 0,
         shift: 0,

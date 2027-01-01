@@ -505,7 +505,9 @@ impl Track {
         (self.gain_points, self.pan_points) = Default::default();
         self.mute_points = Default::default();
         self.inserts.iter_mut().for_each(|i| i.moves.clear());
+        self.props.surround.iter_mut().for_each(|s| s.rest());
         for send in &mut self.routing.sends {
+            send.surround.iter_mut().for_each(|s| s.rest());
             (send.gain_points, send.pan_points) = Default::default();
             send.mute_points = Default::default();
             if let Some(still) = send.still.take() {
@@ -542,6 +544,9 @@ impl Track {
             let held = self.frozen.as_ref().map_or(0, |f| f.inserts);
             let open = self.inserts.iter_mut().skip(held);
             open.for_each(|i| i.settle(frame));
+            let places = self.routing.sends.iter_mut().map(|s| &mut s.surround);
+            let places = places.chain([&mut self.props.surround]).flatten();
+            places.for_each(|s| s.settle(frame));
             self.props.automation.still = Some(Still { gain, pan });
             return;
         }

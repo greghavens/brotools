@@ -283,3 +283,121 @@ fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
     assert!(told.to_string().contains("cannot play on a surround bus"));
     Ok(())
 }
+#[test]
+fn a_surround_bus_sounds_the_same_frozen_and_committed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Song.brotools");
+    let files = ["Near", "Far"].map(|n| dir.path().join(format!("{n}.wav")));
+    tone(&files[0], 440.)?;
+    tone(&files[1], 1_000.)?;
+    let mut doc = Session::stems(&path, &files)?;
+    for t in &mut doc.tracks {
+        t.pan = Some(Pan {
+            left: 0.,
+            right: None,
+            center: -3.,
+        });
+        t.routing.output = Some("Bed".into());
+    }
+    // One goes from the left to the right by its automation, and into the LFE at once.
+    // The other stands in the middle.
+    let point = |frame, gain, step| GainPoint { frame, gain, step };
+    doc.tracks[1].props.surround = Some(Box::default());
+    let mut moves = Surround::default();
+    let front = vec![point(0, 1., false), point(20_000, 0., false)];
+    moves.set_line(Axis::Front, front.into());
+    let lfe = vec![point(0, 0., true), point(10_000, 0.5, false)];
+    moves.set_line(Axis::Lfe, lfe.into());
+    doc.tracks[0].props.surround = Some(Box::new(moves));
+    let plug = |id: &str, set: &[(&str, f32)]| {
+        let mut plug = plugins::Insert::new(id);
+        let set = set.iter().map(|(id, x)| ((*id).to_owned(), *x));
+        plug.params = set.collect();
+        plug
+    };
+    let mut bed = Track::auxiliary("Bed".into());
+    bed.routing.wide = Some(Layout::Seven);
+    bed.routing.output = Some("Room".into());
+    bed.gain_points = vec![point(0, 0.2, false), point(30_000, 1., false)].into();
+    let hard = [("threshold", -30.), ("ratio", 10.)];
+    bed.inserts = vec![plug("comp", &hard), plug("limiter", &[])];
+    // The other one plays on, and its key is the bus.
+    let mut ducked = doc.tracks[1].clone();
+    ducked.name = "Ducked".into();
+    ducked.routing.output = None;
+    // That is after its compressor, and so not loud.
+    let mut keyed = plug("comp", &[("threshold", -50.), ("ratio", 10.)]);
+    keyed.key = Some("Bed".into());
+    ducked.inserts = vec![keyed];
+    doc.tracks.extend([bed, ducked]);
+    doc.outputs = vec![HardwareOutput {
+        name: "Room".into(),
+        stereo: true,
+        wide: Some(Layout::Seven),
+        ..Default::default()
+    }];
+    // The master and each pair of the output, from the first frame on.
+    let play = |doc: &Session| -> Result<Vec<Vec<[f32; 2]>>> {
+        let mut player = doc.for_width(Some(8)).prepare(&path)?;
+        player.open_outputs(1_024);
+        player.play();
+        let late = player.latency();
+        let mut all = vec![vec![]; 5];
+        for _ in 0..47 {
+            let mut out = [[0.; 2]; 1_024];
+            player.render(&mut out);
+            all[0].extend(out);
+            let heard = player.placed().filter(|p| p.1.0 < 8);
+            for (to, (.., own)) in all[1..].iter_mut().zip(heard) {
+                to.extend(own);
+            }
+        }
+        all.iter_mut().for_each(|own| drop(own.drain(..late)));
+        Ok(all)
+    };
+    let same = |a: &[Vec<[f32; 2]>], b: &[Vec<[f32; 2]>]| {
+        let both = a.iter().zip(b);
+        both.fold(true, |same, (a, b)| {
+            same && a.iter().zip(b).all(|(a, b)| a == b)
+        })
+    };
+    let plain = play(&doc)?;
+    let loud = |own: &[[f32; 2]], side: usize| own.iter().fold(0f32, |m, x| m.max(x[side].abs()));
+    assert!(loud(&plain[1][..2_000], 0) > 0.01 && loud(&plain[1][..2_000], 1) < 0.01);
+    assert!(loud(&plain[2][..9_000], 1) == 0. && loud(&plain[2][10_000..], 1) > 0.01);
+    let mut alone = doc.clone();
+    alone.tracks[2].mute = true;
+    let free = play(&alone)?;
+    assert!(loud(&plain[0][9_000..], 0) < 0.5 * loud(&free[0][9_000..], 0));
+    let mut pool = MediaPool::default();
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    // A file for each pair, and everything as it was again.
+    let mut frozen = doc.clone();
+    let made = frozen.freeze_tracks(&path, &mut pool, &[(2, None)], &reserved, &watch)?;
+    assert_eq!(made.len(), 4);
+    assert!(same(&plain, &play(&frozen)?));
+    let saved = dir.path().join("Frozen.brotools");
+    frozen.save_new(&saved)?;
+    assert_eq!(Session::load(&saved)?, frozen);
+    assert!(frozen.unfreeze_tracks(&[2].into()) && frozen == doc);
+    // A track for each pair. What listened to the bus has to go first.
+    doc.tracks[3].inserts.clear();
+    let plain = play(&doc)?;
+    let options = Commit {
+        tracks: [2].into(),
+        up_to: None,
+        range: None,
+        consolidate: false,
+        volume: false,
+        pan: false,
+        sends: true,
+        groups: true,
+        after_last: false,
+        source: CommitSource::HideInactive,
+    };
+    let made = doc.commit_tracks(&path, &mut pool, &options, &reserved, &watch)?;
+    assert_eq!(made.tracks, (3..7).collect());
+    assert_eq!(doc.tracks[4].name, "Bed C LFE.cm");
+    assert!(same(&plain, &play(&doc)?));
+    Ok(())
+}

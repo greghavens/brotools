@@ -105,6 +105,7 @@ mod tests {
     fn frozen_plug_ins_can_be_safe() -> Result<()> {
         let mut doc = doc();
         doc.tracks[0].frozen = Some(Box::new(crate::Frozen {
+            more: vec![],
             made: 1,
             lead: 0,
             shift: 0,

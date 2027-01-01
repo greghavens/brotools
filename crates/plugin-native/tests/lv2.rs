@@ -27,17 +27,20 @@ PREFIX urid: <http://lv2plug.in/ns/ext/urid#>
     doap:maintainer [ foaf:name """Bro
 Tools""" ; ] ;
     lv2:minorVersion 2 ; lv2:microVersion 4 ;
-    lv2:requiredFeature urid:map ; lv2:optionalFeature lv2:hardRTCapable ;
+    lv2:requiredFeature urid:map , <http://lv2plug.in/ns/ext/worker#schedule> ; lv2:optionalFeature lv2:hardRTCapable ;
     lv2:port [ a lv2:AudioPort, lv2:InputPort ; lv2:index 0 ; lv2:symbol "in" ],
         [ a lv2:OutputPort, lv2:AudioPort ; lv2:index 1 ; lv2:symbol "out" ] ,
         [ a lv2:InputPort , lv2:ControlPort ; lv2:index 2 ; lv2:symbol "level" ; lv2:name "Level" ;
           lv2:default 1.0 ; lv2:minimum 0 ; lv2:maximum 4e0 ;
-          lv2:scalePoint [ <http://www.w3.org/1999/02/22-rdf-syntax-ns#value> 1.0 ] ] ,
+          <http://lv2plug.in/ns/extensions/units#unit> <http://lv2plug.in/ns/extensions/units#db> ;
+          lv2:scalePoint [ <http://www.w3.org/1999/02/22-rdf-syntax-ns#value> 1.0 ] ,
+            [ <http://www.w3.org/1999/02/22-rdf-syntax-ns#value> 4 ;
+              <http://www.w3.org/2000/01/rdf-schema#label> "Full" ] ] ,
         [ a lv2:OutputPort, lv2:ControlPort ; lv2:index 3 ; lv2:symbol "late" ;
           lv2:portProperty lv2:reportsLatency ] ,
         [ a lv2:InputPort, atom:AtomPort ; lv2:index 4 ; lv2:symbol "events" ] .
 <http://example.org/hard> doap:name "Hard" ;
-    lv2:requiredFeature <http://lv2plug.in/ns/ext/worker#schedule> .
+    lv2:requiredFeature <http://lv2plug.in/ns/ext/state#makePath> .
 "#;
 
 #[test]
@@ -55,7 +58,14 @@ fn an_lv2_effect_is_found_and_heard_with_its_settings() -> Result<()> {
     let bundle = folder.join("Soft.lv2");
     std::fs::create_dir_all(&bundle)?;
     let library = format!("{first}soft{last}");
-    std::fs::copy(built.join("examples").join(&library), bundle.join(&library))?;
+    // It can also lie elsewhere, with a link to it in the bundle.
+    let own = match cfg!(unix) {
+        true => target.path().join(&library),
+        false => bundle.join(&library),
+    };
+    std::fs::copy(built.join("examples").join(&library), &own)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&own, bundle.join(&library))?;
     std::fs::write(
         bundle.join("manifest.ttl"),
         MANIFEST.replace("LIBRARY", &library),
@@ -79,7 +89,7 @@ fn an_lv2_effect_is_found_and_heard_with_its_settings() -> Result<()> {
     assert!(
         hard.not
             .as_ref()
-            .is_some_and(|n| n.contains("worker#schedule"))
+            .is_some_and(|n| n.contains("state#makePath"))
     );
 
     let mut kept = Foreign {
@@ -97,6 +107,7 @@ fn an_lv2_effect_is_found_and_heard_with_its_settings() -> Result<()> {
         (knobs.len(), &*knobs[0].name, knobs[0].most),
         (1, "Level", 4.)
     );
+    assert_eq!([1., 4.].map(|x| knobs[0].text(x)), ["1.00 dB", "Full"]);
     // Its control and its own state are in what is kept.
     hosting.keep_in(&mut kept);
     kept.values = Default::default();

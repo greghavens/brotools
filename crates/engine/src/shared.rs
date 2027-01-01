@@ -329,7 +329,10 @@ impl Post {
         let own = |t: &Track| {
             let props = &t.props;
             let bare = props.shared.is_none() && props.within.is_none() && props.groups.is_empty();
-            let clips = t.clips.iter().chain(t.frozen.iter().flat_map(|f| &f.clips));
+            let clips = t
+                .clips
+                .iter()
+                .chain(t.frozen.iter().flat_map(|f| f.every()));
             let names = clips.filter_map(|c| c.props.name.as_ref());
             let names = names.chain([&t.name]).all(|n| n.len() <= 1_000);
             kind(t) && bare && names && t.origin.is_none()
@@ -830,8 +833,8 @@ impl Session {
         let own = lone.tracks.clone();
         lone.name_as_listed();
         for (t, own) in lone.tracks.iter_mut().zip(&own) {
-            let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
-            let had = own.frozen.iter().flat_map(|f| &f.clips);
+            let frozen = t.frozen.iter_mut().flat_map(|f| f.every_mut());
+            let had = own.frozen.iter().flat_map(|f| f.every());
             let had = own.clips.iter().chain(had);
             for (c, had) in t.clips.iter_mut().chain(frozen).zip(had) {
                 if had.props.name.is_none() && !c.media.as_os_str().is_empty() {

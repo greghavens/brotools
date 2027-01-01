@@ -6,15 +6,26 @@
 //! nothing to lose.
 use brotools_hosting::{
     Result,
-    lv2::{FIXED, KEPT, OPTIONS, URID_MAP, URID_UNMAP},
+    lv2::{FIXED, KEPT, OPTIONS, URID_MAP, URID_UNMAP, WORKER},
     wire::Spot,
 };
+use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_char, c_void},
     marker::PhantomData,
+    mem::MaybeUninit,
     path::Path,
     ptr::{NonNull, null, null_mut},
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{
+            AtomicBool, AtomicPtr, AtomicU64,
+            Ordering::{Acquire, Release},
+        },
+    },
+    thread::{self, JoinHandle, Thread},
+    time::{Duration, Instant},
 };
 
 type This = *mut c_void;
@@ -53,6 +64,18 @@ pub struct Map {
 struct Unmap {
     own: This,
     unmap: unsafe extern "C" fn(This, u32) -> *const c_char,
+}
+type Respond = unsafe extern "C" fn(This, u32, *const c_void) -> i32;
+#[repr(C)]
+pub struct WorkerInterface {
+    pub work: Option<unsafe extern "C" fn(This, Respond, This, u32, *const c_void) -> i32>,
+    pub response: Option<unsafe extern "C" fn(This, u32, *const c_void) -> i32>,
+    pub end: Option<unsafe extern "C" fn(This) -> i32>,
+}
+#[repr(C)]
+struct Schedule {
+    own: This,
+    schedule: unsafe extern "C" fn(This, u32, *const c_void) -> i32,
 }
 #[repr(C)]
 struct Choice {
@@ -108,7 +131,7 @@ extern "C" fn unmap(_: This, number: u32) -> *const c_char {
         .map_or(null(), |n| n.as_ptr())
 }
 
-/// What every plug-in is given, ended by a null.
+/// What every plug-in is given, besides what is its own.
 struct Given(Vec<*const Feature>);
 // SAFETY: it leads only to what is made once, never changed and never let go of.
 #[allow(unsafe_code)]
@@ -116,7 +139,7 @@ unsafe impl Send for Given {}
 // SAFETY: the same.
 #[allow(unsafe_code)]
 unsafe impl Sync for Given {}
-fn given(rate: u32, block: u32) -> *const *const Feature {
+fn given(rate: u32, block: u32) -> &'static [*const Feature] {
     static GIVEN: OnceLock<Given> = OnceLock::new();
     fn keep<T>(own: T) -> *const T {
         Box::leak(Box::new(own))
@@ -171,10 +194,9 @@ fn given(rate: u32, block: u32) -> *const *const Feature {
             one(FIXED, null()),
         ];
         all.extend(KEPT.map(|uri| one(uri, null())));
-        all.push(null());
         Given(all)
     });
-    all.0.as_ptr()
+    &all.0
 }
 // SAFETY: it was leaked a moment ago, so it is there for good.
 #[allow(unsafe_code)]
@@ -264,6 +286,16 @@ impl Memory {
         let [a, b, c, d] = size.to_ne_bytes();
         let [e, f, g, h] = kind.to_ne_bytes();
         own.2 = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
+        own
+    }
+    /// With a copy of these, which lie where any kind of number can be read.
+    fn copy(bytes: &[u8]) -> Self {
+        let mut own = Self::new(bytes.len());
+        for (to, from) in own.places().iter_mut().zip(bytes.chunks(8)) {
+            let mut eight = [0; 8];
+            eight[..from.len()].copy_from_slice(from);
+            *to = u64::from_ne_bytes(eight);
+        }
         own
     }
     /// All of it as samples, the first of which is the value of a control.
@@ -499,11 +531,308 @@ unsafe extern "C" fn retrieve(
     one.4.0.as_ptr().cast::<c_void>().cast_const()
 }
 
+/// The most bytes of a question to the worker of a plug-in and of its answer, and how many
+/// of each can wait. What does not fit is refused, and the plug-in is told so.
+const LONG: usize = 8 << 10;
+const MANY: usize = 64;
+/// How many answers a block gives back. The rest comes with the next one. For a file all
+/// come back at once: so many questions and answers fit into a block, and so many questions
+/// can come out of one another. More than that is the end of the file.
+const ANSWERS: u32 = 16;
+const OFFLINE: u32 = 1024;
+const DEEP: u32 = 8;
+/// As long as one piece of work may take, and for how long it is waited for.
+const HANGS: Duration = Duration::from_secs(10);
+pub const WAITS: Duration = Duration::from_secs(1);
+/// Bytes of a plug-in. Nobody reads them here, as some of them may mean nothing.
+struct Parcel {
+    size: u32,
+    data: [MaybeUninit<u64>; LONG / 8],
+}
+impl Parcel {
+    /// What a plug-in is told if that does not go.
+    fn fits(size: u32, data: *const c_void) -> std::result::Result<(), i32> {
+        match size as usize {
+            0 => Ok(()),
+            _ if data.is_null() => Err(FAILED),
+            long if long > LONG => Err(FULL),
+            _ => Ok(()),
+        }
+    }
+    // SAFETY: there are as many bytes, and they fit.
+    #[allow(unsafe_code)]
+    unsafe fn copy(size: u32, data: *const c_void) -> Self {
+        let mut own = Self {
+            size,
+            data: [MaybeUninit::uninit(); LONG / 8],
+        };
+        if size > 0 {
+            let to = own.data.as_mut_ptr().cast::<u8>();
+            unsafe { std::ptr::copy_nonoverlapping(data.cast(), to, size as usize) };
+        }
+        own
+    }
+    fn data(&self) -> *const c_void {
+        match self.size {
+            0 => null(),
+            _ => self.data.as_ptr().cast(),
+        }
+    }
+}
+/// What a plug-in is told.
+const DONE: i32 = 0;
+const FAILED: i32 = 1;
+const FULL: i32 = 2;
+
+/// Where a thread is in a plug-in right now, for what it may ask for from there.
+#[derive(Clone, Copy, PartialEq)]
+enum In {
+    Run,
+    /// Like in a block, but nothing new may be asked for.
+    Settle,
+    Restore,
+    Work,
+}
+thread_local! {
+    static HERE: Cell<Option<(*const Work, In)>> = const { Cell::new(None) };
+}
+/// Is there for as long as the thread is in there.
+struct Stay(Option<(*const Work, In)>);
+impl Stay {
+    fn new(own: &Work, place: In) -> Self {
+        Self(HERE.replace(Some((own, place))))
+    }
+}
+impl Drop for Stay {
+    fn drop(&mut self) {
+        HERE.set(self.0);
+    }
+}
+/// The way between the audio of a plug-in and its work. All room is made ahead. Live, a
+/// thread of its own does the work, and for a file the audio does it at once.
+struct Work {
+    plugin: NonNull<c_void>,
+    table: &'static WorkerInterface,
+    offline: bool,
+    audio: Ahead,
+    /// Only for whoever does the work, which is never the audio while that is live.
+    behind: Mutex<(Consumer<Parcel>, Producer<Parcel>)>,
+    worker: OnceLock<Thread>,
+    /// How many questions are answered.
+    done: AtomicU64,
+    /// Since when it works on one, in milliseconds from `first`, or zero.
+    since: AtomicU64,
+    first: Instant,
+    ends: AtomicBool,
+}
+/// What only the thread of the audio comes to, or the main one while that waits for it.
+struct Ahead {
+    ways: RefCell<(Producer<Parcel>, Consumer<Parcel>)>,
+    asked: Cell<u64>,
+    left: Cell<u32>,
+    deep: Cell<u32>,
+    /// Something of a block for a file did not fit.
+    spent: Cell<bool>,
+}
+// SAFETY: two never have `audio` at once: `schedule` refuses everybody but the thread that
+// is in `run` or `restore`, and `lv2.rs` keeps to one of these at a time. What it leads to
+// may go from thread to thread.
+#[allow(unsafe_code)]
+unsafe impl Send for Work {}
+// SAFETY: the same.
+#[allow(unsafe_code)]
+unsafe impl Sync for Work {}
+impl Work {
+    fn new(plugin: NonNull<c_void>, table: &'static WorkerInterface, offline: bool) -> Self {
+        let (ask, asked) = RingBuffer::new(MANY);
+        let room = if offline { OFFLINE as usize } else { MANY };
+        let (answer, answers) = RingBuffer::new(room);
+        Self {
+            plugin,
+            table,
+            offline,
+            audio: Ahead {
+                ways: RefCell::new((ask, answers)),
+                asked: Cell::new(0),
+                left: Cell::new(0),
+                deep: Cell::new(0),
+                spent: Cell::new(false),
+            },
+            behind: Mutex::new((asked, answer)),
+            worker: OnceLock::new(),
+            done: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            first: Instant::now(),
+            ends: AtomicBool::new(false),
+        }
+    }
+    fn now(&self) -> u64 {
+        self.first.elapsed().as_millis() as u64 + 1
+    }
+    /// Never two at once: live only its own thread comes here, and the main one while that
+    /// has nothing to do yet.
+    fn work(&self, size: u32, data: *const c_void) -> i32 {
+        let Some(work) = self.table.work else {
+            return FAILED;
+        };
+        let _stay = Stay::new(self, In::Work);
+        let own = (&raw const *self).cast_mut().cast();
+        // SAFETY: the plug-in is there for longer than this, and so are the bytes.
+        #[allow(unsafe_code)]
+        unsafe {
+            work(self.plugin.as_ptr(), respond, own, size, data)
+        }
+    }
+    /// The thread that works live. It ends once all is done.
+    fn serve(&self) {
+        loop {
+            let next = lock(&self.behind).0.pop();
+            match next {
+                Ok(next) => {
+                    self.since.store(self.now(), Release);
+                    self.work(next.size, next.data());
+                    self.since.store(0, Release);
+                    self.done.fetch_add(1, Release);
+                }
+                Err(_) if self.ends.load(Acquire) => return,
+                Err(_) => thread::park(),
+            }
+        }
+    }
+    /// Counts a question or an answer for a file, if it still fits into the block.
+    fn spend(&self) -> bool {
+        let left = self.audio.left.get().checked_sub(1);
+        self.audio.left.set(left.unwrap_or(0));
+        self.audio
+            .spent
+            .set(self.audio.spent.get() || left.is_none());
+        left.is_some()
+    }
+    /// Gives back what is answered by now, as far as this block may. For a file all of it
+    /// has counted already.
+    fn answer(&self) {
+        let Some(response) = self.table.response else {
+            return;
+        };
+        while self.offline || self.audio.left.get() > 0 {
+            let next = self.audio.ways.borrow_mut().1.pop();
+            let Ok(next) = next else { break };
+            if !self.offline {
+                self.audio.left.update(|n| n - 1);
+            }
+            // SAFETY: the same.
+            #[allow(unsafe_code)]
+            unsafe {
+                response(self.plugin.as_ptr(), next.size, next.data());
+            }
+        }
+    }
+    /// Has the audio do this, with so many answers at most before and behind it.
+    fn around(&self, place: In, most: u32, run: impl FnOnce()) {
+        let _stay = Stay::new(self, place);
+        self.audio.left.set(most);
+        self.answer();
+        run();
+        self.answer();
+        if let Some(end) = self.table.end {
+            // SAFETY: the same.
+            #[allow(unsafe_code)]
+            unsafe {
+                end(self.plugin.as_ptr());
+            }
+        }
+    }
+    /// Whether so many questions are answered. If so, all of that is given back.
+    fn is_done(&self, asked: u64, place: In) -> bool {
+        let done = self.done.load(Acquire) >= asked;
+        if done {
+            self.around(place, MANY as u32, || {});
+        }
+        done
+    }
+    fn hangs(&self) -> bool {
+        let since = self.since.load(Acquire);
+        since > 0 && self.now().saturating_sub(since) > HANGS.as_millis() as u64
+    }
+}
+// SAFETY: a plug-in calls it in `work` with the handle that came with that, and as many
+// bytes as it says. Any other call is refused before the handle is looked at.
+#[allow(unsafe_code)]
+unsafe extern "C" fn respond(this: This, size: u32, data: *const c_void) -> i32 {
+    let own = this.cast_const().cast::<Work>();
+    if HERE.get() != Some((own, In::Work)) {
+        return FAILED;
+    }
+    if let Err(why) = Parcel::fits(size, data) {
+        return why;
+    }
+    let (own, next) = unsafe { (&*own, Parcel::copy(size, data)) };
+    // Here the thread of the audio does the work.
+    if own.offline && !own.spend() {
+        return FULL;
+    }
+    let sent = lock(&own.behind).1.push(next);
+    sent.map_or(FULL, |()| DONE)
+}
+// SAFETY: the same, in `run` or `restore`. The handle leads to where the work is, which is
+// null if the plug-in cannot do any.
+#[allow(unsafe_code)]
+unsafe extern "C" fn schedule(this: This, size: u32, data: *const c_void) -> i32 {
+    let place = HERE.get();
+    let Some((own, place)) = place.filter(|p| p.1 != In::Work) else {
+        return FAILED;
+    };
+    // Only its own, and not that of another instance.
+    let handle = unsafe { (*this.cast_const().cast::<AtomicPtr<Work>>()).load(Acquire) };
+    if !std::ptr::eq(own, handle) {
+        return FAILED;
+    }
+    if let Err(why) = Parcel::fits(size, data) {
+        return why;
+    }
+    let own = unsafe { &*own };
+    // Ahead of the first block, which gives back what comes of it.
+    if place == In::Restore {
+        return own.work(size, data);
+    }
+    let audio = &own.audio;
+    if place == In::Settle {
+        return FULL;
+    }
+    if own.offline {
+        let deep = audio.deep.get();
+        if deep == DEEP {
+            audio.spent.set(true);
+        }
+        if deep == DEEP || !own.spend() {
+            return FULL;
+        }
+        audio.deep.set(deep + 1);
+        let done = own.work(size, data);
+        own.answer();
+        audio.deep.set(deep);
+        return done;
+    }
+    let next = unsafe { Parcel::copy(size, data) };
+    if audio.ways.borrow_mut().0.push(next).is_err() {
+        return FULL;
+    }
+    audio.asked.set(audio.asked.get() + 1);
+    own.worker.get().into_iter().for_each(Thread::unpark);
+    DONE
+}
+
 /// A plug-in that was made. Whoever has it says when what is called, and ends it last.
 pub struct Instance {
     found: Found,
     this: NonNull<c_void>,
-    given: *const *const Feature,
+    /// Ended by a null.
+    given: Vec<*const Feature>,
+    /// None if it has no work.
+    work: Option<Arc<Work>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+    /// What the last of `given` leads to, the last of which is the handle.
+    _schedule: Box<(Feature, Schedule, AtomicPtr<Work>)>,
     _own: PhantomData<*mut c_void>,
 }
 // SAFETY: it may be used from any thread by the rules of LV2, as long as not two call what
@@ -524,8 +853,23 @@ macro_rules! call {
     }};
 }
 impl Instance {
-    pub fn make(found: Found, rate: u32, block: usize, bundle: &Path) -> Result<Self> {
-        let given = given(rate, block as u32);
+    /// With `offline` nobody waits for its audio.
+    pub fn make(
+        found: Found,
+        (rate, block): (u32, usize),
+        bundle: &Path,
+        offline: bool,
+    ) -> Result<Self> {
+        static NAME: OnceLock<CString> = OnceLock::new();
+        let uri = NAME.get_or_init(|| CString::new(WORKER).unwrap_or_default());
+        let uri = uri.as_ptr();
+        let own = null_mut();
+        let own = (Feature { uri, data: null() }, Schedule { own, schedule });
+        let mut own = Box::new((own.0, own.1, AtomicPtr::default()));
+        own.1.own = (&raw const own.2).cast_mut().cast();
+        own.0.data = (&raw const own.1).cast();
+        let mut given = given(rate, block as u32).to_vec();
+        given.extend([&raw const own.0, null()]);
         // It has to end with a slash.
         let bundle = bundle.join("");
         let bundle = bundle
@@ -535,14 +879,44 @@ impl Instance {
         let make = found.table().make.ok_or("it cannot be made")?;
         // SAFETY: this is how LV2 wants it, with what it is given ended by a null.
         #[allow(unsafe_code)]
-        let this = unsafe { make(found.0.as_ptr(), rate.into(), bundle.as_ptr(), given) };
+        let this = unsafe {
+            make(
+                found.0.as_ptr(),
+                rate.into(),
+                bundle.as_ptr(),
+                given.as_ptr(),
+            )
+        };
         let this = NonNull::new(this).ok_or("it does not begin")?;
-        Ok(Self {
+        let mut made = Self {
             found,
             this,
             given,
+            work: None,
+            worker: Mutex::default(),
+            _schedule: own,
             _own: PhantomData,
-        })
+        };
+        if let Some(table) = made.worker() {
+            let work = Arc::new(Work::new(this, table, offline));
+            made._schedule
+                .2
+                .store(Arc::as_ptr(&work).cast_mut(), Release);
+            made.work = Some(work);
+        }
+        Ok(made)
+    }
+    /// Its work has a thread of its own from now on, unless nobody waits for the audio.
+    pub fn employ(&self) -> Result<()> {
+        let Some(work) = self.work.as_ref().filter(|w| !w.offline) else {
+            return Ok(());
+        };
+        let own = work.clone();
+        let worker = thread::Builder::new().name("plug-in work".into());
+        let worker = worker.spawn(move || own.serve())?;
+        let _ = work.worker.set(worker.thread().clone());
+        *lock(&self.worker) = Some(worker);
+        Ok(())
     }
     /// The plug-in reads and writes there from now on. `None` leaves the port alone. The
     /// memory has to stay for as long as it plays.
@@ -556,8 +930,51 @@ impl Instance {
     pub fn deactivate(&self) {
         call!(self, deactivate);
     }
-    pub fn run(&self, frames: usize) {
-        call!(self, run, frames as u32);
+    /// An error if its work does not come to an end, or not all of it got into a file.
+    pub fn run(&self, frames: usize) -> Result<()> {
+        let run = || call!(self, run, frames as u32);
+        match &self.work {
+            Some(work) if work.hangs() => return Err("its work does not end".into()),
+            Some(work) if work.offline => {
+                work.around(In::Run, OFFLINE, run);
+                if work.audio.spent.take() {
+                    return Err("its work asks for too much more work at once".into());
+                }
+            }
+            Some(work) => work.around(In::Run, ANSWERS, run),
+            None => run(),
+        }
+        Ok(())
+    }
+    /// The work that it has asked for so far, for `is_done`. Both belong to the audio.
+    pub fn asked(&self) -> u64 {
+        self.work.as_ref().map_or(0, |w| w.audio.asked.get())
+    }
+    /// Whether that is done, and given back as in a block.
+    pub fn is_done(&self, asked: u64) -> bool {
+        let own = self.work.as_ref();
+        own.is_none_or(|w| w.is_done(asked, In::Run))
+    }
+    /// Waits until all work is done and given back, but not for ever.
+    pub fn settle(&self) -> Result<()> {
+        let Some(work) = &self.work else {
+            return Ok(());
+        };
+        let until = Instant::now() + WAITS;
+        while !work.is_done(self.asked(), In::Settle) {
+            if Instant::now() >= until {
+                return Err("its work does not end in time".into());
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+    // SAFETY: what is at this name is a table of this kind, and stays.
+    #[allow(unsafe_code)]
+    fn worker(&self) -> Option<&'static WorkerInterface> {
+        let get = self.found.table().extension?;
+        let own = unsafe { get(c"http://lv2plug.in/ns/ext/worker#interface".as_ptr()) };
+        unsafe { own.cast::<WorkerInterface>().as_ref() }
     }
     // SAFETY: what is at this name is a table of this kind, and stays.
     #[allow(unsafe_code)]
@@ -578,7 +995,7 @@ impl Instance {
         let to = (&raw const kept).cast_mut().cast();
         // SAFETY: `kept` is there for longer than the call.
         #[allow(unsafe_code)]
-        let done = unsafe { save(self.this.as_ptr(), store, to, 1 | 2, self.given) };
+        let done = unsafe { save(self.this.as_ptr(), store, to, 1 | 2, self.given.as_ptr()) };
         let kept = kept.into_inner().unwrap_or_else(PoisonError::into_inner);
         match (kept.failed, done) {
             (Some(why), _) => Err(why.into()),
@@ -590,12 +1007,7 @@ impl Instance {
         let restore = self.state().and_then(|s| s.restore);
         let restore = restore.ok_or("the plug-in takes back no state")?;
         let back = all.iter().map(|(key, kind, flags, bytes)| {
-            let mut own = Memory::new(bytes.len());
-            for (to, from) in own.places().iter_mut().zip(bytes.chunks(8)) {
-                let mut eight = [0; 8];
-                eight[..from.len()].copy_from_slice(from);
-                *to = u64::from_ne_bytes(eight);
-            }
+            let own = Memory::copy(bytes);
             (number_of(key), number_of(kind), *flags, bytes.len(), own)
         });
         let back = Back(back.collect());
@@ -603,13 +1015,37 @@ impl Instance {
             return Err("there are too many names".into());
         }
         let from = (&raw const back).cast_mut().cast();
+        let _stay = self.work.as_ref().map(|w| {
+            w.audio.left.set(OFFLINE);
+            Stay::new(w, In::Restore)
+        });
         // SAFETY: `back` is there for longer than the call.
         #[allow(unsafe_code)]
-        let done = unsafe { restore(self.this.as_ptr(), retrieve, from, 0, self.given) };
+        let done = unsafe { restore(self.this.as_ptr(), retrieve, from, 0, self.given.as_ptr()) };
         match done {
             0 => Ok(()),
             _ => Err("it does not take back its state".into()),
         }
+    }
+    /// Ends its work, which it may not be stopped ahead of. If that hangs, this helper has
+    /// nothing more to do.
+    pub fn retire(&self) {
+        let Some(worker) = lock(&self.worker).take() else {
+            return;
+        };
+        if let Some(work) = &self.work {
+            work.ends.store(true, Release);
+        }
+        worker.thread().unpark();
+        let until = Instant::now() + WAITS;
+        while !worker.is_finished() {
+            if Instant::now() >= until {
+                eprintln!("brotools-plugin-helper: the work of the plug-in does not end");
+                std::process::exit(1);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = worker.join();
     }
     /// The last that is called.
     pub fn end(&self) {

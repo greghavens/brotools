@@ -1602,6 +1602,7 @@ fn a_long_row_is_whole_or_not_drawn_at_all() {
 fn the_pencil_leaves_a_frozen_track_and_the_selection_alone() {
     let mut rig = pencil();
     rig.studio.doc.as_mut().unwrap().tracks[0].frozen = Some(Box::new(brotools_engine::Frozen {
+        more: vec![],
         made: 1,
         lead: 0,
         shift: 0,

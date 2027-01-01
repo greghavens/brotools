@@ -19,6 +19,7 @@ fn knob(id: u32) -> Knob {
         start: 4.,
         now: 4.,
         kind: Kind::default(),
+        words: Default::default(),
     }
 }
 fn knobs() -> Vec<Knob> {

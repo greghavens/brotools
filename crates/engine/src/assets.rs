@@ -194,7 +194,7 @@ pub(super) fn references(
     doc: &mut Session,
 ) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
     let tracks = doc.tracks.iter_mut().flat_map(|t| {
-        let frozen = t.frozen.iter_mut().flat_map(|f| &mut f.clips);
+        let frozen = t.frozen.iter_mut().flat_map(|f| f.every_mut());
         let clips = t.clips.iter_mut().chain(frozen);
         let clips = clips.flat_map(|c| c.sources_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
@@ -404,6 +404,7 @@ impl Session {
             track.clips.clear();
             if let Some(frozen) = &mut track.frozen {
                 frozen.clips.clear();
+                frozen.more.iter_mut().for_each(Vec::clear);
             }
         }
         let native = root.join(name);

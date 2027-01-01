@@ -724,6 +724,9 @@ fn opened<P: Point>(points: &[P], at: u64, frames: u64) -> Result<Vec<P>> {
 /// cleared there, and then put in place of what is where they go.
 fn carried<P: Point>(points: &[P], all: &[(Range<u64>, i64)]) -> Result<Vec<P>> {
     let mut out = points.to_vec();
+    let Some(first) = points.first() else {
+        return Ok(out);
+    };
     let all = || all.iter().filter(|m| m.1 != 0 && !m.0.is_empty());
     for (range, _) in all() {
         out = cleared(&out, range);
@@ -731,7 +734,7 @@ fn carried<P: Point>(points: &[P], all: &[(Range<u64>, i64)]) -> Result<Vec<P>> 
     for (range, by) in all() {
         let to = |at: u64| at.checked_add_signed(*by).ok_or("move leaves the session");
         let to = to(range.start)?..to(range.end)?;
-        out = woven(&out, &[(to, part(points, range))], points[0]);
+        out = woven(&out, &[(to, part(points, range))], *first);
     }
     Ok(out)
 }
@@ -779,15 +782,12 @@ fn thinned<P: Point>(points: &[P], range: &Range<u64>, share: f64) -> Vec<P> {
 
 impl Track {
     /// Whether it has any automation.
-    pub(super) fn rides(&self) -> bool {
-        let mut sends = self.routing.sends.iter();
+    pub fn rides(&self) -> bool {
         let own = !(self.gain_points.is_empty() && self.pan_points.is_empty());
-        let own = own || !self.mute_points.is_empty();
-        own || self.inserts.iter().any(plugins::Insert::is_ridden)
-            || sends.any(|s| {
-                let moves = !(s.gain_points.is_empty() && s.pan_points.is_empty());
-                moves || !s.mute_points.is_empty()
-            })
+        own || !self.mute_points.is_empty()
+            || self.props.surround.as_ref().is_some_and(|s| s.is_ridden())
+            || self.inserts.iter().any(plugins::Insert::is_ridden)
+            || self.routing.sends.iter().any(Send::rides)
     }
     fn lanes(
         &mut self,
@@ -820,6 +820,14 @@ impl Track {
             }
             if moves && !pans.is_empty() {
                 *pans = pan(pans)?.into();
+            }
+        }
+        let places = self.routing.sends.iter_mut();
+        let places = places.filter(|_| send_pan).map(|s| &mut s.surround);
+        let own = what.pan().then_some(&mut self.props.surround);
+        for place in places.chain(own).flatten().filter(|s| s.is_ridden()) {
+            for points in place.every_line().filter(|p| !p.is_empty()) {
+                *points = gain(points)?.into();
             }
         }
         // Frozen audio already has the moves of its plug-ins.
