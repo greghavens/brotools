@@ -21,6 +21,18 @@ pub struct Frozen {
     pub shift: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<Clip>,
+    /// The same of the other pairs of channels of a surround bus, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Vec<Clip>>,
+}
+impl Frozen {
+    /// All clips, of whatever channels.
+    pub(super) fn every(&self) -> impl Iterator<Item = &Clip> {
+        self.clips.iter().chain(self.more.iter().flatten())
+    }
+    pub(super) fn every_mut(&mut self) -> impl Iterator<Item = &mut Clip> {
+        self.clips.iter_mut().chain(self.more.iter_mut().flatten())
+    }
 }
 
 fn is_zero(frames: &u64) -> bool {
@@ -32,7 +44,8 @@ fn is_even(shift: &i64) -> bool {
 impl Track {
     /// The clips on the timeline and those of the frozen audio.
     pub(super) fn recordings(&self) -> impl Iterator<Item = &Clip> {
-        self.clips.iter().chain(self.heard_frozen())
+        let frozen = self.frozen.iter().flat_map(|f| f.every());
+        self.clips.iter().chain(frozen)
     }
     /// Where the last of these ends. Frozen audio can have a start ahead of the session.
     pub(super) fn last(&self) -> u64 {
@@ -92,6 +105,7 @@ impl Track {
         // Nothing is rendered anew for what is safe.
         let sources = |t: &Self| t.unguarded().inserts.get(..inserts).map(<[_]>::to_vec);
         self.clips == other.clips
+            && self.routing.wide == other.routing.wide
             && notes(self) == notes(other)
             && (self.inserts.get(..inserts) == other.inserts.get(..inserts)
                 || sources(self) == sources(other))
@@ -122,7 +136,7 @@ impl Session {
             };
             // An unavailable plug-in keeps its slot and passes the audio on.
             slots.fill(plugins::Insert::standing_in(Default::default()));
-            track.clips = frozen.clips;
+            (track.clips, track.routing.more) = (frozen.clips, frozen.more);
             (track.routing.frozen, track.routing.spent) = (true, late);
             let lag = delays::Lag::of(track, 0, self.sample_rate, self.grouping.uncompensated);
             // The strip has to wait for what comes ahead of the session.
@@ -227,7 +241,9 @@ impl Session {
         let ways = routing::arrivals(&heard.tracks, self.sample_rate, off)?;
         let made = self.render(project, pool, &jobs, &root, "freeze", (reserved, watch))?;
         let mut doc = self.clone();
-        for (n, (job, (clips, lead))) in jobs.iter().zip(made.clips).enumerate() {
+        for (n, (job, (mut sides, lead))) in jobs.iter().zip(made.clips).enumerate() {
+            let more = sides.split_off(1);
+            let clips = sides.remove(0);
             doc.tracks[job.track].frozen = Some(Box::new(Frozen {
                 made: stamp + n as u64,
                 inserts: job.inserts,
@@ -237,6 +253,7 @@ impl Session {
                     false => ways[job.track].ahead as i64 - lead as i64,
                 },
                 clips,
+                more,
             }));
         }
         if let Err(e) = doc.check_less(self) {
