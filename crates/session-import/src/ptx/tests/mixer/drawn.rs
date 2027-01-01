@@ -1192,3 +1192,29 @@ fn a_send_that_goes_takes_no_moves_of_others_along() {
         "{lost:?}"
     );
 }
+
+#[test]
+fn mapped_and_unknown_insert_controls_survive_together() {
+    let [mut mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
+    mono.inserts = vec![insert(
+        0,
+        None,
+        &[("Unknown", 111), ("sldC", 0), ("MasterBypassID", 0)],
+    )];
+    let mut desk = Desk::new(&[mono, wide, keys]);
+    let plug = &mut desk.track("Mono").inserts[0];
+    plug.moves.insert(
+        "threshold".into(),
+        vec![up(0, 0.25, false), up(48000, 0.75, false)].into(),
+    );
+    plug.moves.insert(
+        "bypass".into(),
+        vec![up(0, 0., true), up(24000, 1., true)].into(),
+    );
+    let (saved, again) = desk.kept();
+    let new = &find(&again, "Mono").inserts[0];
+    near(new.moves["threshold"][1].gain, 0.75);
+    assert_eq!(new.moves["bypass"][1].frame, 24000);
+    let mixer = Document::decode(&saved).unwrap().mixer.unwrap().unwrap();
+    assert_eq!(mixer.strips[0].inserts[0].control("Unknown"), Some(111));
+}
