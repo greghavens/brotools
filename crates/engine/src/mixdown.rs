@@ -1,10 +1,11 @@
 //! Bounce Mix: what the master, outputs and buses carry, or each track that plays
 //! into them, written to files in one pass.
 use super::{
+    Container, Quality,
     commit::Format,
     printing::{self, Device},
     render::{self, LONGEST, Mode, Piece, float},
-    *,
+    resample, *,
 };
 use std::ops::Range;
 
@@ -33,6 +34,8 @@ pub struct Mixdown {
     pub depth: Depth,
     /// A file for each track that plays into a source, in place of one for all.
     pub stems: bool,
+    /// The sample rate of the files, if that is not the one of the session.
+    pub rate: Option<(u32, Quality)>,
 }
 struct Reel {
     file: tempfile::TempPath,
@@ -263,6 +266,19 @@ impl Session {
         } else {
             0.5
         };
+        // Ahead of the last rounding, so that is done once.
+        let other = options.rate.filter(|r| r.0 != self.sample_rate);
+        let rate = other.map_or(self.sample_rate, |r| r.0);
+        if let Some(how) = other {
+            for (n, reel) in reels.iter_mut().enumerate() {
+                let done = played + n as f32 / count as f32 * (1. - played) / 2.;
+                watch.reach(done)?;
+                let file = tempfile::NamedTempFile::new_in(&options.folder)?;
+                let kind = (Container::Wav, Depth::Float);
+                resample::write_at(reel, file.as_file(), kind, how, (watch, [done; 2]))?;
+                *reel = file.into_temp_path();
+            }
+        }
         let mut ready = Vec::new();
         let mut apart = Vec::new();
         for (first, layout, name) in wides.into_iter().rev() {
@@ -271,7 +287,7 @@ impl Session {
             jobs.drain(own.clone());
             let own = reels.drain(own).collect::<Vec<_>>();
             let shape = |mask| adm::Shape {
-                rate: self.sample_rate,
+                rate,
                 depth: options.depth,
                 mask,
                 chunks: vec![],
@@ -315,7 +331,7 @@ impl Session {
             let sides = wanted.len();
             for (n, (mode, path)) in wanted.into_iter().enumerate() {
                 let halved = sides == 2 && n == 0;
-                let (rate, depth) = (self.sample_rate, options.depth);
+                let depth = options.depth;
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
                 file.as_file().sync_all()?;
                 ready.push((file.into_temp_path(), path, halved));

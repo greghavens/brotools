@@ -216,6 +216,7 @@ fn plain_props(t: &Track) -> bool {
     props.comments_unread = false;
     props.file_color = None;
     props.within = None;
+    props.groups.clear();
     props == Default::default()
 }
 fn models(

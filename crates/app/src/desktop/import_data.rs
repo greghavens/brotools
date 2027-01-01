@@ -2,8 +2,8 @@
 //! dialog says what will be different before anything changes.
 use super::*;
 use brotools_engine::{
-    Destination, Fetched, Kind, MainPlaylist, SessionData, SessionRow, TimeMap, TrackData, Watch,
-    Width, discard, file_sha256,
+    Destination, Fetched, Kind, MainPlaylist, Quality, SessionData, SessionRow, TimeMap, TrackData,
+    Watch, Width, discard, file_sha256,
 };
 use egui::{Key, Modifiers};
 use std::collections::BTreeSet;
@@ -92,6 +92,9 @@ pub(super) struct Window {
     own: Vec<SessionRow>,
     what: SessionData,
     copy: bool,
+    quality: Quality,
+    /// What became too short at the rate of this session.
+    gone: Vec<String>,
     start: String,
     /// Selecting a row does not give it a destination.
     unlink: bool,
@@ -149,6 +152,8 @@ impl Window {
             rows,
             what,
             copy: false,
+            quality: Quality::default(),
+            gone: vec![],
             unlink: false,
             exact: false,
             picked: BTreeSet::new(),
@@ -345,9 +350,9 @@ impl Window {
             cluster(ui, "Sample Rate Conversion Options", |ui| {
                 ui.label(format!("Source Sample Rate: {from} Hz"));
                 ui.label(format!("Destination Sample Rate: {to} Hz"));
-                let words =
-                    "Audio of another sample rate has to be converted before it can be imported.";
-                ui.colored_label(skin::RED, words);
+                ui.label("Conversion Quality:");
+                rates::quality(ui, &mut self.quality);
+                ui.label("The audio is converted into copies. Its source stays as it is.");
             });
         }
         cluster(ui, "Timecode Mapping Options", |ui| {
@@ -737,13 +742,17 @@ impl Studio {
         let source = Source::read(path)?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let after = self.selection.map(|s| s.0).or(self.paste_target);
-        self.session_data = Some(Box::new(Window::new(source, doc, after)));
+        let quality = self.preferences.usual.quality;
+        self.session_data = Some(Box::new(Window {
+            quality,
+            ..Window::new(source, doc, after)
+        }));
         Ok(())
     }
     /// Recordings are being found and copied.
     pub(super) fn fetching(&self) -> bool {
         let data = self.session_data.as_ref();
-        data.is_some_and(|w| w.job.is_some()) || self.workspace.copies()
+        data.is_some_and(|w| w.job.is_some()) || self.workspace.copies() || self.rates.works()
     }
     /// The dialog goes, and what it copied with it. Returns whether nothing is left.
     pub(super) fn drop_session_data(&mut self) -> bool {
@@ -764,8 +773,15 @@ impl Studio {
         }
         current(&w.source)?;
         w.what.missing.clear();
-        doc.clone().import_session(&w.source.session, &w.what)?;
-        let wanted = w.source.session.session_media(&w.what);
+        let from_rate = w.source.session.sample_rate;
+        let converts = from_rate != doc.sample_rate;
+        let (source, gone) = match converts {
+            true => w.source.session.at_rate(doc.sample_rate, &w.what)?,
+            false => (w.source.session.clone(), vec![]),
+        };
+        w.gone = gone;
+        doc.clone().import_session(&source, &w.what)?;
+        let wanted = source.session_media(&w.what);
         let folder = if w.copy && !wanted.is_empty() {
             let home = self.path.parent().unwrap_or(Path::new("."));
             let dialog = FileDialog::new().set_directory(home);
@@ -774,16 +790,22 @@ impl Studio {
                 return Ok(());
             };
             Some(folder)
+        } else if converts && !wanted.is_empty() {
+            let folder = self.audio_files()?;
+            std::fs::create_dir_all(&folder)?;
+            Some(folder)
         } else {
             None
         };
+        let convert = converts.then_some((Some(from_rate), w.quality));
         let reserved = self.history.reserved(&self.path, doc);
-        let (source, from) = (w.source.session.clone(), w.source.project.clone());
+        let from = w.source.project.clone();
         let (to, watch) = (self.path.clone(), Arc::new(Watch::default()));
         let seen = watch.clone();
         let job = move || {
+            let rest = (&reserved, &*seen);
             source
-                .fetch_media((&from, &to), &wanted, folder.as_deref(), (&reserved, &seen))
+                .fetch_converted((&from, &to), &wanted, folder.as_deref(), rest, convert)
                 .map_err(|e| e.to_string())
         };
         let worker = thread::Builder::new().name("session-data".into());
@@ -799,7 +821,7 @@ impl Studio {
         let mut notes = done.notes;
         let gone = made.missing.iter();
         notes.extend(gone.map(|(path, why)| format!("{}: {why}", path.display())));
-        notes.extend(w.source.left_out.iter().cloned());
+        notes.extend(w.source.left_out.iter().chain(&w.gone).cloned());
         let ready = Ready {
             made,
             notes,

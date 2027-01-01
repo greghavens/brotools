@@ -2,7 +2,7 @@
 //! them, and their places in the window.
 use super::*;
 use brotools_engine::{
-    ClipCoding, Coding, FadeShape, MiddleC, Send as BusSend, Thin, Track, TrackCoding,
+    ClipCoding, Coding, FadeShape, MiddleC, Quality, Send as BusSend, Thin, Track, TrackCoding,
 };
 use serde_json::Value;
 use skin::*;
@@ -111,6 +111,8 @@ pub(super) struct Usual {
     pub gain_step: u8,
     /// Files that are dragged into a session are copied to it.
     pub copies: bool,
+    /// Of files at another sample rate that are dragged into a session.
+    pub quality: Quality,
 }
 impl Default for Usual {
     fn default() -> Self {
@@ -136,6 +138,7 @@ impl Default for Usual {
             backups: 0,
             gain_step: 5,
             copies: false,
+            quality: Quality::default(),
         }
     }
 }
@@ -189,7 +192,7 @@ pub(super) fn coding(ui: &mut egui::Ui, all: Rect, own: &mut Option<Coding>) {
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 23] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 24] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -252,6 +255,11 @@ impl Usual {
                 "automatically_copy_files_on_import",
                 self.copies.into(),
             ),
+            (
+                "processing",
+                "sample_rate_conversion_quality",
+                named(&Quality::ALL, self.quality).into(),
+            ),
         ]
     }
     /// What cannot be read stays as it is.
@@ -280,6 +288,7 @@ impl Usual {
             backups,
             gain_step,
             copies,
+            quality,
         ] = self.written().map(|(page, name, _)| &saved[page][name]);
         for (own, value) in [
             (&mut self.tips, tips),
@@ -304,6 +313,7 @@ impl Usual {
         self.lights = known(&Lights::ALL, lights, self.lights);
         self.peaks = known(&Lights::ALL, peaks, self.peaks);
         self.middle_c = known(&MIDDLES, middle_c, self.middle_c);
+        self.quality = known(&Quality::ALL, quality, self.quality);
         self.thin = known(&THINS, thin, self.thin);
         let tenths = gain_step.as_f64().map(|db| (db * 10.).round());
         let tenths = tenths.map(|n| n.clamp(1., MOST_GAIN.into()) as u8);
@@ -481,6 +491,10 @@ impl Usual {
                 let word = "For files that you drag from the Workspace.";
                 let place = at(84., 34., 18., 420.).left_center();
                 text(ui, place, Align2::LEFT_CENTER, 10., LABEL, word);
+                name(ui, 112., "Sample Rate Conversion Quality:");
+                let place = at(112., 262., 18., 150.);
+                let id = "Sample Rate Conversion Quality";
+                choose(ui, place, id, &Quality::ALL, &mut self.quality);
             }
             Page::Midi => {
                 let word = "Use F11 for Wait for Note";

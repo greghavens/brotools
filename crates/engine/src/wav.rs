@@ -622,8 +622,8 @@ impl WavBatch {
     }
 
     pub fn compatible(&self, rate: Option<u32>, spot: bool) -> bool {
-        self.rates.len() == 1
-            && rate.is_none_or(|r| self.rates.contains(&r))
+        // A session has a rate that others are converted to.
+        (self.rates.len() == 1 || rate.is_some())
             && self
                 .files
                 .iter()

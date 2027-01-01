@@ -3,7 +3,8 @@
 use super::*;
 use brotools_engine::{
     Bounce, Cancelled, Clip, Commit, CommitSource, Committed, Depth, Device, Format, Kind,
-    MOST_SOURCES, MixSource, Mixdown, NewFile, Pace, Printing, Reserved, Track, Watch, discard,
+    MOST_SOURCES, MixSource, Mixdown, NewFile, Pace, Printing, Quality, Reserved, Track, Watch,
+    discard,
 };
 use egui::{Key as Button, Modifiers};
 use skin::*;
@@ -116,6 +117,7 @@ impl Default for Freezer {
                 format: Format::Interleaved,
                 depth: Depth::Int24,
                 stems: false,
+                rate: None,
             },
             sources: vec![],
             offered: vec![],
@@ -690,6 +692,7 @@ impl Studio {
             folder,
             range: None,
             stems: false,
+            rate: None,
             ..self.freezer.mix.clone()
         };
         let options = Mixdown {
@@ -1141,7 +1144,13 @@ impl Freezer {
                     edit.request_focus();
                 }
                 ui.end_row();
-                file_rows(ui, &mut options.format, &mut options.depth, (rate, told));
+                file_rows(
+                    ui,
+                    &mut options.format,
+                    &mut options.depth,
+                    None,
+                    (rate, told),
+                );
             });
         group(ui, "Render Automation", |ui| {
             ui.checkbox(&mut options.volume, "Volume");
@@ -1172,13 +1181,24 @@ impl Freezer {
             }
             ui.end_row();
             source_rows(ui, &mut self.sources, &self.offered);
-            file_rows(ui, &mut options.format, &mut options.depth, (rate, told));
+            let to = Some(&mut options.rate);
+            file_rows(
+                ui,
+                &mut options.format,
+                &mut options.depth,
+                to,
+                (rate, told),
+            );
         });
         self.location(ui);
         ui.add_space(4.);
         ui.checkbox(&mut self.mix.stems, "Stems: One File per Track")
             .on_hover_text("Writes each track that plays or sends into a source by itself");
-        ui.checkbox(&mut self.import, "Import After Bounce");
+        // The session takes only files at its own rate.
+        let fits = self.mix.rate.is_none();
+        self.import &= fits;
+        let import = egui::Checkbox::new(&mut self.import, "Import After Bounce");
+        ui.add_enabled(fits, import);
         ui.checkbox(&mut self.offline, "Offline")
             .on_hover_text("Turn this off to bounce in real time and hear it");
         finish(ui, "Bounce", ok, cancel);
@@ -1232,7 +1252,13 @@ fn listed(
     })
 }
 /// What bounced files are like.
-fn file_rows(ui: &mut egui::Ui, format: &mut Format, depth: &mut Depth, (rate, told): (u32, &str)) {
+fn file_rows(
+    ui: &mut egui::Ui,
+    format: &mut Format,
+    depth: &mut Depth,
+    to: Option<&mut Option<(u32, Quality)>>,
+    (rate, told): (u32, &str),
+) {
     ui.label("File Type:");
     choice(ui, "file type", &mut (), &[((), "WAV")]);
     ui.end_row();
@@ -1243,7 +1269,28 @@ fn file_rows(ui: &mut egui::Ui, format: &mut Format, depth: &mut Depth, (rate, t
     choice(ui, "bit depth", depth, &DEPTHS);
     ui.end_row();
     ui.label("Sample Rate:");
-    ui.label(format!("{} kHz", f64::from(rate) / 1000.));
+    let name = |hz: u32| format!("{} kHz", f64::from(hz) / 1000.);
+    match to {
+        None => _ = ui.label(name(rate)),
+        Some(to) => {
+            *to = to.filter(|t| t.0 != rate);
+            let how = to.map_or(Quality::default(), |t| t.1);
+            egui::ComboBox::from_id_salt("bounce rate")
+                .width(170.)
+                .selected_text(name(to.map_or(rate, |t| t.0)))
+                .show_ui(ui, |ui| {
+                    let all = audio_io::RATES.into_iter().filter(|hz| *hz != rate);
+                    for one in std::iter::once(None).chain(all.map(|hz| Some((hz, how)))) {
+                        ui.selectable_value(to, one, name(one.map_or(rate, |t| t.0)));
+                    }
+                });
+            if let Some((_, how)) = to {
+                ui.end_row();
+                ui.label("Conversion Quality:");
+                rates::quality(ui, how);
+            }
+        }
+    }
     ui.end_row();
     ui.label("Range:");
     ui.label(told);
