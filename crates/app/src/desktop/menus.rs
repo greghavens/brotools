@@ -147,6 +147,9 @@ impl Studio {
                     ui.checkbox(&mut self.show.meter, "Meter");
                     ui.checkbox(&mut self.show.markers, "Markers");
                 });
+                ui.menu_button("Marker Displays", |ui| {
+                    ui.checkbox(&mut self.show.ruler_lines, "Ruler Lines");
+                });
                 ui.menu_button("Other Displays", |ui| {
                     ui.checkbox(&mut self.show.tracks, "Track List");
                     ui.checkbox(&mut self.show.clips, "Clip List");
