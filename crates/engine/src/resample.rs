@@ -3,7 +3,11 @@
 //! the same size however long the file is.
 use super::*;
 use render::Watch;
-use std::{collections::VecDeque, f64::consts::PI, io::Write};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    f64::consts::PI,
+    io::Write,
+};
 
 /// How much work goes into it. The usual names, from the fastest to the best.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,13 +76,27 @@ fn bessel(x: f64) -> f64 {
     }
     sum
 }
-/// As many frames as last as long as these, to the nearest.
+/// So many frames hold all of these. Any frame gives at least one, and a clip of them still
+/// fits where both of its ends go to the nearest frame.
 pub fn frames_at(frames: u64, from: u32, to: u32) -> u64 {
     let (from, to) = (u128::from(from.max(1)), u128::from(to));
-    u64::try_from((u128::from(frames) * to + from / 2) / from).unwrap_or(u64::MAX)
+    u64::try_from((u128::from(frames) * to).div_ceil(from)).unwrap_or(u64::MAX)
 }
+/// The frame nearest to this time.
+fn place_at(frame: u64, from: u32, to: u32) -> u64 {
+    let (from, to) = (u128::from(from.max(1)), u128::from(to));
+    u64::try_from((u128::from(frame) * to + from / 2) / from).unwrap_or(u64::MAX)
+}
+/// The most numbers that a table has, which take 64 MB.
+const TABLE: usize = 1 << 23;
 impl Resampler {
-    pub fn new(from: u32, to: u32, channels: usize, quality: Quality) -> Result<Self> {
+    pub fn new(
+        from: u32,
+        to: u32,
+        channels: usize,
+        quality: Quality,
+        watch: &Watch,
+    ) -> Result<Self> {
         let most = 64 * u64::from(from.min(to));
         if from == 0 || to == 0 || channels == 0 || u64::from(from.max(to)) > most {
             return Err("this sample rate cannot be converted".into());
@@ -93,8 +111,13 @@ impl Resampler {
         let beta = 0.1102 * (deep - 8.7);
         let rows = usize::try_from(to)?;
         let rows = if rows <= ROWS { rows } else { ROWS };
+        if (rows + 1).saturating_mul(2 * half) > TABLE {
+            return Err("these two sample rates are too far apart for this conversion quality. Choose a lower one".into());
+        }
+        let most = bessel(beta);
         let mut table = Vec::with_capacity((rows + 1) * 2 * half);
         for row in 0..=rows {
+            watch.go_on()?;
             let begin = table.len();
             for tap in 0..2 * half {
                 let x = tap as f64 - (half - 1) as f64 - row as f64 / rows as f64;
@@ -102,7 +125,7 @@ impl Resampler {
                 let sinc = if x == 0. { 1. } else { turn.sin() / turn };
                 let edge = 1. - (x / half as f64).powi(2);
                 table.push(match edge > 0. {
-                    true => sinc * bessel(beta * edge.sqrt()) / bessel(beta),
+                    true => sinc * bessel(beta * edge.sqrt()) / most,
                     false => 0.,
                 });
             }
@@ -136,8 +159,8 @@ impl Resampler {
     }
     /// The rest, so that all of it lasts as long as what came in.
     pub fn finish(&mut self, out: &mut Vec<f32>) {
-        let all = u128::from(self.read) * u128::from(self.to) + u128::from(self.from / 2);
-        let all = (all / u128::from(self.from)) as u64;
+        let all = u128::from(self.read) * u128::from(self.to);
+        let all = all.div_ceil(u128::from(self.from)) as u64;
         for queue in &mut self.held {
             queue.extend(std::iter::repeat_n(0., 2 * self.half));
         }
@@ -238,7 +261,13 @@ pub fn convert_file(
         }
     }
     let (file, frames) = made.ok_or("the audio cannot be converted")?;
-    notes::carry(from, file.as_file(), (spec.sample_rate, rate))?;
+    notes::carry(
+        from,
+        file.as_file(),
+        (spec.sample_rate, rate),
+        frames,
+        watch,
+    )?;
     if seen(from)? != before {
         return Err(format!("{} changed while it was converted", from.display()).into());
     }
@@ -290,7 +319,7 @@ pub(super) fn write_at(
             Box::new(reader.samples::<i32>().map(move |x| Ok(x? as f32 * scale)))
         }
     };
-    let mut turn = Resampler::new(spec.sample_rate, rate, channels, quality)?;
+    let mut turn = Resampler::new(spec.sample_rate, rate, channels, quality, watch)?;
     let mut out = WavTake::within(container, to, spec.channels, rate, depth)?;
     let (mut held, mut ready) = (Vec::with_capacity(BLOCK * channels), Vec::new());
     loop {
@@ -326,13 +355,22 @@ mod notes {
     use super::*;
     use std::io::{Read, Seek, SeekFrom};
 
-    /// Chunks of a file by their names, none of which is its audio. No note is longer.
-    const LONGEST: u64 = 1 << 24;
-    fn chunks(path: &Path, aiff: bool) -> Result<Vec<([u8; 4], Vec<u8>)>> {
+    /// Bytes that all notes of a file can have together.
+    const MOST: u64 = 1 << 24;
+    /// Chunks of a file by their names, none of which is its audio.
+    fn chunks(path: &Path, aiff: bool, watch: &Watch) -> Result<Vec<([u8; 4], Vec<u8>)>> {
         let mut file = File::open(path)?;
-        let long = file.metadata()?.len();
-        let (mut at, mut out) = (12, vec![]);
+        let mut size = [0; 4];
+        file.seek(SeekFrom::Start(4))?;
+        file.read_exact(&mut size)?;
+        let told = match aiff {
+            true => u32::from_be_bytes(size),
+            false => u32::from_le_bytes(size),
+        };
+        let long = file.metadata()?.len().min(u64::from(told) + 8);
+        let (mut at, mut left, mut out) = (12, MOST, vec![]);
         while at + 8 <= long {
+            watch.go_on()?;
             file.seek(SeekFrom::Start(at))?;
             let mut head = [0; 8];
             file.read_exact(&mut head)?;
@@ -348,7 +386,10 @@ mod notes {
                 ],
                 false => &[b"bext", b"cue ", b"smpl", b"LIST", b"inst"],
             };
-            if known.contains(&&name) && len <= LONGEST && at + 8 + len <= long {
+            if known.contains(&&name) && at + 8 + len <= long {
+                left = left.checked_sub(len).ok_or(
+                    "the file has more than 16 MB of markers and notes, which cannot be converted",
+                )?;
                 let mut body = vec![0; len as usize];
                 file.read_exact(&mut body)?;
                 out.push((name, body));
@@ -358,9 +399,18 @@ mod notes {
         Ok(out)
     }
     /// Writes them behind the audio, and the time stamp into its room.
-    pub fn carry(from: &Path, mut to: &File, (old, new): (u32, u32)) -> Result<()> {
+    pub fn carry(
+        from: &Path,
+        mut to: &File,
+        (old, new): (u32, u32),
+        frames: u64,
+        watch: &Watch,
+    ) -> Result<()> {
         let aiff = wav::holds_aiff(from)?;
-        let go = |at: u32| u32::try_from(frames_at(at.into(), old, new)).unwrap_or(u32::MAX);
+        // No place lies behind the audio.
+        let end = u32::try_from(frames).unwrap_or(u32::MAX);
+        let go = |at: u32| (place_at(at.into(), old, new) as u32).min(end);
+        let on = |at: u32| go(at).min(end - 1);
         let little = |b: &mut [u8], at: usize, go: &dyn Fn(u32) -> u32| {
             if let Some(b) = b.get_mut(at..at + 4) {
                 let now = go(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -368,10 +418,32 @@ mod notes {
             }
         };
         if let Some(time) = wav::time_reference(from)? {
-            stamp(to, frames_at(time, old, new))?;
+            // The last moment of a day is still of that day.
+            let late = time < wav::day(old);
+            let now = place_at(time, old, new);
+            stamp(
+                to,
+                if late {
+                    now.min(wav::day(new) - 1)
+                } else {
+                    now
+                },
+            )?;
         }
+        let four = |b: &[u8], at: usize| {
+            let b = b.get(at..at + 4)?;
+            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let found = chunks(from, aiff, watch)?;
+        // Where each marker is, for the regions that begin there.
+        let cues = found.iter().filter(|c| &c.0 == b"cue ").flat_map(|(_, b)| {
+            let all = (4..b.len()).step_by(24);
+            all.filter_map(|at| Some((four(b, at)?, four(b, at + 20)?)))
+        });
+        let cues = cues.collect::<BTreeMap<_, _>>();
         let mut all = vec![];
-        for (name, mut body) in chunks(from, aiff)? {
+        for (name, mut body) in found {
+            watch.go_on()?;
             match &name {
                 // Who made it and when. The material number is that of the other file.
                 b"bext" => {
@@ -383,16 +455,17 @@ mod notes {
                 }
                 b"cue " => {
                     for at in (4..body.len()).step_by(24) {
-                        little(&mut body, at + 4, &go);
-                        little(&mut body, at + 20, &go);
+                        little(&mut body, at + 4, &on);
+                        little(&mut body, at + 20, &on);
                     }
                 }
                 b"smpl" => {
                     little(&mut body, 8, &|_| (1e9 / f64::from(new)).round() as u32);
                     for at in (36..body.len()).step_by(24) {
-                        little(&mut body, at + 8, &go);
-                        // The last frame of the loop.
-                        let last = |at: u32| go(at.saturating_add(1)).saturating_sub(1);
+                        little(&mut body, at + 8, &on);
+                        // The last frame of the loop, which has at least one.
+                        let first = four(&body, at + 8).unwrap_or(0);
+                        let last = |at: u32| go(at.saturating_add(1)).saturating_sub(1).max(first);
                         little(&mut body, at + 12, &last);
                     }
                 }
@@ -401,7 +474,10 @@ mod notes {
                     while let Some(head) = body.get(at..at + 8) {
                         let len = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
                         if &head[..4] == b"ltxt" {
-                            little(&mut body, at + 12, &go);
+                            let cue = four(&body, at + 8).and_then(|id| cues.get(&id));
+                            let cue = cue.copied().unwrap_or(0);
+                            let wide = |n: u32| go(cue.saturating_add(n)) - on(cue);
+                            little(&mut body, at + 12, &wide);
                         }
                         at += 8 + len as usize + len as usize % 2;
                     }
