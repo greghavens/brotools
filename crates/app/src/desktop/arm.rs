@@ -16,11 +16,15 @@ const MOST_KEYS: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Reach {
     One,
+    Isolated,
     Every,
     Picked,
 }
 impl Reach {
     pub fn held(keys: egui::Modifiers) -> Self {
+        if start::exact(keys, start::START) {
+            return Self::Isolated;
+        }
         match (keys.alt, keys.shift) {
             (true, true) => Self::Picked,
             (true, false) => Self::Every,
@@ -172,11 +176,12 @@ impl Arm {
                 None => return Ok(()),
             },
             // It has nothing to turn on, so it cannot say what its group does.
-            Reach::One if !able(i) => return Ok(()),
+            Reach::One | Reach::Isolated if !able(i) => return Ok(()),
             _ => i,
         };
         let tracks = match reach {
             Reach::Every => doc.rows().collect(),
+            Reach::Isolated => doc.sides(i),
             Reach::Picked => &doc.linked(picked.iter().copied()) | picked,
             // Mix groups can share these buttons.
             Reach::One => match how {
@@ -205,7 +210,8 @@ impl Arm {
                 if on && reach != Reach::Every && self.safe.contains(&i) {
                     return Err("the track is record safe".into());
                 }
-                let alone = on && stopped && self.single && reach == Reach::One;
+                let alone =
+                    on && stopped && self.single && matches!(reach, Reach::One | Reach::Isolated);
                 let mut new = match (alone, on) {
                     (true, _) => keys.clone(),
                     (_, true) => &self.keys | &keys,
@@ -642,7 +648,7 @@ impl Studio {
         lanes: &BTreeSet<usize>,
     ) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let one = how == Press::Record(Reach::One);
+        let one = matches!(how, Press::Record(Reach::One | Reach::Isolated));
         if one && arm::able(doc, i) && !lanes.contains(&i) {
             return Err(LATE.into());
         }
