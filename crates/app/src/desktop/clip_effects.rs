@@ -199,3 +199,60 @@ impl Studio {
         }
     }
 }
+
+#[test]
+fn clip_effects_commands_and_storage() -> Result<()> {
+    let mut w = tools::tests::Window::new()?;
+    w.studio.pick_clip(0, 0);
+    w.studio.ask_effects();
+    assert!(w.studio.effects.open);
+    w.frame(vec![]);
+    let s = &mut w.studio;
+    s.effects.open = false;
+    s.effects.draft.controls.insert("trim".into(), 4.);
+    let fx = s.effects.draft.clone();
+    let settings = |s: &Studio| {
+        s.doc.as_ref().unwrap().tracks[0].clips[0]
+            .props
+            .effects
+            .clone()
+    };
+    let apply = |s: &mut Studio, how: Edit| {
+        s.pick_clip(0, 0);
+        s.run(Action::Command(how.command()))
+    };
+    apply(s, Edit::Apply)?;
+    assert_eq!(settings(s).as_deref(), Some(&fx));
+    s.run(Action::Undo(false))?;
+    assert!(settings(s).is_none());
+    s.run(Action::Undo(true))?;
+    s.pick_clip(0, 0);
+    s.copy_effects(true);
+    assert!(settings(s).is_none());
+    apply(s, Edit::Paste)?;
+    assert_eq!(settings(s).as_deref(), Some(&fx));
+    apply(s, Edit::Bypass)?;
+    assert!(settings(s).unwrap().bypass);
+    apply(s, Edit::Bypass)?;
+    apply(s, Edit::Render)?;
+    assert!(settings(s).is_none());
+    s.run(Action::Undo(false))?;
+    assert_eq!(settings(s).as_deref(), Some(&fx));
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Preset.json");
+    preferences::save_preset(&path, &fx)?;
+    assert!(preferences::save_preset(&path, &fx).is_err());
+    assert_eq!(preferences::load_preset::<ClipEffects>(&path)?, fx);
+    let prefs = &mut s.preferences;
+    prefs.file = Some(dir.path().join("Preferences.json"));
+    prefs.save("clip_effects", "1", serde_json::json!(fx))?;
+    prefs.save(
+        "clip_effects",
+        "2",
+        serde_json::json!({"bypass":false,"controls":{"trim":50.}}),
+    )?;
+    prefs.load(&mut Default::default(), &mut false, &mut Default::default());
+    assert_eq!(prefs.effects[0], Some(fx));
+    assert!(prefs.effects[1].is_none());
+    Ok(())
+}
