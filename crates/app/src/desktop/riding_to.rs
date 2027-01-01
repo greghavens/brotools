@@ -37,7 +37,7 @@ pub(in crate::desktop) enum Which {
     Pans,
 }
 impl At {
-    fn number(self) -> f32 {
+    pub(super) fn number(self) -> f32 {
         match self {
             Self::Level(x) | Self::Pan(_, x) | Self::Spot(x) | Self::Trim(x) => x,
             Self::Mute(on) => f32::from(u8::from(on)),
@@ -45,10 +45,15 @@ impl At {
     }
 }
 impl Line {
-    /// The first point from this frame on.
+    /// The points from this frame on.
+    pub(super) fn ahead(&self, frame: u64) -> impl Iterator<Item = u64> + '_ {
+        (self.before(frame)..self.len()).map(|n| self.frame(n))
+    }
+    pub(super) fn has(&self, frame: u64) -> bool {
+        self.next(frame) == Some(frame)
+    }
     fn next(&self, frame: u64) -> Option<u64> {
-        let n = frame.checked_sub(1).map_or(0, |f| self.before(f));
-        (n..self.len()).map(|n| self.frame(n)).find(|&f| f >= frame)
+        self.ahead(frame).next()
     }
     fn steps(&self) -> bool {
         match self {
@@ -138,11 +143,11 @@ impl Studio {
         for n in all {
             let hold = &self.riding.holds[n];
             match self.further(&next, hold, to, (punch.unwrap_or(at), at)) {
-                Ok(Some((doc, line))) => {
+                Ok(Some((doc, line, way))) => {
                     next = doc;
                     let writes = self.riding.mode_of(&next, hold.track, hold.what);
                     let stays = over || to.stays() || writes == AutomationMode::Write;
-                    done.push((n, line, stays));
+                    done.push((n, line, way, stays));
                 }
                 Ok(None) => {}
                 Err(e) => wrong = Some(e),
@@ -153,12 +158,15 @@ impl Studio {
         }
         self.doc = Some(next);
         self.recovery.changed();
-        for (n, line, stays) in done {
+        for (n, line, way, stays) in done {
+            if let Some(doc) = self.doc.as_ref().filter(|_| !stays) {
+                self.riding.note_passed(doc, n);
+            }
             let hold = &mut self.riding.holds[n];
             hold.ride = Moves::new(at, hold.heard);
             hold.rest = hold.ride.clone();
             hold.wrote = Some((line.clone(), line));
-            hold.open = stays;
+            (hold.way, hold.open) = (way, stays);
             if !stays {
                 // Nobody hears what is still on its way.
                 hold.hands.clear();
@@ -167,15 +175,15 @@ impl Studio {
         }
         Ok(true)
     }
-    /// The session with this control written further, and its line then. None if there is
-    /// nothing to write.
+    /// The session with this control written further, its line then, and the
+    /// points in that of its own way back. None if there is nothing to write.
     fn further(
         &self,
         doc: &Session,
         hold: &Hold,
         to: To,
         (punch, at): (u64, u64),
-    ) -> Result<Option<(Session, Line)>> {
+    ) -> Result<Option<(Session, Line, BTreeSet<u64>)>> {
         let (i, what) = (hold.track, hold.what);
         let now = what.line(&doc.tracks[i]).ok_or("the control is gone")?;
         // The curve under what this pass has written.
@@ -192,10 +200,8 @@ impl Studio {
                 (from..end.unwrap_or(from + 1), end.is_none())
             }
             To::Next => {
-                // The end of its own way back is no point that was there.
-                let next = under.next(at + 2);
-                let own = next.filter(|_| next == hold.way);
-                let next = own.map_or(next, |way| under.next(way + 1));
+                // The points of its own way back were not there.
+                let next = under.ahead(at + 1).find(|f| !hold.way.contains(f));
                 (at..next.unwrap_or(at + 1), next.is_none())
             }
         };
@@ -205,11 +211,13 @@ impl Studio {
         let mut next = doc.clone();
         // Without the way back to what was there, which begins here.
         let bare = under.write(&now, &hold.ride, 1)?;
+        let mut way = hold.way.clone();
+        way.extend(bare.ahead(at + 1).filter(|&f| !under.has(f)));
         what.give(&mut next.tracks[i], bare);
         let points = [point(0, hold.heard.number())];
         next.lay_curve(i, what.playlist(), (range, open), &points)?;
         let line = what.line(&next.tracks[i]).ok_or("the control is gone")?;
-        Ok(Some((next, line)))
+        Ok(Some((next, line, way)))
     }
 
     /// Writes, glides or thins automation over the selection. Without one a snapshot is

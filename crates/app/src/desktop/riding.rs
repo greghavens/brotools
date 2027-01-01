@@ -775,8 +775,8 @@ struct Hold {
     from: u64,
     /// Where it was heard first in this pass.
     began: u64,
-    /// Where its way back ended when an edit made that part of the curve.
-    way: Option<u64>,
+    /// The points that only its way back has put into the curve below.
+    way: BTreeSet<u64>,
 }
 impl Hold {
     /// The tracks whose sound it changes.
@@ -842,6 +842,19 @@ impl Hold {
         };
         let next = points.iter().find(|p| p.frame > ride.turned())?;
         (self.open && !self.fresh && next.frame <= at).then_some(next.frame)
+    }
+    /// An edit made the curve with its way back the one below. Tells the points of that
+    /// way from those that were there and those that the edit has put or changed.
+    fn part(&mut self, was: &Line, edited: &Line, done: &Line) {
+        let base = self.wrote.as_ref().map_or(was, |w| &w.0);
+        let value = |line: &Line, frame| line.at(frame).map(At::number);
+        let own = |&f: &u64| {
+            let mine = self.way.contains(&f) || !base.has(f);
+            let same = was.has(f) && value(was, f) == value(edited, f);
+            !edited.has(f) || mine && same
+        };
+        let from = self.rest.last().map_or(0, |last| last + 1);
+        self.way = done.ahead(from).filter(own).collect();
     }
     /// The moves over `now`, which the track has. If that is no longer what
     /// was written, an edit came between and has the earlier ones in it.
@@ -2443,19 +2456,13 @@ impl Studio {
             }
         }
         let tails = self.riding.tails.take().unwrap_or_default();
-        let back = self.riding.back(next);
-        for hold in self.riding.holds.iter_mut().filter(|h| !h.fresh) {
-            hold.rest.restart();
-            hold.way = hold
-                .rest
-                .last()
-                .map(|last| last.saturating_add(back.max(1)));
-        }
-        let Some(to) = self.doc.as_ref().filter(|to| **to != from) else {
-            return;
-        };
+        let written = self.riding.holds.iter_mut().filter(|h| !h.fresh);
+        written.for_each(|h| h.rest.restart());
+        let Some(to) = self.doc.as_ref() else { return };
+        let wrote = *to != from;
         let places = solo::Solo::places(&from, next);
         let pairs = from.tracks.iter().zip(&to.tracks).zip(places);
+        let back = self.riding.back(next);
         for (i, ((was, is), place)) in pairs.enumerate() {
             let Some(track) = place.and_then(|n| next.tracks.get_mut(n)) else {
                 continue;
@@ -2469,25 +2476,35 @@ impl Studio {
             });
             for (what, now, alike) in all.collect::<Vec<_>>() {
                 if alike {
-                    if let Some(line) = what.line(is) {
+                    if let Some(line) = what.line(is).filter(|_| wrote) {
                         now.give(track, line);
                     }
                     continue;
                 }
                 // The edit has moved or set some of it itself, and this goes on
                 // top.
-                for (.., moves) in tails.iter().filter(|t| t.0 == (i, what)) {
+                let edited = now.line(track);
+                for (.., moves) in tails.iter().filter(|t| wrote && t.0 == (i, what)) {
                     let done = now.line(track).map(|line| line.write(&line, moves, back));
                     if let Some(Ok(done)) = done {
                         now.give(track, done);
                     }
+                }
+                let mut holds = self.riding.holds.iter_mut();
+                if let Some(hold) = holds.find(|h| h.is(i, what) && !h.fresh)
+                    && let (Some(was), Some(edited)) = (what.line(was), edited)
+                    && let Some(done) = now.line(track)
+                {
+                    hold.part(&was, &edited, &done);
                 }
             }
             if track.props.automation.mode == was.props.automation.mode {
                 track.props.automation.mode = is.props.automation.mode;
             }
         }
-        self.history.amend(from, to.clone());
+        if wrote {
+            self.history.amend(from, to.clone());
+        }
     }
     /// Tracks in write mode are heard as they will be written from the very
     /// first frame of this player on, and faders that are held stay there.
@@ -2816,7 +2833,7 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
         wrote: None,
         from: at,
         began: at,
-        way: None,
+        way: BTreeSet::new(),
     }
 }
 
