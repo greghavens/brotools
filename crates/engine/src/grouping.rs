@@ -216,6 +216,9 @@ pub struct Grouping {
     /// What gives tracks and clips their colors.
     #[serde(skip_serializing_if = "Coding::is_plain")]
     pub coding: Coding,
+    /// Window configurations, by number.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub configurations: Vec<Configuration>,
 }
 /// What colors a track that was given none by hand.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -265,6 +268,7 @@ impl Default for Grouping {
             shared: None,
             score: Default::default(),
             coding: Coding::default(),
+            configurations: vec![],
         }
     }
 }
@@ -272,14 +276,16 @@ impl Grouping {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
     }
-    /// Without what only colors tracks and clips.
+    /// Without what only colors tracks and clips, and without windows.
     pub fn uncolored(&self) -> Self {
         Self {
             coding: Coding::default(),
+            configurations: vec![],
             ..self.clone()
         }
     }
     pub(super) fn validate(&self) -> Result<()> {
+        Configuration::validate(&self.configurations)?;
         let ordered = self.groups.windows(2).all(|w| w[0].id < w[1].id);
         let fits = |g: &Group| {
             let named = !g.name.trim().is_empty();
