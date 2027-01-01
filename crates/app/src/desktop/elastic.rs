@@ -482,7 +482,9 @@ impl Studio {
                 ..Default::default()
             })
         })?;
-        self.warps.due.retain(|voice| !tried.contains(voice));
+        for voice in &tried {
+            self.warps.due.remove(voice);
+        }
         Ok(())
     }
     /// All of these tracks stretch in real time.
