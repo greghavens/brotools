@@ -503,10 +503,21 @@ fn every_group_fits_beside_the_menu_button() {
 fn a_group_that_reaches_the_menu_button_wraps() {
     for (n, group) in GROUPS.iter().enumerate().skip(1) {
         let mut bar = Arrangement::new(GROUPS);
+        bar.shown[n] = true;
         bar.order.retain(|o| *o == 0 || *o == n);
         let wide = toolbar::size(Part::Modes).0 + toolbar::size(group.part).0;
         let places = bar.places(wide, HIGH, toolbar::size);
-        let below = matches!(group.part, Part::Zoom | Part::Tools | Part::Counters);
+        let below = matches!(
+            group.part,
+            Part::Zoom
+                | Part::Tools
+                | Part::Counters
+                | Part::Midi
+                | Part::Sync
+                | Part::Meters
+                | Part::Input
+                | Part::Learn
+        );
         assert_eq!(places.list[1].1.top() > 0., below, "{}", group.id);
     }
 }
@@ -674,8 +685,10 @@ fn a_group_added_later_starts_as_by_default() {
     let mut bars = open();
     let ids = |v: Value| v["order"].clone();
     let new = [
-        &edit[..],
-        &["quantize", "midi", "sync", "meters", "midi-input", "learn"],
+        &edit[..1],
+        &["midi", "sync", "meters", "midi-input", "learn"],
+        &edit[1..],
+        &["quantize"],
     ]
     .concat();
     assert_eq!(ids(bars.edit.written()), json!(new));
