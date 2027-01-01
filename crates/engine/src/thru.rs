@@ -132,7 +132,7 @@ impl Hand {
                         self.raise(i, RELEASE, &mut to);
                     }
                     if key == 120 && !self.keys.iter().any(|k| k.channel == channel && !own(k)) {
-                        self.keys.retain(|k| !own(k));
+                        self.end_if(own, &mut to);
                         to(true, Act::Control(channel, 120, value));
                     } else if key == 120 && self.keys.iter().any(own) {
                         // What the pedal holds only ends with that.
