@@ -49,6 +49,7 @@ pub(crate) trait Codec: Send {
     fn tick(&mut self, now: Duration, io: &mut Io);
     /// Whether the unit can be drawn on.
     fn ready(&self) -> bool;
+    fn leave(&mut self, _out: &mut Vec<u8>) {}
     /// Whether a released fader goes back by itself, so that a movement alone
     /// does not prove a hand.
     fn returns(&self) -> bool {
@@ -77,6 +78,10 @@ pub(crate) fn codec(profile: &Profile, main: bool) -> Box<dyn Codec> {
         Protocol::Command8 => Box::new(crate::command8::Command8::default()),
         Protocol::Digi002 => Box::new(crate::digi::Digi::new(crate::digi::Desk::Digi002)),
         Protocol::Digi003 => Box::new(crate::digi::Digi::new(crate::digi::Desk::Digi003)),
+        Protocol::ProControl => {
+            Box::new(crate::diginet::DigiNet::new(&crate::diginet::PRO_CONTROL))
+        }
+        Protocol::Control24 => Box::new(crate::diginet::DigiNet::new(&crate::diginet::CONTROL_24)),
         Protocol::Midi => Box::new(crate::generic::Generic::new(profile)),
         Protocol::Osc => Box::new(crate::osc::Osc::new(profile)),
     }

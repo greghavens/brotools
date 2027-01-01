@@ -110,20 +110,20 @@ const CALM: Duration = Duration::from_millis(100);
 /// A touched motor fader. The consoles return a released fader to the last position
 /// they were given, and their touch sensors flicker while it moves.
 #[derive(Clone, Copy, Default)]
-struct Grip {
-    held: bool,
+pub(super) struct Grip {
+    pub(super) held: bool,
     /// Where the hand has taken it.
     at: Option<f32>,
     /// The sensor feels nothing, and at this time the hold is over.
-    ends: Option<Duration>,
+    pub(super) ends: Option<Duration>,
     /// Where the motor has to stay, to be sent at the end of what has arrived.
-    stay: Option<f32>,
+    pub(super) stay: Option<f32>,
     /// Last use, to show the value for a while.
-    used: Option<Duration>,
+    pub(super) used: Option<Duration>,
 }
 impl Grip {
     /// Answers whether to report the touch.
-    fn touch(&mut self, down: bool, calm: Duration, now: Duration) -> bool {
+    pub(super) fn touch(&mut self, down: bool, calm: Duration, now: Duration) -> bool {
         self.used = Some(now);
         if down {
             (self.stay, self.ends) = (None, None);
@@ -137,7 +137,7 @@ impl Grip {
     }
     /// Answers whether to report the position. Without contact it may be the
     /// motor's, even if the hand is back in a moment.
-    fn moved(&mut self, at: f32, now: Duration) -> bool {
+    pub(super) fn moved(&mut self, at: f32, now: Duration) -> bool {
         self.used = Some(now);
         if self.ends.is_some() {
             return false;
@@ -146,7 +146,7 @@ impl Grip {
         true
     }
     /// Whether the hand has now been away for long enough.
-    fn over(&mut self, now: Duration) -> bool {
+    pub(super) fn over(&mut self, now: Duration) -> bool {
         let over = self.ends.is_some_and(|t| now >= t);
         if over {
             (self.held, self.ends) = (false, None);
@@ -156,7 +156,7 @@ impl Grip {
         over
     }
     /// Whether to show the value in place of the name.
-    fn busy(&self, now: Duration) -> bool {
+    pub(super) fn busy(&self, now: Duration) -> bool {
         const SHOWN: Duration = Duration::from_millis(1500);
         self.held || self.used.is_some_and(|t| now.saturating_sub(t) < SHOWN)
     }
@@ -201,7 +201,7 @@ fn fader(desk: Desk, n: u8, at: f32) -> Vec<u8> {
     }
 }
 /// Fourteen lamps from the bottom. Their levels are ours.
-fn segments(db: f32) -> u16 {
+pub(super) fn segments(db: f32) -> u16 {
     const STEPS: [f32; 14] = [
         -60., -50., -42., -36., -30., -24., -18., -14., -10., -8., -6., -4., -2., 0.,
     ];

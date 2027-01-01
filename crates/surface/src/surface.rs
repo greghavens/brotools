@@ -169,7 +169,9 @@ impl Surface {
     /// Bytes for a unit since the last call. Complete messages, each with its
     /// own status byte, or OSC packets behind their length.
     pub fn output(&mut self, unit: usize) -> Vec<u8> {
-        std::mem::take(&mut self.units[unit].out)
+        let mut out = std::mem::take(&mut self.units[unit].out);
+        self.units[unit].codec.leave(&mut out);
+        out
     }
     /// Shows the tracks from this position on.
     pub fn view(&mut self, first: usize) {

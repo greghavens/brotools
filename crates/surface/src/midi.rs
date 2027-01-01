@@ -316,6 +316,7 @@ impl Ports for Midi {
             return protocol == Protocol::Command8 && pair.input == pair.output;
         }
         match protocol {
+            Protocol::ProControl | Protocol::Control24 => false,
             Protocol::Digi002 | Protocol::Digi003 => {
                 pair.input == pair.output && console::serves(&pair.input, protocol)
             }

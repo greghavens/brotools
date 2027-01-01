@@ -24,6 +24,8 @@ pub enum Protocol {
     Digi002,
     /// The control port of a 003 console.
     Digi003,
+    ProControl,
+    Control24,
     /// Any controller, message by message, from `controls`.
     Midi,
     /// Tablets and network mixers, address by address, from `osc`.
@@ -172,7 +174,11 @@ impl Profile {
         pairs.iter().map(one).collect()
     }
     pub(crate) fn width(&self) -> usize {
-        self.strips.map_or(STRIPS, usize::from)
+        match self.protocol {
+            Protocol::ProControl => 8,
+            Protocol::Control24 => 24,
+            _ => self.strips.map_or(STRIPS, usize::from),
+        }
     }
     /// The ports of a unit, as far as the system has some by the names that its
     /// program gives them. A hyphen or a space more or less counts only where no port
