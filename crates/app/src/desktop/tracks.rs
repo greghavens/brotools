@@ -32,6 +32,29 @@ pub(super) struct Show {
     pub tracks: bool,
     pub clips: bool,
 }
+fn property_rows(slots: usize, active: [bool; 5], manual: Option<[usize; 5]>) -> [usize; 5] {
+    let mut order = [0, 1, 2, 3, 4];
+    if slots < 5 {
+        if let Some(manual) = manual {
+            return manual;
+        }
+        order.sort_by_key(|&n| !active[n]);
+    }
+    order
+}
+
+#[test]
+fn compact_rows_can_show_inactive_properties_without_changing_the_track() {
+    let active = [false, true, false, true, false];
+    let automatic = property_rows(2, active, None);
+    assert_eq!(automatic, [1, 3, 0, 2, 4]);
+    let mut manual = automatic;
+    manual.swap(0, 4);
+    assert_eq!(property_rows(1, active, Some(manual))[0], 4);
+    assert_eq!(property_rows(2, [false; 5], Some(manual)), [4, 3, 0, 2, 1]);
+    assert_eq!(property_rows(5, active, Some(manual)), [0, 1, 2, 3, 4]);
+}
+
 impl Default for Show {
     fn default() -> Self {
         Self {
@@ -650,7 +673,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             } else {
                 format!("1/{}", controls.grid)
             };
-            let mut rows = [
+            let rows = [
                 (
                     controls.grid != 0 || controls.groove.is_some(),
                     format!("Quantize {grid}"),
@@ -669,10 +692,13 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                     format!("Pitch {:+}", controls.transpose),
                 ),
             ];
-            if slots < 5 {
-                rows.sort_by_key(|r| !r.0);
-            }
-            for (index, (active, label)) in rows.into_iter().take(slots.max(1)).enumerate() {
+            let key = ui
+                .id()
+                .with(("compact properties", look.track, track.origin, &track.name));
+            let manual = ui.data(|d| d.get_temp::<[usize; 5]>(key));
+            let order = property_rows(slots, rows.each_ref().map(|row| row.0), manual);
+            for (index, property) in order.into_iter().take(slots.max(1)).enumerate() {
+                let (active, label) = &rows[property];
                 let place = at(
                     2. + 18. * index as f32,
                     x + 3.,
@@ -690,10 +716,33 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                     Align2::CENTER_CENTER,
                     label,
                     egui::FontId::proportional(10.),
-                    if active { egui::Color32::WHITE } else { LABEL },
+                    if *active { egui::Color32::WHITE } else { LABEL },
                 );
                 let press = press.on_hover_text("Track MIDI Real-Time Properties");
                 window::choices(&press, |ui| {
+                    if slots < 5 {
+                        ui.label("Show in this row");
+                        ui.horizontal_wrapped(|ui| {
+                            for (n, word) in ["Quantize", "Duration", "Delay", "Velocity", "Pitch"]
+                                .into_iter()
+                                .enumerate()
+                            {
+                                if ui.selectable_label(property == n, word).clicked() {
+                                    let mut preferred = order;
+                                    if let Some(other) = preferred.iter().position(|&p| p == n) {
+                                        preferred.swap(index, other);
+                                        ui.data_mut(|d| d.insert_temp(key, preferred));
+                                    }
+                                    ui.close();
+                                }
+                            }
+                            if ui.selectable_label(manual.is_none(), "Automatic").clicked() {
+                                ui.data_mut(|d| d.remove::<[usize; 5]>(key));
+                                ui.close();
+                            }
+                        });
+                        ui.separator();
+                    }
                     ui.strong("Track properties");
                     ui.add_enabled_ui(track.frozen.is_none(), |ui| {
                         ui.horizontal(|ui| {
