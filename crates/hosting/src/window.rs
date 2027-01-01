@@ -92,6 +92,13 @@ impl Window {
             self.end(&mut own, Pane::Closed);
         }
     }
+    pub fn refuse(&self, id: u32) {
+        let mut own = lock(&self.inner);
+        if own.host.is_some() {
+            own.asks.push(Ask::Fix(id));
+            self.asked.store(true, Relaxed);
+        }
+    }
     fn end(&self, own: &mut Inner, pane: Pane) {
         if self.live.swap(false, Relaxed) {
             own.asks.clear();
