@@ -1239,6 +1239,9 @@ impl Graph {
     pub fn keeps_pace(&self) -> bool {
         self.racks.iter().any(Rack::keeps_pace)
     }
+    pub fn rest(&mut self, on: bool) {
+        self.racks.iter_mut().for_each(|r| r.rest(on));
+    }
     /// Whether all plug-ins can be heard by now.
     pub fn ready(&self) -> bool {
         self.racks.iter().all(Rack::ready)

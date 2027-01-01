@@ -353,6 +353,8 @@ pub(super) trait Process: Send {
     fn keeps_pace(&self) -> bool {
         false
     }
+    /// See `Outside::rest`.
+    fn rest(&mut self, _: bool) {}
     /// Seconds of sound after the input stops. May be infinite.
     fn tail(&self) -> f64 {
         0.
@@ -837,7 +839,12 @@ impl Rack {
         heard.find_map(|s| s.process.fault())
     }
     pub fn keeps_pace(&self) -> bool {
-        self.slots.iter().any(|s| s.process.keeps_pace())
+        // One that is off can still be turned on by its automation.
+        let mut heard = self.slots.iter();
+        heard.any(|s| (s.sounds() || !s.lines.is_empty()) && s.process.keeps_pace())
+    }
+    pub fn rest(&mut self, on: bool) {
+        self.slots.iter_mut().for_each(|s| s.process.rest(on));
     }
     /// Whether all of it can be heard by now.
     pub fn ready(&self) -> bool {

@@ -15,6 +15,16 @@ pub trait Outside: Send {
     fn failed(&self) -> Option<String> {
         None
     }
+    /// Seconds for which it rings on, if it has told that since it began to play.
+    fn tail(&self) -> Option<f64> {
+        None
+    }
+    /// Whether it can run no faster than the audio is heard.
+    fn keeps_pace(&self) -> bool {
+        false
+    }
+    /// Lets audio pass as late as ever while this is on, at any pace.
+    fn rest(&mut self, _: bool) {}
     /// Why not all that it gave so far was what it should have made, at the pace of a
     /// device. Also for the callback.
     fn fault(&self) -> Option<&str> {
@@ -227,7 +237,10 @@ impl Process for Far {
         self.late
     }
     fn tail(&self) -> f64 {
-        self.tail
+        self.own.tail().map_or(self.tail, |t| t.max(self.tail))
+    }
+    fn rest(&mut self, on: bool) {
+        self.own.rest(on);
     }
     fn failed(&self) -> Option<String> {
         self.own.failed()
@@ -236,7 +249,7 @@ impl Process for Far {
         self.own.fault()
     }
     fn keeps_pace(&self) -> bool {
-        true
+        self.own.keeps_pace()
     }
     fn rings_longer(&self) -> bool {
         self.own.rings_longer()
