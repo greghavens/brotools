@@ -3305,6 +3305,7 @@ impl Studio {
             }
         }
         let mut guides = Vec::new();
+        let mut scoped = std::collections::BTreeMap::<&str, Vec<f32>>::new();
         if self.show.markers {
             let row = ruler("Markers", C::from_gray(38), plain.1, &[]);
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
@@ -3315,15 +3316,39 @@ impl Studio {
             let all = all.collect::<Vec<_>>();
             let mut starts = all.iter().map(|m| m.0).collect::<Vec<_>>();
             starts.sort_unstable();
-            if self.show.ruler_lines {
-                guides.extend(
-                    starts
-                        .iter()
-                        .copied()
-                        .map(x)
-                        .filter(|&at| at >= left && at <= r.right()),
-                );
-                guides.dedup_by_key(|at| at.round() as i32);
+            if self.show.ruler_lines || self.show.folder_lines {
+                let visible = |at: f32| at >= left && at <= r.right();
+                if self.show.ruler_lines {
+                    guides.extend(
+                        self.score
+                            .cues
+                            .iter()
+                            .map(|c| x(c.frame))
+                            .filter(|&at| visible(at)),
+                    );
+                }
+                for l in doc.locations.iter().filter(|l| !l.general.timeless) {
+                    let at = x(l.start);
+                    if !visible(at) {
+                        continue;
+                    }
+                    if let Some(folder) = l
+                        .general
+                        .marker_folder
+                        .as_deref()
+                        .filter(|_| l.end.is_none())
+                    {
+                        if self.show.folder_lines {
+                            scoped.entry(folder).or_default().push(at);
+                        }
+                    } else if self.show.ruler_lines {
+                        guides.push(at);
+                    }
+                }
+                for points in scoped.values_mut().chain([&mut guides]) {
+                    points.sort_unstable_by(f32::total_cmp);
+                    points.dedup_by_key(|at| at.round() as i32);
+                }
             }
             for (at, name, number) in all {
                 let mark = Rect::from_min_size(pos2(x(at) - 5., row.top() + 2.), vec2(10., 13.));
@@ -4431,6 +4456,31 @@ impl Studio {
                 let line = Stroke::new(1., C::from_rgba_unmultiplied(232, 196, 60, 155));
                 for at in guides {
                     painter.vline(at, area.y_range(), line);
+                }
+            }
+        }
+        if !scoped.is_empty() {
+            let parents = doc
+                .tracks
+                .iter()
+                .filter_map(|t| t.props.folder.map(|f| (f.id, t)))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            let painter = floor.with_clip_rect(pane.inner_rect);
+            let line = Stroke::new(1., C::from_rgba_unmultiplied(232, 196, 60, 155));
+            for &(i, row) in &drops {
+                let track = &doc.tracks[i];
+                let chain = std::iter::successors(Some(track), |t| {
+                    t.props.within.and_then(|id| parents.get(&id).copied())
+                });
+                for t in chain
+                    .take(parents.len() + 1)
+                    .filter(|t| t.props.folder.is_some())
+                {
+                    if let Some(points) = scoped.get(t.name.as_str()) {
+                        for &at in points {
+                            painter.vline(at, row.y_range(), line);
+                        }
+                    }
                 }
             }
         }
