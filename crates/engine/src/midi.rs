@@ -744,13 +744,14 @@ impl Session {
     pub fn set_tempo(&mut self, tick: u64, micros: Option<u32>) -> Result<()> {
         let conductor = self.tracks.iter().position(|t| t.midi.is_some());
         let conductor = conductor.filter(|_| self.song.is_none());
-        if conductor.is_none() && self.song.is_none() {
-            return Err("insert an instrument track before editing tempo".into());
-        }
         if micros.is_some_and(|m| !(1..=0x00ff_ffff).contains(&m)) {
             return Err("tempo must fit a positive 24-bit microsecond count".into());
         }
         let mut next = self.clone();
+        if conductor.is_none() && self.song.is_none() {
+            // Tracks of audio can go by ticks too.
+            next.put_song(self.gathered())?;
+        }
         if let Some(song) = next.song.as_mut().map(Arc::make_mut) {
             song.spread.retain(|t| *t != tick);
             let events = &mut song.events;
