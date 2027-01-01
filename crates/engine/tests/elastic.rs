@@ -157,8 +157,15 @@ fn a_moved_warp_marker_stretches_both_sides_and_nothing_else() -> Result<()> {
         assert!((level - 0.9).abs() < 0.12, "{how:?} {level}");
         // It opens again as it was, and knows its recording.
         let saved = dir.path().join(format!("{how:?}.brotools"));
+        let unmarked = doc.clone();
+        assert!(warp(&mut doc, &[WarpEdit::Event(23_000, true)])?.is_empty());
         doc.save_new(&saved)?;
-        assert_eq!(Session::load(&saved)?, doc);
+        let mut doc_loaded = Session::load(&saved)?;
+        assert_eq!(doc_loaded, doc);
+        assert_eq!(heard(&doc_loaded)?, now);
+        assert!(warp(&mut doc_loaded, &[WarpEdit::Event(23_000, false)])?.is_empty());
+        assert_eq!(doc_loaded, unmarked);
+        doc = doc_loaded;
         // Trimmed as a whole, and back to what was recorded.
         warp(&mut doc, &[WarpEdit::Stretch(false, 120_000)])?;
         assert_eq!(doc.tracks[0].clips[0].frames, 120_000);
