@@ -2,13 +2,17 @@
 //! its edits into. That is a generated one with a mono and a stereo audio track and
 //! nothing else of note, whose tracks go again.
 use super::{
+    buses::{self, Lead},
+    desk::CENTER,
     fresh, newcomers,
     notice::{Notice, Owner, What},
     original::{Original, publish},
-    recordings, simple, tree,
+    recordings,
+    save::{Origin, origin},
+    simple, tree,
 };
 use brotools_engine::{
-    Clip, Kind, MediaPool, Result, Session, file_sha256, inspect_wav, publish_folder,
+    Clip, Kind, MediaPool, Pan, Result, Session, Track, file_sha256, inspect_wav, publish_folder,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -153,6 +157,22 @@ fn silence(channels: u16, bits: u16, rate: u32) -> Vec<u8> {
     out
 }
 
+/// Why an Aux Input cannot go along, if so. Those that do have two channels, as all that
+/// were seen with a bus.
+fn no_bus(t: &Track, all: &[Track]) -> Option<&'static str> {
+    let same = all.iter().filter(|o| o.name == t.name).count();
+    let name = t.name.trim();
+    if t.routing.wide.is_some() {
+        Some("as it is a bus with more than two channels")
+    } else if t.pan.is_some_and(|p| p.right.is_none()) {
+        Some("as it is an Aux Input with one channel")
+    } else if same > 1 || name != t.name || name.is_empty() || name.eq_ignore_ascii_case("master") {
+        Some("as it is an Aux Input whose name a bus cannot have there")
+    } else {
+        (t.name.len() > super::names::LONGEST)
+            .then_some("as it is an Aux Input with a longer name than one can have there")
+    }
+}
 /// Takes the clips out whose recordings cannot come along, and names each of those.
 fn part_with(
     session: &mut Session,
@@ -313,6 +333,7 @@ pub fn export(
     let mut n = 0;
     // The places that the remaining tracks had.
     let mut rows = Vec::new();
+    let all = now.tracks.clone();
     now.tracks.retain_mut(|t| {
         n += 1;
         let what = match t.kind() {
@@ -330,7 +351,13 @@ pub fn export(
                 rows.push(n - 1);
                 return true;
             }
-            Kind::Auxiliary => "as it is an Aux Input",
+            Kind::Auxiliary => match no_bus(t, &all) {
+                None => {
+                    rows.push(n - 1);
+                    return true;
+                }
+                Some(why) => why,
+            },
             Kind::Instrument => "as it is an Instrument track",
             Kind::Folder | Kind::RoutingFolder => "as it is a folder",
             Kind::Vca => "as it is a VCA Master",
@@ -370,10 +397,87 @@ pub fn export(
         let silent = silence(channels, bits, rate);
         publish(&audio.join(name), |f| Ok(f.write_all(&silent)?), || Ok(()))?;
     }
+    // Places of their levels are those of the format from here on.
+    if now.pan_depth != Default::default() {
+        missing.push("Pan depth".to_owned().into());
+        now.set_pan_depth(Default::default());
+    }
+    let path = home.join(name).with_added_extension("ptx");
+    let project = path.with_extension("brotools");
+    let mut raw = skeleton(depths, rate)?;
+    if !tempos.is_empty() {
+        match fresh::write_tempos(&raw, &tempos, (&home, &project)) {
+            Ok(bytes) => raw = bytes,
+            Err(e) => missing.push(format!("Tempo map, because {e}").into()),
+        }
+    }
+    let is_bus = |t: &Track| t.routing.auxiliary;
+    let names_of = now
+        .tracks
+        .iter()
+        .filter(|t| is_bus(t))
+        .map(|t| t.name.clone());
+    let names_of = names_of.collect::<Vec<_>>();
+    let mut made = match names_of.is_empty() {
+        true => None,
+        false => match buses::places(&raw, &names_of, &now) {
+            Ok(made) => Some(made),
+            Err(e) => {
+                missing.push(format!("Aux Inputs, buses and sends, because {e}").into());
+                let gone = now.tracks.iter().map(is_bus).collect::<Vec<_>>();
+                let mut gone = gone.into_iter();
+                let mut stay = gone.clone();
+                rows.retain(|_| !gone.next().unwrap_or_default());
+                now.tracks.retain(|_| !stay.next().unwrap_or_default());
+                None
+            }
+        },
+    };
+    let (own, all) = match &mut made {
+        Some((bytes, own, all)) => {
+            raw = std::mem::take(bytes);
+            (std::mem::take(own), std::mem::take(all))
+        }
+        None => (vec![], vec![]),
+    };
+    let all_buses = all.clone();
+    let own = own.into_iter().map(|strip| origin(Origin::Strip, strip));
+    let own = own.collect::<Vec<_>>();
+    let mut places = own.iter();
+    let there = |bus: &String| all.iter().skip(1).any(|b| b.name == *bus);
+    let mut leads = Vec::new();
     for (t, &row) in now.tracks.iter_mut().zip(&rows) {
         let mut lost = Vec::new();
-        if let Some(bus) = t.routing.output.take() {
+        let routing = std::mem::take(&mut t.routing);
+        t.routing.auxiliary = routing.auxiliary;
+        let mut lead = Lead {
+            strip: String::new(),
+            output: routing.output,
+            sends: routing.sends,
+        };
+        if let Some(bus) = lead.output.take_if(|bus| !there(bus)) {
             lost.push(format!("output to {bus}. It plays into the main output"));
+        }
+        lead.sends.retain(|send| {
+            let stays = there(&send.bus);
+            if !stays {
+                lost.push(format!("send to {}", send.bus));
+            }
+            stays
+        });
+        leads.push(lead);
+        if t.routing.auxiliary {
+            t.origin = places.next().copied();
+            if t.pan.is_none() {
+                if std::mem::take(&mut t.balance) != 0. {
+                    lost.push("balance".into());
+                }
+                t.pan = Some(Pan {
+                    left: -1.,
+                    right: Some(1.),
+                    center: CENTER,
+                });
+            }
         }
         if t.frozen.take().is_some() {
             lost.push("frozen audio. Its clips are there instead".into());
@@ -387,25 +491,19 @@ pub fn export(
         let lost = lost.into_iter();
         missing.extend(lost.map(|what| Notice::detail(row, &t.name, what)));
     }
-
-    let path = home.join(name).with_added_extension("ptx");
-    let project = path.with_extension("brotools");
-    let mut raw = skeleton(depths, rate)?;
-    if !tempos.is_empty() {
-        match fresh::write_tempos(&raw, &tempos, (&home, &project)) {
-            Ok(bytes) => raw = bytes,
-            Err(e) => missing.push(format!("Tempo map, because {e}").into()),
-        }
-    }
     let mut out = Original::blank(&path, raw, &project).rewrite(&now)?;
     missing.extend(out.notices.into_iter().map(|mut notice| {
         if let Some(owner) = &mut notice.owner {
-            owner.at = owner.at.map(|at| rows[at]);
+            let bus = now
+                .tracks
+                .iter()
+                .position(|t| t.origin.is_some() && t.origin == owner.origin);
+            owner.at = owner.at.or(bus).map(|at| rows[at]);
         }
         notice
     }));
     // Those that the document was made with go, as far as others take their places.
-    let own = |t: &&brotools_engine::Track| newcomers::is_new(t);
+    let own = |t: &&Track| newcomers::is_new(t) || t.origin.is_some_and(|o| own.contains(&o));
     // Opening makes one up for a tempo that changes, which the file does not have.
     let all = out.reopened.tracks.iter();
     let all = all.filter(|t| t.origin.is_some()).collect::<Vec<_>>();
@@ -420,6 +518,27 @@ pub fn export(
                 .to_owned()
                 .into(),
         ),
+    }
+    if !all_buses.is_empty() {
+        for (at, lead) in leads.iter_mut().enumerate() {
+            let number = out.numbers.iter().find(|n| n.0 == at).map(|n| n.1);
+            let number = number.or(now.tracks[at].origin);
+            let file = out.reopened.tracks.iter().find(|t| t.origin == number);
+            lead.strip = file.map(|t| t.name.clone()).unwrap_or_default();
+        }
+        // A track that did not get into the file has been named.
+        let there = rows.iter().zip(leads).filter(|l| !l.1.strip.is_empty());
+        let (at, mut leads): (Vec<&usize>, Vec<Lead>) = there.unzip();
+        let place = (home.as_path(), project.as_path());
+        match buses::write(&out.bytes, &mut leads, &all_buses, place) {
+            Ok((bytes, lost)) => {
+                out.bytes = bytes;
+                missing.extend(lost.into_iter().map(|(n, bus)| {
+                    Notice::detail(*at[n], &names[*at[n]], format!("send to {bus}"))
+                }));
+            }
+            Err(e) => missing.push(format!("Outputs to buses and sends, because {e}").into()),
+        }
     }
     if !markers.is_empty() {
         match fresh::write_markers(&out.bytes, &markers) {
