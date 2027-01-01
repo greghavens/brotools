@@ -418,8 +418,7 @@ impl Pane<'_> {
     fn aim(&self, at: Pos2, m: egui::Modifiers) -> (Aim, Option<Id>) {
         let hit = self.hit(at);
         let id = hit.map(|h| h.0);
-        // Only a Mac tells Control and Command apart.
-        let start = m.ctrl && !m.command;
+        let start = start::is_held(m) && !m.command;
         let kit = match self.kit {
             Kit::Smart if start => Kit::Pencil,
             kit => kit,
