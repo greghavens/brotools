@@ -49,6 +49,7 @@ pub(crate) trait Codec: Send {
     fn tick(&mut self, now: Duration, io: &mut Io);
     /// Whether the unit can be drawn on.
     fn ready(&self) -> bool;
+    fn leave(&mut self, _out: &mut Vec<u8>) {}
     /// Whether a released fader goes back by itself, so that a movement alone
     /// does not prove a hand.
     fn returns(&self) -> bool {
