@@ -393,7 +393,17 @@ impl Studio {
             let notes = self.clipboard.as_ref().is_some_and(|c| c.has_notes());
             let merge = Command::Special(Special::Merge);
             p.item(ui, open && notes, "Merge MIDI", "", merge);
-            later(ui, &["Merge Markers"]);
+            let markers = self
+                .clipboard
+                .as_ref()
+                .is_some_and(|c| !c.markers().is_empty());
+            p.item(
+                ui,
+                open && markers,
+                "Merge Markers",
+                "",
+                Command::Special(Special::Markers),
+            );
             let on = any && self.holds_curves();
             let on = on || ranged && (self.holds_tune() || self.holds_points());
             let fill = Command::Special(Special::Paste { fill: true });
