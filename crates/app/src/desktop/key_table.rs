@@ -991,6 +991,9 @@ impl Studio {
     }
     pub(super) fn open_keys(&mut self) {
         self.keys.open = self.turned(self.keys.open);
+        if self.keys.open {
+            self.find_key_presets();
+        }
     }
     /// Does what was asked for by a key that only this table knows.
     pub(super) fn run_keys(&mut self, ctx: &egui::Context) -> bool {
@@ -1237,6 +1240,9 @@ impl Studio {
         }
         let (own, left) = Own::read(serde_json::from_slice(&std::fs::read(path)?)?)?;
         let left = left + own.others.len();
+        self.keys.picked = None;
+        self.keys.lists.tag.clear();
+        self.keys.gets = None;
         self.keep_keys(own);
         Ok(match left {
             0 => "Imported".into(),
