@@ -440,17 +440,28 @@ impl Studio {
             live.keys.write_as(take.how(live.loop_record), take.release);
         }
     }
-    /// Writes what the keyboards played, in one step with the audio if that is
-    /// `placed` already. Returns the number of tracks, and what to tell of them,
+    /// Writes what the keyboards played, in one step with the audio if that is placed
+    /// already. Then `moved` has the new place of each track. Returns the number of tracks, and what to tell of them,
     /// first what is only good to know.
     pub(super) fn place_keys(
         &mut self,
         keys: &KeyLanes,
         looped: bool,
-        placed: bool,
+        moved: Option<Vec<Option<usize>>>,
     ) -> (usize, [Vec<String>; 2]) {
         let mut told = [vec![], vec![]];
-        let lanes = keys.recorded();
+        let placed = moved.is_some();
+        let place = |i: usize| {
+            let new = moved.as_ref().and_then(|all| *all.get(i)?);
+            new.unwrap_or(i)
+        };
+        let lanes = keys.recorded().into_iter().map(|(i, l)| (place(i), l));
+        let lanes = lanes.collect::<BTreeMap<_, _>>();
+        let early = keys
+            .early
+            .iter()
+            .map(|i| place(*i))
+            .collect::<BTreeSet<_>>();
         let tracks = lanes.keys().copied().collect::<BTreeSet<_>>();
         let clock = keys.plan.clock.place();
         let (Some(clock), false) = (clock, lanes.is_empty()) else {
@@ -470,7 +481,7 @@ impl Studio {
             over: keys.over.clone(),
             release: keys.release,
             heard_only: looped,
-            first: keys.first.map(|from| (from, keys.early.clone())),
+            first: keys.first.map(|from| (from, early)),
             quantize: self.editing.midi_ops.input(seed, self.grid_value()),
         };
         let mut next = before.clone();
