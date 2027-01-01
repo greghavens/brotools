@@ -175,7 +175,66 @@ pub(super) struct Rack {
     sound: sounds::Sound,
 }
 #[derive(Clone)]
+pub(super) struct Automation {
+    track: Option<u64>,
+    inserts: Vec<Insert>,
+    slot: usize,
+    rows: Vec<Vec<(riding::What, String, bool)>>,
+    changes: Vec<(riding::What, bool)>,
+    error: String,
+}
+impl Automation {
+    fn show(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Plug-In Automation");
+        ui.horizontal_wrapped(|ui| {
+            for (i, rows) in self.rows.iter().enumerate() {
+                if !rows.is_empty() {
+                    ui.selectable_value(&mut self.slot, i, format!("Insert {}", tracks::letter(i)));
+                }
+            }
+        });
+        ui.label(self.inserts[self.slot].title());
+        let mut all = None;
+        ui.horizontal(|ui| {
+            if ui.button("Add All").clicked() {
+                all = Some(true);
+            }
+            if ui.button("Remove All").clicked() {
+                all = Some(false);
+            }
+        });
+        egui::ScrollArea::vertical()
+            .id_salt(self.slot)
+            .max_height(145.)
+            .show(ui, |ui| {
+                for (what, name, was) in &self.rows[self.slot] {
+                    let mut on = self
+                        .changes
+                        .iter()
+                        .find(|c| c.0 == *what)
+                        .map_or(*was, |c| c.1);
+                    if let Some(set) = all {
+                        on = set;
+                    }
+                    if ui.checkbox(&mut on, name).changed() || all.is_some() {
+                        self.changes.retain(|c| c.0 != *what);
+                        if on != *was {
+                            self.changes.push((*what, on));
+                        }
+                    }
+                }
+            });
+        if self.changes.iter().any(|c| !c.1) {
+            ui.colored_label(
+                ORANGE,
+                "Removing a control also removes its automation points.",
+            );
+        }
+    }
+}
+#[derive(Clone)]
 pub(super) enum Question {
+    Automation(Box<Automation>),
     Name {
         typed: String,
         error: String,
@@ -397,6 +456,8 @@ enum Wish {
     Chain(Change),
     Target,
     Safe(bool),
+    Automation,
+    ApplyAutomation,
     Enable(Vec<riding::What>, bool),
     Compare,
     Take(Preset),
@@ -742,7 +803,10 @@ impl Studio {
             true => HEADER.y,
             false => HEADER.y - ROW,
         };
-        let size = vec2(inside.x.max(HEADER.x), high + row + inside.y.min(TALLEST));
+        let mut size = vec2(inside.x.max(HEADER.x), high + row + inside.y.min(TALLEST));
+        if matches!(rack.question, Some(Question::Automation(_))) {
+            size.y = size.y.max(420.);
+        }
         let title = match &insert {
             Some(i) => format!("{} · {}", track.name, i.title()),
             None => format!("{} · Insert {}", track.name, tracks::letter(rack.slot)),
@@ -880,6 +944,7 @@ impl Studio {
                     ) => {
                         *error = e.to_string();
                     }
+                    Some(Question::Automation(draft)) => draft.error = e.to_string(),
                     Some(Question::Stale(_)) | None => self.status = format!("Error · {e}"),
                 },
             }
@@ -919,6 +984,54 @@ impl Studio {
             Wish::Target => {
                 let target = &mut self.rack.target;
                 *target = (*target != Some(rack.id)).then_some(rack.id);
+                return Ok(true);
+            }
+            Wish::Automation => {
+                let track = self
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.tracks.get(at))
+                    .ok_or("Choose a track")?;
+                let rows = track
+                    .inserts
+                    .iter()
+                    .enumerate()
+                    .map(|(n, insert)| {
+                        let knobs = insert.foreign.as_ref().and_then(|f| {
+                            self.hosts.plugs()?.hosting(f.instance).map(|h| h.knobs())
+                        });
+                        riding::plugs::all_choices(track, n, knobs.as_ref().map(|k| &k[..]))
+                    })
+                    .collect::<Vec<_>>();
+                if slot >= rows.len() {
+                    return Err("Choose an insert".into());
+                }
+                rack.question = Some(Question::Automation(Box::new(Automation {
+                    track: track.props.mark.id(),
+                    inserts: track.inserts.clone(),
+                    slot,
+                    rows,
+                    changes: vec![],
+                    error: String::new(),
+                })));
+                return Ok(true);
+            }
+            Wish::ApplyAutomation => {
+                let Some(Question::Automation(draft)) = &rack.question else {
+                    return Ok(true);
+                };
+                let track = self
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.tracks.get(at))
+                    .ok_or("Choose a track")?;
+                if track.props.mark.id() != draft.track || track.inserts != draft.inserts {
+                    return Err("The inserts changed. Cancel and reopen Plug-In Automation.".into());
+                }
+                if !draft.changes.is_empty() {
+                    self.apply_plug_choices(at, draft.changes.iter().copied())?;
+                }
+                rack.question = None;
                 return Ok(true);
             }
             Wish::Enable(all, on) => {
@@ -1298,6 +1411,9 @@ impl Look<'_> {
         let face = face.enabled(!known.is_empty());
         let press = plate(ui, at(20., 262., 17., 32.), face, "Auto");
         window::choices(&press, |ui| {
+            if ui.button("Plug-In Automation…").clicked() {
+                wish = Some(Wish::Automation);
+            }
             for (name, on) in [("Enable All", true), ("Disable All", false)] {
                 if ui.button(name).clicked() {
                     let every = known.iter().map(|c| c.0).collect();
@@ -1519,6 +1635,10 @@ impl Look<'_> {
             ui.spacing_mut().item_spacing.y = 6.;
             let mut none = String::new();
             let (name, error) = match asked {
+                Question::Automation(draft) => {
+                    draft.show(ui);
+                    ("OK", &mut draft.error)
+                }
                 Question::Stale(stale) => {
                     ui.label(stale.asks());
                     ("Go On", &mut none)
@@ -1547,6 +1667,7 @@ impl Look<'_> {
             }
             dialogs::buttons(ui, name, &mut ok, &mut done);
             match asked {
+                Question::Automation(_) => Wish::ApplyAutomation,
                 Question::Name { .. } => Wish::SaveAs,
                 Question::Stale(_) => Wish::Hosted(host_presets::Ask::GoOn),
                 Question::Erase { .. } => Wish::Hosted(host_presets::Ask::Delete),
@@ -1993,6 +2114,26 @@ mod tests {
             desk.studio.run(Action::Undo(false))?;
         }
         assert_eq!(*desk.insert(), Insert::new("comp"));
+        let mut desk = Desk::new(&["comp", "trim"])?;
+        for accept in [false, true] {
+            desk.click("Auto");
+            desk.click("Plug-In Automation…");
+            desk.click("Add All");
+            desk.click("Insert B");
+            desk.click("Add All");
+            assert!(desk.insert().moves.is_empty());
+            desk.click(if accept { "OK" } else { "Cancel" });
+            let track = &desk.studio.doc.as_ref().unwrap().tracks[0];
+            assert!(track.inserts.iter().all(|i| i.moves.is_empty() != accept));
+        }
+        assert_eq!(desk.studio.history.done(), 1);
+        desk.studio.run(Action::Undo(false))?;
+        assert!(
+            desk.studio.doc.as_ref().unwrap().tracks[0]
+                .inserts
+                .iter()
+                .all(|i| i.moves.is_empty())
+        );
         Ok(())
     }
     #[test]
