@@ -45,8 +45,9 @@ struct Entry {
     rate: u32,
     /// Its key input has a source, for which it is opened in another way.
     keyed: bool,
-    /// It did not say its state for that the last time, and the user tries once more.
-    insists: bool,
+    /// Why it is still open as before, as it did not say its state. If the user tries once
+    /// more it goes on without that.
+    unsaid: Option<String>,
     what: What,
     /// Which opening this waits for.
     turn: u64,
@@ -268,7 +269,8 @@ impl Plugs {
         let turn = self.0.turns.fetch_add(1, Relaxed) + 1;
         let old = all.remove(&kept.instance);
         let changes = old.as_ref().map(|o| o.changes.clone());
-        let insists = old.as_ref().is_some_and(|o| o.insists);
+        let unsaid = old.as_ref().and_then(|o| o.unsaid.clone());
+        let insists = unsaid.is_some();
         // One of the same kind plays on until the new one is there.
         let old = old.filter(|o| o.is_for(kept, rate));
         let hosting = old.as_ref().and_then(Entry::hosting).cloned();
@@ -279,7 +281,7 @@ impl Plugs {
             want: kept.clone(),
             rate,
             keyed,
-            insists,
+            unsaid,
             what: What::Opening(hosting),
             turn,
             changes: changes.unwrap_or_default(),
@@ -331,15 +333,18 @@ impl Plugs {
                 // It may have been changed once more meanwhile.
                 let mut last = want.clone();
                 looks += 1;
-                let other = old.as_ref().is_some_and(|old| {
-                    looks < LOOKS && old.latest(&mut last).is_ok() && last.state != want.state
-                });
-                if made.is_ok() && other {
-                    continue;
-                }
+                let old_now = old.as_ref().filter(|_| made.is_ok() && looks < LOOKS);
+                let said = old_now.map(|old| (old, old.latest(&mut last)));
                 let Some(inner) = own.upgrade().map(Self) else {
                     return;
                 };
+                match said {
+                    Some((old, Err(why))) if !insists => {
+                        return inner.keep_old(instance, turn, old, &why);
+                    }
+                    Some((_, Ok(()))) if last.state != want.state => continue,
+                    _ => {}
+                }
                 let mut all = lock(&inner.0.all);
                 // Nobody may wait for it any more. It ends here then.
                 let entry = all.get_mut(&instance).filter(|e| e.turn == turn);
@@ -367,7 +372,7 @@ impl Plugs {
                         entry.notes.push((left, Instant::now()));
                     }
                 }
-                entry.insists = false;
+                entry.unsaid = None;
                 entry.what = match made {
                     Ok(hosting) => What::Open(hosting),
                     Err(why) => What::Failed(why),
@@ -394,7 +399,7 @@ impl Plugs {
             "The key input is not used, as {why}. Take it away and choose it again to go on \
              with the last known settings"
         );
-        entry.insists = true;
+        entry.unsaid = Some(why.clone());
         entry.notes.push((why, Instant::now()));
         entry.what = What::Open(old.clone());
         entry.since = self.tell();
@@ -417,7 +422,11 @@ impl Plugs {
     /// Why it does not play now, or what the user should know of it.
     pub fn trouble(&self, instance: u64) -> Option<String> {
         let all = lock(&self.0.all);
-        match &all.get(&instance)?.what {
+        let entry = all.get(&instance)?;
+        match &entry.what {
+            What::Open(hosting) if entry.unsaid.is_some() && !hosting.fits(entry.keyed) => {
+                entry.unsaid.clone()
+            }
             What::Open(hosting) => {
                 let states = hosting.statuses();
                 let bad = states.iter().find(|s| s.state() != State::Running);
