@@ -2,7 +2,10 @@
 //! asks for. It checks that it is called as CLAP demands.
 use clack_extensions::{audio_ports::*, latency::*, params::*, state::*, tail::*, thread_check::*};
 use clack_plugin::{
-    events::event_types::{ParamValueEvent, TransportEvent, TransportFlags},
+    events::event_types::{
+        ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent, TransportEvent,
+        TransportFlags,
+    },
     prelude::*,
     stream::{InputStream, OutputStream},
     utils::Cookie,
@@ -13,6 +16,9 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 
+#[cfg(all(unix, not(target_os = "macos")))]
+#[path = "../tests/face/mod.rs"]
+mod face;
 #[path = "../tests/tells/mod.rs"]
 mod tells;
 
@@ -40,6 +46,8 @@ struct Shared<'a> {
     /// Its level only goes half as far.
     half: AtomicBool,
     tail: AtomicU32,
+    /// What a hand did in the window: None on and off, or where it went.
+    hands: std::sync::Mutex<Vec<(bool, Option<f64>)>>,
 }
 impl Shared<'_> {
     /// Whether this is the main thread, or else the audio thread.
@@ -53,6 +61,18 @@ impl Shared<'_> {
     }
 }
 impl Shared<'_> {
+    /// What a hand did in the window.
+    fn tell(&self, output: &mut OutputEvents) {
+        for (on, to) in self.hands.lock().unwrap().drain(..) {
+            let id = ClapId::new(LEVEL);
+            let all = clack_plugin::events::Pckn::match_all();
+            let _ = match (on, to) {
+                (_, Some(to)) => (output).try_push(ParamValueEvent::new(0, id, all, to)),
+                (true, None) => output.try_push(ParamGestureBeginEvent::new(0, id)),
+                (false, None) => output.try_push(ParamGestureEndEvent::new(0, id)),
+            };
+        }
+    }
     fn take(&self, events: &InputEvents) {
         for event in events {
             let Some(event) = event.as_event::<ParamValueEvent>() else {
@@ -119,12 +139,90 @@ impl PluginMainThreadParams for Main<'_> {
     }
 }
 impl PluginAudioProcessorParams for Audible<'_> {
-    fn flush(&mut self, input: &InputEvents, _: &mut OutputEvents) {
+    fn flush(&mut self, input: &InputEvents, output: &mut OutputEvents) {
         self.shared.take(input);
+        self.shared.tell(output);
     }
 }
 impl<'a> PluginShared<'a> for Shared<'a> {}
-struct Main<'a>(&'a Shared<'a>, HostMainThreadHandle<'a>);
+struct Main<'a>(
+    &'a Shared<'a>,
+    HostMainThreadHandle<'a>,
+    #[cfg(all(unix, not(target_os = "macos")))] std::cell::RefCell<Option<face::Face>>,
+);
+#[cfg(all(unix, not(target_os = "macos")))]
+mod window {
+    use super::*;
+    use clack_extensions::{gui::*, timer::*};
+    impl PluginTimerImpl for Main<'_> {
+        fn on_timer(&self, _: TimerId) {
+            let level = f64::from(self.0.level.load(Relaxed)) / 65_536.;
+            let Some(face) = &mut *self.2.borrow_mut() else {
+                return;
+            };
+            for hand in face.turn(level) {
+                let hand = match hand {
+                    face::Hand::On => (true, None),
+                    face::Hand::Off => (false, None),
+                    face::Hand::To(x) => {
+                        self.0.level.store((x * 65_536.) as u32, Relaxed);
+                        (true, Some(x))
+                    }
+                };
+                self.0.hands.lock().unwrap().push(hand);
+            }
+        }
+    }
+    impl PluginGuiImpl for Main<'_> {
+        fn is_api_supported(&self, how: GuiConfiguration) -> bool {
+            how.api_type == GuiApiType::X11 && !how.is_floating
+        }
+        fn get_preferred_api(&self) -> Option<GuiConfiguration<'_>> {
+            None
+        }
+        fn create(&self, _: GuiConfiguration) -> Result<(), PluginError> {
+            let own = self.1.get_extension::<HostTimer>();
+            own.unwrap().register_timer(&self.1, 20).unwrap();
+            Ok(())
+        }
+        fn destroy(&self) {
+            *self.2.borrow_mut() = None;
+        }
+        fn set_scale(&self, _: f64) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn get_size(&self) -> Option<GuiSize> {
+            let (width, height) = face::SIZE;
+            Some(GuiSize { width, height })
+        }
+        fn can_resize(&self) -> bool {
+            true
+        }
+        fn set_size(&self, size: GuiSize) -> Result<(), PluginError> {
+            if let Some(face) = &mut *self.2.borrow_mut() {
+                face.resize((size.width, size.height));
+            }
+            Ok(())
+        }
+        fn set_parent(&self, window: Window) -> Result<(), PluginError> {
+            let parent = window.as_x11_handle().unwrap_or(0) as u32;
+            *self.2.borrow_mut() = face::Face::new(parent);
+            match self.2.borrow().is_some() {
+                true => Ok(()),
+                false => Err(PluginError::Message("there is no display")),
+            }
+        }
+        fn set_transient(&self, _: Window) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn show(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn hide(&self) -> Result<(), PluginError> {
+            Ok(())
+        }
+    }
+}
 impl<'a> PluginMainThread<'a, Shared<'a>> for Main<'a> {
     fn on_main_thread(&self) {
         self.0.called.store(self.0.is_on(true), Relaxed);
@@ -217,6 +315,9 @@ impl Plugin for Gain {
         if !asked("forgets") {
             all.register::<PluginState>();
         }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        all.register::<clack_extensions::gui::PluginGui>()
+            .register::<clack_extensions::timer::PluginTimer>();
     }
 }
 impl DefaultPluginFactory for Gain {
@@ -248,13 +349,19 @@ impl DefaultPluginFactory for Gain {
             learnt: AtomicU32::new(0),
             half: AtomicBool::new(false),
             tail: AtomicU32::new(100),
+            hands: std::sync::Mutex::default(),
         })
     }
     fn new_main_thread<'a>(
         host: HostMainThreadHandle<'a>,
         shared: &'a Shared<'a>,
     ) -> Result<Main<'a>, PluginError> {
-        Ok(Main(shared, host))
+        Ok(Main(
+            shared,
+            host,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            std::cell::RefCell::default(),
+        ))
     }
 }
 /// What CLAP says, if it says all of it.
@@ -356,6 +463,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
             );
             let _ = events.output.try_push(moved);
         }
+        self.shared.tell(events.output);
         if self.count == 60 && asked("fail") {
             return Err(PluginError::Message("it has failed"));
         }

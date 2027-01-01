@@ -18,6 +18,8 @@ pub const URID_UNMAP: &str = "http://lv2plug.in/ns/ext/urid#unmap";
 pub const OPTIONS: &str = "http://lv2plug.in/ns/ext/options#options";
 pub const WORKER: &str = "http://lv2plug.in/ns/ext/worker#schedule";
 pub const FIXED: &str = "http://lv2plug.in/ns/ext/buf-size#fixedBlockLength";
+/// Ahead of all that is about windows.
+pub const UI: &str = "http://lv2plug.in/ns/extensions/ui#";
 /// Those that say how it is used, and hold here.
 pub const KEPT: [&str; 4] = [
     "http://lv2plug.in/ns/lv2core#hardRTCapable",
@@ -78,8 +80,18 @@ pub struct Plugin {
     /// It rings on for a time that nobody tells.
     pub rings: bool,
     pub ports: Vec<Port>,
+    /// Its window, or why it has none here.
+    pub face: std::result::Result<Face, String>,
     /// Why it cannot be played here, if so.
     pub not: Option<String>,
+}
+/// The window of a plug-in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Face {
+    pub uri: String,
+    pub library: PathBuf,
+    /// Nobody can make it larger.
+    pub fixed: bool,
 }
 impl Plugin {
     /// The one or two ports that the track goes through, the left one first.
@@ -203,12 +215,76 @@ pub fn read(folder: &Path) -> Result<Vec<Plugin>> {
                 own.file(&file)?;
             }
         }
+        let ui = format!("{UI}ui");
+        let faces = own.facts.of(plugin, &ui).cloned();
+        for face in faces.collect::<Vec<_>>() {
+            let more = own.facts.of(&face, see).cloned().collect::<Vec<_>>();
+            for file in more {
+                // Without it there are still the sliders.
+                if let Term::Name(file) = file
+                    && !file.contains(':')
+                {
+                    let _ = own.file(&file);
+                }
+            }
+        }
     }
     // All of them share it, as the same steps can belong to many ports.
     let mut room = Room::default();
     let known = all.iter().take(MOST);
     let known = known.filter_map(|p| plugin(&own, p, &mut room));
     Ok(known.collect())
+}
+/// The window for this system.
+fn face(own: &Bundle, of: &Term) -> std::result::Result<Face, String> {
+    let facts = &own.facts;
+    let ui = |name: &str| format!("{UI}{name}");
+    let kind = ui(match () {
+        () if cfg!(windows) => "WindowsUI",
+        () if cfg!(target_os = "macos") => "CocoaUI",
+        () => "X11UI",
+    });
+    let all = ui("ui");
+    let all = facts.of(of, &all).collect::<Vec<_>>();
+    if all.is_empty() {
+        return Err("the plug-in has no window of its own".into());
+    }
+    let mut why = "the window of the plug-in is not for this system".to_owned();
+    for face in all.into_iter().filter(|f| facts.is_a(f, &kind)) {
+        let names = |what: &str| {
+            let all = facts.of(face, what).filter_map(|t| match t {
+                Term::Name(name) => Some(name.to_string()),
+                _ => None,
+            });
+            all.collect::<Vec<_>>()
+        };
+        let needs = names(&core("requiredFeature"));
+        let known = ["parent", "resize", "touch", "idleInterface"].map(ui);
+        let kept = ["noUserResize", "fixedSize"].map(ui);
+        let missing = |n: &&String| {
+            let plain = [URID_MAP, URID_UNMAP, OPTIONS].contains(&n.as_str());
+            !plain && !known.contains(n) && !kept.contains(n)
+        };
+        if let Some(missing) = needs.iter().find(missing) {
+            let missing = missing.chars().take(LONG).collect::<String>();
+            why = format!("its window needs {missing}, which Bro Tools does not offer");
+            continue;
+        }
+        let binary = [ui("binary"), core("binary")];
+        let library = binary.iter().find_map(|b| names(b).into_iter().next());
+        let library = library.and_then(|l| own.named(&l));
+        let library = library.filter(|l| is_here(l).unwrap_or(false));
+        let (Term::Name(uri), Some(library)) = (face, library) else {
+            continue;
+        };
+        let may = names(&core("optionalFeature"));
+        return Ok(Face {
+            uri: uri.to_string(),
+            library,
+            fixed: needs.iter().chain(&may).any(|n| kept.contains(n)),
+        });
+    }
+    Err(why)
 }
 fn plugin(own: &Bundle, of: &Term, room: &mut Room) -> Option<Plugin> {
     let Term::Name(uri) = of else { return None };
@@ -253,6 +329,7 @@ fn plugin(own: &Bundle, of: &Term, room: &mut Room) -> Option<Plugin> {
         instrument: is("InstrumentPlugin"),
         rings: is("ReverbPlugin") || is("DelayPlugin"),
         ports: vec![],
+        face: face(own, of),
         not: missing.map(|m| {
             let m = m.chars().take(LONG).collect::<String>();
             format!("it needs {m}, which Bro Tools does not offer")

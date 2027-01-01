@@ -20,10 +20,12 @@ pub mod table;
 mod told;
 mod turtle;
 mod units;
+mod window;
 pub mod wire;
 pub use keep::{Helper, Hosting, LEAD, State, Status};
 pub use plugs::{Pinned, Plugs, Told};
-pub use units::{LEVEL, Unit};
+pub use units::{Door, LEVEL, Unit};
+pub use window::Event;
 /// The left and the right sample.
 pub type Frame = [f32; 2];
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

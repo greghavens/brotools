@@ -1280,3 +1280,40 @@ fn a_control_of_others_is_written_kept_and_bounced_to_the_sample() -> Result<()>
     assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.5));
     Ok(())
 }
+#[test]
+fn what_is_moved_in_the_window_of_a_plug_in_is_written() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting_long(&["test/window"])?;
+    let hosting = desk.opened(&plugs, 0);
+    let what = riding::What::Plugin(0, LEVEL);
+    desk.studio.enable_plugs(0, &[what], true)?;
+    let doc = desk.studio.doc.as_mut().unwrap();
+    doc.tracks[0].props.automation.mode = brotools_engine::AutomationMode::Touch;
+    desk.studio.run(Action::Play)?;
+    desk.until("plays", |s| {
+        s.cursor > 5_000 && !hosting.statuses().is_empty()
+    });
+    // It comes with ours, and a hand in it turns the control from 0.5 to 0.75.
+    desk.studio.open_rack_at(0, 0);
+    desk.until("is held", |s| s.rack.holding());
+    desk.until("is let go", |s| !s.rack.holding());
+    let at = desk.studio.cursor;
+    desk.until("goes on", |s| s.cursor > at + 20_000);
+    assert_eq!(hosting.pane(), brotools_hosting::wire::Pane::Open);
+    // It goes with ours as well, and what was moved right before that counts.
+    desk.studio.settle_owns();
+    assert_eq!(hosting.pane(), brotools_hosting::wire::Pane::Closed);
+    desk.studio.rack.clear();
+    let at = desk.studio.cursor;
+    desk.until("goes on", |s| s.cursor > at + 5_000);
+    assert_eq!(hosting.statuses().last().unwrap().state(), State::Running);
+    desk.studio.run(Action::Stop)?;
+    desk.until("ends", |s| s.playback.is_none());
+    let track = &desk.studio.doc.as_ref().unwrap().tracks[0];
+    let points = &track.inserts[0].moves[&LEVEL.to_string()];
+    let most = points.iter().map(|p| p.gain).fold(0., f32::max);
+    // Touch goes back to where it was, both times.
+    let is = |x: f32| points.iter().any(|p| p.gain == x);
+    assert!(is(0.75) && most == 0.9, "{points:?}");
+    assert_eq!(points.last().unwrap().gain, 0.5, "{points:?}");
+    Ok(())
+}

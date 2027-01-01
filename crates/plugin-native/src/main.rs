@@ -11,10 +11,16 @@ mod au;
 mod auc;
 mod audio;
 mod com;
+#[cfg_attr(windows, path = "frame_windows.rs")]
+#[cfg_attr(target_os = "macos", path = "frame_mac.rs")]
+mod frame;
+mod gui;
 mod host;
 mod load;
 mod lv2;
 mod lv2c;
+mod lv2u;
+mod pane;
 mod vst3;
 
 #[cfg(target_os = "macos")]
@@ -61,6 +67,8 @@ fn run() -> Result<()> {
             _ => load::list(&file),
         });
     }
+    #[cfg(windows)]
+    frame::prepare();
     let from = to.try_clone()?;
     let (main, door) = host::Main::new();
     let talk = thread::Builder::new().name("audio".into()).spawn(move || {

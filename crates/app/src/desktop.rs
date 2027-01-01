@@ -67,6 +67,7 @@ mod names;
 mod notes;
 mod nudge;
 mod overwrite;
+mod own_windows;
 mod palette;
 mod paths;
 mod pdf;
@@ -977,7 +978,7 @@ impl Studio {
                 return Err(e);
             }
             if !std::mem::take(&mut self.warps.searched)
-                && !old.says_tempo(&doc)
+                && doc.changes_tempo(old)?
                 && !doc.stretch_ready(&path, &pool)
             {
                 self.editing.steady = Default::default();
@@ -1605,6 +1606,7 @@ impl Studio {
                 }
                 // What the window has not seen yet counts too.
                 self.follow_ride();
+                self.settle_owns();
                 if self.dirty() && !self.workspace.discard {
                     return Err("save changes before opening another project".into());
                 }
@@ -4304,7 +4306,8 @@ pub(crate) fn blank() -> Session {
     }
 }
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.note_window(frame);
         self.mark_blocked();
         // Before anything is polled, which can end what holds the session.
         self.note_pads(ctx);
@@ -4707,6 +4710,7 @@ impl Studio {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        self.settle_owns();
         let changed = self.dirty()
             || self.clip_draft_changed()
             || self.gain_draft_changed()
