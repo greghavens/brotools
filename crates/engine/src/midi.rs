@@ -785,6 +785,9 @@ impl Harmony {
             }
         }
     }
+    pub(crate) fn tagged(e: &Event) -> bool {
+        e.meta == Some(0x59) || (e.meta == Some(1) && e.data.starts_with(CHORD))
+    }
     pub(crate) fn read(e: &Event) -> Option<Self> {
         match (e.meta, e.data.as_slice()) {
             (Some(0x59), [n, m]) if (-7..=7).contains(&(*n as i8)) && *m <= 1 => Some(Self::Key {
