@@ -194,6 +194,7 @@ pub(super) enum Ask {
 pub(super) struct Look<'a> {
     pub show: &'a Show,
     pub solo: bool,
+    pub momentary: bool,
     pub safe: bool,
     pub arm: arm::Lamp,
     pub picked: bool,
@@ -422,7 +423,14 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         false if !sounds || track.props.folder.is_some() => [none, none, button(2.), button(3.)],
         false => [0., 1., 2., 3.].map(button),
     };
-    ask = switches(ui, places, track, (look.solo, look.safe), look.arm).or(ask);
+    ask = switches(
+        ui,
+        places,
+        track,
+        (look.solo, look.safe, look.momentary),
+        look.arm,
+    )
+    .or(ask);
     if track.props.folder.is_some() {
         let place = match low {
             true => at(4., 74., 15., 13.),
@@ -697,7 +705,7 @@ pub(super) fn switches(
     ui: &mut egui::Ui,
     [record, input, solo_at, mute]: [Rect; 4],
     track: &Track,
-    (soloed, safe): (bool, bool),
+    (soloed, safe, momentary): (bool, bool, bool),
     lamp: arm::Lamp,
 ) -> Option<Ask> {
     let mut ask = None;
@@ -724,7 +732,10 @@ pub(super) fn switches(
         _ => LABEL,
     };
     label(ui, solo_at, ink, "S");
-    if press.clicked() {
+    let down = press.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+    if momentary && down && !ui.input(|i| i.modifiers.command) {
+        ask = Some(Ask::Solo(solo::Press::Hold(ui.input(|i| i.modifiers.alt))));
+    } else if press.clicked() && (!momentary || window::click_keys(&press).command) {
         let held = window::click_keys(&press);
         ask = Some(Ask::Solo(match (held.command, held.alt) {
             (true, _) => solo::Press::Safe,
