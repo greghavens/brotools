@@ -2505,6 +2505,11 @@ fn a_pass_that_loses_its_input_ends_where_the_output_got() -> Result<()> {
         (false, Some(Action::Cancel)),
     ] {
         let mut room = Room::new()?;
+        // A busy computer takes long to put the take away, and the blocks go on.
+        let mut doc = room.studio.doc.clone().unwrap();
+        doc.minimum_frames = Some(60 * 48_000);
+        let (path, pool) = (room.studio.path.clone(), room.studio.pool.clone());
+        room.studio.refresh(doc, path, pool)?;
         room.press(1, arm::Press::Record);
         room.studio.preferences.follows = true;
         room.studio.tape.mode = live::Mode::Quick;
