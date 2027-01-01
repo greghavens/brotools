@@ -49,8 +49,28 @@ pub struct Control {
     /// It has whole numbers alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steps: bool,
+    /// Behind its numbers, such as dB.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    /// What some of its values are called, by the values as text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, String>,
 }
 impl Control {
+    /// A place in words.
+    pub fn reads(&self, spot: f32) -> String {
+        let value = self.at(spot);
+        // Such a control has its values in single precision.
+        let same = |text: &str| text.parse::<f64>().is_ok_and(|v| v as f32 == value as f32);
+        if let Some((_, name)) = self.names.iter().find(|n| same(n.0)) {
+            return name.clone();
+        }
+        let number = match self.steps {
+            true => value.to_string(),
+            false => format!("{value:.2}"),
+        };
+        format!("{number} {}", self.unit).trim_end().to_owned()
+    }
     /// Where this value lies, from zero to one.
     pub fn spot(&self, value: f64) -> f32 {
         // Halves can be taken from each other, however large they are.
