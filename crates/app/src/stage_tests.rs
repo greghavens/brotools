@@ -1370,6 +1370,32 @@ fn each_output_plays_on_its_own_channels() -> Result<()> {
     Ok(())
 }
 #[test]
+fn insert_changes_fade_both_running_programs_on_every_output() -> Result<()> {
+    for block in [32, 64, 480] {
+        let mut desk = Desk::new(4, 0, block, &[])?;
+        let mut doc = sent(desk.dir.path(), &[(output("Cans", 2, true), 0.5)])?;
+        let path = desk.dir.path().join("Steady.brotools");
+        let mut last = desk.out.play(doc.prepare(&path)?, None)?;
+        desk.steps(10);
+        let at = last.ctrl.reached();
+        doc.tracks[0].gain = 0.25;
+        let next = desk.out.following(doc.prepare(&path)?, &mut last, true)?;
+        let heard = desk.steps(12);
+        for (n, frame) in heard.chunks_exact(4).enumerate() {
+            let gain = 1. - 0.75 * ((n + 1) as f32 / 240.).min(1.);
+            for (&got, want) in frame.iter().zip([gain, gain, 0.5 * gain, 0.5 * gain]) {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "block {block} frame {n}: {got} vs {want}"
+                );
+            }
+        }
+        assert_eq!(next.ctrl.reached(), at + (heard.len() / 4) as u64);
+        assert_eq!(last.ctrl.reached(), at);
+    }
+    Ok(())
+}
+#[test]
 fn outputs_fade_with_their_player() -> Result<()> {
     let mut desk = Desk::new(4, 0, 64, &[])?;
     let doc = sent(desk.dir.path(), &[(output("Cans", 2, true), 0.5)])?;
