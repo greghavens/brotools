@@ -198,9 +198,26 @@ fn run<P: Ports>(
     }
 }
 
+/// How a board is reached. Names of ports only mean the same within one of these.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Midi,
+    Osc,
+    Tcp,
+}
+impl Way {
+    fn of(profile: &Profile) -> Self {
+        match profile.protocol {
+            _ if profile.tcp.is_some() => Self::Tcp,
+            Protocol::Osc => Self::Osc,
+            _ => Self::Midi,
+        }
+    }
+}
 /// A surface the user has set up, kept for the next start.
 struct Desk {
     profile: String,
+    way: Way,
     /// Of one that the user has taught, as in a profile file.
     own: Option<String>,
     /// It speaks the HUI protocol.
@@ -219,13 +236,13 @@ impl Desk {
         ctx: &egui::Context,
     ) -> Self {
         let known = built_in().into_iter().find(|p| p.name == profile);
-        let network = known.as_ref().is_some_and(|p| p.protocol == Protocol::Osc);
+        let way = known.as_ref().map_or(Way::Midi, Way::of);
         let named = known.map_or(Ok(pairs.clone()), |p| p.name_ports(&pairs));
         let (pairs, wrong) = match named {
             Ok(named) => (named, None),
             Err(e) => (pairs, Some(e)),
         };
-        let worker = match wrong.or_else(|| clash(&pairs, others, network)) {
+        let worker = match wrong.or_else(|| clash(&pairs, others, way)) {
             Some(e) => Err(e),
             None => connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string()),
         };
@@ -233,6 +250,7 @@ impl Desk {
         Self {
             hui: built_in().iter().any(hui),
             profile,
+            way,
             own: None,
             main,
             pairs,
@@ -250,8 +268,8 @@ fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<
 }
 fn begin(profile: Profile, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
     let (pairs, ctx) = (pairs.to_vec(), ctx.clone());
-    if let Some(port) = profile.tcp {
-        return Worker::start(Tcp::new(port, profile.asks), &profile, pairs, ctx);
+    if let Some((port, asks)) = profile.tcp.zip(profile.asks) {
+        return Worker::start(Tcp::new(port, asks), &profile, pairs, ctx);
     }
     if profile.protocol != Protocol::Osc {
         return Worker::start(Midi::default(), &profile, pairs, ctx);
@@ -456,6 +474,7 @@ impl Surfaces {
         };
         self.desks.push(Desk {
             profile: profile.into(),
+            way: Way::Midi,
             own: None,
             hui: false,
             main: 0,
@@ -465,7 +484,7 @@ impl Surfaces {
     }
     /// The surface that listens to an input.
     pub fn user(&self, input: &str) -> Option<&str> {
-        let desk = |d: &&Desk| d.pairs.iter().any(|p| p.input == input);
+        let desk = |d: &&Desk| d.way == Way::Midi && d.pairs.iter().any(|p| p.input == input);
         self.desks.iter().find(desk).map(|d| &*d.profile)
     }
     /// Reconnects what was set up before.
@@ -1174,9 +1193,12 @@ impl Studio {
                     Some(profile) => profile.name_ports(&panel.pairs),
                     None => Ok(panel.pairs.clone()),
                 };
+                let way = profile.map_or(Way::Midi, Way::of);
+                let keyboards = self.inputs.on();
+                let keyboards = if way == Way::Midi { keyboards } else { &[] };
                 let clash = match named {
-                    Ok(named) => clash(&named, &self.surfaces.desks, network)
-                        .or_else(|| played(&named, self.inputs.on())),
+                    Ok(named) => clash(&named, &self.surfaces.desks, way)
+                        .or_else(|| played(&named, keyboards)),
                     Err(e) => Some(e),
                 };
                 if let Some(e) = &clash {
@@ -1261,14 +1283,14 @@ fn place(track: &mut Track, at: f32, apart: f32) {
     }
 }
 /// The first port of a setup that is used twice, by itself or by another desk.
-fn clash(pairs: &[Pair], desks: &[Desk], network: bool) -> Option<String> {
+fn clash(pairs: &[Pair], desks: &[Desk], way: Way) -> Option<String> {
     let all = pairs.iter().enumerate();
     all.clone().find_map(|(n, pair)| {
         let same = |p: &Pair| {
             let one = |a: &String, b: &String| !a.is_empty() && a == b;
             // Port zero asks the system for a free one each time.
             let any = |a: &String| {
-                network && a.parse().is_ok_and(|a: std::net::SocketAddr| a.port() == 0)
+                way == Way::Osc && a.parse().is_ok_and(|a: std::net::SocketAddr| a.port() == 0)
             };
             if one(&p.input, &pair.input) && !any(&p.input) {
                 return Some(&pair.input);
@@ -1279,7 +1301,7 @@ fn clash(pairs: &[Pair], desks: &[Desk], network: bool) -> Option<String> {
         let here = earlier
             .filter_map(|(k, p)| Some((same(p)?, format!("unit {}", k + 1))))
             .next();
-        let mut others = desks.iter().filter_map(|d| {
+        let mut others = desks.iter().filter(|d| d.way == way).filter_map(|d| {
             let port = d.pairs.iter().find_map(same)?;
             Some((port, d.profile.clone()))
         });
@@ -1749,6 +1771,7 @@ mod tests {
         for button in [Primary, Secondary, Middle] {
             let mut studio = studio();
             studio.surfaces.desks.push(Desk {
+                way: Way::Midi,
                 hui: false,
                 profile: "HUI".into(),
                 own: None,
@@ -1778,6 +1801,7 @@ mod tests {
     fn a_knob_at_rest_lets_the_window_sleep() {
         let mut studio = studio();
         let desk = Desk {
+            way: Way::Midi,
             hui: false,
             profile: "HUI".into(),
             own: None,
@@ -1841,22 +1865,34 @@ mod tests {
             output: output.into(),
         };
         let one = [pair("A in", "A out"), pair("B in", "B out")];
-        assert_eq!(clash(&one, &[], false), None);
-        let said = clash(&[pair("A in", "A out"), pair("A in", "B out")], &[], false);
+        assert_eq!(clash(&one, &[], Way::Midi), None);
+        let said = clash(
+            &[pair("A in", "A out"), pair("A in", "B out")],
+            &[],
+            Way::Midi,
+        );
         assert_eq!(said.unwrap(), "A in is already used by unit 1");
-        let said = clash(&[pair("A in", "A out"), pair("B in", "A out")], &[], false);
+        let said = clash(
+            &[pair("A in", "A out"), pair("B in", "A out")],
+            &[],
+            Way::Midi,
+        );
         assert_eq!(said.unwrap(), "A out is already used by unit 1");
         let any = [
             pair("0.0.0.0:0", "10.0.0.2:10023"),
             pair("0.0.0.0:0", "10.0.0.3:10023"),
         ];
-        assert_eq!(clash(&any, &[], true), None);
-        assert!(clash(&any, &[], false).is_some());
+        assert_eq!(clash(&any, &[], Way::Osc), None);
+        assert!(clash(&any, &[], Way::Midi).is_some());
         let fixed = [pair("0.0.0.0:9000", ""), pair("0.0.0.0:9000", "")];
-        assert!(clash(&fixed, &[], true).is_some());
+        assert!(clash(&fixed, &[], Way::Osc).is_some());
         // Ports not chosen yet are no clash.
-        assert_eq!(clash(&[Pair::default(), Pair::default()], &[], false), None);
+        assert_eq!(
+            clash(&[Pair::default(), Pair::default()], &[], Way::Midi),
+            None
+        );
         let desk = Desk {
+            way: Way::Midi,
             hui: false,
             profile: "HUI".into(),
             own: None,
@@ -1864,7 +1900,7 @@ mod tests {
             pairs: one.to_vec(),
             worker: Err("not started".into()),
         };
-        let said = clash(&[pair("C in", "B out")], &[desk], false);
+        let said = clash(&[pair("C in", "B out")], &[desk], Way::Midi);
         assert_eq!(said.unwrap(), "B out is already used by HUI");
         // Nor does it serve a keyboard at the same time.
         let keyboards = ["B in".to_owned()];
@@ -1880,6 +1916,7 @@ mod tests {
         }];
         let mut surfaces = Surfaces::default();
         surfaces.desks.push(Desk {
+            way: Way::Midi,
             hui: false,
             profile: "HUI".into(),
             own: None,
