@@ -947,7 +947,7 @@ pub(super) fn whole(path: &Path) -> PathBuf {
 
 /// Held while a file is replaced. Every window of this computer that saves to
 /// the same file waits for the same lock, which lies outside the user's folder.
-fn turn(path: &Path) -> Result<std::fs::File> {
+pub(super) fn turn(path: &Path) -> Result<std::fs::File> {
     let place = parent(path).canonicalize()?;
     let place = place.join(path.file_name().ok_or("missing file name")?);
     let name = assets::sha256(place.as_os_str().as_encoded_bytes());
@@ -977,6 +977,8 @@ pub fn replace_keeping(
     if path.symlink_metadata()?.is_symlink() {
         return Err("use Save As for symbolic links".into());
     }
+    // If this fails, the file is another one than was noted all the same.
+    let _ = backups::strike(path);
     // Trading places with the file turns this one into the backup.
     let mut temp = tempfile::Builder::new()
         .prefix(".brotools-saving-")

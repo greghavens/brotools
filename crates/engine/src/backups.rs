@@ -1,6 +1,6 @@
 //! Which backups of a file were made here, written down beside them. Only those that are
 //! still as they were made can be removed again. In doubt a file stays.
-use super::{Result, assets::sha256, parent};
+use super::{Result, assets::sha256, editor::turn, parent, render::mark};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::Metadata,
@@ -16,11 +16,23 @@ struct Made {
     size: u64,
     /// When it was written last, in nanoseconds.
     time: String,
+    /// What tells it from another file that is the same inside.
+    id: String,
     hash: String,
 }
+fn nanos(at: SystemTime) -> Option<String> {
+    let since = at.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    Some(since.as_nanos().to_string())
+}
 fn time(now: &Metadata) -> Option<String> {
-    let since = now.modified().ok()?.duration_since(SystemTime::UNIX_EPOCH);
-    Some(since.ok()?.as_nanos().to_string())
+    nanos(now.modified().ok()?)
+}
+/// Where the disk has it, and when it was made if that is known. None if the system
+/// does not say where.
+fn id(path: &Path, now: &Metadata) -> Option<String> {
+    let (made, place) = mark(now, path);
+    let ((disk, file), made) = (place?, made.and_then(nanos).unwrap_or_default());
+    Some(format!("{disk} {file} {made}"))
 }
 /// Nothing else leads to this file.
 fn is_single(path: &Path, now: &Metadata) -> bool {
@@ -44,6 +56,7 @@ impl Made {
             file: path.file_name()?.to_str()?.into(),
             size: now.len(),
             time: time(&now)?,
+            id: id(path, &now)?,
             hash: sha256(bytes),
         })
     }
@@ -56,23 +69,54 @@ impl Made {
             && path.parent() == Some(home);
         let now = path.symlink_metadata().ok()?;
         let same = now.is_file() && now.len() == self.size && time(&now)? == self.time;
-        (named && same && is_single(&path, &now)).then_some(path)
+        (named && same && id(&path, &now)? == self.id && is_single(&path, &now)).then_some(path)
     }
+}
+fn read(list: &Path) -> Result<Vec<Made>> {
+    match list.symlink_metadata() {
+        Ok(now) if now.is_file() => Ok(serde_json::from_slice(&std::fs::read(list)?)?),
+        Ok(_) => Err("the list of backups is no file".into()),
+        Err(_) => Ok(vec![]),
+    }
+}
+fn write(list: &Path, all: &[Made]) -> Result<()> {
+    let mut next = tempfile::Builder::new()
+        .prefix(".brotools-saving-")
+        .tempfile_in(parent(list))?;
+    next.write_all(&serde_json::to_vec_pretty(all)?)?;
+    next.persist(list)?;
+    Ok(())
+}
+const LIST: &str = ".brotools-backups";
+/// A backup that is saved as a session is one of its own from now on. Call it before
+/// the file itself is locked, as this locks the one that it was a backup of.
+pub(super) fn strike(path: &Path) -> Result<()> {
+    let own = path.file_name().and_then(|n| n.to_str());
+    let Some(own) = own.filter(|n| n.starts_with("brotools-backup-")) else {
+        return Ok(());
+    };
+    for list in std::fs::read_dir(parent(path))? {
+        let list = list?.path();
+        let of = list.file_name().and_then(|n| n.to_str());
+        let of = of.and_then(|n| n.strip_prefix('.')?.strip_suffix(LIST));
+        let Some(of) = of else { continue };
+        let _turn = turn(&parent(path).join(of))?;
+        let Ok(mut all) = read(&list) else { continue };
+        let count = all.len();
+        all.retain(|m| m.file != own);
+        if all.len() < count {
+            write(&list, &all)?;
+        }
+    }
+    Ok(())
 }
 /// Notes the newest backup and removes the oldest ones, so that so many stay. Call it
 /// while the file itself is locked.
 pub(super) fn keep(path: &Path, newest: &Path, bytes: &[u8], most: usize) -> Result<()> {
     let home = parent(path);
     let own = path.file_name().ok_or("missing file name")?;
-    let list = home.join(format!(
-        ".{}.brotools-backups",
-        own.to_str().ok_or("no name")?
-    ));
-    let mut all: Vec<Made> = match list.symlink_metadata() {
-        Ok(now) if now.is_file() => serde_json::from_slice(&std::fs::read(&list)?)?,
-        Ok(_) => return Err("the list of backups is no file".into()),
-        Err(_) => vec![],
-    };
+    let list = home.join(format!(".{}{LIST}", own.to_str().ok_or("no name")?));
+    let mut all = read(&list)?;
     all.push(Made::new(newest, bytes).ok_or("the backup cannot be noted")?);
     all.retain(|m| m.place(home).is_some());
     let spare = all.len().saturating_sub(most.max(1));
@@ -82,10 +126,5 @@ pub(super) fn keep(path: &Path, newest: &Path, bytes: &[u8], most: usize) -> Res
             std::fs::remove_file(at)?;
         }
     }
-    let mut next = tempfile::Builder::new()
-        .prefix(".brotools-saving-")
-        .tempfile_in(home)?;
-    next.write_all(&serde_json::to_vec_pretty(&all)?)?;
-    next.persist(&list)?;
-    Ok(())
+    write(&list, &all)
 }
