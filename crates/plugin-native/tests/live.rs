@@ -148,7 +148,7 @@ fn settings_are_laid_while_it_plays() -> Result<()> {
                 (next.instance, next.values) = (0, [(control, value)].into());
                 let places = hosts.lays(&old, &doc).ok_or("it cannot be laid")?;
                 hosts.settle(&mut doc, Some(&old));
-                hosts.lay(&old, &doc, &places);
+                hosts.lay(&old, &doc, &places, &[vec![]]);
             }
             let mut audio = [[0.5; 2]; BLOCK];
             plays.run(&mut audio);
