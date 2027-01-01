@@ -99,7 +99,7 @@ impl Studio {
             else {
                 return None;
             };
-            if *key == TOGGLE && modifiers.matches_exact(Modifiers::COMMAND | Modifiers::ALT) {
+            if *key == TOGGLE && start::exact(*modifiers, Modifiers::COMMAND | Modifiers::ALT) {
                 return Some(Press::Toggle(!repeat));
             }
             let both = [false, true];
@@ -113,7 +113,7 @@ impl Studio {
                 } else {
                     Modifiers::NONE
                 };
-                modifiers.matches_exact(back | shift)
+                start::exact(*modifiers, back | shift)
             });
             step.filter(|_| track && *key == Key::Tab).map(Press::Step)
         };
