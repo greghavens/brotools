@@ -57,6 +57,7 @@ fn input_delay_settings_load_independently_and_follow_live_offsets() -> Result<(
             ..Default::default()
         };
         p.load(&mut Default::default(), &mut false, &mut Default::default());
+        assert!(!p.usual.direct_style);
         (p.usual.compensate_keys, p.usual.compensate_inputs)
     };
     assert_eq!(load(), (true, true));
