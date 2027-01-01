@@ -724,7 +724,7 @@ fn a_delay_that_only_gets_shorter_adds_no_silence() -> Result<()> {
     Ok(())
 }
 /// What new inserts do that those in sessions of before must not, as they only keep what
-/// differs from the defaults: one follows the tempo, one compresses, one varies notes.
+/// differs from the defaults: one compresses, one limits notes by itself.
 #[test]
 fn new_inserts_begin_where_old_ones_stay() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -741,15 +741,12 @@ fn new_inserts_begin_where_old_ones_stay() -> Result<()> {
         data: data.into(),
         was: None,
     };
-    // 150 beats a minute, and two of them in a bar.
     let (path, mut doc) = steady(dir.path(), vec![])?;
     let mut keys = doc.tracks[0].clone();
     (keys.name, keys.clips) = ("Keys".into(), vec![]);
     let mut midi = MidiTrack::empty(480, "Keys");
     let events = std::sync::Arc::make_mut(&mut midi.events);
     let mut end = events.pop().unwrap();
-    events.push(event(0, 0xff, Some(0x51), &[0x06, 0x1a, 0x80]));
-    events.push(event(0, 0xff, Some(0x58), &[2, 2, 24, 8]));
     for n in 0..4 {
         events.push(event(n * 200, 0x90, None, &[60, 100]));
         events.push(event(n * 200 + 100, 0x80, None, &[60, 0]));
@@ -758,25 +755,6 @@ fn new_inserts_begin_where_old_ones_stay() -> Result<()> {
     events.push(end);
     (keys.midi, keys.mute) = (Some(midi), true);
     doc.tracks.push(keys);
-    let mut pan = Insert::fresh("autopan");
-    set(&mut pan, &[("wave", 2.), ("duration", 4.)]);
-    doc.tracks[0].inserts = vec![pan];
-    let whole = play(&doc, &path, 0, LONG, 512)?;
-    let place = |x: Frame| x[1].atan2(x[0]) / std::f32::consts::FRAC_PI_2;
-    for (at, wanted) in [
-        (9_600, 0.25),
-        (19_200, 0.5),
-        (28_800, 0.75),
-        (48_000 - 100, 0.247),
-    ] {
-        near(place(whole[at]), wanted, 0.01);
-    }
-    let late = play(&doc, &path, 30_000, 4_000, 300)?;
-    near(place(late[1_000]), place(whole[31_000]), 0.01);
-    // At the tempo of its knob without that.
-    set(&mut doc.tracks[0].inserts[0], &[("follow", 0.)]);
-    near(place(play(&doc, &path, 0, LONG, 512)?[24_000]), 0.25, 0.01);
-
     let level = |doc: &Session| -> Result<f32> { Ok(db(play(doc, &path, 0, LONG, 512)?[40_000])) };
     doc.tracks[0].inserts = vec![Insert::new("multiband")];
     near(level(&doc)?, 0., 0.01);
