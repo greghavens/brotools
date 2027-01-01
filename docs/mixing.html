@@ -284,7 +284,8 @@
   <li>Open <strong>Window → Surround</strong>. The meters show every channel of the path.
 <figure class="shot"><img src="img/surround-window-1240.webp" srcset="img/surround-window-1000.webp 1000w, img/surround-window-1240.webp 1240w" sizes="(max-width: 860px) 92vw, 720px" width="1240" height="720" alt="The Surround window with the meters of a 7.1.4 output and a guitar placed to the left." loading="lazy"></figure></li>
   <li>Choose a track and click <strong>Place It</strong>. Drag the point to move it left and right, front and rear. <strong>Height</strong> raises it, <strong>Width</strong> spreads the sides of a stereo track, <strong>Center %</strong> says how much the center speaker plays, and <strong>LFE</strong> adds it to the low-frequency channel. The usual pan of the track rests meanwhile.</li>
-  <li>To move a track over time, click <strong>Set Point</strong> at one place, go on, and move it again. It travels in a straight line from point to point.</li>
+  <li>To move a track or a send over time, write it as you write a pan: choose touch, latch or write, play, and move the point or a slider. Or click <strong>Set Point</strong> while it stands still, go on, and move it again. It then travels in a straight line from point to point.</li>
+  <li>Each control has an automation lane of its own, for the track and for each send: <strong>pan front</strong> for left and right, <strong>pan F/R</strong> for front and rear, <strong>pan height</strong>, <strong>pan center %</strong> and <strong>pan LFE</strong>. Draw, move and trim their points as in other lanes. The clipboard does not take points of these lanes yet. <strong>Width</strong> cannot be written.</li>
   <li>If your interface has fewer channels, you hear the mix folded down to two. The LFE is left out then.</li>
   <li>Sends into the path are in the same list as the tracks and have a place of their own.</li>
   <li>Tracks and sends without a place play on the front pair.</li>
@@ -294,7 +295,9 @@
   <li>One fader, mute and solo work on all channels of the bus. Its meters are in the Surround window.</li>
   <li>It goes on to a surround path with its channels in their places. Where the path has fewer speakers, the nearest ones play the others, 3 dB softer. Into a stereo path or the master it is folded down.</li>
   <li>EQs, compressors, limiters, gates and other plug-ins that treat each channel by itself work on every channel. Compressors, limiters and gates listen to all channels at once, so the image stays in place. Plug-ins that mix channels, such as reverbs, and those of other makers are turned away with a message.</li>
-  <li>A surround bus cannot be frozen or committed, and no key input can listen to it.</li>
+  <li><strong>Freeze</strong> writes all channels of the bus, a stereo file for each pair of speakers, and <strong>Unfreeze</strong> brings everything back as it was.</li>
+  <li><strong>Commit</strong> makes an audio track for each pair, such as <strong>Bed L R.cm</strong> and <strong>Bed C LFE.cm</strong>. They play on the same speakers as before, and each has the fader of the bus. Commit the bus with all of its plug-ins, as its channels share them.</li>
+  <li>A key input that listens to the bus hears all of it folded down to two channels, as a stereo output would, without the LFE.</li>
 </ul>
 <p><strong>Bounce Mix</strong> writes the path or the bus to one file with all channels, or to a file for each with <strong>Multiple Mono</strong>. Stems of it have all channels as well.</p>
 <p>Turn on <strong>Object</strong> for a track to keep its position in the file. <strong>Export ADM BWF…</strong> writes the bed, then every object with its way through the room, as ITU-R BS.2076 describes it, in 24 bits. Bro Tools has no renderer for objects and is not certified by any vendor, so check the file in the tools that will take it.</p>
