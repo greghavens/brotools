@@ -77,6 +77,7 @@ impl Session {
                 let note = &mut sheet.notes[n];
                 let Some(was) = note.was.take() else { continue };
                 let left = Played {
+                    muted: was.muted,
                     start: was.start.filter(|_| !what.timing),
                     length: was.length.filter(|_| !what.duration),
                     velocity: was.velocity.filter(|_| !what.velocity),
