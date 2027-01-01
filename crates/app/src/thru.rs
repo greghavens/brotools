@@ -29,6 +29,8 @@ const WORK: usize = 16;
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Monitor {
     transpose: i16,
+    pub(crate) tonic: i32,
+    pitch: brotools_engine::MidiPitch,
     velocity: i16,
     dynamics: brotools_engine::MidiDynamics,
 }
@@ -37,6 +39,8 @@ impl From<MidiProperties> for Monitor {
     fn from(p: MidiProperties) -> Self {
         Self {
             transpose: p.transpose,
+            pitch: p.pitch,
+            tonic: 0,
             velocity: p.velocity,
             dynamics: p.dynamics,
         }
@@ -48,16 +52,13 @@ impl Monitor {
         if !matches!(kind, 8..=10) {
             return Some([status, key, value]);
         }
-        let pitch = self.transpose.saturating_add(i16::from(key));
-        if !(0..=127).contains(&pitch) {
-            return None;
-        }
+        let pitch = self.pitch.apply(key, self.transpose, self.tonic)?;
         let value = if kind == 9 && value != 0 {
             self.dynamics.apply(value, self.velocity)
         } else {
             value
         };
-        Some([status, pitch as u8, value])
+        Some([status, pitch, value])
     }
 }
 
