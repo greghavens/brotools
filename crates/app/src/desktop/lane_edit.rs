@@ -290,7 +290,7 @@ pub(super) fn show(
     let sense = egui::Sense::click_and_drag();
     let touch = ui.interact(lane, ui.id().with(("curve", i, id)), sense);
     let smart = sight.tool == Tool::Smart;
-    let held = ui.input(|i| i.modifiers);
+    let held = ui.input(window::mouse_keys);
     if let Some(hand) = hand.filter(|h| (h.track, h.lane) == (i, id)) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         return pulled(ui, lane, sight, hand.clone());
