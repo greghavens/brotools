@@ -287,7 +287,8 @@ impl Player {
     }
     fn send(&mut self, own: Strike, to: &mut Strikes) {
         // An end counts at once for all that sounds already, whatever else waits.
-        let free = self.waits.is_empty() || own.ends();
+        let free =
+            self.waits.is_empty() || own.ends() && !self.waits.iter().any(|w| own.follows(w));
         let sent = free && to.admit(own);
         if self.waits.is_empty() && sent {
             return;
@@ -528,7 +529,7 @@ impl Voices {
         for channel in 0..16 {
             let wanted = |k: &Key| wants.keys.iter().any(|w| w.id == k.id);
             let over = |k: &Key| k.channel == channel && !wanted(k);
-            let held = |k: &Key| over(k) && k.up.is_some();
+            let held = |k: &Key| over(k) && self.has.pedal(channel);
             if self.has.keys.iter().any(held) && unit.knows_pedal(channel) {
                 // The pedal holds them all, so the others are struck again.
                 self.play(Act::Control(channel, 64, 0), at, unit);
