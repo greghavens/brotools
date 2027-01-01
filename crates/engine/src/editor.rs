@@ -710,6 +710,11 @@ impl MediaPool {
         let held = self.files.get(&(path, rate));
         held.is_some_and(|own| self.known(&own.audio, rate).is_some())
     }
+    /// Reads a recording with this identity ahead of a session that plays it.
+    pub fn bring(&mut self, path: &Path, rate: u32, sha256: &str) -> Result<()> {
+        self.open(path.canonicalize()?, rate, Some(sha256), false)
+            .map(drop)
+    }
     /// Takes over what another pool has read beside it.
     pub fn learn(&mut self, other: Self) {
         for (key, own) in other.files {
@@ -1297,9 +1302,16 @@ impl History {
 
     /// Files the document or an undo step still refers to, present or not.
     pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
+        Self::resolved(&self.needed(project, current))
+    }
+    /// The same without a look at the disk, for `resolved`.
+    pub fn needed(&self, project: &Path, current: &Session) -> HashSet<PathBuf> {
         let paths = self.media(current).map(|f| f.0).collect::<HashSet<_>>();
         let paths = paths.into_iter().map(|p| parent(project).join(p));
-        paths.map(|p| whole(&p)).collect()
+        paths.collect()
+    }
+    pub fn resolved(needed: &HashSet<PathBuf>) -> Reserved {
+        needed.iter().map(|p| whole(p)).collect()
     }
 
     /// A missing take may still be required by the document or an undo step.

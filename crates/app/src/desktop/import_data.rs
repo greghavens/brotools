@@ -741,7 +741,8 @@ impl Studio {
     }
     /// Recordings are being found and copied.
     pub(super) fn fetching(&self) -> bool {
-        self.session_data.as_ref().is_some_and(|w| w.job.is_some())
+        let data = self.session_data.as_ref();
+        data.is_some_and(|w| w.job.is_some()) || self.workspace.copies()
     }
     /// The dialog goes, and what it copied with it. Returns whether nothing is left.
     pub(super) fn drop_session_data(&mut self) -> bool {

@@ -1629,6 +1629,8 @@ impl Studio {
                 self.status = status.into();
             }
             Action::Open(p) => {
+                // A command line can have named it from where that was typed.
+                let p = std::path::absolute(p)?;
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
@@ -2483,6 +2485,9 @@ impl Studio {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         self.catch_up();
         self.show_copied(ctx);
+        if self.workspace_keys(ctx) {
+            return;
+        }
         if !ctx.wants_keyboard_input() {
             self.claim_letters(ctx);
             if self.edit_window_notes(ctx) {

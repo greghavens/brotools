@@ -143,7 +143,8 @@ fn copy(
             1 => format!("{stem}.{ending}"),
             n => format!("{stem}-{n:02}.{ending}"),
         });
-        if let Ok(there) = path.metadata() {
+        // A link leads to a file of somebody else, and only takes the name.
+        if let Ok(there) = path.symlink_metadata() {
             let same = there.is_file() && there.len() == long;
             if same && watch.hash(&path)? == hash {
                 return Ok(Copied::There(path));

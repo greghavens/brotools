@@ -374,6 +374,10 @@ pub(super) fn struck(i: &egui::InputState, key: egui::Key) -> Option<egui::Modif
         _ => None,
     })
 }
+/// The same by the window.
+pub(super) fn mouse_keys_of(ctx: &egui::Context) -> egui::Modifiers {
+    ctx.input(mouse_keys)
+}
 /// What was held as the left button went down or up in this frame, or else is held now.
 pub(super) fn mouse_keys(i: &egui::InputState) -> egui::Modifiers {
     let own = |event: &egui::Event| match event {
