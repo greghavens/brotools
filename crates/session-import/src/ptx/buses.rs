@@ -367,13 +367,35 @@ pub(super) struct Lead {
     pub output: Option<String>,
     pub sends: Vec<Send>,
 }
+/// The pan with the level in the center that the format has, and how much louder it was.
+/// None if that is not the same for both sides, or changes as it moves.
+fn centered(pan: Pan, rests: bool) -> Option<(f32, Pan)> {
+    let new = Pan {
+        center: CENTER,
+        ..pan
+    };
+    if pan.center == CENTER {
+        return Some((1., new));
+    }
+    let sides = |p: Pan| p.spread().concat();
+    let both = sides(pan).into_iter().zip(sides(new));
+    let more = both.filter(|b| b.1 > 1e-3).map(|(a, b)| a / b);
+    let more = more.collect::<Vec<_>>();
+    let first = *more.first()?;
+    let even = more.iter().all(|m| (m / first - 1.).abs() < 1e-3);
+    (rests && even).then_some((first, new))
+}
 /// A send as a track, which has the same controls.
 fn level(send: &Send, stereo: bool) -> Option<Track> {
     let mut out = super::track(String::new(), 0., vec![]);
     (out.gain, out.mute) = (send.gain, send.mute);
     let center = CENTER;
     out.pan = match (send.pan, stereo) {
-        (Some(pan), _) if pan.right.is_some() == stereo => Some(pan),
+        (Some(pan), _) if pan.right.is_some() == stereo => {
+            let (more, pan) = centered(pan, send.pan_points.is_empty())?;
+            out.gain *= more;
+            Some(pan)
+        }
         (Some(_), _) => return None,
         // It follows the strip, or leaves both sides in place ahead of the fader.
         (None, true) => Some(Pan {
@@ -503,7 +525,7 @@ fn lead(raw: &[u8], leads: &[Lead], buses: &[Bus]) -> Result<Vec<u8>> {
     }
     tree.write()
 }
-/// Buses that a send of these tracks does not reach.
+/// What of these tracks does not go along.
 pub(super) type Lost = Vec<(usize, String)>;
 /// The document with all outputs and those sends that open again as they were, and the
 /// sends that do not.
@@ -526,13 +548,13 @@ pub(super) fn write(
             let fits = room > 0 && level(send, stereo).is_some();
             room -= usize::from(fits);
             if !fits {
-                lost.push((n, send.bus.clone()));
+                lost.push((n, format!("send to {}", send.bus)));
             }
             fits
         });
     }
     // What does not open as it was goes, and the rest is written again.
-    for _ in 0..3 {
+    for _ in 0..4 {
         let out = lead(raw, leads, buses)?;
         let doc = Document::decode(&out)?;
         let there = super::assemble(&doc, place.0, true, Place::Keep(place.1))?;
@@ -546,7 +568,12 @@ pub(super) fn write(
             let file = there.tracks.iter().find(|t| t.name == lead.strip);
             let file = file.ok_or("a track does not open again")?;
             if file.routing.output != lead.output {
-                return Err("an output does not open as it was".into());
+                let bus = lead
+                    .output
+                    .take()
+                    .ok_or("an output does not open as it was")?;
+                let what = format!("output to {bus}. It plays into the main output");
+                lost.push((n, what));
             }
             let sends = &file.routing.sends;
             if sends.len() != lead.sends.len() {
@@ -559,7 +586,7 @@ pub(super) fn write(
                     .next()
                     .is_some_and(|f| f.bus == send.bus && same(send, f, stereo));
                 if !fine {
-                    lost.push((n, send.bus.clone()));
+                    lost.push((n, format!("send to {}", send.bus)));
                 }
                 fine
             });
