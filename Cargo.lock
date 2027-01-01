@@ -460,6 +460,7 @@ version = "0.1.0"
 dependencies = [
  "hound",
  "regex",
+ "rtrb",
  "rustix 1.1.7",
  "same-file",
  "serde",
