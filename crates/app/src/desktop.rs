@@ -3382,7 +3382,10 @@ impl Studio {
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
             let cues = self.score.cues.iter().map(|c| (c.frame, &c.name));
             let cues = cues.map(|(at, name)| (at, name, None));
-            let places = doc.locations.iter().filter(|l| !l.general.timeless);
+            let places = doc
+                .locations
+                .iter()
+                .filter(|l| !l.general.timeless && l.general.marker_track.is_none());
             let all = cues.chain(places.map(|l| (l.start, &l.name, Some(l.number))));
             let all = all.collect::<Vec<_>>();
             let mut starts = all.iter().map(|m| m.0).collect::<Vec<_>>();
@@ -3398,7 +3401,11 @@ impl Studio {
                             .filter(|&at| visible(at)),
                     );
                 }
-                for l in doc.locations.iter().filter(|l| !l.general.timeless) {
+                for l in doc
+                    .locations
+                    .iter()
+                    .filter(|l| !l.general.timeless && l.general.marker_track.is_none())
+                {
                     let at = x(l.start);
                     if !visible(at) {
                         continue;
@@ -4563,6 +4570,36 @@ impl Studio {
                 let line = Stroke::new(1., C::from_rgba_unmultiplied(232, 196, 60, 155));
                 for at in guides {
                     painter.vline(at, area.y_range(), line);
+                }
+            }
+        }
+        if self.show.markers {
+            let mut local = std::collections::BTreeMap::<&str, Vec<_>>::new();
+            for marker in &doc.locations {
+                if let Some(name) = marker.general.marker_track.as_deref()
+                    && !marker.general.timeless
+                {
+                    let at = x(marker.start);
+                    if (left..=r.right()).contains(&at) {
+                        local.entry(name).or_default().push((at, marker));
+                    }
+                }
+            }
+            for &(i, row) in &drops {
+                let Some(points) = local.get(doc.tracks[i].name.as_str()) else {
+                    continue;
+                };
+                let p = floor.with_clip_rect(pane.inner_rect.intersect(row));
+                let ink = C::from_rgb(232, 196, 60);
+                for &(at, marker) in points {
+                    p.vline(at, row.y_range(), Stroke::new(1., ink));
+                    p.text(
+                        pos2(at + 3., row.top() + 1.),
+                        egui::Align2::LEFT_TOP,
+                        &marker.name,
+                        egui::FontId::proportional(11.),
+                        ink,
+                    );
                 }
             }
         }
