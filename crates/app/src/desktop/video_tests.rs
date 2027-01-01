@@ -83,6 +83,23 @@ fn a_movie_is_read_cut_and_shown_where_the_cursor_is() -> Result<()> {
     ] {
         w.studio.cut_video(cut);
     }
+    let before = w.studio.doc.clone();
+    w.studio.videos.universe = true;
+    let _ = w
+        .ctx
+        .run(Default::default(), |ctx| w.studio.video_universe(ctx));
+    w.studio.video_range(0, 0, true, true, false);
+    let first_end = before.as_ref().unwrap().video.as_ref().unwrap().clips[0].end(48_000);
+    assert!((w.studio.sight().visible() - first_end as f64).abs() < 1.);
+    w.studio.video_range(1, 0, true, true, true);
+    assert_eq!(w.studio.timeline_range(), Some(0..108_000));
+    w.studio.video_range(1, 1, true, false, true);
+    assert_eq!(w.studio.timeline_range(), Some(60_000..108_000));
+    w.studio.video_range(1, 1, false, false, true);
+    assert!(w.studio.timeline_range().is_none());
+    assert_eq!(w.studio.insertion(), 60_000);
+    assert_eq!(w.studio.doc, before);
+    w.studio.videos.universe = false;
     let doc = w.studio.doc.clone().unwrap();
     let video = doc.video.as_ref().unwrap();
     let at = |sample| video.at(sample, 48_000).map(|s| s.1);
