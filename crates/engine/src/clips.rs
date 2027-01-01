@@ -39,6 +39,9 @@ pub struct ClipProps {
         deserialize_with = "read_rating"
     )]
     pub rating: Option<u8>,
+    /// After elastic processing and before clip gain and fades.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effects: Option<Box<ClipEffects>>,
     /// Multiplies the clip gain over time.
     #[serde(skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub line: Arc<[GainPoint]>,
@@ -79,6 +82,80 @@ pub struct ClipProps {
     #[serde(skip)]
     pub mark: ClipMark,
 }
+/// Named controls use the same ranges and defaults as the built-in channel strip.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ClipEffects {
+    pub bypass: bool,
+    pub controls: std::collections::BTreeMap<String, f32>,
+}
+impl ClipEffects {
+    pub fn parameters() -> &'static [plugins::Param] {
+        plugins::spec("strip")
+            .expect("built-in channel strip")
+            .params
+    }
+    pub fn value(&self, p: &plugins::Param) -> f32 {
+        self.controls.get(p.id).copied().unwrap_or(p.default)
+    }
+    pub fn validate(&self) -> Result<()> {
+        for (id, &value) in &self.controls {
+            let p = Self::parameters().iter().find(|p| p.id == id);
+            if !p.is_some_and(|p| p.tidy(value) == value) {
+                return Err(format!("invalid Clip Effects control {id}").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Session {
+    /// Replace the complete settings or clear them. Refuse the whole edit on a locked clip.
+    pub fn set_clip_effects(
+        &mut self,
+        clips: &Clips,
+        settings: Option<&ClipEffects>,
+    ) -> Result<()> {
+        if let Some(settings) = settings {
+            settings.validate()?;
+        }
+        self.change_effects(clips, |slot| *slot = settings.cloned().map(Box::new))
+    }
+    pub fn bypass_clip_effects(&mut self, clips: &Clips) -> Result<()> {
+        let whole = self.whole_clips(clips)?;
+        let off = whole.iter().any(|&(t, c)| {
+            self.tracks[t].clips[c]
+                .props
+                .effects
+                .as_ref()
+                .is_some_and(|fx| !fx.bypass)
+        });
+        self.change_effects(clips, |slot| {
+            if let Some(fx) = slot {
+                fx.bypass = off;
+            }
+        })
+    }
+    fn change_effects(
+        &mut self,
+        clips: &Clips,
+        change: impl Fn(&mut Option<Box<ClipEffects>>),
+    ) -> Result<()> {
+        let whole = self.whole_clips(clips)?;
+        for &at in &whole {
+            let clip = self.clip(at)?;
+            if clip.holds_notes() {
+                return Err("select audio clips for Clip Effects".into());
+            }
+            clip.editable()?;
+        }
+        for (t, c) in whole {
+            change(&mut self.tracks[t].clips[c].props.effects);
+        }
+        Ok(())
+    }
+}
+
 /// Tells which clip this is while the program runs, whatever an edit does to it. Like
 /// that of a track it is never saved, and all are equal, also in how they are shown.
 #[derive(Clone, Copy, Default, PartialEq)]
