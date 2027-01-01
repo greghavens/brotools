@@ -165,7 +165,7 @@ impl Studio {
         self.isolate(values);
         true
     }
-    pub(in crate::desktop) fn recall(&mut self, act: Recall, keys: egui::Modifiers) {
+    pub(in crate::desktop) fn recall_automation(&mut self, act: Recall, keys: egui::Modifiers) {
         if self.taken() || self.asked() {
             self.status = "Finish recording or close the dialog first".into();
             return;
