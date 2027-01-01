@@ -1130,6 +1130,14 @@ impl Studio {
             .collect()
     }
     /// Lets keyboards play on what is ready for them, and on nothing else.
+    pub(super) fn monitor_settings(&self, i: usize) -> Option<crate::thru::Monitor> {
+        let t = self.doc.as_ref()?.tracks.get(i)?;
+        Some(if self.arm.keys().contains(&i) {
+            t.props.midi_properties.into()
+        } else {
+            Default::default()
+        })
+    }
     fn turn_thru(&self) -> (Instant, Vec<brotools_engine::midi_heard::Listen>) {
         let out = self.ears.out.is_some();
         let sound = self.ears.sound.as_ref().filter(|_| out);
@@ -1143,10 +1151,7 @@ impl Studio {
         });
         let tracks = tracks
             .into_iter()
-            .filter_map(|(i, listen)| {
-                let properties = self.doc.as_ref()?.tracks.get(i)?.props.midi_properties;
-                Some((i, listen, properties.into()))
-            })
+            .filter_map(|(i, listen)| Some((i, listen, self.monitor_settings(i)?)))
             .collect();
         self.inputs.thru.turn(strips, tracks, self.cursor)
     }

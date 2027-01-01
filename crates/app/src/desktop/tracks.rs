@@ -8,6 +8,7 @@ use skin::*;
 
 /// Which parts of the Edit window are open.
 pub(super) struct Show {
+    pub midi_properties: bool,
     pub inserts: bool,
     /// Inserts F-J and sends F-J have columns of their own.
     pub more_inserts: bool,
@@ -34,6 +35,7 @@ pub(super) struct Show {
 impl Default for Show {
     fn default() -> Self {
         Self {
+            midi_properties: false,
             inserts: true,
             more_inserts: false,
             sends: true,
@@ -83,6 +85,7 @@ pub(super) fn stepped(high: f32, up: bool) -> f32 {
     .unwrap_or(high)
 }
 
+pub(super) const PROPERTIES: f32 = 112.;
 impl Show {
     /// The columns between the name and the I/O, from left to right.
     pub fn racks(&self) -> [(bool, &'static str); 4] {
@@ -96,6 +99,7 @@ impl Show {
     pub fn header(&self) -> f32 {
         NAME + self.racks().iter().filter(|r| r.0).count() as f32 * RACK
             + f32::from(u8::from(self.io)) * IO
+            + f32::from(u8::from(self.midi_properties)) * PROPERTIES
     }
     pub fn rulers(&self) -> f32 {
         let all = [
@@ -179,6 +183,8 @@ pub(super) enum Ask {
     SendMeters(bool),
     Roll,
     Dock,
+    Properties(brotools_engine::MidiProperties),
+    PropertiesWindow,
     Score,
     Curve,
     /// The kind of Elastic Audio of the track, and whether warp markers show.
@@ -631,6 +637,100 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             ask = insert(ui, place, track, n + bank).or(ask);
         }
         x += RACK;
+    }
+    if look.show.midi_properties {
+        if track.midi.is_some() && high >= 14. {
+            let mut controls = track.props.midi_properties;
+            let grid = if controls.grid == 0 {
+                "Off".into()
+            } else {
+                format!("1/{}", controls.grid)
+            };
+            let mut rows = [
+                (controls.grid != 0, format!("Quantize {grid}")),
+                (
+                    controls.duration != 100,
+                    format!("Duration {}%", controls.duration),
+                ),
+                (controls.delay != 0, format!("Delay {:+}", controls.delay)),
+                (
+                    controls.velocity != 0,
+                    format!("Velocity {:+}", controls.velocity),
+                ),
+                (
+                    controls.transpose != 0,
+                    format!("Pitch {:+}", controls.transpose),
+                ),
+            ];
+            if slots < 5 {
+                rows.sort_by_key(|r| !r.0);
+            }
+            for (index, (active, label)) in rows.into_iter().take(slots.max(1)).enumerate() {
+                let place = at(
+                    2. + 18. * index as f32,
+                    x + 3.,
+                    17_f32.min(high - 3.),
+                    PROPERTIES - 6.,
+                );
+                let press = ui.interact(
+                    place,
+                    ui.id().with(("midi properties", look.track, index)),
+                    egui::Sense::click(),
+                );
+                ui.painter().rect_filled(place, 2., WELL);
+                ui.painter().text(
+                    place.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(10.),
+                    if active { egui::Color32::WHITE } else { LABEL },
+                );
+                let press = press.on_hover_text("Track MIDI Real-Time Properties");
+                window::choices(&press, |ui| {
+                    ui.strong("Track properties");
+                    ui.add_enabled_ui(track.frozen.is_none(), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Quantize");
+                            for grid in [0, 1, 2, 4, 8, 16, 32, 64] {
+                                let name = if grid == 0 {
+                                    "Off".to_owned()
+                                } else {
+                                    format!("1/{grid}")
+                                };
+                                ui.selectable_value(&mut controls.grid, grid, name);
+                            }
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut controls.duration, 1..=400)
+                                .text("Duration")
+                                .suffix("%"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut controls.delay, -38400..=38400)
+                                .text("Delay (ticks)"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut controls.velocity, -126..=126).text("Velocity"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut controls.transpose, -127..=127)
+                                .text("Transpose"),
+                        );
+                        if ui.button("Clear track settings").clicked() {
+                            controls = Default::default();
+                        }
+                    });
+                    if ui.button("Open Real-Time Properties").clicked() {
+                        ask = Some(Ask::PropertiesWindow);
+                        ui.close();
+                    }
+                });
+            }
+            if controls != track.props.midi_properties {
+                ask = Some(Ask::Properties(controls));
+            }
+        }
+        x += PROPERTIES;
     }
     if look.show.io && kind == Kind::Vca {
         if slots > 0 {

@@ -595,6 +595,42 @@ fn a_monitored_track_is_heard_without_being_armed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn midi_column_changes_track_playback_and_only_armed_input() -> Result<()> {
+    let mut keys = monitored()?;
+    let i = keys.synth;
+    let studio = &mut keys.room.studio;
+    let width = studio.show.header();
+    studio.show.midi_properties = true;
+    assert_eq!(studio.show.header(), width + tracks::PROPERTIES);
+    studio.answer(i, tracks::Ask::PropertiesWindow);
+    assert_eq!(studio.editors.properties, Some(i));
+    studio.answer(
+        i,
+        tracks::Ask::Properties(brotools_engine::MidiProperties {
+            transpose: 12,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        studio.doc.as_ref().unwrap().tracks[i]
+            .props
+            .midi_properties
+            .transpose,
+        12
+    );
+    studio.preferences.monitor = true;
+    studio.choose([i].into());
+    let key = [0x90, 60, 100];
+    assert_eq!(studio.monitor_settings(i).unwrap().apply(key), Some(key));
+    keys.room.press(i, arm::Press::Record);
+    assert_eq!(
+        keys.room.studio.monitor_settings(i).unwrap().apply(key),
+        Some([0x90, 72, 100])
+    );
+    Ok(())
+}
+
+#[test]
 fn armed_and_monitored_is_heard_once() -> Result<()> {
     let level = |arm: bool, monitor: bool, follow: bool| -> Result<Vec<f32>> {
         let mut keys = monitored()?;
