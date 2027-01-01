@@ -380,6 +380,30 @@ mod tests {
         words(studio, ctx, vec![]);
     }
     #[test]
+    fn connecting_tempos_keeps_the_events_and_undo_restores_the_clock() -> Result<()> {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::default();
+        studio.add_midi(None)?;
+        let mut doc = studio.doc.clone().unwrap();
+        doc.set_tempo(0, Some(1_000_000))?;
+        doc.set_tempo(1920, Some(500_000))?;
+        studio.refresh(doc, studio.path.clone(), Default::default())?;
+        let original = studio.score.tempo_events();
+        studio.open_tempo();
+        click(&mut studio, &ctx, "Connect to next");
+        assert!(studio.score.interpolates(), "{}", studio.status);
+        assert_eq!(studio.score.tempo_at_tick(960), 666_667);
+        studio.open_tempo();
+        click(&mut studio, &ctx, "Hold to next");
+        assert_eq!(studio.score.tempo_events(), original);
+        studio.run(Action::Undo(false))?;
+        assert!(studio.score.interpolates());
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.score.tempo_events(), original);
+        Ok(())
+    }
+
+    #[test]
     fn places_are_in_the_main_time_scale_and_keep_what_nobody_edits() -> Result<()> {
         use rulers::Units;
         let ctx = egui::Context::default();
