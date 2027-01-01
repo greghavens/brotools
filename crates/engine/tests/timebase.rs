@@ -80,6 +80,10 @@ fn a_track_by_ticks_keeps_its_bars_and_one_by_samples_its_time() -> Result<()> {
         track("Samples", clips),
         keys("Usual"),
         keys("Held"),
+        track(
+            "Lanes",
+            vec![clip(BEAT + 5, BEAT), clip(2 * BEAT + 5, BEAT)],
+        ),
     ];
     let mut doc = Session {
         version: 1,
@@ -102,9 +106,15 @@ fn a_track_by_ticks_keeps_its_bars_and_one_by_samples_its_time() -> Result<()> {
     doc.tracks[0].crossfade(None, FadeShape::Linear)?;
     doc.tracks[1].crossfade(None, FadeShape::Linear)?;
     doc.set_timebase(&[0].into(), Timebase::Ticks)?;
+    // With a playlist that does not show, which has the same clips.
+    doc.new_playlists(&[4].into(), Some("Other"), true)?;
+    doc.set_timebase(&[4].into(), Timebase::Ticks)?;
     doc.set_timebase(&[3].into(), Timebase::Samples)?;
     let usual = doc.tracks.iter().map(|t| t.props.timebase.is_some());
-    assert_eq!(usual.collect::<Vec<_>>(), [true, false, false, true]);
+    assert_eq!(
+        usual.collect::<Vec<_>>(),
+        [true, false, false, true, true, false]
+    );
     doc.group_clips(&[0].into(), BEAT + 5..3 * BEAT + 5, None)?;
     doc.tracks[3].props.note_clips = true;
     doc.set_tempo(0, Some(500_000))?;
@@ -113,9 +123,10 @@ fn a_track_by_ticks_keeps_its_bars_and_one_by_samples_its_time() -> Result<()> {
     let was = doc.clone();
     let text = |doc: &Session| serde_json::to_string(doc);
 
-    // From 120 to 172.4, where no beat lies on a sample, to 75 and back again.
+    // A little slower twice, then to 172.4, where no beat lies on a sample, to 75 and back.
+    // Each is worked out from the first one.
     let mut last = doc.clone();
-    for micros in [348_000, 800_000, 500_000] {
+    for micros in [502_000, 504_000, 348_000, 800_000, 500_000] {
         doc.set_tempo(0, Some(micros))?;
         doc.settle(Some(&last))?;
         // It is the same from a file.
@@ -143,6 +154,8 @@ fn a_track_by_ticks_keeps_its_bars_and_one_by_samples_its_time() -> Result<()> {
         // as it was, or gone.
         assert_eq!(own[1].props.layer > own[0].props.layer, micros < 500_000);
         assert_eq!(own[2].crossfades(&own[3]), micros <= 500_000);
+        assert_eq!(starts(&doc, 5), starts(&doc, 4));
+        assert_eq!(starts(&doc, 5), starts(&doc, 0)[..2]);
         // What goes by samples stays.
         assert_eq!(doc.tracks[1], was.tracks[1]);
         assert_eq!(points(&doc, 3), points(&was, 3));
