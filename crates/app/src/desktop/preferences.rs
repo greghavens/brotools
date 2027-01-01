@@ -325,11 +325,30 @@ impl Studio {
             self.keep_preference("editing", "zoom_toggle", new);
         }
     }
+    /// Has the notes play that much later, from now on also where they play already.
+    fn offset_notes(&mut self, later: i64) {
+        self.pool.midi_offset = later;
+        let Some(end) = self.doc.as_ref().and_then(|d| d.heard_end(later).ok()) else {
+            return;
+        };
+        self.end = end;
+        self.cycle.resize(end);
+        self.cursor = self.cursor.min(end);
+        self.dynamic.at = self.dynamic.at.min(end);
+        self.ears.stale();
+        self.prepare_again();
+    }
     /// Tells those who work by these preferences.
     pub(super) fn follow_usual(&mut self) {
         let usual = self.preferences.usual;
         brotools_engine::call_middle_c(usual.middle_c);
-        self.pool.midi_offset = usual.midi_offset.into();
+        self.pool.backups = usual.backups.into();
+        // A take and a render keep to what they began with.
+        let busy = self.tape.live.is_some() || self.recording.is_some() || self.rendering();
+        let later = i64::from(usual.midi_offset);
+        if self.pool.midi_offset != later && !busy {
+            self.offset_notes(later);
+        }
         self.riding.usual = usual;
         self.meters.hold = usual.peaks;
     }

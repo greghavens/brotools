@@ -286,6 +286,8 @@ type Prepared = (
     Option<audio_io::Pick>,
     // See `hosts::Hosts::stamp`.
     u64,
+    // See `MediaPool::midi_offset`.
+    i64,
 );
 #[derive(Default)]
 struct Studio {
@@ -998,7 +1000,7 @@ impl Studio {
         }
         let plugs = self.hosts.next(replaces);
         hosts::Hosts::equip(plugs.as_ref(), &mut pool);
-        pool.midi_offset = self.preferences.usual.midi_offset.into();
+        (pool.midi_offset, pool.backups) = (self.pool.midi_offset, self.pool.backups);
         if let Some(plugs) = &plugs {
             plugs.settle(&mut doc, self.doc.as_ref().filter(|_| !replaces));
         }
@@ -2109,6 +2111,7 @@ impl Studio {
             self.io.block,
             self.io.output_pick,
             self.hosts.stamp(),
+            self.pool.midi_offset,
         )
     }
     /// Whether the input of a track is heard in place of its recording.
@@ -4107,15 +4110,6 @@ impl Studio {
         }
         made
     }
-    /// Leaves as many backups as the preferences say.
-    pub(crate) fn prune_backups(&mut self, path: &std::path::Path, newest: &std::path::Path) {
-        let most = usize::from(self.preferences.usual.backups);
-        if most > 0
-            && let Err(e) = brotools_engine::prune_backups(path, newest, most)
-        {
-            self.status += &format!(" · Older backups are still there: {e}");
-        }
-    }
     /// The open session as it is. What was edited `later` follows it to another place.
     fn write_session(&mut self, copy: bool, later: &mut Option<Session>) -> Result<()> {
         if self.original.is_some() {
@@ -4129,7 +4123,6 @@ impl Studio {
             let old = self.disk.as_ref().unwrap_or(old);
             let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
             self.status = format!("Saved · Previous version in {}", backup.display());
-            self.prune_backups(&self.path.clone(), &backup);
             self.tell_loose();
         } else {
             let mut dialog =
