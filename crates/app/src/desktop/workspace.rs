@@ -143,6 +143,8 @@ impl Entry {
         Some(match field {
             Field::Length => facts.frames as f64 / f64::from(facts.rate.max(1)),
             Field::Rate => facts.rate.into(),
+            // An MP3 is not made of whole numbers.
+            Field::Depth if self.kind == Kind::Audio("MP3 File") => return None,
             Field::Depth => facts.bits.into(),
             Field::Channels => facts.channels.into(),
             Field::Name | Field::Kind | Field::Date => return None,

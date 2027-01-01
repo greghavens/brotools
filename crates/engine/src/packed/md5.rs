@@ -39,10 +39,10 @@ impl Md5 {
         self.held.extend_from_slice(&bytes[whole..]);
     }
     fn blocks(&mut self, bytes: &[u8]) {
-        for block in bytes.chunks_exact(64) {
+        for block in bytes.as_chunks::<64>().0 {
             let mut words = [0; 16];
-            for (word, b) in words.iter_mut().zip(block.chunks_exact(4)) {
-                *word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            for (word, b) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*b);
             }
             let [mut a, mut b, mut c, mut d] = self.state;
             for n in 0..64 {
@@ -72,8 +72,8 @@ impl Md5 {
         end.extend(bits.to_le_bytes());
         self.update(&end);
         let mut out = [0; 16];
-        for (to, word) in out.chunks_exact_mut(4).zip(self.state) {
-            to.copy_from_slice(&word.to_le_bytes());
+        for (to, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *to = word.to_le_bytes();
         }
         out
     }
