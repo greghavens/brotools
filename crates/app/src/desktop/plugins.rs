@@ -629,7 +629,7 @@ impl Studio {
                 *old = rack;
             }
         }
-        if !self.rack.held {
+        if !self.rack.held && !self.surfaces.holding() {
             self.rack.gesture = None;
         }
         pressed
