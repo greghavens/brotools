@@ -134,7 +134,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, view: &View, own: DelayProps) 
         text(ui, at, Align2::RIGHT_CENTER, 10., ink, &shown);
         ui.interact(place, ui.id().with(name), egui::Sense::click())
     };
-    // Command, Control and a click on a Mac. Elsewhere the Start key cannot be read.
+    // Control and Start, which are Command and Control on a Mac.
     let bypasses = |ui: &egui::Ui, press: &egui::Response| {
         press.clicked() && ui.input(|i| i.modifiers.mac_cmd && i.modifiers.ctrl)
     };
