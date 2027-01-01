@@ -12,7 +12,7 @@ use super::{
 };
 use brotools_engine::{
     Session, Track,
-    plugins::{Absent, Foreign, Host, Hosted, Hosts, Outside, Place, State, Use, Values},
+    plugins::{Absent, Foreign, Host, Hosted, Hosts, Outside, Place, State, Use},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,8 +53,6 @@ struct Entry {
     /// more it goes on without that.
     unsaid: Option<String>,
     what: What,
-    /// The settings that it plays already, and that the session is still to get.
-    ahead: Option<(Values, Option<State>)>,
     /// Which opening this waits for.
     turn: u64,
     /// When it was opened again for another delay.
@@ -296,7 +294,6 @@ impl Plugs {
             keyed,
             unsaid,
             what: What::Opening(hosting),
-            ahead: None,
             turn,
             changes: changes.unwrap_or_default(),
             since: 0,
@@ -431,10 +428,7 @@ impl Plugs {
     fn own(&self, kept: &Foreign, rate: u32) -> Option<Arc<Hosting>> {
         let all = lock(&self.0.all);
         let entry = all.get(&kept.instance).filter(|e| e.is_for(kept, rate));
-        entry?
-            .hosting()
-            .filter(|_| entry.is_some_and(|e| e.ahead.is_none()))
-            .cloned()
+        entry?.hosting().cloned()
     }
     /// Why it does not play now, or what the user should know of it.
     pub fn trouble(&self, instance: u64) -> Option<String> {
@@ -580,8 +574,7 @@ impl Plugs {
             };
             let fits = entry.is_for(insert.foreign.as_ref()?, new.sample_rate)
                 && hosting.fits(insert.key.is_some());
-            let well = entry.ahead.is_some() || hosting.is_well();
-            if *n < held(track) || !fits || !well {
+            if *n < held(track) || !fits || !hosting.is_well() {
                 return None;
             }
         }
@@ -601,10 +594,11 @@ impl Plugs {
         (like == *old || old.recolored(&like)).then_some(places)
     }
     /// Has the plug-ins at these places play on with the settings that they have in the new
-    /// session. See `lays`.
-    pub fn lay(&self, old: &Session, new: &Session, places: &[[usize; 2]]) {
+    /// session. See `lays`. `rests` has the controls of each that automation has elsewhere at
+    /// rest with them.
+    pub fn lay(&self, old: &Session, new: &Session, places: &[[usize; 2]], rests: &[Vec<u32>]) {
         let mut all = lock(&self.0.all);
-        for [i, n] in places {
+        for ([i, n], rests) in places.iter().zip(rests) {
             let before = old.tracks[*i].inserts[*n].foreign.as_ref();
             let Some(own) = new.tracks[*i].inserts[*n].foreign.as_ref() else {
                 continue;
@@ -617,12 +611,9 @@ impl Plugs {
             let turn = self.0.turns.fetch_add(1, Relaxed) + 1;
             entry.turn = turn;
             entry.want = own.clone();
-            let ahead = entry.ahead.take();
-            if ahead.is_some_and(|a| (&a.0, &a.1) == (&own.values, &own.state)) {
-                entry.what = What::Open(hosting);
-                all.insert(own.instance, entry);
-                continue;
-            }
+            // Whatever is on its way for an earlier choice ends here.
+            let wish = hosting.withdraw();
+            hosting.keep_from(rests);
             let (rate, keyed) = (entry.rate, entry.keyed);
             entry.what = What::Laying(hosting.clone());
             all.insert(own.instance, entry);
@@ -641,9 +632,22 @@ impl Plugs {
                 let Some(own) = inner.upgrade().map(Self) else {
                     return;
                 };
+                let is = || {
+                    let all = lock(&own.0.all);
+                    all.get(&instance).is_some_and(|e| e.turn == turn)
+                };
                 let done = made.and_then(|(ready, state)| {
-                    let wanted = |e: &Entry| e.turn == turn;
-                    own.take_on(&hosting, instance, (ready, state, want.values), &wanted)
+                    let done = hosting.plan(ready, state, want.values, wish);
+                    loop {
+                        if let Some(how) = lock(&done).take() {
+                            return how;
+                        }
+                        hosting.tend_plan();
+                        if hosting.wish() == wish && !(hosting.is_well() && is()) {
+                            hosting.withdraw();
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                 });
                 let mut all = lock(&own.0.all);
                 let entry = all.get_mut(&instance).filter(|e| e.turn == turn);
@@ -688,67 +692,38 @@ impl Plugs {
         };
         let ready = start(helper, name, rate, base, (true, false), &|| Ok(()));
         let mut ready = ready.map_err(|e| e.to_string())?;
+        let values = want.values.all();
+        if accepted(&ready.knobs, values).len() != values.len() {
+            return Err("it has no control for some of them".into());
+        }
         match (&want.state, ready.saved.take()) {
             (Some(state), Some(Saved::State(_))) => Ok((ready, state.0.clone())),
             (None, Some(Saved::State(state))) => Ok((ready, state)),
             _ => Err("it does not say its state".into()),
         }
     }
-    /// Has one that plays go on with these settings, and waits until they are heard. On an
-    /// error it plays as before. So it does also if its entry is not `wanted` any more.
-    fn take_on(
-        &self,
-        hosting: &Arc<Hosting>,
-        instance: u64,
-        (ready, state, values): (Ready, Arc<[u8]>, Values),
-        wanted: &dyn Fn(&Entry) -> bool,
-    ) -> Result<(), String> {
-        let is = |all: &All| all.get(&instance).is_some_and(wanted);
-        let done = {
-            // In the order in which they were asked for.
-            let all = lock(&self.0.all);
-            if !is(&all) {
-                return Err("it is not wanted any more".into());
-            }
-            hosting.plan(ready, state, values)
-        };
-        loop {
-            if let Some(how) = lock(&done).take() {
-                return how;
-            }
-            hosting.tend_plan();
-            if !hosting.is_well() || !is(&lock(&self.0.all)) {
-                hosting.give_up(&done);
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    /// Whether it waits for other settings, and is heard with those from before.
+    pub fn is_laying(&self, instance: u64) -> bool {
+        let all = lock(&self.0.all);
+        let what = all.get(&instance).map(|e| &e.what);
+        matches!(what, Some(What::Laying(_)))
     }
-    /// Has this one go on with these settings, and waits until they are heard. Only then the
-    /// session is to get them. On an error nothing has changed.
-    pub fn tries(
-        &self,
-        now: &Foreign,
-        want: &Foreign,
-        rate: u32,
-        keyed: bool,
-    ) -> Result<(), String> {
-        let hosting = self.own(now, rate).ok_or("it is not open")?;
-        let name = self.finder(&self.list(), want)(&|| Ok(()))?;
-        let (ready, state) = Self::next(&self.0.helper, &name, rate, want, keyed)?;
-        if let Some(why) = hosting.refuses(&ready) {
-            return Err(why.into());
+    /// The same for any of them.
+    pub fn lays_any(&self) -> bool {
+        let all = lock(&self.0.all);
+        all.values().any(|e| matches!(e.what, What::Laying(_)))
+    }
+    /// Opens those anew that wait for other settings, as they could not get them now.
+    pub fn open_waiting(&self) {
+        let mut all = lock(&self.0.all);
+        let waits = all.values().filter_map(|e| match &e.what {
+            What::Laying(hosting) => Some((hosting.clone(), e.want.clone(), e.rate, e.keyed)),
+            _ => None,
+        });
+        for (hosting, want, rate, keyed) in waits.collect::<Vec<_>>() {
+            hosting.withdraw();
+            self.open(&mut all, &want, (rate, keyed));
         }
-        let same = |e: &Entry| e.hosting().is_some_and(|h| Arc::ptr_eq(h, &hosting));
-        self.take_on(
-            &hosting,
-            now.instance,
-            (ready, state, want.values.clone()),
-            &same,
-        )?;
-        if let Some(entry) = lock(&self.0.all).get_mut(&now.instance) {
-            entry.ahead = Some((want.values.clone(), want.state.clone()));
-        }
-        Ok(())
     }
     /// Whether all is paused, so that nothing could be heard of a change.
     pub fn still(&self, on: bool) {
@@ -784,15 +759,21 @@ impl Plugs {
     pub fn is_quiet(&self, doc: &Session) -> bool {
         seen(&doc.tracks).all(|(_, kept)| {
             let own = self.own(kept, doc.sample_rate);
-            own.is_none_or(|h| h.is_quiet())
+            own.is_none_or(|h| h.is_quiet()) && !self.is_laying(kept.instance)
         })
     }
     /// The plug-ins of this session as they are now, each asked for its state. Whatever
     /// becomes of the session later, the answers are taken from these. Does not wait.
     pub fn pin(&self, doc: &Session) -> Pinned {
         let all = seen(&doc.tracks).filter_map(|(track, kept)| {
-            let hosting = self.own(kept, doc.sample_rate)?;
+            // One that waits for other settings is written with those that are heard.
+            let waits = self.is_laying(kept.instance);
+            let hosting = match waits {
+                true => self.hosting(kept.instance)?,
+                false => self.own(kept, doc.sample_rate)?,
+            };
             Some(Pin {
+                waits,
                 instance: kept.instance,
                 label: format!("{} on {track}", kept.name),
                 request: hosting.ask(Instant::now()),
@@ -901,6 +882,8 @@ impl Plugs {
 /// One plug-in of a session that was captured.
 #[derive(Clone)]
 struct Pin {
+    /// The session has settings for it that are not heard yet.
+    waits: bool,
     instance: u64,
     label: String,
     hosting: Arc<Hosting>,
@@ -934,11 +917,15 @@ impl Pinned {
                 old.push(pin.label.clone());
             }
             match answer {
+                Some(answer) if pin.waits => answer.restore(kept),
                 Some(answer) => _ = answer.note(kept),
                 // Nothing newer is known than this, if even that can be had.
                 None => {
                     if let Some(known) = pin.hosting.answer(Instant::now()) {
-                        known.note(kept);
+                        match pin.waits {
+                            true => known.restore(kept),
+                            false => _ = known.note(kept),
+                        }
                     }
                 }
             }
