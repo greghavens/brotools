@@ -5,7 +5,7 @@ use super::{
     buses::{self, Lead},
     desk::CENTER,
     document::Document,
-    fresh, names, newcomers,
+    fresh, lanes, names, newcomers,
     notice::{Notice, Owner, What},
     original::{Original, publish},
     recordings,
@@ -181,7 +181,12 @@ fn no_bus(t: &Track) -> Option<&'static str> {
 /// Gives every Aux Input a name that its strip and its bus can have, with all that leads
 /// there. Returns the ones that changed, by their places.
 fn name_buses(tracks: &mut [Track]) -> Vec<(usize, String)> {
-    let mut taken = BTreeSet::new();
+    let buses = tracks.iter().filter(|t| t.routing.auxiliary);
+    let buses = buses.map(|t| t.name.clone()).collect::<BTreeSet<_>>();
+    // What leads to others must not lead to one that gets their name.
+    let to = tracks.iter().map(|t| &t.routing);
+    let to = to.flat_map(|r| r.output.iter().chain(r.sends.iter().map(|s| &s.bus)));
+    let mut taken = to.filter(|t| !buses.contains(*t)).cloned().collect();
     let mut new = BTreeMap::new();
     let mut out = Vec::new();
     for (n, t) in tracks
@@ -500,6 +505,7 @@ pub fn export(
     let mut places = own.iter();
     let there = |bus: &String| all.iter().skip(1).any(|b| b.name == *bus);
     let mut leads = Vec::new();
+    let mut faders = Vec::new();
     for (t, &row) in now.tracks.iter_mut().zip(&rows) {
         let mut lost = Vec::new();
         let routing = std::mem::take(&mut t.routing);
@@ -541,15 +547,10 @@ pub fn export(
         if t.props.within.take().is_some() {
             lost.push("place in a folder".into());
         }
-        let fader = t.gain;
+        faders.push(t.gain);
         if simple::place(t, &home, now.pan_depth.decibels()) {
             lost.push("balance".into());
         }
-        // What the fader does for the pan of the track is not for sends with their own.
-        let more = if fader > 0. { t.gain / fader } else { 1. };
-        let apart = |s: &&mut brotools_engine::Send| !s.pre_fader && s.pan.is_some();
-        let sends = lead.sends.iter_mut().filter(apart);
-        sends.for_each(|s| s.gain /= more);
         leads.push(lead);
         let lost = lost.into_iter();
         missing.extend(lost.map(|what| Notice::detail(row, &t.name, what)));
@@ -587,7 +588,28 @@ pub fn export(
             let number = out.numbers.iter().find(|n| n.0 == at).map(|n| n.1);
             let number = number.or(now.tracks[at].origin);
             let file = out.reopened.tracks.iter().find(|t| t.origin == number);
-            lead.strip = file.map(|t| t.name.clone()).unwrap_or_default();
+            let Some(file) = file else {
+                continue;
+            };
+            lead.strip.clone_from(&file.name);
+            // The fader has a limit, and some of it does what the pan of the track needs.
+            let mut own = now.tracks[at].clone();
+            let more = lanes::louder(&own, file);
+            own.gain = faders[at];
+            let apart = lanes::louder(&own, file);
+            lead.sends.retain_mut(|send| {
+                let more = match (send.pre_fader, &send.pan) {
+                    (true, _) => Some(1.),
+                    (false, None) => more,
+                    (false, Some(_)) => apart,
+                };
+                send.gain *= more.unwrap_or(1.);
+                if more.is_none() {
+                    let what = format!("send to {}", send.bus);
+                    missing.push(Notice::detail(rows[at], &names[rows[at]], what));
+                }
+                more.is_some()
+            });
         }
         // A track that did not get into the file has been named.
         let there = rows.iter().zip(leads).filter(|l| !l.1.strip.is_empty());
