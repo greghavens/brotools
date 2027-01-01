@@ -84,7 +84,7 @@ impl Studio {
         tracks: Vec<usize>,
         x: f32,
         at: u64,
-        zone: tools::Zone,
+        flip: bool,
         frames: f64,
     ) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -96,10 +96,17 @@ impl Studio {
             {
                 targets.push((i, j));
             }
-            if targets.is_empty() {
-                return Err("choose an audio clip to scrub trim".into());
-            }
         }
+        let &(track, clip) = targets
+            .first()
+            .ok_or("choose an audio clip to scrub trim")?;
+        let clip = &doc.tracks[track].clips[clip];
+        let left = at < clip.start + clip.frames / 2;
+        let zone = if left ^ flip {
+            tools::Zone::TrimStart
+        } else {
+            tools::Zone::TrimEnd
+        };
         let revision = self.revision();
         self.begin_scrub(targets.iter().map(|p| p.0).collect(), x, at)?;
         if let Some(own) = &mut self.scrub {
