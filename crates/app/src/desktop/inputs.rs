@@ -32,6 +32,7 @@ struct Panel {
 pub(super) struct Inputs {
     keys: Option<Keyboards>,
     latest: Option<brotools_surface::keys::Message>,
+    held: std::collections::BTreeMap<Arc<str>, [u128; 16]>,
     on: Vec<String>,
     panel: Option<Panel>,
     /// A list that was asked for. One at a time, also if the window closes.
@@ -113,8 +114,90 @@ impl Inputs {
         if let Some(last) = played.last() {
             self.latest = Some(last.clone());
         }
+        for msg in &played {
+            let b = msg.bytes();
+            let channel = usize::from(b[0] & 15);
+            match b[0] >> 4 {
+                9 if b[2] != 0 => {
+                    self.held.entry(msg.port.clone()).or_default()[channel] |= 1u128 << b[1]
+                }
+                8 | 9 | 11 => {
+                    if let Some(keys) = self.held.get_mut(&msg.port) {
+                        if b[0] >> 4 != 11 {
+                            keys[channel] &= !(1u128 << b[1]);
+                        } else if matches!(b[1], 120 | 123..=127) {
+                            keys[channel] = 0;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.held.retain(|port, channels| {
+            channels.iter().any(|v| *v != 0)
+                && self
+                    .keys
+                    .as_ref()
+                    .is_none_or(|k| matches!(k.status(port), Some(Status::Open)))
+        });
         self.take.hear(&played);
         played
+    }
+    pub fn pitches<'a>(
+        &self,
+        tracks: impl Iterator<Item = &'a brotools_engine::Track>,
+        flats: bool,
+    ) -> String {
+        let mut keys = 0u128;
+        for track in tracks {
+            let input = &track.props.listen;
+            for (port, channels) in &self.held {
+                if input.port.as_deref().is_some_and(|p| p != port.as_ref()) {
+                    continue;
+                }
+                for (i, notes) in channels.iter().enumerate() {
+                    if input.channel.is_none_or(|c| usize::from(c) == i) {
+                        keys |= *notes;
+                    }
+                }
+            }
+        }
+        if keys == 0 {
+            return "Waiting…".into();
+        }
+        let notes = (0u8..128)
+            .filter(|n| keys & (1u128 << n) != 0)
+            .collect::<Vec<_>>();
+        let names = notes
+            .iter()
+            .map(|n| roll::key_name(*n, flats))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if notes.len() < 3 || brotools_engine::lowest_octave().is_none() {
+            return names;
+        }
+        for &root in &notes {
+            let intervals = notes
+                .iter()
+                .map(|n| (n % 12 + 12 - root % 12) % 12)
+                .collect::<BTreeSet<_>>();
+            let kind = match intervals.into_iter().collect::<Vec<_>>().as_slice() {
+                [0, 4, 7] => "",
+                [0, 3, 7] => "m",
+                [0, 3, 6] => "dim",
+                [0, 4, 8] => "aug",
+                [0, 4, 7, 10] => "7",
+                [0, 4, 7, 11] => "maj7",
+                [0, 3, 7, 10] => "m7",
+                [0, 3, 6, 10] => "m7b5",
+                [0, 3, 6, 9] => "dim7",
+                _ => continue,
+            };
+            let name = roll::key_name(60 + root % 12, flats);
+            let root = name.trim_end_matches(|c: char| c.is_ascii_digit());
+            return format!("{root}{kind} · {names}");
+        }
+        names
     }
     pub fn display(&self) -> Option<(&str, String)> {
         let last = self.latest.as_ref()?;
@@ -178,6 +261,8 @@ impl Inputs {
             return Err(Unsaved(why).into());
         }
         chosen?;
+        self.held
+            .retain(|port, _| on.iter().any(|name| name == port.as_ref()));
         self.on = on;
         arm::show_boards(ctx, &self.on);
         Ok(())
