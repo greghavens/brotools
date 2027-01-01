@@ -623,6 +623,9 @@ const RUNS: &[(&str, &str, &str, Run)] = &[
     ("Edit", "Repeat to Fill Selection", "", |s| {
         s.does(Command::Special(Special::Paste { fill: true }));
     }),
+    ("Edit", "Merge Markers", "", |s| {
+        s.does(Command::Special(Special::Markers))
+    }),
     ("Edit", "Merge MIDI", "", |s| {
         s.does(Command::Special(Special::Merge));
     }),
