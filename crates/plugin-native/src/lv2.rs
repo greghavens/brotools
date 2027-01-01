@@ -309,10 +309,16 @@ impl Audio {
     /// Tells the ports that want it where the session is, wherever that is not where the
     /// last one leads to.
     fn tell(&mut self) {
+        // It stays where it is while nothing plays.
+        let goes = |s: &Spot, samples: i64| if s.plays { samples } else { 0 };
         for (at, spot) in self.places.all() {
             let same = |(next, old): &(i64, Spot)| {
                 let own = |s: &Spot| (s.tempo, s.count, s.unit, s.plays);
-                next + i64::from(*at) == spot.frame && own(old) == own(spot)
+                // A bar can begin anew in the same meter.
+                let long = 4. * f64::from(old.count) / f64::from(old.unit);
+                let bar = old.bar + (spot.bars - old.bars) as f64 * long;
+                let bars = (bar - spot.bar).abs() < 1e-6;
+                next + goes(old, (*at).into()) == spot.frame && own(old) == own(spot) && bars
             };
             if !self.told.as_ref().is_some_and(same) {
                 let ports = self.plugin.ports.iter().zip(&mut self.ports);
@@ -323,10 +329,10 @@ impl Audio {
                     }
                 }
             }
-            self.told = Some((spot.frame - i64::from(*at), *spot));
+            self.told = Some((spot.frame - goes(spot, (*at).into()), *spot));
         }
-        if let Some((next, _)) = &mut self.told {
-            *next += BLOCK as i64;
+        if let Some((next, last)) = &mut self.told {
+            *next += goes(last, BLOCK as i64);
         }
     }
     /// Empties all but the controls.

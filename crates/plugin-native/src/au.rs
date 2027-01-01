@@ -366,7 +366,8 @@ impl Unit for Audio {
             let frame = spot.map(|s| s.frame);
             core.unit
                 .place(spot.as_ref(), core.rate, self.next == frame);
-            self.next = frame.map(|f| f + part.len() as i64);
+            // It stays where it is while nothing plays.
+            self.next = spot.map(|s| s.frame + if s.plays { part.len() as i64 } else { 0 });
             done = done.and(core.unit.render(&mut audio[part], self.channels));
         }
         if let Err(e) = done {
@@ -383,6 +384,7 @@ impl Unit for Audio {
         Ok(())
     }
     fn reset(&mut self) {
+        self.next = None;
         let core = self.core();
         let done = there(&self.main, move || core.unit.reset());
         // The next block tells.
