@@ -5,6 +5,7 @@ use super::{
     filter::{Line, Section, db, gain, narrow, pole, settle},
     harmonic::Noise,
     pedals::{Soft, fade, swing},
+    tempo::{Place, Unit},
 };
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -301,6 +302,18 @@ pub struct AutoPan {
     random: f64,
     place: f64,
     glide: f64,
+    /// The session's tempo counts, and where its next sample lies once that is known.
+    paced: bool,
+    on: Option<Place>,
+    unit: Unit,
+}
+/// Anywhere between zero and one, the same each time for this cycle.
+fn chance(cycle: f64, meter: u32) -> f64 {
+    let mut n = (cycle as i64 as u64) ^ u64::from(meter) << 40 ^ 0x7a3d_91c5;
+    n = n.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    n = (n ^ n >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    n = (n ^ n >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (n ^ n >> 31) as f64 / u64::MAX as f64
 }
 impl AutoPan {
     const SEED: Noise = Noise::new(0x7a3d_91c5);
@@ -327,14 +340,27 @@ impl AutoPan {
             random: 0.5,
             place: -1.,
             glide: pole(0.001, rate),
+            paced: false,
+            on: None,
+            unit: Unit::Bars(1.),
         }
     }
 }
 /// Quarter notes in each duration.
 const LENGTHS: [f64; 7] = [0.25, 0.5, 1., 2., 4., 8., 16.];
+/// What they are in a session with other meters.
+const UNITS: [Unit; 7] = [
+    Unit::Quarters(0.25),
+    Unit::Quarters(0.5),
+    Unit::Beats(1.),
+    Unit::Beats(2.),
+    Unit::Bars(1.),
+    Unit::Bars(2.),
+    Unit::Bars(4.),
+];
 impl Process for AutoPan {
     // output, width, manual, source, path, tempo, duration, wave, single, trigger,
-    // threshold, attack, release
+    // threshold, attack, release, follow tempo
     fn set(&mut self, p: &[f32]) {
         let v = |i: usize| f64::from(p[i]);
         self.level = gain(v(0));
@@ -342,7 +368,9 @@ impl Process for AutoPan {
         self.manual = v(2) / 100.;
         self.follow = p[3] > 0.5;
         self.back = p[4] > 0.5;
-        self.step = v(5) / 60. / LENGTHS[(p[6] as usize).min(6)] / self.rate;
+        let length = (p[6] as usize).min(6);
+        self.step = v(5) / 60. / LENGTHS[length] / self.rate;
+        (self.unit, self.paced) = (UNITS[length], p[13] > 0.5);
         self.wave = p[7] as u8;
         self.once = p[8] > 0.5;
         self.trigger = p[9] > 0.5;
@@ -350,7 +378,18 @@ impl Process for AutoPan {
         self.attack = pole(v(11) / 1000., self.rate);
         self.release = pole(v(12) / 1000., self.rate);
     }
+    fn pace(&mut self, place: Option<&Place>) {
+        if place.is_none() {
+            // The first sample is where it belongs at once.
+            self.place = -1.;
+        }
+        self.on = place.copied();
+    }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        let on = self.on.filter(|_| self.paced);
+        // One that waits for its start runs by itself, at the tempo there is.
+        let step = on.map_or(self.step, |on| on.pace(self.unit).1);
+        let on = on.filter(|_| !(self.once || self.trigger));
         for (i, f) in audio.iter_mut().enumerate() {
             let over = db(peak(key.map_or(*f, |k| k[i]))) - self.threshold;
             // Twenty decibels over the threshold cross the whole field.
@@ -366,8 +405,12 @@ impl Process for AutoPan {
             } else if self.held < 1e-3 && over <= 0. {
                 self.armed = true;
             }
-            if !self.done {
-                self.phase += self.step;
+            if let Some(on) = &on {
+                let at = on.cycles(self.unit, i);
+                self.random = chance(at.floor(), on.on.meter);
+                (self.phase, self.done) = (at - at.floor(), false);
+            } else if !self.done {
+                self.phase += step;
                 if self.phase >= 1. {
                     self.phase = self.phase.fract();
                     self.random = self.noise.next() * 0.5 + 0.5;
