@@ -1361,6 +1361,25 @@ fn step_of(heard: &[f32], channels: usize, channel: usize) -> f32 {
     steps.fold(0., f32::max)
 }
 #[test]
+fn dedicated_audition_keeps_preview_off_master() -> Result<()> {
+    for stereo in [true, false] {
+        let mut desk = Desk::new(4, 0, 64, &[])?;
+        let doc = sent(desk.dir.path(), &[])?;
+        let path = desk.dir.path().join("Steady.brotools");
+        let pick = |first| Some(audio_io::Pick { first, stereo });
+        assert!(desk.out.audition(doc.prepare(&path)?, pick(4)).is_err());
+        let preview = desk.out.audition(doc.prepare(&path)?, pick(2))?;
+        for frame in desk.steps(8).chunks_exact(4) {
+            assert_eq!(frame, [0., 0., 1., f32::from(stereo)]);
+        }
+        drop(preview);
+        for frame in desk.steps(8).chunks_exact(4) {
+            assert_eq!(&frame[..2], &[0., 0.]);
+        }
+    }
+    Ok(())
+}
+#[test]
 fn each_output_plays_on_its_own_channels() -> Result<()> {
     for block in [32, 480, 4096] {
         let mut desk = Desk::new(8, 0, block, &[])?;
