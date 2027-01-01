@@ -3792,6 +3792,7 @@ impl Studio {
                 if track.midi.is_some() {
                     let quiet = silent || self.solo.hides(i, track);
                     let strip = midi_track::Strip {
+                        zoom: self.zooming.notes,
                         doc,
                         score: &self.score,
                         bars: &bars,
