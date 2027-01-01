@@ -94,6 +94,7 @@ mod ptx;
 mod quantize_bar;
 mod rates;
 mod recovery;
+mod revisions;
 mod riding;
 mod roll;
 mod rolls;
@@ -326,6 +327,7 @@ struct Studio {
     locations: Option<locations::Editor>,
     memory: memory::Memory,
     project_notes: Option<String>,
+    revisions: Option<revisions::Window>,
     configurations: configurations::Configurations,
     routes: Option<routes::Editor>,
     recovery: recovery::Recovery,
@@ -1314,6 +1316,7 @@ impl Studio {
             self.videos.reset();
             self.memory.reset();
             self.project_notes = None;
+            self.revisions = None;
             self.configurations.reset();
         }
         self.videos.let_go();
@@ -5284,6 +5287,8 @@ impl eframe::App for Studio {
             self.clip_list_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
+        } else if self.revisions.is_some() {
+            self.revision_dialog(ctx);
         } else if self.project_notes.is_some() {
             self.project_notes_dialog(ctx);
         } else if self.memory.dialog.is_some() {
@@ -5487,6 +5492,7 @@ impl Studio {
             || self.workspace.asks()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
+            || self.revisions.is_some()
             || self.project_notes.is_some()
             || self.memory.dialog.is_some()
             || self.configurations.dialog.is_some()
