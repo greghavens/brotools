@@ -7,7 +7,7 @@ use super::{
     settings, spend,
 };
 use brotools_engine::{
-    GainPoint, MutePoint, Pan, PanPoint, Result, Send, Track,
+    Folder, GainPoint, MutePoint, Pan, PanPoint, Result, Send, Track,
     plugins::{Identity, Insert, spec},
 };
 use serde_json::json;
@@ -694,8 +694,15 @@ pub(super) fn build(
     // Buses need their names before anything can point at them.
     let mut sources = sources.iter();
     let mut rows = Vec::new();
+    let folder = |n: usize| mixer.folders.iter().any(|f| f.0 == n);
+    // The same in every file that has the folder, wherever it is.
+    let number = |n: usize| {
+        let id = u64::from_le_bytes(mixer.strips[n].id);
+        (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) as u32 + 1
+    };
     for (place, strip) in mixer.strips.iter().enumerate() {
         let source = match strip.kind {
+            Kind::Folder if folder(place) => None,
             Kind::Folder | Kind::Vca => continue,
             Kind::Audio | Kind::Instrument => {
                 Some(sources.next().ok_or("mixer lists an unknown track")?)
@@ -739,8 +746,21 @@ pub(super) fn build(
             Some(Source::Audio(lanes)) if lanes.len() == 1 => lanes[0].clone(),
             _ => Track::auxiliary(bus.clone().unwrap_or_default()),
         };
-        let inserts = desk.rack(strip, warnings)?;
-        let pans = desk.fill(&mut track, strip, clock, warnings, budget)?;
+        if folder(place) {
+            let (id, closed) = (number(place), false);
+            track.props.folder = Some(Folder { id, closed });
+        }
+        let around = mixer.folders.iter().find(|f| f.1.contains(&place));
+        let within = around.map(|f| number(f.0));
+        track.props.within = within;
+        // A basic folder has no levels that are known.
+        let basic = strip.kind == Kind::Folder;
+        track.routing.auxiliary &= !basic;
+        let inserts = match basic {
+            true => vec![],
+            false => desk.rack(strip, warnings)?,
+        };
+        let pans = !basic && desk.fill(&mut track, strip, clock, warnings, budget)?;
         track.props.comments.clone_from(&strip.look.comments);
         track.props.file_color = strip.look.color;
         let own = track.origin.get_or_insert(origin(Origin::Strip, place));
@@ -766,6 +786,7 @@ pub(super) fn build(
         if let (Some(bus), Some(Source::Audio(lanes))) = (bus, source) {
             out.extend(lanes.iter().cloned().map(|mut lane| {
                 lane.routing.output = Some(bus.clone());
+                lane.props.within = within;
                 lane
             }));
         }
