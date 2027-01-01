@@ -1447,6 +1447,9 @@ fn without_views(session: &mut Session) -> Vec<String> {
     if !std::mem::take(&mut session.grouping.project_notes).is_empty() {
         out.push("Project Notes".into());
     }
+    if !std::mem::take(&mut session.grouping.film).is_plain() {
+        out.push("Feet+Frames rate and offset".into());
+    }
     if !std::mem::take(&mut session.grouping.configurations).is_empty() {
         out.push("Window configurations".into());
     }
