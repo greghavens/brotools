@@ -9,6 +9,7 @@ pub(super) struct Window {
     files: Vec<Revision>,
     selected: Option<usize>,
     details: String,
+    version: String,
     name: String,
     label: String,
     message: String,
@@ -56,6 +57,7 @@ impl Studio {
             files: Vec::new(),
             selected: None,
             details: String::new(),
+            version: String::new(),
             name: String::new(),
             label: String::new(),
             message: String::new(),
@@ -91,6 +93,22 @@ impl Studio {
             ui.set_width((ctx.content_rect().width()-60.).clamp(250.,720.));
             ui.heading("Revision History");
             ui.label("Previous saves, newest first. Restoring makes a new session beside this one and shares its media.");
+            if w.loading.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut w.version).hint_text("New version name").char_limit(128));
+                    if ui.button("Keep last saved version").clicked() {
+                        match Session::name_saved_version(&w.source, &w.version) {
+                            Ok(revision) => {
+                                w.files.insert(0, revision);
+                                w.select(0);
+                                w.version.clear();
+                            }
+                            Err(e) => w.message = e.to_string(),
+                        }
+                    }
+                });
+                ui.weak("Includes saved changes only. Kept versions survive automatic backup cleanup.");
+            }
             if w.loading.is_some(){ui.spinner();}
             else if w.files.is_empty() {ui.label("No indexed backups for this session.");}
             else {
@@ -99,7 +117,7 @@ impl Studio {
                 ui.columns(2, |columns|{
                     egui::ScrollArea::vertical().id_salt("versions").max_height(high).show(&mut columns[0],|ui|{
                         for (i,file) in w.files.iter().enumerate(){
-                            let label=format!("{} · {}",w.files.len()-i,if file.label().is_empty(){file.file()}else{file.label()});
+                            let label=format!("{} · {}{}",w.files.len()-i,if file.is_named_version(){"Kept · "}else{""},if file.label().is_empty(){file.file()}else{file.label()});
                             if ui.selectable_label(w.selected==Some(i),label).clicked(){select=Some(i);}
                         }
                     });
@@ -146,6 +164,34 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn named_version_outlives_rotating_backups() -> Result<()> {
+        let room = super::super::tools::tests::Window::new()?;
+        let path = room.studio.path.clone();
+        let mut doc = Session::load(&path)?;
+        let original = std::fs::read(&path)?;
+        let kept = Session::name_saved_version(&path, " My take ")?;
+        assert!(kept.is_named_version());
+        assert_eq!(kept.label(), "My take");
+        assert!(Session::name_saved_version(&path, "my take").is_err());
+        assert!(Session::name_saved_version(&path, "  ").is_err());
+        assert_eq!(std::fs::read(&path)?, original);
+        let mut pool = MediaPool::default();
+        pool.backups = 1;
+        for name in ["one", "two", "three"] {
+            let before = doc.clone();
+            doc.grouping.project_notes = name.into();
+            doc.save_revision(&path, &before, &mut pool)?;
+        }
+        let versions = Session::revisions(&path)?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[1].label(), "My take");
+        assert_eq!(
+            std::fs::read(versions[1].restore_copy("From version")?)?,
+            original
+        );
+        Ok(())
+    }
     #[test]
     fn revision_list_keeps_notes_order_and_restores_only_to_a_new_name() -> Result<()> {
         let mut room = super::super::tools::tests::Window::new()?;
