@@ -13,6 +13,9 @@ fn movie(count: u32) -> Vec<u8> {
     timed_movie(count, &[count, 1])
 }
 fn timed_movie(count: u32, times: &[u32]) -> Vec<u8> {
+    composed_movie(count, times, &[])
+}
+fn composed_movie(count: u32, times: &[u32], offsets: &[u32]) -> Vec<u8> {
     let pictures = (0..count).flat_map(|n| [n as u8, 10, 20].repeat(8));
     let sound = (0..count * 1_920).flat_map(|n| (n as i16).to_le_bytes());
     let data = pictures.chain(sound).collect::<Vec<_>>();
@@ -37,7 +40,14 @@ fn timed_movie(count: u32, times: &[u32]) -> Vec<u8> {
         atom(b"stsz", &numbers(&[0, 24, count])),
         atom(b"stco", &numbers(&[0, 1, first])),
     ];
-    let video = track(b"vide", 25, about, tables.concat());
+    let mut video_tables = tables.concat();
+    if !offsets.is_empty() {
+        video_tables.extend(atom(
+            b"ctts",
+            &numbers(&[&[0, offsets.len() as u32 / 2][..], offsets].concat()),
+        ));
+    }
+    let video = track(b"vide", 25, about, video_tables);
     let mut about = [&b"sowt"[..], &[0; 28]].concat();
     (about[21], about[23]) = (1, 16);
     about[28..30].copy_from_slice(&48_000u16.to_be_bytes());
@@ -128,7 +138,20 @@ fn variable_frames_keep_their_presentation_times() -> Result<()> {
         std::fs::write(&file, timed_movie(4, times))?;
         assert!(movie::open(&file).is_err());
     }
-    std::fs::write(&file, timed_movie(4, &[1, 1, 1, 3, 1, 2, 1, 1]))?;
+    let composed = |offsets: &[u32]| -> Result<_> {
+        std::fs::write(&file, composed_movie(4, &[1, 1, 1, 3, 1, 2, 1, 1], offsets))?;
+        movie::open(&file)
+    };
+    assert!(composed(&[2, 2, 1, 2]).is_err());
+    assert!(composed(&[1, 2, 3, 0]).is_err());
+    assert_eq!(
+        composed(&[2, 2, 2, 3])?.timing.unwrap().boundaries,
+        [0, 1, 5, 7, 8]
+    );
+    std::fs::write(
+        &file,
+        composed_movie(4, &[1, 1, 1, 3, 1, 2, 1, 1], &[2, 2, 2, 2]),
+    )?;
     let own = movie::open(&file)?;
     let mut reader = Reader::new(own.clone(), Arc::default())?;
     let mut w = Window::new()?;
