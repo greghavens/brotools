@@ -167,13 +167,16 @@ impl Mux {
                     b.words(&[0x0020ffff]);
                 });
             } else {
+                // in24 carries the actual depth. Version 1 keeps the legacy
+                // 16-bit and two-byte fields. Each packet carries one three-byte
+                // sample per channel, six bytes per stereo frame.
                 b.atom(b"in24", |b| {
                     b.words(&[
                         0,
                         1,
                         65536,
                         0,
-                        (2 << 16) | 24,
+                        (2 << 16) | 16,
                         0,
                         self.rate << 16,
                         1,
