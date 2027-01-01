@@ -682,9 +682,9 @@ fn play(
         let follows = |(turn, number)| turn == block.turn && block.number == number;
         let next = (block.turn, block.number.wrapping_add(1));
         if last.replace(next).is_some_and(|l| !follows(l)) {
-            unit.reset();
-            // Most let go of all by that, and the others are told.
+            // Most let go of all by the other, and not every one does.
             desk.voices.hush(0, &mut *unit);
+            unit.reset();
         }
         desk.driven.ride(&mut *unit, &block.rides, &mut desk.hands);
         unit.place(&block.places);
