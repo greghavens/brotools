@@ -704,6 +704,8 @@ pub(super) mod tests {
                     studio.dialog_window(ctx);
                 } else if studio.freezer.busy() {
                     studio.freezer_window(ctx);
+                } else if studio.search.is_some() {
+                    studio.show_search(ctx);
                 } else if studio.board.dialog.is_some() {
                     studio.track_dialog(ctx);
                 } else if studio.editing.dialog.is_some() {
