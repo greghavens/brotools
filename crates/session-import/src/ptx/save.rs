@@ -551,6 +551,94 @@ fn fit(
     best.files = files;
     Ok(best)
 }
+/// Only a known, unchanged insert may receive newly drawn points. A lane
+/// we could not read must survive, including when another control changes.
+fn write_controls(
+    body: &mut Node,
+    strip: &Strip,
+    a: &Track,
+    b: &Track,
+    clock: &Clock,
+) -> Result<()> {
+    use super::{mixer::BYPASS, settings};
+    if a.inserts == b.inserts
+        || a.inserts.len() != b.inserts.len()
+        || a.inserts.len() != strip.inserts.len()
+    {
+        return Ok(());
+    }
+    let rack = body.child(0x2627)?;
+    let slots = rack.nodes().filter(|n| n.kind == 0x2616);
+    for ((node, slot), (old, new)) in slots
+        .zip(&strip.inserts)
+        .zip(a.inserts.iter().zip(&b.inserts))
+    {
+        if !slot.active || old.moves == new.moves {
+            continue;
+        }
+        let mut same = new.clone();
+        same.moves.clone_from(&old.moves);
+        if &same != old {
+            continue;
+        }
+        let mut controls: Vec<_> = node
+            .nodes()
+            .filter(|n| n.kind == 0x2614)
+            .flat_map(|n| n.nodes().filter(|c| c.kind == 0x260f))
+            .collect();
+        for (name, points) in &new.moves {
+            let previous = old.moves.get(name);
+            if previous == Some(points) || points.len() < 2 {
+                continue;
+            }
+            let switch = name == brotools_engine::plugins::BYPASS;
+            let scale = settings::scale(old, |s| s.to == name);
+            let id = if switch {
+                BYPASS
+            } else if let Some(s) = &scale {
+                s.id
+            } else {
+                continue;
+            };
+            let Some(lane) = slot.controls.get(id) else {
+                continue;
+            };
+            if lane.odd
+                || !lane.present
+                || !switch && !lane.long
+                || previous.is_none() && lane.moves()
+            {
+                continue;
+            }
+            let Some(index) = lane.control else { continue };
+            let encode = |p: &brotools_engine::GainPoint| {
+                let at = lanes::place(lane, clock, p.frame)?;
+                if super::desk::frame(at, clock).ok()? != p.frame {
+                    return None;
+                }
+                let value = if switch && p.step && matches!(p.gain, 0.0 | 1.0) {
+                    p.gain as i32
+                } else if !switch && !p.step {
+                    scale.as_ref()?.position(p.gain)?
+                } else {
+                    return None;
+                };
+                Some((at, value))
+            };
+            let Some(draw) = points.iter().map(encode).collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            if !draw.windows(2).any(|w| w[0].1 != w[1].1) {
+                continue;
+            }
+            let control = controls
+                .get_mut(index)
+                .ok_or("plug-in control record missing")?;
+            lanes::write(control.child(0x260b)?, &draw)?;
+        }
+    }
+    Ok(())
+}
 fn faders(
     tree: &mut Document,
     mixer: &Mixer,
@@ -580,20 +668,21 @@ fn faders(
                 clock,
             );
             refused.extend(not.into_iter().map(|what| Lost::of(b, what)));
-            edits.insert(home.strip, (edit, &strip.name));
+            edits.insert(home.strip, (edit, &strip.name, a, b));
         }
     }
     if edits.is_empty() {
         return Ok((refused, reached));
     }
     for (n, row) in tree.table(0x2624)?.nodes().enumerate() {
-        let Some((edit, name)) = edits.get(&n) else {
+        let Some((edit, name, a, b)) = edits.get(&n) else {
             continue;
         };
         let body = match row.kind {
             0x2621 => row,
             _ => row.child(0x261b)?,
         };
+        write_controls(body, &mixer.strips[n], a, b, clock)?;
         let feed = body.child(0x260d)?;
         edit.write(feed).map_err(|e| format!("{name}: {e}"))?;
     }
