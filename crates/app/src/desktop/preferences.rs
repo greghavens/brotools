@@ -8,6 +8,16 @@ use std::path::Path;
 use usual::Usual;
 use zoom_toggle::{Choices, SIZE};
 
+/// Incoming curve, batch scope and optional independent outgoing curve.
+/// Preserve the original two-element preset when the curves are linked.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct FadePreset(
+    pub brotools_engine::FadeShape,
+    pub bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub  Option<brotools_engine::FadeShape>,
+);
+
 const MAX_PRESET: u64 = 256 * 1024;
 
 pub(super) fn save_preset(path: &Path, preset: &impl serde::Serialize) -> Result<()> {
@@ -218,7 +228,7 @@ pub(super) struct Preferences {
     pub filter: input_filter::Filter,
     pub rename: names::Slots,
     pub bounce: [Option<freeze::Preset>; 5],
-    pub crossfades: [Option<(brotools_engine::FadeShape, bool)>; 5],
+    pub crossfades: [Option<FadePreset>; 5],
     pub dynamic: bool,
     pub tool_lock: bool,
     pub compact_transport: bool,
