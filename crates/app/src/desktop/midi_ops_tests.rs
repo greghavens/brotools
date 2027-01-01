@@ -1265,3 +1265,22 @@ fn a_mark_on_another_page_does_not_stop_the_quantize_key() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn each_grid_value_has_its_own_symbol() {
+    let mut to = Settings::default();
+    for (part, name) in [
+        (1, "note-whole"),
+        (2, "note-half"),
+        (4, "note-quarter"),
+        (8, "note-eighth"),
+        (16, "note-sixteenth"),
+        (32, "note-thirtysecond"),
+        (64, "note-sixtyfourth"),
+    ] {
+        for shape in [Shape::Straight, Shape::Dotted] {
+            to.note = Some((part, shape));
+            assert_eq!(to.grid_art(), Some(name));
+        }
+        assert!(icons::MARKS.iter().any(|(key, _)| *key == name), "{name}");
+    }
+}
