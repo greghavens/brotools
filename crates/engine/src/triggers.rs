@@ -26,7 +26,81 @@ pub struct Line {
 pub struct Triggers {
     all: Vec<Trigger>,
 }
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SavedBeat {
+    at: u64,
+    strength_bits: u32,
+    pin_bits: Option<u64>,
+    pass: usize,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BeatCollection {
+    pub range: std::ops::Range<u64>,
+    pub sample_rate: u32,
+    beats: Vec<SavedBeat>,
+}
+impl BeatCollection {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.sample_rate == 0
+            || self.beats.is_empty()
+            || !self.beats.windows(2).all(|w| w[0].at < w[1].at)
+            || self.beats.iter().any(|b| {
+                !self.range.contains(&b.at)
+                    || !f32::from_bits(b.strength_bits).is_finite()
+                    || b.pin_bits.is_some_and(|bits| {
+                        !f64::from_bits(bits).is_finite() || f64::from_bits(bits) < 0.
+                    })
+            })
+        {
+            return Err("invalid Beat Detective collection".into());
+        }
+        Ok(())
+    }
+    pub fn restore(&self) -> Result<(Triggers, std::collections::BTreeMap<u64, usize>)> {
+        self.validate()?;
+        let all = self
+            .beats
+            .iter()
+            .map(|b| Trigger {
+                at: b.at,
+                strength: f32::from_bits(b.strength_bits),
+                kept: true,
+                set: b.pin_bits.map(f64::from_bits),
+            })
+            .collect();
+        Ok((
+            Triggers { all },
+            self.beats.iter().map(|b| (b.at, b.pass)).collect(),
+        ))
+    }
+}
 impl Triggers {
+    pub fn snapshot(
+        &self,
+        range: std::ops::Range<u64>,
+        sample_rate: u32,
+        passes: &std::collections::BTreeMap<u64, usize>,
+    ) -> Result<BeatCollection> {
+        let mut beats = Vec::new();
+        for t in &self.all {
+            beats.push(SavedBeat {
+                at: t.at,
+                strength_bits: t.strength.to_bits(),
+                pin_bits: t.set.map(f64::to_bits),
+                pass: *passes.get(&t.at).ok_or("missing beat color")?,
+            });
+        }
+        let saved = BeatCollection {
+            range,
+            sample_rate,
+            beats,
+        };
+        saved.validate()?;
+        Ok(saved)
+    }
+
     pub fn new(found: &[Transient]) -> Self {
         let own = |t: &Transient| Trigger {
             at: t.at,
