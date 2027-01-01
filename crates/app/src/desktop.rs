@@ -8,6 +8,7 @@ mod auto_window;
 mod automation;
 mod beats;
 mod board;
+mod carry;
 mod choices;
 mod click;
 mod clip_list;
@@ -671,6 +672,8 @@ enum Action {
     Paste,
     Duplicate,
     Move(usize, usize, u64),
+    /// Clips go to other tracks, or several go along theirs.
+    Carry(brotools_engine::Clips, Box<brotools_engine::Carry>),
     /// Drag an end or a fade of a clip to a new place.
     Edge(usize, usize, tools::Zone, u64),
     Seek(u64),
@@ -1899,6 +1902,7 @@ impl Studio {
             Action::Move(track, clip, to) => {
                 self.command(edits::Command::Move(track, clip, to))?;
             }
+            Action::Carry(clips, how) => self.carry_clips(&clips, &how)?,
             Action::Select(how) => self.reselect(how)?,
             Action::Extend => self.duplicate_and_extend()?,
             Action::Pick(by, to) => self.pick_notes(&by, to)?,
@@ -2909,6 +2913,26 @@ impl Studio {
             self.offer_files(files, spot);
         }
     }
+    /// Asks for the exact place of a clip.
+    fn spot_clip(&mut self, (i, j): (usize, usize)) {
+        let doc = self.doc.as_ref();
+        let Some(clip) = doc.and_then(|d| d.tracks.get(i)?.clips.get(j)) else {
+            return;
+        };
+        let (fade_in, fade_out) = clip.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
+        // As a click on the clip does, which can have set a roll instead.
+        self.editors.edit.let_go();
+        self.span = None;
+        self.paste_target = Some(i);
+        self.board.pick(i);
+        self.selection = Some((i, j));
+        self.inspector = Some(ClipEdit {
+            original_bounds: (clip.offset, clip.frames),
+            clip: clip.clone(),
+            fade_in,
+            fade_out,
+        });
+    }
     fn timeline(&mut self, ui: &mut egui::Ui) {
         self.universe(ui);
         let picks = self.chosen();
@@ -2918,6 +2942,10 @@ impl Studio {
             Some(_) if !self.ranged() => self.area().map(|a| a.clips).unwrap_or_default(),
             one => one.into_iter().collect(),
         };
+        // What a drag of one of the selected clips takes along.
+        let lane = self.span.as_ref().and_then(tools::Span::lane);
+        let several = self.area().ok().filter(|_| self.ranged() && lane.is_none());
+        let several = several.map(|a| a.clips).filter(|own| own.len() > 1);
         self.follow_zoom();
         let stretches = self.stretches();
         let rolled = self.rolled();
@@ -3480,7 +3508,7 @@ impl Studio {
             }
         }
         let mut zoom_to = None;
-        let mut spot = None;
+        let (mut spot, mut spotted, mut refused) = (None, false, None);
         let mut notes_did = Vec::new();
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let marked = match self.span.as_ref().filter(|s| !s.range().is_empty()) {
@@ -3774,8 +3802,14 @@ impl Studio {
                         self.paste_target = Some(i);
                         self.board.pick(i);
                         self.editors.edit.let_go();
-                        self.selection = hit.map(|h| (i, h.0));
-                        self.span = None;
+                        // One of several that are selected takes the others along.
+                        let many = several.as_ref().filter(|_| zone == tools::Zone::Grab);
+                        let many = many.filter(|own| hit.is_some_and(|h| own.contains(&(i, h.0))));
+                        self.editing.dragged = carry::Dragged::new(many.cloned());
+                        if many.is_none() {
+                            self.selection = hit.map(|h| (i, h.0));
+                            self.span = None;
+                        }
                     }
                     self.drag = match (zone, hit) {
                         (tools::Zone::Zoom | tools::Zone::Nothing, _) => None,
@@ -3783,11 +3817,17 @@ impl Studio {
                             scrub_from = Some((i, from));
                             None
                         }
+                        // The other buttons move nothing.
+                        (tools::Zone::Grab, Some(_))
+                            if !touch.drag_started_by(egui::PointerButton::Primary) =>
+                        {
+                            None
+                        }
                         (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
                             track: i,
                             clip: j,
                             from: track.clips[j].start,
-                            hold: from.x,
+                            hold: drawing.start + f64::from(from.x - left) / scale,
                         }),
                         (tools::Zone::Select, _) | (_, None) => {
                             self.selection = None;
@@ -4034,33 +4074,6 @@ impl Studio {
                 }
                 let at = pointer.map_or(left, |p| p.x);
                 match self.drag {
-                    Some(tools::Drag::Move {
-                        track: t,
-                        clip,
-                        from,
-                        hold,
-                    }) if t == i => {
-                        let moved = (f64::from(at - hold) / scale).round() as i64;
-                        // The sync point meets the grid in place of the start.
-                        let clip_ = track.clips.get(clip);
-                        let lead = clip_.map_or(0, clip_view::lead);
-                        let to = from.saturating_add_signed(lead.saturating_add(moved));
-                        let to = snap(to).saturating_add_signed(-lead);
-                        p.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
-                        // All that is selected with it goes along.
-                        let own = edits::picked(doc, (i, clip)).unwrap_or_default();
-                        let by = i128::from(to) - i128::from(from);
-                        let moved = |(t, c): (usize, usize)| {
-                            Some((t, shifted(&doc.tracks[t].clips[c], by)?))
-                        };
-                        // What cannot be dropped has no outline.
-                        let moved = own.into_iter().map(moved).collect::<Option<Vec<_>>>();
-                        ghosts.extend(moved.unwrap_or_default());
-                        if touch.drag_stopped() {
-                            self.drag = None;
-                            action = Some(Action::Move(i, clip, to));
-                        }
-                    }
                     Some(tools::Drag::Edge {
                         track: t,
                         clip: j,
@@ -4116,6 +4129,102 @@ impl Studio {
             }
             // The tracks in view, without their names.
             let p = ui.painter_at(ui.clip_rect().with_min_x(left));
+            if let Some(tools::Drag::Move {
+                track,
+                clip,
+                from,
+                hold,
+            }) = self.drag
+                && let Some(held) = doc.tracks.get(track).and_then(|t| t.clips.get(clip))
+            {
+                let released = ui.input(zooming::released);
+                // Only its own button ends it, and not where the window lost it.
+                let lost = ui.input(|i| {
+                    let left = egui::Event::WindowFocused(false);
+                    released.is_none() && !i.pointer.primary_down() || i.events.contains(&left)
+                });
+                let at = released.map(|r| r.0).or(pointer);
+                if lost {
+                    self.drag = None;
+                    self.editing.dragged = Default::default();
+                } else if let Some(at) = at {
+                    let keys = zooming::clicked_with(ui.ctx());
+                    let moved = start + f64::from(at.x - left) / scale - hold;
+                    let moved = moved.round() as i64;
+                    // The sync point meets the grid in place of the start.
+                    let lead = clip_view::lead(held);
+                    let to = from.saturating_add_signed(lead.saturating_add(moved));
+                    let to = snap_with(to, keys).saturating_add_signed(-lead);
+                    // With Start it keeps its time.
+                    let still = start::is_held(keys);
+                    let to = if still { from } else { to };
+                    let onto = carry::row_at(&drops, at.y).unwrap_or(track);
+                    let goal = carry::Goal {
+                        one: (track, clip),
+                        onto,
+                        by: to as i64 - from as i64,
+                        copy: keys.alt,
+                        still,
+                        shuffle: self.mode == tools::Mode::Shuffle,
+                        follow: !self.editing.apart,
+                    };
+                    let dragged = &mut self.editing.dragged;
+                    let plan = dragged.plan(doc, &self.path, goal);
+                    match &plan {
+                        Ok(made) => {
+                            let first = made.iter().map(|m| m.1.start).min();
+                            for (_, row) in
+                                rows.iter().filter(|row| made.iter().any(|m| m.0 == row.0))
+                            {
+                                let at = x(first.unwrap_or(to));
+                                p.vline(at, row.y_range(), Stroke::new(2_f32, C::WHITE));
+                            }
+                            ghosts.extend(made.iter().cloned());
+                            if (goal.onto, goal.copy) != (track, false) {
+                                ui.ctx().set_cursor_icon(match goal.copy {
+                                    true => egui::CursorIcon::Copy,
+                                    false => egui::CursorIcon::Grabbing,
+                                });
+                            }
+                        }
+                        // The status line says why once it is let go.
+                        Err(_) => {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                            if let Some((_, row)) = rows.iter().find(|row| row.0 == onto) {
+                                let end = to.saturating_add(held.frames);
+                                let on = Rect::from_x_y_ranges(x(to)..=x(end), row.y_range());
+                                let edge = Stroke::new(2_f32, C::from_rgb(220, 70, 60));
+                                p.rect_stroke(on, 0., edge, egui::StrokeKind::Inside);
+                            }
+                        }
+                    }
+                    if released.is_some() {
+                        self.drag = None;
+                        match dragged.drop(doc, &self.path, goal, to) {
+                            Ok(done) => action = Some(done),
+                            Err(e) => refused = Some(e),
+                        }
+                        spotted = self.mode == tools::Mode::Spot;
+                    } else {
+                        // At an edge the view goes along.
+                        let view = ui.clip_rect();
+                        let pull =
+                            |at: f32, from: f32, to: f32| (at - to).max(0.) + (at - from).min(0.);
+                        let down = pull(at.y, view.top() + 12., view.bottom() - 12.);
+                        if down != 0. {
+                            ui.scroll_with_delta(vec2(0., -down.clamp(-16., 16.)));
+                        }
+                        let side = pull(at.x, left, r.right());
+                        if side != 0. && hidden > 0. {
+                            let by = f64::from(side.clamp(-24., 24.)) / scale / hidden;
+                            self.scroll = (self.scroll + by).clamp(0., 1.);
+                        }
+                        if down != 0. || side != 0. {
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            }
             for (t, clip) in &ghosts {
                 if let Some((_, row)) = rows.iter().find(|row| row.0 == *t) {
                     let whole = Rect::from_x_y_ranges(
@@ -4256,25 +4365,8 @@ impl Studio {
             self.magnify(center, factor);
             self.keep_view(was);
         }
-        if let Some((i, j)) = spot
-            && let Some(clip) = self
-                .doc
-                .as_ref()
-                .and_then(|d| d.tracks.get(i)?.clips.get(j))
-        {
-            let (fade_in, fade_out) = clip.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
-            // As a click on the clip does, which can have set a roll instead.
-            self.editors.edit.let_go();
-            self.span = None;
-            self.paste_target = Some(i);
-            self.board.pick(i);
-            self.selection = Some((i, j));
-            self.inspector = Some(ClipEdit {
-                original_bounds: (clip.offset, clip.frames),
-                clip: clip.clone(),
-                fade_in,
-                fade_out,
-            });
+        if let Some(one) = spot {
+            self.spot_clip(one);
         }
         if let Some((i, ask)) = asked {
             self.answer_mouse(i, ask);
@@ -4317,8 +4409,15 @@ impl Studio {
         if let Some(range) = time_to {
             self.set_time(range, true);
         }
+        if let Some(e) = refused {
+            self.status = format!("Error · {e}");
+        }
         if let Some(a) = action {
+            let edits = self.edits;
             self.action(a);
+            if let Some(one) = self.selection.filter(|_| spotted && self.edits != edits) {
+                self.spot_clip(one);
+            }
         }
         self.follow_selection();
         self.note_choice();
