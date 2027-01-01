@@ -32,7 +32,7 @@ crate-type=["cdylib"]
 [dependencies]
 brotools-hosting={path="../hosting"}
 clack-host="0.2"
-clack-extensions={version="0.2",features=["clack-host","audio-ports","gui","latency","log","note-ports","params","posix-fd","state","tail","thread-check","timer"]}
+clack-extensions={version="0.2",features=["clack-host","audio-ports","gui","latency","log","note-ports","params","posix-fd","preset-discovery","state","tail","thread-check","timer"]}
 # VST3, see src/com.rs. The wrapper of CLAP brings it as well.
 libloading="0.8"
 # The way between the audio and the work of an LV2 plug-in.
