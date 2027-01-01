@@ -8,6 +8,7 @@ pub(in crate::desktop) struct Memory {
     pub enabled: bool,
     pub suspended: bool,
     pub(super) preview: Values,
+    pub(super) since: u64,
     captured: Values,
     prime: Values,
 }
@@ -21,6 +22,9 @@ pub(in crate::desktop) enum Recall {
 impl Memory {
     pub fn previewed(&self) -> bool {
         !self.preview.is_empty()
+    }
+    pub fn auditioning(&self) -> bool {
+        self.active() && self.previewed()
     }
     pub fn captured(&self) -> bool {
         !self.captured.is_empty()
@@ -129,11 +133,24 @@ impl Riding {
     }
 }
 impl Studio {
+    pub(in crate::desktop) fn release_preview(&mut self, track: usize) {
+        let m = &mut self.riding.memory;
+        let before = m.preview.len();
+        m.preview.retain(|&(i, _), _| i != track);
+        if m.preview.len() != before {
+            self.ready_writes();
+            self.mix();
+            self.update_inserts();
+        }
+    }
     pub(super) fn isolate(&mut self, values: Values) {
         if values.is_empty() {
             return;
         }
         self.hold_back(|_, _, i, w| values.contains_key(&(i, w)));
+        if !self.riding.memory.previewed() {
+            self.riding.memory.since = self.riding.place.map_or(self.cursor, |p| p.0);
+        }
         for (&key, &value) in &values {
             self.riding.memory.prime.remove(&key);
             self.riding.memory.preview.insert(key, value);
