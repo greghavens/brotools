@@ -81,6 +81,13 @@
   <li><p><strong>Grid</strong> (<kbd>F4</kbd>) snaps to the value in the menu beside it, from quarters to thirty-seconds, eighth-note triplets or a number of samples. Hold <kbd>Shift</kbd> to move freely.</p></li>
 </ul>
 <p>Musical positions follow the tempo map. Sessions without one use 120 BPM. Markers stay where they are.</p>
+<h3 id="track-timebase">Tracks by samples or by ticks</h3>
+<p>What happens to a track when the tempo changes depends on its timebase. Click the small clock or metronome in the track, choose <strong>Track Timebase</strong> in the menu of its name, or set it in <strong>Track → New…</strong>. The other tracks of its edit group go along. At first instrument tracks go by ticks and all others by samples.</p>
+<ul>
+  <li><strong>Samples.</strong> Clips, notes and automation stay at their time and get other bars and beats.</li>
+  <li><strong>Ticks.</strong> They keep their bars and beats. Notes get longer or shorter. A clip of audio keeps its length and goes by its start, or by its sync point. If clips then overlap, the later one is heard. A crossfade stays as long as it was, or goes if the clips come apart.</li>
+</ul>
+<p>Go back to the tempo from before, without an edit on the track in between, and everything is exactly where it was. Time that you insert or cut with the tempo and the meters takes along the tracks by ticks. Tracks with <a href="#elastic-audio">Elastic Audio</a> go by samples only.</p>
 <p>With <strong>Options &rsaquo; Automation Follows Edit</strong> on, volume, pan and send automation goes along when you cut, copy, paste, move, repeat or delete clips and notes. Turn it off to leave automation in place. The button below the tools is blue when it is on and orange when it is off. Trimming and separating never move automation. Automation of a send stays out of a paste when the other track does not have that send, and the status line says so.</p>
 <h2 id="nudge">Nudge</h2>
 <p>Nudging moves clips by an exact amount, also while the session plays. Choose the amount from the <strong>Nudge</strong> menu below the grid: bars and notes, milliseconds, frames of timecode or samples. It uses the main time scale, or one of its own when <strong>Follow Main Time Scale</strong> is off.</p>
