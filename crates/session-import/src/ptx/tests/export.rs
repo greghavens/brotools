@@ -1,5 +1,6 @@
 //! A Bro Tools session as a new Pro Tools session.
 use super::super::export::{BLANK, SKELETONS, blanks, export};
+use super::super::lanes;
 use super::add::{grouped_as, sending};
 use super::newcomers::one_sided;
 use super::order::layout_with;
@@ -294,4 +295,136 @@ fn crossfaded_guitars_go_along_in_an_export() {
             );
         }
     }
+}
+
+/// Whether the tempos and markers of a real session come out as they are in it, byte
+/// for byte, if they are of the kinds that an export has.
+pub fn is_laid_out_as_real(raw: &[u8]) {
+    use super::super::{container::Container, fresh, tree};
+    let c = Container::parse(raw).unwrap();
+    let doc = Document::decode(raw).unwrap();
+    let own = doc.tempos.iter().map(|t| (t.at as u64, t.bpm));
+    let own = own.collect::<Vec<_>>();
+    if own[0].0 == 0 {
+        let table = c.read(c.top(0x2028).unwrap().unwrap()).rest();
+        assert!(table == fresh::tempo_table(&own).unwrap());
+    }
+    let strips = doc.mixer.as_ref().unwrap().as_ref().unwrap().strips.len();
+    let plain = |n: &tree::Node| n.clone().flat().unwrap().clone();
+    let mut tree = tree::Document::read(raw).unwrap();
+    let mut same = 0;
+    // Others have colors, or are at samples.
+    let known = |b: &[u8]| b[2..4] == [1, 9] && b.ends_with(&[0xff; 8]);
+    for row in tree.table(0x2030).unwrap().nodes() {
+        let real = plain(row);
+        if !known(&real) {
+            continue;
+        }
+        let (name, rest) = real[10..].split_at(doc.markers.iter().fold(0, |n, m| {
+            let own = m.number == u32::from(u16::from_le_bytes([real[0], real[1]]));
+            if own { m.name.len() } else { n }
+        }));
+        let name = std::str::from_utf8(name).unwrap();
+        let at = u64::from_le_bytes(rest[..8].try_into().unwrap());
+        let id = real[real.len() - 24..real.len() - 8].try_into().unwrap();
+        let number = u16::from_le_bytes([real[0], real[1]]);
+        assert!(plain(&fresh::marker(number, name, at, strips, id)) == real);
+        same += 1;
+    }
+    println!(
+        "{} tempos and {same} markers are laid out as here",
+        own.len()
+    );
+}
+
+#[test]
+fn tempos_markers_and_moves_go_along_in_an_export() {
+    use brotools_engine::{GainPoint, Location, MutePoint, PanPoint, Song, midi::Event};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("Own");
+    fs::create_dir_all(&home).unwrap();
+    wav(&home.join("Voice.wav"), 1, 400_000);
+    let project = home.join("Own.brotools");
+    let mut now = Session::stems(&project, &[home.join("Voice.wav")]).unwrap();
+    let mut other = now.tracks[0].clone();
+    other.name = "Other".into();
+    now.tracks.push(other);
+    let sign = |tick, meta, data: &[u8]| Event {
+        tick,
+        status: 0xff,
+        meta: Some(meta),
+        data: data.into(),
+        was: None,
+    };
+    now.song = Some(std::sync::Arc::new(Song {
+        start: 0,
+        ppq: 480,
+        events: vec![
+            sign(0, 0x51, &[0x09, 0x27, 0xc0]),
+            sign(3_840, 0x51, &[0x06, 0xf0, 0x3d]),
+            sign(3_840, 0x58, &[3, 2, 24, 8]),
+        ],
+        spread: vec![],
+        was: vec![],
+    }));
+    let place = |number, name: &str, start| Location {
+        number,
+        name: name.into(),
+        start,
+        end: None,
+        comments: String::new(),
+    };
+    now.locations = vec![place(7, "Refrain é", 234_567), place(2, "Verse", 1)];
+    now.locations.push(Location {
+        end: Some(900),
+        ..place(3, "Loop", 100)
+    });
+    now.locations[1].comments = "softly".into();
+    let gain = |(frame, gain, step)| GainPoint { frame, gain, step };
+    let track = &mut now.tracks[0];
+    track.gain = 0.7;
+    let moves = [(0, 1., false), (48_000, 0.25, true), (96_000, 1., false)];
+    track.gain_points = moves.map(gain).to_vec().into();
+    let mute = |(frame, mute)| MutePoint { frame, mute };
+    let moves = [(0, false), (50_000, true), (60_000, false)];
+    track.mute_points = moves.map(mute).to_vec().into();
+    track.pan = Some(Pan {
+        left: 0.,
+        right: None,
+        center: -3.,
+    });
+    let pan = |(frame, left)| PanPoint {
+        frame,
+        left,
+        right: None,
+        step: false,
+    };
+    track.pan_points = [(0, -1.), (100_000, 0.5)].map(pan).to_vec().into();
+    now.bind_media(&project).unwrap();
+
+    let to = dir.path().join("Song");
+    let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
+    let missing = [
+        "Meters",
+        "Comments of marker Verse",
+        "Memory location Loop, as it has a selection",
+    ];
+    let missing = missing.map(str::to_owned).to_vec();
+    assert_eq!(made.missing, [("Session".to_owned(), missing)]);
+    let path = made.finish().unwrap();
+    let raw = fs::read(&path).unwrap();
+    check::indexed(&raw).unwrap();
+    is_laid_out_as_real(&raw);
+    let tempos = Document::decode(&raw).unwrap().tempos;
+    let tempos = tempos.iter().map(|t| (t.at, (60e6 / t.bpm).round()));
+    let want = [(0, 600_000.), (7_680_000, 454_717.)];
+    assert_eq!(tempos.collect::<Vec<_>>(), want);
+    let there = open(&path, &Choices::default()).unwrap().session;
+    let want = [place(2, "Verse", 1), place(7, "Refrain é", 234_567)];
+    assert_eq!(there.locations, want);
+    let (own, track) = (&now.tracks[0], &there.tracks[0]);
+    assert!(lanes::alike(own, track) && lanes::alike_pans(own, track));
+    assert!(!track.gain_points.is_empty() && !track.pan_points.is_empty());
+    assert!(there.tracks[1].gain_points.is_empty());
+    assert_eq!(lanes::switches(own), lanes::switches(track));
 }
