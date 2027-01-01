@@ -429,6 +429,11 @@ impl Studio {
     }
     /// A click on a track's name.
     pub(super) fn click_name(&mut self, i: usize, held: Modifiers) {
+        if start::is_held(held) {
+            // Only shows it, with Shift.
+            self.reveal = held.shift.then_some(i).or(self.reveal);
+            return;
+        }
         self.picked();
         let Some(doc) = &self.doc else { return };
         let mut chosen = self.chosen();
@@ -1175,7 +1180,7 @@ impl Studio {
                     return false;
                 };
                 keys.iter()
-                    .any(|k| k.1 == *key && modifiers.matches_exact(k.0))
+                    .any(|k| k.1 == *key && start::exact(*modifiers, k.0))
             })?;
             match i.events.remove(at) {
                 egui::Event::Key {
@@ -1185,7 +1190,7 @@ impl Studio {
                     ..
                 } => keys
                     .iter()
-                    .find(|k| k.1 == key && modifiers.matches_exact(k.0))
+                    .find(|k| k.1 == key && start::exact(modifiers, k.0))
                     .map(|k| (k.2, repeat)),
                 _ => None,
             }
