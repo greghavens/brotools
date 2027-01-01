@@ -395,7 +395,8 @@ impl Session {
             .collect::<Vec<_>>();
         let mut objects = Vec::new();
         for (t, track) in self.tracks.iter().enumerate() {
-            let how = track.props.surround.as_deref().filter(|s| s.object);
+            let how = track.props.surround.as_deref();
+            let how = how.filter(|s| s.object && track.has_place());
             let plays = track.routing.output.as_ref() == Some(&own.name) && self.is_active(t);
             let Some(how) = how.filter(|_| plays) else {
                 continue;
