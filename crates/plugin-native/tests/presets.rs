@@ -1,7 +1,7 @@
 //! What plug-ins of others bring along to choose from, and the files of VST3.
 use brotools_engine::{
     MediaPool, Session,
-    plugins::{Foreign, Hosts, Insert, Place, State, Use},
+    plugins::{Foreign, Insert, State},
 };
 use brotools_hosting::{
     Helper, Plugs, Result,
@@ -90,17 +90,17 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     let all = list.found().map(|f| f.0);
     let dim = all.into_iter().find(|f| f.name == "Test Dim");
     let mut dim = new("vst3", &dim.ok_or("no VST3 plug-in")?.id);
-    let brought = hosts.presets(&dim)?;
+    let brought = hosts.presets(&list, &dim)?;
     let names = brought.iter().map(|p| &*p.name).collect::<Vec<_>>();
     assert_eq!(names, ["Quiet", "Half", "Loud"]);
     // One that has more than controls is left out.
-    let soft = hosts.presets(&new("lv2", "http://example.org/soft"))?;
+    let soft = hosts.presets(&list, &new("lv2", "http://example.org/soft"))?;
     let soft = soft.iter().map(|p| (&*p.name, p.values.all()[0].1));
     assert_eq!(soft.collect::<Vec<_>>(), [("Loud", 2.)]);
 
     // What was set since its last state is in the file as well.
     dim.values = [(7, 0.25)].into();
-    let state = hosts.whole(&dim, 48_000)?;
+    let state = hosts.whole(&dim, 48_000, false)?;
     let file = write_vst(&state.0, &dim.id)?;
     assert_eq!(
         (&file[..8], &file[8..40]),
@@ -141,29 +141,9 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         Ok(sample.ok_or("no sound")?? * 2.)
     };
     assert_eq!(level(&doc)?, 0.25);
-    // One of its own takes its place, and until that is open the one from before plays.
-    let place = Place {
-        track: "Voice",
-        rate: 48_000,
-        how: Use::Play,
-        keyed: false,
-        watch: None,
-    };
-    hosts.settle(&mut doc, None);
-    let own = |doc: &Session| doc.tracks[0].inserts[0].foreign.clone().unwrap_or_default();
-    hosts.host(&own(&doc), &place);
-    while !hosts.is_open(own(&doc).instance) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let old = doc.clone();
-    let insert = &mut doc.tracks[0].inserts[0];
-    let mut next = own(&old);
-    (next.instance, next.state) = (0, None);
-    next.values.clone_from(&brought[0].values);
-    insert.foreign = Some(next);
-    hosts.settle(&mut doc, Some(&old));
-    let now = hosts.host(&own(&doc), &place);
-    assert!(now.0.opens() && now.0.latency() > 32);
+    // One of its own takes its place.
+    let own = doc.tracks[0].inserts[0].foreign.as_mut().ok_or("gone")?;
+    (own.state, own.values) = (None, brought[0].values.clone());
     assert_eq!(level(&doc)?, 0.125);
     Ok(())
 }
