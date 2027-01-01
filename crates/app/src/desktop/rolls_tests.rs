@@ -109,6 +109,29 @@ fn a_key_switches_both_and_another_sets_them_from_the_cursor() -> Result<()> {
 #[test]
 fn flags_are_dragged_in_the_ruler_alone_or_together() -> Result<()> {
     let mut w = Window::new()?;
+    let mut song = Window::new()?;
+    song.studio.rework("", |doc, _, _| {
+        doc.minimum_frames = Some(192000);
+        Ok(())
+    })?;
+    let before = song.studio.doc.clone().unwrap();
+    let from = pos2(song.at(0., 0, 0.).x + 3., tracks::RULER * 2. + 5.);
+    let to = pos2(song.at(0.56, 0, 0.).x, from.y);
+    let keys = start::START | Modifiers::SHIFT;
+    song.run(vec![Event::PointerMoved(from)], keys);
+    song.run(vec![button(from, true, keys)], keys);
+    song.run(vec![Event::PointerMoved(to)], keys);
+    song.run(vec![button(to, false, keys)], keys);
+    let moved = song.studio.doc.as_ref().unwrap();
+    assert_eq!(
+        moved.song.as_ref().map(|s| s.start),
+        Some(96000),
+        "{}",
+        song.studio.status
+    );
+    assert_eq!(moved.tracks, before.tracks);
+    song.studio.run(Action::Undo(false))?;
+    assert_eq!(song.studio.doc, Some(before));
     select(&mut w, 19_200..28_800);
     w.studio.rolls.amounts = [4800, 9600];
     let ruler = |w: &Window, second: f32| pos2(w.at(second, 0, 0.).x, 5.);
