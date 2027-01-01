@@ -1,4 +1,4 @@
-//! A session opened from a Pro Tools file is saved back into that file.
+//! A session opened from a PTX file is saved back into that file.
 use super::*;
 use brotools_session_import::{Choices, Copies, Original, Rewritten, Second, Stale, Strips};
 
@@ -49,7 +49,7 @@ impl Unwritten {
         let mut all = self.wrong();
         all.extend(self.rows());
         let all = all.join("; ");
-        format!("saving to the Pro Tools file needs an answer in the window: {all}")
+        format!("saving to the PTX file needs an answer in the window: {all}")
     }
     /// The volumes that stay as they are and the edits that get lost, one per line.
     fn rows(&self) -> Vec<String> {
@@ -69,7 +69,7 @@ pub(super) struct Recovered {
     pub note: String,
 }
 
-/// Leads an autosave back to the Pro Tools file it belongs to.
+/// Leads an autosave back to the PTX file it belongs to.
 pub(super) fn recovered(snapshot: &Path, session: Session) -> Recovered {
     let found = Original::of_snapshot(snapshot).and_then(|original| {
         original
@@ -97,7 +97,7 @@ pub(super) fn recovered(snapshot: &Path, session: Session) -> Recovered {
         }
         Ok(None) => "Autosave opened · Save As to keep recovered edits".into(),
         Err(e) => {
-            format!("Autosave opened without its Pro Tools file ({e}) · Save As to keep edits")
+            format!("Autosave opened without its PTX file ({e}) · Save As to keep edits")
         }
     };
     Recovered {
@@ -254,12 +254,12 @@ fn seconds_text(file: &str) -> [String; 2] {
              changed, but another program can have meant both."
         ),
         "Repair sets the second value to the first, which is also where the automation of the \
-         control starts in the file. It is not known which one Pro Tools reads. Without it both \
+         control starts in the file. It is not known which one the original application reads. Without it both \
          stay as they are. Nothing is saved yet."
             .into(),
     ]
 }
-fn is_pro_tools(path: &Path) -> bool {
+fn is_ptx(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("ptx") || e.eq_ignore_ascii_case("ptxt"))
 }
@@ -267,32 +267,32 @@ fn is_pro_tools(path: &Path) -> bool {
 impl Studio {
     /// Save keeps the file. Save As asks for another one, or for a project of
     /// our own if the user picks that.
-    pub(super) fn save_pro_tools(&mut self, copy: bool) -> Result<()> {
+    pub(super) fn save_ptx(&mut self, copy: bool) -> Result<()> {
         let Some(original) = &self.original else {
             return Ok(());
         };
         if !copy && original.replaceable() {
-            return self.write_pro_tools(None);
+            return self.write_ptx(None);
         }
         let open = original.path();
         let mut dialog = FileDialog::new()
-            .add_filter("Pro Tools session", &["ptx"])
+            .add_filter("PTX session", &["ptx"])
             .add_filter("Bro Tools session", &["brotools"])
             .set_file_name(name(open));
         if let Some(folder) = open.parent().filter(|p| !p.as_os_str().is_empty()) {
             dialog = dialog.set_directory(folder);
         }
         match dialog.save_file() {
-            Some(path) => self.save_pro_tools_as(path),
+            Some(path) => self.save_ptx_as(path),
             None => Ok(()),
         }
     }
-    fn save_pro_tools_as(&mut self, mut path: PathBuf) -> Result<()> {
+    fn save_ptx_as(&mut self, mut path: PathBuf) -> Result<()> {
         if path.extension().is_none() {
             path.set_extension("ptx");
         }
-        if is_pro_tools(&path) {
-            return self.write_pro_tools(Some(path));
+        if is_ptx(&path) {
+            return self.write_ptx(Some(path));
         }
         // The user asked for a project of our own, which stands alone.
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -306,8 +306,8 @@ impl Studio {
         Ok(())
     }
     /// Writes the edits, or asks first if some of them cannot be written.
-    fn write_pro_tools(&mut self, to: Option<PathBuf>) -> Result<()> {
-        let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
+    fn write_ptx(&mut self, to: Option<PathBuf>) -> Result<()> {
+        let original = self.original.as_ref().ok_or("no PTX file is open")?;
         // Choosing the open file again is a plain save.
         let same = |p: &PathBuf| {
             let there = p.canonicalize().ok();
@@ -325,7 +325,7 @@ impl Studio {
         seconds: Option<Shown>,
     ) -> Result<()> {
         let doc = self.doc.clone().ok_or("open a session")?;
-        let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
+        let original = self.original.as_ref().ok_or("no PTX file is open")?;
         let mut out = match numbers {
             Numbers::Repair => original.rewrite_repaired(&doc)?,
             Numbers::Ask | Numbers::Keep => original.rewrite(&doc)?,
@@ -354,7 +354,7 @@ impl Studio {
         let numbers = self.asks_numbers(&asked);
         let seconds = !asked.out.seconds.open.is_empty();
         if asked.lines.is_empty() && asked.wrong().is_empty() && !numbers && !seconds {
-            return self.finish_pro_tools(asked);
+            return self.finish_ptx(asked);
         }
         if self.scripts.quiet {
             return Err(asked.says().into());
@@ -464,7 +464,7 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
-    fn finish_pro_tools(&mut self, asked: Unwritten) -> Result<()> {
+    fn finish_ptx(&mut self, asked: Unwritten) -> Result<()> {
         let Unwritten {
             doc,
             out,
@@ -472,7 +472,7 @@ impl Studio {
             numbers,
             ..
         } = asked;
-        let original = self.original.as_mut().ok_or("no Pro Tools file is open")?;
+        let original = self.original.as_mut().ok_or("no PTX file is open")?;
         let lost = out.edits;
         let places = out.numbers.clone();
         let mut said = match lost {
@@ -556,8 +556,8 @@ impl Studio {
     }
     /// Opens the file again, dropping every edit since the last save. False if
     /// another program wrote it since, which makes all of its tracks new.
-    pub(super) fn reopen_pro_tools(&mut self) -> Result<bool> {
-        let original = self.original.as_ref().ok_or("no Pro Tools file is open")?;
+    pub(super) fn reopen_ptx(&mut self) -> Result<bool> {
+        let original = self.original.as_ref().ok_or("no PTX file is open")?;
         let choices = Choices {
             audio: original.audio().map(Path::to_owned),
             main_only: false,
@@ -661,7 +661,7 @@ impl Studio {
             }
             if let Some(mut path) = dialog.save_file() {
                 path.set_extension("brotools");
-                if let Err(e) = self.save_pro_tools_as(path) {
+                if let Err(e) = self.save_ptx_as(path) {
                     self.status = format!("Error · {e}");
                 }
             }
@@ -685,7 +685,7 @@ impl Studio {
             // What was decided about track numbers and old values stays decided.
             return self.write_strips(asked.to.map(|t| t.path), asked.numbers, asked.seconds);
         }
-        self.finish_pro_tools(asked)
+        self.finish_ptx(asked)
     }
 }
 
@@ -836,7 +836,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_pro_tools_session_is_saved_into_its_own_file() -> Result<()> {
+    fn a_ptx_session_is_saved_into_its_own_file() -> Result<()> {
         let Song {
             dir,
             path,
@@ -1177,7 +1177,7 @@ pub(super) mod tests {
         // Another folder has the recordings of both, and they are named again.
         let away = dir.path().join("Away");
         std::fs::create_dir(&away)?;
-        studio.write_pro_tools(Some(away.join("Copy.ptx")))?;
+        studio.write_ptx(Some(away.join("Copy.ptx")))?;
         assert!(studio.unwritten.is_some());
         studio.save_without()?;
         assert_eq!(lists(&studio).len(), 2);
@@ -1192,7 +1192,7 @@ pub(super) mod tests {
         assert_eq!(at(&studio), 2000);
         // A Bro Tools session holds all of them.
         let own = away.join("Own.brotools");
-        studio.save_pro_tools_as(own.clone())?;
+        studio.save_ptx_as(own.clone())?;
         assert_eq!(Session::load(&own)?.playlists(0).len(), 2);
         Ok(())
     }
@@ -1264,7 +1264,7 @@ pub(super) mod tests {
     /// What a save says that cannot move tracks.
     const STAY: [&str; 2] = [
         "Track order",
-        "Tracks cannot be moved or removed yet in a Pro Tools file",
+        "Tracks cannot be moved or removed yet in a PTX file",
     ];
     fn asked(studio: &Studio) -> bool {
         let asked = studio.unwritten.as_ref();
@@ -1342,7 +1342,7 @@ pub(super) mod tests {
         assert!(studio.status.contains("strips were not repaired"));
         assert_eq!(found(&song.path)?, ("New".into(), OLD_ORDER));
         let copy = song.path.with_file_name("Copy.ptx");
-        studio.save_pro_tools_as(copy.clone())?;
+        studio.save_ptx_as(copy.clone())?;
         assert!(studio.unwritten.is_none());
         assert_eq!(found(&copy)?.1, OLD_ORDER);
         // Tracks cannot move.
@@ -1374,7 +1374,7 @@ pub(super) mod tests {
         }
         // The answer goes for the file that was chosen.
         let copy = song.path.with_file_name("Copy.ptx");
-        studio.save_pro_tools_as(copy.clone())?;
+        studio.save_ptx_as(copy.clone())?;
         assert!(asked(studio) && !copy.exists());
         studio.answer_numbers(Some(true))?;
         assert_eq!(found(&copy)?, ("New".into(), Strips::Fine));
@@ -1416,7 +1416,7 @@ pub(super) mod tests {
                 let mut song = numbered(OLD)?;
                 let studio = &mut song.studio;
                 let copy = song.path.with_file_name("Copy.ptx");
-                studio.save_pro_tools_as(copy.clone())?;
+                studio.save_ptx_as(copy.clone())?;
                 assert!(asked(studio));
                 // Something gets that name while the question is open.
                 match link {
@@ -1442,7 +1442,7 @@ pub(super) mod tests {
         studio.doc.as_mut().unwrap().tracks.rotate_left(1);
         let copy = song.path.with_file_name("Copy.ptx");
         for to in [None, Some(copy.clone())] {
-            studio.write_pro_tools(to)?;
+            studio.write_ptx(to)?;
             studio.answer_numbers(Some(false))?;
             assert!(!asked(studio));
             assert_eq!(studio.unwritten.take().unwrap().lines, STAY);
@@ -1656,7 +1656,7 @@ pub(super) mod tests {
         studio.run(Action::Undo(false))?;
         let away = song.dir.path().join("Away");
         std::fs::create_dir(&away)?;
-        studio.save_pro_tools_as(away.join("Song.ptx"))?;
+        studio.save_ptx_as(away.join("Song.ptx"))?;
         // Extra.wav is not part of the document and was not copied.
         assert!(!away.join("Audio Files/Extra.wav").exists());
         assert!(studio.status.contains("Undo history reset"));
@@ -1694,14 +1694,14 @@ pub(super) mod tests {
         let away = dir.path().join("Away");
         std::fs::create_dir(&away)?;
         for next in [path.with_file_name("Mix 2.ptx"), away.join("Song.ptx")] {
-            studio.save_pro_tools_as(next.clone())?;
+            studio.save_ptx_as(next.clone())?;
             assert_eq!(stored(&next)?, 2000);
         }
         Ok(())
     }
 
     #[test]
-    fn save_as_stays_a_pro_tools_file_unless_another_kind_is_chosen() -> Result<()> {
+    fn save_as_stays_a_ptx_file_unless_another_kind_is_chosen() -> Result<()> {
         let Song {
             dir,
             path,
@@ -1709,7 +1709,7 @@ pub(super) mod tests {
             mut studio,
         } = song()?;
         studio.run(Action::Move(0, 0, 3000))?;
-        studio.save_pro_tools_as(path.with_file_name("Mix 2"))?;
+        studio.save_ptx_as(path.with_file_name("Mix 2"))?;
         let next = path.with_file_name("Mix 2.ptx");
         assert_eq!(stored(&next)?, 3000);
         assert!(std::fs::read(&path)? == raw && !studio.dirty());
@@ -1717,11 +1717,11 @@ pub(super) mod tests {
         studio.run(Action::Undo(false))?;
         assert_eq!(at(&studio), 2000);
         studio.run(Action::Undo(true))?;
-        assert!(studio.save_pro_tools_as(path.clone()).is_err());
+        assert!(studio.save_ptx_as(path.clone()).is_err());
 
         let away = dir.path().join("Away");
         std::fs::create_dir(&away)?;
-        studio.save_pro_tools_as(away.join("Song.ptx"))?;
+        studio.save_ptx_as(away.join("Song.ptx"))?;
         assert!(away.join("Audio Files/Tone.wav").is_file());
         // The recordings lie the same way there, so undo still works.
         studio.run(Action::Undo(false))?;
@@ -1733,7 +1733,7 @@ pub(super) mod tests {
 
         // Asked for, the session becomes one of ours and stays that way.
         let own = away.join("Song.brotools");
-        studio.save_pro_tools_as(own.clone())?;
+        studio.save_ptx_as(own.clone())?;
         assert!(studio.original.is_none() && !studio.dirty());
         let before = std::fs::read(away.join("Song.ptx"))?;
         studio.run(Action::Move(0, 0, 5000))?;
@@ -1811,7 +1811,7 @@ pub(super) mod tests {
         late.run(Action::Open(autosave.clone()))?;
         assert!(late.status.contains("asks for a new file"));
         assert!(late.original.as_ref().is_some_and(|o| !o.replaceable()));
-        late.save_pro_tools_as(path.with_file_name("Late.ptx"))?;
+        late.save_ptx_as(path.with_file_name("Late.ptx"))?;
         assert_eq!(stored(&path.with_file_name("Late.ptx"))?, 4000);
         late.run(Action::Save(false))?;
 
