@@ -140,6 +140,8 @@ fn listed_time_stamps_follow_source_trims_and_spot_without_changing_media() -> R
     let saved: Session = serde_json::from_slice(&serde_json::to_vec(doc(&w))?)?;
     assert_eq!(saved.loose[0].user_stamp(rate), Some(at));
     let mut trimmed = saved.loose[0].clone();
+    trimmed.start += 1500;
+    assert_eq!(trimmed.user_stamp(rate), Some(at));
     trimmed.offset += 1;
     assert_eq!(trimmed.user_stamp(rate), Some(at + 1));
     let mut wrap = saved.clone();
