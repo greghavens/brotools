@@ -4,7 +4,7 @@ use super::{
     Frame, Result,
     helper::News,
     table::{Stamp, Table},
-    wire::{BLOCK, HandMove, Kind, Knob, Pane, Places, STATE, Saved, Show},
+    wire::{Ask, BLOCK, HandMove, Kind, Knob, Pane, Places, STATE, Saved, Show},
 };
 use std::{
     collections::VecDeque,
@@ -12,6 +12,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+/// Opens and closes the window of a plug-in.
+pub type Door = Box<dyn FnMut(Ask) + Send>;
 
 /// A plug-in inside the helper.
 pub trait Unit: Send {
@@ -50,7 +52,16 @@ pub trait Unit: Send {
     fn show(&mut self, _: &Show) -> bool {
         false
     }
-    fn hide(&mut self) {}
+    /// `news` tells once it is closed, with this number.
+    fn hide(&mut self, _number: u64) {}
+    /// Why it cannot go on, whether it plays or not. It is asked again and again.
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+    /// Takes `Ask::Show` and `Ask::Hide` instead, on another thread than all else.
+    fn door(&mut self) -> Option<Door> {
+        None
+    }
     /// Begins to say what it wants to be given back. `saved` has it later.
     fn save(&mut self) {}
     fn saved(&mut self) -> Option<Saved> {
@@ -207,17 +218,22 @@ impl Unit for Test {
         Ok(())
     }
     /// In its window a hand turns the control up bit by bit, and lets go of it.
-    fn show(&mut self, _: &Show) -> bool {
+    fn show(&mut self, show: &Show) -> bool {
         let has = self.at == At::Window;
         if has {
-            self.news.push(News::Window(Pane::Open));
+            self.news.push(News::Window(show.number, Pane::Open));
             self.hand = Some(self.count);
         }
         has
     }
-    fn hide(&mut self) {
-        self.hand = None;
-        self.news.push(News::Window(Pane::Closed));
+    /// It is moved once more a moment before, and no hand ever lets go of it.
+    fn hide(&mut self, number: u64) {
+        if self.hand.take().is_some() {
+            self.level = 0.9;
+            self.news.push(News::Hand(HandMove::On(LEVEL)));
+            self.news.push(News::Hand(HandMove::To(LEVEL, 0.9)));
+        }
+        self.news.push(News::Window(number, Pane::Closed));
     }
     fn reset(&mut self) {
         self.late.iter_mut().for_each(|f| *f = [0.; 2]);
