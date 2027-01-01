@@ -46,7 +46,7 @@ fn handshake_answers_the_challenge_then_draws() {
     assert_eq!(s.output(0), [0xf0, 0, 0, 0x66, 0x14, 0, 0xf7]);
     // Nothing is drawn before the unit is ready.
     s.show(&tracks(8), ms(10));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     // An original Logic Control: its model number is used from here on.
     let query = b"\xf0\0\0\x66\x10\x01ABCDEFG\x01\x02\x03\x04\xf7";
     s.receive(0, query, ms(20));
@@ -139,7 +139,7 @@ fn damaged_input_does_nothing() {
     ] {
         s.receive(0, bytes, ms(1));
         assert_eq!(s.events(), [], "{bytes:x?}");
-        assert_eq!(s.output(0), [], "{bytes:x?}");
+        assert!(s.output(0).is_empty(), "{bytes:x?}");
     }
     // And the next good message is still understood.
     s.receive(0, &[0x90, 0x18, 0x7f], ms(2));
@@ -173,7 +173,7 @@ fn a_held_fader_is_never_moved_and_settles_once_when_released() {
     s.show(&state, ms(6001));
     assert_eq!(s.output(0), [0xe0, 0x7f, 0x7f]);
     s.show(&state, ms(6002));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
 }
 
 #[test]
@@ -270,7 +270,7 @@ fn lights_rings_meters_and_digits_send_only_changes() {
     let mut state = tracks(8);
     let mut s = ready("units=1", &state);
     s.show(&state, ms(1));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     state.tracks[2].mute = true;
     state.lights.insert(Button::Play);
     s.show(&state, ms(2));
@@ -293,7 +293,7 @@ fn lights_rings_meters_and_digits_send_only_changes() {
     s.show(&state, ms(5));
     assert_eq!(s.output(0), [0xd0, 0x77]);
     s.show(&state, ms(200));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     s.show(&state, ms(255));
     assert_eq!(s.output(0), [0xd0, 0x77]);
     state.tracks[7].peak = [f32::NAN; 2];
@@ -301,7 +301,7 @@ fn lights_rings_meters_and_digits_send_only_changes() {
     s.show(&state, ms(256));
     assert_eq!(s.output(0), [0xd0, 0x70, 0xd0, 0x7e]);
     s.show(&state, ms(9000));
-    assert_eq!(s.output(0), [], "silence is not repeated");
+    assert!(s.output(0).is_empty(), "silence is not repeated");
     let code = |frames| Counter::Timecode {
         hours: 1,
         minutes: 0,
@@ -325,7 +325,7 @@ fn text_waits_for_meters_in_the_display() {
     let state = tracks(1);
     let mut s = ready("units=1\nlcd_meters=true", &state);
     s.show(&state, ms(599));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     s.show(&state, ms(600));
     assert!(has(&s.output(0), b"\x12\x00Tr 0   \xf7"));
 }
@@ -386,7 +386,7 @@ fn losing_a_unit_lets_go_and_its_return_restores_everything() {
     };
     assert_eq!(s.events(), [let_go, rewind, gone]);
     s.show(&state, ms(2));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     s.connect(0, ms(3));
     // The half message from before does not join up with this one.
     s.receive(0, &[0x7f], ms(4));
@@ -446,7 +446,7 @@ fn a_cut_message_never_drives_a_fader_that_may_be_held() {
     assert_eq!(s.events(), [touch(false)]);
     state.tracks[0].fader = 1.;
     s.show(&state, ms(4));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     // It was not: the hand moves on, and then lets go.
     s.receive(0, &[0xe0, 0, 0], ms(5));
     let position = 0.;
