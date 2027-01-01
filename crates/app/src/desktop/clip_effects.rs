@@ -433,5 +433,30 @@ fn clip_effects_commands_and_storage() -> Result<()> {
     prefs.load(&mut Default::default(), &mut false, &mut Default::default());
     assert_eq!(prefs.effects[0], Some(fx));
     assert!(prefs.effects[1].is_none());
+
+    // Two identical recordings play together. Reducing just one from unity
+    // to a quarter leaves about five eighths of the combined level.
+    let mut room = hear::tests::Room::new()?;
+    room.play()?;
+    let level = |block: Vec<f32>| block.iter().map(|x| x.abs()).sum::<f32>();
+    let before = level(room.step(20));
+    let at = room.studio.cursor;
+    room.studio.pick_clip(0, 0);
+    room.studio.ask_effects();
+    room.studio
+        .effects
+        .draft
+        .controls
+        .insert("trim".into(), -12.);
+    room.studio.effects.pending = true;
+    let _ = w.ctx.run(Default::default(), |ctx| {
+        room.studio.effects_panel(ctx, true)
+    });
+    let after = level(room.step(20));
+    assert!(room.studio.playback.is_some() && room.studio.cursor > at);
+    assert!(
+        (0.4..0.85).contains(&(after / before)),
+        "{after} vs {before}"
+    );
     Ok(())
 }
