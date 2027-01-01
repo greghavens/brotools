@@ -337,6 +337,13 @@ impl Track {
     }
 }
 impl Clip {
+    /// Read the current MIDI window even when an edit has not yet updated its ticks.
+    pub fn note_window(&self, score: &Score) -> Result<Box<NoteClip>> {
+        let mut clip = self.clone();
+        clip.settle_ticks(score)?;
+        clip.props.notes.ok_or_else(|| "missing note data".into())
+    }
+
     pub fn holds_notes(&self) -> bool {
         self.props.notes.is_some()
     }
