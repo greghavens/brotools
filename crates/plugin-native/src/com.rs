@@ -13,7 +13,7 @@ use std::{
     path::Path,
     ptr::{NonNull, null, null_mut},
     sync::{
-        Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{
             AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{self, Relaxed},
@@ -689,46 +689,65 @@ impl Ptr<Look> {
         call!(self, check, &mut area);
         area.size()
     }
-    pub fn resize(&self, size: (u32, u32)) {
-        call!(self, resize, &mut Area::of(size));
+    /// Returns whether it takes that.
+    pub fn resize(&self, size: (u32, u32)) -> bool {
+        call!(self, resize, &mut Area::of(size)) == OK
     }
+}
+/// One that is called for a file. Whoever has found it lets go of the lock before the plug-in
+/// is called in any way, also for its count.
+struct Watched<T: Table> {
+    number: u64,
+    own: Arc<Ptr<T>>,
 }
 /// The timers and files of the window of a plug-in, which it wants to be called for.
 #[derive(Default)]
 pub struct Loop {
-    files: Mutex<Vec<(Ptr<FileHandler>, i32)>>,
-    timers: Mutex<Vec<(Ptr<TimerHandler>, Duration, Instant)>>,
+    last: AtomicU64,
+    files: Mutex<Vec<(Watched<FileHandler>, i32)>>,
+    timers: Mutex<Vec<(Watched<TimerHandler>, Duration, Instant)>>,
 }
 /// More make no sense.
 const CHORES: usize = 256;
 // Only Linux has windows that ask for it.
 #[cfg_attr(not(unix), allow(dead_code))]
 impl Loop {
-    pub fn files(&self) -> Vec<i32> {
-        lock(&self.files).iter().map(|f| f.1).collect()
+    /// Each with its number.
+    pub fn files(&self) -> Vec<(u64, i32)> {
+        let all = lock(&self.files);
+        all.iter().map(|f| (f.0.number, f.1)).collect()
     }
-    /// Calls it for these files, and for the timers that are due. It can take any back
-    /// meanwhile, so nothing is locked then.
-    pub fn turn(&self, ready: &[i32]) {
-        let files = lock(&self.files)
-            .iter()
-            .filter(|f| ready.contains(&f.1))
-            .filter_map(|f| Some((f.0.query::<FileHandler>()?, f.1)))
-            .collect::<Vec<_>>();
-        for (own, file) in files {
-            call!(own, ready, file);
+    /// Calls it for these files, and for the timers that are due. Any call can take another
+    /// one back, so each is looked up once more right before it.
+    pub fn turn(&self, ready: &[u64]) {
+        for number in ready {
+            let own = {
+                let all = lock(&self.files);
+                let own = all.iter().find(|f| f.0.number == *number);
+                own.map(|f| (f.0.own.clone(), f.1))
+            };
+            if let Some((own, file)) = own {
+                call!(own, ready, file);
+            }
         }
         let now = Instant::now();
-        let due = lock(&self.timers)
-            .iter_mut()
-            .filter(|t| t.2 <= now)
-            .filter_map(|t| {
-                t.2 = now + t.1;
-                t.0.query::<TimerHandler>()
-            })
-            .collect::<Vec<_>>();
-        for own in due {
-            call!(own, due);
+        let due = {
+            let all = lock(&self.timers);
+            let due = all.iter().filter(|t| t.2 <= now);
+            due.map(|t| t.0.number).collect::<Vec<_>>()
+        };
+        for number in due {
+            let own = {
+                let mut all = lock(&self.timers);
+                let own = all.iter_mut().find(|t| t.0.number == number);
+                own.map(|t| {
+                    t.2 = now + t.1;
+                    t.0.own.clone()
+                })
+            };
+            if let Some(own) = own {
+                call!(own, due);
+            }
         }
     }
     pub fn clear(&self) {
@@ -736,17 +755,31 @@ impl Loop {
         let timers = std::mem::take(&mut *lock(&self.timers));
         drop((files, timers));
     }
+    fn watched<T: Table>(&self, own: Ptr<T>) -> Watched<T> {
+        Watched {
+            number: self.last.fetch_add(1, Relaxed) + 1,
+            own: Arc::new(own),
+        }
+    }
+}
+/// Puts it there if there is room. If not it goes once the lock has.
+fn join<T>(to: &Mutex<Vec<T>>, one: T) -> i32 {
+    let mut all = lock(to);
+    if all.len() < CHORES {
+        all.push(one);
+        return OK;
+    }
+    drop(all);
+    drop(one);
+    WRONG
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn add_file(this: This, to: This, file: i32) -> i32 {
-    let mut all = lock(unsafe { &own::<Loop>(this).files });
+    let own = unsafe { own::<Loop>(this) };
     match unsafe { Ptr::shared(to) } {
-        Some(own) if all.len() < CHORES => {
-            all.push((own, file));
-            OK
-        }
-        _ => WRONG,
+        Some(to) => join(&own.files, (own.watched(to), file)),
+        None => WRONG,
     }
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
@@ -755,21 +788,22 @@ unsafe extern "system" fn remove_file(this: This, to: This) -> i32 {
     let own = unsafe { own::<Loop>(this) };
     let gone = {
         let mut all = lock(&own.files);
-        all.extract_if(.., |f| f.0.this() == to).collect::<Vec<_>>()
+        let gone = all.extract_if(.., |f| f.0.own.this() == to);
+        gone.collect::<Vec<_>>()
     };
     if gone.is_empty() { WRONG } else { OK }
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn add_timer(this: This, to: This, every: u64) -> i32 {
-    let mut all = lock(unsafe { &own::<Loop>(this).timers });
+    let own = unsafe { own::<Loop>(this) };
+    let every = Duration::from_millis(every.clamp(5, 3_600_000));
     match unsafe { Ptr::shared(to) } {
-        Some(own) if all.len() < CHORES => {
-            let every = Duration::from_millis(every.clamp(5, 3_600_000));
-            all.push((own, every, Instant::now() + every));
-            OK
-        }
-        _ => WRONG,
+        Some(to) => join(
+            &own.timers,
+            (own.watched(to), every, Instant::now() + every),
+        ),
+        None => WRONG,
     }
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
@@ -778,7 +812,8 @@ unsafe extern "system" fn remove_timer(this: This, to: This) -> i32 {
     let own = unsafe { own::<Loop>(this) };
     let gone = {
         let mut all = lock(&own.timers);
-        all.extract_if(.., |t| t.0.this() == to).collect::<Vec<_>>()
+        let gone = all.extract_if(.., |t| t.0.own.this() == to);
+        gone.collect::<Vec<_>>()
     };
     if gone.is_empty() { WRONG } else { OK }
 }
