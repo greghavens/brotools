@@ -134,6 +134,65 @@ impl Session {
 mod tests {
     use super::*;
 
+    #[test]
+    fn input_prefs_are_independent_and_leave_the_session_alone() -> Result<()> {
+        let mut doc: Session =
+            serde_json::from_str(r#"{"version":1,"sample_rate":48000,"tracks":[]}"#)?;
+        doc.tracks = vec![
+            Track::blank("Source"),
+            Track::blank("Target"),
+            Track::blank("Direct"),
+        ];
+        let mut gate = plugins::Insert::new("gate");
+        gate.key = Some("Source".into());
+        doc.tracks[0].inserts = vec![plugins::Insert::new("limiter")];
+        doc.tracks[1].inserts = vec![gate, plugins::Insert::new("limiter")];
+        let before = doc.clone();
+        let mut pool = MediaPool::default();
+        let timing = doc.timing(&pool)?;
+        let delay = timing.tracks[0].own;
+        assert!(delay > 0);
+        assert_eq!(timing.system, 2 * delay);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("monitor.brotools");
+        let heard = [0, 1, 2].into();
+        let (bare, _) = doc.stripped(&heard);
+        for keys in [true, false] {
+            for inputs in [true, false] {
+                pool.raw_keys = !keys;
+                pool.raw_inputs = !inputs;
+                let aligned = if keys { delay * 2 } else { delay };
+                assert_eq!(doc.timing(&pool)?.system, aligned);
+                let count = delay * 3 + 128;
+                let mut strips = bare.live_strips(&path, &mut pool, &heard, count)?;
+                strips.start(|_| true);
+                let mut out = vec![[0.; 2]; count];
+                let mut buses = out.clone();
+                strips.render(
+                    &mut out,
+                    &mut buses,
+                    None,
+                    |_| true,
+                    |i, from, part| {
+                        part.fill([0.; 2]);
+                        if i == 2 && from == 0 {
+                            part[0] = [0.5; 2];
+                        }
+                    },
+                );
+                let first = out.iter().position(|s| s[0].abs() > 0.01);
+                assert_eq!(
+                    first,
+                    Some(if inputs { aligned } else { 0 }),
+                    "keys={keys} inputs={inputs}"
+                );
+            }
+        }
+        assert_eq!(doc, before);
+        doc.compensate(false);
+        assert_eq!(doc.timing(&pool)?.system, 0);
+        Ok(())
+    }
     /// Two tracks click at once, one of them through a plug-in that takes its time.
     #[test]
     fn playback_bounce_and_freeze_agree_on_delays() -> Result<()> {
