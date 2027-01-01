@@ -247,8 +247,14 @@ pub(super) fn part(
         .filter(|e| e.status >> 4 == 11)
         .any(|e| !CONTROLS.contains(&e.data[0]));
     let other = |m: u8| matches!(m, 1 | 2 | 4..=7 | 0x54 | 0x59 | 0x7f);
-    let changed = midi.events.iter().any(|e| e.was.is_some());
+    let changed = midi.events.iter().any(|e| e.has_performance());
     let lost = [
+        (
+            t.midi
+                .as_ref()
+                .is_some_and(|m| m.events.iter().any(|e| e.muted())),
+            "muted MIDI notes, which are left out",
+        ),
         (true, "instrument. It is silent there until you insert one"),
         (
             unknown,
