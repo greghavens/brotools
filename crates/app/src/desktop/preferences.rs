@@ -105,6 +105,7 @@ pub(super) struct Preferences {
     pub stays: bool,
     pub jump: bool,
     pub filter: input_filter::Filter,
+    pub rename: names::Slots,
     pub dynamic: bool,
     /// Taking a track out of record enable while stopped ends its Input Only.
     pub disarms: bool,
@@ -158,6 +159,23 @@ impl Preferences {
         let marker = &saved["operation"][MARKER];
         self.stays = !marker.as_bool().unwrap_or(!self.stays);
         let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
+        for (i, slot) in self.rename.iter_mut().enumerate() {
+            let value = &saved["batch_rename"][&(i + 1).to_string()];
+            *slot = serde_json::from_value::<names::Rule>(value.clone())
+                .ok()
+                .filter(|(how, _)| {
+                    let n = &how.numbers;
+                    (1..=9).contains(&n.places)
+                        && n.start <= 99999
+                        && (1..=999).contains(&n.step)
+                        && how.extend.at <= 999
+                        && n.at <= 999
+                        && how.shorten.start <= 999
+                        && how.shorten.end <= 999
+                        && (1..=999).contains(&how.shorten.from)
+                        && (1..=999).contains(&how.shorten.to)
+                });
+        }
         self.filter =
             input_filter::Filter::read(&saved["midi"]["input_filter"]).unwrap_or_default();
         self.jump = own(JUMP, self.jump);
@@ -217,6 +235,14 @@ impl Studio {
         if let Err(e) = self.preferences.save(page, name, value) {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
         }
+    }
+    pub(super) fn keep_rename(&mut self, i: usize, rule: names::Rule) {
+        self.keep_preference(
+            "batch_rename",
+            &(i + 1).to_string(),
+            serde_json::json!(rule),
+        );
+        self.preferences.rename[i] = Some(rule);
     }
     pub(super) fn keep_filter(&mut self, filter: input_filter::Filter) {
         self.preferences.filter = filter;
