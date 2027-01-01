@@ -362,7 +362,7 @@ fn part_of(at: u64, span: &Range<u64>) -> f64 {
 }
 /// Another step of a major scale. What lies between two steps stays as far
 /// above the lower one.
-fn stepped(key: i32, tonic: i32, steps: i32) -> i32 {
+pub(super) fn stepped(key: i32, tonic: i32, steps: i32) -> i32 {
     const SCALE: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
     let (octave, within) = ((key - tonic).div_euclid(12), (key - tonic).rem_euclid(12));
     let step = SCALE.iter().rposition(|s| *s <= within).unwrap_or(0);

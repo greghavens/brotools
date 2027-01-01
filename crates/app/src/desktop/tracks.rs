@@ -699,8 +699,12 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                     format!("Velocity {:+}", controls.velocity),
                 ),
                 (
-                    controls.transpose != 0,
-                    format!("Pitch {:+}", controls.transpose),
+                    controls.transpose != 0 || controls.pitch != brotools_engine::MidiPitch::By,
+                    match controls.pitch {
+                        brotools_engine::MidiPitch::By => format!("Pitch {:+}", controls.transpose),
+                        brotools_engine::MidiPitch::To(note) => format!("To {note}"),
+                        brotools_engine::MidiPitch::InKey(steps) => format!("In key {steps:+}"),
+                    },
                 ),
             ];
             let key = ui
@@ -781,10 +785,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                         ui.add(
                             egui::Slider::new(&mut controls.velocity, -127..=127).text("Velocity"),
                         );
-                        ui.add(
-                            egui::Slider::new(&mut controls.transpose, -127..=127)
-                                .text("Transpose"),
-                        );
+                        midi_properties::pitch(ui, &mut controls);
                         if ui.button("Clear track settings").clicked() {
                             controls = Default::default();
                         }

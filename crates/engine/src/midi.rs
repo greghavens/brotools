@@ -146,6 +146,7 @@ pub struct Score {
     clock: Option<Clock>,
     pub notes: Vec<Vec<Note>>,
     pub cues: Vec<Cue>,
+    tonics: BTreeMap<u64, i32>,
     pub end: u64,
     pub unmatched: u64,
     pub silent: u64,
@@ -166,6 +167,12 @@ pub(super) struct Clock {
 #[derive(Clone, PartialEq)]
 pub struct BeatClock(Clock);
 impl Score {
+    pub fn tonic_at(&self, tick: u64) -> i32 {
+        self.tonics
+            .range(..=tick)
+            .next_back()
+            .map_or(0, |(_, key)| *key)
+    }
     pub fn beat_clock(&self, rate: u32) -> BeatClock {
         BeatClock(self.timing(rate))
     }
@@ -573,6 +580,12 @@ impl Score {
             score.end = score.end.max(end);
             for (i, event) in m.events.iter().enumerate() {
                 let frame = clock.frame(event.tick)?;
+                if super::phrases::is_key(event) {
+                    score.tonics.insert(
+                        event.tick,
+                        (i32::from(event.data[0] as i8) * 7).rem_euclid(12),
+                    );
+                }
                 let channel = usize::from(event.status & 15);
                 match event.status >> 4 {
                     9 if event.on() => {

@@ -292,6 +292,35 @@ fn duration_modes_follow_chords_and_limits() -> Result<()> {
     Ok(())
 }
 #[test]
+fn natural_minor_steps_from_a_follow_the_key_signature() -> Result<()> {
+    let mut minor = event(0, 0xff, &[0, 1]);
+    minor.meta = Some(0x59);
+    let mut doc = session(&[(0, 40, 69, 90), (60, 90, 71, 90)], &[minor]);
+    doc.tracks[0].props.midi_properties.pitch = brotools_engine::MidiPitch::InKey(1);
+    assert_eq!(
+        notes(doc.heard()?.as_ref()),
+        [(0, 40, 71, 90), (60, 90, 72, 90)]
+    );
+    Ok(())
+}
+#[test]
+fn pitch_modes_preserve_the_played_keys_until_write() -> Result<()> {
+    use brotools_engine::MidiPitch;
+    let mut change = event(100, 0xff, &[1, 0]);
+    change.meta = Some(0x59);
+    let mut doc = session(&[(0, 20, 64, 80), (120, 180, 64, 80)], &[change]);
+    doc.tracks[0].props.midi_properties.pitch = MidiPitch::InKey(1);
+    assert_eq!(
+        notes(doc.heard()?.as_ref()),
+        [(0, 20, 65, 80), (120, 180, 66, 80)]
+    );
+    assert_eq!(notes(&doc)[0].2, 64);
+    doc.tracks[0].props.midi_properties.pitch = MidiPitch::To(36);
+    doc.write_midi_properties(0)?;
+    assert_eq!(notes(&doc), [(0, 20, 36, 80), (120, 180, 36, 80)]);
+    Ok(())
+}
+#[test]
 fn milliseconds_follow_the_tempo_clock_and_preserve_controller_order() -> Result<()> {
     let mut doc = session(&[(432, 528, 60, 90)], &[event(444, 0xb0, &[1, 50])]);
     doc.set_tempo(480, Some(1_000_000))?;
