@@ -205,6 +205,48 @@ impl Session {
             .iter()
             .any(|t| !t.props.midi_properties.is_plain() || t.has_clip_properties())
     }
+    /// Bake only this window. Preserve the track settings for all other clips.
+    pub fn write_midi_clip_properties(&mut self, track: usize, index: usize) -> Result<Notes> {
+        self.staged(|doc| {
+            let t = doc.tracks.get(track).ok_or("unknown track")?;
+            t.thawed()?;
+            let clip = t.clips.get(index).ok_or("choose a MIDI clip")?;
+            let notes = clip.props.notes.as_ref().ok_or("choose a MIDI clip")?;
+            let parts = t
+                .audible_parts()
+                .into_iter()
+                .nth(index)
+                .ok_or("unknown clip")?;
+            if clip.muted || parts.len() != 1 || parts[0] != (clip.start..clip.end()) {
+                return Err("Unmute and reveal the entire MIDI clip before writing".into());
+            }
+            let controls = notes
+                .properties
+                .as_ref()
+                .unwrap_or(&t.props.midi_properties)
+                .clone();
+            let before = doc.heard()?.tracks[track].midi.clone();
+            let range = super::note_clips::heard_ticks(&Score::compile(doc)?, &t.clips)?
+                .into_iter()
+                .find(|(i, _)| *i == index)
+                .ok_or("empty MIDI window")?
+                .1;
+            let neutral = (!t.props.midi_properties.is_plain()).then(MidiProperties::default);
+            doc.tracks[track].clips[index].set_midi_override(neutral)?;
+            let written = doc.apply_midi_properties(
+                track,
+                MidiProperties::default(),
+                &vec![(range, controls)],
+            )?;
+            if doc.heard()?.tracks[track].midi != before {
+                return Err(
+                    "Writing just this clip would change playback. Write to Track instead".into(),
+                );
+            }
+            Ok(written)
+        })
+    }
+
     /// Used on a playback copy or by Write to Track. Reset before editing so
     /// validation of the result cannot project the same operation twice.
     pub fn write_midi_properties(&mut self, track: usize) -> Result<Notes> {
