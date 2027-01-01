@@ -422,7 +422,7 @@ impl Studio {
                     for event in events.iter().filter(|e|e.meta==Some(0x51)) {
                         let micro=u32::from_be_bytes([0,event.data[0],event.data[1],event.data[2]]);
                         let bpm=60_000_000./f64::from(micro);
-                        let curve=if connected(event.tick){"   ↗ Continuous"}else{""};
+                        let curve=if connected(event.tick){"   · Continuous"}else{""};
                         if ui.selectable_label(event.tick==edit.tick,format!("{}   ·   {:.4} BPM   ·   {}{curve}",show(self.units,event.tick),bpm,name)).clicked(){
                             (edit.tick, edit.typed) = (event.tick, None);
                             edit.bpm=bpm;
@@ -433,7 +433,7 @@ impl Studio {
             if edit.shape.is_some(){
                 ui.label("Apply replaces all tempo events from Start through End. Continuous ramps need a native session. Turn interpolation off to write stepped MIDI tempos.");
             }else{
-                ui.label("Apply replaces every event at this tick. Remove also disconnects its adjoining ramps. Select an existing event to change its link without editing its BPM.");
+                ui.label("Apply replaces every tempo event at this tick. Remove also disconnects its adjoining ramps. Select an existing event to change its link without editing its BPM.");
             }
             ui.horizontal(|ui|{
                 apply=ui.button("Apply tempo").clicked();
