@@ -1618,6 +1618,34 @@ fn the_pencil_leaves_a_frozen_track_and_the_selection_alone() {
     assert_eq!((rig.studio.cursor, rig.steps()), (before, 0));
 }
 #[test]
+fn keyboard_lock_keeps_shapes_but_still_selects_the_pencil() {
+    let key = |pressed| Event::Key {
+        key: Key::F10,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for locked in [true, false] {
+        let mut rig = Rig::new(&[]);
+        rig.studio.preferences.tool_lock = locked;
+        let first = rig.ed.shape;
+        let other = rig.studio.editors.shape;
+        for _ in 0..2 {
+            rig.frame(vec![key(true)]);
+            rig.frame(vec![key(false)]);
+        }
+        assert_eq!(rig.ed.kit, Kit::Pencil);
+        assert_eq!(rig.ed.shape == first, locked);
+        for _ in 0..2 {
+            edit_window(&mut rig, vec![key(true)]);
+            edit_window(&mut rig, vec![key(false)]);
+        }
+        assert_eq!(rig.studio.tool, tools::Tool::Pencil);
+        assert_eq!(rig.studio.editors.shape == other, locked);
+    }
+}
+#[test]
 fn a_held_f10_does_not_take_the_pencil_back() {
     let key = |key, pressed| Event::Key {
         key,
