@@ -421,6 +421,10 @@ impl Unit for Clap {
         }
     }
     fn save(&mut self) {
+        // It has all that was set by then.
+        if !self.events.is_empty() {
+            self.flush();
+        }
         let (answer, answered) = sync_channel(1);
         // If it has ended, `saved` tells.
         let _ = self.main.send(Word::Save(answer));
