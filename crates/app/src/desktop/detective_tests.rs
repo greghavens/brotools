@@ -1059,6 +1059,23 @@ fn a_groove_is_taken_kept_and_given_to_notes_and_clips() -> Result<()> {
         assert!(save("Link/Bad").is_err());
         assert!(!dir.path().join("Bad.brogroove").exists());
     }
+    let ctx = egui::Context::default();
+    let output = ctx.run(Default::default(), |ctx| {
+        w.studio.offer_grooves(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            assert_eq!(grooves::menu(ui, &mut None), None);
+        });
+    });
+    for path in [&nested, &file] {
+        let label = path.strip_prefix(&root)?.to_string_lossy();
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()==label)),
+            "{label}"
+        );
+    }
     assert_eq!(grooves::list(&root), [nested, file.clone()]);
     std::fs::write(&file, "{\"version\":1}")?;
     let told = grooves::read(&file).unwrap_err().to_string();
