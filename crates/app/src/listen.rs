@@ -23,8 +23,11 @@ impl Intake {
         f32: FromSample<T>,
     {
         // Whatever happened since the last block, happened to the last take.
-        let last = &self.take;
+        let (last, code) = (&self.take, &mut self.code);
         self.line.trouble.take(|kind, count| {
+            if let Some(code) = code.as_mut().filter(|_| kind == cpal::ErrorKind::Xrun) {
+                code.lose();
+            }
             if let Some(take) = last {
                 take.shared.faults(kind, count);
             }
