@@ -262,13 +262,24 @@ impl Triggers {
         meter: Meter,
         comment: &str,
     ) -> Result<Groove> {
+        self.groove_with_notes(passage, lines, meter, comment, &[])
+    }
+    /// Supply the chronological chord attacks when extracting from MIDI.
+    pub fn groove_with_notes(
+        &self,
+        passage: &Passage,
+        lines: &[Line],
+        meter: Meter,
+        comment: &str,
+        attacks: &[Attack],
+    ) -> Result<Groove> {
         let beat = |line: &Line| {
             let own = self.all.binary_search_by_key(&line.at, |t| t.at);
             let strength = own.map_or(0., |n| self.all[n].strength);
             Ok((line.at, passage.tick(line.place)?, strength))
         };
         let beats = lines.iter().map(beat).collect::<Result<Vec<_>>>()?;
-        Groove::of(passage, meter, &beats, comment)
+        Groove::of(passage, meter, &beats, attacks, comment)
     }
     /// The frames of the bars and beats that these lines stand for, between both
     /// ends of the passage. Frames and places rise: of several lines for one place
