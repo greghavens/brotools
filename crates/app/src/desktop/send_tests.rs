@@ -118,6 +118,27 @@ fn deferred_send_trim_keeps_the_original_send_and_plays_once() -> Result<()> {
     Ok(())
 }
 #[test]
+fn trim_write_on_stop_keeps_a_send_delta_to_the_end() -> Result<()> {
+    let (mut room, verb) = room()?;
+    room.studio.preferences.usual.coalesce = usual::Coalesce::Manual;
+    room.studio.follow_usual();
+    mode(&mut room, 0, LATCH);
+    room.studio.set_trim(0, true)?;
+    room.studio.riding.on_stop = Some((to::To::End, true));
+    room.play()?;
+    room.step(12);
+    turn(&mut room, 0, |s| s.gain = 0.5);
+    release(&mut room);
+    sounds(&mut room, verb, 0.25);
+    room.studio.run(Action::Stop)?;
+    near(send(&room, 0).level_at(0), 0.5);
+    near(send(&room, 0).level_at(50_000), 0.25);
+    near(send(&room, 0).trim_at(50_000), 0.5);
+    assert!(doc(&room).tracks[0].trim_points().is_empty());
+    assert_eq!(room.studio.riding.on_stop, Some((to::To::End, true)));
+    Ok(())
+}
+#[test]
 fn a_hand_takes_over_from_a_send_that_moves() -> Result<()> {
     for mode in [LATCH, AutomationMode::TouchLatch] {
         let (mut room, verb) = room()?;
