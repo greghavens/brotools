@@ -649,6 +649,7 @@ struct Renderer {
     retiring: bool,
     /// Its frames are not those of the session.
     aside: bool,
+    preview_out: Option<audio_io::Pick>,
     /// See `stage::Stage::coded`.
     coded: u64,
     playing: bool,
@@ -704,6 +705,7 @@ impl Renderer {
             beside,
             retiring: false,
             aside: false,
+            preview_out: None,
             coded: 0,
             playing: true,
             applied: None,
