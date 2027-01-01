@@ -1563,7 +1563,7 @@ mod tests {
             worker: Err("offline".into()),
         });
         let doc = studio.doc.as_mut().unwrap();
-        doc.minimum_frames = Some(48_000);
+        studio.end = 48_000;
         doc.locations = (1..=8)
             .map(|number| brotools_engine::Location {
                 number,
