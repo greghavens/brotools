@@ -38,9 +38,12 @@ const CACHES: [(u64, &str); 6] = [
     (16_384, "16 GB"),
     (65_536, "64 GB"),
 ];
-const SHAPES: [(FadeShape, &str); 2] = [
+pub(super) const SHAPES: [(FadeShape, &str); 5] = [
     (FadeShape::Linear, "Linear"),
     (FadeShape::EqualPower, "Equal Power"),
+    (FadeShape::SCurve, "S-Curve"),
+    (FadeShape::Fast, "Fast"),
+    (FadeShape::Slow, "Slow"),
 ];
 const MIDDLES: [(MiddleC, &str); 4] = [
     (MiddleC::C3, "C3"),

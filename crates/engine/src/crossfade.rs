@@ -9,15 +9,29 @@ pub enum FadeShape {
     #[default]
     Linear,
     EqualPower,
+    SCurve,
+    Fast,
+    Slow,
 }
 impl FadeShape {
     pub(super) fn linear(&self) -> bool {
         *self == Self::Linear
     }
+    /// The outgoing ramp counts backwards, so swap early and late slopes.
+    pub(super) fn reversed(self) -> Self {
+        match self {
+            Self::Fast => Self::Slow,
+            Self::Slow => Self::Fast,
+            other => other,
+        }
+    }
     pub(super) fn scale(self, x: f32) -> f32 {
         match self {
             Self::Linear => x,
             Self::EqualPower => x.sqrt(),
+            Self::SCurve => x * x * (3. - 2. * x),
+            Self::Slow => x * x,
+            Self::Fast => x * (2. - x),
         }
     }
 }
