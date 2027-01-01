@@ -1,7 +1,7 @@
 //! Expansion, limiting and compression in bands. Original designs.
 use super::{
-    Frame, Process,
-    dynamics::{Compressor, Key, over, peak, rest},
+    Frame, Process, Rest,
+    dynamics::{Compressor, Key, over, rest},
     filter::{Line, Section, Shape, db, gain, narrow, pole},
 };
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -91,38 +91,20 @@ impl Expander {
         }
     }
 }
-impl Process for Expander {
-    // input, output, dry %, threshold, ratio, knee, attack ms, release ms, hold ms, depth, mode,
-    // hysteresis, look ahead ms, key
-    fn set(&mut self, p: &[f32]) {
-        let v = |i: usize| f64::from(p[i]);
-        self.trims = [gain(v(0)), if v(1) <= -96. { 0. } else { gain(v(1)) }];
-        self.dry = v(2) / 100.;
-        self.threshold = v(3);
-        self.ratio = v(4).max(1.);
-        self.knee = v(5);
-        self.attack = pole(v(6) / 1000., self.rate);
-        self.release = pole(v(7) / 1000., self.rate);
-        self.hold = (v(8) / 1000. * self.rate) as u32;
-        self.depth = v(9);
-        self.mode = p[10] as u8;
-        self.stick = v(11);
-        self.key.set(&p[13..16]);
-    }
-    fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
-        self.run_apart(audio, key, None)
-    }
-    fn run_apart(
+impl Expander {
+    fn each(
         &mut self,
         audio: &mut [Frame],
         key: Option<&[Frame]>,
         own: Option<&[Frame]>,
+        beside: Option<Rest<'_>>,
     ) -> f32 {
         let mut most = 0f64;
         for (i, f) in audio.iter_mut().enumerate() {
             let x = f.map(|x| narrow(f64::from(x) * self.trims[0]));
             let [side, heard] = (self.key).run(key.map_or(x, |k| k[i]), own.map(|o| o[i]));
-            let want = self.want(db(peak(side)));
+            let level = self.key.level(side, beside, i, self.trims[0]);
+            let want = self.want(db(level));
             // Away from rest for the loud modes, towards it for the quiet one.
             let rising = if self.mode == 0 {
                 want >= self.aim
@@ -156,6 +138,42 @@ impl Process for Expander {
             }
         }
         most as f32
+    }
+}
+impl Process for Expander {
+    // input, output, dry %, threshold, ratio, knee, attack ms, release ms, hold ms, depth, mode,
+    // hysteresis, look ahead ms, key
+    fn set(&mut self, p: &[f32]) {
+        let v = |i: usize| f64::from(p[i]);
+        self.trims = [gain(v(0)), if v(1) <= -96. { 0. } else { gain(v(1)) }];
+        self.dry = v(2) / 100.;
+        self.threshold = v(3);
+        self.ratio = v(4).max(1.);
+        self.knee = v(5);
+        self.attack = pole(v(6) / 1000., self.rate);
+        self.release = pole(v(7) / 1000., self.rate);
+        self.hold = (v(8) / 1000. * self.rate) as u32;
+        self.depth = v(9);
+        self.mode = p[10] as u8;
+        self.stick = v(11);
+        self.key.set(&p[13..16]);
+    }
+    fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        self.run_apart(audio, key, None)
+    }
+    fn run_apart(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        own: Option<&[Frame]>,
+    ) -> f32 {
+        self.each(audio, key, own, None)
+    }
+    fn link(&mut self, others: usize) -> bool {
+        self.key.link(others)
+    }
+    fn run_linked(&mut self, audio: &mut [Frame], beside: Rest<'_>) -> f32 {
+        self.each(audio, None, None, Some(beside))
     }
     fn reset(&mut self) {
         (self.held, self.aim, self.wait, self.open) = (0., 0., 0, false);
@@ -264,6 +282,8 @@ pub struct Limiter {
     mix: f64,
     listen: bool,
     between: Between,
+    /// Those of other pairs of channels that count as well.
+    more: Vec<Between>,
     lowest: Lowest,
     held: f64,
     slow: f64,
@@ -288,6 +308,7 @@ impl Limiter {
             mix: 1.,
             listen: false,
             between: Between::new(),
+            more: vec![],
             lowest: Lowest::new(span),
             held: 1.,
             slow: 1.,
@@ -299,32 +320,31 @@ impl Limiter {
         }
     }
 }
-impl Process for Limiter {
-    // threshold, ceiling, character %, release ms, auto, mix %, listen
-    fn set(&mut self, p: &[f32]) {
-        let v = |i: usize| f64::from(p[i]);
-        self.push = gain(-v(0));
-        self.ceiling = gain(v(1));
-        self.character = v(2) / 100.;
-        self.release = pole(v(3) / 1000., self.rate);
-        self.auto = p[4] > 0.5;
-        self.mix = v(5) / 100.;
-        self.listen = p[6] > 0.5;
-    }
-    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+impl Limiter {
+    fn each(&mut self, audio: &mut [Frame], beside: Option<Rest<'_>>) -> f32 {
         let (fast, slow) = (pole(0.03, self.rate), pole(0.6, self.rate));
         let mut most = 1f64;
-        for f in audio {
+        for (i, f) in audio.iter_mut().enumerate() {
             for (line, x) in self.dry.iter_mut().zip(*f) {
                 line.push(x.into());
             }
-            let x = f.map(|x| {
-                let x = f64::from(x) * self.push;
+            let (push, character) = (self.push, self.character);
+            let shape = |x| {
+                let x = f64::from(x) * push;
                 // Rounds off what comes near the ceiling, at unity below.
                 let soft = x / (1. + x.abs().powi(3)).cbrt();
-                x + (soft - x) * self.character
-            });
-            let need = 1. / self.between.run(x).max(1.);
+                x + (soft - x) * character
+            };
+            let x = f.map(shape);
+            let mut peak = self.between.run(x);
+            for (between, x) in self
+                .more
+                .iter_mut()
+                .zip(beside.iter().flat_map(|b| b.at(i)))
+            {
+                peak = peak.max(between.run(x.map(shape)));
+            }
+            let need = 1. / peak.max(1.);
             let want = self.lowest.run(need);
             // Lasting reduction lets go slowly, short peaks at once.
             self.slow = want.min(want + (self.slow - want) * slow);
@@ -359,8 +379,33 @@ impl Process for Limiter {
             0.
         }
     }
+}
+impl Process for Limiter {
+    // threshold, ceiling, character %, release ms, auto, mix %, listen
+    fn set(&mut self, p: &[f32]) {
+        let v = |i: usize| f64::from(p[i]);
+        self.push = gain(-v(0));
+        self.ceiling = gain(v(1));
+        self.character = v(2) / 100.;
+        self.release = pole(v(3) / 1000., self.rate);
+        self.auto = p[4] > 0.5;
+        self.mix = v(5) / 100.;
+        self.listen = p[6] > 0.5;
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        self.each(audio, None)
+    }
+    fn link(&mut self, others: usize) -> bool {
+        self.more = (0..others).map(|_| Between::new()).collect();
+        true
+    }
+    fn run_linked(&mut self, audio: &mut [Frame], beside: Rest<'_>) -> f32 {
+        self.each(audio, Some(beside))
+    }
     fn reset(&mut self) {
-        self.between.past = [[0.; TAPS]; 2];
+        for between in self.more.iter_mut().chain([&mut self.between]) {
+            between.past = [[0.; TAPS]; 2];
+        }
         self.lowest.reset();
         (self.held, self.slow, self.at) = (1., 1., 0);
         self.box_.fill(WHOLE as u64);
@@ -398,6 +443,12 @@ impl Process for Bus {
         own: Option<&[Frame]>,
     ) -> f32 {
         self.0.run_apart(audio, key, own)
+    }
+    fn link(&mut self, others: usize) -> bool {
+        self.0.link(others)
+    }
+    fn run_linked(&mut self, audio: &mut [Frame], beside: Rest<'_>) -> f32 {
+        self.0.run_linked(audio, beside)
     }
     fn reset(&mut self) {
         self.0.reset();
