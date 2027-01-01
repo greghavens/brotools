@@ -830,6 +830,13 @@ impl<'a> Import<'a> {
         };
         let begins = i128::from(song.start) + i128::from(lag);
         let by = if self.what.tempo {
+            self.doc.require_conductor()?;
+            if self.src.manual_tempo().is_some() {
+                return Err(
+                    "Enable the Conductor in the source session before importing its tempo map"
+                        .into(),
+                );
+            }
             let mut song = song.clone();
             song.start = u64::try_from(begins).map_err(|_| {
                 "The first bar of the source session would lie before the start of this one. Choose another timecode mapping."
