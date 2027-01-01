@@ -146,6 +146,7 @@ pub(super) fn edit_keys() -> (Vec<(Modifiers, Key, Do)>, usize) {
         (far | shift, Key::Quote, Select::Double.into()),
         (far | shift, Key::L, Select::Halve.into()),
         (far | shift, Key::D, Do::Act(Action::Extend)),
+        (far, Key::R, ask(|s| s.show.ruler_lines ^= true)),
         (far, Key::K, ask(Studio::point_rolls)),
         (alt | start, Key::P, Select::RemoveTop.into()),
         (alt | start, Key::Semicolon, Select::RemoveBottom.into()),
