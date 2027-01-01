@@ -66,6 +66,64 @@ fn heard(doc: &Session, t: usize) -> Result<Vec<u64>> {
 }
 
 #[test]
+fn manual_tempo_leaves_the_conductor_map_ready_to_resume() -> Result<()> {
+    use brotools_engine::midi::TempoShape;
+    let mut doc: Session =
+        serde_json::from_str(r#"{"version":1,"sample_rate":48000,"tracks":[]}"#)?;
+    assert_eq!(doc.manual_tempo(), None);
+    assert!(doc.set_manual_tempo(Some(0)).is_err());
+    assert!(doc.set_manual_tempo(Some(12_000_001)).is_err());
+    doc.set_manual_tempo(Some(750_000))?;
+    let score = Score::compile(&doc)?;
+    assert_eq!(score.frame_at_tick(960)?, 36_000);
+    assert!(doc.song.is_none());
+    doc.set_manual_tempo(None)?;
+    doc.tracks = vec![
+        keys("Piano"),
+        track("Ticks", vec![clip(BEAT, 100)]),
+        track("Samples", vec![clip(BEAT, 100)]),
+    ];
+    doc.set_timebase(&[1].into(), Timebase::Ticks)?;
+    doc.set_tempo(480, Some(600_000))?;
+    doc.set_tempo(960, Some(400_000))?;
+    let original = doc.clone();
+    let events = original.tracks[0].midi.as_ref().unwrap().events.clone();
+    let notes = heard(&doc, 0)?;
+    doc.set_manual_tempo(Some(750_000))?;
+    doc.settle(Some(&original))?;
+    assert_eq!(starts(&doc, 1), [36_000]);
+    assert_eq!(starts(&doc, 2), [BEAT]);
+    assert_ne!(heard(&doc, 0)?, notes);
+    assert_eq!(Score::compile(&doc)?.tempo_events(), [(0, 0, 750_000)]);
+    assert_eq!(doc.tracks[0].midi.as_ref().unwrap().events, events);
+    let fixed = doc.clone();
+    assert!(doc.set_tempo(480, None).is_err());
+    assert!(
+        doc.tempo_ramp(0, 480, [110., 140.], TempoShape::Linear, 10)
+            .is_err()
+    );
+    assert!(doc.mark_beats(&[], Default::default(), false).is_err());
+    assert_eq!(doc, fixed);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("manual.brotools");
+    doc.save_new(&path)?;
+    let mut reopened = Session::load(&path)?;
+    assert_eq!(reopened.manual_tempo(), Some(750_000));
+    let before = reopened.clone();
+    reopened.set_manual_tempo(None)?;
+    reopened.settle(Some(&before))?;
+    assert_eq!(
+        Score::compile(&reopened)?.tempo_events(),
+        Score::compile(&original)?.tempo_events()
+    );
+    assert_eq!(reopened.tracks[0].midi.as_ref().unwrap().events, events);
+    assert_eq!(heard(&reopened, 0)?, notes);
+    assert_eq!(starts(&reopened, 1), [BEAT]);
+    assert_eq!(reopened.grouping.manual_tempo.micros(), 750_000);
+    Ok(())
+}
+
+#[test]
 fn a_track_by_ticks_keeps_its_bars_and_one_by_samples_its_time() -> Result<()> {
     // Two clips from beat to beat, a crossfade between two more, and a last one.
     let mut clips = vec![
