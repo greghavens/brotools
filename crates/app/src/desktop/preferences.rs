@@ -237,6 +237,7 @@ pub(super) struct Draft {
 #[derive(Default)]
 pub(super) struct Preferences {
     pub recent: Vec<PathBuf>,
+    pub libraries: Vec<(String, PathBuf)>,
     /// The cursor stays where playback stops, rather than going back to where
     /// it began.
     pub follows: bool,
@@ -298,6 +299,23 @@ impl Preferences {
             return;
         };
         let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
+        self.libraries.clear();
+        for entry in saved["workspace"]["libraries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Ok((name, path)) = serde_json::from_value::<(String, PathBuf)>(entry.clone())
+                && path.is_absolute()
+                && !name.trim().is_empty()
+                && !self
+                    .libraries
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(&name))
+            {
+                self.libraries.push((name, path));
+            }
+        }
         self.recent = saved["dashboard"]["recent"]
             .as_array()
             .into_iter()

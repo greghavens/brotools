@@ -519,6 +519,49 @@ fn bring(
         Err(e) => Err(discard(&made.files, e)),
     }
 }
+enum LibraryChange {
+    Add(String, PathBuf),
+    Rename(usize, String),
+    Move(usize, PathBuf),
+    Remove(usize),
+}
+impl Studio {
+    fn change_library(&mut self, action: LibraryChange) -> Result<()> {
+        let mut entries = self.preferences.libraries.clone();
+        match action {
+            LibraryChange::Add(name, path) => entries.push((name.trim().to_owned(), path)),
+            LibraryChange::Rename(i, name) => {
+                entries.get_mut(i).ok_or("Unknown library")?.0 = name.trim().to_owned()
+            }
+            LibraryChange::Move(i, path) => entries.get_mut(i).ok_or("Unknown library")?.1 = path,
+            LibraryChange::Remove(i) => {
+                if i >= entries.len() {
+                    return Err("Unknown library".into());
+                }
+                entries.remove(i);
+            }
+        }
+        for (i, (name, path)) in entries.iter().enumerate() {
+            if name.is_empty() {
+                return Err("Enter a library name".into());
+            }
+            if !path.is_absolute() {
+                return Err("Choose an absolute folder path".into());
+            }
+            if entries[..i]
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
+            {
+                return Err("Library name already in use".into());
+            }
+        }
+        self.preferences
+            .save("workspace", "libraries", serde_json::to_value(&entries)?)?;
+        self.preferences.libraries = entries;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Workspace {
     pub open: bool,
@@ -532,6 +575,7 @@ pub(super) struct Workspace {
     /// So many pictures until it is put there.
     raise: u8,
     places: Vec<(String, PathBuf)>,
+    library_name: String,
     finding: Option<Job<Vec<(String, PathBuf)>>>,
     preview: Preview,
     /// A file on its way to be heard, and the one that was asked for since. There is
@@ -979,11 +1023,49 @@ impl Browser {
         }
         ask
     }
+    fn libraries(
+        &self,
+        ui: &mut egui::Ui,
+        libraries: &[(String, PathBuf)],
+        name: &mut String,
+    ) -> Option<LibraryChange> {
+        let mut change = None;
+        ui.menu_button("Sound Libraries", |ui| {
+            ui.set_max_width(340.);
+            ui.label("Current folder");
+            ui.label(self.folder.display().to_string());
+            ui.add(egui::TextEdit::singleline(name).hint_text("Library name"));
+            if ui.button("Add current folder").clicked() {
+                change = Some(LibraryChange::Add(name.clone(), self.folder.clone()));
+            }
+            for (i, (label, path)) in libraries.iter().enumerate() {
+                ui.separator();
+                ui.strong(label);
+                ui.small(path.display().to_string());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Rename").clicked() {
+                        change = Some(LibraryChange::Rename(i, name.clone()));
+                    }
+                    if ui.button("Use current folder").clicked() {
+                        change = Some(LibraryChange::Move(i, self.folder.clone()));
+                    }
+                    if ui.button("Remove shortcut").clicked() {
+                        change = Some(LibraryChange::Remove(i));
+                    }
+                });
+            }
+            if change.is_some() {
+                ui.close();
+            }
+        });
+        change
+    }
     fn locations(
         &mut self,
         ui: &mut egui::Ui,
         session: Option<&Path>,
         places: &[(String, PathBuf)],
+        libraries: &[(String, PathBuf)],
     ) -> Option<Ask> {
         list_head(ui, "LOCATIONS");
         let own = session.map(|p| ("Session Folder".to_owned(), p.to_owned()));
@@ -993,7 +1075,7 @@ impl Browser {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                for (n, (name, path)) in own.iter().chain(places).enumerate() {
+                for (n, (name, path)) in own.iter().chain(libraries).chain(places).enumerate() {
                     let on = *path == self.folder;
                     let (at, press) = row(ui, ("place", n), on);
                     name_in(ui, at, name);
@@ -1367,11 +1449,14 @@ impl Studio {
         let Workspace {
             all,
             places,
+            library_name,
             preview,
             finding,
             last,
             ..
         } = &mut self.workspace;
+        let mut change = None;
+        let libraries = &self.preferences.libraries;
         let (mut closed, mut asked) = (None, None);
         let was = preview.gain;
         let looped = preview.looping;
@@ -1404,7 +1489,10 @@ impl Studio {
                             ui.scope_builder(part, |ui| add(ui));
                         };
                         part(left, "locations", &mut |ui| {
-                            let new = own.locations(ui, session.as_deref(), places);
+                            if let Some(action) = own.libraries(ui, libraries, library_name) {
+                                change = Some(action);
+                            }
+                            let new = own.locations(ui, session.as_deref(), places, libraries);
                             ask = new.or(ask.take());
                         });
                         let right = right.with_min_x(right.left() + 6.);
@@ -1443,6 +1531,13 @@ impl Studio {
             own.all.retain(|b| b.id != id);
             if own.last == Some(id) {
                 own.lead(None);
+            }
+        }
+        if let Some(action) = change {
+            if let Err(error) = self.change_library(action) {
+                self.status = format!("Sound Libraries · {error}");
+            } else {
+                self.workspace.library_name.clear();
             }
         }
         if restart
@@ -1748,6 +1843,54 @@ mod tests {
     }
     /// Files below a folder are found, come to the tracks and the Clip List, and a
     /// session opens once the changes may go.
+    #[test]
+    fn library_shortcuts_persist_and_never_move_media() -> Result<()> {
+        let mut w = Window::new()?;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().to_owned();
+        let file = root.join("settings.json");
+        let sample = root.join("take.wav");
+        std::fs::write(&sample, b"untouched")?;
+        let another = root.join("another");
+        std::fs::create_dir(&another)?;
+        let studio = &mut w.studio;
+        studio.preferences.file = Some(file.clone());
+        studio.change_library(LibraryChange::Add(" Drums ".into(), root.clone()))?;
+        assert!(
+            studio
+                .change_library(LibraryChange::Add("DRUMS".into(), another.clone()))
+                .is_err()
+        );
+        studio.change_library(LibraryChange::Add("Other".into(), another.clone()))?;
+        assert!(
+            studio
+                .change_library(LibraryChange::Rename(0, " ".into()))
+                .is_err()
+        );
+        studio.change_library(LibraryChange::Rename(0, "Hits".into()))?;
+        studio.change_library(LibraryChange::Move(0, another.clone()))?;
+        studio.preferences.libraries.clear();
+        studio
+            .preferences
+            .load(&mut Default::default(), &mut false, &mut Default::default());
+        assert_eq!(
+            studio.preferences.libraries,
+            vec![
+                ("Hits".to_owned(), another.clone()),
+                ("Other".to_owned(), another)
+            ]
+        );
+        let expected = studio.preferences.libraries.clone();
+        studio.preferences.file = Some(sample.join("impossible.json"));
+        assert!(studio.change_library(LibraryChange::Remove(0)).is_err());
+        assert_eq!(studio.preferences.libraries, expected);
+        studio.preferences.file = Some(file);
+        studio.change_library(LibraryChange::Remove(1))?;
+        studio.change_library(LibraryChange::Remove(0))?;
+        assert!(studio.preferences.libraries.is_empty());
+        assert_eq!(std::fs::read(sample)?, b"untouched");
+        Ok(())
+    }
     #[test]
     fn workspace_preview_repeats_at_the_file_boundary() -> Result<()> {
         let w = Window::new()?;
