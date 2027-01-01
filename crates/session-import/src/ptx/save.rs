@@ -687,6 +687,7 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 16] {
         timebase,
         // Its places are as it has them now.
         home: _,
+        clips_home: _,
         placed: _,
         // Takes and their mutes are told apart from this.
         chosen: _,
