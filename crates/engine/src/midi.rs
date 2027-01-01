@@ -1073,6 +1073,30 @@ impl Session {
         shape: TempoShape,
         steps: u32,
     ) -> Result<()> {
+        self.write_ramp(start, end, bpm, shape, steps, false)
+    }
+    /// As for tempo_ramp, joining the BPM of each consecutive pair of
+    /// points continuously in musical time, even inside a single tick.
+    pub fn continuous_tempo(
+        &mut self,
+        start: u64,
+        end: u64,
+        bpm: [f64; 2],
+        shape: TempoShape,
+        steps: u32,
+    ) -> Result<()> {
+        self.write_ramp(start, end, bpm, shape, steps, true)
+    }
+    fn write_ramp(
+        &mut self,
+        start: u64,
+        end: u64,
+        bpm: [f64; 2],
+        shape: TempoShape,
+        steps: u32,
+        connected: bool,
+    ) -> Result<()> {
+        self.require_conductor()?;
         let span = end
             .checked_sub(start)
             .filter(|&n| n > 0)
@@ -1109,7 +1133,7 @@ impl Session {
             };
             changes.push(tempo_event(start + offset, value));
         }
-        self.replace_tempos(start..=end, &changes)
+        self.replace_tempos(start..=end, &changes, connected)
     }
     /// Replace simultaneous tempo changes with one conductor event or delete
     /// the changes at this tick. The original opaque payload order is stable.
@@ -1118,12 +1142,13 @@ impl Session {
             return Err("tempo must fit a positive 24-bit microsecond count".into());
         }
         let changes = micros.map(|m| tempo_event(tick, m));
-        self.replace_tempos(tick..=tick, changes.as_slice())
+        self.replace_tempos(tick..=tick, changes.as_slice(), false)
     }
     fn replace_tempos(
         &mut self,
         range: std::ops::RangeInclusive<u64>,
         changes: &[Event],
+        connected: bool,
     ) -> Result<()> {
         self.require_conductor()?;
         let conductor = self
@@ -1135,6 +1160,31 @@ impl Session {
         if conductor.is_none() && self.song.is_none() {
             next.put_song(self.gathered())?;
         }
+        // A new event inside a link divides it. Replacing a range keeps
+        // the outer links up to its two new endpoints.
+        let (start, end) = (*range.start(), *range.end());
+        let links = &mut next.grouping.tempo_links;
+        let previous = std::mem::take(links);
+        for [a, b] in previous {
+            if changes.is_empty() {
+                if a != start && b != start {
+                    links.push([a, b]);
+                }
+            } else if b <= start || a >= end {
+                links.push([a, b]);
+            } else {
+                if a < start {
+                    links.push([a, start]);
+                }
+                if b > end {
+                    links.push([end, b]);
+                }
+            }
+        }
+        if connected {
+            links.extend(changes.windows(2).map(|w| [w[0].tick, w[1].tick]));
+        }
+        links.sort_unstable();
         let replaced = |e: &Event| range.contains(&e.tick) && e.meta == Some(0x51);
         let insert = |events: &mut Vec<Event>| {
             if changes.is_empty() {
