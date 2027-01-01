@@ -29,6 +29,8 @@ const LEAST: Duration = Duration::from_millis(150);
 const AGAIN: Duration = Duration::from_secs(6);
 /// All machines.
 const ALL: u8 = 127;
+/// The longest pre-roll for one.
+const MOST: u32 = 900;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Freewheel {
@@ -56,6 +58,8 @@ pub(super) struct Setup {
     master: bool,
     master_port: String,
     master_id: u8,
+    /// Frames that a machine needs until it runs along.
+    preroll: u32,
     remote: bool,
     remote_id: u8,
 }
@@ -74,6 +78,7 @@ impl Default for Setup {
             master: false,
             master_port: String::new(),
             master_id: ALL,
+            preroll: 0,
             remote: false,
             remote_id: ALL,
         }
@@ -101,6 +106,7 @@ impl Setup {
             "mmc_master": self.master,
             "mmc_out": self.master_port,
             "mmc_master_id": self.master_id,
+            "mmc_preroll": self.preroll,
             "mmc_remote": self.remote,
             "mmc_remote_id": self.remote_id,
         })
@@ -138,6 +144,9 @@ impl Setup {
             master: on("mmc_master"),
             master_port: text("mmc_out"),
             master_id: id("mmc_master_id"),
+            preroll: file["mmc_preroll"]
+                .as_u64()
+                .map_or(0, |n| n.min(MOST.into()) as u32),
             remote: on("mmc_remote"),
             remote_id: id("mmc_remote_id"),
         }
@@ -238,8 +247,12 @@ struct Source {
 struct Board {
     source: Option<Source>,
     errors: Vec<String>,
+    /// Why nothing reaches the machines.
+    machine: Option<String>,
     /// A port is there again after something was lost, so all has to be told anew.
     anew: bool,
+    /// It is that of the machines.
+    back: bool,
 }
 enum Say {
     /// To those that hear the code.
@@ -356,6 +369,8 @@ fn run(
             let mut board = board.lock().unwrap_or_else(PoisonError::into_inner);
             let errors = [&input.error, &code.error, &machines.error];
             board.errors = errors.into_iter().flatten().cloned().collect();
+            board.machine = machines.error.clone();
+            board.back |= machines.open.is_some() && machines.lost;
             for port in [&mut code, &mut machines] {
                 board.anew |= port.open.is_some() && std::mem::take(&mut port.lost);
             }
@@ -453,6 +468,47 @@ struct Told {
     records: bool,
     cursor: u64,
 }
+/// The machine that the transport can drive in place of the session. It never answers, so
+/// this is what it was asked for, and its timecode tells the rest.
+#[derive(Default)]
+pub(super) struct Reel {
+    /// The transport drives it.
+    on: bool,
+    pub rolls: bool,
+    pub records: bool,
+    /// Record is down for the next Play.
+    ready: bool,
+    /// It was sent here, and has not played since.
+    rests: Option<u64>,
+    /// It is to record from here on, and whether the code was seen ahead of that.
+    punch: Option<(u64, bool)>,
+    /// It was told to end while the session followed it.
+    halts: bool,
+    /// What has yet to go out, in this order: the end of a recording, a stop, a place,
+    /// Play and Record.
+    owed: [Option<Machine>; 5],
+}
+impl Reel {
+    /// Record waits for Play, or for a place of the code.
+    pub fn waits(&self) -> bool {
+        self.ready || self.punch.is_some()
+    }
+    fn end_record(&mut self) {
+        if std::mem::take(&mut self.records) {
+            self.owed[0] = Some(Machine::RecordEnd);
+        }
+        (self.owed[4], self.punch) = (None, None);
+    }
+    fn halt(&mut self, how: Machine) {
+        self.end_record();
+        (self.rolls, self.ready, self.rests) = (false, false, None);
+        (self.owed[1], self.owed[2], self.owed[3]) = (Some(how), None, None);
+    }
+    fn record(&mut self) {
+        (self.owed[4], self.records) = (Some(Machine::Record), true);
+        (self.ready, self.punch) = (false, None);
+    }
+}
 #[derive(Default)]
 pub(super) struct Sync {
     setup: Setup,
@@ -488,6 +544,9 @@ pub(super) struct Sync {
     drift: f64,
     trouble: String,
     told: Told,
+    reel: Reel,
+    /// So many samples pass before what plays now begins, for the machines to get there.
+    lead: u64,
     /// The ends of a recording and of playback that others have yet to hear, whatever has
     /// begun since.
     owed: [bool; 2],
@@ -505,6 +564,10 @@ impl Sync {
     /// Uses the ports that are set up now.
     fn connect(&mut self, ctx: &egui::Context) {
         self.worker = None;
+        self.reel = Reel {
+            on: self.reel.on && self.setup.master,
+            ..Default::default()
+        };
         if !self.setup.is_idle() {
             match Worker::start(self.setup.clone(), ctx.clone()) {
                 Ok(worker) => self.worker = Some(worker),
@@ -581,6 +644,23 @@ impl Sync {
             self.forget();
         }
     }
+    /// What the machine was asked for, if the transport drives that.
+    pub fn machine(&self) -> Option<&Reel> {
+        Some(&self.reel).filter(|r| r.on)
+    }
+    /// How many samples a machine needs to get along with what begins at `at`.
+    pub fn machine_lead(&self, code: Timecode, at: u64, hz: u32) -> u64 {
+        if !self.setup.master || self.reel.on {
+            return 0;
+        }
+        let lead = code.rate.sample_of(self.setup.preroll.into(), hz);
+        // No code comes before midnight.
+        lead.min(code.origin(hz).saturating_add(at))
+    }
+    /// So much really passes before it.
+    pub fn set_lead(&mut self, lead: u64) {
+        self.lead = lead;
+    }
     /// Nothing that was heard counts any more.
     fn forget(&mut self) {
         (self.once, self.waits, self.again) = (false, None, false);
@@ -603,12 +683,14 @@ impl Sync {
     /// The code has been gone for longer than playback goes on without it.
     fn silent(&self, now: Instant, rate: Rate) -> bool {
         let runs = self.follow == Follow::Runs;
+        // Without end, but not for a machine that was told to stop.
+        let jams = runs && !self.reel.halts && self.setup.freewheel == Freewheel::Jam;
         let Some(chase) = &self.chase else {
-            return !(runs && self.setup.freewheel == Freewheel::Jam);
+            return !jams;
         };
         // A place takes two frames to be told, and one may be missed.
         let frames = match self.setup.freewheel {
-            Freewheel::Jam if runs => return false,
+            Freewheel::Jam if jams => return false,
             Freewheel::Frames(n) if runs => 2. + f64::from(n.max(4)),
             _ => 4.,
         };
@@ -617,7 +699,185 @@ impl Sync {
     }
 }
 
+/// The label of a place of the session, or of one so many samples ahead of it.
+fn label_at(code: Timecode, at: u64, lead: u64, hz: u32) -> [u32; 4] {
+    let place = code.origin(hz).saturating_add(at).saturating_sub(lead);
+    labelled(code.rate, code.rate.frame_at(place, hz))
+}
 impl Studio {
+    /// Whether the transport drives a machine or the session. What plays from here ends.
+    fn drive_machine(&mut self, on: bool) {
+        if (self.playback.is_some() || self.aside) && !self.follows_code() {
+            self.action(Action::Stop);
+        }
+        self.sync.reel = Reel {
+            on: on && self.sync.setup.master,
+            ..Default::default()
+        };
+    }
+    /// The choice at the Online button.
+    pub(super) fn transport_choice(&mut self, ui: &mut egui::Ui) {
+        ui.label("Transport");
+        let busy = self.tape.live.is_some() || self.recording.is_some();
+        let (on, can) = (self.sync.reel.on, self.sync.setup.master && !busy);
+        if skin::radio(ui, !on, "Bro Tools").clicked() && on && !busy {
+            self.drive_machine(false);
+            ui.close();
+        }
+        let press = ui.add_enabled(can, skin::Radio::new(on, "MMC"));
+        if press.clicked() && !on {
+            self.drive_machine(true);
+            ui.close();
+        }
+        press.on_disabled_hover_text(
+            "Turn on MIDI Machine Control Master in Setup > Peripherals > Machine Control first",
+        );
+    }
+    /// Sends this to the machine if the transport drives that. What the session plays by
+    /// itself still hears it instead. Returns whether it is done.
+    pub(super) fn drives_machine(&mut self, a: &Action) -> bool {
+        let follows = self.follows_code();
+        let session = self.playback.is_some() || self.tape.live.is_some();
+        let free = follows || !session && self.recording.is_none();
+        let Some(doc) = self.doc.as_ref().filter(|_| free && !self.sync.own) else {
+            return false;
+        };
+        let (code, hz) = (doc.timecode, doc.sample_rate);
+        let Sync {
+            reel,
+            setup,
+            online,
+            ..
+        } = &mut self.sync;
+        if !reel.on {
+            return false;
+        }
+        let label = |at: u64, lead: u64| {
+            let frame = code.rate.sample_of(1_000, hz) as f64 / 1_000.;
+            // The session is later than the code by this.
+            let late = (f64::from(setup.offset) * frame) as i64;
+            let at = (code.origin(hz) + at).saturating_add_signed(-late);
+            let own = Timecode { start: 0, ..code };
+            Machine::Locate(label_at(own, at, lead, hz))
+        };
+        let runs = reel.rolls || follows && !reel.halts;
+        let mut to = None;
+        match a {
+            // It did not do as it was told, so the session ends by itself.
+            Action::Stop | Action::Home if follows && reel.halts => return false,
+            Action::Record if reel.records => reel.end_record(),
+            Action::Record if runs => reel.record(),
+            Action::Play | Action::Record if !runs => {
+                reel.ready |= matches!(a, Action::Record);
+                let from = reel.rests.take();
+                // Offline the session has nothing to get along with.
+                let need = code.rate.sample_of(setup.preroll.into(), hz);
+                let need = if *online { need } else { 0 };
+                let from = from.filter(|_| need > 0);
+                if let Some(at) = from {
+                    reel.owed[2] = Some(label(at, need));
+                }
+                (reel.owed[3], reel.rolls, reel.halts) = (Some(Machine::Deferred), true, false);
+                match from {
+                    Some(at) if reel.ready => (reel.punch, reel.ready) = (Some((at, false)), false),
+                    _ if reel.ready => reel.record(),
+                    _ => {}
+                }
+            }
+            Action::Pause if !runs => {}
+            Action::Pause => {
+                reel.halt(Machine::Pause);
+                reel.halts = follows;
+            }
+            Action::Play | Action::Stop | Action::Home => {
+                reel.halt(Machine::Stop);
+                reel.halts = follows;
+                to = matches!(a, Action::Home).then_some(0);
+            }
+            Action::Seek(at) => to = Some(*at),
+            _ => return false,
+        }
+        if let Some(at) = to {
+            reel.end_record();
+            // What is sent to a place stops there, so it is told to go on.
+            reel.owed[2] = Some(label(at, 0));
+            let goes_on = runs && matches!(a, Action::Seek(_));
+            reel.owed[3] = goes_on.then_some(Machine::Deferred);
+            reel.rests = (!goes_on).then_some(at);
+            if !session {
+                self.by_code(|s| s.action(Action::Seek(at)));
+            }
+        }
+        self.tell_machine();
+        true
+    }
+    /// The Record button while the transport drives a machine.
+    pub(super) fn machine_record(&mut self) -> bool {
+        let runs = self.follows_code() || self.sync.reel.rolls;
+        let reel = &mut self.sync.reel;
+        if !reel.on {
+            return false;
+        }
+        if reel.punch.take().is_some() {
+            return true;
+        } else if runs || reel.records {
+            return self.drives_machine(&Action::Record);
+        }
+        reel.ready ^= true;
+        true
+    }
+    /// Sends what it is asked for, as far as there is room.
+    fn tell_machine(&mut self) -> bool {
+        let Some(doc) = self.doc.as_ref().filter(|_| self.sync.reel.on) else {
+            return true;
+        };
+        let (kind, _) = kind(doc.timecode.rate);
+        let id = self.sync.setup.master_id;
+        let missing = match &self.sync.worker {
+            _ if self.sync.setup.master_port.is_empty() => {
+                Some("choose a MIDI Out Port in Setup > Peripherals > Machine Control".into())
+            }
+            Some(worker) => worker.board().machine.clone(),
+            None => None,
+        };
+        if let Some(e) = missing.filter(|_| self.sync.reel.owed != [None; 5]) {
+            // Nothing of this comes later, when nobody expects it.
+            self.sync.reel = Reel {
+                on: true,
+                ..Default::default()
+            };
+            self.status = format!("Error · {e}");
+            return true;
+        }
+        for n in 0..self.sync.reel.owed.len() {
+            let Some(what) = self.sync.reel.owed[n] else {
+                continue;
+            };
+            if !self.sync.say(Say::Machine(command(id, what, kind))) {
+                return false;
+            }
+            self.sync.reel.owed[n] = None;
+        }
+        true
+    }
+    /// Has it record once its code comes to the place.
+    fn punch_machine(&mut self, now: Instant, hz: u32) {
+        let chase = self.sync.chase.as_ref();
+        let chase = chase.filter(|c| c.good >= 2 && !c.jumped);
+        let here = chase.and_then(|c| self.online_place(c.now(now, hz)));
+        let Some((here, (at, seen))) = here.zip(self.sync.reel.punch) else {
+            return;
+        };
+        let left = at as f64 - here;
+        if left > 0. {
+            self.sync.reel.punch = Some((at, true));
+        } else if seen && left > f64::from(hz) / -4. {
+            self.sync.reel.record();
+        } else if seen {
+            self.sync.reel.punch = None;
+            self.status = "Error · the machine went past the place where it was to record".into();
+        }
+    }
     /// Online or not. Going offline ends what the code has started.
     pub(super) fn turn_online(&mut self) {
         let was = self.sync.online;
@@ -629,7 +889,7 @@ impl Studio {
         if was && self.sync.follow == Follow::Runs
             || !was && self.tape.live.is_none() && self.playback.is_some()
         {
-            self.action(Action::Stop);
+            self.by_code(|s| s.action(Action::Stop));
         }
         self.sync.forget();
         self.sync.online = !was;
@@ -651,22 +911,21 @@ impl Studio {
         }
     }
     pub(super) fn sync_keys(&mut self, ctx: &egui::Context) -> bool {
-        use egui::{Key, KeyboardShortcut, Modifiers};
-        let pressed =
-            |held, key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(held, key)));
-        if pressed(Modifiers::COMMAND | Modifiers::ALT, Key::Space) {
-            // Online recording: the take begins once the code is there.
-            if !self.sync.online {
-                self.turn_online();
-            }
-            self.tape.ready = self.sync.online;
-            return true;
+        let key = ctx.input_mut(live::online_key);
+        if let Some(records) = key {
+            self.go_online(records);
         }
-        let turns = pressed(Modifiers::COMMAND, Key::J) || pressed(Modifiers::ALT, Key::Space);
-        if turns {
+        key.is_some()
+    }
+    /// The keys for that, in whichever window.
+    pub(super) fn go_online(&mut self, records: bool) {
+        if !records || !self.sync.online {
             self.turn_online();
         }
-        turns
+        if records {
+            // The take begins once the code is there.
+            self.tape.ready = self.sync.online;
+        }
     }
     /// Where a place of the code is on the timeline, which can be ahead of its start.
     fn online_place(&self, place: f64) -> Option<f64> {
@@ -733,7 +992,9 @@ impl Studio {
                     let ours = id == ALL || [ALL, id].contains(&self.sync.setup.remote_id);
                     // An end always counts, and nothing else while a dialog is open.
                     let ends = matches!(what, Machine::Stop | Machine::RecordEnd);
-                    if self.sync.setup.remote && ours && (free || ends) {
+                    // One that is driven from here has no say.
+                    let remote = self.sync.setup.remote && !self.sync.reel.on;
+                    if remote && ours && (free || ends) {
                         self.do_for_machine(what, code, hz);
                         self.sync.told = self.standing_for_others();
                         (self.sync.jumped, self.sync.owed) = (false, [false; 2]);
@@ -743,7 +1004,16 @@ impl Studio {
         }
         if let Some((code, hz)) = clock.filter(|_| self.sync.online) {
             self.chase(now, code.rate, hz, free);
+            self.punch_machine(now, hz);
             ctx.request_repaint_after(Duration::from_millis(15));
+        } else {
+            // It was to record by the code.
+            self.sync.reel.punch = None;
+        }
+        // Once it has stopped, the next one is a new one.
+        self.sync.reel.halts &= self.follows_code();
+        if !self.tell_machine() {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
         self.tell_others(ctx);
     }
@@ -784,6 +1054,7 @@ impl Studio {
             self.sync.chase = None;
             if runs {
                 self.sync.reader = Reader::default();
+                (self.sync.reel.rolls, self.sync.reel.records) = (false, false);
                 self.stop_by_code();
             }
         }
@@ -860,6 +1131,7 @@ impl Studio {
         self.quiet_auditions();
         self.set_out_from(at);
         self.settle_point();
+        self.sync.lead = 0;
         self.sync.follow = Follow::Runs;
         let done = if self.tape.ready {
             (self.sync.takes, self.sync.due) = (true, due);
@@ -943,14 +1215,15 @@ impl Studio {
         };
         let (code, hz) = (doc.timecode, doc.sample_rate);
         let (kind, _) = kind(code.rate);
-        let label = labelled(code.rate, code.at(now.cursor, hz));
+        let lead = self.sync.machine_lead(code, now.cursor, hz);
+        let [label, ahead] = [0, lead].map(|lead| label_at(code, now.cursor, lead, hz));
         let Setup {
             generates,
             master,
             master_id: id,
             ..
         } = self.sync.setup;
-        let anew = {
+        let (anew, back) = {
             let mut board = worker.board();
             let own = self.playback.as_ref().filter(|_| generates && now.plays);
             board.source = own.map(|p| Source {
@@ -958,8 +1231,18 @@ impl Studio {
                 code,
                 hz,
             });
-            std::mem::take(&mut board.anew)
+            (
+                std::mem::take(&mut board.anew),
+                std::mem::take(&mut board.back),
+            )
         };
+        if back {
+            // What did not get through is not made up for.
+            self.sync.reel = Reel {
+                on: self.sync.reel.on,
+                ..Default::default()
+            };
+        }
         if anew {
             self.sync.told = Told {
                 plays: !now.plays,
@@ -968,7 +1251,11 @@ impl Studio {
             };
             self.sync.jumped = true;
         }
-        let machine = |what| !master || self.sync.say(Say::Machine(command(id, what, kind)));
+        let leads = master && !self.sync.reel.on;
+        // At rest it waits so far ahead, and begins with the time that passes.
+        let mut lead = self.sync.lead;
+        let starts = label_at(code, now.cursor, lead, hz);
+        let machine = |what| !leads || self.sync.say(Say::Machine(command(id, what, kind)));
         let mut told = self.sync.told;
         let mut jumped = self.sync.jumped;
         let mut owed = self.sync.owed;
@@ -988,12 +1275,19 @@ impl Studio {
                 // Running code goes there by itself.
                 let still = generates && !now.plays;
                 (!still || self.sync.say(Say::Code(full(label, kind)))).then_some(())?;
-                machine(Machine::Locate(label)).then_some(())?;
+                let place = match (now.plays, told.plays) {
+                    (false, _) => ahead,
+                    (_, false) => starts,
+                    _ => label,
+                };
+                machine(Machine::Locate(place)).then_some(())?;
                 (told.cursor, jumped) = (now.cursor, false);
+                // There it stops, whatever it did before.
+                told.plays = false;
             }
             if now.plays && !told.plays {
                 machine(Machine::Deferred).then_some(())?;
-                told.plays = true;
+                (told.plays, lead) = (true, 0);
             }
             if now.records && !told.records {
                 machine(Machine::Record).then_some(())?;
@@ -1005,11 +1299,15 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         (self.sync.told, self.sync.jumped, self.sync.owed) = (told, jumped, owed);
+        self.sync.lead = lead;
     }
     /// What the Online button says.
     pub(super) fn online_words(&self) -> String {
         match (&self.sync.trouble, self.sync.online, self.follows_code()) {
-            (_, false, _) => "Online · follow external timecode · Ctrl+J".into(),
+            (_, false, _) => {
+                "Online · follow external timecode · Ctrl+J · right-click for the Transport Master"
+                    .into()
+            }
             (e, ..) if !e.is_empty() => format!("Online · {e}"),
             (_, _, false) => {
                 let worker = self.sync.worker.as_ref();
@@ -1085,6 +1383,11 @@ impl Studio {
             ui.end_row();
             ui.label("ID");
             ui.add(egui::DragValue::new(&mut own.master_id).range(0..=ALL));
+            ui.end_row();
+            ui.label("Preroll");
+            let value = egui::DragValue::new(&mut own.preroll).range(0..=MOST);
+            ui.add(value.suffix(" frames"))
+                .on_hover_text("The time that the machine needs until it runs along");
         });
         ui.add_space(8.);
         ui.strong("MIDI Machine Control Remote");
