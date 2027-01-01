@@ -509,6 +509,8 @@ pub(super) enum Drag {
     Scrub,
     /// The flag of the pre-roll or the post-roll, and both amounts before.
     Roll(usize, [u64; 2]),
+    /// The Timeline selection while it is not linked, and what it was before.
+    Time(linking::Pull, std::ops::Range<u64>),
 }
 
 #[cfg(test)]

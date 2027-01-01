@@ -382,7 +382,7 @@ impl Studio {
         self.editors.edit.let_go();
         self.selection = None;
         self.span = Some(tools::Span::over(*first..=*last, &(start..end)));
-        if self.stopped() {
+        if self.stopped() || self.split.is_some() {
             self.run(Action::Place(start))?;
         }
         Ok(())

@@ -63,6 +63,7 @@ pub(super) enum Page {
     Editing,
     Mixing,
     Metering,
+    Processing,
     Midi,
 }
 /// The settings as they are being changed.
@@ -360,11 +361,14 @@ impl Studio {
         let part = self.part.take().map(|p| p.start..p.end.min(end));
         self.part = part.filter(|p| !p.is_empty());
         let past = |p: &Playback| p.ctrl.reached() >= end;
-        if self.playback.as_ref().is_some_and(past) {
+        if self.alone_is_over() {
+            self.leave_off("Stopped");
+        } else if self.playback.as_ref().is_some_and(past) {
             self.cursor = end;
             self.end_playback("End of session");
         }
         self.cursor = self.cursor.min(end);
+        self.clamp_split(end);
         self.dynamic.at = self.dynamic.at.min(end);
         self.ears.stale();
         self.prepare_again();
@@ -421,7 +425,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
         ("Editing", Some(Page::Editing)),
         ("Mixing", Some(Page::Mixing)),
         ("Metering", Some(Page::Metering)),
-        ("Processing", None),
+        ("Processing", Some(Page::Processing)),
         ("MIDI", Some(Page::Midi)),
     ]
     .into_iter()
@@ -511,6 +515,7 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             let place = at(64., 14., 20., 420.);
             check(ui, place, &mut draft.send_meters, SEND_METERS);
         }
+        Page::Processing => {}
         Page::Midi => {
             let name = "MIDI Input Monitoring Follows Selected Track";
             check(ui, at(44., 14., 20., 420.), &mut draft.monitor, name);

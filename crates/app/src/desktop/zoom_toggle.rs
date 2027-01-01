@@ -259,7 +259,7 @@ impl Studio {
                 self.scrolling.hold();
             }
             (Across::LastUsed, _, Some(kept)) if kept.visible > 0. => {
-                let middle = range.as_ref().map_or(self.cursor as f64, |r| {
+                let middle = range.as_ref().map_or(self.insertion() as f64, |r| {
                     r.start as f64 + (r.end - r.start) as f64 / 2.
                 });
                 self.show_from(middle - kept.visible / 2., kept.visible);

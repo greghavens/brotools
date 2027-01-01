@@ -325,7 +325,7 @@ impl Studio {
             // Its very ends, also behind the end of the session.
             (Some(span), _) => (span.range(), span.tracks()),
             (None, Ok(area)) => (area.range.clone(), area.span().tracks()),
-            (None, Err(_)) => (self.cursor..self.cursor, point..=point),
+            (None, Err(_)) => (self.edited(), point..=point),
         };
         let to = match what {
             What::Start => go(range.start)?..range.end,

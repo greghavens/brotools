@@ -250,8 +250,8 @@ impl Studio {
     pub(super) fn seek_exactly(&mut self, tick: u64, frame: u64) {
         self.action(Action::Place(frame));
         // A recording or a loop does not let it go anywhere.
-        if self.cursor == frame.min(self.end) {
-            self.editors.mark = Some((tick, self.cursor));
+        if self.insertion() == frame.min(self.end) {
+            self.editors.mark = Some((tick, self.insertion()));
         }
     }
     /// Returns whether the command was carried out.
@@ -284,7 +284,7 @@ impl Studio {
         if notes.len() < hand.chosen.len() && !matches!(act, Do::All | Do::Step(..)) {
             return Err("a chosen note has no end, so it can only be looked at".into());
         }
-        let cursor = self.editors.insertion(self.cursor, &bars);
+        let cursor = self.editors.insertion(self.insertion(), &bars);
         let mut edits: Vec<(usize, NoteWrite)> = Vec::new();
         match act {
             Do::All => {

@@ -17,7 +17,7 @@ impl Editor {
 impl Studio {
     pub(super) fn open_tempo(&mut self) {
         let Some(doc) = &self.doc else { return };
-        let tick = rulers::Bars::new(doc, &self.score).tick(self.cursor);
+        let tick = rulers::Bars::new(doc, &self.score).tick(self.insertion());
         self.tempo = Some(Editor {
             tick,
             bpm: 60_000_000. / f64::from(self.score.tempo_at_tick(tick)),
@@ -46,7 +46,7 @@ impl Studio {
                 let read = |units, text: &str| event_rows::read_place(units, text, &bars).ok();
                 times::place_field(ui, &mut edit.tick, &mut edit.typed, (self.units, 1.), show, read);
                 if ui.button("Cursor").clicked() {
-                    (edit.tick, edit.typed) = (bars.tick(self.cursor), None);
+                    (edit.tick, edit.typed) = (bars.tick(self.insertion()), None);
                 }
                 ui.label("BPM");
                 ui.add(egui::DragValue::new(&mut edit.bpm).speed(0.1).range(3.576279..=60_000_000.).fixed_decimals(4));

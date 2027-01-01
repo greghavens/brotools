@@ -280,7 +280,10 @@ impl Studio {
                 if ui.checkbox(&mut on, preferences::FOLLOWS).changed() {
                     self.follow_playback(on);
                 }
-                later(ui, &["Link Timeline and Edit Selection"]);
+                let mut on = self.split.is_none();
+                if ui.checkbox(&mut on, linking::NAME).changed() {
+                    self.turn_link();
+                }
                 let mut on = !self.inputs.thru_off;
                 if ui.checkbox(&mut on, "MIDI Thru").changed() {
                     self.choose_thru(on);

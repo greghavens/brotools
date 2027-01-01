@@ -318,6 +318,18 @@ impl Studio {
         if press.clicked() {
             self.tab_to_transients(!on);
         }
+        self.link_button(ui, at(o, 55., 222., 20., 20.));
+    }
+    /// In the Edit window and every MIDI and Score Editor.
+    pub(super) fn link_button(&mut self, ui: &mut egui::Ui, place: Rect) {
+        let on = self.split.is_none();
+        let help = "What is selected to be edited also plays · Shift+/";
+        let press = key(ui, place, Key::new(linking::NAME, help).lit(on, BLUE));
+        let ink = if on { C::WHITE } else { LABEL };
+        icons::mark(ui, place, "link-timeline-edit", ink);
+        if press.clicked() {
+            self.turn_link();
+        }
     }
     pub(super) fn unit_menu(ui: &mut egui::Ui, place: Rect, name: &str, units: &mut Units) {
         let press = ui.interact(place, ui.id().with(name), egui::Sense::click());
@@ -351,7 +363,7 @@ impl Studio {
             NUMBER,
             &read(self.cursor),
         );
-        let range = self.rolled();
+        let range = self.edited();
         let length = rulers::show_length(self.units, range.start, range.end, &bars);
         for (n, (name, value)) in [
             ("Start", read(range.start)),
@@ -597,29 +609,23 @@ impl Studio {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         let bars = Bars::new(doc, &self.score);
-        let read = |frame| rulers::show(self.units, frame, &bars);
-        let range = self.rolled();
-        let length = rulers::show_length(self.units, range.start, range.end, &bars);
         let none = rulers::show_length(self.units, 0, 0, &bars);
         let rolls = [rolls::NAMES[0], rolls::NAMES[1], "Fade-in"];
-        let selection = [
-            ("Start", read(range.start)),
-            ("End", read(range.end)),
-            ("Length", length),
-        ];
-        for (n, (roll, (name, value))) in rolls.into_iter().zip(selection).enumerate() {
+        for (n, (roll, name)) in rolls.into_iter().zip(linking::FIELDS).enumerate() {
             let y = first + step * n as f32;
             for (x, size, ink, words) in [
                 (columns[0], 9., NUMBER_DIM, roll),
                 (columns[1], 11., NUMBER_DIM, &*none),
                 (columns[2], 9., C::WHITE, name),
-                (columns[3], 11., NUMBER, &*value),
             ] {
-                if n < 2 && (x == columns[0] || x == columns[1]) {
+                if n < 2 && x != columns[2] {
                     continue;
                 }
                 text(ui, o + vec2(x, y), Align2::RIGHT_CENTER, size, ink, words);
             }
+            let wide = columns[3] - columns[2] - 2.;
+            let value = at(o, y - step / 2., columns[2] + 4., step, wide);
+            self.time_field(ui, n, value);
             if n < 2 {
                 let row = |from: f32, to: f32| at(o, y - step / 2., from, step, to - from);
                 let button = row(columns[0] - 38., columns[0] + 2.);

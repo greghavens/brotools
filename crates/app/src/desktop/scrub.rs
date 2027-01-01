@@ -139,7 +139,7 @@ impl Studio {
         let span = match extends {
             true => {
                 let old = self.span.take().map(|s| s.leave_lane(self.end));
-                let mut span = old.unwrap_or_else(|| tools::Span::new(track, self.cursor));
+                let mut span = old.unwrap_or_else(|| tools::Span::new(track, self.insertion()));
                 span.extend(track, at);
                 span
             }

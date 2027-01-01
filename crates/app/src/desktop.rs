@@ -53,6 +53,7 @@ mod keytake;
 mod lane_clip;
 mod lane_edit;
 mod lanes;
+mod linking;
 mod live;
 mod locations;
 mod machine;
@@ -373,6 +374,12 @@ struct Studio {
     transport_status: String,
     playback_warning: String,
     cycle: cycle::Cycle,
+    /// The Timeline selection and the Edit insertion while they are not linked.
+    split: Option<linking::Split>,
+    /// What is typed over a field of the Timeline selection.
+    timing: Option<linking::Typed>,
+    /// The selection that plays by itself, whatever the transport would play.
+    alone: Option<linking::Alone>,
     dynamic: dynamic::Dynamic,
     cursor: u64,
     end: u64,
@@ -1253,12 +1260,19 @@ impl Studio {
             self.interrupt("Stopped");
         }
         self.cursor = self.cursor.min(end);
+        self.clamp_split(end);
+        if self.alone_is_over() {
+            self.end_playback("Stopped");
+        }
         self.settle_point();
         Ok(())
     }
     /// A player for the edited session that ends where the current one does.
     /// Comes with its loop.
     fn successor(&mut self, doc: &Session) -> Result<(Player, Option<std::ops::Range<u64>>)> {
+        if self.alone_is_over() {
+            return Err("the session has nothing left of the selection".into());
+        }
         let mut p = self.player(doc)?;
         let looped = self.looped(self.cursor);
         p.set_loop(looped.clone())?;
@@ -1388,7 +1402,8 @@ impl Studio {
         if over {
             // Nothing is left of what was paused.
             self.cursor = 0;
-            (self.part, self.began) = (None, self.began.map(|_| 0));
+            (self.part, self.alone) = (None, None);
+            self.began = self.began.map(|_| 0);
         }
         self.click.records = false;
         if !halted {
@@ -1402,9 +1417,12 @@ impl Studio {
         // that nothing has moved knows whether it was in one, and one at the
         // end of the session was moved away from any.
         let fresh = !halted || moved && !over;
-        let part = self
-            .loopable()
-            .filter(|_| looped.is_none() && fresh && !self.dynamic.on);
+        let alone = self.alone.clone();
+        let free = alone.is_some() || !self.dynamic.on;
+        let part = alone
+            .and_then(|a| a.part(self.end))
+            .or_else(|| self.loopable())
+            .filter(|_| looped.is_none() && fresh && free);
         let part = part.filter(|r| r.start == self.cursor);
         let part = part.map(|r| r.start..r.end.saturating_add(after));
         // What was paused goes on from there, only counted off again,
@@ -1450,7 +1468,7 @@ impl Studio {
     fn settle_pause(&mut self) -> bool {
         let moved = self.aside && self.halt != Some(self.cursor);
         if moved {
-            (self.part, self.began) = (None, Some(self.cursor));
+            (self.part, self.alone, self.began) = (None, None, Some(self.cursor));
             self.halt = Some(self.cursor);
         }
         moved
@@ -1464,6 +1482,13 @@ impl Studio {
     }
     fn carry_out(&mut self, a: Action) -> Result<()> {
         self.catch_up();
+        if let (Action::Place(at), Some(split)) = (&a, &mut self.split) {
+            // The transport has a place of its own.
+            split.edit = (*at).min(self.end);
+            self.editors.mark = None;
+            self.settle_point();
+            return Ok(());
+        }
         if self.drives_machine(&a) {
             return Ok(());
         }
@@ -1594,6 +1619,8 @@ impl Studio {
                 self.status = status.into();
             }
             Action::Open(p) => {
+                // A command line can have named it from where that was typed.
+                let p = std::path::absolute(p)?;
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
@@ -1670,6 +1697,7 @@ impl Studio {
                 }
                 self.history = History::default();
                 self.cursor = 0;
+                self.split = self.split.take().map(|_| linking::Split::default());
                 self.dynamic.reset(0);
                 self.zoom = 1.;
                 self.scroll = 0.;
@@ -1800,7 +1828,9 @@ impl Studio {
             }
             Action::Seek(frame) => {
                 // Whoever knows the exact tick says so afterwards.
-                self.editors.mark = None;
+                if self.split.is_none() {
+                    self.editors.mark = None;
+                }
                 if self.dynamic.on && self.relocate(frame)? {
                     return Ok(());
                 }
@@ -1938,7 +1968,7 @@ impl Studio {
                 if cut {
                     self.run(Action::ClearRange)?;
                     self.span = None;
-                    self.cursor = range.start;
+                    self.put_insertion(range.start);
                     self.paste_target = upper;
                 }
                 self.clipboard = Some(audio);
@@ -1963,7 +1993,7 @@ impl Studio {
                 };
                 if cut {
                     self.run(Action::Delete)?;
-                    self.cursor = at;
+                    self.put_insertion(at);
                     self.paste_target = Some(i);
                 }
                 self.clipboard = Some(audio);
@@ -1981,7 +2011,7 @@ impl Studio {
                     Some(span) => span.range().start,
                     None => self.area()?.range.start,
                 };
-                self.cursor = at.min(self.end);
+                self.put_insertion(at.min(self.end));
             }
             Action::Paste if self.holds_curves() => {
                 self.command(edits::Command::Special(special::Special::Paste {
@@ -2004,7 +2034,7 @@ impl Studio {
                     Some(span) => Some((upper(span), self.paste_place())),
                     None => {
                         let chosen = self.selection.map(|(i, _)| i).or(self.paste_target);
-                        chosen.map(|i| (i, self.cursor..self.cursor))
+                        chosen.map(|i| (i, self.insertion()..self.insertion()))
                     }
                 };
                 let shuffle = self.mode == tools::Mode::Shuffle;
@@ -2019,7 +2049,7 @@ impl Studio {
                         self.refresh(next, self.path.clone(), self.pool.clone())?;
                         self.history.record(before);
                     }
-                    self.cursor = at.min(self.end);
+                    self.put_insertion(at.min(self.end));
                     self.paste_target = Some(track);
                     match pasted.span {
                         Some(span) => {
@@ -2060,7 +2090,7 @@ impl Studio {
                     .ok_or("paste overflow")?;
                 self.refresh(next, self.path.clone(), self.pool.clone())?;
                 self.history.record(before);
-                self.cursor = end;
+                self.put_insertion(end);
                 self.paste_target = Some(chosen.0);
                 self.pick_made(&made);
                 // The same clips from the side that was asked for.
@@ -2100,7 +2130,7 @@ impl Studio {
                             let selected = &next.tracks[i].clips[j];
                             if !batch
                                 && !(selected.start..selected.start + selected.frames)
-                                    .contains(&self.cursor)
+                                    .contains(&self.insertion())
                             {
                                 return Err("place the cursor in the selected clip overlap".into());
                             }
@@ -2109,7 +2139,7 @@ impl Studio {
                             } else {
                                 FadeShape::EqualPower
                             };
-                            let at = (!batch).then_some(self.cursor);
+                            let at = (!batch).then_some(self.insertion());
                             edits::permit(allow, &mut next, |doc| {
                                 doc.tracks[i].crossfade(at, shape)
                             })?;
@@ -2131,7 +2161,10 @@ impl Studio {
     }
     fn setup(&self) -> Prepared {
         (
-            self.cycle.active(),
+            match &self.alone {
+                Some(alone) => alone.looped(self.end),
+                None => self.cycle.active(),
+            },
             self.io.output.clone(),
             self.io.block,
             self.io.output_pick,
@@ -2207,9 +2240,10 @@ impl Studio {
         self.settle_pause();
         let held = self.finish_pass();
         self.part = None;
+        let back = self.alone.take().is_some_and(|a| a.back);
         match self.began.take() {
             // The marker goes along with the insertion.
-            Some(_) if self.preferences.follows => self.dynamic.at = self.cursor,
+            Some(_) if self.preferences.follows && !back => self.dynamic.at = self.cursor,
             Some(began) => {
                 self.cursor = began.min(self.end);
                 self.settle_point();
@@ -2240,8 +2274,9 @@ impl Studio {
                 meddle();
             }
         }
+        let back = self.alone.as_ref().is_some_and(|a| a.back);
         self.end_playback(reason);
-        if let Some(ctrl) = ctrl.filter(|_| self.preferences.follows) {
+        if let Some(ctrl) = ctrl.filter(|_| self.preferences.follows && !back) {
             self.landing = Some((ctrl, self.cursor));
         }
     }
@@ -2411,8 +2446,8 @@ impl Studio {
             false => Action::Split,
         }
     }
-    /// The selection as a stretch of time, for all that play, record, render, show
-    /// or measure it. In a lane it can go on behind the end of the session, up to
+    /// The Edit selection as a stretch of time, for all that render, show or measure
+    /// it. What plays and records goes by `timeline_range`. In a lane it can go on behind the end of the session, up to
     /// the last point, but that is no time of the session.
     fn time_range(&self) -> Option<std::ops::Range<u64>> {
         let span = self.span.as_ref()?;
@@ -2422,9 +2457,9 @@ impl Studio {
         }
         (!range.is_empty()).then_some(range)
     }
-    /// The part of the selection that lies inside the session.
+    /// The part of the Timeline selection that lies inside the session.
     fn loopable(&self) -> Option<std::ops::Range<u64>> {
-        let range = self.time_range()?;
+        let range = self.timeline_range()?;
         let range = range.start..range.end.min(self.end);
         (!range.is_empty()).then_some(range)
     }
@@ -2440,6 +2475,9 @@ impl Studio {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         self.catch_up();
         self.show_copied(ctx);
+        if self.workspace_keys(ctx) {
+            return;
+        }
         if !ctx.wants_keyboard_input() {
             self.claim_letters(ctx);
             if self.edit_window_notes(ctx) {
@@ -2839,6 +2877,10 @@ impl Studio {
         let still = !rolled.is_empty() || self.stopped();
         let follows = self.follows();
         let timed = self.time_range();
+        let timeline = self.timeline_range();
+        let (apart, armed) = (self.split.clone(), self.arm.any()[0]);
+        let under_way = self.playback.is_some() || self.aside;
+        let insertion = self.insertion();
         // Where a clip goes that is clicked with Start.
         let goal = self.time_range();
         let Some(doc) = &mut self.doc else {
@@ -2921,6 +2963,8 @@ impl Studio {
         let snap = |sample| snap_with(sample, now);
         let pointer_frame = |at| snap(frame(at));
         let mut action = None;
+        // Where the Timeline goes by itself, or what of it is selected.
+        let mut time_to = None;
         let mut scrub_from = None;
         if let Some(detective) = &mut self.editing.detective {
             detective.missed(ui.ctx());
@@ -2932,10 +2976,16 @@ impl Studio {
                 detective.let_go();
             }
             self.warps.let_go();
-            match self.drag {
+            match &self.drag {
                 Some(tools::Drag::Move { .. } | tools::Drag::Edge { .. }) => self.drag = None,
                 Some(tools::Drag::Roll(_, was)) => {
-                    self.rolls.amounts = was;
+                    self.rolls.amounts = *was;
+                    self.drag = None;
+                }
+                Some(tools::Drag::Time(_, was)) => {
+                    if let Some(split) = &mut self.split {
+                        split.range = was.clone();
+                    }
                     self.drag = None;
                 }
                 _ => {}
@@ -3138,8 +3188,13 @@ impl Studio {
                     plain.1,
                 );
                 if response.clicked() && pointer_at.is_some_and(|at| mark.contains(at)) {
-                    self.editors.picks += 1;
-                    action = Some(Action::Place(at));
+                    match apart {
+                        Some(_) => time_to = Some(at..at),
+                        None => {
+                            self.editors.picks += 1;
+                            action = Some(Action::Place(at));
+                        }
+                    }
                 }
             }
         }
@@ -3193,7 +3248,7 @@ impl Studio {
             }
         }
         let band = Rect::from_min_max(pos2(left, r.top()), r.max);
-        if let Some(range) = &timed {
+        if let Some(range) = &timeline {
             let (from, to) = (x(range.start).max(left), x(range.end).min(r.right()));
             if from < to {
                 let place = Rect::from_x_y_ranges(from..=to, r.y_range());
@@ -3205,6 +3260,36 @@ impl Studio {
             r.y_range(),
             Stroke::new(1_f32, C::from_rgb(254, 60, 60)),
         );
+        // Arrows for the Timeline selection and brackets for the Edit selection.
+        let row = lane(0);
+        let ends = apart.as_ref().map(|_| {
+            let range = timeline.clone().unwrap_or(self.cursor..self.cursor);
+            [range.start, range.end]
+        });
+        if let Some(ends) = ends {
+            let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
+            let edit = timed.clone().unwrap_or(insertion..insertion);
+            for (at, side) in [(edit.start, 1.), (edit.end, -1.)] {
+                let at = x(at);
+                let line = Stroke::new(2_f32, C::BLACK);
+                p.vline(at, row.y_range().shrink(3.), line);
+                for y in [row.top() + 4., row.bottom() - 4.] {
+                    p.line_segment([pos2(at, y), pos2(at + 4. * side, y)], line);
+                }
+            }
+            let ink = match armed {
+                true => skin::RED,
+                false => C::from_rgb(82, 150, 255),
+            };
+            for (at, tip, back) in [
+                (ends[0], row.bottom() - 1., row.top() + 7.),
+                (ends[1], row.top() + 1., row.bottom() - 7.),
+            ] {
+                let at = x(at);
+                let corners = vec![pos2(at, tip), pos2(at - 5., back), pos2(at + 5., back)];
+                p.add(egui::Shape::convex_polygon(corners, ink, Stroke::NONE));
+            }
+        }
         if let Some(strip) = strip {
             let strip = Rect::from_min_max(pos2(left, strip.top()), strip.max);
             let to = self.dynamic.strip(ui, (strip, self.end), x, pointer_frame);
@@ -3243,6 +3328,16 @@ impl Studio {
         if found {
             action = None;
         } else if action.is_none()
+            && time_to.is_none()
+            && response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+            && pos.x >= left
+            && apart.is_some()
+        {
+            let at = pointer_frame(pos.x);
+            time_to = Some(at..at);
+        } else if action.is_none()
+            && time_to.is_none()
             && response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
             && pos.x >= left
@@ -3263,9 +3358,16 @@ impl Studio {
             .interact_pointer_pos()
             .filter(|_| last < doc.tracks.len())
         {
+            // An arrow comes before the flag beside it.
+            let arrow = |from: egui::Pos2| {
+                let near = |at: u64| row.contains(from) && (x(at) - from.x).abs() <= 5.;
+                let ends = ends.as_ref()?;
+                [1, 0].into_iter().find(|n| near(ends[*n]))
+            };
             if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
+                && arrow(from).is_none()
                 // The later one is drawn above the other.
                 && let Some(n) = [0., 2.].into_iter().find_map(|more| {
                     let hit = |f: &(f32, f32, Rect)| f.2.expand(more).contains(from);
@@ -3273,6 +3375,19 @@ impl Studio {
                 })
             {
                 self.drag = Some(tools::Drag::Roll(n, self.rolls.amounts));
+            } else if response.drag_started()
+                && let Some(ends) = ends
+                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+                && from.x >= left
+            {
+                let held = start::pressed_with(ui.ctx());
+                let pull = match arrow(from) {
+                    Some(_) if held.alt => linking::Pull::Both(ends[0]..ends[1], frame(from.x)),
+                    Some(n) => linking::Pull::End(ends[1 - n]),
+                    None => linking::Pull::New(pointer_frame(from.x)),
+                };
+                let was = apart.as_ref().map(|s| s.range.clone());
+                self.drag = Some(tools::Drag::Time(pull, was.unwrap_or_default()));
             } else if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
@@ -3627,7 +3742,7 @@ impl Studio {
                         && start::is_held(zooming::clicked_with(ui.ctx()))
                     {
                         let held = zooming::clicked_with(ui.ctx());
-                        let goal = goal.clone().unwrap_or(self.cursor..self.cursor);
+                        let goal = goal.clone().unwrap_or(insertion..insertion);
                         let to = match (held.command, held.shift) {
                             (true, _) => brotools_engine::Snap::End(goal.end),
                             (_, true) => brotools_engine::Snap::Sync(goal.start),
@@ -3917,7 +4032,11 @@ impl Studio {
                         C::from_rgba_unmultiplied(238, 242, 246, 56),
                     );
                 }
-                p.vline(x(self.cursor), row.y_range(), Stroke::new(1_f32, C::WHITE));
+                p.vline(x(insertion), row.y_range(), Stroke::new(1_f32, C::WHITE));
+                if apart.is_some() && under_way {
+                    let ink = Stroke::new(1_f32, C::from_rgb(254, 60, 60));
+                    p.vline(x(self.cursor), row.y_range(), ink);
+                }
             }
             // The tracks in view, without their names.
             let p = ui.painter_at(ui.clip_rect().with_min_x(left));
@@ -3959,6 +4078,15 @@ impl Studio {
             }
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.drag = None;
+            }
+        }
+        if let Some(tools::Drag::Time(pull, _)) = &self.drag {
+            if let (Some(at), Some(split)) = (pointer, &mut self.split) {
+                split.range = pull.to(pointer_frame(at.x.clamp(left, r.right())));
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.drag = None;
+                time_to = self.split.as_ref().map(|s| s.range.clone());
             }
         }
         if matches!(self.drag, Some(tools::Drag::Select)) {
@@ -4100,6 +4228,9 @@ impl Studio {
             self.rest_mix();
         }
         self.release_faders(ui.ctx());
+        if let Some(range) = time_to {
+            self.set_time(range, true);
+        }
         if let Some(a) = action {
             self.action(a);
         }
