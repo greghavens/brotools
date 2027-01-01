@@ -216,6 +216,7 @@ impl Live {
             return Ok(());
         }
         self.follow();
+        let was = self.records_now();
         let (at, taken) = (self.at, self.taken);
         let wanted = |l: &Lane| down && armed.contains(&l.track);
         let lanes = &mut self.lanes;
@@ -227,7 +228,6 @@ impl Live {
                 lane.punches.press(Mark { at, taken })?;
             }
         }
-        let was = self.records_now();
         self.keys.set(&keys);
         self.button = Some(down);
         match (was, self.records_now()) {
@@ -969,12 +969,6 @@ impl Studio {
         };
         player.set_loop(range.filter(|_| looped))?;
         let records = Arc::new(brotools_engine::TakeSpan::default());
-        if at_once || !quick {
-            records.begin(start);
-        }
-        if !quick {
-            records.end(end);
-        }
         player.record(&records);
         if rolled && !looped && length.is_some() {
             player.end_at(end.saturating_add(after));
@@ -1000,6 +994,13 @@ impl Studio {
         } else {
             BTreeSet::new()
         };
+        // A pass can begin with Record down and no track that is armed.
+        if !quick || at_once && !(open.is_empty() && self.arm.keys().is_empty()) {
+            records.begin(start);
+        }
+        if !quick {
+            records.end(end);
+        }
         if quick {
             // Before the first block, as `mix` leaves them later.
             for &i in &open {
