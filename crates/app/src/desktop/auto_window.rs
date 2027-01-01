@@ -189,7 +189,7 @@ impl Studio {
         self.floats.automation = stays;
         self.riding.on_stop = on_stop;
         if let Some((act, keys)) = recall {
-            self.recall(act, keys);
+            self.recall_automation(act, keys);
         }
         if let Some(manual) = join {
             self.auto_join(manual);
