@@ -31,6 +31,16 @@ struct Asked {
     edits: u64,
     left: u8,
 }
+/// A recording, and how it is stretched.
+type Voice = (PathBuf, Option<brotools_engine::Stretched>);
+/// Clips that are made while they play until their files are written.
+fn voices(doc: &Session) -> BTreeMap<(usize, usize), Voice> {
+    let own = doc.to_render().into_iter().map(|(t, c)| {
+        let clip = &doc.tracks[t].clips[c];
+        ((t, c), (clip.media.clone(), clip.stretched()))
+    });
+    own.collect()
+}
 /// Reads and searches recordings beside the window. Without anyone to wait for it, it ends.
 struct Search {
     path: PathBuf,
@@ -67,8 +77,11 @@ pub(super) struct Warps {
     looked: Option<u64>,
     /// The change of tempo that is laid now has all that it needs.
     pub searched: bool,
-    /// Clips that went along with the tempo wait for their files.
-    render: bool,
+    /// What the clips sound like that went along with the tempo and wait for their files,
+    /// wherever in the history of this session they are.
+    due: BTreeSet<Voice>,
+    /// The state of the session that was last looked at for those.
+    sought: Option<u64>,
     /// What the render under way has to say beside what it does.
     pub said: Option<String>,
     /// The Trim tool stretches clips.
@@ -95,8 +108,16 @@ impl Warps {
         let mut all = old.tracks.iter().zip(&new.tracks);
         *carry |= old.song != new.song && all.any(bent);
         if !old.says_tempo(new) {
-            self.render = !new.to_render().is_empty();
+            let known = voices(old).into_values().collect::<BTreeSet<_>>();
+            let new = voices(new).into_values().filter(|v| !known.contains(v));
+            self.due.extend(new);
+            self.sought = None;
         }
+    }
+    /// Another session has other clips.
+    pub fn forget(&mut self) {
+        (self.search, self.waits, self.looked) = (None, None, None);
+        self.due.clear();
     }
     pub fn let_go(&mut self) {
         self.drag = None;
@@ -317,7 +338,8 @@ impl Studio {
         }
         self.follow_search(ctx);
         if !self.freezer.busy()
-            && std::mem::take(&mut self.warps.render)
+            && !self.warps.due.is_empty()
+            && self.warps.sought.replace(self.edits) != Some(self.edits)
             && let Err(e) = self.render_bent()
         {
             self.status = format!("Error · {e}");
@@ -447,16 +469,21 @@ impl Studio {
     /// while they play.
     fn render_bent(&mut self) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let clips = doc.to_render();
+        let mut clips = voices(doc);
+        // Each is tried once. After that only the user asks for it, or another tempo.
+        clips.retain(|_, voice| self.warps.due.contains(voice));
         if clips.is_empty() {
             return Ok(());
         }
+        let (clips, tried): (Vec<_>, Vec<_>) = clips.into_iter().unzip();
         self.render(FILES, move |doc, path, pool, reserved, watch| {
             Ok(Committed {
                 files: doc.process_clips(path, pool, &clips, reserved, watch)?,
                 ..Default::default()
             })
-        })
+        })?;
+        self.warps.due.retain(|voice| !tried.contains(voice));
+        Ok(())
     }
     /// All of these tracks stretch in real time.
     fn stretch_live(&self, tracks: &BTreeSet<usize>) -> bool {
