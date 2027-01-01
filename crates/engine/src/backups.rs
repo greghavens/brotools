@@ -12,6 +12,8 @@ use std::{
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Made {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
     file: String,
     size: u64,
     /// When it was written last, in nanoseconds.
@@ -62,6 +64,7 @@ impl Made {
             time: time(&now)?,
             id: id(path, &now)?,
             hash: sha256(bytes),
+            label: None,
         })
     }
     /// Where it is, unless it was changed, replaced or linked since.
@@ -121,10 +124,45 @@ pub(super) fn remember(project: &Path, backup: &Path, bytes: &[u8]) -> Result<()
 }
 
 pub struct Revision {
+    project: PathBuf,
     home: PathBuf,
     entry: Made,
 }
 impl Revision {
+    pub fn label(&self) -> &str {
+        self.entry.label.as_deref().unwrap_or_default()
+    }
+    pub fn set_label(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.chars().any(char::is_control) || name.chars().count() > 128 {
+            return Err("Use up to 128 printable characters".into());
+        }
+        let _lock = turn(&self.project)?;
+        self.bytes()?;
+        let mut all = super::Session::revisions(&self.project)?
+            .into_iter()
+            .rev()
+            .map(|r| r.entry)
+            .collect::<Vec<_>>();
+        let entry = all
+            .iter_mut()
+            .find(|e| {
+                e.id == self.entry.id && e.file == self.entry.file && e.hash == self.entry.hash
+            })
+            .ok_or("Revision changed or no longer listed")?;
+        if entry.label != self.entry.label {
+            return Err("Revision name changed. Reopen Revision History".into());
+        }
+        let label = (!name.is_empty()).then(|| name.to_owned());
+        entry.label.clone_from(&label);
+        write(&index(&self.project, HISTORY)?, &all)?;
+        self.entry.label = label;
+        Ok(())
+    }
+    pub fn verified_source(&self) -> Result<(PathBuf, String)> {
+        self.bytes()?;
+        Ok((self.home.join(self.file()), self.entry.hash.clone()))
+    }
     pub fn file(&self) -> &str {
         &self.entry.file
     }
@@ -186,6 +224,7 @@ impl super::Session {
             .rev()
             .filter(|entry| entry.place(home).is_some())
             .map(|entry| Revision {
+                project: project.to_owned(),
                 home: home.to_owned(),
                 entry,
             })
