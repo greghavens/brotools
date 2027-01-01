@@ -46,7 +46,8 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         ("test/half", 600, false),
         ("test/crash/30", 1500, true),
         ("test/hang/30", 3500, true),
-        ("test/slow/30/600", 1200, false),
+        // Long enough for a busy computer, and short of one that hangs.
+        ("test/slow/30/1200", 1800, false),
     ] {
         let mut desk = Desk::new()?;
         // One plays, and the other is on a track that records.
@@ -113,6 +114,7 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
             // All that the inputs gave before the stop is there.
             let end = clip.offset + clip.frames;
             assert!(end >= given, "{id} {i} ends at {end} of {given}");
+            assert!(clip.frames >= LONG, "{id} {i} has {} frames", clip.frames);
             let wanted = (0..clip.frames).flat_map(|n| {
                 let at = (clip.offset + n) as usize;
                 channels.iter().map(move |c| signal(*c, at))
