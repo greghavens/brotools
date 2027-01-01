@@ -43,6 +43,7 @@ pub(super) enum Do {
     InKey(i8, bool),
     Louder(i32),
     Nudge(bool),
+    Mute(bool),
     /// Move the end, or else the start, one grid step or the next larger one.
     Trim {
         end: bool,
@@ -456,6 +457,13 @@ impl Studio {
                     .into_iter()
                     .map(|((t, on), n)| (t, plain((Some(on), Some(roll::louder(n, by)))))),
             ),
+            Do::Mute(on) => {
+                let written = self.edit_midi(|d| d.mute_notes(&hand.chosen, on))?;
+                if let Some(doc) = &self.doc {
+                    hand.choose(doc, written);
+                }
+                return Ok(());
+            }
             Do::Nudge(later) => {
                 let Some(first) = notes.iter().map(|(_, n)| n.tick).min() else {
                     return Ok(());
