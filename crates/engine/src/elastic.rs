@@ -245,6 +245,8 @@ pub enum WarpEdit {
     Move(u64, u64),
     /// Change only the position of an existing interior handle.
     Relocate(u64, u64),
+    /// Add or remove a manually marked transient in Analysis view.
+    Event(u64, bool),
     /// The start, or the end, goes there, and all of the clip is stretched.
     Stretch(bool, u64),
     /// It sounds so many hundredths of a semitone higher than its recording, and has
@@ -478,7 +480,9 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
     };
     match edit {
         _ if bent.is_some() => {}
-        Some(WarpEdit::Relocate(..)) => return Err("relocation needs an existing marker".into()),
+        Some(WarpEdit::Relocate(..) | WarpEdit::Event(..)) => {
+            return Err("relocation needs an existing marker".into());
+        }
         Some(WarpEdit::Add(at)) => {
             inside(place(at))?;
             mark(&mut map, place(at));
@@ -659,6 +663,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
             None if at < side.offset => Some(settle(at).min(first.checked_sub(1)?)),
             None => Some(settle(at).max(last)),
         });
+        new.props.events = side.props.events.iter().copied().map(settle).collect();
         new.props.line = line(&side.props.line);
         if let Some(stored) = &mut new.props.bypassed {
             stored.line = line(&stored.line);
@@ -910,6 +915,29 @@ impl Session {
         };
         for (t, _) in &places {
             self.tracks[*t].thawed()?;
+        }
+        if let Change::Edit(WarpEdit::Event(at, on)) = edit {
+            for (t, c) in places {
+                let clip = &mut self.tracks[t].clips[c];
+                clip.editable()?;
+                if !clip.props.groups.is_empty() || clip.holds_notes() {
+                    return Err("choose an ungrouped audio clip".into());
+                }
+                let rel = at
+                    .checked_sub(clip.start)
+                    .filter(|v| *v < clip.frames)
+                    .ok_or("choose a point on the clip")?;
+                let pos = clip
+                    .offset
+                    .checked_add(rel)
+                    .ok_or("event beyond the recording")?;
+                if on {
+                    clip.props.events.insert(pos);
+                } else {
+                    clip.props.events.remove(&pos);
+                }
+            }
+            return Ok(());
         }
         let only = match edit {
             Change::Edit(WarpEdit::Relocate(from, to)) => Some((Some(from), to)),
