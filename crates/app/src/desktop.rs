@@ -301,7 +301,7 @@ type Prepared = (
     Option<u32>,
     Option<audio_io::Pick>,
     // See `hosts::Hosts::stamp`.
-    u64,
+    brotools_engine::SourceStamp,
     // See `MediaPool::midi_offset`.
     i64,
 );
