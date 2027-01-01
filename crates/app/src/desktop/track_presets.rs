@@ -163,6 +163,53 @@ fn publish(
     brotools_engine::publish_folder(&bundle, to)?;
     Ok(to.join("Tracks.brotools"))
 }
+#[cfg(test)]
+pub(super) fn check_bundle(studio: &mut Studio, root: &Path) -> Result<()> {
+    let original = studio.doc.clone().unwrap();
+    let w = Presets {
+        category: "Band".into(),
+        name: "Verse".into(),
+        tags: "live strings".into(),
+        audio: true,
+        range: true,
+        ..Default::default()
+    };
+    let path = w.destination(root)?;
+    let cut = w.extract(original.clone(), [0].into(), Some(240..480))?;
+    assert_eq!(cut.tracks.len(), 1);
+    let clip = &cut.tracks[0].clips[0];
+    assert_eq!((clip.start, clip.frames, clip.offset), (240, 240, 240));
+    assert!(cut.loose.is_empty());
+    let saved = publish(&cut, &studio.path, &studio.pool, &path, &w.tags)?;
+    assert!(w.destination(root).is_err());
+    let found = catalog(root)?;
+    assert_eq!(found.len(), 1);
+    assert!(found[0].0.contains("Band / Verse") && found[0].0.contains("live strings"));
+    let read = Session::load(&saved)?;
+    assert_eq!(read.tracks[0].clips[0].frames, 240);
+    studio.recall_tracks(saved)?;
+    assert!(studio.session_data.is_some());
+    studio.session_data = None;
+    let bare = Presets::default().extract(original.clone(), [0, 1].into(), None)?;
+    assert!(bare.tracks[0].clips.is_empty());
+    assert!(
+        bare.tracks[1]
+            .midi
+            .as_ref()
+            .unwrap()
+            .events
+            .iter()
+            .all(|e| e.meta.is_some())
+    );
+    let with = Presets {
+        midi: true,
+        ..Default::default()
+    }
+    .extract(original.clone(), [1].into(), None)?;
+    assert_eq!(with.tracks[0].midi, original.tracks[1].midi);
+    assert_eq!(studio.doc.as_ref(), Some(&original));
+    Ok(())
+}
 impl Studio {
     pub(super) fn open_track_presets(&mut self) {
         let mut state = Presets {
