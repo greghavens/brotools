@@ -42,6 +42,9 @@ pub struct Rewritten {
     pub missing: Vec<String>,
     /// How many of those lines are edits.
     pub edits: usize,
+    /// MIDI tracks whose controllers the session is without, as an earlier version read
+    /// it, and which have them again when the file is opened.
+    pub returning: Vec<String>,
     pub strips: Strips,
     /// Controls whose second value looks like an earlier version left it behind.
     pub seconds: Seconds,
@@ -386,6 +389,9 @@ impl Original {
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
         out.seconds = Seconds::settle(&mut out.bytes, &self.answers)?;
         out.stale = Stale::of(&out.bytes);
+        if self.bare {
+            out.returning = Document::decode(&out.bytes)?.controlled();
+        }
         Ok(out)
     }
     /// Replaces the file, if it still is what it was. Returns the backup of it,
