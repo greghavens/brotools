@@ -72,6 +72,8 @@ pub use outputs::{HardwareOutput, MOST_OUTPUTS};
 pub use packed::{FlacTake, Packing, glance, is_learned, learn, told};
 mod groove;
 mod pan;
+mod places;
+pub use places::{Configuration, Enabled, General, HEIGHTS, MOST_CONFIGURATIONS, Zoom};
 mod printing;
 pub use printing::{Device, Pace, Printing};
 mod performance;
@@ -226,7 +228,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<Box<Video>>,
 }
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub number: u32,
@@ -236,6 +238,9 @@ pub struct Location {
     pub end: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    /// What it recalls beside its place.
+    #[serde(default, skip_serializing_if = "General::is_plain")]
+    pub general: Box<General>,
 }
 
 impl Location {
@@ -246,6 +251,8 @@ impl Location {
                 || !numbers.insert(loc.number)
                 || loc.name.trim().is_empty()
                 || loc.end.is_some_and(|end| end <= loc.start)
+                || !loc.general.valid()
+                || loc.general.timeless && (loc.start, loc.end) != (0, None)
             {
                 return Err(format!("invalid or duplicate memory location {}", loc.number).into());
             }
@@ -545,6 +552,10 @@ impl Session {
         end: u64,
     ) -> Result<Player> {
         Location::validate(&self.locations)?;
+        let long = |l: &&Location| !l.general.fits(self.sample_rate);
+        if let Some(l) = self.locations.iter().find(long) {
+            return Err(format!("memory location {} has too long a roll", l.number).into());
+        }
         self.check_number()?;
         self.timecode.validate()?;
         self.check_strips()?;

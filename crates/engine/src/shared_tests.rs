@@ -282,6 +282,7 @@ fn a_shared_session_has_one_tempo_and_the_same_folders_and_groups() -> Result<()
         start: 4_800,
         end: None,
         comments: String::new(),
+        general: Default::default(),
     });
     for what in [TEMPO, "Band", "Ann", "Level", MARKERS, GROUPS] {
         post(&mut ann, &ann_path, &mut hers, what)?;

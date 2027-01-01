@@ -305,7 +305,7 @@ impl Window {
             ui.checkbox(&mut self.what.tempo, "Tempo/Meter Map");
             unchecked(ui, "Key Signature/Chord Map");
             ui.checkbox(&mut self.what.memory, "Memory Locations (Non-Markers)");
-            unchecked(ui, "Window Configurations");
+            ui.checkbox(&mut self.what.windows, "Window Configurations");
             unchecked(ui, "Mic Pre Settings");
             unchecked(ui, "HEAT Master Settings");
         });

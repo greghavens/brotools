@@ -382,7 +382,7 @@ impl Session {
         if let Some(song) = next.song.as_mut().map(std::sync::Arc::make_mut) {
             late(&mut song.start)?;
         }
-        for spot in &mut next.locations {
+        for spot in next.locations.iter_mut().filter(|l| !l.general.timeless) {
             late(&mut spot.start)?;
             spot.end.as_mut().map_or(Ok(()), late)?;
         }

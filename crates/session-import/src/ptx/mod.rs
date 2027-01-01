@@ -1052,6 +1052,7 @@ fn locations(doc: &Document, clock: &Clock, warnings: &mut Warnings) -> Vec<Loca
                     start,
                     end: None,
                     comments: String::new(),
+                    general: Default::default(),
                 });
             }
             _ => warnings.push(json!({"omitted_marker":m.number,"name":m.name})),
@@ -1199,6 +1200,7 @@ fn write_edits(
     playlists::unfold(&mut now, &joined, &doc)?;
     let (now, aside) = now.without_playlists()?;
     let mut user = now.into_owned();
+    let views = without_views(&mut user);
     settle_paths(&mut user, project);
     // The document keeps the sides of a stereo track apart.
     let whole = user.whole_tracks(&before.session);
@@ -1405,6 +1407,7 @@ fn write_edits(
     let aside = aside.iter();
     let aside = aside.map(|(_, [track, name])| format!("{track}: alternate playlist {name}"));
     notices.extend(aside.map(Into::into));
+    notices.extend(views.into_iter().map(Into::into));
     let edits = notices.len();
     let why = why.map(|w| w.to_string());
     notices.extend(why.into_iter().chain(hint).map(Into::into));
@@ -1425,6 +1428,26 @@ fn write_edits(
         numbers: vec![],
         next,
     })
+}
+/// Takes out what windows look like and what memory locations recall beside their place,
+/// which no file here was seen to have, and names it.
+fn without_views(session: &mut Session) -> Vec<String> {
+    let mut out = Vec::new();
+    session.locations.retain_mut(|place| {
+        let name = &place.name;
+        let general = std::mem::take(&mut place.general);
+        if general.timeless {
+            out.push(format!("Memory location {name}, as it has no place"));
+        } else if !general.is_plain() {
+            let what = "What is recalled beside its place by memory location";
+            out.push(format!("{what} {name}"));
+        }
+        !general.timeless
+    });
+    if !std::mem::take(&mut session.grouping.configurations).is_empty() {
+        out.push("Window configurations".into());
+    }
+    out
 }
 /// Some recordings were only refused next to others that are not written now.
 /// Those that are in the session are not named as lost.

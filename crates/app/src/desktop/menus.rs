@@ -390,6 +390,7 @@ impl Studio {
                     ui.close();
                     window::turn_floats(ui.ctx());
                 }
+                self.configuration_menu(ui);
                 ui.separator();
                 for (view, name) in [(mix::View::Mix, "Mix"), (mix::View::Edit, "Edit")] {
                     let shown = self.view == view;
@@ -449,11 +450,14 @@ impl Studio {
                     self.floats.transport = self.turned(self.floats.transport);
                 }
                 if ui
-                    .add_enabled(open, key_table::button(ui, "Memory Locations", ""))
+                    .add_enabled(
+                        open,
+                        key_table::button(ui, "Memory Locations", "").selected(self.memory.open),
+                    )
                     .clicked()
                 {
                     ui.close();
-                    self.open_locations();
+                    self.turn_memory();
                 }
                 let files = egui::Button::new("Workspace").selected(self.workspace.open);
                 if ui

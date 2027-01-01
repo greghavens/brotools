@@ -151,7 +151,7 @@ pub(super) fn look_keys(commands: bool) -> Vec<(Modifiers, Key, Look)> {
 }
 impl Studio {
     /// Frames to a point.
-    fn density(&self) -> f64 {
+    pub(super) fn density(&self) -> f64 {
         self.end.max(1) as f64 / f64::from(self.zoom) / f64::from(self.zooming.width)
     }
     /// What the window shows now.
@@ -236,6 +236,13 @@ impl Studio {
     fn set_density(&mut self, frames: f64) {
         let visible = frames * f64::from(self.zooming.width);
         self.show_from(self.insertion() as f64 - visible / 2., visible);
+    }
+    /// The view of a memory location.
+    pub(super) fn zoom_to(&mut self, frames: f64, tall: f32) {
+        let was = self.sight();
+        self.set_density(frames);
+        self.zooming.tall = tall.clamp(*TALL.start(), *TALL.end());
+        self.keep_view(was);
     }
     fn heighten(&mut self, factor: f32) {
         self.zooming.tall = (self.zooming.tall * factor).clamp(*TALL.start(), *TALL.end());

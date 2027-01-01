@@ -610,7 +610,14 @@ const RUNS: &[(&str, &str, &str, Run)] = &[
     ("Window", "Color Palette", "", |s| {
         s.palette.open = s.turned(s.palette.open);
     }),
-    ("Window", "Memory Locations", "", Studio::open_locations),
+    ("Window", "Memory Locations", "", Studio::turn_memory),
+    ("Window", "New Memory Location", "", Studio::new_location),
+    (
+        "Window",
+        "Window Configuration List",
+        "Ctrl+Alt+J",
+        Studio::turn_configurations,
+    ),
     ("Edit", "Shift", "", |s| s.within(Studio::ask_shift)),
     ("Edit", "Repeat to Fill Selection", "", |s| {
         s.does(Command::Special(Special::Paste { fill: true }));
@@ -876,7 +883,8 @@ pub(super) fn translate(ctx: &egui::Context, window: egui::ViewportId, events: &
                 None if !*pressed => return true,
                 None => {
                     let chord = Chord::new(*modifiers, *key);
-                    let pad = is_of_keypad(*physical_key);
+                    let pad =
+                        is_of_keypad(*physical_key) || keypad::is_sign(*physical_key, *modifiers);
                     let fate = if listens {
                         s.caught.get_or_insert((chord, pad));
                         Fate::Nothing

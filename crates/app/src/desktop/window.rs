@@ -108,6 +108,79 @@ pub(super) fn placed(
         })
     })
 }
+/// Where a floating window is, with the size that it asked for ahead and the one it has
+/// behind.
+type Placed = (egui::Vec2, egui::Pos2, egui::Vec2);
+pub(super) fn place_of(ctx: &egui::Context, id: egui::Id) -> Option<Placed> {
+    floating(ctx, |f| f.places.get(&id).copied())
+}
+/// Hides all floating windows, with these, which are about to open.
+pub(super) fn conceal(ctx: &egui::Context, open: Vec<egui::Id>) {
+    floating(ctx, |f| {
+        f.known.extend(&open);
+        f.asked.extend(open);
+        f.hides = !f.known.is_empty();
+    });
+}
+/// Puts one there, which may be open already. Otherwise it opens there.
+pub(super) fn put(ctx: &egui::Context, id: egui::Id, (asked, at, size): Placed) {
+    let (at, size) = reachable(ctx, (at, size), vec2(160., 100.));
+    let now = floating(ctx, |f| {
+        let now = f
+            .places
+            .get(&id)
+            .filter(|_| !f.hides && f.known.contains(&id));
+        let same = now.map(|p| p.0 == asked);
+        let home = at.or(f.places.get(&id).map(|p| p.1));
+        let home = home.unwrap_or(pos2(40., 40.));
+        f.kept.insert(id, (asked, home, size));
+        same
+    });
+    if let Some(same) = now {
+        put_at(ctx, egui::ViewportId(id), (at, same.then_some(size)));
+    }
+}
+pub(super) fn put_main(ctx: &egui::Context, own: (egui::Pos2, egui::Vec2)) {
+    let (at, size) = reachable(ctx, own, vec2(960., 540.));
+    put_at(ctx, egui::ViewportId::ROOT, (at, Some(size)));
+}
+fn put_at(
+    ctx: &egui::Context,
+    id: egui::ViewportId,
+    (at, size): (Option<egui::Pos2>, Option<egui::Vec2>),
+) {
+    let at = at.map(egui::ViewportCommand::OuterPosition);
+    let size = size.map(egui::ViewportCommand::InnerSize);
+    for command in at.into_iter().chain(size) {
+        ctx.send_viewport_cmd_to(id, command);
+    }
+}
+/// The same on a screen that is there, where its title can be taken hold of, and no larger
+/// than that. No place if nothing tells where the screens are.
+fn reachable(
+    ctx: &egui::Context,
+    (at, size): (egui::Pos2, egui::Vec2),
+    least: egui::Vec2,
+) -> (Option<egui::Pos2>, egui::Vec2) {
+    /// How much of a title has to show.
+    const GRIP: egui::Vec2 = vec2(80., 24.);
+    let scale = ctx.pixels_per_point();
+    let screens = start::screens().into_iter().map(|s| s / scale);
+    let screens = screens.filter(|s| s.width() >= 1. && s.height() >= 1.);
+    let screens = screens.collect::<Vec<_>>();
+    let title = Rect::from_min_size(at, vec2(size.x, GRIP.y));
+    let shows = |s: &&Rect| {
+        let both = s.intersect(title);
+        both.width() >= GRIP.x.min(size.x) && both.height() >= GRIP.y / 2. && at.y >= s.top() - 1.
+    };
+    let own = screens.iter().find(shows);
+    let Some(screen) = own.or(screens.first()) else {
+        return (None, size.clamp(least, vec2(8_000., 8_000.)));
+    };
+    let most = screen.size().max(least);
+    let at = own.map_or(screen.min + vec2(40., 40.), |_| at);
+    (Some(at), size.clamp(least, most))
+}
 /// From within it, where it is now.
 pub(super) fn note_place(ctx: &egui::Context, id: egui::Id, size: egui::Vec2) {
     let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));

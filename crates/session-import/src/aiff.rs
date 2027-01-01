@@ -76,6 +76,7 @@ fn markers(r: &mut impl Read, len: u64) -> Result<Vec<Location>> {
             } else {
                 name.to_owned()
             },
+            general: Default::default(),
         });
     }
     if limited.limit() != 0 {

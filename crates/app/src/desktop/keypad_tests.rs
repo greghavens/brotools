@@ -91,6 +91,7 @@ impl Desk {
             start,
             end,
             comments: String::new(),
+            general: Default::default(),
         });
         self.room.studio.doc.as_mut().unwrap().locations = all.into();
     }
@@ -801,4 +802,113 @@ fn keys_that_wait_keep_their_order() {
     assert_eq!(pass(vec![tab, key('9'), key('3'), key('1')]), []);
     let all = [9, 3, 1].map(Pad::Digit);
     assert_eq!(pass(vec![]), all);
+}
+
+#[test]
+fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.locate();
+    let windows = |desk: &mut Desk, name: char| {
+        let (key, place) = match name {
+            '/' => (Key::Slash, Key::F18),
+            '+' => (Key::Plus, Key::Plus),
+            _ => (Key::F17, Key::F17),
+        };
+        let key = egui::Event::Key {
+            key,
+            physical_key: Some(place),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        desk.frame(vec![key, egui::Event::Text(name.into())]);
+    };
+    let hidden = |desk: &Desk, on| {
+        let mut doc = desk.room.studio.doc.clone().unwrap();
+        doc.tracks[0].props.hidden = on;
+        doc
+    };
+    // A configuration with the Mix window and the Transport.
+    desk.room.studio.view = mix::View::Mix;
+    (
+        desk.room.studio.floats.transport,
+        desk.room.studio.show.tempo,
+    ) = (true, false);
+    desk.press(".7");
+    windows(&mut desk, '/');
+    desk.frame(vec![]);
+    // The dialog stores all that the session shows now.
+    let doc = hidden(&desk, true);
+    let doc = desk.room.studio.doc.insert(doc);
+    let name = doc.tracks[0].name.clone();
+    (desk.room.studio.zoom, desk.room.studio.rolls.amounts) = (2., [500, 700]);
+    desk.room.studio.heights.insert(0, 193.);
+    desk.frame(vec![]);
+    let stored = desk.room.studio.density();
+    desk.room.studio.new_location();
+    let draft = desk.room.studio.memory.dialog.as_mut().unwrap();
+    draft.keep_all(7);
+    desk.press("E");
+    assert!(desk.room.studio.memory.dialog.is_none());
+    let own = desk.room.studio.doc.as_ref().unwrap();
+    let own = own.locations.iter().find(|l| l.number == 2).unwrap();
+    assert!(own.general.hidden.as_ref().unwrap()[&name]);
+    // It knows the track by another name too, and not one that came since.
+    let doc = desk.room.studio.doc.as_mut().unwrap();
+    doc.rename_tracks(&[(0, "Other".to_owned())].into())?;
+    doc.add_folder("New", doc.tracks.len(), false)?;
+    let new = doc.tracks.iter().position(|t| t.name == "New").unwrap();
+    doc.tracks[new].props.hidden = true;
+    // All of it is another way now, and comes back by the keys.
+    let doc = hidden(&desk, false);
+    desk.room.studio.doc = Some(doc);
+    (desk.room.studio.zoom, desk.room.studio.rolls.amounts) = (1., [0, 0]);
+    desk.room.studio.heights.clear();
+    desk.room.studio.view = mix::View::Edit;
+    (
+        desk.room.studio.floats.transport,
+        desk.room.studio.show.tempo,
+    ) = (false, true);
+    desk.press(".2.");
+    desk.frame(vec![]);
+    let studio = &desk.room.studio;
+    let tracks = &studio.doc.as_ref().unwrap().tracks;
+    let hidden = tracks.iter().filter(|t| t.props.hidden).map(|t| &*t.name);
+    assert!(hidden.eq(["Other", "New"]));
+    assert_eq!(studio.rolls.amounts, [500, 700]);
+    assert_eq!(studio.heights.get(&0), Some(&193.));
+    assert!((studio.density() / stored - 1.).abs() < 0.01);
+    assert!(studio.view == mix::View::Mix && studio.floats.transport && !studio.show.tempo);
+    // Back to how the windows were, and on to the next location.
+    desk.press(".0");
+    windows(&mut desk, '*');
+    desk.frame(vec![]);
+    assert!(desk.room.studio.view == mix::View::Edit && desk.room.studio.show.tempo);
+    desk.press(".");
+    windows(&mut desk, '+');
+    assert_eq!(desk.room.studio.memory.current, Some(12));
+    // One without a place stays when the bars move to a later start and back.
+    let mut doc = desk.room.studio.doc.clone().unwrap();
+    doc.locations.push(Location {
+        number: 99,
+        name: "Nowhere".into(),
+        general: Box::new(brotools_engine::General {
+            timeless: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let along = brotools_engine::Along::Bars { samples: true };
+    for to in [24_000, 0] {
+        doc.move_song_start(to, along, None)?;
+        let own = doc.locations.iter().find(|l| l.number == 99);
+        assert_eq!(own.map(|l| l.start), Some(0));
+    }
+    // It is all in the file, and a session without any of it has nothing new.
+    let doc = desk.room.studio.doc.clone().unwrap();
+    let again = serde_json::from_str::<Session>(&serde_json::to_string(&doc)?)?;
+    assert_eq!(again.locations, doc.locations);
+    assert_eq!(again.grouping, doc.grouping);
+    assert!(!serde_json::to_string(&Desk::new()?.room.studio.doc)?.contains("general"));
+    Ok(())
 }
