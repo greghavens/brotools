@@ -182,6 +182,7 @@ fn knobs(plugin: &Plugin, rate: u32) -> (Vec<Knob>, u32) {
                 hidden: port.hidden,
                 shows: false,
             },
+            words: port.words.clone(),
         };
         if knob.least <= knob.most {
             knob.start = knob.start.clamp(knob.least, knob.most);
@@ -201,7 +202,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         None => State::default(),
         Some(state) => read(state).ok_or("its state is damaged or not one of LV2")?,
     };
-    let (rate, (controls, own)) = (how.rate, state);
+    let (rate, offline, (controls, own)) = (how.rate, how.offline, state);
+    let way = main.clone();
     let made = there(&main, move || -> Result<_> {
         let bundle = Path::new(&file);
         let all = lv2::read(bundle)?;
@@ -212,7 +214,14 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         }
         let found = find(&plugin.library, &id)?;
         let core = Core {
-            instance: Instance::make(found, rate, BLOCK, bundle)?,
+            instance: Instance::make(
+                found,
+                (rate, BLOCK),
+                bundle,
+                // If it has ended, nothing more is done.
+                Box::new(move |work| _ = way.send(Word::Call(work))),
+                offline,
+            )?,
             active: Mutex::new(false),
         };
         if !own.is_empty() {
