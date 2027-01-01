@@ -17,8 +17,9 @@ struct Font {
     wide: Vec<f32>,
     /// Box, ascent and descent, in the same measure.
     bounds: [f32; 6],
-    /// The ones that are in use.
-    used: BTreeMap<u16, char>,
+    /// The glyphs that are in use, each once for every character that it stands for, and
+    /// what they are called in the file.
+    used: BTreeMap<(u16, char), u16>,
 }
 fn short(data: &[u8], at: usize) -> Option<u16> {
     let two = data.get(at..at.checked_add(2)?)?;
@@ -258,7 +259,8 @@ impl Pdf {
                 };
                 let (font, scale) = &mut self.fonts[n];
                 let id = font.glyphs[&u32::from(c)];
-                font.used.insert(id, glyph.chr);
+                let next = u16::try_from(font.used.len() + 1).unwrap_or(0);
+                let id = *font.used.entry((id, glyph.chr)).or_insert(next);
                 // One font goes on by itself.
                 if last != Some(n) {
                     let at = own.pos + row.pos.to_vec2() + glyph.pos.to_vec2();
@@ -285,7 +287,7 @@ impl Pdf {
         };
         let fonts = self.fonts.iter().enumerate();
         let fonts = fonts.filter(|f| !f.1.0.used.is_empty()).collect::<Vec<_>>();
-        let first = 4 + 5 * fonts.len();
+        let first = 4 + 6 * fonts.len();
         let mut file = File {
             out: b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n".to_vec(),
             places: vec![],
@@ -294,7 +296,7 @@ impl Pdf {
         let kids = (0..self.pages.len()).map(|n| format!("{} 0 R", first + 2 * n));
         let [wide, high] = [self.size.x, self.size.y];
         let own =
-            (fonts.iter().enumerate()).map(|(at, (n, _))| format!("/F{n} {} 0 R", 4 + 5 * at));
+            (fonts.iter().enumerate()).map(|(at, (n, _))| format!("/F{n} {} 0 R", 4 + 6 * at));
         let tree = format!(
             "<< /Type /Pages /Count {} /Kids [{}] /MediaBox [0 0 {wide:.3} {high:.3}] /Resources << /Font << {} >> >> >>",
             self.pages.len(),
@@ -309,14 +311,19 @@ impl Pdf {
         );
         file.add(&about, None);
         for (at, (_, (font, _))) in fonts.iter().enumerate() {
-            let (at, name) = (4 + 5 * at, &font.name);
-            file.add(&format!("<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >>", at + 1, at + 4), None);
-            let wide = font
+            let (at, name) = (4 + 6 * at, &font.name);
+            let mut all = font
                 .used
-                .keys()
-                .map(|g| format!("{g} [{:.1}]", font.wide(*g)));
+                .iter()
+                .map(|((g, c), id)| (*id, *g, *c))
+                .collect::<Vec<_>>();
+            all.sort_unstable();
+            file.add(&format!("<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H /DescendantFonts [{} 0 R] /ToUnicode {} 0 R >>", at + 1, at + 4), None);
+            let wide = all
+                .iter()
+                .map(|(id, g, _)| format!("{id} [{:.1}]", font.wide(*g)));
             let wide = wide.collect::<Vec<_>>().join(" ");
-            file.add(&format!("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /CIDToGIDMap /Identity /W [{wide}] >>", at + 2), None);
+            file.add(&format!("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor {} 0 R /CIDToGIDMap {} 0 R /W [{wide}] >>", at + 2, at + 5), None);
             let [a, b, c, d, up, down] = font.bounds;
             file.add(&format!("<< /Type /FontDescriptor /FontName /{name} /Flags 4 /FontBBox [{a:.0} {b:.0} {c:.0} {d:.0}] /ItalicAngle 0 /Ascent {up:.0} /Descent {down:.0} /CapHeight {up:.0} /StemV 80 /FontFile2 {} 0 R >>", at + 3), None);
             let data = &font.data.font[..];
@@ -324,16 +331,22 @@ impl Pdf {
             let mut map = String::from(
                 "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def /CMapType 2 def\n1 begincodespacerange <0000> <FFFF> endcodespacerange\n",
             );
-            let all = font.used.iter().collect::<Vec<_>>();
             for some in all.chunks(100) {
                 let _ = writeln!(map, "{} beginbfchar", some.len());
-                for (glyph, c) in some {
-                    let _ = writeln!(map, "<{glyph:04X}> <{}>", utf16(&c.to_string()));
+                for (id, _, c) in some {
+                    let _ = writeln!(map, "<{id:04X}> <{}>", utf16(&c.to_string()));
                 }
                 map.push_str("endbfchar\n");
             }
             map.push_str("endcmap CMapName currentdict /CMap defineresource pop end end\n");
             file.add("", Some(map.as_bytes()));
+            // The glyph of each, from 0 on.
+            let mut glyphs = vec![0; 2 * (all.len() + 1)];
+            for (id, glyph, _) in &all {
+                let at = 2 * usize::from(*id);
+                glyphs[at..at + 2].copy_from_slice(&glyph.to_be_bytes());
+            }
+            file.add("", Some(&glyphs));
         }
         for (n, page) in self.pages.iter().enumerate() {
             let own = first + 2 * n + 1;
