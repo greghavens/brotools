@@ -887,6 +887,12 @@ fn instrument_tracks_go_along_in_an_export() {
         *tree.table(0x2028).unwrap().flat().unwrap() = table;
         let file = path.with_file_name(format!("{label}.ptx"));
         fs::write(&file, tree.write().unwrap()).unwrap();
+        let metadata = inspect(&file).unwrap();
+        assert_eq!(
+            metadata["first_tempo_sample"],
+            if label == "Pickup" { sample } else { 0 }
+        );
+        assert_eq!(metadata["song_start_sample"], 0);
         let opened = open(&file, &Choices::default()).unwrap();
         assert!(
             opened
