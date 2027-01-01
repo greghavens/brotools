@@ -38,6 +38,7 @@ pub(super) enum Press {
     /// Keep the track from being recorded, or stop doing so.
     Safe(Reach),
     Input(Reach),
+    Timing(Reach),
     /// Record the track in the background of a TrackPunch pass, or not.
     Punch(Reach),
 }
@@ -54,6 +55,8 @@ pub(super) struct Arm {
     /// Tracks of notes that play what keyboards do, armed or not. They go on
     /// playing their recordings, unlike those in `input`.
     monitor: BTreeSet<usize>,
+    /// Monitor these tracks in time with the compensated mix.
+    pub aligned: BTreeSet<usize>,
     /// Arming a track takes it from the others.
     pub single: bool,
 }
@@ -64,6 +67,8 @@ pub(super) struct Lamp {
     pub safe: bool,
     pub input: bool,
     pub direct: bool,
+    pub aligned: bool,
+    pub instrument: bool,
     /// Its keyboard is heard only because the track is selected.
     pub follows: bool,
     /// The buttons are those of TrackPunch.
@@ -173,6 +178,8 @@ impl Arm {
     ) -> Lamp {
         let mut lamp = self.lamp_now(i, width, tape);
         lamp.direct = direct;
+        lamp.instrument = plays(&doc.tracks[i]);
+        lamp.aligned = doc.is_compensated() && self.aligned.contains(&i);
         if doc.tracks[i].kind() == Kind::Vca {
             let members = self.vca_members(doc, i, false);
             lamp.input = !members.is_empty() && members.is_subset(&self.input);
@@ -188,8 +195,11 @@ impl Arm {
         how: Press,
         stopped: bool,
     ) -> Result<()> {
-        let (Press::Record(reach) | Press::Safe(reach) | Press::Input(reach) | Press::Punch(reach)) =
-            how;
+        let (Press::Record(reach)
+        | Press::Safe(reach)
+        | Press::Input(reach)
+        | Press::Timing(reach)
+        | Press::Punch(reach)) = how;
         if matches!(how, Press::Input(_))
             && doc.tracks.get(i).is_some_and(|t| t.kind() == Kind::Vca)
         {
@@ -205,8 +215,16 @@ impl Arm {
             }
             return Ok(());
         }
+        let timing = matches!(how, Press::Timing(_));
+        let midi = playable(doc, i);
         let both = !matches!(how, Press::Punch(_));
-        let able = |n| able(doc, n) || both && playable(doc, n);
+        let able = |n| {
+            if timing {
+                if midi { playable(doc, n) } else { able(doc, n) }
+            } else {
+                able(doc, n) || both && playable(doc, n)
+            }
+        };
         // The first picked track, not the clicked one, says which way they turn.
         let mut first = picked.iter().copied().filter(|&n| able(n));
         let i = match reach {
@@ -226,7 +244,9 @@ impl Arm {
             Reach::One => match how {
                 Press::Record(_) => doc.followers(i, Attribute::Record),
                 Press::Input(_) => doc.followers(i, Attribute::Input),
-                Press::Safe(_) | Press::Punch(_) => &doc.linked([i]) | &[i].into(),
+                Press::Timing(_) | Press::Safe(_) | Press::Punch(_) => {
+                    &doc.linked([i]) | &[i].into()
+                }
             },
         };
         let tracks = tracks.into_iter().filter(|&n| able(n));
@@ -235,6 +255,10 @@ impl Arm {
             return Ok(());
         }
         let (set, on) = match how {
+            Press::Timing(_) => {
+                let on = !self.aligned.contains(&i);
+                (&mut self.aligned, on)
+            }
             Press::Record(_) => {
                 let on = !self.lamp(i, None).on;
                 let keys = tracks.iter().copied().filter(|&n| playable(doc, n));
@@ -385,6 +409,7 @@ impl Arm {
             &mut self.input,
             &mut self.punch,
             &mut self.monitor,
+            &mut self.aligned,
         ] {
             let moved = set.iter().filter_map(|&i| places.get(i).copied().flatten());
             let fit = moved.filter(|&n| able(after, n) || playable(after, n));
@@ -512,6 +537,7 @@ fn input_button(
     let face = Key::new("Input Monitor", if takes { help } else { "" });
     let (lit, color) = match (lamp.input, lamp.follows) {
         _ if lamp.direct => (!lamp.input, GREEN),
+        (true, _) if lamp.instrument && lamp.aligned => (true, toolbar::BLUE),
         (true, _) => (true, GREEN),
         (_, dim) => (dim, DIM),
     };
@@ -527,9 +553,14 @@ fn input_button(
     } else {
         icons::mark(ui, input, "input-monitor", ink);
     }
-    press
-        .clicked()
-        .then(|| Press::Input(Reach::held(window::click_keys(&press))))
+    press.clicked().then(|| {
+        let keys = window::click_keys(&press);
+        if lamp.instrument && keys.command && start::is_held(keys) {
+            Press::Timing(Reach::One)
+        } else {
+            Press::Input(Reach::held(keys))
+        }
+    })
 }
 
 pub(super) enum Choice {
@@ -692,6 +723,9 @@ impl Studio {
         if new.single && self.waiting() && self.tape.mode == live::Mode::Track && !late.is_empty() {
             // The others stay armed for the pass.
             return Err(LATE.into());
+        }
+        if self.arm.aligned != new.aligned {
+            self.ears.stale();
         }
         self.arm = new;
         if self.preferences.disarms && stopped {
