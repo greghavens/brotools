@@ -152,6 +152,8 @@ impl NoteClip {
         ends && self.items.iter().all(Item::valid)
     }
 }
+/// The place of a MIDI clip on its track, and ticks where it is heard.
+pub type HeardClip = (usize, Range<u64>);
 /// A range with MIDI clips in it, where it was copied.
 #[derive(Clone, Copy, Debug)]
 pub struct NoteRange {
@@ -788,6 +790,18 @@ impl Session {
         }
         doc.minimum_frames = Some(self.end()?);
         Ok(Cow::Owned(doc))
+    }
+    /// The session as it plays, without what its muted MIDI clips hold, and where the
+    /// other ones of each track are heard: which one it is, and the ticks.
+    pub fn as_played(&self) -> Result<(Cow<'_, Self>, Vec<Vec<HeardClip>>)> {
+        let score = Score::compile(self)?;
+        let heard = self.tracks.iter().map(|t| {
+            let own = t.midi.as_ref().map_or(&[][..], |_| &t.clips);
+            let mut parts = heard_ticks(&score, own)?;
+            parts.retain(|p| !own[p.0].muted);
+            Ok(parts)
+        });
+        Ok((self.hushed()?, heard.collect::<Result<_>>()?))
     }
     /// Where copies of a range go that holds MIDI clips, one behind the other. Beside
     /// audio none begins before both are through.

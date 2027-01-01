@@ -58,7 +58,7 @@ pub mod midi_take;
 pub mod notation;
 mod note_clips;
 mod notes;
-pub use note_clips::{NoteClip, NotePass, NoteRange};
+pub use note_clips::{HeardClip, NoteClip, NotePass, NoteRange};
 pub use notes::{Controller, NoteChange, NoteWrite, Past, Release};
 mod naming;
 mod outputs;
