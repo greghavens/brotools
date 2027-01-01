@@ -470,7 +470,14 @@ impl Stage {
         let ctrl = &new.ctrl;
         let asked = ctrl.command.load(Relaxed) != 0 || ctrl.pending_seek() != Ok(None);
         let ends = ctrl.retire.load(Relaxed) || ctrl.halt.load(Relaxed);
-        if asked || ends || new.player.ready() {
+        let aligning = new.edit
+            && self.now.as_ref().is_some_and(|old| {
+                old.playing
+                    && (old.wait > 0
+                        || !old.transition.finished()
+                        || old.ctrl.pending_seek() != Ok(None))
+            });
+        if asked || ends || new.player.ready() && !aligning {
             return false;
         }
         // It is well, and only waits. Until then it is where the other one has got to.
@@ -478,8 +485,8 @@ impl Stage {
         if let Some(old) = &new.follows {
             ctrl.publish_position(old.reached(), None);
         }
-        self.held[0] += self.block;
-        self.held[0] < PATIENCE * u64::from(new.player.sample_rate())
+        self.held[0] = self.held[0].saturating_add(self.block);
+        aligning || self.held[0] < PATIENCE * u64::from(new.player.sample_rate())
     }
     /// The same for the strips that inputs are heard through.
     fn holds_voice(&mut self) -> bool {
