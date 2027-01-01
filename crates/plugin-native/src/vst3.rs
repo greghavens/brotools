@@ -2,21 +2,22 @@
 //! main thread is done there, by way of `Word::Call`. Audio runs on the thread that
 //! speaks with Bro Tools.
 use super::{
-    audio::places,
     com::{
         self, About, Buses, Changes, Component, Context, Controller, Factory, Handler, Host, INPUT,
         Info, OUTPUT, Ours, Point, Processor, Ptr, Stream,
     },
-    host::{ENDED, Word},
+    host::{ENDED, Maker, Word},
 };
 use brotools_hosting::{
     Frame, Result, Unit,
     clap::{Found, LONG, MOST, VST3, parts_of, program},
     helper::{News, Opening},
+    table::Table,
     wire::{BLOCK, KNOBS, Kind, Knob, LATEST, Places, STATE, Saved, Spot, accepted},
 };
+use rtrb::{Consumer, RingBuffer};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, VecDeque},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -42,6 +43,8 @@ const STEREO: u64 = 3;
 /// More buses than this, or channels in one, make no sense here.
 const BUSES: i32 = 32;
 const CHANNELS: i32 = 64;
+/// So many edits of the controller can be on their way to the audio.
+const EDITS: usize = 256;
 /// So many blocks that fail one after the other are the end of it.
 const FAILS: u32 = 64;
 /// Ahead of a state, which is that of the component and then that of its controller.
@@ -402,37 +405,90 @@ pub(super) fn there<T: Send + 'static>(
     said.recv().map_err(|_| ENDED.into())
 }
 
-/// Where controls were moved to, until the main thread looks.
-struct Rode {
-    all: Box<[(u32, AtomicU64, AtomicBool)]>,
+/// The controls with all that a block needs for them. The main thread makes it.
+struct Kit {
+    table: Arc<Table>,
+    changes: Ours<Changes>,
+    /// Those of one piece of the block.
+    part: Ours<Changes>,
+    /// What the processor reports.
+    said: Ours<Changes>,
+    /// Where each was moved to, for the controller, until the main thread looks.
+    rode: Box<[(AtomicU64, AtomicBool)]>,
     any: AtomicBool,
 }
-impl Rode {
-    fn new(knobs: &[Knob]) -> Self {
-        let all = knobs
+impl Kit {
+    fn new((knobs, omitted): (Vec<Knob>, u32)) -> Self {
+        let changes = || Ours::new(Changes::new(knobs.iter().map(|k| k.id)));
+        let [changes, part, said] = [(); 3].map(|()| changes());
+        let rode = knobs
             .iter()
-            .map(|k| (k.id, AtomicU64::new(0), AtomicBool::new(false)));
+            .map(|_| (AtomicU64::new(0), AtomicBool::new(false)));
         Self {
-            all: all.collect(),
+            changes,
+            part,
+            said,
+            rode: rode.collect(),
             any: AtomicBool::new(false),
+            table: Arc::new(Table::new(knobs, omitted)),
         }
     }
     fn note(&self, place: usize, value: f64) {
-        if let Some((_, to, fresh)) = self.all.get(place) {
+        if let Some((to, fresh)) = self.rode.get(place) {
             to.store(value.to_bits(), Relaxed);
             fresh.store(true, Release);
             self.any.store(true, Release);
         }
     }
-    fn pass(&self, tell: impl Fn(u32, f64)) {
+    fn pass(&self, controller: &Core) {
         if self.any.swap(false, Acquire) {
-            for (id, value, fresh) in &self.all {
-                if fresh.swap(false, Acquire) {
-                    tell(*id, f64::from_bits(value.load(Relaxed)));
+            for (place, (value, fresh)) in self.rode.iter().enumerate() {
+                if fresh.swap(false, Acquire)
+                    && let Some(knob) = self.table.get(place)
+                {
+                    controller.set(knob.id, f64::from_bits(value.load(Relaxed)));
                 }
             }
         }
     }
+}
+/// What the main thread does for the audio again and again: it has the controller hear of
+/// what moved, passes on what that has moved, and reads the controls where they are others.
+/// Returns the first kit, later ones, and the edits of the controller.
+#[allow(clippy::type_complexity)]
+fn attend(
+    core: &Arc<Core>,
+    main: &Sender<Word>,
+    knobs: (Vec<Knob>, u32),
+) -> Result<(Arc<Kit>, Consumer<Arc<Kit>>, Consumer<(u32, f64)>)> {
+    let (mut maker, kits) = Maker::new();
+    let first = maker.keep(Kit::new(knobs));
+    let (mut edit, edits) = RingBuffer::new(EDITS);
+    let mut left = VecDeque::new();
+    let core = Arc::downgrade(core);
+    let look = Box::new(move || {
+        let Some(core) = core.upgrade() else {
+            return false;
+        };
+        for kit in &maker.kept {
+            kit.pass(&core);
+        }
+        left.extend(core.handler.take());
+        while !edit.is_full()
+            && let Some(one) = left.pop_front()
+        {
+            let _ = edit.push(one);
+        }
+        let again = &core.handler.again;
+        if again.fetch_and(!VALUES, Relaxed) & VALUES != 0 && !maker.give(|| Kit::new(core.knobs()))
+        {
+            again.fetch_or(VALUES, Relaxed);
+        }
+        maker.sweep(|kit| Arc::strong_count(&kit.table) == 1);
+        true
+    });
+    main.send(Word::Watch(look)).map_err(|_| ENDED)?;
+    Ok((first, kits, edits))
 }
 /// The audio of one plug-in.
 struct Audio {
@@ -443,16 +499,11 @@ struct Audio {
     buses: [Buses; 2],
     latency: u32,
     tail: u32,
-    knobs: Vec<Knob>,
-    omitted: u32,
-    changes: Ours<Changes>,
-    /// Those of one piece of the block.
-    part: Ours<Changes>,
-    said: Ours<Changes>,
-    /// Their places by their numbers.
-    by: HashMap<u32, usize>,
-    /// Where automation has moved controls to, for the controller.
-    rode: Arc<Rode>,
+    kit: Arc<Kit>,
+    /// Later ones.
+    kits: Consumer<Arc<Kit>>,
+    /// Controls that the controller has moved.
+    edits: Consumer<(u32, f64)>,
     context: Context,
     places: Places,
     fails: u32,
@@ -493,6 +544,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         Ok((Arc::new(core), shape, knobs, omitted, tail, values))
     })?;
     let (core, shape, knobs, omitted, tail, values) = made?;
+    let (kit, kits, edits) = attend(&core, &main, (knobs, omitted))?;
     let mut own = Audio {
         core: Some(core),
         main,
@@ -500,13 +552,9 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         sides: shape.sides,
         latency: shape.latency,
         tail,
-        changes: Ours::new(Changes::new(knobs.iter().map(|k| k.id))),
-        part: Ours::new(Changes::new(knobs.iter().map(|k| k.id))),
-        said: Ours::new(Changes::new(knobs.iter().map(|k| k.id))),
-        by: places(&knobs),
-        rode: Arc::new(Rode::new(&knobs)),
-        knobs,
-        omitted,
+        kit,
+        kits,
+        edits,
         context: Context {
             rate: rate.into(),
             ..Context::default()
@@ -514,11 +562,10 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         places: Places::default(),
         fails: 0,
         broken: None,
-        news: vec![],
+        news: Vec::with_capacity(KNOBS),
         saved: None,
     };
     own.settle(&values)?;
-    own.watch();
     Ok(Box::new(own))
 }
 impl Audio {
@@ -528,20 +575,21 @@ impl Audio {
     /// The delay can depend on the controls, so these are passed on before it is told.
     fn settle(&mut self, values: &[(u32, f64)]) -> Result<()> {
         for &(id, value) in values {
-            if let Some(knob) = self.knobs.iter().find(|k| k.id == id) {
-                self.changes.set(id, normal(knob, value));
+            let table = &self.kit.table;
+            if let Some(knob) = table.place(id).and_then(|n| table.get(n)) {
+                self.kit.changes.set(id, normal(knob, value));
             }
         }
         let core = self.core();
         if !values.is_empty() {
             let [i, o] = &mut self.buses;
-            let all = [&self.changes, &self.said];
+            let all = [&self.kit.changes, &self.kit.said];
             // One that does not take them without audio gets them with the first block.
             if core
                 .processor
                 .process((0, 0), [i, o], all, &mut self.context)
             {
-                self.changes.clear();
+                self.kit.changes.clear();
             }
             self.heard();
         }
@@ -563,75 +611,41 @@ impl Audio {
         Ok(())
     }
     /// The plug-in stands somewhere else by now, or has other controls.
-    fn renew(&mut self) -> Result<()> {
-        let core = self.core();
-        let (knobs, omitted) = there(&self.main, move || core.knobs())?;
-        for new in &knobs {
-            if let Some(old) = self.knobs.iter_mut().find(|k| k.id == new.id)
-                && old.now != new.now
-            {
-                old.now = new.now;
-                self.news.push(News::Moved(new.id, new.now));
-            }
-        }
-        if self.knobs != knobs {
-            self.news.push(News::Knobs(knobs.clone()));
-            let changes = Changes::new(knobs.iter().map(|k| k.id));
-            self.changes
-                .each(|id, points| points.for_each(|(at, value)| changes.add(id, at, value)));
-            self.changes = Ours::new(changes);
-            self.part = Ours::new(Changes::new(knobs.iter().map(|k| k.id)));
-            self.said = Ours::new(Changes::new(knobs.iter().map(|k| k.id)));
-            self.by = places(&knobs);
-            self.rode = Arc::new(Rode::new(&knobs));
-            self.knobs = knobs;
-            self.watch();
-        }
-        self.omitted = omitted;
+    fn renew(&mut self, kit: Arc<Kit>) {
+        let old = std::mem::replace(&mut self.kit, kit);
+        let new = &self.kit.changes;
+        // What was set for the next block goes along.
+        old.changes
+            .each(|id, points| points.for_each(|(at, value)| new.add(id, at, value)));
+        old.changes.clear();
+        self.kit.table.follow(&old.table, &mut self.news);
         self.news.push(News::State);
-        Ok(())
     }
     /// What it has said of its controls while it played.
     fn heard(&mut self) {
-        let said = self.said.clone();
-        said.each(|id, points| {
+        let kit = self.kit.clone();
+        kit.said.each(|id, points| {
             if let Some((_, value)) = points.last() {
                 self.moved(id, value);
-                self.pass(id, value);
+                // The controller hears of it a little later.
+                if let Some(place) = kit.table.place(id) {
+                    kit.note(place, value);
+                }
             }
         });
-        said.clear();
+        kit.said.clear();
     }
     /// It has moved one by itself.
     fn moved(&mut self, id: u32, value: f64) {
-        let knob = self.by.get(&id).and_then(|n| self.knobs.get_mut(*n));
-        let Some(knob) = knob else { return };
+        let table = &self.kit.table;
+        let Some(place) = table.place(id) else { return };
+        let Some(knob) = table.get(place) else { return };
         let steps = if knob.kind.steps { knob.most as i32 } else { 0 };
         let now = shown(steps, value);
-        if value.is_finite() && knob.now != now {
-            knob.now = now;
+        if value.is_finite() && table.now(place) != now {
+            table.stand(place, now);
             self.news.push(News::Moved(id, now));
         }
-    }
-    /// Has the controller hear of where automation moves controls.
-    fn watch(&self) {
-        let (core, rode) = (Arc::downgrade(&self.core()), self.rode.clone());
-        let look = Box::new(move || {
-            // Nobody else has it once there is another list.
-            let Some(core) = core.upgrade().filter(|_| Arc::strong_count(&rode) > 1) else {
-                return false;
-            };
-            rode.pass(|id, value| core.set(id, value));
-            true
-        });
-        let _ = self.main.send(Word::Watch(look));
-    }
-    /// The controller hears of what is set, a little later and on its own thread.
-    fn pass(&self, id: u32, value: f64) {
-        let core = self.core();
-        let call = Box::new(move || core.set(id, value));
-        // If the main thread has ended, the next block tells.
-        let _ = self.main.send(Word::Call(call));
     }
     fn process(&mut self, audio: &mut [Frame; BLOCK]) -> bool {
         for side in &mut self.buses {
@@ -657,19 +671,20 @@ impl Audio {
             tell(&mut self.context, spot.as_ref());
             let [i, o] = &mut self.buses;
             // What is set in this piece, counted from where that begins.
-            self.changes.each(|id, points| {
+            let kit = &self.kit;
+            kit.changes.each(|id, points| {
                 let points = points.filter(|p| part.contains(&(p.0 as usize)));
-                points.for_each(|(at, value)| self.part.add(id, at - part.start as i32, value));
+                points.for_each(|(at, value)| kit.part.add(id, at - part.start as i32, value));
             });
-            let changes = [&self.part, &self.said];
+            let changes = [&kit.part, &kit.said];
             let part = (part.start, part.len());
             let context = &mut self.context;
             done &= core.processor.process(part, [i, o], changes, context);
-            self.part.clear();
+            kit.part.clear();
             self.context.running += part.1 as i64;
             self.heard();
         }
-        self.changes.clear();
+        self.kit.changes.clear();
         match &self.buses[1].all[self.sides[1].main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
             [left, right, ..] => {
@@ -690,30 +705,31 @@ impl Unit for Audio {
         self.tail
     }
     fn knobs(&self) -> Vec<Knob> {
-        self.knobs.clone()
+        self.kit.table.all()
     }
     fn omitted(&self) -> u32 {
-        self.omitted
+        self.kit.table.omitted
     }
     fn set(&mut self, id: u32, value: f64) {
-        for (id, value) in accepted(&self.knobs, &[(id, value)]) {
-            let knob = self.knobs.iter_mut().find(|k| k.id == id);
-            let Some(knob) = knob else { continue };
-            knob.now = value;
+        let kit = &self.kit;
+        if let Some((place, value)) = kit.table.accepts(id, value)
+            && let Some(knob) = kit.table.get(place)
+        {
+            kit.table.stand(place, value);
             let value = normal(knob, value);
-            self.changes.set(id, value);
-            self.pass(id, value);
+            kit.changes.set(id, value);
+            // The controller hears of it a little later and on its own thread.
+            kit.note(place, value);
         }
     }
     fn ride(&mut self, place: usize, at: usize, value: f64) {
-        let Some(knob) = self.knobs.get_mut(place) else {
-            return;
-        };
-        knob.now = value;
-        let value = normal(knob, value);
-        self.changes.add(knob.id, at as i32, value);
-        // The controller only hears of the last one now and then.
-        self.rode.note(place, value);
+        let kit = &self.kit;
+        if let Some(knob) = kit.table.get(place) {
+            kit.table.stand(place, value);
+            let value = normal(knob, value);
+            kit.changes.add(knob.id, at as i32, value);
+            kit.note(place, value);
+        }
     }
     fn place(&mut self, places: &Places) {
         self.places = *places;
@@ -723,7 +739,7 @@ impl Unit for Audio {
             return Err(why.into());
         }
         let core = self.core();
-        let again = core.handler.again.swap(0, Relaxed);
+        let again = core.handler.again.fetch_and(VALUES, Relaxed) & !VALUES;
         if again & RELOAD != 0 {
             // Another helper opens it with all that it has said last.
             return Err("it asks to be opened again".into());
@@ -731,11 +747,8 @@ impl Unit for Audio {
         if again & (BUS | LATE) != 0 {
             self.restart()?;
         }
-        if again & VALUES != 0 {
-            self.renew()?;
-        }
-        for (id, value) in core.handler.take() {
-            self.changes.set(id, value);
+        while let Ok((id, value)) = self.edits.pop() {
+            self.kit.changes.set(id, value);
             self.moved(id, value);
         }
         if !self.process(audio) {
@@ -761,8 +774,12 @@ impl Unit for Audio {
     }
     fn save(&mut self) {
         let (answer, answered) = sync_channel(1);
-        let core = self.core();
-        let call = Box::new(move || _ = answer.send(core.save()));
+        let (core, kit) = (self.core(), self.kit.clone());
+        let call = Box::new(move || {
+            // Its state has all that the controller is still to hear of.
+            kit.pass(&core);
+            let _ = answer.send(core.save());
+        });
         // If it has ended, `saved` tells.
         let _ = self.main.send(Word::Call(call));
         self.saved = Some(answered);
@@ -777,6 +794,9 @@ impl Unit for Audio {
         Some(saved)
     }
     fn news(&mut self, to: &mut Vec<News>) {
+        while let Ok(kit) = self.kits.pop() {
+            self.renew(kit);
+        }
         to.append(&mut self.news);
     }
 }
