@@ -79,6 +79,8 @@ pub(super) enum Command {
     /// A new name for each clip or clip group.
     Rename(Vec<((usize, usize), String)>),
     ClearGain,
+    /// The same as `Gain` for one clip, whatever is selected.
+    GainOf((usize, usize), gain_commands::Gain),
     Gain(gain_commands::Gain),
     Sync,
     Unsync,
@@ -129,7 +131,8 @@ impl Command {
     fn takes_audio(&self) -> bool {
         match self {
             Self::Consolidate | Self::Smooth(_) | Self::Fade(_) | Self::Crossfade => true,
-            Self::ClearGain | Self::Gain(_) | Self::Strip(..) | Self::Conform(_) => true,
+            Self::ClearGain | Self::Gain(_) | Self::GainOf(..) => true,
+            Self::Strip(..) | Self::Conform(_) => true,
             Self::ToMain => true,
             Self::Loop(_, fade) => fade.is_some(),
             _ => false,
@@ -150,7 +153,8 @@ impl Command {
             | Self::Notes(_) => true,
             Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
             Self::Fade(_) | Self::Crossfade => true,
-            Self::Rename(_) | Self::ClearGain | Self::Gain(_) | Self::Sync | Self::Unsync => true,
+            Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
+            Self::Gain(_) | Self::GainOf(..) => true,
             // It can only remove clips.
             Self::NudgeEnd(..) => true,
             Self::Trim(_) | Self::Nudge(..) => {
@@ -182,6 +186,8 @@ pub(super) struct Editing {
     pub dialog: Option<edit_dialogs::Dialog>,
     pub strip: Option<strip::Window>,
     pub detective: Option<detective::Detective>,
+    /// The clip whose gain icon has its menu open.
+    pub gain_icon: Option<(usize, usize)>,
     /// The selection that the last trim by nudging left, and its clips.
     pub trims: Option<(tools::Span, nudge::Held)>,
     pub times: Option<times::Window>,
@@ -1457,11 +1463,16 @@ impl Studio {
                 "Renamed".into()
             }
             Command::ClearGain => {
-                let (said, _) = self.change_gain(doc, pool, gain_commands::Gain::Clear)?;
+                let (said, _) = self.change_gain(doc, pool, gain_commands::Gain::Clear, None)?;
                 said.as_str().into()
             }
-            Command::Gain(how) => {
-                let (said, files) = self.change_gain(doc, pool, *how)?;
+            Command::Gain(_) | Command::GainOf(..) => {
+                let (how, on) = match command {
+                    Command::GainOf(clip, how) => (*how, Some(*clip)),
+                    Command::Gain(how) => (*how, None),
+                    _ => return Err("choose a command of clip gain".into()),
+                };
+                let (said, files) = self.change_gain(doc, pool, how, on)?;
                 Done {
                     files,
                     ..said.as_str().into()
