@@ -392,7 +392,8 @@ impl<T> Drop for Job<T> {
 }
 type Outline = Vec<[f32; 2]>;
 /// What plays one file, for how many seconds, and its strip.
-type Loaded = std::result::Result<(Player, f64, Track), String>;
+/// A converted copy lies in the folder, for as long as it is played.
+type Loaded = std::result::Result<(Player, f64, Track, Option<tempfile::TempDir>), String>;
 
 /// How files are played from here.
 struct Preview {
@@ -417,6 +418,7 @@ struct Heard {
     ctrl: Arc<Control>,
     mixer: Mixer,
     strip: Track,
+    _aside: Option<tempfile::TempDir>,
 }
 impl Heard {
     fn fade(&mut self, gain: f32) {
@@ -1630,15 +1632,13 @@ impl Studio {
                 let mut clip = one.tracks.remove(0).clips.remove(0);
                 let mut pool = MediaPool::default();
                 let read = pool.read(&file, LONGEST, &|| stop.load(Relaxed))?;
-                // It is in memory by now.
-                drop(aside);
                 let (rate, frames, digest) = read;
                 one.sample_rate = rate;
                 (clip.frames, clip.sha256) = (frames, Some(digest));
                 let one = clip_list::alone(&one, &project, &clip)?;
                 let player = one.audition(&project, &mut pool)?;
                 let strip = one.tracks.into_iter().next().ok_or("no audio")?;
-                Ok((player, frames as f64 / f64::from(rate), strip))
+                Ok((player, frames as f64 / f64::from(rate), strip, aside))
             };
             let _ = out.send(load().map_err(|e| e.to_string()));
         });
@@ -1666,21 +1666,22 @@ impl Studio {
             return;
         }
         let done = loaded.map_err(Box::<dyn std::error::Error>::from);
-        let done = done.and_then(|(player, length, strip)| {
+        let done = done.and_then(|(player, length, strip, aside)| {
             let mixer = player.mixer();
             let mut heard = (mixer, strip);
             heard.1.gain = self.workspace.preview.gain;
             heard.0.fade(0, &heard.1);
-            Ok((self.play_alone(player, length)?, heard))
+            Ok((self.play_alone(player, length)?, heard, aside))
         });
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.status = match done {
-            Ok((ctrl, (mixer, strip))) => {
+            Ok((ctrl, (mixer, strip), aside)) => {
                 self.workspace.heard = ctrl.map(|ctrl| Heard {
                     path: path.clone(),
                     ctrl,
                     mixer,
                     strip,
+                    _aside: aside,
                 });
                 format!("Playing {name}")
             }
