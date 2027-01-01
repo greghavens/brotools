@@ -60,6 +60,15 @@ impl Session {
         range: Range<u64>,
         close: bool,
     ) -> Result<bool> {
+        self.clear_with_groups(tracks, range, close, &BTreeSet::new())
+    }
+    pub(super) fn clear_with_groups(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        range: Range<u64>,
+        close: bool,
+        carried: &BTreeSet<groups::Key>,
+    ) -> Result<bool> {
         self.replace(tracks, &range, range.end, |clips, stop, numbers| {
             let mut kept = clips.to_vec();
             let hit = clips.iter().any(|c| c.overlaps(&range));
@@ -68,7 +77,7 @@ impl Session {
                 return Ok(kept);
             }
             for at in [range.start, range.end] {
-                cut(&mut kept, at, close, numbers)?;
+                cut_except(&mut kept, at, close, numbers, carried)?;
             }
             let gone = |c: &Clip| range.start <= c.start && c.start < range.end;
             for clip in kept.iter().filter(|c| gone(c)) {
@@ -77,6 +86,7 @@ impl Session {
             kept.retain(|c| !gone(c));
             if close {
                 let length = range.end - range.start;
+                carry_groups(&mut kept, carried, &range, false)?;
                 shove(&mut kept, range.end, stop, |start| Some(start - length))?;
             }
             Ok(kept)
@@ -127,10 +137,20 @@ impl Session {
         at: u64,
         frames: u64,
     ) -> Result<bool> {
+        self.room_with_groups(tracks, at, frames, &BTreeSet::new())
+    }
+    pub(super) fn room_with_groups(
+        &mut self,
+        tracks: &BTreeSet<usize>,
+        at: u64,
+        frames: u64,
+        carried: &BTreeSet<groups::Key>,
+    ) -> Result<bool> {
         let end = at.checked_add(frames).ok_or("no time left to insert")?;
         self.replace(tracks, &(at..end), at, |clips, stop, numbers| {
             let mut kept = clips.to_vec();
-            cut(&mut kept, at, true, numbers)?;
+            cut_except(&mut kept, at, true, numbers, carried)?;
+            carry_groups(&mut kept, carried, &(at..end), true)?;
             if stop < end {
                 return Err(NO_ROOM.into());
             }
@@ -194,6 +214,15 @@ impl Session {
 /// Cut every clip of a track that plays across this position, and the groups
 /// around them. `loops` says whether loops end there too.
 fn cut(clips: &mut Vec<Clip>, at: u64, loops: bool, numbers: &mut Numbers) -> Result<()> {
+    cut_except(clips, at, loops, numbers, &BTreeSet::new())
+}
+fn cut_except(
+    clips: &mut Vec<Clip>,
+    at: u64,
+    loops: bool,
+    numbers: &mut Numbers,
+    carried: &BTreeSet<groups::Key>,
+) -> Result<()> {
     if clips.iter().any(|c| c.holds(at)) {
         let mut parts = Vec::with_capacity(clips.len() + 1);
         for clip in clips.drain(..) {
@@ -207,7 +236,56 @@ fn cut(clips: &mut Vec<Clip>, at: u64, loops: bool, numbers: &mut Numbers) -> Re
         }
         *clips = parts;
     }
-    groups::part_groups(clips, at, loops, numbers, None)
+    let only = (!carried.is_empty()).then(|| {
+        clips
+            .iter()
+            .flat_map(Clip::group_keys)
+            .filter(|key| !carried.contains(key))
+            .collect()
+    });
+    groups::part_groups(clips, at, loops, numbers, only.as_ref())
+}
+
+/// The MIDI windows keep a single group across a time edit. Move the
+/// corners of that group on its audio members too, accounting for the
+/// shift that shove will apply to the recording's origin next.
+fn carry_groups(
+    clips: &mut [Clip],
+    carried: &BTreeSet<groups::Key>,
+    range: &Range<u64>,
+    insert: bool,
+) -> Result<()> {
+    if carried.is_empty() {
+        return Ok(());
+    }
+    let at = i128::from(range.start);
+    let length = i128::from(range.end - range.start);
+    let place = |frame: i128, ends: bool| {
+        if frame < at || (ends && frame == at) {
+            frame
+        } else if insert {
+            frame + length
+        } else {
+            (frame - length).max(at)
+        }
+    };
+    for clip in clips {
+        if !clip.group_keys().any(|key| carried.contains(&key)) {
+            continue;
+        }
+        let mut corners = clip.corners();
+        let start = i128::from(clip.start);
+        let by = place(start, false) - start;
+        for (key, points) in clip.group_keys().zip(&mut corners) {
+            if carried.contains(&key) {
+                for (n, p) in points.iter_mut().enumerate() {
+                    *p = place(*p, n == 1 || n == 2) - by;
+                }
+            }
+        }
+        clip.put_corners(&corners)?;
+    }
+    Ok(())
 }
 /// Where the first locked clip plays from this position on.
 pub(super) fn stop(clips: &[Clip], from: u64) -> u64 {
