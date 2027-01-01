@@ -160,6 +160,56 @@ fn listed_time_stamps_follow_source_trims_and_spot_without_changing_media() -> R
     assert_eq!(doc(&w), &before);
     Ok(())
 }
+#[test]
+fn compact_makes_new_media_and_keeps_the_original_and_undo() -> Result<()> {
+    let mut w = listed()?;
+    let home = w.studio.path.parent().unwrap().to_owned();
+    let original = std::fs::read(home.join("one.wav"))?;
+    let d = w.studio.doc.as_mut().unwrap();
+    let clip = &mut d.loose[0];
+    clip.offset = 1200;
+    clip.props.sync = Some(1500);
+    let row = clip.row();
+    d.stamp_listed(&row, Some(2400))?;
+    let before = doc(&w).clone();
+    let mut failed = before.clone();
+    failed.loose[1].media = "absent.wav".into();
+    let batch = [row.clone(), failed.loose[1].row()].into();
+    let old = failed.clone();
+    assert!(
+        failed
+            .compact_listed(&w.studio.path, &batch, &Default::default())
+            .is_err()
+    );
+    assert_eq!(failed, old);
+    assert_eq!(std::fs::read_dir(home.join("Audio Files"))?.count(), 0);
+    w.studio.compact_rows([row].into())?;
+    let until = Instant::now() + Duration::from_secs(20);
+    while w.studio.is_exporting() {
+        assert!(Instant::now() < until);
+        w.frame(vec![]);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let part = &doc(&w).loose[0];
+    assert_ne!(part.media, before.loose[0].media, "{}", w.studio.status);
+    assert_eq!(
+        (
+            part.offset,
+            part.frames,
+            part.props.sync,
+            part.user_stamp(48000)
+        ),
+        (0, 24000, Some(300), Some(2400))
+    );
+    assert_eq!(
+        brotools_engine::inspect_wav(&home.join(&part.media))?.1,
+        24000
+    );
+    assert_eq!(std::fs::read(home.join("one.wav"))?, original);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
 fn spot(w: &mut Window, name: &str) -> Result<Pos2> {
     // The list is below the tracks, which can show the same name.
     let texts = w.shapes(vec![]);
