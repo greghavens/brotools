@@ -3221,7 +3221,8 @@ impl Studio {
             );
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
             for (n, (at, text)) in marks.iter().enumerate() {
-                let song_flag = name == "Tempo" && *at == doc.song.as_ref().map_or(0, |s| s.start);
+                let song_flag = matches!(name, "Tempo" | "Manual Tempo")
+                    && *at == doc.song.as_ref().map_or(0, |s| s.start);
                 let at = x(*at);
                 p.vline(at, row.y_range(), Stroke::new(1_f32, ink));
                 // What began ahead of the view would only show its last digit.
@@ -3307,8 +3308,16 @@ impl Studio {
                 .into_iter()
                 .map(|(at, micros)| (at, format!("♩{:.2}", 60e6 / f64::from(micros))))
                 .collect::<Vec<_>>();
-            let back = C::from_rgb(0, 100, 68);
-            let row = ruler("Tempo", back, C::from_rgb(94, 177, 142), &marks);
+            let row = if doc.manual_tempo().is_some() {
+                ruler("Manual Tempo", plain.0, plain.1, &marks)
+            } else {
+                ruler(
+                    "Tempo",
+                    C::from_rgb(0, 100, 68),
+                    C::from_rgb(94, 177, 142),
+                    &marks,
+                )
+            };
             if response.double_clicked() && pointer_at.is_some_and(|at| row.contains(at)) {
                 open_tempo = true;
             }
@@ -4746,7 +4755,11 @@ impl Studio {
             self.press_location(number, press);
         }
         if open_tempo {
-            self.open_tempo();
+            if self.conductor() {
+                self.open_tempo();
+            } else {
+                self.open_manual();
+            }
         }
         if let Some(at) = identify {
             self.ask_trigger(at);
