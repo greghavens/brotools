@@ -212,6 +212,28 @@ fn a_session_becomes_a_new_ptx_session() {
     );
     assert_eq!(duplicate.tracks[1].name, "Lead");
 
+    // The first audio track's attempted rename must not shadow the real bus.
+    let mut edited = saved.session.clone();
+    let mut more = edited.tracks[0].clone();
+    more.origin = None;
+    more.name = "Double".into();
+    more.routing.output = Some("Verb".into());
+    edited.tracks[0].name = "Verb".into();
+    edited.tracks.push(more);
+    let out = saved.original.unwrap().rewrite(&edited).unwrap();
+    let added = out.reopened.tracks.iter().find(|t| t.name == "Double");
+    assert_eq!(
+        added.and_then(|t| t.routing.output.as_deref()),
+        Some("Verb"),
+        "{:?}",
+        out.missing
+    );
+    assert!(
+        out.missing.iter().any(|s| s.contains("name")),
+        "{:?}",
+        out.missing
+    );
+
     let empty = Session {
         tracks: vec![],
         ..now.clone()
