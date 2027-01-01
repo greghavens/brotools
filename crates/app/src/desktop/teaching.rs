@@ -590,16 +590,23 @@ impl Surfaces {
             }
         });
         ui.separator();
-        lesson.details(ui);
-        if !lesson.said.is_empty() {
-            ui.colored_label(skin::ORANGE, &lesson.said);
-        }
-        let worker = self.desks.get(lesson.desk).map(|d| &d.worker);
-        if let Some(Ok(worker)) = worker {
-            for e in open(&worker.board).errors.iter().flatten() {
-                ui.colored_label(C::LIGHT_RED, e);
+        // Always as high, so that nothing above moves away from a hand.
+        let size = vec2(ui.available_width(), 78.);
+        let part = ui.allocate_exact_size(size, egui::Sense::hover()).0;
+        let mut part = ui.new_child(egui::UiBuilder::new().max_rect(part));
+        let all = egui::ScrollArea::vertical().auto_shrink(false);
+        all.id_salt("taught").show(&mut part, |ui| {
+            lesson.details(ui);
+            if !lesson.said.is_empty() {
+                ui.colored_label(skin::ORANGE, &lesson.said);
             }
-        }
+            let worker = self.desks.get(lesson.desk).map(|d| &d.worker);
+            if let Some(Ok(worker)) = worker {
+                for e in open(&worker.board).errors.iter().flatten() {
+                    ui.colored_label(C::LIGHT_RED, e);
+                }
+            }
+        });
         ui.separator();
         ui.horizontal(|ui| {
             done = ui.button("Done").clicked();

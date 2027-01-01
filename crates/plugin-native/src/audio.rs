@@ -1,5 +1,5 @@
 //! The audio of one plug-in, on the thread that speaks with Bro Tools.
-use super::host::{ENDED, Ports, Ready, Stopped, Tools, Wishes, Word, turn};
+use super::host::{ENDED, Ports, Ready, Stopped, Tools, Wishes, Word, spread, turn};
 use super::pane::{Line, Said, TAKES};
 use brotools_hosting::{
     Frame, Result, Unit,
@@ -77,6 +77,7 @@ struct Buffers {
     all: Vec<Vec<[f32; BLOCK]>>,
     ports: AudioPorts,
     main: usize,
+    key: Option<usize>,
 }
 impl Buffers {
     fn new(ports: &Ports) -> Self {
@@ -85,6 +86,7 @@ impl Buffers {
             all: ports.channels.iter().map(channels).collect(),
             ports: AudioPorts::with_capacity(ports.channels.iter().sum(), ports.channels.len()),
             main: ports.main,
+            key: ports.key.as_ref().map(|k| k.0),
         }
     }
 }
@@ -107,6 +109,9 @@ pub(super) struct Clap {
     /// When it has played last.
     ran: Instant,
     line: Line,
+    /// What the key input is called, and what it gets with the next block.
+    key: Option<String>,
+    side: Option<[Frame; BLOCK]>,
     /// Blocks that have failed, up to the last.
     fails: u32,
     news: Vec<News>,
@@ -143,6 +148,8 @@ impl Clap {
             held: Vec::with_capacity(KNOBS),
             ran: Instant::now(),
             line: Line::new(&main),
+            key: ready.ports[0].key.as_ref().map(|k| k.1.clone()),
+            side: None,
             fails: 0,
             news: Vec::with_capacity(KNOBS),
             events: EventBuffer::with_capacity(EVENTS),
@@ -221,18 +228,13 @@ impl Clap {
             .iter_mut()
             .flatten()
             .for_each(|c| c.fill(0.));
-        match &mut self.input.all[self.input.main][..] {
-            [one] => {
-                for (x, frame) in one.iter_mut().zip(&*audio) {
-                    *x = (frame[0] + frame[1]) / 2.;
-                }
-            }
-            [left, right, ..] => {
-                for (n, frame) in audio.iter().enumerate() {
-                    (left[n], right[n]) = (frame[0], frame[1]);
-                }
-            }
-            [] => {}
+        spread(&mut self.input.all[self.input.main], audio);
+        let side = self.side.take();
+        // The others say that they never change.
+        let key = self.input.key;
+        let key = key.filter(|n| side.is_some() && *n != self.input.main);
+        if let Some((n, side)) = key.zip(side) {
+            spread(&mut self.input.all[n], &side);
         }
         let main = self.input.main;
         let ports = self.input.all.iter_mut().enumerate();
@@ -241,7 +243,8 @@ impl Clap {
             AudioPortBuffer {
                 latency: 0,
                 channels: AudioPortBufferType::f32_input_only(
-                    channels.map(move |c| InputChannel::from_buffer(c, n != main)),
+                    channels
+                        .map(move |c| InputChannel::from_buffer(c, n != main && Some(n) != key)),
                 ),
             }
         }));
@@ -408,6 +411,12 @@ impl Unit for Clap {
             self.news.push(News::Tail(tail));
         }
         Ok(())
+    }
+    fn key(&self) -> Option<String> {
+        self.key.clone()
+    }
+    fn hear(&mut self, key: Option<&[Frame; BLOCK]>) {
+        self.side = key.copied();
     }
     fn check(&self) -> Result<()> {
         self.line.check()

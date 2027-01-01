@@ -4,7 +4,7 @@
 //! once.
 use super::{
     auc::{self, ASYNC, About, CONTROLS, Code, FIGURES, INPUT, Instance, OUTPUT},
-    host::{ENDED, Maker, Word},
+    host::{ENDED, Maker, Word, key_name},
     vst3::there,
 };
 use brotools_hosting::{
@@ -111,6 +111,8 @@ fn frames(seconds: f64, rate: u32) -> u32 {
 struct Core {
     unit: Instance,
     rate: u32,
+    /// Its key input has a source.
+    keyed: bool,
     begun: Mutex<bool>,
 }
 impl Core {
@@ -140,11 +142,14 @@ impl Core {
             }
         }
         let mut why = None;
-        for channels in [[2, 2], [1, 2], [1, 1], [2, 1]] {
-            match self.unit.begin(self.rate, channels) {
+        let keyed = self.keyed && self.unit.elements(INPUT) > 1;
+        let keys = if keyed { &[2, 1][..] } else { &[0] };
+        let all = [[2, 2], [1, 2], [1, 1], [2, 1]].into_iter();
+        for (channels, key) in all.flat_map(|c| keys.iter().map(move |k| (c, *k))) {
+            match self.unit.begin(self.rate, channels, key) {
                 Ok(()) => {
                     *self.begun() = true;
-                    if self.unit.plays(self.rate, channels) {
+                    if self.unit.plays(self.rate, channels, keyed) {
                         return Ok(channels);
                     }
                     // Only a unit that has stopped can be told of other channels.
@@ -233,6 +238,9 @@ struct Audio {
     core: Option<Arc<Core>>,
     main: Sender<Word>,
     channels: [u32; 2],
+    /// What the key input is called, and what it gets with the next block.
+    key: Option<String>,
+    side: Option<[Frame; BLOCK]>,
     latency: u32,
     tail: u32,
     table: Arc<Table>,
@@ -257,11 +265,13 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let (id, _) = parts_of(AU, how.name).ok_or("this names no plug-in")?;
     let code = code(id).ok_or("this names no Audio Unit")?;
     let (rate, state) = (how.rate, how.state.map(Vec::from));
+    let keyed = how.keyed;
     let values = how.values.to_vec();
     let made = there(&main, move || -> Result<_> {
         let core = Core {
             unit: Instance::make(code)?,
             rate,
+            keyed,
             begun: Mutex::new(false),
         };
         if let Some(state) = &state {
@@ -276,9 +286,10 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         // All that it has told of until now is in what follows.
         core.unit.heard(u32::MAX);
         let (figures, knobs) = (core.figures()?, core.knobs());
-        Ok((Arc::new(core), channels, figures, knobs))
+        let key = core.unit.key().map(|k| key_name(k.as_bytes()));
+        Ok((Arc::new(core), (channels, key), figures, knobs))
     })?;
-    let (core, channels, [latency, tail], (knobs, omitted)) = made?;
+    let (core, (channels, key), [latency, tail], (knobs, omitted)) = made?;
     let had = Arc::<AtomicU64>::default();
     let (mut maker, tables) = Maker::new(had.clone());
     let stamp = maker.stamp();
@@ -306,6 +317,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         core: Some(core),
         main,
         channels,
+        key,
+        side: None,
         latency,
         tail,
         table,
@@ -370,6 +383,12 @@ impl Unit for Audio {
             self.moves.push((knob.id, at, value));
         }
     }
+    fn key(&self) -> Option<String> {
+        self.key.clone()
+    }
+    fn hear(&mut self, key: Option<&[Frame; BLOCK]>) {
+        self.side = key.copied();
+    }
     fn place(&mut self, places: &Places) {
         self.places = *places;
     }
@@ -381,6 +400,7 @@ impl Unit for Audio {
         if core.unit.heard(FIGURES) != 0 {
             self.measure()?;
         }
+        let side = self.side.take();
         let mut done = Ok(());
         // It can only be told of one place at a time.
         for (part, spot) in self.places.pieces() {
@@ -398,7 +418,11 @@ impl Unit for Audio {
                 .place(spot.as_ref(), core.rate, self.next == frame);
             // It stays where it is while nothing plays.
             self.next = spot.map(|s| s.frame + if s.plays { part.len() as i64 } else { 0 });
-            done = done.and(core.unit.render(&mut audio[part], self.channels));
+            done = done.and(core.unit.render(
+                &mut audio[part.clone()],
+                side.as_ref().map(|s| &s[part]),
+                self.channels,
+            ));
         }
         self.moves.clear();
         self.had.store(self.edit, Release);

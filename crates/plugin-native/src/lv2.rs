@@ -2,7 +2,7 @@
 //! the main thread, by way of `Word::Call`. Their audio runs on the thread that speaks
 //! with Bro Tools, which waits for the main one wherever both may not go on at once.
 use super::{
-    host::{ENDED, Word},
+    host::{ENDED, Word, key_name},
     lv2c::{Instance, Memory, Property, WAITS, check, find},
     lv2u::{NONE, Values, Window},
     pane::{Line, Opened, Said, Size, TAKES, View},
@@ -160,6 +160,9 @@ struct Audio {
     ports: Vec<Memory>,
     /// The ports for the track, in and out.
     ways: [Vec<usize>; 2],
+    /// Those of the key input, and what that gets with the next block.
+    key: Vec<usize>,
+    side: Option<[Frame; BLOCK]>,
     latency: u32,
     tail: u32,
     knobs: Vec<Knob>,
@@ -274,6 +277,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         main,
         ports: plugin.ports.iter().map(memory).collect(),
         ways: [plugin.main(true), plugin.main(false)],
+        key: plugin.key().map(|k| k.0).unwrap_or_default(),
+        side: None,
         latency: 0,
         tail: if plugin.rings { rate * RINGS } else { 0 },
         lines: all.iter().map(|k| port(&plugin, k.id)).collect(),
@@ -395,6 +400,16 @@ impl Audio {
         }
     }
 }
+/// Puts the sound of a track into one port or into two.
+fn enter(ports: &mut [Memory], to: &[usize], from: &[Frame; BLOCK]) {
+    for (side, n) in to.iter().enumerate() {
+        let own = ports[*n].floats().iter_mut().zip(from);
+        match to.len() {
+            1 => own.for_each(|(x, f)| *x = (f[0] + f[1]) / 2.),
+            _ => own.for_each(|(x, f)| *x = f[side]),
+        }
+    }
+}
 impl Unit for Audio {
     fn latency(&self) -> u32 {
         self.latency
@@ -432,17 +447,9 @@ impl Unit for Audio {
             return Err(why.into());
         }
         self.quiet();
-        match self.ways[0][..] {
-            [left, right] => {
-                for (side, n) in [left, right].into_iter().enumerate() {
-                    let to = self.ports[n].floats().iter_mut();
-                    to.zip(&*audio).for_each(|(x, frame)| *x = frame[side]);
-                }
-            }
-            _ => {
-                let to = self.ports[self.ways[0][0]].floats().iter_mut();
-                to.zip(&*audio).for_each(|(x, f)| *x = (f[0] + f[1]) / 2.);
-            }
+        enter(&mut self.ports, &self.ways[0], audio);
+        if let Some(side) = self.side.take() {
+            enter(&mut self.ports, &self.key, &side);
         }
         self.tell();
         self.core().instance.run(BLOCK)?;
@@ -457,6 +464,12 @@ impl Unit for Audio {
         self.latency = self.late()?;
         self.show_values();
         Ok(())
+    }
+    fn key(&self) -> Option<String> {
+        self.plugin.key().map(|k| key_name(k.1.as_bytes()))
+    }
+    fn hear(&mut self, key: Option<&[Frame; BLOCK]>) {
+        self.side = key.copied();
     }
     fn check(&self) -> Result<()> {
         self.line.check()

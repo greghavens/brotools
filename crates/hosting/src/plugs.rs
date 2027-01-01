@@ -3,6 +3,7 @@
 use super::{
     Helper, Hosting, State,
     clap::FORMATS,
+    keep::Older,
     print::Print,
     scan::{List, Placed},
     settings::{Request, lock},
@@ -28,6 +29,8 @@ const CHANGES: usize = 3;
 const WITHIN: Duration = Duration::from_secs(60);
 /// How long it is told that something went wrong and is over.
 const TELLS: Duration = Duration::from_secs(20);
+/// How often one is opened again for its key input because it has changed meanwhile.
+const LOOKS: u32 = 2;
 
 enum What {
     /// The one from before plays on meanwhile, if there is one.
@@ -40,6 +43,11 @@ struct Entry {
     /// What the session has of it now. Whatever is opened has to agree with it.
     want: Foreign,
     rate: u32,
+    /// Its key input has a source, for which it is opened in another way.
+    keyed: bool,
+    /// Why it is still open as before, as it did not say its state. If the user tries once
+    /// more it goes on without that.
+    unsaid: Option<String>,
     what: What,
     /// Which opening this waits for.
     turn: u64,
@@ -55,6 +63,15 @@ struct Entry {
 impl Entry {
     fn is_for(&self, kept: &Foreign, rate: u32) -> bool {
         (&self.want.format, &self.want.id, self.rate) == (&kept.format, &kept.id, rate)
+    }
+    /// Whether it has to be opened again, as its key input has got a source or lost it.
+    fn is_rekeyed(&mut self, keyed: bool) -> bool {
+        if let What::Open(hosting) = &self.what
+            && hosting.fits(keyed)
+        {
+            self.keyed = keyed;
+        }
+        self.keyed != keyed
     }
     fn hosting(&self) -> Option<&Arc<Hosting>> {
         match &self.what {
@@ -124,9 +141,13 @@ fn alive(tracks: &mut [Track]) -> impl Iterator<Item = (&str, &mut Foreign)> {
     })
 }
 fn seen(tracks: &[Track]) -> impl Iterator<Item = (&str, &Foreign)> {
+    keyed(tracks).map(|(track, kept, _)| (track, kept))
+}
+/// The same, and whether their key inputs have a source.
+fn keyed(tracks: &[Track]) -> impl Iterator<Item = (&str, &Foreign, bool)> {
     tracks.iter().flat_map(|t| {
         let own = t.inserts.iter().skip(held(t));
-        own.filter_map(|i| Some((&*t.name, i.foreign.as_ref()?)))
+        own.filter_map(|i| Some((&*t.name, i.foreign.as_ref()?, i.key.is_some())))
     })
 }
 /// Gives each insert a number of its own, those in frozen audio as well. Of several
@@ -212,9 +233,11 @@ impl Plugs {
     pub fn retry(&self) {
         let mut all = lock(&self.0.all);
         let failed = all.values().filter(|e| matches!(e.what, What::Failed(_)));
-        let failed = failed.map(|e| (e.want.clone(), e.rate)).collect::<Vec<_>>();
-        for (kept, rate) in failed {
-            self.open(&mut all, &kept, rate);
+        let failed = failed
+            .map(|e| (e.want.clone(), e.rate, e.keyed))
+            .collect::<Vec<_>>();
+        for (kept, rate, keyed) in failed {
+            self.open(&mut all, &kept, (rate, keyed));
         }
     }
     /// What finds the file of a plug-in, and makes sure that it still is the one that
@@ -242,10 +265,12 @@ impl Plugs {
     }
     /// Has a thread open what the session has, for as long as nobody wants another in
     /// its place.
-    fn open(&self, all: &mut All, kept: &Foreign, rate: u32) {
+    fn open(&self, all: &mut All, kept: &Foreign, (rate, keyed): (u32, bool)) {
         let turn = self.0.turns.fetch_add(1, Relaxed) + 1;
         let old = all.remove(&kept.instance);
         let changes = old.as_ref().map(|o| o.changes.clone());
+        let unsaid = old.as_ref().and_then(|o| o.unsaid.clone());
+        let insists = unsaid.is_some();
         // One of the same kind plays on until the new one is there.
         let old = old.filter(|o| o.is_for(kept, rate));
         let hosting = old.as_ref().and_then(Entry::hosting).cloned();
@@ -255,6 +280,8 @@ impl Plugs {
         let entry = Entry {
             want: kept.clone(),
             rate,
+            keyed,
+            unsaid,
             what: What::Opening(hosting),
             turn,
             changes: changes.unwrap_or_default(),
@@ -264,6 +291,8 @@ impl Plugs {
         };
         all.insert(kept.instance, entry);
         let (own, instance) = (Arc::downgrade(&self.0), kept.instance);
+        // Only for its key input. What it has not said yet goes along.
+        let mut looks = 0;
         let helper = self.0.helper.clone();
         let mut list = self.list();
         let mut find = self.finder(&list, kept);
@@ -273,23 +302,49 @@ impl Plugs {
                 let Some(inner) = own.upgrade().map(Self) else {
                     return;
                 };
-                let want = {
+                let (known, old) = {
                     let all = lock(&inner.0.all);
                     let entry = all.get(&instance).filter(|e| e.turn == turn);
                     let Some(entry) = entry else { return };
-                    entry.want.clone()
+                    let old = entry.hosting().filter(|h| !h.fits(keyed)).cloned();
+                    (entry.want.clone(), old)
                 };
-                let before = lock(&inner.0.before).get(&instance).cloned();
+                let mut want = known.clone();
+                if let Some(old) = &old
+                    && let Err(why) = old.latest(&mut want)
+                {
+                    if !insists {
+                        return inner.keep_old(instance, turn, old, &why);
+                    }
+                    old.note(&mut want);
+                }
+                let before = match &old {
+                    Some(old) => Some(old.before()),
+                    None => lock(&inner.0.before).get(&instance).cloned(),
+                };
                 // It takes a while, and the session may close.
                 drop(inner);
                 let made = find(&|| Ok(())).and_then(|name| {
                     let before = before.unwrap_or_default();
-                    let made = Hosting::open_again(helper.clone(), &name, rate, &want, before);
+                    let made =
+                        Hosting::open_again(helper.clone(), &name, rate, (&want, keyed), before);
                     made.map_err(|e| format!("cannot be opened: {e}"))
                 });
+                // It may have been changed once more meanwhile.
+                let mut last = want.clone();
+                looks += 1;
+                let old_now = old.as_ref().filter(|_| made.is_ok() && looks < LOOKS);
+                let said = old_now.map(|old| (old, old.latest(&mut last)));
                 let Some(inner) = own.upgrade().map(Self) else {
                     return;
                 };
+                match said {
+                    Some((old, Err(why))) if !insists => {
+                        return inner.keep_old(instance, turn, old, &why);
+                    }
+                    Some((_, Ok(()))) if last.state != want.state => continue,
+                    _ => {}
+                }
                 let mut all = lock(&inner.0.all);
                 // Nobody may wait for it any more. It ends here then.
                 let entry = all.get_mut(&instance).filter(|e| e.turn == turn);
@@ -303,14 +358,21 @@ impl Plugs {
                 if let Ok(hosting) = &made {
                     // Only one that is opened anew takes another state, or lets go of a
                     // control that it was opened with.
-                    let same = entry.want.state == want.state;
-                    if !same || !hosting.follow(&entry.want.values) {
+                    let same = [&known, &want].map(|w| w.state == entry.want.state);
+                    let mut values = entry.want.clone();
+                    if let Some(old) = &old {
+                        old.note(&mut values);
+                    }
+                    // One that says another state each time is not waited for.
+                    let other = same == [false; 2] && !(old.is_some() && looks >= LOOKS);
+                    if other || !hosting.follow(&values.values) {
                         continue;
                     }
                     if let Some(left) = hosting.left_out() {
                         entry.notes.push((left, Instant::now()));
                     }
                 }
+                entry.unsaid = None;
                 entry.what = match made {
                     Ok(hosting) => What::Open(hosting),
                     Err(why) => What::Failed(why),
@@ -327,6 +389,25 @@ impl Plugs {
             entry.since = self.tell();
         }
     }
+    /// It cannot say what it has by now, so nobody takes its place.
+    fn keep_old(&self, instance: u64, turn: u64, old: &Arc<Hosting>, why: &str) {
+        let mut all = lock(&self.0.all);
+        let Some(entry) = all.get_mut(&instance).filter(|e| e.turn == turn) else {
+            return;
+        };
+        let why = format!(
+            "The key input is not used, as {why}. Take it away and choose it again to go on \
+             with the last known settings"
+        );
+        entry.unsaid = Some(why.clone());
+        entry.notes.push((why, Instant::now()));
+        entry.what = What::Open(old.clone());
+        entry.since = self.tell();
+    }
+    /// Whether the one that is there is open for a key input, or without, as it has to be.
+    pub fn fits(&self, instance: u64, keyed: bool) -> bool {
+        self.hosting(instance).is_some_and(|h| h.fits(keyed))
+    }
     /// The one that plays this, if it is open. Whoever wants to know more asks
     /// `trouble`.
     pub fn hosting(&self, instance: u64) -> Option<Arc<Hosting>> {
@@ -341,7 +422,11 @@ impl Plugs {
     /// Why it does not play now, or what the user should know of it.
     pub fn trouble(&self, instance: u64) -> Option<String> {
         let all = lock(&self.0.all);
-        match &all.get(&instance)?.what {
+        let entry = all.get(&instance)?;
+        match &entry.what {
+            What::Open(hosting) if entry.unsaid.is_some() && !hosting.fits(entry.keyed) => {
+                entry.unsaid.clone()
+            }
             What::Open(hosting) => {
                 let states = hosting.statuses();
                 let bad = states.iter().find(|s| s.state() != State::Running);
@@ -397,11 +482,18 @@ impl Plugs {
     /// plug-in is opened again with what the session has.
     pub fn follow(&self, doc: &Session) {
         let rate = doc.sample_rate;
-        for (_, kept) in seen(&doc.tracks) {
+        for (_, kept, keyed) in keyed(&doc.tracks) {
             let own = self.own(kept, rate);
-            if own.is_some_and(|h| !h.follow(&kept.values)) {
-                self.open(&mut lock(&self.0.all), kept, rate);
+            let lost = own.is_some_and(|h| !h.follow(&kept.values));
+            let mut all = lock(&self.0.all);
+            if lost
+                || all
+                    .get_mut(&kept.instance)
+                    .is_some_and(|e| e.is_rekeyed(keyed))
+            {
+                self.open(&mut all, kept, (rate, keyed));
             }
+            drop(all);
             self.want(kept, rate);
         }
     }
@@ -529,7 +621,8 @@ impl Plugs {
                 entry.changes.clear();
                 entry.since = self.tell();
             } else {
-                self.open(&mut all, &want, rate);
+                let keyed = entry.keyed;
+                self.open(&mut all, &want, (rate, keyed));
             }
         }
         let inserts = doc.tracks.iter().flat_map(|t| &t.inserts);
@@ -614,15 +707,21 @@ impl Hosts for Plugs {
         }
         let mut all = lock(&self.0.all);
         if all
-            .get(&kept.instance)
-            .is_none_or(|e| !e.is_for(kept, rate))
+            .get_mut(&kept.instance)
+            .is_none_or(|e| !e.is_for(kept, rate) || how == Use::Play && e.is_rekeyed(place.keyed))
         {
-            self.open(&mut all, kept, rate);
+            self.open(&mut all, kept, (rate, place.keyed));
         }
         let Some(entry) = all.get(&kept.instance) else {
             return label("cannot be opened");
         };
         match (entry.hosting(), &entry.what) {
+            (Some(hosting), what) if how == Use::Play && !hosting.fits(place.keyed) => {
+                Hosted(Arc::new(Older {
+                    hosting: hosting.clone(),
+                    opens: matches!(what, What::Opening(_)),
+                }))
+            }
             (Some(hosting), _) if how == Use::Play => Hosted(hosting.clone()),
             (Some(hosting), _) => Hosted(Arc::new(Quiet(hosting.latency(), hosting.tail()))),
             (_, What::Failed(why)) => label(why),

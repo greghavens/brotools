@@ -384,6 +384,8 @@ pub(super) struct Workspace {
     heard: Option<(PathBuf, Arc<Control>)>,
     /// Where the window is.
     area: Option<Rect>,
+    /// Whether it has the keys, while it is open.
+    front: Option<bool>,
     /// A session that waits for the answer what becomes of the changes.
     pub leaving: Option<PathBuf>,
     /// The next session may be opened over them.
@@ -767,11 +769,24 @@ impl Studio {
             self.close_workspace();
         }
     }
+    /// Letters that are typed while it is in front are no commands of the session.
+    pub(super) fn claim_letters(&self, ctx: &egui::Context) {
+        if self.workspace.front == Some(true) {
+            let letter = |e: &egui::Event| match e {
+                egui::Event::Key { key, modifiers, .. } => {
+                    let plain = !modifiers.command && !modifiers.ctrl && !modifiers.alt;
+                    plain && (egui::Key::A..=egui::Key::Z).contains(key)
+                }
+                _ => false,
+            };
+            ctx.input_mut(|i| i.events.retain(|e| !letter(e)));
+        }
+    }
     fn close_workspace(&mut self) {
         let own = &mut self.workspace;
         own.open = false;
         (own.scan, own.finding, own.wave) = (None, None, None);
-        own.area = None;
+        (own.area, own.front) = (None, None);
         self.hush_file();
     }
     /// It lies in the main window, as files are dragged from it to the tracks.
@@ -815,6 +830,8 @@ impl Studio {
                     ui.allocate_rect(all, egui::Sense::hover());
                 });
             });
+        let layer = shown.as_ref().map(|s| s.response.layer_id);
+        window::leads(ctx, layer, &mut own.front);
         own.area = shown.map(|s| s.response.rect);
         if own.busy() || playing.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));

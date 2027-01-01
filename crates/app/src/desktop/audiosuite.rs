@@ -69,13 +69,20 @@ fn bench(rate: u32, all: impl Iterator<Item = Insert>) -> Session {
     }
 }
 /// How it is played there. Does not wait.
-fn hosted(plugs: &Plugs, kept: &Foreign, rate: u32, how: Use, progress: &Progress) -> Hosted {
+fn hosted(
+    plugs: &Plugs,
+    (kept, keyed): (&Foreign, bool),
+    rate: u32,
+    how: Use,
+    progress: &Progress,
+) -> Hosted {
     plugs.host(
         kept,
         &Place {
             track: TRACK,
             rate,
             how,
+            keyed,
             watch: Some(progress.watch()),
         },
     )
@@ -419,7 +426,8 @@ impl Studio {
             own.job.insert = track.inserts.remove(0);
             if let Some(kept) = &own.job.insert.foreign {
                 // Opens it, if it is not.
-                hosted(plugs, kept, rate, Use::Look, &Progress::default());
+                let keyed = own.job.insert.key.is_some();
+                hosted(plugs, (kept, keyed), rate, Use::Look, &Progress::default());
             }
             track.inserts.push(own.job.insert.clone());
         }
@@ -498,7 +506,7 @@ impl Studio {
                 plugs.follow(&part);
             }
             let there = match live {
-                true => plugs.hosting(kept.instance).is_some(),
+                true => plugs.fits(kept.instance, job.insert.key.is_some()),
                 false => plugs.is_open(kept.instance),
             };
             if !there {
@@ -517,6 +525,7 @@ impl Studio {
                 if let (Some(plugs), Some(kept)) = (&plugs, &other) {
                     let hosting = plugs.hosting(kept.instance);
                     let ring = hosting.map_or(0., |h| h.rings()).max(ring);
+                    let kept = (kept, job.insert.key.is_some());
                     let played = hosted(plugs, kept, rate, Use::Play, &quick);
                     live.insert.outside = Some(Hosted(Arc::new(Rings(played.clone(), ring))));
                     own = Some((played, ring));
@@ -552,6 +561,7 @@ impl Studio {
                         }
                         job.insert = part.tracks.remove(0).inserts.remove(0);
                         let kept = job.insert.foreign.as_ref().ok_or("choose a plug-in")?;
+                        let kept = (kept, job.insert.key.is_some());
                         let own = hosted(plugs, kept, rate, Use::Print, &told);
                         job.insert.outside = Some(own);
                     }
@@ -845,7 +855,15 @@ impl Studio {
         );
         ui.painter().rect_filled(all, 0., BAR);
         let mut asked = None;
-        self.audiosuite_head(ui, all.min, own, s.is_some_and(|s| s.keyed), &mut asked);
+        let keyed = match &own.job.insert.foreign {
+            None => s.is_some_and(|s| s.keyed),
+            Some(kept) => {
+                let plugs = self.suites.plugs.as_ref();
+                let hosting = plugs.and_then(|p| p.hosting(kept.instance));
+                own.job.insert.key.is_some() || hosting.is_some_and(|h| h.key().is_some())
+            }
+        };
+        self.audiosuite_head(ui, all.min, own, keyed, &mut asked);
         let foot = pos2(all.left(), all.bottom() - FOOT);
         let error = self.status.starts_with("Error");
         let mut body = Rect::from_min_max(all.min + vec2(0., HEAD), pos2(all.right(), foot.y));
@@ -918,7 +936,8 @@ impl Studio {
         }
         let now = own.order(preview.doc.sample_rate);
         if let (Some(plugs), Some(kept)) = (&self.suites.plugs, &now.insert.foreign)
-            && plugs.is_opening(kept.instance)
+            && (plugs.is_opening(kept.instance)
+                || !plugs.fits(kept.instance, now.insert.key.is_some()))
         {
             // What plays goes on until the one with the other settings is there.
             return;
@@ -929,6 +948,7 @@ impl Studio {
             && let Some(hosting) = plugs.hosting(kept.instance)
         {
             let rate = preview.doc.sample_rate;
+            let kept = (kept, now.insert.key.is_some());
             let there = hosted(plugs, kept, rate, Use::Play, &Progress::default());
             let mut anew = there != *played;
             let tail = hosting.rings();

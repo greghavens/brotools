@@ -299,6 +299,21 @@ pub(super) fn click_keys(press: &egui::Response) -> egui::Modifiers {
 pub(super) fn choices(press: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
     egui::Popup::menu(press).show(|ui| scrolled(ui, add));
 }
+/// Whether a window inside of the main one has the keys: it has just opened, or was clicked
+/// last. What pops up, as a menu, changes nothing of that.
+pub(super) fn leads(
+    ctx: &egui::Context,
+    own: Option<egui::LayerId>,
+    front: &mut Option<bool>,
+) -> bool {
+    let at = ctx.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.any_pressed()));
+    let over = at.and_then(|at| ctx.layer_id_at(at));
+    let over = over.filter(|l| l.order <= egui::Order::Middle);
+    if let (Some(over), Some(front)) = (over, front.as_mut()) {
+        *front = Some(over) == own;
+    }
+    *front.get_or_insert(true)
+}
 /// Content of a pop-up that is never higher than its window.
 pub(super) fn scrolled(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     let room = (ui.ctx().content_rect().height() - 24.).max(16.);

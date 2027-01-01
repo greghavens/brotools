@@ -284,13 +284,13 @@ pub(super) fn choice(ui: &mut egui::Ui, all: Rect, own: &mut Own) {
         ),
         (91., 39., "Sliders", "Show all controls as sliders", true),
     ] {
-        let face = skin::Key::new(name, help).lit(own.sliders == sliders, skin::HEAD);
+        let face = skin::Key::new(name, help).lit(own.sliders == sliders, skin::PICKED);
         if window::plate(ui, at(x, wide), face, name).clicked() && own.sliders != sliders {
             (own.sliders, own.why) = (sliders, None);
         }
     }
     if let Some(why) = &own.why {
-        let place = Rect::from_min_max(all.min + vec2(141., 63.), all.max - vec2(8., 4.));
+        let place = Rect::from_min_max(all.min + vec2(270., 63.), all.max - vec2(8., 4.));
         let mut all = why.chars();
         let first = all.next().into_iter().flat_map(char::to_uppercase);
         let why = first.chain(all).collect::<String>();
