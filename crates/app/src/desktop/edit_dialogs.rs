@@ -3,6 +3,7 @@ use super::*;
 use brotools_engine::{Clips, FadeShape, LoopTo, Meter, Place, Unloop};
 use edits::Command;
 use egui::Key;
+use preferences::FadePreset;
 use rulers::{Bars, Units};
 use skin::*;
 
@@ -11,7 +12,7 @@ pub(super) enum Dialog {
     Locked(Box<edits::Waiting>),
     NewAux(usize, Option<usize>, String),
     CopySend(sends::CopyMix),
-    Crossfade(FadeShape, bool),
+    Crossfade(FadePreset),
     Space(u64),
     Repeat(u32),
     Shift(Shift),
@@ -208,11 +209,19 @@ fn curved_fade_commands_and_loop_default() -> Result<()> {
     s.preferences.usual.fades[2] = FadeShape::Slow;
     s.ask_loop();
     assert!(matches!(s.editing.dialog.take(),Some(Dialog::Loop(l)) if l.shape==FadeShape::Slow));
-    s.preferences.crossfades[0] = Some((FadeShape::Fast, true));
+    s.preferences.crossfades[0] = Some(serde_json::from_str(r#"["fast",true]"#)?);
+    let linked = FadePreset(FadeShape::Fast, true, None);
+    assert_eq!(s.preferences.crossfades[0], Some(linked));
+    assert_eq!(serde_json::to_string(&linked)?, r#"["fast",true]"#);
+    let pair = FadePreset(FadeShape::Fast, true, Some(FadeShape::Slow));
+    assert_eq!(
+        serde_json::from_str::<FadePreset>(&serde_json::to_string(&pair)?)?,
+        pair
+    );
     s.ask_crossfade();
     assert!(matches!(
         s.editing.dialog,
-        Some(Dialog::Crossfade(FadeShape::Slow, false))
+        Some(Dialog::Crossfade(FadePreset(FadeShape::Slow, false, None)))
     ));
     let before = s.doc.clone();
     let key = |key, modifiers| {
@@ -227,7 +236,7 @@ fn curved_fade_commands_and_loop_default() -> Result<()> {
     w.frame(key(Key::Num1, start::START));
     assert!(matches!(
         w.studio.editing.dialog,
-        Some(Dialog::Crossfade(FadeShape::Fast, true))
+        Some(Dialog::Crossfade(FadePreset(FadeShape::Fast, true, None)))
     ));
     w.frame(key(Key::Escape, egui::Modifiers::NONE));
     let s = &mut w.studio;
@@ -237,9 +246,20 @@ fn curved_fade_commands_and_loop_default() -> Result<()> {
         s.run(Action::Crossfade {
             batch,
             shape: FadeShape::Fast,
+            outgoing: batch.then_some(FadeShape::Slow),
         })?;
         let clips = &s.doc.as_ref().unwrap().tracks[0].clips;
-        assert_eq!(clips[0].fades.unwrap().out_shape, FadeShape::Fast);
+        let out = if batch {
+            FadeShape::Slow
+        } else {
+            FadeShape::Fast
+        };
+        assert_eq!(clips[0].fades.unwrap().out_shape, out);
+        if batch {
+            assert_eq!(clips[1].fades.unwrap().out_shape, out);
+            assert_eq!(clips[2].fades.unwrap().in_shape, FadeShape::Fast);
+            assert!(clips[1].crossfades(&clips[2]));
+        }
         assert_eq!(clips[1].fades.unwrap().in_shape, FadeShape::Fast);
         assert_eq!(clips[2].fades.is_some(), batch);
         s.run(Action::Undo(false))?;
@@ -289,7 +309,11 @@ impl Studio {
         }));
     }
     pub(super) fn ask_crossfade(&mut self) {
-        self.open_edit(Dialog::Crossfade(self.preferences.usual.fades[2], false));
+        self.open_edit(Dialog::Crossfade(FadePreset(
+            self.preferences.usual.fades[2],
+            false,
+            None,
+        )));
     }
     pub(super) fn ask_space(&mut self) {
         self.open_edit(Dialog::Space(0));
@@ -468,31 +492,44 @@ impl Studio {
                     done |= press(ui, at(ui, 157., 135., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 157., 219., 17., 78.), "Copy", true);
                 }),
-                Dialog::Crossfade(shape, batch) => {
+                Dialog::Crossfade(preset) => {
                     ui.set_width(310.);
-                    if let Some(saved) = preferences::preset_files(
-                        ui,
-                        "Crossfade",
-                        || (*shape, *batch),
-                        &mut self.status,
-                    ) {
-                        (*shape, *batch) = saved;
+                    if let Some(saved) =
+                        preferences::preset_files(ui, "Crossfade", || *preset, &mut self.status)
+                    {
+                        *preset = saved;
                     }
                     if let Some((i, save)) = preferences::preset_buttons(
                         ui,
                         self.preferences.crossfades.map(|v| v.is_some()),
                     ) {
                         if save {
-                            save_crossfade = Some((i, (*shape, *batch)));
+                            save_crossfade = Some((i, *preset));
                         } else if let Some(saved) = self.preferences.crossfades[i] {
-                            (*shape, *batch) = saved;
+                            *preset = saved;
                         }
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        for (curve, name) in usual::SHAPES {
-                            skin::radio_value(ui, shape, curve, name);
-                        }
-                    });
+                    let FadePreset(shape, batch, outgoing) = preset;
+                    let mut linked = outgoing.is_none();
+                    if ui
+                        .checkbox(&mut linked, "Link incoming and outgoing curves")
+                        .changed()
+                    {
+                        *outgoing = (!linked).then_some(*shape);
+                    }
+                    let curves = |ui: &mut egui::Ui, value: &mut FadeShape| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (curve, name) in usual::SHAPES {
+                                skin::radio_value(ui, value, curve, name);
+                            }
+                        });
+                    };
+                    if let Some(out) = outgoing {
+                        ui.label("Outgoing");
+                        curves(ui, out);
+                        ui.label("Incoming");
+                    }
+                    curves(ui, shape);
                     ui.checkbox(batch, "Every overlap on the selected track");
                     dialogs::buttons(ui, "Apply", &mut ok, &mut done);
                 }
@@ -721,8 +758,12 @@ impl Studio {
                 }
                 return;
             }
-            Dialog::Crossfade(shape, batch) => {
-                return self.action(Action::Crossfade { batch, shape });
+            Dialog::Crossfade(FadePreset(shape, batch, outgoing)) => {
+                return self.action(Action::Crossfade {
+                    batch,
+                    shape,
+                    outgoing,
+                });
             }
             Dialog::Space(gap) => Command::Space(gap),
             Dialog::Repeat(times) => Command::Repeat(times),
