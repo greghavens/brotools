@@ -95,6 +95,7 @@ impl Session {
         base: &Self,
         source: &MixSource,
         first: usize,
+        wide: Option<Layout>,
     ) -> Result<Vec<(usize, String)>> {
         let bus = match *source {
             MixSource::Master => None,
@@ -124,7 +125,8 @@ impl Session {
             let mut plain = Track::auxiliary(own);
             plain.routing.output = bus.cloned();
             plain.routing.noted = Some(first + out.len());
-            plain.routing.stand_in = true;
+            plain.routing.stand_in = wide.is_none();
+            plain.routing.wide = wide;
             self.tracks.push(plain);
             out.push((first + out.len(), track.name.clone()));
         }
@@ -187,6 +189,8 @@ impl Session {
         let mut jobs = Vec::new();
         // Those of a wide output: the first one, and what the files are called.
         let mut wides = Vec::new();
+        // Each of them counts once, however many channels it has.
+        let mut stems = 0;
         for (n, source) in options.sources.iter().enumerate() {
             if options.sources[..n].contains(source) {
                 return Err("a source is chosen twice".into());
@@ -195,19 +199,35 @@ impl Session {
             let own = known.iter().find(|k| k.0 == *source);
             let (_, title) = own.ok_or("nothing plays into one of the sources any more")?;
             let wide = match *source {
-                MixSource::Output(i) => self.outputs[i].wide.map(|w| (i, w)),
-                _ => None,
+                MixSource::Output(i) => self.outputs[i].wide,
+                MixSource::Bus(i) => self.tracks[i].routing.wide,
+                MixSource::Master => None,
             };
-            if options.stems && wide.is_some() {
-                return Err("stems of a surround output are not made yet".into());
-            }
+            // A file for each channel, or one for all, of what is noted from this number on.
+            let mut spread = |jobs: &mut Vec<_>, from: usize, layout: Layout, name, paths| {
+                if adm::split(options.format)? {
+                    for s in layout.speakers() {
+                        render::claim(&options.folder, &format!("{name}.{}", s.name), reserved)?;
+                    }
+                }
+                wides.push((jobs.len(), layout, name));
+                let pairs = 1..=layout.speakers().len() / 2;
+                let pairs = pairs.map(|k| Some(from + k * surround::PAIRS));
+                jobs.extend(pairs.map(|from| (from, false, Clone::clone(&paths))));
+                Result::Ok(())
+            };
             if options.stems {
                 let mono = matches!(*source, MixSource::Output(i) if !self.outputs[i].stereo);
-                for (from, track) in doc.part_out(self, source, MOST_OUTPUTS + jobs.len())? {
+                let first = MOST_OUTPUTS + stems;
+                for (from, track) in doc.part_out(self, source, first, wide)? {
                     let (path, track) = (render::safe(title), render::safe(&track));
-                    let name = render::labeled(base, [&path, &track], jobs.len() + 1)?;
+                    stems += 1;
+                    let name = render::labeled(base, [&path, &track], stems)?;
                     let paths = render::claim(&options.folder, &name, reserved)?;
-                    jobs.push((Some(from), mono, paths));
+                    match wide {
+                        Some(layout) => spread(&mut jobs, from, layout, name, paths)?,
+                        None => jobs.push((Some(from), mono, paths)),
+                    }
                 }
                 continue;
             }
@@ -224,16 +244,8 @@ impl Session {
                 _ => render::labeled(base, [&render::safe(title), ""], n + 1)?,
             };
             let paths = render::claim(&options.folder, &name, reserved)?;
-            if let Some((i, layout)) = wide {
-                if adm::split(options.format)? {
-                    for s in layout.speakers() {
-                        render::claim(&options.folder, &format!("{name}.{}", s.name), reserved)?;
-                    }
-                }
-                wides.push((jobs.len(), layout, name));
-                let pairs = 1..=layout.speakers().len() / 2;
-                let pairs = pairs.map(|k| Some(i + k * surround::PAIRS));
-                jobs.extend(pairs.map(|from| (from, false, paths.clone())));
+            if let Some((layout, from)) = wide.zip(from) {
+                spread(&mut jobs, from, layout, name, paths)?;
                 continue;
             }
             jobs.push((from, mono, paths));
@@ -251,6 +263,7 @@ impl Session {
             0.5
         };
         let mut ready = Vec::new();
+        let mut apart = Vec::new();
         for (first, layout, name) in wides.into_iter().rev() {
             // Those behind it are done, or have no such reels.
             let own = first..first + layout.speakers().len() / 2;
@@ -273,12 +286,15 @@ impl Session {
                     vec![(name, picks.collect(), Some(mask))]
                 }
             };
+            let mut done = Vec::new();
             for (name, picks, mask) in files {
                 let [path, ..] = render::claim(&options.folder, &name, reserved)?;
                 let file = adm::combine(&options.folder, &own, &picks, &shape(mask), watch)?;
-                ready.push((file.into_temp_path(), path, false));
+                done.push((file.into_temp_path(), path, false));
             }
+            apart.push(done);
         }
+        ready.extend(apart.into_iter().rev().flatten());
         for (n, (reel, (_, mono, paths))) in reels.into_iter().zip(jobs).enumerate() {
             watch.reach(played + n as f32 / count as f32 * (1. - played))?;
             let piece = Piece {

@@ -101,7 +101,7 @@ pub mod stepping;
 mod steps;
 mod stereo;
 mod surround;
-pub use surround::{Layout, Position, Speaker, Surround, SurroundPoint};
+pub use surround::{Layout, Position, Speaker, Surround, SurroundPoint, WideStrips};
 mod stretch;
 mod strips;
 pub use routing::Feed;
@@ -715,11 +715,27 @@ impl Session {
     /// Everything about strips and clips that shows without their files.
     fn check_strips(&self) -> Result<()> {
         takes::validate_lanes(&self.tracks)?;
+        for t in self.tracks.iter().filter(|t| t.routing.wide.is_some()) {
+            // It would hear no more than the front pair.
+            let mut keys = self.tracks.iter().flat_map(|t| &t.inserts);
+            if keys.any(|i| i.key.as_ref() == Some(&t.name)) {
+                let why = "is a surround bus, which no key input can listen to";
+                return Err(format!("{} {why}", t.name).into());
+            }
+        }
         for t in &self.tracks {
             if !(-1.0..=1.0).contains(&t.balance) || !t.gain.is_finite() {
                 return Err("invalid mixer settings".into());
             }
-            if t.props.surround.as_ref().is_some_and(|s| !s.valid()) {
+            if t.routing.wide.is_some() {
+                if !t.routing.auxiliary || t.frozen.is_some() {
+                    return Err(format!("{} cannot be a surround bus", t.name).into());
+                }
+                plugins::check_wide(&t.inserts, &t.name)?;
+            }
+            let places = t.routing.sends.iter().map(|s| &s.surround);
+            let mut places = places.chain([&t.props.surround]).flatten();
+            if places.any(|s| !s.valid()) {
                 return Err(format!("invalid surround position on {}", t.name).into());
             }
             // A strip that places each side has no balance as well.
@@ -1480,6 +1496,7 @@ impl Player {
                     t.retarget(level, (self.rate / 200).max(1));
                 }
             }
+            self.graph.iter().for_each(|g| g.align(trims));
         }
         if let Some(graph) = &mut self.graph {
             graph.aim();
@@ -1535,7 +1552,8 @@ impl Player {
         }
         self.monitor = Some(
             (0..self.curves.len())
-                .map(|i| self.mixer.read(i).map(automation::Trim::fixed))
+                .map(|i| self.mixer.read(self.mixer.lead(i)))
+                .map(|levels| levels.map(automation::Trim::fixed))
                 .collect(),
         );
         if let Some(graph) = &mut self.graph {

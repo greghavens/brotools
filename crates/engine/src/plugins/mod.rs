@@ -311,6 +311,22 @@ impl Ending {
     }
 }
 
+/// What the other pairs of channels of a wide bus have at the same time.
+#[derive(Clone, Copy)]
+pub(super) struct Rest<'a> {
+    /// All pairs, of which this one is not meant.
+    all: &'a [[Frame; TILE]],
+    own: usize,
+    from: usize,
+}
+impl Rest<'_> {
+    /// One sample of each.
+    fn at(&self, i: usize) -> impl Iterator<Item = Frame> + '_ {
+        let all = self.all.iter().enumerate();
+        let others = all.filter(|(n, _)| *n != self.own);
+        others.map(move |(_, x)| x[self.from + i])
+    }
+}
 /// Audio-thread side of one processor. No allocation, locks or I/O after new.
 pub(super) trait Process: Send {
     /// Values in catalog order.
@@ -325,6 +341,17 @@ pub(super) trait Process: Send {
         _own: Option<&[Frame]>,
     ) -> f32 {
         self.run(audio, key)
+    }
+    /// Get ready for so many more pairs of channels whose levels count as well. Returns
+    /// whether it listens to them at all. Call ahead of playback.
+    fn link(&mut self, _others: usize) -> bool {
+        false
+    }
+    /// Which pair of the channels of a wide bus it gets. Call ahead of playback.
+    fn seat(&mut self, _pair: usize) {}
+    /// The same as `run` with those.
+    fn run_linked(&mut self, audio: &mut [Frame], _: Rest<'_>) -> f32 {
+        self.run(audio, None)
     }
     fn reset(&mut self);
     fn latency(&self) -> usize {
@@ -499,6 +526,19 @@ impl Plan {
         Ok(plan)
     }
 }
+/// Whether all of these can play on a surround bus: each pair of channels by itself, or
+/// with one detector for all of them.
+pub(super) fn check_wide(inserts: &[Insert], bus: &str) -> Result<()> {
+    let fits = |i: &&Insert| i.foreign.is_none() && i.spec().is_none_or(|s| s.plays_wide());
+    let Some(insert) = inserts.iter().find(|i| !fits(i)) else {
+        return Ok(());
+    };
+    let name = match &insert.foreign {
+        Some(own) => own.name.as_str(),
+        None => insert.spec().map_or(insert.plugin.as_str(), |s| s.name),
+    };
+    Err(format!("{name} cannot play on a surround bus such as {bus}").into())
+}
 pub(super) fn check_storage(bytes: f64) -> Result<()> {
     if bytes > MAX_STORAGE {
         return Err("plug-in delays need more than 2 GB of memory".into());
@@ -652,6 +692,8 @@ struct Slot {
     current: Vec<f32>,
     /// Index into the graph's key buffers.
     key: Option<usize>,
+    /// It goes by the level of all channels of a wide bus.
+    linked: bool,
     feed: Option<Box<Feed>>,
     dry: Pad,
     held: [Frame; TILE],
@@ -731,6 +773,7 @@ impl Rack {
                 turned: false,
                 current: values,
                 key,
+                linked: false,
                 feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
                 dry: Pad::new(own),
                 held: [[0.; 2]; TILE],
@@ -900,7 +943,47 @@ impl Rack {
         from: (u64, Option<&[u64]>),
     ) {
         for slot in &mut self.slots {
-            slot.run(audio, keys, own, from);
+            slot.run(audio, keys, own, from, None);
+        }
+    }
+    /// The strip has so many more pairs of channels beside it, and is this one of them.
+    /// Call ahead of playback.
+    pub fn link(&mut self, others: usize, own: usize) {
+        for slot in &mut self.slots {
+            slot.process.seat(own);
+            // A key is the same for all of them.
+            slot.linked = slot.key.is_none() && slot.process.link(others);
+        }
+    }
+    /// The racks of all pairs of a wide bus, which have the same plug-ins, one plug-in
+    /// after the other.
+    pub fn run_group(
+        racks: &mut [Self],
+        group: &[usize],
+        (buffers, count): (&mut [[Frame; TILE]], usize),
+        spare: &mut [[Frame; TILE]],
+        (keys, own): (&[[Frame; TILE]], &[[Frame; TILE]]),
+        from: (u64, Option<&[u64]>),
+    ) {
+        let slots = racks[group[0]].slots.len();
+        for n in 0..slots {
+            let linked = racks[group[0]].slots[n].linked;
+            if linked {
+                for (to, i) in spare.iter_mut().zip(group) {
+                    let own = to[..count].iter_mut().zip(&buffers[*i]);
+                    own.for_each(|(to, x)| *to = x.map(bounded));
+                }
+            }
+            for (own_place, &i) in group.iter().enumerate() {
+                let rest = linked.then_some(Rest {
+                    all: &spare[..group.len()],
+                    own: own_place,
+                    from: 0,
+                });
+                if let Some(slot) = racks[i].slots.get_mut(n) {
+                    slot.run(&mut buffers[i][..count], keys, own, from, rest);
+                }
+            }
         }
     }
     /// Return to a freshly prepared state at the settings last read, and those
@@ -1219,6 +1302,7 @@ impl Slot {
         keys: &[[Frame; TILE]],
         own: &[[Frame; TILE]],
         (frame, places): (u64, Option<&[u64]>),
+        beside: Option<Rest<'_>>,
     ) {
         let mut from = 0;
         if let Some(times) = &mut self.times {
@@ -1306,7 +1390,7 @@ impl Slot {
             let (part, rest) = audio.split_at_mut(count);
             let place = self.key;
             let [key, own] = [keys, own].map(|all| Some(&all.get(place?)?[from..from + count]));
-            self.part(part, key, own);
+            self.part(part, key, own, beside.map(|all| Rest { from, ..all }));
             if let Some(times) = &self.times {
                 self.last = times.now[from + count - 1];
             }
@@ -1321,7 +1405,13 @@ impl Slot {
             audio = rest;
         }
     }
-    fn part(&mut self, audio: &mut [Frame], key: Option<&[Frame]>, own: Option<&[Frame]>) {
+    fn part(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        own: Option<&[Frame]>,
+        beside: Option<Rest<'_>>,
+    ) {
         for x in audio.iter_mut().flatten() {
             *x = bounded(*x);
         }
@@ -1329,7 +1419,10 @@ impl Slot {
         for (h, x) in held.iter_mut().zip(audio.iter()) {
             *h = self.dry.step(*x);
         }
-        let reduction = self.process.run_apart(audio, key, own);
+        let reduction = match beside {
+            Some(beside) => self.process.run_linked(audio, beside),
+            None => self.process.run_apart(audio, key, own),
+        };
         // Processors work in double precision, so only the result can leave
         // the range. Hold it at the limit, sample by sample.
         let mut broken = false;

@@ -395,7 +395,8 @@ impl Session {
             .collect::<Vec<_>>();
         let mut objects = Vec::new();
         for (t, track) in self.tracks.iter().enumerate() {
-            let how = track.props.surround.as_deref().filter(|s| s.object);
+            let how = track.props.surround.as_deref();
+            let how = how.filter(|s| s.object && track.has_place());
             let plays = track.routing.output.as_ref() == Some(&own.name) && self.is_active(t);
             let Some(how) = how.filter(|_| plays) else {
                 continue;
@@ -463,10 +464,8 @@ pub(super) fn split(format: Format) -> Result<bool> {
     match format {
         Format::Interleaved => Ok(false),
         Format::MultipleMono => Ok(true),
-        Format::Mono => Err(
-            "a surround output cannot be summed to mono. Choose one file, \
+        Format::Mono => Err("surround cannot be summed to mono. Choose one file, \
                              or a file for each channel"
-                .into(),
-        ),
+            .into()),
     }
 }

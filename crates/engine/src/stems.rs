@@ -61,8 +61,15 @@ impl Session {
             .as_ref()
             .ok_or("missing routing graph")?
             .master_inputs()
-            .filter(|&i| self.is_active(i) && !self.tracks[i].is_control())
+            .filter(|&i| {
+                let track = doc.tracks[i].routing.folds.unwrap_or(i);
+                self.is_active(track) && !self.tracks[track].is_control()
+            })
             .collect::<Vec<_>>();
+        // A surround bus plays into the master by a strip that folds it down.
+        let tracks = inputs.iter();
+        let tracks = tracks.map(|&i| doc.tracks[i].routing.folds.unwrap_or(i));
+        let tracks = tracks.collect::<Vec<_>>();
         if inputs.is_empty() {
             return Err("no master inputs".into());
         }
@@ -180,7 +187,7 @@ impl Session {
         }
         let path = root.join("Stems.brotools");
         let mut result = Session::stems(&path, &files)?;
-        for (t, &index) in result.tracks.iter_mut().zip(&inputs) {
+        for (t, &index) in result.tracks.iter_mut().zip(&tracks) {
             t.name.clone_from(&self.tracks[index].name);
             if t.clips[0].frames != range.end - range.start {
                 return Err("short stem render".into());
@@ -189,7 +196,7 @@ impl Session {
         result.bind_media(&path)?;
         let mapping = serde_json::json!({
             "schema":"brotools.stems/1","start_frame":range.start,"end_exclusive":range.end,
-            "source_track_indices":inputs,"sample_rate":self.sample_rate,
+            "source_track_indices":tracks,"sample_rate":self.sample_rate,
             "scope":"Stereo master inputs, zero based indices in mix order. Faders, mute, sends and automation printed. Upstream feeds included in their returns."
         });
         publish(&root.join("Stems.json"), |f| {
