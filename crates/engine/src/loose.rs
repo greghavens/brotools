@@ -271,9 +271,18 @@ impl Session {
                 let warp = c.props.warp.as_ref();
                 warp.map(|w| (w.how, w.cents, w.marks.clone()))
             };
-            let now = became.get(&clip.props.mark.id()).into_iter().flatten();
+            let id = clip.props.mark.id();
+            let now = id.and_then(|_| became.get(&id)).into_iter().flatten();
             let filed = |c: &&Clip| c.stretched().is_none() && plan(c) == plan(clip);
-            waits.contains(at) && now.into_iter().any(|c| tempo || filed(c))
+            // What goes along with the tempo is one clip, wherever it has its sound from.
+            let source = |c: &Clip| match &c.props.warp {
+                Some(warp) => warp.media.clone(),
+                None => c.media.clone(),
+            };
+            let bends = tempo && before.elastic(at.0).0.is_some() && before.by_ticks(at.0);
+            now.into_iter().any(|c| {
+                bends && source(c) == source(clip) || waits.contains(at) && (tempo || filed(c))
+            })
         };
         let gone = gone.filter(|had| !had.places().all(|at| there(at) || stood(at)));
         let gone = gone.map(|had| had.clip.off_track()).collect::<Vec<_>>();
