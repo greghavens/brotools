@@ -763,6 +763,23 @@ fn windows_open_once_and_close_with_their_session() {
     rig.studio.open_midi_editor(1);
     assert_eq!(rig.studio.editors.open.len(), 1);
     assert_eq!(rig.studio.editors.open[0].shown, BTreeSet::from([1]));
+    rig.studio.dock_midi([1].into());
+    rig.studio.dock_midi([0, 1].into());
+    assert_eq!(rig.studio.editors.open.len(), 2);
+    assert!(rig.studio.editors.open[0].target);
+    assert!(rig.studio.dock_open());
+    assert!(!rig.studio.editors.open[1].target);
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1130., 720.))),
+        ..Default::default()
+    };
+    let _ = rig.ctx.run(input, |ctx| {
+        rig.studio.dock_panel(ctx, true);
+        assert!(ctx.available_rect().height() < 720.);
+    });
+    rig.studio.toggle_dock();
+    assert!(!rig.studio.dock_open());
+    rig.studio.dock_midi([0, 1].into());
     // A track in front of the others keeps every window on its own.
     let mut doc = rig.studio.doc.clone().unwrap();
     doc.tracks
@@ -772,6 +789,7 @@ fn windows_open_once_and_close_with_their_session() {
         .refresh(doc, path.clone(), MediaPool::default())
         .unwrap();
     assert_eq!(rig.studio.editors.open[0].shown, BTreeSet::from([2]));
+    assert_eq!(rig.studio.editors.open[1].shown, BTreeSet::from([1, 2]));
     let other = path.with_file_name("Other.brotools");
     rig.studio
         .refresh(blank(), other, MediaPool::default())
