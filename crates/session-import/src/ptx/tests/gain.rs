@@ -1050,7 +1050,7 @@ fn told(song: &Song) -> Vec<String> {
 #[test]
 fn opening_names_the_clips_whose_gain_cannot_be_read() {
     const UNREAD: &str = "The clip gain of these clips could not be read and is not applied: ";
-    const HELD: &str = "Because of unread clip gain, changes to clips of these recordings cannot be saved in the Pro Tools session yet: Mono.wav";
+    const HELD: &str = "Because of unread clip gain, changes to clips of these recordings cannot be saved in the PTX session yet: Mono.wav";
     let other = (40_000, 10_000);
     let one = [(0, PART, 0), (100_000, other, NONE), (200_000, other, 0)];
     let levels = [level(1_000, 3.)];
