@@ -285,7 +285,7 @@ pub(super) struct Row {
     /// Its standard key, if it has one.
     pub chord: Option<Chord>,
     /// Does it, where no key of its own does.
-    run: Option<Run>,
+    pub(super) run: Option<Run>,
 }
 impl Row {
     fn id(&self) -> String {
@@ -592,6 +592,12 @@ const RUNS: &[(&str, &str, &str, Run)] = &[
         Studio::open_keys,
     ),
     ("Setup", "Preferences", "", Studio::open_preferences),
+    (
+        "Window",
+        "Session Search",
+        "Win+Shift+S",
+        Studio::open_search,
+    ),
     ("Window", "Transport", "", |s| {
         s.floats.transport = s.turned(s.floats.transport);
     }),
