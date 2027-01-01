@@ -3,15 +3,13 @@
 //! What a hand moves in there counts as if it was moved in ours.
 use super::*;
 use brotools_hosting::{
-    Hosting,
+    Event, Hosting,
     wire::{HandMove, Pane, Show},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How often what was moved in there is fetched.
 const LOOKS: Duration = Duration::from_millis(16);
-/// One that closes before anybody has seen it open.
-const SOON: Duration = Duration::from_secs(2);
 
 /// What a plug-in window of ours knows of the other one.
 #[derive(Clone, Default)]
@@ -23,12 +21,16 @@ pub(super) struct Own {
     /// Why it has no window.
     pub why: Option<String>,
 }
-/// One that is open, or is to be.
+/// One that is open, or is to be. It stays until its end has come, as what was moved before
+/// that still counts, also if that waits behind a dialog.
 struct Shown {
     instance: u64,
     hosting: Arc<Hosting>,
     seen: bool,
-    since: Instant,
+    /// It was told to close.
+    closes: bool,
+    /// What is still to be taken up, in order.
+    row: VecDeque<Event>,
     /// The controls that a hand is on.
     held: BTreeSet<u32>,
 }
@@ -37,12 +39,18 @@ pub(super) struct Owns {
     shown: Vec<Shown>,
     /// The main window, for those that are to stay above it. Zero if nobody else can know it.
     above: u64,
-    /// Plug-ins that were found to have none, and why. They are not tried by themselves.
-    none: BTreeMap<(String, String), String>,
+    /// Inserts whose plug-in did not open one, and why. They are not tried by themselves.
+    none: BTreeMap<u64, String>,
+    /// The insert that the open step to undo belongs to.
+    step: Option<u64>,
 }
 impl Owns {
     pub fn holding(&self) -> bool {
         self.shown.iter().any(|s| !s.held.is_empty())
+    }
+    /// Another session begins.
+    pub fn forget(&mut self) {
+        self.none.clear();
     }
 }
 impl Studio {
@@ -70,15 +78,11 @@ impl Studio {
                 continue;
             };
             if rack.own.of != own.instance {
-                let why = self
-                    .rack
-                    .owns
-                    .none
-                    .get(&(own.format.clone(), own.id.clone()));
+                let why = self.rack.owns.none.get(&own.instance).cloned();
                 rack.own = Own {
                     of: own.instance,
                     sliders: why.is_some(),
-                    why: why.cloned(),
+                    why,
                 };
             }
             let hosting = plugs.as_ref().and_then(|p| p.hosting(own.instance));
@@ -87,126 +91,150 @@ impl Studio {
                 wanted.push((own.instance, hosting, title));
             }
         }
-        let gone = (self.rack.owns.shown).extract_if(.., |s| {
-            !wanted.iter().any(|(_, h, _)| Arc::ptr_eq(h, &s.hosting))
-        });
-        for old in gone.collect::<Vec<_>>() {
-            old.hosting.hide();
-            self.let_go_own(old.instance, None);
+        for own in &mut self.rack.owns.shown {
+            let stays = wanted.iter().any(|(_, h, _)| Arc::ptr_eq(h, &own.hosting));
+            if !stays && !std::mem::replace(&mut own.closes, true) {
+                own.hosting.hide();
+            }
         }
         for (instance, hosting, title) in wanted {
             let mut all = self.rack.owns.shown.iter();
+            // One that closes is over first.
             if all.any(|s| Arc::ptr_eq(&s.hosting, &hosting)) {
                 continue;
             }
-            // Nothing from a window before this one.
-            drop(hosting.take_hands());
             hosting.show(Show {
                 title,
                 above: self.rack.owns.above,
                 scale: ctx.pixels_per_point(),
+                ..Show::default()
             });
             self.rack.owns.shown.push(Shown {
                 instance,
                 hosting,
                 seen: false,
-                since: Instant::now(),
+                closes: false,
+                row: VecDeque::new(),
                 held: BTreeSet::new(),
             });
         }
         // Behind a dialog nothing is edited. What is moved meanwhile waits.
         let free = !self.dialog_open();
-        for n in 0..self.rack.owns.shown.len() {
-            let own = &mut self.rack.owns.shown[n];
-            let (instance, hosting) = (own.instance, own.hosting.clone());
-            let pane = hosting.pane();
-            own.seen |= pane == Pane::Open;
-            let (seen, late) = (own.seen, own.since.elapsed() > SOON);
-            if free {
-                for hand in hosting.take_hands() {
-                    self.heed_own(n, instance, &hosting, hand);
+        for mut own in std::mem::take(&mut self.rack.owns.shown) {
+            own.row.extend(own.hosting.events());
+            let now = plugs.as_ref().and_then(|p| p.hosting(own.instance));
+            let same = now.is_some_and(|h| Arc::ptr_eq(&h, &own.hosting));
+            let mut over = None;
+            while let Some(event) = own.row.pop_front() {
+                match event {
+                    Event::Hand(hand) if !free => {
+                        own.row.push_front(Event::Hand(hand));
+                        break;
+                    }
+                    // The insert can be gone, or have another plug-in by now.
+                    Event::Hand(hand) if same => self.heed_own(&mut own, hand),
+                    Event::Hand(_) => {}
+                    Event::Pane(Pane::Open) => own.seen = true,
+                    Event::Pane(pane) => {
+                        over = Some(pane);
+                        break;
+                    }
                 }
             }
-            let why = match pane {
-                Pane::None(why) => Some(why),
-                Pane::Closed if seen || late => None,
-                _ => continue,
+            let Some(pane) = over else {
+                self.rack.owns.shown.push(own);
+                continue;
             };
-            let doc = self.doc.as_ref();
-            let all = doc.iter().flat_map(|d| &d.tracks).flat_map(|t| &t.inserts);
-            let own = (all.filter_map(|i| i.foreign.as_ref())).find(|f| f.instance == instance);
-            if let (Some(why), Some(own), false) = (&why, own, seen) {
-                let name = (own.format.clone(), own.id.clone());
-                self.rack.owns.none.insert(name, why.clone());
+            ctx.request_repaint();
+            self.end_own(&mut own, None);
+            let why = match pane {
+                // It comes back with the plug-in that is opened in its place.
+                Pane::Coming => continue,
+                Pane::None(why) => Some(why),
+                _ => None,
+            };
+            if let (Some(why), false) = (&why, own.seen) {
+                self.rack.owns.none.insert(own.instance, why.clone());
             }
             let mut open = self.rack.open.iter_mut();
-            if let Some(rack) = open.find(|r| r.own.of == instance) {
+            if !own.closes
+                && let Some(rack) = open.find(|r| r.own.of == own.instance)
+            {
                 (rack.own.sliders, rack.own.why) = (true, why);
             }
-            // It is hidden in the next picture, as nobody wants it any more.
-            ctx.request_repaint();
         }
         if !self.rack.owns.shown.is_empty() {
             ctx.request_repaint_after(LOOKS);
         }
     }
-    /// A hand in there has let go of this control, or of all.
-    fn let_go_own(&mut self, instance: u64, id: Option<u32>) {
+    /// A hand in there has let go of this control, or of all. With the last one the step to
+    /// undo ends: whatever one plug-in has moved at the same time is one step.
+    fn end_own(&mut self, own: &mut Shown, id: Option<u32>) {
+        let any = !own.held.is_empty();
+        own.held.retain(|h| id.is_some_and(|id| id != *h));
+        let instance = own.instance;
         self.let_go(|hand, _| match hand {
             riding::Hand::Own(of, control) => of == instance && id.is_none_or(|id| id == control),
             _ => false,
         });
+        if any && own.held.is_empty() && self.rack.owns.step.take_if(|s| *s == instance).is_some() {
+            self.commit_pending_mix();
+            self.rack.part_gesture();
+        }
     }
-    fn heed_own(&mut self, n: usize, instance: u64, hosting: &Hosting, hand: HandMove) {
-        let held = &mut self.rack.owns.shown[n].held;
+    fn heed_own(&mut self, own: &mut Shown, hand: HandMove) {
+        let instance = own.instance;
         let (id, to) = match hand {
-            HandMove::On(id) => {
-                held.insert(id);
-                (id, None)
-            }
+            HandMove::On(id) => (id, None),
             HandMove::To(id, value) => (id, Some(value)),
-            HandMove::Off(id) => {
-                held.remove(&id);
-                return self.let_go_own(instance, Some(id));
-            }
-            HandMove::AllOff => {
-                held.clear();
-                return self.let_go_own(instance, None);
-            }
+            HandMove::Off(id) => return self.end_own(own, Some(id)),
+            HandMove::AllOff => return self.end_own(own, None),
         };
-        let holds = held.contains(&id);
         let Some(doc) = &self.doc else { return };
         let place = doc.tracks.iter().enumerate().find_map(|(i, t)| {
-            let own = |i: &brotools_engine::plugins::Insert| {
-                let own = i.foreign.as_ref();
-                own.is_some_and(|f| f.instance == instance)
-            };
-            Some((i, t.inserts.iter().position(own)?))
+            let all = t.inserts.iter().map(|i| i.foreign.as_ref());
+            let mut all = all.map(|f| f.is_some_and(|f| f.instance == instance));
+            Some((i, all.position(|is| is)?))
         });
         let Some((track, slot)) = place else { return };
         let Ok(short) = u8::try_from(slot) else {
             return;
         };
-        let knobs = hosting.knobs();
-        let knob = knobs.iter().find(|k| k.id == id && !k.kind.shows);
-        let next = self.riding.insert_shown(doc, track, slot, self.cursor);
-        let (Some(knob), Some(mut next)) = (knob, next) else {
+        let knobs = own.hosting.knobs();
+        let Some(knob) = knobs.iter().find(|k| k.id == id && !k.kind.shows) else {
             return;
         };
+        // What was set before, also by a hand in another plug-in, is a step of its own.
+        if own.held.is_empty() || self.rack.owns.step != Some(instance) {
+            self.commit_pending_mix();
+            self.rack.part_gesture();
+            self.rack.owns.step = Some(instance);
+        }
+        let brief = to.is_some() && !own.held.contains(&id);
+        own.held.insert(id);
         let last = std::mem::replace(&mut self.riding.hand, riding::Hand::Own(instance, id));
-        match (to, &mut next.foreign) {
-            (Some(value), Some(own)) => {
-                own.values.insert(id, knob.fits(value));
-                self.turn_plugs(track, slot, &next);
+        match to {
+            Some(value) => {
+                let doc = self.doc.as_ref();
+                let next = doc.and_then(|d| {
+                    let shown = self.riding.insert_shown(d, track, slot, self.cursor);
+                    shown.filter(|i| i.foreign.is_some())
+                });
+                if let Some(mut next) = next {
+                    if let Some(own) = &mut next.foreign {
+                        own.values.insert(id, knob.fits(value));
+                    }
+                    self.turn_plugs(track, slot, &next);
+                }
             }
-            _ => {
+            None => {
                 self.begin_gesture();
                 self.touch(track, riding::What::Plugin(short, id));
             }
         }
         self.riding.hand = last;
-        if !holds {
-            self.let_go_own(instance, Some(id));
+        if brief {
+            self.end_own(own, Some(id));
         }
     }
 }
