@@ -2,7 +2,11 @@
 //! plug-in is on this computer or not.
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,9 +28,60 @@ pub struct Foreign {
     /// Where its controls stand that were set.
     #[serde(default, skip_serializing_if = "Values::is_empty")]
     pub values: Values,
+    /// The controls that are enabled for automation, as they were then. What moves them is
+    /// kept without the plug-in too, and its points are in `Insert::moves`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub automated: BTreeMap<u32, Control>,
     /// What it wants to be given back, byte for byte.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<State>,
+}
+/// What is known of a control that is automated. The points go from its least value to its
+/// most, which the plug-in itself may have changed by the time it plays.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Control {
+    pub name: String,
+    #[serde(with = "exact")]
+    pub least: f64,
+    #[serde(with = "exact")]
+    pub most: f64,
+    /// It has whole numbers alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steps: bool,
+}
+impl Control {
+    /// Where this value lies, from zero to one.
+    pub fn spot(&self, value: f64) -> f32 {
+        // Halves can be taken from each other, however large they are.
+        let [least, most, value] = [self.least, self.most, value].map(|x| x / 2.);
+        match most > least {
+            true => ((value - least) / (most - least)).clamp(0., 1.) as f32,
+            false => 0.,
+        }
+    }
+    /// The value there.
+    pub fn at(&self, spot: f32) -> f64 {
+        at(self.least, self.most, self.steps, spot)
+    }
+}
+/// The value at a place between two others.
+pub fn at(least: f64, most: f64, steps: bool, spot: f32) -> f64 {
+    let spot = f64::from(spot);
+    let value = least * (1. - spot) + most * spot;
+    if steps { value.round() } else { value }.clamp(least, most)
+}
+/// Numbers as text, as in `Values`.
+mod exact {
+    use super::*;
+    pub fn serialize<S: Serializer>(value: &f64, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&value.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<f64, D::Error> {
+        let value = String::deserialize(from)?.parse::<f64>();
+        let value = value.ok().filter(|v| v.is_finite());
+        value.ok_or_else(|| de::Error::custom("a control of a plug-in has no number"))
+    }
 }
 /// Settings of such a plug-in in a file of their own. All of it has to be there. A
 /// plug-in without a state has none by name.
