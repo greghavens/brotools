@@ -94,7 +94,14 @@ impl Studio {
             return (None, None);
         }
         let still = free && self.drag.is_none() && !ctx.input(|i| i.pointer.any_down());
-        let mut act = self.hold_color(still);
+        // Hidden, it colors nothing, and nothing later that was selected meanwhile.
+        let mut act = match window::hides(ctx) {
+            true => {
+                self.palette.seen = None;
+                None
+            }
+            false => self.hold_color(still),
+        };
         let shell = window::Shell {
             id: egui::Id::new("Color Palette"),
             title: "Color Palette",
