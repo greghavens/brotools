@@ -49,6 +49,7 @@ struct Bar {
     meter: (u8, u32),
     time: Time,
     sharps: i32,
+    chords: Vec<(u64, String)>,
     /// It is cut to a length that no notes have, so it shows as the nearest one.
     rounded: bool,
     /// The room for its signs, and for its notes.
@@ -250,6 +251,7 @@ impl Pages {
         let keys = keys.filter(|e| e.meta == Some(0x59) && !e.data.is_empty());
         let keys = keys.map(|e| (e.tick, i32::from(e.data[0] as i8).clamp(-7, 7)));
         let keys = keys.collect::<BTreeMap<_, _>>();
+        let chords = doc.harmony(true);
         let ends = seen.shown.iter().filter_map(|t| {
             let events = roll::events(doc, *t);
             let notes = score.notes.get(*t)?.iter();
@@ -257,7 +259,10 @@ impl Pages {
                 .map(|n| events[n.off.unwrap_or(events.len() - 1)].tick)
                 .max()
         });
-        let end = ends.max().unwrap_or(0);
+        let end = ends
+            .chain(chords.keys().next_back().map(|t| t.saturating_add(1)))
+            .max()
+            .unwrap_or(0);
         let whole = bars.ppq() * 4;
         let units = |ticks: u64| {
             let double = u128::from(ticks) * u128::from(WHOLE) * 2 / u128::from(whole);
@@ -286,6 +291,10 @@ impl Pages {
                 meter,
                 time,
                 sharps,
+                chords: chords
+                    .range(ticks.clone())
+                    .map(|(&tick, value)| (tick, value.label()))
+                    .collect(),
                 rounded: !(u128::from(ticks.end - ticks.start) * 64)
                     .is_multiple_of(u128::from(whole)),
                 lead: 0.,
@@ -418,7 +427,10 @@ impl Pages {
                 lead += (signs as f32 + 1.) * SPACE;
             }
             let steps = bar.time.long as f32 / near.max(3) as f32;
-            let wide = (steps * 3.1).max(9.) * SPACE;
+            let wide = (steps * 3.1)
+                .max(9.)
+                .max(bar.chords.len().min(16) as f32 * 5.)
+                * SPACE;
             (self.bars[n].lead, self.bars[n].wide) = (lead, wide);
         }
         let titled = !self.seen.setup.title.is_empty() || !self.seen.setup.composer.is_empty();
@@ -780,6 +792,28 @@ impl View<'_> {
                     for (n, y) in [(u32::from(own.meter.0), 3.), (own.meter.1, 1.)] {
                         let at = self.spot(x + SPACE, low - y * SPACE);
                         p.text(at, Align2::CENTER_CENTER, n, font.clone(), INK);
+                    }
+                }
+                if s == 0 {
+                    for (n, (tick, label)) in own.chords.iter().enumerate() {
+                        let x = self.x(*tick);
+                        let next = own
+                            .chords
+                            .get(n + 1)
+                            .map_or(self.edges[bar - first + 1], |m| self.x(m.0));
+                        let width = (next - x) * self.zoom;
+                        if width < space {
+                            continue;
+                        }
+                        let at = self.spot(x, low - 6.8 * SPACE);
+                        let rect = Rect::from_min_size(at, vec2(width, 2. * space));
+                        p.with_clip_rect(rect.intersect(p.clip_rect())).text(
+                            at,
+                            Align2::LEFT_TOP,
+                            label,
+                            FontId::proportional(1.65 * space),
+                            INK,
+                        );
                     }
                 }
                 let voices = pages.engraved(stave, bar);
