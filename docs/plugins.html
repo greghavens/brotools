@@ -271,7 +271,7 @@
 <p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
 <p><strong>Latency:</strong> none, or as much as you set for <strong>Look ahead</strong>, up to 10 ms.</p>
 <p><strong>Try it:</strong> To tuck keys under a singer, put it on the keys, choose the vocal as <strong>Key</strong> and <strong>Duck</strong> as the mode. Set the threshold to −35 dB, the ratio to 4:1, the attack to 20 ms, the release to 300 ms and the depth to 4 dB.</p>
-<p>In a Pro Tools session that you open, it does the job of Pro Expander.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Pro Expander.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Input</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Output</th><td>−96 to 12 dB</td><td>0 dB</td></tr>
@@ -297,7 +297,7 @@
 <p>Keeps peaks at or below the <strong>Ceiling</strong>, also those that arise between two samples. Lowering the <strong>Threshold</strong> makes everything louder by as much and limits what no longer fits. <strong>Character</strong> rounds off what comes near the ceiling. With <strong>Automatic release</strong>, short peaks let go quickly and long ones slowly, and the <strong>Release</strong> knob does nothing. <strong>Mix</strong> below 100% lets peaks of the dry sound through.</p>
 <p><strong>Latency:</strong> 78 samples at 48 kHz, or 1.6 ms.</p>
 <p><strong>Try it:</strong> At the end of a mix, set the <strong>Ceiling</strong> to −1 dB, turn on <strong>Automatic release</strong> and lower the <strong>Threshold</strong> until the meter shows 2 to 3 dB in the loudest parts.</p>
-<p>In a Pro Tools session that you open, it does the job of Pro Limiter and Maxim.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Pro Limiter and Maxim.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Threshold</th><td>−30 to 0 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Ceiling</th><td>−30 to 0 dB</td><td>0 dB</td></tr>
@@ -314,7 +314,7 @@
 <p>A compressor with four fixed ratios and a soft knee, for groups of tracks and whole mixes.</p>
 <p><strong>Key input:</strong> another track can trigger it, through the <a href="#dynamics">key filters</a>.</p>
 <p><strong>Try it:</strong> On a drum bus, choose 4:1, 10 ms attack and 200 ms release, and lower the threshold until the meter shows 2 to 4 dB. Raise <strong>Key high pass</strong> to 100 Hz if the kick makes everything else dip.</p>
-<p>In a Pro Tools session that you open, it does the job of Impact.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Impact.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Threshold</th><td>−70 to 0 dB</td><td>−20 dB</td></tr>
 <tr><th scope="row">Ratio</th><td>2:1, 4:1, 10:1, 20:1</td><td>4:1</td></tr>
@@ -331,7 +331,7 @@
 <figure class="shot"><img src="img/plugin-bro-multiband-1700.webp" srcset="img/plugin-bro-multiband-1000.webp 1000w, img/plugin-bro-multiband-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="959" alt="Bro Multiband on the drum bus: four rows of controls, one for each band. Only the low band has a depth, of −6 dB." loading="lazy"></figure>
 <p>Splits the sound into four bands and turns each one down or up by itself. <strong>Depth</strong> decides what happens: below zero a band gets quieter once it passes its threshold, above zero louder, and at zero nothing moves. All bands start at −6 dB, so loud parts of each get a little quieter. <strong>Slope</strong> is how strongly it reacts; at 100% with enough depth the band stays at its threshold. <strong>Acts below</strong> makes a band react to quiet sound instead of loud.</p>
 <p><strong>Try it:</strong> To hold a boomy low end, set the depth of the upper three bands to 0 dB. In the low band, set the threshold to −25 dB and the slope to 50%, with <strong>First split</strong> at 120 Hz.</p>
-<p>In a Pro Tools session that you open, it does the job of Pro Multiband Dynamics.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Pro Multiband Dynamics.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Input</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Output</th><td>−36 to 12 dB</td><td>0 dB</td></tr>
@@ -410,7 +410,7 @@
 <figure class="shot small"><img src="img/plugin-bro-verb-1200.webp" srcset="img/plugin-bro-verb-600.webp 600w, img/plugin-bro-verb-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Verb on the Reverb track with the plate, 1.8 seconds of decay and 30 ms of pre-delay." loading="lazy"></figure>
 <p>Halls, a church, a plate, two rooms, a short ambience, and <strong>Nonlinear</strong>, a burst that stops at once. For Nonlinear, <strong>Decay</strong> is its length, up to one second. <strong>High frequency cut</strong> makes the reverb darker as it fades, and <strong>Low pass</strong> filters all of it. At a decay of 60 seconds the sound stays until you stop it.</p>
 <p><strong>Try it:</strong> Put it on an auxiliary track with <strong>Mix</strong> at 100% and send the vocal to it. Choose <strong>Plate</strong>, 1.8 s decay and 30 ms pre-delay, so that the words stay in front.</p>
-<p>In a Pro Tools session that you open, it does the job of AIR Reverb.</p>
+<p>In imported PTX sessions, this plug-in substitutes for AIR Reverb.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Input</th><td>−24 to 0 dB</td><td>−4 dB</td></tr>
 <tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
@@ -428,7 +428,7 @@
 <figure class="shot"><img src="img/plugin-bro-hall-1700.webp" srcset="img/plugin-bro-hall-1000.webp 1000w, img/plugin-bro-hall-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="888" alt="Bro Hall with its main controls, six reflections and the decay of lows, mids and highs." loading="lazy"></figure>
 <p>A hall that you can shape in detail: size in meters, six early reflections with a level and a time each, how the sound builds up, and a decay of its own for lows, mids and highs. With a <strong>Decay ratio</strong> above 1, loud passages ring longer than quiet ones; below 1 it is the other way round. The three <strong>gain</strong> knobs are an EQ for the reverb. At a time of 60 seconds the sound stays.</p>
 <p><strong>Try it:</strong> For strings on a send, set <strong>Time</strong> to 2.4 s, <strong>Pre-delay</strong> to 20 ms, <strong>High damping</strong> to 6 kHz and <strong>Low decay</strong> to 0.7x, so that the low notes do not pile up.</p>
-<p>In a Pro Tools session that you open, it does the job of Reverb One, ReVibe and ReVibe II.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Reverb One, ReVibe and ReVibe II.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
 <tr><th scope="row">Width</th><td>0 to 100%</td><td>100%</td></tr>
@@ -469,7 +469,7 @@
 <p>Places a sound in a real room, or plays it through a real cabinet, from a sound file that you choose with <strong>Choose…</strong>, a so-called impulse response. It uses the first 10 seconds of the file. Files of any level play equally loud. Without a file the sound passes through unchanged.</p>
 <p><strong>Latency:</strong> 1,024 samples at 48 kHz, or 21 ms.</p>
 <p><strong>Try it:</strong> Record a balloon that you pop in a stairwell, choose that file on an auxiliary track, set <strong>Mix</strong> to 100% and <strong>Low cut</strong> to 200 Hz, and send the snare to it.</p>
-<p>In a Pro Tools session that you open, it does the job of Space.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Space.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Mix</th><td>0 to 100%</td><td>50%</td></tr>
 <tr><th scope="row">Level</th><td>−48 to 24 dB</td><td>0 dB</td></tr>
@@ -485,7 +485,7 @@
 <p>Two delays, one for each side, with all controls of their own. <strong>Low pass</strong> sits in the feedback, so every repeat gets darker. <strong>Rate</strong> and <strong>Depth</strong> sway the delay time by up to 10 ms. Negative feedback turns the repeats upside down. At 100% the repeats never end.</p>
 <p><strong>Try it:</strong> Put it on an auxiliary track with both <strong>Mix</strong> knobs at 100%. At 100 BPM, set the left side to 300 ms, an eighth note, and the right side to 450 ms, a dotted eighth. Give both 30% feedback and a low pass of 5 kHz. For other tempos, a quarter note is 60,000 divided by the BPM, in milliseconds. Or turn <strong>Follow tempo</strong> on and pick the notes.</p>
 <p>With <strong>Follow tempo</strong> the delays are the chosen notes at the tempo of the session, and glide to their new length where it changes. A note longer than 5 s is halved.</p>
-<p>In a Pro Tools session that you open, it does the job of Mod Delay II, AIR Dynamic Delay and moogerfooger Analog Delay.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Mod Delay II, AIR Dynamic Delay and moogerfooger Analog Delay.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Delay, left and right</th><td>0 ms to 5 s</td><td>250 ms</td></tr>
 <tr><th scope="row">Feedback, left and right</th><td>−100 to 100%</td><td>0%</td></tr>
@@ -527,7 +527,7 @@
 <figure class="shot small"><img src="img/plugin-bro-time-adjuster-1200.webp" srcset="img/plugin-bro-time-adjuster-600.webp 600w, img/plugin-bro-time-adjuster-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="620" alt="Bro Time Adjuster with a delay of 280 samples." loading="lazy"></figure>
 <p>Moves a track later by whole samples, up to 8,192, to line up microphones. <strong>Delay compensation</strong> does not take this delay back. It also has gain and polarity.</p>
 <p><strong>Try it:</strong> Sound takes about 140 samples for one meter at 48 kHz. If the close microphone stands two meters nearer to the amp than the room microphone, delay the close one by 280 samples.</p>
-<p>In a Pro Tools session that you open, it does the job of Time Adjuster.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Time Adjuster.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Delay</th><td>0 to 8,192 samples</td><td>0 samples</td></tr>
 <tr><th scope="row">Gain</th><td>−24 to 24 dB</td><td>0 dB</td></tr>
@@ -553,7 +553,7 @@
 <figure class="shot small"><img src="img/plugin-bro-flanger-1200.webp" srcset="img/plugin-bro-flanger-600.webp 600w, img/plugin-bro-flanger-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="620" alt="Bro Flanger on a guitar at 0.2 Hz with 40% feedback." loading="lazy"></figure>
 <p>A very short delay that sweeps up and down against the dry sound. At 100% <strong>Mix</strong> both are equally loud, which gives the strongest effect. Negative <strong>Feedback</strong> gives another color than positive.</p>
 <p><strong>Try it:</strong> On a guitar or on cymbals, try 0.2 Hz speed, depth 6, 40% feedback and 1 ms pre-delay.</p>
-<p>In a Pro Tools session that you open, it does the job of AIR Flanger.</p>
+<p>In imported PTX sessions, this plug-in substitutes for AIR Flanger.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Mix</th><td>0 to 100%</td><td>100%</td></tr>
 <tr><th scope="row">Speed</th><td>0 to 10 Hz</td><td>0.5 Hz</td></tr>
@@ -567,7 +567,7 @@
 <figure class="shot small"><img src="img/plugin-bro-ensemble-1200.webp" srcset="img/plugin-bro-ensemble-600.webp 600w, img/plugin-bro-ensemble-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Ensemble on the keys at 0.6 Hz and 4 ms, with 90 degrees between the sides." loading="lazy"></figure>
 <p>One swaying copy for each side, with rate, depth and the distance between the sides under your control, and feedback on top.</p>
 <p><strong>Try it:</strong> To widen a synth pad, set the rate to 0.6 Hz, the depth to 4 ms, the phase between the sides to 90 degrees and the mix to 50%.</p>
-<p>In a Pro Tools session that you open, it does the job of AIR Ensemble and AIR Multi-Chorus.</p>
+<p>In imported PTX sessions, this plug-in substitutes for AIR Ensemble and AIR Multi-Chorus.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Rate</th><td>0.01 to 10 Hz</td><td>1 Hz</td></tr>
 <tr><th scope="row">Depth</th><td>0 to 24 ms</td><td>4 ms</td></tr>
@@ -583,7 +583,7 @@
 <figure class="shot small"><img src="img/plugin-bro-modular-1200.webp" srcset="img/plugin-bro-modular-600.webp 600w, img/plugin-bro-modular-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="1023" alt="Bro Modular on the overheads with Resonator + at 110 Hz." loading="lazy"></figure>
 <p>Four effects around one <strong>Frequency</strong>: <strong>Ring</strong> multiplies the sound with a tone, <strong>Freak</strong> shakes its pitch very fast, and the two resonators make it ring at a pitch, not lower than 40 Hz. The frequency can move with an oscillator, with the loudness, or in random steps, up to two octaves either way. <strong>Trigger and hold</strong> only steps while the sound is above the threshold. <strong>Slewing</strong> smooths the loudness.</p>
 <p><strong>Try it:</strong> On drums in a song in A, choose <strong>Resonator +</strong>, 110 Hz and 40% amount.</p>
-<p>In a Pro Tools session that you open, it does the job of moogerfooger Ring Mod.</p>
+<p>In imported PTX sessions, this plug-in substitutes for moogerfooger Ring Mod.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Input</th><td>−12 to 0 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Effect</th><td>Ring, Freak, Resonator +, Resonator -</td><td>Ring</td></tr>
@@ -616,7 +616,7 @@
 <figure class="shot small"><img src="img/plugin-bro-phaser-1200.webp" srcset="img/plugin-bro-phaser-600.webp 600w, img/plugin-bro-phaser-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Phaser on the keys at 0.4 Hz with 4 stages." loading="lazy"></figure>
 <p>Moves a row of notches through the sound. More <strong>Stages</strong> make more notches. At 100% <strong>Depth</strong> they travel two octaves up and down from <strong>Center</strong>. At 100% <strong>Mix</strong> the effect is strongest.</p>
 <p><strong>Try it:</strong> On an electric piano, try 0.4 Hz, 60% depth and 4 stages. For a stereo track, set the phase between the sides to 90 degrees.</p>
-<p>In a Pro Tools session that you open, it does the job of AIR Phaser and moogerfooger Phaser.</p>
+<p>In imported PTX sessions, this plug-in substitutes for AIR Phaser and moogerfooger Phaser.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Rate</th><td>0.01 to 20 Hz</td><td>0.5 Hz</td></tr>
 <tr><th scope="row">Depth</th><td>0 to 100%</td><td>50%</td></tr>
@@ -632,7 +632,7 @@
 <figure class="shot small"><img src="img/plugin-bro-rotor-1200.webp" srcset="img/plugin-bro-rotor-600.webp 600w, img/plugin-bro-rotor-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Rotor on the keys, turning slowly." loading="lazy"></figure>
 <p>A turning speaker with a horn for the highs and a drum for the lows, picked up by two microphones. It takes a while to speed up and slow down, as set by <strong>Time to change</strong>. The input is summed to mono.</p>
 <p><strong>Try it:</strong> On an organ or guitar, play the verse on <strong>Slow</strong> and automate <strong>Speed</strong> to <strong>Fast</strong> for the chorus. <a href="#bro-organ">Bro Organ</a> has such a speaker built in.</p>
-<p>In a Pro Tools session that you open, it does the job of Voce Spin.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Voce Spin.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Speed</th><td>Stop, Slow, Fast</td><td>Slow</td></tr>
 <tr><th scope="row">Slow rate</th><td>0.1 to 3 Hz</td><td>0.8 Hz</td></tr>
@@ -650,7 +650,7 @@
 <figure class="shot small"><img src="img/plugin-bro-drive-1200.webp" srcset="img/plugin-bro-drive-600.webp 600w, img/plugin-bro-drive-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Drive on the bass with the Warm voice, drive 3 and 40% mix." loading="lazy"></figure>
 <p>Two kinds of distortion. <strong>Warm</strong> leaves the lows clean and drives what lies above. <strong>Hard</strong> drives nearly everything. <strong>Tone</strong> gets brighter as you turn it up in Warm, and darker in Hard. <strong>Mix</strong> blends in the dry sound.</p>
 <p><strong>Try it:</strong> On a bass, choose <strong>Warm</strong> with drive 3 and 40% mix. The lows stay firm, and the line can be heard on small speakers.</p>
-<p>In a Pro Tools session that you open, it does the job of AIR Distortion.</p>
+<p>In imported PTX sessions, this plug-in substitutes for AIR Distortion.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Voice</th><td>Warm, Hard</td><td>Warm</td></tr>
 <tr><th scope="row">Drive</th><td>0 to 10</td><td>4</td></tr>
@@ -666,7 +666,7 @@
 <figure class="shot small"><img src="img/plugin-bro-lo-fi-1200.webp" srcset="img/plugin-bro-lo-fi-600.webp 600w, img/plugin-bro-lo-fi-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="620" alt="Bro Lo-Fi on the overheads with a sample rate of 12 kHz and 8 bits." loading="lazy"></figure>
 <p>Lowers the sample rate and the number of bits. <strong>Anti-alias</strong> filters out the tones that a low sample rate adds. <strong>Saturation</strong> bends the wave softly, and <strong>Distortion</strong> cuts its tops off. As it opens, it changes nothing.</p>
 <p><strong>Try it:</strong> On a drum loop, set the sample rate to 12 kHz and the bits to 8, and turn <strong>Anti-alias</strong> off.</p>
-<p>In a Pro Tools session that you open, it does the job of AIR Lo-Fi.</p>
+<p>In imported PTX sessions, this plug-in substitutes for AIR Lo-Fi.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Sample rate</th><td>700 Hz to 192 kHz</td><td>192 kHz</td></tr>
 <tr><th scope="row">Bits</th><td>2 to 24</td><td>24</td></tr>
@@ -712,7 +712,7 @@
 <figure class="shot small"><img src="img/plugin-bro-amp-1200.webp" srcset="img/plugin-bro-amp-600.webp 600w, img/plugin-bro-amp-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="892" alt="Bro Amp on a guitar with the Crunch voice and the closed 4 x 12 cabinet." loading="lazy"></figure>
 <p>A guitar amplifier with a noise gate, four voices, tremolo and five speaker cabinets. The gate is off at −90 dB. <strong>Amplifier</strong> and <strong>Cabinet</strong> can be turned off one by one, for example if you record a real amplifier without a microphone.</p>
 <p><strong>Try it:</strong> On a guitar recorded straight into the interface, choose <strong>Crunch</strong> and the closed 4 x 12. Set gain 1 and bass to 4, the middle to 6 and the gate to −60 dB.</p>
-<p>In a Pro Tools session that you open, it does the job of Eleven, Eleven Lite and Eleven Free.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Eleven, Eleven Lite and Eleven Free.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Input</th><td>−60 to 18 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Output</th><td>−60 to 18 dB</td><td>0 dB</td></tr>
@@ -750,7 +750,7 @@
 <figure class="shot small"><img src="img/plugin-bro-rectifier-1200.webp" srcset="img/plugin-bro-rectifier-600.webp 600w, img/plugin-bro-rectifier-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Rectifier on the bass, set to Alternating, with filters at 300 and 120 Hz and 30% mix." loading="lazy"></figure>
 <p>Flips parts of the wave over, which makes new tones. <strong>Positive</strong> and <strong>Negative</strong> add an octave above, <strong>Alternating</strong> an octave below. It works best on single notes. The filters before and after it tame the result. They are off at 22 kHz.</p>
 <p><strong>Try it:</strong> To put an octave below a bass line, choose <strong>Alternating</strong>, <strong>Pre filter</strong> 300 Hz, <strong>Post filter</strong> 120 Hz and 30% mix.</p>
-<p>In a Pro Tools session that you open, it does the job of Recti-Fi.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Recti-Fi.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Pre filter</th><td>43 Hz to 22 kHz</td><td>22 kHz</td></tr>
 <tr><th scope="row">Rectify</th><td>Positive, Negative, Alternating, Alternating peak</td><td>Positive</td></tr>
@@ -777,7 +777,7 @@
 <figure class="shot small"><img src="img/plugin-bro-signal-1200.webp" srcset="img/plugin-bro-signal-600.webp 600w, img/plugin-bro-signal-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Signal playing pink noise at −20 dB RMS." loading="lazy"></figure>
 <p>Plays test tones and noise in place of the input. It sounds as soon as you play, at −20 dB, so turn your speakers down first. At −95 dB it is off.</p>
 <p><strong>Try it:</strong> To compare speakers, choose <strong>Pink noise</strong> at −20 dB with the <strong>RMS</strong> reference and listen to the left and right side in turn.</p>
-<p>In a Pro Tools session that you open, it does the job of Signal Generator.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Signal Generator.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Frequency</th><td>20 Hz to 20 kHz</td><td>1 kHz</td></tr>
 <tr><th scope="row">Level (-95 is off)</th><td>−95 to 0 dB</td><td>−20 dB</td></tr>
@@ -790,7 +790,7 @@
 <figure class="shot small"><img src="img/plugin-bro-dither-1200.webp" srcset="img/plugin-bro-dither-600.webp 600w, img/plugin-bro-dither-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="620" alt="Bro Dither on the drum bus with 16 bits and gentle noise shaping." loading="lazy"></figure>
 <p>Rounds the sound to the number of bits of your file and adds a trace of noise, so that quiet endings fade out smoothly. <strong>Noise shaping</strong> moves that noise up in frequency, where it is harder to hear. A bounce adds no dither by itself.</p>
 <p><strong>Try it:</strong> Before you bounce to 16 bits, put it last on the track that everything plays into, behind the limiter, with 16 bits and <strong>Gentle</strong>. Nothing should change the level after it.</p>
-<p>In a Pro Tools session that you open, it does the job of Dither and POW-r Dither.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Dither and POW-r Dither.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Word length</th><td>16 bits, 18 bits, 20 bits, 24 bits</td><td>16 bits</td></tr>
 <tr><th scope="row">Noise shaping</th><td>None, Gentle, Steep, Curved</td><td>None</td></tr>
@@ -876,7 +876,7 @@
 <p>Shifts the pitch by up to two octaves either way, with fine tuning, delay and feedback. A longer <strong>Grain</strong> suits low notes, a shorter one fast parts. With feedback, every repeat is shifted once more.</p>
 <p><strong>Latency:</strong> half of the grain. That is 15 ms at first and 21 ms at most.</p>
 <p><strong>Try it:</strong> To double a vocal, set <strong>Fine</strong> to 8 cents, <strong>Delay</strong> to 20 ms and <strong>Mix</strong> to 50%.</p>
-<p>In a Pro Tools session that you open, it does the job of Pitch II.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Pitch II.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Input</th><td>−6 to 0 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Semitones</th><td>−24 to 24</td><td>0</td></tr>
@@ -934,7 +934,7 @@
 <figure class="shot small"><img src="img/plugin-bro-down-mixer-1200.webp" srcset="img/plugin-bro-down-mixer-600.webp 600w, img/plugin-bro-down-mixer-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="933" alt="Bro Down Mixer on the drum bus, with level, mute and polarity for the left and the right side." loading="lazy"></figure>
 <p>Adds both sides together, so that left and right play the same. Each side has a level, a mute and a polarity switch.</p>
 <p><strong>Try it:</strong> To hear a mix in mono, put it last on the track that everything plays into. Bypass it before you bounce.</p>
-<p>In a Pro Tools session that you open, it does the job of Down Mixer.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Down Mixer.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Level, left and right</th><td>−45 to 12 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Mute, left and right</th><td>Off, On</td><td>Off</td></tr>
@@ -949,7 +949,7 @@
 <figure class="shot small"><img src="img/plugin-bro-click-1200.webp" srcset="img/plugin-bro-click-600.webp 600w, img/plugin-bro-click-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="933" alt="Bro Click with Stick as the sound of both accents and beats." loading="lazy"></figure>
 <p>Plays the beats of the session, with a sound for the first beat of each bar and one for the others. <strong>Track → Create Click Track</strong> sets it up for you. A level of −60 dB is off.</p>
 <p><strong>Try it:</strong> If the click gets lost behind loud drums, choose <strong>Stick</strong> for both sounds. More about it under <a href="recording.html#click">Click</a>.</p>
-<p>In a Pro Tools session that you open, it does the job of Click II and TL Metro.</p>
+<p>In imported PTX sessions, this plug-in substitutes for Click II and TL Metro.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Accent level (-60 is off)</th><td>−60 to 0 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Beat level (-60 is off)</th><td>−60 to 0 dB</td><td>−6 dB</td></tr>
@@ -979,7 +979,7 @@
 <figure class="shot"><img src="img/plugin-bro-layers-1700.webp" srcset="img/plugin-bro-layers-1000.webp 1000w, img/plugin-bro-layers-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="892" alt="Bro Layers with a bass up to key 47 and a pad from key 48 on." loading="lazy"></figure>
 <p>A synthesizer with four parts that play together or on different parts of the keyboard. Each has one of nine sounds, a level, a pan and a transposition. The knobs above them bend all four sounds at once: 25 steps double or halve the attack, decay and release, or move the filter by one octave. Keys are numbers, and 60 is C3.</p>
 <p><strong>Try it:</strong> To split the keyboard, set <strong>Sound A</strong> to Bass with 47 as its highest key. Turn on <strong>Part B</strong> as Pad with 48 as its lowest key.</p>
-<p>In a Pro Tools session that you open, it does the job of SynthCell.</p>
+<p>In imported PTX sessions, this plug-in substitutes for SynthCell.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Attack</th><td>−100 to 100</td><td>0</td></tr>
 <tr><th scope="row">Decay</th><td>−100 to 100</td><td>0</td></tr>
@@ -1081,7 +1081,7 @@
   </div>
   <footer class="foot">
     <div class="wrap">
-      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <p>Bro Tools is free, open-source software under the MIT license. Bro Tools is an independent project.</p>
       <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
     </div>
   </footer>
