@@ -740,6 +740,15 @@ impl Studio {
             self.status = format!("Error · {e}");
         }
     }
+    pub(super) fn recall_tracks(&mut self, path: PathBuf) -> Result<()> {
+        self.read_session_data(path)?;
+        if let Some(window) = &mut self.session_data {
+            window.what.to.fill(Destination::New);
+            window.what.map = TimeMap::Relative;
+            window.copy = true;
+        }
+        Ok(())
+    }
     fn read_session_data(&mut self, path: PathBuf) -> Result<()> {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
