@@ -413,7 +413,7 @@ impl Session {
         // The recording behind a stretched clip need not have been played. Then there is
         // nothing to compare it with, and the copy just checked is its identity.
         let played = self.tracks.iter().flat_map(|t| t.recordings());
-        let played = played.chain(&self.loose).flat_map(|c| c.files());
+        let played = played.chain(&self.loose).flat_map(|c| c.needs());
         let played = played
             .map(|(media, _)| media)
             .collect::<std::collections::BTreeSet<_>>();
@@ -436,15 +436,16 @@ impl Session {
         }
         for track in &next.tracks {
             for clip in track.recordings() {
-                for (media, _) in clip.files() {
+                for (media, _) in clip.needs() {
                     super::validate_region(track, clip, sizes[media])?;
                 }
             }
         }
         for clip in &next.loose {
-            for (media, _) in clip.files() {
+            for (media, _) in clip.needs() {
                 let length = clip.offset.checked_add(clip.frames);
-                if length.is_none_or(|n| n > sizes[media]) {
+                let long = clip.file_length(sizes[media])?;
+                if length.is_none_or(|n| n > long) {
                     return Err(format!("{} is shorter than its clip", media.display()).into());
                 }
             }
