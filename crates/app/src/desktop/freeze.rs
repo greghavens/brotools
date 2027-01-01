@@ -3,7 +3,7 @@
 use super::*;
 use brotools_engine::{
     Bounce, Cancelled, Clip, Commit, CommitSource, Committed, Depth, Format, Kind, MOST_SOURCES,
-    MixSource, Mixdown, NewFile, Reserved, Track, Watch, discard,
+    MixSource, Mixdown, NewFile, Pace, Printing, Reserved, Track, Watch, discard,
 };
 use egui::{Key as Button, Modifiers};
 use skin::*;
@@ -74,6 +74,8 @@ pub(super) struct Freezer {
     place: Place,
     /// Put bounced files in the Clip List.
     import: bool,
+    /// Bounce the mix as fast as it goes, and not as it is heard.
+    offline: bool,
     /// Folder beside the session, and the one chosen last.
     inside: String,
     folder: PathBuf,
@@ -121,6 +123,7 @@ impl Default for Freezer {
             edit: false,
             place: Place::Session,
             import: false,
+            offline: true,
             inside: "Bounced Files".into(),
             folder: std::env::home_dir().unwrap_or_default(),
         }
@@ -130,6 +133,10 @@ impl Freezer {
     #[cfg(test)]
     pub fn source(&mut self, source: CommitSource) {
         self.commit.source = source;
+    }
+    /// A bounce needs the output.
+    pub fn is_heard(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.heard.is_some())
     }
     /// A dialog or a render holds the session.
     pub fn busy(&self) -> bool {
@@ -164,7 +171,31 @@ struct Job {
     before: Session,
     /// A script waits for it.
     told: bool,
+    /// Only of one at the pace of the device.
+    heard: Option<Heard>,
     worker: Option<thread::JoinHandle<Work>>,
+}
+/// A bounce that plays. The render makes the pass, and the window has the device.
+struct Heard {
+    from: std::sync::mpsc::Receiver<Printing>,
+    pace: Option<Arc<Pace>>,
+    rate: u32,
+    /// Why the device does not play it.
+    trouble: Option<String>,
+}
+impl Heard {
+    /// The device did not get all of it in time, in words. The file is whole.
+    fn skipped(&self) -> Option<String> {
+        let (count, first) = self.pace.as_ref()?.skipped()?;
+        let at = rulers::minutes(first, self.rate);
+        let times = match count {
+            1 => "once".into(),
+            n => format!("{n} times"),
+        };
+        Some(format!(
+            "the device missed its time {times}, first at {at} of the file, so listen to it there"
+        ))
+    }
 }
 impl Drop for Job {
     /// Whatever ends the render early waits for it, so that no half-written
@@ -463,6 +494,7 @@ impl Studio {
             watch,
             before,
             told: false,
+            heard: None,
             worker: Some(worker),
         });
         Ok(())
@@ -489,8 +521,10 @@ impl Studio {
                 })
             }
         });
+        let trouble = job.heard.as_mut().and_then(|h| h.trouble.take());
         let made = match made {
             Ok(made) => made,
+            Err(_) if trouble.is_some() => return Err(trouble.unwrap_or_default().into()),
             Err(e) if e.is_empty() => {
                 self.status = format!("{} cancelled", job.title);
                 return Ok(None);
@@ -507,6 +541,7 @@ impl Studio {
                 1 => format!("Bounced · {first}"),
                 n => format!("Bounced {n} files · {first}"),
             };
+            let skipped = job.heard.as_ref().and_then(Heard::skipped);
             if !made.clips.is_empty() {
                 let done = format!("{} · in the Clip List", self.status);
                 // The files are good, whatever becomes of the list.
@@ -519,6 +554,9 @@ impl Studio {
                     doc.loose.extend(made.clips);
                     Ok(())
                 })?;
+            }
+            if let Some(skipped) = skipped {
+                self.status = format!("Error · {skipped} · {}", self.status);
             }
             return Ok(Some(files));
         };
@@ -798,15 +836,33 @@ impl Studio {
                 let sources = self.freezer.sources.iter();
                 options.sources = sources.map(|s| s.0.clone()).collect();
                 let import = self.freezer.import;
-                self.render("Bounce Mix", move |doc, path, pool, reserved, watch| {
-                    let files = doc.bounce_mix(path, pool, &options, reserved, watch)?;
+                let (to, from) = std::sync::mpsc::channel();
+                let heard = !self.freezer.offline;
+                if heard && self.playback.is_some() {
+                    self.end_playback("Stopped");
+                }
+                let done = self.render("Bounce Mix", move |doc, path, pool, reserved, watch| {
+                    let play = |pass| Ok(to.send(pass)?);
+                    let files = match heard {
+                        true => doc.bounce_heard(path, pool, &options, reserved, (watch, &play))?,
+                        false => doc.bounce_mix(path, pool, &options, reserved, watch)?,
+                    };
                     let clips = listed(doc, path, &files, &options.range, import, watch)?;
                     Ok(Committed {
                         files,
                         clips,
                         ..Default::default()
                     })
-                })
+                });
+                if let Some(job) = self.freezer.job.as_mut().filter(|_| heard && done.is_ok()) {
+                    job.heard = Some(Heard {
+                        from,
+                        pace: None,
+                        rate,
+                        trouble: None,
+                    });
+                }
+                done
             }
         };
         self.freezer.open = None;
@@ -830,13 +886,40 @@ impl Studio {
             }
         })
     }
+    /// Gives the pass of a bounce to the device, and looks after that.
+    fn hear_bounce(&mut self) {
+        let Some(heard) = self.freezer.job.as_mut().and_then(|j| j.heard.as_mut()) else {
+            return;
+        };
+        let lost = self.ears.has_lost_output();
+        let mut trouble = (heard.pace.is_some() && lost)
+            .then(|| "the output has stopped, so there is no file".to_owned());
+        if let Ok(pass) = heard.from.try_recv() {
+            heard.pace = Some(pass.pace());
+            let out = self.open_out(pass.rate());
+            trouble = out
+                .and_then(|o| o.bounce(pass))
+                .err()
+                .map(|e| e.to_string());
+        }
+        if let (Some(why), Some(job)) = (trouble, &mut self.freezer.job) {
+            job.watch.cancel();
+            if let Some(heard) = &mut job.heard {
+                heard.trouble.get_or_insert(why);
+            }
+        }
+    }
     fn progress(&mut self, ctx: &egui::Context) {
+        self.hear_bounce();
         let Some(job) = &self.freezer.job else { return };
         let mut stop = ctx.input(|i| i.key_pressed(Button::Escape));
         egui::Modal::new("track render progress".into()).show(ctx, |ui| {
             ui.set_width(320.);
             ui.heading(job.title);
-            ui.label("Rendering audio…");
+            ui.label(match job.heard {
+                Some(_) => "Playing in real time…",
+                None => "Rendering audio…",
+            });
             let bar = egui::ProgressBar::new(job.watch.share()).show_percentage();
             ui.add(bar.fill(PICKED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1013,7 +1096,8 @@ impl Freezer {
         ui.checkbox(&mut self.mix.stems, "Stems: One File per Track")
             .on_hover_text("Writes each track that plays or sends into a source by itself");
         ui.checkbox(&mut self.import, "Import After Bounce");
-        offline(ui);
+        ui.checkbox(&mut self.offline, "Offline")
+            .on_hover_text("Turn this off to bounce in real time and hear it");
         finish(ui, "Bounce", ok, cancel);
     }
     /// Where the files go.

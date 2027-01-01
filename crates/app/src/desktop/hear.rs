@@ -288,6 +288,9 @@ impl Ears {
         let ear = self.ear.as_ref().is_some_and(|e| e.1.failed());
         [ear, self.out.as_ref().is_some_and(|o| o.1.failed())]
     }
+    pub fn has_lost_output(&self) -> bool {
+        self.lost()[1]
+    }
     /// The next poll opens again what a take has lost, or says why not.
     pub fn renew(&mut self) {
         match self.lost() {
@@ -931,6 +934,7 @@ impl Studio {
             || !self.editors.ringing.is_empty()
             || self.suites.previews()
             || self.scrub.is_some()
+            || self.freezer.is_heard()
     }
     /// The tracks that are heard while keyboards play on them, each once, and
     /// which keyboards. That is so at any time, as nothing else plays those notes.
