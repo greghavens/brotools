@@ -17,6 +17,7 @@ pub struct Aim {
     /// None is no number, and then the place counts.
     speed: AtomicU64,
     heard: AtomicU64,
+    selection: Option<(std::ops::Range<u64>, bool)>,
 }
 impl Aim {
     pub fn new(at: u64) -> Self {
@@ -25,7 +26,27 @@ impl Aim {
             place: AtomicU64::new(place),
             speed: AtomicU64::new(f64::NAN.to_bits()),
             heard: AtomicU64::new(place),
+            selection: None,
         }
+    }
+    /// A held keypad gesture starts at the appropriate end of a finite selection.
+    pub fn selected(range: std::ops::Range<u64>, speed: f64, repeat: bool) -> Result<Self> {
+        if range.is_empty()
+            || range.end > crate::LATEST
+            || !speed.is_finite()
+            || speed == 0.
+            || repeat && speed != 1.
+        {
+            return Err("choose a valid shuttle range and speed".into());
+        }
+        let mut aim = Self::new(if speed < 0. {
+            range.end - 1
+        } else {
+            range.start
+        });
+        aim.selection = Some((range, repeat));
+        aim.run(speed);
+        Ok(aim)
     }
     /// Goes to this frame, no faster than it was recorded.
     pub fn follow(&self, place: f64) {
@@ -63,6 +84,32 @@ impl Reader {
     fn step(&mut self, count: usize, rate: u32, end: u64) {
         let speed = f64::from_bits(self.aim.speed.load(Relaxed));
         let place = f64::from_bits(self.aim.place.load(Relaxed));
+        if let Some((range, repeat)) = &self.aim.selection {
+            let (start, stop) = (range.start as f64, range.end as f64);
+            let by = if *repeat {
+                1.
+            } else if speed.is_finite() {
+                speed
+            } else {
+                0.
+            };
+            for (own, frame) in self.places[..count].iter_mut().zip(&mut self.frames) {
+                if *repeat && self.at >= stop {
+                    self.at = start;
+                }
+                let inside = (start..stop).contains(&self.at);
+                let at = self.at.clamp(start, stop - 1.);
+                *frame = at as u64;
+                *own = (at, if inside && by != 0. { 1. } else { 0. });
+                if inside {
+                    self.at += by;
+                }
+            }
+            self.aim
+                .heard
+                .store(self.at.clamp(start, stop).to_bits(), Relaxed);
+            return;
+        }
         // It comes to a rest softly, and never jumps.
         let (near, soft) = (0.04 * f64::from(rate), 1. / (0.005 * f64::from(rate)));
         for (own, frame) in self.places[..count].iter_mut().zip(&mut self.frames) {
@@ -92,50 +139,64 @@ impl Reader {
         (room, lost, live): (&mut [Vec<Frame>; 2], &mut disk::Lost, bool),
     ) {
         self.step(count, rate, end);
-        let places = &self.places[..count];
-        let ends = places
-            .iter()
-            .fold((f64::MAX, 0f64), |(a, b), p| (a.min(p.0), b.max(p.0)));
-        // What stands still needs nothing.
-        if places.iter().all(|p| p.1 == 0.) {
-            return;
-        }
-        let [first, second] = room;
-        for r in schedule.candidates(regions, ends.0 as u64, ends.1 as u64 + 1) {
-            let Source::Audio(left, right) = &r.source else {
-                continue;
-            };
-            let sides = r.channel.map_or([0, 1], |ch| [ch; 2]);
-            // What was cut away beside it is not heard.
-            let (low, high) = (r.start.max(ends.0 as u64), r.stop.min(ends.1 as u64 + 1));
-            if low >= high {
+        let all = &self.places[..count];
+        // A long loop can wrap once in a tile. Short loops already fit in the read buffer.
+        let split = match &self.aim.selection {
+            Some((range, true)) if range.end - range.start > count as u64 => all
+                .windows(2)
+                .position(|w| w[1].0 < w[0].0)
+                .map_or(count, |i| i + 1),
+            _ => count,
+        };
+        for (offset, places) in [(0, &all[..split]), (split, &all[split..])] {
+            let ends = places
+                .iter()
+                .fold((f64::MAX, 0f64), |(a, b), p| (a.min(p.0), b.max(p.0)));
+            // What stands still needs nothing.
+            if places.iter().all(|p| p.1 == 0.) {
                 continue;
             }
-            let own = |place: u64| (r.offset + (place - r.start)) as usize;
-            // With those beside them that a line between two goes through. A tile has no
-            // more than a piece, however fast it goes.
-            let part =
-                own(low).saturating_sub(1).max(own(r.start))..(own(high) + 2).min(own(r.stop));
-            let begin = part.start;
-            let left = left.take(part.clone(), live, first, lost);
-            let right = match right {
-                Some(right) => right.take(part, live, second, lost),
-                None => left,
-            };
-            for (out, &(place, level)) in buffers[r.track].iter_mut().zip(places) {
-                let whole = place as u64;
-                if !(r.start..r.stop).contains(&whole) {
+            let [first, second] = room;
+            for r in schedule.candidates(regions, ends.0 as u64, ends.1 as u64 + 1) {
+                let Source::Audio(left, right) = &r.source else {
+                    continue;
+                };
+                let sides = r.channel.map_or([0, 1], |ch| [ch; 2]);
+                // What was cut away beside it is not heard.
+                let (low, high) = (r.start.max(ends.0 as u64), r.stop.min(ends.1 as u64 + 1));
+                if low >= high {
                     continue;
                 }
-                let from = r.offset + (whole - r.start);
-                let level = level * r.gain * r.fades.map_or(1., |f| f.level(from));
-                let level = match r.line.is_empty() {
-                    true => level,
-                    false => level * automation::Curve::new(&r.line, from).sample(),
+                let own = |place: u64| (r.offset + (place - r.start)) as usize;
+                // With those beside them that a line between two goes through. A tile has no
+                // more than a piece, however fast it goes.
+                let (first_frame, last_frame) = match &self.aim.selection {
+                    Some((range, _)) => (r.start.max(range.start), r.stop.min(range.end)),
+                    None => (r.start, r.stop),
                 };
-                let part = place.fract() as f32;
-                for (n, audio) in [left, right].into_iter().enumerate() {
-                    out[n] += level * between(audio, sides[n], from as usize - begin, part);
+                let part = own(low).saturating_sub(1).max(own(first_frame))
+                    ..(own(high) + 2).min(own(last_frame));
+                let begin = part.start;
+                let left = left.take(part.clone(), live, first, lost);
+                let right = match right {
+                    Some(right) => right.take(part, live, second, lost),
+                    None => left,
+                };
+                for (out, &(place, level)) in buffers[r.track][offset..].iter_mut().zip(places) {
+                    let whole = place as u64;
+                    if !(r.start..r.stop).contains(&whole) {
+                        continue;
+                    }
+                    let from = r.offset + (whole - r.start);
+                    let level = level * r.gain * r.fades.map_or(1., |f| f.level(from));
+                    let level = match r.line.is_empty() {
+                        true => level,
+                        false => level * automation::Curve::new(&r.line, from).sample(),
+                    };
+                    let part = place.fract() as f32;
+                    for (n, audio) in [left, right].into_iter().enumerate() {
+                        out[n] += level * between(audio, sides[n], from as usize - begin, part);
+                    }
                 }
             }
         }
@@ -179,7 +240,10 @@ impl Session {
         aim: &Arc<Aim>,
     ) -> Result<Player> {
         let own = self.linked(tracks.iter().copied());
-        let end = self.heard_end(pool.midi_offset)?;
+        let mut end = self.heard_end(pool.midi_offset)?;
+        if let Some((range, _)) = &aim.selection {
+            end = end.max(range.end);
+        }
         let mut doc = self.clone();
         // It never comes to the end of this one.
         doc.minimum_frames = Some(end + u64::from(self.sample_rate));
