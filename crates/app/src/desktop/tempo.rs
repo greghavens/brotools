@@ -42,6 +42,7 @@ pub(super) struct Editor {
     end: u64,
     last: f64,
     intervals: u32,
+    continuous: bool,
     end_typed: Option<times::Typing>,
     error: String,
     typed: Option<times::Typing>,
@@ -180,6 +181,7 @@ impl Studio {
             end,
             last: 60_000_000. / f64::from(self.score.tempo_at_tick(end)),
             intervals: 64,
+            continuous: true,
             end_typed: None,
             error: String::new(),
             typed: None,
@@ -369,6 +371,7 @@ impl Studio {
         let show = |units, tick| event_rows::show_place(units, tick, &bars);
         let mut apply = false;
         let mut remove = false;
+        let mut link = None;
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::Modal::new("clock events".into()).show(ctx,|ui|{
             ui.set_width(534.);
@@ -407,6 +410,10 @@ impl Studio {
                     ui.add(egui::DragValue::new(&mut edit.last).speed(0.1).range(3.576279..=60_000_000.).fixed_decimals(4));
                 });
             }
+            let connected=|tick|doc.grouping.tempo_links.binary_search_by_key(&tick,|l|l[0]).is_ok();
+            if edit.shape.is_some(){
+                ui.checkbox(&mut edit.continuous,"Interpolate BPM continuously between events");
+            }
             ui.label("Select a tempo event to edit");
             egui::ScrollArea::vertical().max_height(218.).show(ui, |ui|{
                 let song = doc.song.iter().map(|s| ("Session", &s.events));
@@ -415,7 +422,8 @@ impl Studio {
                     for event in events.iter().filter(|e|e.meta==Some(0x51)) {
                         let micro=u32::from_be_bytes([0,event.data[0],event.data[1],event.data[2]]);
                         let bpm=60_000_000./f64::from(micro);
-                        if ui.selectable_label(event.tick==edit.tick,format!("{}   ·   {:.4} BPM   ·   {}",show(self.units,event.tick),bpm,name)).clicked(){
+                        let curve=if connected(event.tick){"   ↗ Continuous"}else{""};
+                        if ui.selectable_label(event.tick==edit.tick,format!("{}   ·   {:.4} BPM   ·   {}{curve}",show(self.units,event.tick),bpm,name)).clicked(){
                             (edit.tick, edit.typed) = (event.tick, None);
                             edit.bpm=bpm;
                         }
@@ -423,13 +431,21 @@ impl Studio {
                 }
             });
             if edit.shape.is_some(){
-                ui.label("Apply replaces all tempos from Start through End with MIDI tempo events, up to one per tick. The end tempo continues until the next change.");
+                ui.label("Apply replaces all tempo events from Start through End. Continuous ramps need a native session. Turn interpolation off to write stepped MIDI tempos.");
             }else{
-                ui.label("Apply replaces every tempo event at this place. Remove restores the prior tempo. Initial default is 120 BPM.");
+                ui.label("Apply replaces every event at this tick. Remove also disconnects its adjoining ramps. Select an existing event to change its link without editing its BPM.");
             }
             ui.horizontal(|ui|{
                 apply=ui.button("Apply tempo").clicked();
                 remove=edit.shape.is_none() && ui.button("Remove tempo").clicked();
+                if edit.shape.is_none(){
+                    let on=connected(edit.tick);
+                    let name=if on{"Hold to next"}else{"Connect to next"};
+                    let has_next=self.score.tempo_events().windows(2).any(|w|w[0].0==edit.tick);
+                    if ui.add_enabled(has_next && edit.typed.is_none(),egui::Button::new(name)).clicked(){
+                        link=Some(!on);
+                    }
+                }
                 close|=ui.button("Cancel").clicked();
             });
             // What cannot be read has to be put right first.
@@ -446,12 +462,19 @@ impl Studio {
         if close {
             return;
         }
-        if apply || remove {
+        if apply || remove || link.is_some() {
             let place = show(self.units, edit.tick);
             let before = doc.clone();
             let mut next = before.clone();
             let micros = apply.then(|| (60_000_000. / edit.bpm).round() as u32);
             let change = match edit.shape {
+                Some(shape) if edit.continuous => next.continuous_tempo(
+                    edit.tick,
+                    edit.end,
+                    [edit.bpm, edit.last],
+                    shape,
+                    edit.intervals,
+                ),
                 Some(shape) => next.tempo_ramp(
                     edit.tick,
                     edit.end,
@@ -459,7 +482,10 @@ impl Studio {
                     shape,
                     edit.intervals,
                 ),
-                None => next.set_tempo(edit.tick, micros),
+                None => match link {
+                    Some(on) => next.connect_tempo(edit.tick, on),
+                    None => next.set_tempo(edit.tick, micros),
+                },
             };
             let outcome = change.and_then(|()| {
                 if next != before {
