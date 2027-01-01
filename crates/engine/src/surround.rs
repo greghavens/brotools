@@ -471,29 +471,37 @@ impl Surround {
             ..at
         }
     }
-    /// The frames at which its level is told anew. The way between two places is
-    /// curved in level, so it is laid out in pieces.
+    /// The frames at which its level is told anew. The way between two places is curved in
+    /// level, so it is laid out in pieces. Where these begin goes by the time of the session
+    /// and not by the points, so that one more on a straight way changes nothing.
     fn frames(&self) -> Vec<u64> {
-        const PIECES: u64 = 16;
-        let mut out = Vec::new();
-        let turns = self.turns().into_iter().collect::<Vec<_>>();
+        const PIECE: u64 = 256;
+        // Points can be as far apart as frames can be counted.
+        const MOST: u64 = 1 << 15;
         let spots = |frame: u64| {
             let own = self.now(frame);
-            (own.at, own.center, own.lfe)
+            Axis::ALL.map(|axis| own.spot(axis))
         };
-        for p in turns.windows(2) {
-            let long = p[1] - p[0];
-            let count = match spots(p[0]) == spots(p[1]) {
-                true => 1,
-                false => PIECES,
-            };
-            // Points can be as far apart as frames can be counted.
-            let part = |n| (u128::from(long) * u128::from(n) / u128::from(count)) as u64;
-            out.extend((0..count).map(|n| p[0] + part(n)));
+        let turns = self.turns().into_iter().map(|f| (f, spots(f)));
+        let turns = turns.collect::<Vec<_>>();
+        let mut out = BTreeSet::new();
+        for p in turns.windows(2).filter(|p| p[0].1 != p[1].1) {
+            let (from, to) = (p[0].0, p[1].0);
+            let mut piece = PIECE;
+            while (to - from) / piece > MOST {
+                piece *= 2;
+            }
+            out.extend((from.div_ceil(piece)..=to / piece).map(|n| n * piece));
         }
-        out.extend(turns.last());
-        out.dedup();
-        out
+        let goes_straight = |p: &[(u64, [f32; 5])]| {
+            let part = (p[1].0 - p[0].0) as f64 / (p[2].0 - p[0].0) as f64;
+            let way = |n: usize| f64::from(p[2].1[n] - p[0].1[n]) * part;
+            (0..5).all(|n| (f64::from(p[1].1[n] - p[0].1[n]) - way(n)).abs() < 1e-6)
+        };
+        let bends = turns.windows(3).filter(|p| !goes_straight(p));
+        out.extend(bends.map(|p| p[1].0));
+        out.extend(turns.first().into_iter().chain(turns.last()).map(|t| t.0));
+        out.into_iter().collect()
     }
 }
 /// A mono strip plays its left input alone.
