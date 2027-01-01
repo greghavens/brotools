@@ -2690,18 +2690,8 @@ impl Studio {
             self.mix();
             return Ok(());
         }
-        let moves = |t: &Track| {
-            let sends = &t.routing.sends;
-            let own = [t.gain_points.is_empty(), t.pan_points.is_empty()];
-            let own = own.contains(&false) || !t.mute_points.is_empty();
-            own || t.inserts.iter().any(|i| i.is_ridden())
-                || sends.iter().any(|s| {
-                    let still = s.gain_points.is_empty() && s.pan_points.is_empty();
-                    !still || !s.mute_points.is_empty()
-                })
-        };
         let mut pairs = before.tracks.iter().zip(&next.tracks);
-        let heard = pairs.any(|(a, b)| a.is_automation_off() != b.is_automation_off() && moves(a));
+        let heard = pairs.any(|(a, b)| a.is_automation_off() != b.is_automation_off() && a.rides());
         if heard {
             let choice = self.choice();
             self.editing.carry = true;
