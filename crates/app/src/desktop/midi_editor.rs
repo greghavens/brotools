@@ -605,6 +605,12 @@ impl Studio {
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
         }
+        if let Some(sheet) = &mut ed.sheet
+            && pressed(egui::Modifiers::COMMAND, Key::P)
+        {
+            sheet.asks[1] = true;
+            return;
+        }
         let page = [
             (Key::Num0, midi_ops::Page::Quantize),
             (Key::P, midi_ops::Page::Duration),
