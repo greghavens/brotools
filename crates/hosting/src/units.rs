@@ -3,10 +3,12 @@
 use super::{
     Frame, Result,
     helper::News,
+    table::Table,
     wire::{BLOCK, Kind, Knob, Places, STATE, Saved},
 };
 use std::{
     collections::VecDeque,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -168,7 +170,7 @@ impl Unit for Test {
                     self.news = vec![
                         News::Moved(LEVEL, self.level),
                         News::Tail(self.tail),
-                        News::Knobs(self.knobs()),
+                        News::Knobs(Arc::new(Table::new(self.knobs(), 0))),
                     ];
                 }
             }

@@ -735,7 +735,23 @@ pub struct Long {
 fn most(what: u8) -> Option<usize> {
     [STATE, TEXT, 0, LIST, SAYS].get(usize::from(what)).copied()
 }
+/// The body of a list of controls. None if they make no sense or are too many.
+pub(crate) fn listed(knobs: &[Knob]) -> Option<Arc<[u8]>> {
+    let mut all = vec![];
+    if are_sound(knobs) {
+        put_knobs(&mut all, knobs);
+    }
+    (all.len() <= LIST && (knobs.is_empty() || !all.is_empty())).then(|| all.into())
+}
 impl Long {
+    pub(crate) fn listed(body: Arc<[u8]>) -> Self {
+        Self {
+            what: 3,
+            number: 0,
+            body,
+            at: 0,
+        }
+    }
     /// Writes its next part. Returns whether that was the last.
     pub fn step(&mut self, to: &mut impl Write) -> Result<bool> {
         let end = self.body.len().min(self.at + PART);

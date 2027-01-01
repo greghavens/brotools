@@ -16,6 +16,7 @@ mod plugs;
 mod print;
 pub mod scan;
 mod settings;
+pub mod table;
 mod told;
 mod turtle;
 mod units;

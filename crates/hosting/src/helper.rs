@@ -2,14 +2,18 @@
 use super::{
     Result, Unit,
     clap::{Found, Told},
+    table::Table,
     units,
-    wire::{Answer, Ask, GREETING, KNOBS, Knob, Long, Rides, Saved, VERSION, accepted},
+    wire::{Answer, Ask, GREETING, KNOBS, Long, Rides, Saved, VERSION, accepted},
 };
 use brotools_engine::plugins::value_at;
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
-    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -26,7 +30,7 @@ pub(crate) const LAST: Duration = Duration::from_millis(1500);
 const AHEAD: u32 = 4;
 
 /// What a plug-in tells by itself.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum News {
     /// What it wants to be given back is something else now.
     State,
@@ -34,23 +38,15 @@ pub enum News {
     /// It has moved a control.
     Moved(u32, f64),
     /// Its controls are others.
-    Knobs(Vec<Knob>),
+    Knobs(Arc<Table>),
 }
 /// The controls that automation moves, on the side of the plug-in. Each stays where it was
 /// told to last, whatever the plug-in does with it. What it does is no edit.
-#[derive(Default)]
 struct Driven {
-    /// Those that can be moved, by their numbers.
-    knobs: HashMap<u32, Range>,
+    knobs: Arc<Table>,
     all: HashMap<u32, Aim>,
     /// Those that are to be set again with the next block.
     again: Vec<u32>,
-}
-struct Range {
-    place: usize,
-    least: f64,
-    most: f64,
-    steps: bool,
 }
 struct Aim {
     spot: f32,
@@ -58,40 +54,26 @@ struct Aim {
     again: bool,
     noted: bool,
 }
-impl Range {
-    fn at(&self, spot: f32) -> f64 {
-        value_at(self.least, self.most, self.steps, spot)
-    }
+/// The place of a control that can be moved, and the value that it gets there.
+fn aimed(knobs: &Table, id: u32, spot: f32) -> Option<(usize, f64)> {
+    let place = knobs.place(id)?;
+    let knob = knobs.get(place)?;
+    let [least, most] = knob.range();
+    let moves = knob.kind.automated && !knob.kind.shows;
+    moves.then(|| (place, value_at(least, most, knob.kind.steps, spot)))
 }
 impl Driven {
-    fn new(knobs: &[Knob]) -> Self {
+    fn new(knobs: Arc<Table>) -> Self {
         // None is added in the midst of the audio that would need more room.
-        let mut own = Self {
+        Self {
+            knobs,
             all: HashMap::with_capacity(KNOBS),
             again: Vec::with_capacity(KNOBS),
-            ..Self::default()
-        };
-        own.renew(knobs);
-        own
+        }
     }
     /// It has these by now, so each is set again.
-    fn renew(&mut self, knobs: &[Knob]) {
-        let all = knobs.iter().enumerate();
-        let all = all.filter(|(_, k)| k.kind.automated && !k.kind.shows);
-        let all = all.map(|(place, k)| {
-            let [least, most] = k.range();
-            let steps = k.kind.steps;
-            (
-                k.id,
-                Range {
-                    place,
-                    least,
-                    most,
-                    steps,
-                },
-            )
-        });
-        self.knobs = all.collect();
+    fn renew(&mut self, knobs: Arc<Table>) {
+        self.knobs = knobs;
         for (id, aim) in &mut self.all {
             Self::note(&mut self.again, *id, aim);
         }
@@ -108,9 +90,9 @@ impl Driven {
             return false;
         };
         aim.again = false;
-        if let Some(range) = self.knobs.get(&id) {
-            let away = (range.at(aim.spot) - value).abs();
-            if away > 1e-6 * (range.most - range.least) {
+        if let Some((place, wanted)) = aimed(&self.knobs, id, aim.spot) {
+            let way = self.knobs.get(place).map_or(0., |k| k.most - k.least);
+            if (wanted - value).abs() > 1e-6 * way {
                 Self::note(&mut self.again, id, aim);
             }
         }
@@ -130,9 +112,9 @@ impl Driven {
             };
             aim.noted = false;
             if std::mem::take(&mut aim.again)
-                && let Some(range) = self.knobs.get(&id)
+                && let Some((place, value)) = aimed(&self.knobs, id, aim.spot)
             {
-                unit.ride(range.place, 0, range.at(aim.spot));
+                unit.ride(place, 0, value);
             }
         }
         let within = unit.rides_within();
@@ -146,11 +128,11 @@ impl Driven {
                 noted: false,
             });
             aim.spot = spot;
-            let Some(range) = self.knobs.get(&id) else {
+            let Some((place, value)) = aimed(&self.knobs, id, spot) else {
                 continue;
             };
             if within || at == 0 {
-                unit.ride(range.place, at.into(), range.at(spot));
+                unit.ride(place, at.into(), value);
                 aim.again = false;
             } else {
                 // Not ahead of its time, so the next block begins with it.
@@ -198,7 +180,6 @@ pub fn tell(mut to: impl Read + Write, look: impl FnOnce() -> Result<Vec<Found>>
     Answer::Told(serde_json::to_vec(&told)?.into()).write(&mut to)
 }
 /// What is on its way to Bro Tools beside the audio, and is never waited for by it.
-#[derive(Default)]
 struct Desk {
     /// The plug-in was asked for its state, for this number.
     asked: Option<u64>,
@@ -249,8 +230,11 @@ impl Desk {
                     Answer::Moved(id, value, self.edit).write(to)?;
                 }
                 News::Knobs(knobs) => {
-                    self.driven.renew(&knobs);
-                    self.queue(&Answer::Knobs(knobs))?;
+                    match &knobs.body {
+                        Some(body) => self.long.push_back(Long::listed(body.clone())),
+                        None => eprintln!("brotools helper: the controls make no sense"),
+                    }
+                    self.driven.renew(knobs);
                 }
             }
         }
@@ -390,8 +374,16 @@ pub fn serve(
     .write(&mut to)?;
     let mut last = None;
     let mut desk = Desk {
-        driven: Driven::new(&unit.knobs()),
-        ..Desk::default()
+        asked: None,
+        next: None,
+        changed: false,
+        last: None,
+        // Room for what comes in the midst of the audio.
+        long: VecDeque::with_capacity(64),
+        blocks: 0,
+        edit: 0,
+        driven: Driven::new(Arc::new(Table::new(unit.knobs(), 0))),
+        news: Vec::with_capacity(KNOBS),
     };
     let mut played = false;
     loop {
