@@ -812,6 +812,12 @@ fn the_window_menu_opens_beside_its_button() {
         assert!(find(&shown, name).is_some(), "{name} in {shown:?}");
     };
     shows(&mut rig, "Cmaj7 · C3 E3 G3 B3");
+    use brotools_engine::{MiddleC, call_middle_c};
+    call_middle_c(MiddleC::C4);
+    shows(&mut rig, "Cmaj7 · C4 E4 G4 B4");
+    call_middle_c(MiddleC::Number);
+    shows(&mut rig, "60 64 67 71");
+    call_middle_c(MiddleC::C3);
     play(&mut rig, "Upper", [0x90, 71, 0]);
     shows(&mut rig, "C · C3 E3 G3");
     play(&mut rig, "Upper", [0x80, 60, 10]);
