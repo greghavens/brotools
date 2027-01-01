@@ -1023,6 +1023,9 @@ impl Unit for Audio {
     fn place(&mut self, places: &Places) {
         self.places = *places;
     }
+    fn accepts_notes(&self) -> bool {
+        self.core().stage().notes
+    }
     fn strike(&mut self, own: &Strike) {
         let mut own = *own;
         let channel = usize::from(own.channel & 15);
