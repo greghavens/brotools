@@ -68,6 +68,7 @@ pub(super) struct Lamp {
     pub input: bool,
     pub direct: bool,
     pub aligned: bool,
+    pub hw_bypassed: bool,
     pub instrument: bool,
     /// Its keyboard is heard only because the track is selected.
     pub follows: bool,
