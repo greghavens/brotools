@@ -31,6 +31,28 @@ struct Asked {
     edits: u64,
     left: u8,
 }
+/// Reads and searches recordings beside the window. Without anyone to wait for it, it ends.
+struct Search {
+    path: PathBuf,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+    work: Option<thread::JoinHandle<std::result::Result<MediaPool, String>>>,
+    /// The change of tempo that waits for it, and the state of the session that it is for.
+    edit: Option<(Session, u64)>,
+}
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.gone.store(true, Relaxed);
+    }
+}
+/// An edit is not refused, but follows once recordings have been searched.
+#[derive(Debug)]
+pub(super) struct Later;
+impl std::fmt::Display for Later {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the tempo changes once the recordings have been searched for sounds")
+    }
+}
+impl std::error::Error for Later {}
 #[derive(Default)]
 pub(super) struct Warps {
     /// The tracks that show their warp markers.
@@ -39,6 +61,12 @@ pub(super) struct Warps {
     drag: Option<Drag>,
     /// Sounds to quantize once they are found.
     waits: Option<Asked>,
+    /// Recordings that are read and searched before the tempo can change.
+    search: Option<Search>,
+    /// The state of the session that was last looked at for that.
+    looked: Option<u64>,
+    /// The change of tempo that is laid now has all that it needs.
+    pub searched: bool,
     /// Clips that went along with the tempo wait for their files.
     render: bool,
     /// What the render under way has to say beside what it does.
@@ -66,7 +94,9 @@ impl Warps {
         };
         let mut all = old.tracks.iter().zip(&new.tracks);
         *carry |= old.song != new.song && all.any(bent);
-        self.render = !new.to_render().is_empty();
+        if !old.says_tempo(new) {
+            self.render = !new.to_render().is_empty();
+        }
     }
     pub fn let_go(&mut self) {
         self.drag = None;
@@ -285,7 +315,9 @@ impl Studio {
             }
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        if std::mem::take(&mut self.warps.render)
+        self.follow_search(ctx);
+        if !self.freezer.busy()
+            && std::mem::take(&mut self.warps.render)
             && let Err(e) = self.render_bent()
         {
             self.status = format!("Error · {e}");
@@ -326,6 +358,90 @@ impl Studio {
         self.stretch_by(now, move |doc, path, pool, reserved, watch| {
             doc.warp_clips(path, pool, &edits, reserved, watch)
         })
+    }
+    fn search_for(
+        &self,
+        doc: &Session,
+        mut pool: MediaPool,
+        edit: Option<(Session, u64)>,
+    ) -> Result<Search> {
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (doc, path, stop) = (doc.clone(), self.path.clone(), gone.clone());
+        let look = move || {
+            let done = doc.prepare_stretch(&path, &mut pool, &stop);
+            done.map(|()| pool).map_err(|e| e.to_string())
+        };
+        let work = thread::Builder::new().name("stretch".into()).spawn(look)?;
+        Ok(Search {
+            path: self.path.clone(),
+            gone,
+            work: Some(work),
+            edit,
+        })
+    }
+    /// A change of tempo waits until the recordings of its clips have been searched.
+    pub(super) fn lay_later(&mut self, next: Session, pool: MediaPool) -> Result<Later> {
+        let edit = Some((next.clone(), self.edits));
+        self.warps.search = Some(self.search_for(&next, pool, edit)?);
+        Ok(Later)
+    }
+    /// Searches what a change of tempo will need ahead of it, and lays one that waits on
+    /// the very session that it was made for.
+    fn follow_search(&mut self, ctx: &egui::Context) {
+        if let Some(search) = &self.warps.search {
+            let mut stop = false;
+            if search.edit.is_some() {
+                stop = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                egui::Modal::new("tempo waits".into()).show(ctx, |ui| {
+                    ui.set_width(320.);
+                    ui.heading(NAME);
+                    ui.label("Looking for where sounds begin…");
+                    stop |= ui.button("Cancel").clicked();
+                });
+            }
+            if stop {
+                self.warps.search = None;
+                self.status = "The tempo stays as it was".into();
+                return;
+            }
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        let over = |s: &mut Search| s.work.as_ref().is_none_or(|w| w.is_finished());
+        if let Some(mut search) = self.warps.search.take_if(over) {
+            let failed = |_| Err("the search for sounds failed".into());
+            let work = search.work.take().map(|w| w.join().unwrap_or_else(failed));
+            match (work, search.edit.take()) {
+                (Some(Ok(pool)), edit) if search.path == self.path => {
+                    self.pool.learn(pool);
+                    if let Some((next, edits)) = edit
+                        && let Err(e) = self.lay(next, edits)
+                    {
+                        self.status = format!("Error · {e}");
+                    }
+                }
+                (Some(Err(e)), Some(_)) => self.status = format!("Error · {e}"),
+                _ => {}
+            }
+        } else if self.warps.search.is_none()
+            && self.warps.looked != Some(self.edits)
+            && let Some(doc) = &self.doc
+        {
+            self.warps.looked = Some(self.edits);
+            if !doc.stretch_ready(&self.path, &self.pool) {
+                self.warps.search = self.search_for(doc, self.pool.clone(), None).ok();
+            }
+        }
+    }
+    fn lay(&mut self, next: Session, edits: u64) -> Result<()> {
+        let before = self.doc.clone().filter(|_| edits == self.edits);
+        let before = before.ok_or("the session has changed, so the tempo stays as it was")?;
+        self.warps.searched = true;
+        let done = self.refresh(next, self.path.clone(), self.pool.clone());
+        self.warps.searched = false;
+        done?;
+        self.history.record(before);
+        self.status = "The tempo has changed".into();
+        Ok(())
     }
     /// Writes the files of clips that went along with the tempo. Until then they are made
     /// while they play.
@@ -604,10 +720,12 @@ impl Studio {
     /// Has a track stretched in real time, or into files.
     pub(super) fn process_elastic(&mut self, i: usize, live: bool) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        if doc.tracks[i].props.real_time == live {
+        let mut warped = doc.elastic_clips(i);
+        // Also those that were left when their files were to be written.
+        warped.retain(|(t, c)| doc.tracks[*t].clips[*c].stretched().is_some() != live);
+        if doc.tracks[i].props.real_time == live && warped.is_empty() {
             return Ok(());
         }
-        let warped = doc.elastic_clips(i);
         let tracks = BTreeSet::from([i]);
         let now = live || warped.is_empty();
         self.stretch_by(now, move |doc, path, pool, reserved, watch| {
