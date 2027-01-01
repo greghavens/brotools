@@ -233,6 +233,10 @@ fn focus(ctx: &egui::Context) -> [Option<egui::Id>; 2] {
     let before = ctx.data(|d| d.get_temp(id)).flatten();
     [before, ctx.memory(|m| m.focused())]
 }
+/// Whether anything has them, or had them as the pass began.
+pub(super) fn had_focus(ctx: &egui::Context) -> bool {
+    focus(ctx).iter().any(Option::is_some)
+}
 /// A button has no use for digits. A number that can be dragged is a field from
 /// the first time on that it is drawn with the focus.
 fn is_field(ctx: &egui::Context, id: egui::Id) -> bool {
@@ -555,6 +559,9 @@ impl Studio {
     }
     /// The Stop button.
     fn stop_key(&mut self) {
+        if self.drives_machine(&Action::Stop) {
+            return;
+        }
         self.sync.hand();
         self.tape.ready = false;
         self.quiet_auditions();

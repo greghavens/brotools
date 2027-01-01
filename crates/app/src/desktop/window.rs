@@ -49,9 +49,9 @@ pub(super) fn show(
             ctx.set_style(style);
         }
         keypad::claim(ctx);
-        let typing = ctx.wants_keyboard_input();
+        let (typing, place) = (ctx.wants_keyboard_input(), place_key(ctx));
         ctx.input_mut(|i| {
-            let key = session_key(i, typing);
+            let key = session_key(i, typing).or(place);
             (!i.viewport().close_requested(), key)
         })
     })
@@ -69,6 +69,27 @@ pub(super) fn session_key(i: &mut egui::InputState, typing: bool) -> Option<Acti
         undo.map(|held| Action::Undo(held.shift))
     }
 }
+/// The end of the session, for who does not know where that is.
+const END: u64 = u64::MAX;
+/// The keys that send the cursor to either end, for every window of its own. Enter
+/// belongs to a question, and to what had the keys as it went down.
+pub(super) fn place_key(ctx: &egui::Context) -> Option<Action> {
+    let asked = ctx.memory(|m| m.top_modal_layer().is_some());
+    match asked || keypad::had_focus(ctx) {
+        true => None,
+        false => ctx.input(place_struck),
+    }
+}
+fn place_struck(i: &egui::InputState) -> Option<Action> {
+    let enter = struck(i, egui::Key::Enter);
+    if presses(i, egui::Key::Enter) > 0 {
+        Some(Action::Seek(0))
+    } else if enter.is_some_and(|m| m.command && !m.alt && !m.shift) {
+        Some(Action::Seek(END))
+    } else {
+        (presses(i, egui::Key::Home) > 0).then_some(Action::Home)
+    }
+}
 /// The keys for recording, which every window of its own hears, also while
 /// something is typed.
 pub(super) fn tape_key(i: &mut egui::InputState) -> Option<Action> {
@@ -77,6 +98,8 @@ pub(super) fn tape_key(i: &mut egui::InputState) -> Option<Action> {
 pub(super) fn tape_keys(i: &mut egui::InputState, mac: bool) -> Option<Action> {
     if live::cancel_key(i) {
         Some(Action::Cancel)
+    } else if let Some(records) = live::online_key(i) {
+        Some(Action::Online(records))
     } else if mac && live::pause_key(i) {
         // Before the windows look for Space, whatever is held with it.
         Some(Action::Pause)
@@ -97,6 +120,16 @@ impl Studio {
         if self.refuse_take(&key) {
             return false;
         }
+        let key = match key {
+            Action::Online(records) => {
+                if free {
+                    self.go_online(records);
+                }
+                return false;
+            }
+            Action::Seek(END) => Action::Seek(self.end),
+            key => key,
+        };
         let live = self.tape.live.is_some();
         // Cancel works even while a dialog holds the session.
         if free || live && matches!(key, Action::Record) || matches!(key, Action::Cancel) {

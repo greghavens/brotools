@@ -620,7 +620,9 @@ impl Studio {
         let spot = |left: f32| at(o, top, start + left, high, wide);
         let open = self.doc.is_some();
         let rolling = self.tape.live.is_some();
-        let playing = rolling || (self.playback.is_some() && !self.paused);
+        let machine = self.sync.machine().map(|m| (m.state, m.ready));
+        let rolls = machine.is_some_and(|m| m.0 != machine::State::Rests);
+        let playing = rolls || rolling || (self.playback.is_some() && !self.paused);
         let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate.max(1));
         let mut act = None;
         let mut winds = vec![];
@@ -744,14 +746,16 @@ impl Studio {
         // It blinks until the code is there.
         let lit = on && (self.follows_code() || arm::blink(ui));
         let look = Key::new("Online", &words).lit(lit, BLUE).enabled(open);
-        if key(ui, place, look).clicked() {
+        let press = key(ui, place, look);
+        if press.clicked() {
             self.turn_online();
         }
+        press.context_menu(|ui| self.transport_choice(ui));
         icons::mark(ui, place, "online", if lit { C::WHITE } else { LABEL });
         let place = spot(187.);
         let press = key(ui, place, Key::new("Stop", "Stop · Space").enabled(open));
         icons::mark(ui, place, "stop", LABEL);
-        if press.clicked() {
+        if press.clicked() && !self.drives_machine(&Action::Stop) {
             self.sync.hand();
             self.tape.ready = false;
             self.quiet_auditions();
@@ -785,12 +789,13 @@ impl Studio {
         let place = spot(257.);
         // Flashes until it records.
         let live = self.tape.live.as_ref();
-        let records = live.is_some_and(live::Live::records_now);
+        let records = live.is_some_and(live::Live::records_now)
+            || machine.is_some_and(|m| m.0 == machine::State::Records);
         let track = self.tape.mode == live::Mode::Track;
         let waits = match (live, track) {
             (Some(live), true) => live.button(),
             (Some(_), false) => true,
-            _ => self.tape.ready,
+            _ => self.tape.ready || machine.is_some_and(|m| m.1),
         };
         let blue = track && !self.arm.punchable().is_empty();
         let color = match (records, waits) {
