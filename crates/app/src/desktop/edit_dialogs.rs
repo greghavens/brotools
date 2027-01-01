@@ -470,6 +470,14 @@ impl Studio {
                 }),
                 Dialog::Crossfade(shape, batch) => {
                     ui.set_width(310.);
+                    if let Some(saved) = preferences::preset_files(
+                        ui,
+                        "Crossfade",
+                        || (*shape, *batch),
+                        &mut self.status,
+                    ) {
+                        (*shape, *batch) = saved;
+                    }
                     if let Some((i, save)) = preferences::preset_buttons(
                         ui,
                         self.preferences.crossfades.map(|v| v.is_some()),
