@@ -1055,9 +1055,15 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
         let names = ["Group", "Hall", "Echo"].map(|n| (n.to_owned(), true));
         let (bytes, strips, buses) = buses::places(&raw, &names, &now).unwrap();
         assert_eq!(strips.len(), 3);
+        check::indexed(&bytes).unwrap();
+        let mixer = Document::decode(&bytes).unwrap().mixer.unwrap().unwrap();
+        let mut ids = std::collections::BTreeSet::from([buses[0].id]);
         let mut tree = tree::Document::read(&bytes).unwrap();
         let tracks = tree.table(0x2624).unwrap();
         for (n, bus) in strips.into_iter().zip(buses.iter().skip(1)) {
+            assert!(ids.insert(bus.id));
+            assert_eq!(mixer.strips[n].input, Some(bus.id));
+            assert!(mixer.paths.contains_key(&bus.id));
             let body = tracks.nodes().nth(n).unwrap().child(0x261b).unwrap();
             assert!(
                 !body.nodes().any(|b| b.kind == 0),
