@@ -218,6 +218,9 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
         if how != Elastic::Varispeed {
             edits.extend([WarpEdit::Tune(300, 110_000), WarpEdit::Tune(-500, 110_000)]);
         }
+        if how == Elastic::Monophonic {
+            edits.push(WarpEdit::Envelope(-500, 110_000, Some(0)));
+        }
         for edit in edits {
             let voice = live.tracks[0].clips[0].stretched();
             let original = if matches!(edit, WarpEdit::Relocate(..)) {
@@ -230,6 +233,11 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
             let before = files()?;
             live.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
             assert_eq!(files()?, before);
+            if let WarpEdit::Envelope(_, _, target) = edit[0].1 {
+                let clip = &live.tracks[0].clips[0];
+                assert_eq!(clip.formants(), target);
+                assert_ne!(clip.stretched(), voice);
+            }
             if let Some(original) = original {
                 assert_eq!(live.tracks[0].clips[0].stretched(), voice);
                 let place = dir.path().join(format!("Relocated {how:?}.brotools"));
