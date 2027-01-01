@@ -159,6 +159,7 @@ pub(super) enum Part {
     Quantize,
     Cursor,
     Selection,
+    Input,
 }
 const fn group(
     part: Part,
@@ -184,6 +185,7 @@ pub(super) const GROUPS: &[arrange::Group<Part>] = &[
         "selection",
         Some(("Selection Display", false)),
     ),
+    group(Part::Input, "input", Some(("MIDI Input Display", false))),
 ];
 type Layout = arrange::Arrangement<Part>;
 /// The height of a row of the toolbar.
@@ -200,6 +202,7 @@ pub(super) fn places(layout: &Layout, wide: f32, expanded: bool) -> arrange::Pla
         Part::Quantize => quantize_bar::LONG,
         Part::Cursor => 156.,
         Part::Selection => 258.,
+        Part::Input => 185.,
     };
     // The last two buttons keep their corner.
     layout.places(wide - 44., HIGH, |p| (size(p), 0.))
@@ -1889,6 +1892,33 @@ impl Studio {
                 Part::Quantize => self.midi_quantize(ui, o),
                 Part::Cursor => self.midi_cursor(ui, o, ed),
                 Part::Selection => self.midi_selection(ui, o, ed),
+                Part::Input => {
+                    let tracks = ed
+                        .shown
+                        .iter()
+                        .filter_map(|i| self.doc.as_ref()?.tracks.get(*i));
+                    let names = self.inputs.pitches(tracks, ed.flats);
+                    let place = at(o, 3., 6., 31., 171.);
+                    well(ui, place);
+                    let face = place.shrink(3.);
+                    let paint = ui.painter_at(face);
+                    paint.text(
+                        face.left_top(),
+                        Align2::LEFT_TOP,
+                        "MIDI Input",
+                        FontId::proportional(9.),
+                        LABEL,
+                    );
+                    paint.text(
+                        face.left_bottom(),
+                        Align2::LEFT_BOTTOM,
+                        &names,
+                        FontId::proportional(12.),
+                        NUMBER,
+                    );
+                    ui.interact(place, ui.id().with("held pitches"), egui::Sense::hover())
+                        .on_hover_text(names);
+                }
             }
             divider(ui, o.x + place.width() - 2., o.y + 2.0..=o.y + HIGH - 2.);
         }
@@ -2416,12 +2446,11 @@ fn midi_grid(studio: &mut Studio, ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Edi
 }
 /// Both return whether the arrangement was changed.
 fn display_menu(ui: &mut egui::Ui, ed: &mut Editor, layout: &mut Layout) -> bool {
-    let mut soon = false;
     let mut changed = layout.choice(ui, Part::Quantize);
     changed |= layout.choice(ui, Part::Selection);
     ui.checkbox(&mut ed.expanded, "Expanded Edit Tools");
     ui.checkbox(&mut ed.both_steps, "Expanded Grid/Nudge Display");
-    ui.add_enabled(false, egui::Checkbox::new(&mut soon, "MIDI Input Display"));
+    changed |= layout.choice(ui, Part::Input);
     ui.checkbox(&mut ed.list, "Track List");
     changed
 }
