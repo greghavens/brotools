@@ -937,6 +937,8 @@ impl Studio {
         self.know_origins();
         let back = self.history.done() < from;
         self.status = if back { "Undone" } else { "Redone" }.into();
+        // What is shared is no step of the history, whoever asks for it.
+        self.keep_stakes();
         // Only now, as the steps are counted on the way.
         self.limit_undo();
         Ok(true)
@@ -4196,6 +4198,7 @@ impl Studio {
                 ctx.request_repaint_after(brief.saturating_sub(since));
             }
         }
+        lines.extend(self.silent_outputs().map(|told| (true, told)));
         if lines.is_empty() {
             return;
         }
@@ -4501,7 +4504,6 @@ impl eframe::App for Studio {
             }
         }
         self.zoom = self.zoom.max(1.);
-        self.tell_silent_outputs();
         self.window_title(ctx);
         let flat = egui::Frame::new().fill(PANEL);
         egui::TopBottomPanel::top("menus")

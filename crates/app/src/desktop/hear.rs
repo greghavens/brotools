@@ -264,10 +264,6 @@ pub(super) struct Ears {
     refused: Option<Tried>,
     /// Tracks already said to have an input the device lacks.
     told: BTreeSet<usize>,
-    /// The last session and what was said about outputs that its device lacks.
-    silent: Option<(std::path::PathBuf, String)>,
-    /// That, until the window shows it.
-    untold: String,
     /// Tracks whose recordings are silent for their inputs.
     only: BTreeSet<usize>,
     /// Read and not shown yet.
@@ -285,8 +281,6 @@ impl Ears {
         self.note();
         self.close();
         (self.out, self.sound, self.unmade) = (None, None, None);
-        self.silent = None;
-        self.untold.clear();
         self.past.clear();
     }
     /// Whether the input and then the output has failed.
@@ -752,41 +746,22 @@ impl Studio {
             self.inputs.thru.connect(out.wire.take());
             self.ears.out = Some((route, out));
         }
-        self.name_silent_outputs();
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
     }
-    /// Names the outputs of the session that the open device has no channels for,
-    /// once for as long as nothing changes about that.
-    fn name_silent_outputs(&mut self) {
-        let Some((_, out)) = &self.ears.out else {
-            return;
-        };
+    /// Names the outputs of the session that the open device has no channels for. The
+    /// status line says so beside all else for as long as it is so.
+    pub(super) fn silent_outputs(&self) -> Option<String> {
+        let (_, out) = self.ears.out.as_ref()?;
         let lost =
             |o: &&brotools_engine::HardwareOutput| usize::from(spot(o).last()) >= out.channels;
         let lost = self.doc.iter().flat_map(|d| &d.outputs).filter(lost);
-        let device = self.io.called(false);
         let lost = lost.map(|o| {
             let (name, at) = (&o.name, spot(o));
+            let device = self.io.called(false);
             format!("{name} is not heard: {device} has no output {at}")
         });
         let lost = lost.collect::<Vec<_>>().join(" · ");
-        let told = (self.path.clone(), lost);
-        if self.ears.silent.as_ref() != Some(&told) {
-            self.ears.untold.clone_from(&told.1);
-            self.ears.silent = Some(told);
-        }
-    }
-    /// Shows that beside an error of the same moment. Call right before the window
-    /// is drawn, so that nothing takes its place unseen.
-    pub(super) fn tell_silent_outputs(&mut self) {
-        let new = std::mem::take(&mut self.ears.untold);
-        if new.is_empty() {
-            return;
-        }
-        self.status = match self.status.starts_with("Error") {
-            true => format!("{} · {new}", self.status),
-            false => format!("Error · {new}"),
-        };
+        (!lost.is_empty()).then_some(lost)
     }
     /// Whether the open input can go on for these tracks. It need not open anew
     /// for tracks that came or moved, only for channels it could reach.

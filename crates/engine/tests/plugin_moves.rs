@@ -723,3 +723,58 @@ fn a_delay_that_only_gets_shorter_adds_no_silence() -> Result<()> {
     assert!(long > last && long < LONG + 36_000, "{long} {last}");
     Ok(())
 }
+/// What new inserts do that those in sessions of before must not, as they only keep what
+/// differs from the defaults: one compresses, one limits notes by itself.
+#[test]
+fn new_inserts_begin_where_old_ones_stay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let set = |insert: &mut Insert, all: &[(&str, f32)]| {
+        let params = spec(&insert.plugin).unwrap().params;
+        for (id, value) in all {
+            insert.turn(params.iter().find(|p| p.id == *id).unwrap(), *value);
+        }
+    };
+    let event = |tick, status: u8, meta: Option<u8>, data: &[u8]| Event {
+        tick,
+        status,
+        meta,
+        data: data.into(),
+        was: None,
+    };
+    let (path, mut doc) = steady(dir.path(), vec![])?;
+    let mut keys = doc.tracks[0].clone();
+    (keys.name, keys.clips) = ("Keys".into(), vec![]);
+    let mut midi = MidiTrack::empty(480, "Keys");
+    let events = std::sync::Arc::make_mut(&mut midi.events);
+    let mut end = events.pop().unwrap();
+    for n in 0..4 {
+        events.push(event(n * 200, 0x90, None, &[60, 100]));
+        events.push(event(n * 200 + 100, 0x80, None, &[60, 0]));
+    }
+    end.tick = 800;
+    events.push(end);
+    (keys.midi, keys.mute) = (Some(midi), true);
+    doc.tracks.push(keys);
+    let level = |doc: &Session| -> Result<f32> { Ok(db(play(doc, &path, 0, LONG, 512)?[40_000])) };
+    doc.tracks[0].inserts = vec![Insert::new("multiband")];
+    near(level(&doc)?, 0., 0.01);
+    doc.tracks[0].inserts = vec![Insert::fresh("multiband")];
+    assert!(level(&doc)? < -2.);
+
+    doc.tracks.remove(0);
+    doc.tracks[0].mute = false;
+    let mut played = |insert: Insert| -> Result<Vec<Frame>> {
+        doc.tracks[0].inserts = vec![insert, Insert::new("solo")];
+        play(&doc, &path, 0, LONG, 512)
+    };
+    let plain = played(Insert::fresh("velocitycontrol"))?;
+    let mut old = Insert::new("velocitycontrol");
+    old.params
+        .extend([("limit".into(), 1.), ("limit_high".into(), 30.)]);
+    assert!(played(old.clone())? == plain);
+    set(&mut old, &[("limit_high", 40.)]);
+    let soft = played(old)?;
+    let most = |all: &[Frame]| all.iter().fold(0f32, |m, x| m.max(x[0].abs()));
+    assert!(most(&soft) < most(&plain) * 0.6);
+    Ok(())
+}

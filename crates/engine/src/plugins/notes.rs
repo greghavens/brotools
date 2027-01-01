@@ -224,13 +224,14 @@ fn along(note: Note, scale: u16, steps: i32) -> Option<Note> {
     let from = i32::from(note.key);
     moved(&note, key - from)
 }
-// ranges, mode, set, add, subtract, scale %, limit, low, high, randomize, amount %
+// ranges, mode, set, add, subtract, scale %, limit, low, high, randomize, amount %, alone
 fn velocity(v: &[f32], note: Note, chance: f32) -> Note {
-    if !chosen(v, &note) || v[8] < 0.5 {
+    if !chosen(v, &note) || v[8] < 0.5 && v[18] < 0.5 {
         return note;
     }
     let now = f32::from(note.velocity);
     let mut to = match v[8] as u8 {
+        0 => now,
         1 => v[9],
         2 => now + v[10],
         3 => now - v[11],
