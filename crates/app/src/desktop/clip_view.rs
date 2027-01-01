@@ -358,7 +358,9 @@ impl Look<'_> {
             }
         }
         if gains && left + 13. <= part.right() {
-            let label = decibels(clip).map(write);
+            // Without room for all of it only the icon stands there.
+            let fits = |l: &std::sync::Arc<egui::Galley>| left + 17. + l.size().x <= part.right();
+            let label = decibels(clip).map(write).filter(fits);
             let wide = label.as_ref().map_or(0., |l| l.size().x + 4.);
             let place = Rect::from_min_size(pos2(left, lower - 12.), vec2(13. + wide, 12.));
             out.push(egui::Shape::rect_filled(place, 1., plate));
@@ -710,7 +712,12 @@ mod tests {
         let all = ["Vox", "0", "100", "0 dB"];
         // A clip on a small track, mono and with both sides shown.
         assert_eq!(texts(&drawn(&clip(), show, 41., 1)), all);
-        assert_eq!(texts(&drawn(&clip(), show, 41., 2)), [all, all].concat());
+        // There the gain has no room, and only its icon is seen.
+        let short = ["Vox", "0", "100"];
+        assert_eq!(
+            texts(&drawn(&clip(), show, 41., 2)),
+            [short, short].concat()
+        );
         for (tall, sides) in [(41., 1), (41., 2), (95., 1)] {
             let shapes = drawn(&clip(), show, tall, sides);
             let places = shapes.iter().filter_map(|s| match s {

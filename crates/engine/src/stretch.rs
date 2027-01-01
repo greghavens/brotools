@@ -404,7 +404,7 @@ pub enum Thin {
     Most,
 }
 impl Thin {
-    fn slack(self) -> f64 {
+    pub(super) fn slack(self) -> f64 {
         match self {
             Self::Little => 0.002,
             Self::Some => 0.01,
@@ -762,7 +762,7 @@ fn carried<P: Point>(points: &[P], all: &[(Range<u64>, i64)]) -> Result<Vec<P>> 
     Ok(out)
 }
 /// Drop points that lie almost on the line between those that stay.
-fn thinned<P: Point>(points: &[P], range: &Range<u64>, share: f64) -> Vec<P> {
+pub(super) fn thinned<P: Point>(points: &[P], range: &Range<u64>, share: f64) -> Vec<P> {
     let mut out = Vec::<P>::with_capacity(points.len());
     let inside = |p: &P| range.contains(&p.frame());
     let mut n = 0;

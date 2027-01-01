@@ -13,6 +13,7 @@ use super::{
 };
 use brotools_hosting::{
     Door, Result,
+    helper::STANDS,
     wire::{Ask, HandMove, Pane as Told, Show},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -226,6 +227,8 @@ pub type Size = (u32, u32);
 const MOST: u32 = 16_384;
 /// So much of what happens to the window is looked at in one turn.
 const EVENTS: usize = 64;
+/// One takes a few milliseconds.
+const LOOKS: u8 = 20;
 
 /// What happens to a window of ours.
 // Not every system has all of them.
@@ -270,6 +273,8 @@ pub struct Pane {
     frame: Option<Frame>,
     number: u64,
     talk: Talk,
+    /// Turns until it looks where it is, which another one may begin with.
+    looks: u8,
 }
 fn sound((wide, high): Size) -> Size {
     (wide.clamp(1, MOST), high.clamp(1, MOST))
@@ -316,6 +321,7 @@ impl Pane {
                     frame,
                     number,
                     talk,
+                    looks: 0,
                 })
             }
             Err(e) => {
@@ -337,6 +343,13 @@ impl Pane {
     /// Returns whether it is still there.
     pub fn turn(&mut self, view: &mut dyn View) -> bool {
         let mut closes = view.is_gone();
+        self.looks = (self.looks + 1) % LOOKS;
+        if let Some(frame) = &self.frame
+            && self.looks == 0
+            && let Some(at) = frame.stands()
+        {
+            *lock(&STANDS) = Some(at);
+        }
         if let Some(frame) = &mut self.frame {
             for _ in 0..EVENTS {
                 match frame.next().filter(|_| !closes) {

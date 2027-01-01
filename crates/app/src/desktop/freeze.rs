@@ -708,10 +708,10 @@ impl Studio {
     pub(super) fn render_menu(&mut self, ui: &mut egui::Ui) {
         let all = self.chosen_tracks();
         let off = !all.is_empty() && !self.any_loose(&all);
-        let mut item = |name: &str, held: Modifiers, key: Option<Button>| {
+        let mut item = |name: &str, own: &str, held: Modifiers, key: Option<Button>| {
             let keys = key.map(|k| {
-                ui.ctx()
-                    .format_shortcut(&egui::KeyboardShortcut::new(held, k))
+                let keys = egui::KeyboardShortcut::new(held, k);
+                key_table::shown_as(ui.ctx(), own, ui.ctx().format_shortcut(&keys))
             });
             let entry = egui::Button::new(name).shortcut_text(keys.unwrap_or_default());
             let hit = ui.add_enabled(!all.is_empty(), entry).clicked();
@@ -721,15 +721,15 @@ impl Studio {
             hit
         };
         let name = if off { "Unfreeze" } else { "Freeze" };
-        if item(name, Modifiers::NONE, None)
+        if item(name, "", Modifiers::NONE, None)
             && let Err(e) = self.freeze(&self.chosen_tracks(), !off)
         {
             self.status = format!("Error · {e}");
         }
-        if item("Commit…", COMMIT.0, Some(COMMIT.1)) {
+        if item("Commit…", "Alt+Shift+C", COMMIT.0, Some(COMMIT.1)) {
             self.ask_commit(self.chosen_tracks(), None);
         }
-        if item("Bounce…", BOUNCE.0, Some(BOUNCE.1)) {
+        if item("Bounce…", "Ctrl+Alt+Shift+B", BOUNCE.0, Some(BOUNCE.1)) {
             self.ask_bounce(self.chosen_tracks());
         }
     }

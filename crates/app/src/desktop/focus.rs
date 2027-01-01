@@ -53,7 +53,7 @@ pub(super) enum Press {
     Play(bool),
 }
 /// The command of a key, with Shift or without.
-fn press(key: Key, shift: bool) -> Option<Press> {
+pub(super) fn press(key: Key, shift: bool) -> Option<Press> {
     Some(match (key, shift) {
         (Key::A, false) => Press::Trim(Cut::StartToInsertion),
         (Key::S, false) => Press::Trim(Cut::EndToInsertion),

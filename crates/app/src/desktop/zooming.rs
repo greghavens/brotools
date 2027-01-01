@@ -120,6 +120,35 @@ pub(super) fn clicked_with(ctx: &egui::Context) -> Modifiers {
     ctx.input(|i| released(i).map_or(i.modifiers, |r| r.1))
 }
 
+/// The keys for it, with those that go by the Keyboard Focus on the commands.
+pub(super) fn look_keys(commands: bool) -> Vec<(Modifiers, Key, Look)> {
+    let (all, alt) = (Modifiers::COMMAND, Modifiers::ALT);
+    let (closer, wider) = (Key::CloseBracket, Key::OpenBracket);
+    let mut keys = vec![
+        (all, closer, Look::Closer(2.)),
+        (all, wider, Look::Closer(0.5)),
+        (all | alt, closer, Look::Taller(STEP)),
+        (all | alt, wider, Look::Taller(1. / STEP)),
+        (all | alt, Key::E, Look::Back),
+        (alt, Key::A, Look::Whole(true)),
+        (alt, Key::F, Look::Selection),
+        (alt | Modifiers::SHIFT, Key::E, Look::Settle),
+    ];
+    // There is one view of each track, so this leaves nothing out yet.
+    if commands {
+        keys.push((alt, Key::E, Look::Toggle));
+    }
+    let start = start::START;
+    keys.extend([
+        (all | start, closer, Look::Selection),
+        (all | start, wider, Look::Whole(false)),
+        (all | alt | start, wider, Look::Plain),
+        (alt | start, Key::A, Look::Whole(false)),
+        (alt | start, Key::F, Look::Selection),
+        (alt | start, Key::E, Look::Toggle),
+    ]);
+    keys
+}
 impl Studio {
     /// Frames to a point.
     fn density(&self) -> f64 {
@@ -222,31 +251,7 @@ impl Studio {
         if self.doc.is_none() {
             return false;
         }
-        let (all, alt) = (Modifiers::COMMAND, Modifiers::ALT);
-        let (closer, wider) = (Key::CloseBracket, Key::OpenBracket);
-        let mut keys = vec![
-            (all, closer, Look::Closer(2.)),
-            (all, wider, Look::Closer(0.5)),
-            (all | alt, closer, Look::Taller(STEP)),
-            (all | alt, wider, Look::Taller(1. / STEP)),
-            (all | alt, Key::E, Look::Back),
-            (alt, Key::A, Look::Whole(true)),
-            (alt, Key::F, Look::Selection),
-            (alt | Modifiers::SHIFT, Key::E, Look::Settle),
-        ];
-        // There is one view of each track, so this leaves nothing out yet.
-        if self.board.focus == focus::Focus::Commands {
-            keys.push((alt, Key::E, Look::Toggle));
-        }
-        let start = start::START;
-        keys.extend([
-            (all | start, closer, Look::Selection),
-            (all | start, wider, Look::Whole(false)),
-            (all | alt | start, wider, Look::Plain),
-            (alt | start, Key::A, Look::Whole(false)),
-            (alt | start, Key::F, Look::Selection),
-            (alt | start, Key::E, Look::Toggle),
-        ]);
+        let keys = look_keys(self.board.focus == focus::Focus::Commands);
         let find = |e: &egui::Event| {
             let egui::Event::Key {
                 key,

@@ -13,11 +13,11 @@ use windows_sys::Win32::{
         },
         WindowsAndMessaging::{
             CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GW_CHILD, GetClientRect, GetWindow, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW,
-            RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow,
-            SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-            WM_DPICHANGED, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_SYSMENU, WS_THICKFRAME,
+            GW_CHILD, GetClientRect, GetWindow, GetWindowRect, HWND_TOPMOST, MSG, PM_REMOVE,
+            PeekMessageW, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+            SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_SYSMENU, WS_THICKFRAME,
         },
     },
 };
@@ -91,6 +91,7 @@ impl Frame {
         } else {
             style
         };
+        let [x, y] = show.at.unwrap_or([CW_USEDEFAULT; 2]);
         // SAFETY: as the system wants it. Both texts end with a zero and stay until then. A
         // second class of this name is refused, and the first one is the same.
         #[allow(unsafe_code)]
@@ -107,8 +108,8 @@ impl Frame {
                 name.as_ptr(),
                 title.as_ptr(),
                 style,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                x,
+                y,
                 size.0 as i32,
                 size.1 as i32,
                 std::ptr::null_mut(),
@@ -153,6 +154,14 @@ impl Frame {
         };
         let long = |n: i32| u32::try_from(n).ok().filter(|n| *n > 0);
         Some((long(area.right).filter(|_| there)?, long(area.bottom)?))
+    }
+    /// Where it is on the screen.
+    pub fn stands(&self) -> Option<[i32; 2]> {
+        let mut area = RECT::default();
+        // SAFETY: the window is there, and what is written is ours.
+        #[allow(unsafe_code)]
+        let there = unsafe { GetWindowRect(self.own, &raw mut area) } != 0;
+        there.then_some([area.left, area.top])
     }
     pub fn set_size(&mut self, size: Size) {
         self.size = size;

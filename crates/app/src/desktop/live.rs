@@ -750,7 +750,8 @@ pub(super) fn pause_key(i: &mut egui::InputState) -> bool {
 fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) -> bool {
     let same = |m: egui::Modifiers| match start::is_held(m) || start::is_held(held) {
         true => start::exact(m, held),
-        false => m.matches_logically(held),
+        // With Shift it takes the video online, and comes ahead.
+        false => m.matches_logically(held) && !(own == egui::Key::J && m.shift),
     };
     let mut down = false;
     i.events.retain(|event| match event {
@@ -1436,9 +1437,14 @@ impl Studio {
             }
             // Whatever became of it, nothing more is kept of what is played.
             self.inputs.take.give_up();
+            let marker = self.dynamic.at;
             self.end_playback("Stopped");
             self.ears.renew();
             self.cursor = back.unwrap_or(self.cursor).min(self.end);
+            if back.is_some() {
+                // The marker stays where it was, as the insertion does.
+                self.dynamic.at = marker.min(self.end);
+            }
             self.landing = pass.map(|ctrl| (ctrl, self.cursor));
             if home {
                 self.go_to_zero();

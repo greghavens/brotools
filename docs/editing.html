@@ -102,8 +102,10 @@
 <li><kbd>Alt</kbd>+<kbd>Shift</kbd>: the start of the selection</li>
 <li><kbd>Ctrl</kbd>+<kbd>Shift</kbd>: the end of the selection</li>
 <li><kbd>Ctrl</kbd>+<kbd>Alt</kbd>: change the nudge value. <kbd>+</kbd> picks the one above it in the menu, <kbd>-</kbd> the one below.</li>
+<li><kbd>Win</kbd>: move what is in the clips, and leave the clips where they are. <kbd>+</kbd> brings later parts of the recording forward, <kbd>-</kbd> goes back to earlier ones.</li>
 </ul>
-<p>On a Mac use <kbd>Option</kbd> for Alt and <kbd>Command</kbd> for Ctrl.</p>
+<p>The last is also in the menu: <strong>Clip → Nudge Contents Earlier</strong> and <strong>Nudge Contents Later</strong>. The clip keeps both edges and its fades, and its clip gain line and sync point go along with the sound. It works as long as the recording goes on beyond the edges of every selected clip. Move the warp markers or the notes instead where a clip has those, and take off a time lock first.</p>
+<p>On a Mac use <kbd>Option</kbd> for Alt, <kbd>Command</kbd> for Ctrl and <kbd>Control</kbd> for Win.</p>
 <h2 id="video">Work to picture</h2>
 <p>Choose <strong>File → Import → Video…</strong> (<kbd>Ctrl+Alt+Shift+I</kbd>, <kbd>Command+Option+Shift+I</kbd> on a Mac) and pick a MOV, MP4 or AVI file. It goes on the video track above all others, at the session start or the insertion, with its sound on a track of its own if you want that. The movie stays where it is and is never changed.</p>
 <figure class="shot"><img src="img/video-window-2000.webp" srcset="img/video-window-1000.webp 1000w, img/video-window-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2000" height="1029" alt="A video track with a picture at every step above the vocal, and the Video window with a red car at night at the insertion." loading="lazy"></figure>
@@ -267,6 +269,18 @@
 </ul>
 <p>Hold it while you trim a clip, and the edge stops at the clip beside it. <strong>Window → Hide All Floating Windows</strong> clears the screen of the Transport, plug-in windows and all others that float. They come back in the same places.</p>
 <p>Your system may keep some of these for itself, and then they never reach Bro Tools. Windows does so with <kbd>Win L</kbd>, <kbd>Win 1</kbd> to <kbd>9</kbd> of the number row, <kbd>Win Space</kbd>, <kbd>Win Tab</kbd>, <kbd>Win</kbd> with an arrow, <kbd>Win =</kbd>, <kbd>Win</kbd> with many letters, <kbd>Win</kbd> with a comma, a period or a semicolon, and <kbd>Ctrl Win Left</kbd>, <kbd>Right</kbd>, <kbd>D</kbd> and <kbd>F</kbd>. GNOME and KDE take <kbd>Super</kbd> with an arrow, <kbd>Tab</kbd>, <kbd>Space</kbd>, the numbers and some letters, and move a window when you drag or click it with <kbd>Super</kbd>. A Mac uses <kbd>Control Up</kbd>, <kbd>Down</kbd>, <kbd>Left</kbd> and <kbd>Right</kbd> for its desktops and <kbd>Control Space</kbd> for the keyboard layout. On Linux and on a Mac you can change them in the system settings. The menus, buttons and right-click menus of Bro Tools have almost all of it without these keys.</p>
+<h2 id="own-keys">Your own keyboard shortcuts</h2>
+<p><strong>Setup → Keyboard Shortcuts</strong>, or <kbd>Win Shift K</kbd>, lists the commands of Bro Tools with their keys. Type a part of a name or a key to search, or turn on <strong>Search by Key</strong> and press the key. The menu beside it shows one place alone, such as Edit or Transport.</p>
+<ul>
+<li>To change a key, click it and press the new one. <kbd>Esc</kbd> leaves it as it was.</li>
+<li><strong>Clear</strong> takes the key away, so that it does nothing, and <strong>Reset</strong> brings back the standard one. <strong>Reset All</strong> does so for every command.</li>
+<li>If another command has the same key, its name shows in red. The command you gave the key to gets it. <strong>Resolve</strong> takes it from the other.</li>
+<li><strong>Custom</strong> shows the keys you have changed, and <strong>Conflicts</strong> those that two commands share.</li>
+<li><strong>Export</strong> saves your keys as a file, and <strong>Import</strong> reads one in place of the keys you have.</li>
+</ul>
+<p>Commands without a standard key are at the end of the list and can have one too. Your keys work in every window, the menus show them, and Bro Tools remembers them for the next start.</p>
+<p>A new key needs <kbd>Ctrl</kbd>, <kbd>Alt</kbd> or <kbd>Win</kbd> with it, or is a function key. Keys that a field or a window uses for something of its own cannot be given, and Bro Tools says whose they are. That goes for <kbd>Space</kbd>, <kbd>Enter</kbd>, <kbd>Esc</kbd>, <kbd>Tab</kbd>, <kbd>Delete</kbd>, the number pad and the tools on <kbd>F5</kbd> to <kbd>F10</kbd> as well.</p>
+<p>A few commands always keep their standard key, as a window has another use for it: Cut, Copy and Paste, New Session, Save As, Print Score, Duplicate, Mute Clips, the Group commands on <kbd>Ctrl G</kbd> and <kbd>Ctrl Alt G</kbd>, Restore Last Selection, MIDI Event List, the commands on <kbd>Ctrl [</kbd> and <kbd>Ctrl ]</kbd> with or without <kbd>Alt</kbd>, and every command on an arrow key, on <kbd>Shift</kbd> with one letter, number or sign, or on <kbd>Alt</kbd> with <kbd>0</kbd> to <kbd>8</kbd>, with or without <kbd>Shift</kbd>. Help that shows as you point at a button names the standard keys.</p>
 <h2 id="tab">Tab and Tab to Transients</h2>
 <p>Click in a track and press <kbd>Tab</kbd>. The cursor goes to the next start, end or sync point of a clip. To go back, press <kbd>Ctrl Tab</kbd>, or <kbd>Option Tab</kbd> on a Mac. Hold <kbd>Shift</kbd> as well to move the end of the selection instead.</p>
 <p>Turn on <strong>Tab to Transients</strong> with its button below the edit tools, or with <kbd>Ctrl Alt T</kbd> (Command+Option+Tab on a Mac). <kbd>Tab</kbd> then stops just ahead of drum hits, plucked strings and other sudden sounds, at both ends of every clip, and where MIDI notes begin and end. With several tracks selected it stops at the sounds of all of them. Hits within a fiftieth of a second count as one.</p>
@@ -461,6 +475,7 @@
       <a href="#timeline-selection">Timeline selection</a>
       <a href="#keyboard-focus">Keyboard Focus</a>
       <a href="#start-keys">Windows key shortcuts</a>
+      <a href="#own-keys">Your own shortcuts</a>
       <a href="#tab">Tab to Transients</a>
       <a href="#beat-detective">Beat Detective</a>
       <a href="#clip-gain">Clip gain</a>

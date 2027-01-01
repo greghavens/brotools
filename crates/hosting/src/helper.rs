@@ -33,6 +33,9 @@ pub(crate) const LAST: Duration = Duration::from_millis(1500);
 /// Blocks that go ahead of a part of something long, while there are any.
 const AHEAD: u32 = 4;
 
+/// Where the window of the plug-in is. There is one plug-in in a helper, with one window.
+pub static STANDS: Mutex<Option<[i32; 2]>> = Mutex::new(None);
+
 /// What a plug-in tells by itself.
 #[derive(Clone, Debug)]
 pub enum News {
@@ -356,6 +359,10 @@ impl Desk {
     }
     /// Passes on what the plug-in has done by itself.
     fn hear(&mut self, unit: &mut dyn Unit, to: &mut impl Write) -> Result<()> {
+        // Nobody waits for that.
+        if let Some(at) = STANDS.try_lock().ok().and_then(|mut s| s.take()) {
+            Answer::Stands(at).write(to)?;
+        }
         unit.news(&mut self.news);
         let mut all = std::mem::take(&mut self.news);
         for news in all.drain(..) {
