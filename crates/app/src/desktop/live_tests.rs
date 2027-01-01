@@ -1730,10 +1730,22 @@ fn a_pass_can_begin_with_the_armed_tracks_punched() -> Result<()> {
     desk.step(1);
     assert!(desk.studio.ears.hears(1) && !desk.studio.ears.hears(2));
     desk.step(20);
+    let frame = desk.studio.cursor;
+    desk.studio.keypad_location();
+    assert!(desk.studio.memory.dialog.is_none());
     desk.arm(&[2]);
     desk.step(20);
     desk.studio.run(Action::Stop)?;
     desk.land();
+    assert!(
+        desk.studio
+            .doc
+            .as_ref()
+            .unwrap()
+            .locations
+            .iter()
+            .any(|l| l.start == frame && l.name == "Marker 1")
+    );
     let [kick, snare] = [1, 2].map(|i| desk.clips(i)[0].clone());
     assert_eq!(kick.start, 0);
     assert!(snare.start > 4000 && kick.start + kick.frames == snare.start + snare.frames);
