@@ -6,15 +6,16 @@
 use super::{
     Assembled, Before, Document, Earlier, Place, add, assemble,
     clips::uncolored,
+    desk,
     links::STRAY,
     mixer::{Kind, Strip},
-    numbers,
+    names, numbers,
     original::Rewritten,
-    recordings::Budget,
+    recordings::{self, Budget},
     save::{self, Origin, origin},
-    settle_paths, write_edits,
+    settle_paths, simple, write_edits,
 };
-use brotools_engine::{Clip, Pan, Result, Session, Track, inspect_wav, sha256};
+use brotools_engine::{Result, Session, Track, sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -26,12 +27,18 @@ const NEW: u64 = 1 << 62;
 /// The track, and the sides of a stereo one.
 const PARTS: u64 = 4;
 /// Each one takes a copy of a track and several readings of the whole file.
-const MOST: usize = 64;
+/// The index of blocks of an export could not take more than 86.
+const MOST: usize = 80;
 /// Tracks with the right width that are tried in turn.
 const MODELS: usize = 3;
 /// Attempts with fewer and fewer of the tracks. Then only those stay that an earlier
 /// save wrote.
-const ROUNDS: usize = 4;
+const ROUNDS: usize = 8;
+/// How often a track can give up more of what it has.
+const GIVES: u8 = 2;
+fn more(bare: &BTreeMap<usize, u8>, at: usize) -> bool {
+    bare.get(&at).is_none_or(|n| *n < GIVES)
+}
 
 fn number(of: u64, part: u64) -> u64 {
     NEW | (of * PARTS + part)
@@ -65,13 +72,12 @@ fn comes(track: &Track) -> bool {
     audio && !props.aside && track.origin.is_none_or(|o| o & (NEW | STRAY) != 0)
 }
 
-const WIDTH: &str = "it does not say whether it is mono or stereo";
 const TAKE: &str = "it is linked with other tracks as a side or a playlist";
 const MODEL: &str = "no track in the file with the same width and output can be its model. Giving it the output of the other tracks can help";
 const OTHERS: &str = "the file has alternate playlists";
 const WRONG: &str = "the track numbers in the mixer strips of the file look wrong";
 const CONTENTS: &str = "its name or its clips cannot be written";
-const FULL: &str = "one save cannot add more than 64 tracks";
+const FULL: &str = "one save cannot add more than 80 tracks";
 const LAYOUT: &str = "the file has an unknown layout";
 
 struct Want {
@@ -99,7 +105,7 @@ impl Made {
     }
 }
 
-fn width(track: &Track, project: &Path) -> std::result::Result<usize, &'static str> {
+fn width(track: &Track) -> std::result::Result<usize, &'static str> {
     // The main lane of a track with playlists stands for the track.
     if track.take.is_some()
         && track
@@ -109,24 +115,86 @@ fn width(track: &Track, project: &Path) -> std::result::Result<usize, &'static s
     {
         return Err(TAKE);
     }
-    let both = track.clips.iter().any(|c| c.right.is_some());
-    match track.pan.map(|p| p.right.is_some()) {
-        Some(false) if both => Err(WIDTH),
-        Some(stereo) => Ok(1 + usize::from(stereo)),
-        None if track.balance == 0. && !track.clips.is_empty() => {
-            // Without a pan both sides of a recording stay where they are.
-            let home = project.parent().unwrap_or(Path::new(""));
-            let wide = |c: &Clip| {
-                let file = inspect_wav(&home.join(&c.media));
-                c.props.channel.is_none() && file.is_ok_and(|(spec, _)| spec.channels == 2)
-            };
-            match track.clips.iter().all(|c| c.right.is_some() || wide(c)) {
-                true => Ok(2),
-                false => Err(WIDTH),
+    Ok(1 + usize::from(track.pan.is_some_and(|p| p.right.is_some())))
+}
+/// The session with its new tracks in a form that the file can have, and what they lose
+/// by that. Those in `bare` were refused so often, and give up
+/// more.
+fn prepared(
+    now: &Session,
+    doc: &Document,
+    known: &BTreeSet<&Path>,
+    wants: &[Want],
+    bare: &BTreeMap<usize, u8>,
+    project: &Path,
+) -> Result<(Session, Vec<String>)> {
+    let home = project.parent().unwrap_or(Path::new(""));
+    let mut out = now.clone();
+    settle_paths(&mut out, project);
+    let mut lost = Vec::new();
+    let coming = wants.iter().map(|w| w.at).collect::<BTreeSet<_>>();
+    let others = now.tracks.iter().enumerate();
+    let others = others.filter(|(n, _)| !coming.contains(n));
+    let mut taken = others.map(|(_, t)| t.name.clone()).collect::<BTreeSet<_>>();
+    let mut files = BTreeMap::new();
+    for &at in &coming {
+        let track = &mut out.tracks[at];
+        let refusals = bare.get(&at).copied().unwrap_or(0);
+        if refusals > 0 {
+            // Its name can be that of a track that the file still has.
+            let strips = doc.mixer.iter().flatten().flat_map(|m| &m.strips);
+            taken.extend(strips.map(|s| s.name.clone()));
+            let mut all = std::mem::take(&mut track.clips);
+            let mut kept = Ok(());
+            all.retain(|clip| {
+                let whys = clip.files().map(|(media, _)| {
+                    if known.contains(media) {
+                        return Ok(None);
+                    }
+                    let file = media.file_name().unwrap_or_default().to_string_lossy();
+                    let first = files.entry(file.to_lowercase()).or_insert(media.to_owned());
+                    let listed = |m: &super::document::Media| m.name.eq_ignore_ascii_case(&file);
+                    if first != media || doc.media.iter().any(listed) {
+                        return Ok(Some("the session has another recording of that name"));
+                    }
+                    recordings::refusal(media, home, doc.rate)
+                });
+                match whys.collect::<Result<Vec<_>>>() {
+                    Ok(whys) => match whys.into_iter().flatten().next() {
+                        None => true,
+                        Some(why) => {
+                            let title = clip.title();
+                            lost.push(format!("{}: its clip {title}, {why}", track.name));
+                            false
+                        }
+                    },
+                    Err(e) => {
+                        kept = Err(e);
+                        true
+                    }
+                }
+            });
+            kept?;
+            track.clips = all;
+        }
+        if simple::place(track, home, now.pan_depth.decibels()) {
+            lost.push(format!("{}: balance", track.name));
+        }
+        lost.extend(simple::clips(track, home, refusals));
+        if save::tenths(track.gain).is_none() {
+            let loud = track.gain > 1.;
+            track.gain = if loud { desk::level(save::LOUDEST) } else { 0. };
+            if loud {
+                lost.push(format!("{}: volume above 12 dB", track.name));
             }
         }
-        None => Err(WIDTH),
+        let name = simple::name(&track.name, names::LONGEST, &mut taken);
+        if name != track.name {
+            lost.push(format!("{}: its name, which is {name} there", track.name));
+            track.name = name;
+        }
     }
+    Ok((out, lost))
 }
 /// The strips that a new track can start from. They have no part that would have to be
 /// taken out without knowing how.
@@ -191,7 +259,6 @@ fn longer(
     doc: &Document,
     now: &Session,
     wants: &[Want],
-    project: &Path,
 ) -> Result<Longer> {
     let mut out = Longer {
         bytes: raw.to_vec(),
@@ -216,7 +283,7 @@ fn longer(
     for want in wants {
         let track = &now.tracks[want.at];
         let full = (out.made.len() >= MOST).then_some(FULL);
-        let wide = match (width(track, project), bar.or(full)) {
+        let wide = match (width(track), bar.or(full)) {
             (_, Some(why)) | (Err(why), None) => {
                 out.refused.insert(want.at, why);
                 continue;
@@ -286,14 +353,6 @@ fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<String>) {
         track.gain_points = Default::default();
         track.pan_points = Default::default();
         track.mute_points = Default::default();
-        if track.pan.is_none() && one.sides.is_some() {
-            // The same without a word about it.
-            track.pan = Some(Pan {
-                left: -1.,
-                right: Some(1.),
-                center: now.pan_depth.decibels(),
-            });
-        }
         track.inserts.clear();
         track.routing.sends.clear();
     }
@@ -383,11 +442,14 @@ pub(crate) fn save_all(
     // Those that are in the file already come first if there is a limit.
     wants.sort_by_key(|w| !w.saved);
     let mut refused = BTreeMap::new();
-    let mut user = now.clone();
-    settle_paths(&mut user, project);
+    let clips = before.session.tracks.iter().flat_map(|t| &t.clips);
+    let listed = clips.flat_map(|c| c.files()).map(|f| f.0);
+    let listed = listed.collect::<BTreeSet<_>>();
+    let mut bare = BTreeMap::<usize, u8>::new();
     for round in 1.. {
         wants.retain(|w| !refused.contains_key(&w.at));
-        let long = longer(raw, &before, &doc, now, &wants, project)?;
+        let (ready, less) = prepared(now, &doc, &listed, &wants, &bare, project)?;
+        let long = longer(raw, &before, &doc, &ready, &wants)?;
         refused.extend(long.refused);
         // What an earlier save wrote must not go with this one.
         if let Some(one) = wants
@@ -403,7 +465,7 @@ pub(crate) fn save_all(
         let made = long.made;
         let new = made.iter().filter(|m| !m.saved).map(|m| m.at);
         let new = new.collect::<Vec<_>>();
-        let (session, left) = at_places(now, &made);
+        let (session, left) = at_places(&ready, &made);
         let last = match earlier.last {
             Before::Known(last) => Some(last_at_places(last, &made)),
             _ => None,
@@ -415,6 +477,10 @@ pub(crate) fn save_all(
         let mut out = match write_edits(&long.bytes, folder, chosen, project, &session, same) {
             Ok(out) => out,
             // Something the new tracks need can be the reason.
+            Err(_) if new.iter().any(|at| more(&bare, *at)) => {
+                new.iter().for_each(|at| *bare.entry(*at).or_default() += 1);
+                continue;
+            }
             Err(_) if !new.is_empty() => {
                 refused.extend(new.into_iter().map(|at| (at, CONTENTS)));
                 continue;
@@ -423,13 +489,18 @@ pub(crate) fn save_all(
         };
         // A track without its own clips is not the user's.
         let right = |one: &Made| {
-            let own = &user.tracks[one.at];
+            let own = &ready.tracks[one.at];
             save::find(&out.reopened.tracks, one.main).is_some_and(|t| {
                 t.name == own.name && save::same_clips(&uncolored(&own.clips), &uncolored(&t.clips))
             })
         };
-        let bad = made.iter().filter(|m| !m.saved && !right(m));
+        let tried = |m: &&Made| !m.saved || more(&bare, m.at);
+        let bad = made.iter().filter(tried).filter(|m| !right(m));
         let bad = bad.map(|m| m.at).collect::<Vec<_>>();
+        if bad.iter().any(|at| more(&bare, *at)) {
+            bad.iter().for_each(|at| *bare.entry(*at).or_default() += 1);
+            continue;
+        }
         if !bad.is_empty() {
             let bad = if round < ROUNDS { bad } else { new };
             refused.extend(bad.into_iter().map(|at| (at, CONTENTS)));
@@ -447,6 +518,7 @@ pub(crate) fn save_all(
         out.numbers = made.iter().map(|m| (m.at, number(m.of, 0))).collect();
         out.next = next;
         let reasons = out.missing.split_off(out.edits);
+        out.missing.extend(less);
         out.missing.extend(left);
         out.edits = out.missing.len();
         out.missing.extend(reasons);
