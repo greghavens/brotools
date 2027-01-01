@@ -569,6 +569,16 @@ impl Studio {
         self.settle_mix();
         let result = match self.doc.as_ref() == Some(&job.before) {
             true => {
+                if job.title == elastic::FILES {
+                    // It is a part of the step that came before.
+                    let (span, status) = (self.span.clone(), self.status.clone());
+                    self.editing.carry = true;
+                    self.refresh(doc, self.path.clone(), made.pool)
+                        .inspect_err(|_| self.editing.carry = false)
+                        .map_err(|e| discard(&made.files, e))?;
+                    (self.span, self.status) = (span, status);
+                    return Ok(Some(files));
+                }
                 let said = self.warps.said.take().unwrap_or_default();
                 let done = match job.title {
                     elastic::NAME => format!("Warped{said}"),
