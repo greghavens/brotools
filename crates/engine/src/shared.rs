@@ -467,14 +467,46 @@ pub struct Reader {
 }
 impl Reader {
     /// What everybody goes on without, and who said so. That counts by itself, whatever
-    /// else its author waits for, or two could wait for each other.
+    /// else its author waits for, or two could wait for each other. One that was given up
+    /// itself gives up nothing, also if it arrives after all.
     fn without(&self) -> BTreeMap<PostId, String> {
-        let mut out = BTreeMap::new();
-        for post in self.known.values().flatten() {
-            if let What::Without { post: lost } = &post.what {
-                let who = || post.id.author.clone();
-                out.entry(lost.clone()).or_insert_with(who);
+        let all = self.known.values().flatten();
+        let all = all.filter_map(|p| match &p.what {
+            What::Without { post: lost } => Some((&p.id, lost)),
+            _ => None,
+        });
+        let all = all.collect::<BTreeMap<_, _>>();
+        // How many that may still count are against each of them.
+        let mut against = BTreeMap::<_, usize>::new();
+        for lost in all.values().filter(|lost| all.contains_key(*lost)) {
+            *against.entry(*lost).or_default() += 1;
+        }
+        let mut open = all.keys().copied().collect::<BTreeSet<_>>();
+        let free = open.iter().filter(|id| !against.contains_key(*id));
+        let mut free = free.copied().collect::<Vec<_>>();
+        let mut count = BTreeSet::new();
+        // If they are all against each other, the first in their order counts.
+        while let Some(id) = free.pop().or_else(|| open.first().copied()) {
+            if !open.remove(id) {
+                continue;
             }
+            count.insert(id);
+            let lost = all[id];
+            if !open.remove(lost) {
+                continue;
+            }
+            let left = against.get_mut(all[lost]);
+            if let Some(left) = left {
+                *left -= 1;
+                if *left == 0 {
+                    free.push(all[lost]);
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for id in count {
+            let who = || id.author.clone();
+            out.entry(all[id].clone()).or_insert_with(who);
         }
         out
     }
