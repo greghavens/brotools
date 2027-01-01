@@ -800,6 +800,13 @@ fn bars_go_along_only_if_asked_for() -> Result<()> {
         midi::Score::compile(&two.here)?.frame_at_tick(480)?,
         midi::Score::compile(&two.there)?.frame_at_tick(960)?
     );
+    two.here = start.clone();
+    two.there.set_tempo(1919, Some(400_000))?;
+    two.there.connect_tempo(1919, false)?;
+    assert_eq!(two.there.grouping.tempo_links, [[0, 1919]]);
+    let error = two.import(&what, false).err().expect("collapsed endpoint");
+    assert!(error.to_string().contains("continuous tempo endpoint"));
+    assert_eq!(two.here, start);
     two.there = original;
 
     // The same a second later, with notes on the ticks that are heard then.
