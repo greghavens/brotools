@@ -70,7 +70,8 @@ pub struct Control {
     pub feedback: bool,
 }
 impl Control {
-    fn strip(&self) -> Option<u8> {
+    /// The strip it belongs to, counted from 1.
+    pub fn strip(&self) -> Option<u8> {
         match self.does {
             Action::Fader(n)
             | Action::Touch(n)
@@ -473,18 +474,54 @@ pub struct Learn {
     parser: Parser,
     /// Status and number, and how often each was seen.
     seen: Vec<((u8, u8), usize)>,
+    /// The values of controllers by the same.
+    values: Vec<((u8, u8), u8)>,
+    last: Option<Control>,
+}
+/// How a knob counts that has sent these, as far as that shows. One with ends hardly ever
+/// sends the same twice in a row, or far from it.
+fn counts(values: &[u8]) -> Mode {
+    let clicks = |w: &[u8]| w[0] == w[1] || w[0].abs_diff(w[1]) > 40;
+    if values.len() < 3 || !values.windows(2).any(clicks) {
+        return Mode::Absolute;
+    }
+    let all = |a: std::ops::RangeInclusive<u8>, b: std::ops::RangeInclusive<u8>| {
+        values.iter().all(|v| a.contains(v) || b.contains(v))
+    };
+    if all(49..=79, 49..=79) {
+        Mode::Offset
+    } else if all(1..=15, 113..=127) {
+        Mode::TwosComplement
+    } else if all(1..=15, 65..=79) {
+        Mode::SignBit
+    } else {
+        Mode::Absolute
+    }
 }
 impl Learn {
     pub fn feed(&mut self, bytes: &[u8]) {
         for b in bytes {
-            let seen = &mut self.seen;
+            let (seen, values, last) = (&mut self.seen, &mut self.values, &mut self.last);
             self.parser.feed(*b, &mut |message| {
-                let what = match message {
-                    Message::Short(s @ 0x90..=0x9f, n, 1..) => (s, n),
-                    Message::Short(s @ 0xb0..=0xbf, n, _) => (s, n),
-                    Message::Short(s @ 0xe0..=0xef, ..) => (s, 0),
+                let (what, kind) = match message {
+                    Message::Short(s @ 0x90..=0x9f, n, 1..) => ((s, n), Kind::Note),
+                    Message::Short(s @ 0xb0..=0xbf, n, v) => {
+                        if values.len() < 4096 {
+                            values.push(((s, n), v));
+                        }
+                        ((s, n), Kind::Cc)
+                    }
+                    Message::Short(s @ 0xe0..=0xef, ..) => ((s, 0), Kind::Pitch),
                     _ => return,
                 };
+                *last = Some(Control {
+                    does: Action::Button(Button::Nothing),
+                    kind,
+                    channel: (what.0 & 0xf) + 1,
+                    number: what.1,
+                    mode: Mode::Absolute,
+                    feedback: false,
+                });
                 if let Some((_, times)) = seen.iter_mut().find(|(w, _)| *w == what) {
                     *times += 1;
                 } else if seen.len() < 512 {
@@ -492,6 +529,33 @@ impl Learn {
                 }
             });
         }
+    }
+    /// The last message, whatever it is good for.
+    pub fn last(&self) -> Option<Control> {
+        self.last
+    }
+    /// How often this one was moved.
+    pub fn moves(&self, control: &Control) -> usize {
+        let status = match control.kind {
+            Kind::Note => 0x90,
+            Kind::Cc | Kind::Cc14 => 0xb0,
+            Kind::Pitch => 0xe0,
+        };
+        let what = (status | (control.channel - 1), control.number);
+        let times = self.seen.iter().find(|(w, _)| *w == what);
+        times.map_or(0, |s| s.1)
+    }
+    /// How the knob counts that was moved most. The user can know better.
+    pub fn guess(&self) -> Mode {
+        let Some(knob) = self.finish(Action::Pan(1), Mode::Absolute) else {
+            return Mode::Absolute;
+        };
+        if knob.kind != Kind::Cc {
+            return Mode::Absolute;
+        }
+        let what = (0xb0 | (knob.channel - 1), knob.number);
+        let own = self.values.iter().filter(|(w, _)| *w == what);
+        counts(&own.map(|(_, v)| *v).collect::<Vec<_>>())
     }
     /// The likeliest message, or nothing before a control was moved. A touch
     /// note does not hide a fader's moves. The user has to say how a knob
