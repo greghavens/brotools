@@ -150,8 +150,12 @@ fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
 
 impl Ports for Midi {
     fn carries(&self, protocol: Protocol, pair: &Pair) -> bool {
-        let console = matches!(protocol, Protocol::Digi002 | Protocol::Digi003);
-        console == console::owns(&pair.input) && console == console::owns(&pair.output)
+        match protocol {
+            Protocol::Digi002 | Protocol::Digi003 => {
+                pair.input == pair.output && console::serves(&pair.input, protocol)
+            }
+            _ => !console::owns(&pair.input) && !console::owns(&pair.output),
+        }
     }
     fn expect(&mut self, pairs: &[Pair]) {
         *lock(&self.known) = (
@@ -176,10 +180,7 @@ impl Ports for Midi {
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
         if console::owns(&pair.input) {
-            return match pair.input == pair.output {
-                true => console::open(&pair.input),
-                false => Err("a console needs the same port for both directions".into()),
-            };
+            return console::open(&pair.input);
         }
         let turn = turn_soon()?;
         let (from, to) = (input()?, output()?);
