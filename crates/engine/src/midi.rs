@@ -1073,6 +1073,33 @@ pub enum TempoShape {
     Logarithmic,
 }
 impl Session {
+    /// Interpolate to the next tempo event or hold this tempo until then.
+    pub fn connect_tempo(&mut self, start: u64, connected: bool) -> Result<()> {
+        self.require_conductor()?;
+        let events = Score::compile(self)?.tempo_events();
+        let from = events
+            .binary_search_by_key(&start, |e| e.0)
+            .map_err(|_| "Select a tempo event")?;
+        let end = events
+            .get(from + 1)
+            .ok_or("Select an event followed by another tempo")?
+            .0;
+        let pair = [start, end];
+        let mut next = self.clone();
+        let links = &mut next.grouping.tempo_links;
+        match (links.binary_search(&pair), connected) {
+            (Ok(index), false) => {
+                links.remove(index);
+            }
+            (Err(index), true) => links.insert(index, pair),
+            _ => return Ok(()),
+        }
+        Score::compile(&next)?;
+        self.check_frozen(&next)?;
+        *self = next;
+        Ok(())
+    }
+
     /// Write ordinary MIDI tempo events, including exact endpoint tempos. Existing
     /// tempo events in the inclusive interval are replaced, leaving other events in order.
     pub fn tempo_ramp(
