@@ -27,6 +27,9 @@ pub(crate) struct Parser {
     sysex: Option<Vec<u8>>,
 }
 impl Parser {
+    pub fn within(&self) -> bool {
+        self.bare || self.first.is_some() || self.sysex.is_some()
+    }
     fn cut(&mut self, each: &mut impl FnMut(Message)) {
         let first = self.first.take();
         if std::mem::take(&mut self.bare) || first.is_some() {
