@@ -202,6 +202,7 @@ const HELD: Held = &[
 /// What looks at these does not mind more Alt or Shift, in the order in which it looks.
 const LOOSE: &[&str] = &[
     "Ctrl+=",
+    "Ctrl+Shift+.",
     "Ctrl+.",
     "Ctrl+Alt+Space",
     "Ctrl+Shift+J",
@@ -250,6 +251,7 @@ const ALWAYS: &[&str] = &[
     "Record, second key",
     "Pause",
     "Cancel Recording",
+    "All MIDI Notes Off",
     "Wait for Note",
     "Online",
     "Online, second key",
@@ -488,6 +490,7 @@ const TABLE: &[(&str, Names)] = &[
             ("Record, second key", "Ctrl+Space"),
             ("Pause", "Win+Space"),
             ("Cancel Recording", "Ctrl+."),
+            ("All MIDI Notes Off", "Ctrl+Shift+."),
             ("Wait for Note", "F11"),
             ("Online", "Ctrl+J"),
             ("Video Track Online", "Ctrl+Shift+J"),
