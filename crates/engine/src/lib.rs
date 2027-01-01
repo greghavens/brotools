@@ -361,7 +361,7 @@ impl Fades {
         }
         self.in_shape
             .scale(ramp(frame.saturating_sub(self.first), self.fade_in))
-            * self.out_shape.scale(ramp(
+            * self.out_shape.reversed().scale(ramp(
                 self.end.saturating_sub(1).saturating_sub(frame),
                 self.fade_out,
             ))
