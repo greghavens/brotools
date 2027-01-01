@@ -1468,7 +1468,24 @@ fn without_views(session: &mut Session) -> Result<Vec<String>> {
         }
         !general.timeless
     });
+    let mut omitted = false;
+    for clip in &mut session.loose {
+        omitted |= clip.props.effects.take().is_some();
+    }
+    if omitted {
+        out.push("Clip Effects in the Clip List".into());
+    }
     for track in &mut session.tracks {
+        let mut omitted = false;
+        for clip in &mut track.clips {
+            omitted |= clip.props.effects.take().is_some();
+        }
+        if omitted {
+            out.push(format!(
+                "Clip Effects on {} (render first to include the sound)",
+                track.name
+            ));
+        }
         if !std::mem::take(&mut track.props.midi_properties).is_plain() {
             out.push(format!("MIDI Real-Time Properties on {}", track.name));
         }
