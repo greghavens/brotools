@@ -13,7 +13,7 @@ const PREFIX: usize = 7;
 pub(super) const MAX_NAME: usize = 4096;
 const MAX_DEPTH: usize = 24;
 /// The largest local session holds well under a tenth of this.
-const MAX_BLOCKS: usize = 2_000_000;
+pub(super) const MAX_BLOCKS: usize = 2_000_000;
 pub(super) const MAX_BYTES: u64 = 512 << 20;
 
 pub(super) struct Block {
@@ -59,6 +59,13 @@ impl Container {
             return Err("unsupported session generation. Only little-endian PTX (version 10 and later) is readable".into());
         }
         Self::plain(unmask(raw))
+    }
+    /// How many blocks it has, with those inside of others.
+    pub fn count(&self) -> usize {
+        fn all(blocks: &[Block]) -> usize {
+            blocks.iter().map(|b| 1 + all(&b.children)).sum()
+        }
+        all(&self.blocks)
     }
     /// A document without its mask. The first page never has one.
     pub fn plain(data: Vec<u8>) -> Result<Self> {
