@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Press {
     Toggle,
+    Hold(bool),
     /// Keep the track audible, or stop doing so.
     Safe,
     Every,
@@ -19,6 +20,8 @@ pub(super) struct Solo {
     safe: BTreeMap<usize, bool>,
     /// A new solo cancels the ones before it.
     pub alone: bool,
+    pub momentary: bool,
+    temporary: BTreeSet<usize>,
     /// What the session has.
     mode: SoloMode,
     /// What plays into the AFL/PFL path while that is on.
@@ -65,7 +68,12 @@ impl Solo {
                 let safe = !self.safe(i, track);
                 self.safe.extend(both.into_iter().map(|n| (n, safe)));
             }
-            Press::Every if on => self.on.clear(),
+            Press::Hold(every) => {
+                let targets = if every { doc.rows().collect() } else { all };
+                self.temporary.extend(targets.difference(&self.on).copied());
+                self.on.extend(targets);
+            }
+            Press::Every if on => self.clear(),
             Press::Every => self.on = doc.rows().collect(),
             Press::Toggle if on => self.on.retain(|n| !all.contains(n)),
             Press::Toggle => {
@@ -84,6 +92,7 @@ impl Solo {
             // Ahead of the faders all of them together could be far too loud.
             self.on.clear();
         }
+        self.temporary.retain(|i| self.on.contains(i));
         self.mode = mode;
         // A Master Fader has no solo, and what it plays is all of its path.
         let plays = |i: &usize| doc.tracks.get(*i).is_none_or(|t| !t.is_master());
@@ -103,7 +112,17 @@ impl Solo {
     pub fn listen(&self, doc: &Session, mixer: &Mixer) {
         mixer.listen(&doc.grouping.listen, self.any(), |i| self.is_listened(i));
     }
+    pub fn release(&mut self, doc: &Session) -> bool {
+        if self.temporary.is_empty() {
+            return false;
+        }
+        self.on.retain(|i| !self.temporary.contains(i));
+        self.temporary.clear();
+        self.update(doc);
+        true
+    }
     pub fn clear(&mut self) {
+        self.temporary.clear();
         self.on.clear();
         self.reach.clear();
         self.ear.clear();
@@ -117,6 +136,7 @@ impl Solo {
     pub fn follow(&mut self, before: &Session, after: &Session) {
         let places = Self::places(before, after);
         let place = |i: usize| places.get(i).copied().flatten();
+        self.temporary = self.temporary.iter().filter_map(|&i| place(i)).collect();
         self.on = self.on.iter().filter_map(|&i| place(i)).collect();
         let safe = std::mem::take(&mut self.safe).into_iter();
         self.safe = safe.filter_map(|(i, on)| Some((place(i)?, on))).collect();
@@ -171,8 +191,16 @@ impl Solo {
         (0..before.tracks.len()).map(place).collect()
     }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
-        skin::radio_value(ui, &mut self.alone, false, "Latch");
-        skin::radio_value(ui, &mut self.alone, true, "X-OR (Cancels Previous Solos)");
+        let mut choice = (self.alone, self.momentary);
+        skin::radio_value(ui, &mut choice, (false, false), "Latch");
+        skin::radio_value(
+            ui,
+            &mut choice,
+            (true, false),
+            "X-OR (Cancels Previous Solos)",
+        );
+        skin::radio_value(ui, &mut choice, (false, true), "Momentary");
+        (self.alone, self.momentary) = choice;
     }
 }
 
@@ -272,6 +300,24 @@ mod tests {
             .filter(|(i, t)| !solo.hides(*i, t))
             .map(|t| t.0)
             .collect()
+    }
+    #[test]
+    fn releasing_a_hold_keeps_other_solos_after_reordering() {
+        let doc = doc();
+        let mut solo = Solo::default();
+        solo.press(&doc, 0, Press::Toggle);
+        solo.press(&doc, 1, Press::Hold(false));
+        assert_eq!(heard(&solo, &doc), [0, 1, 3]);
+        let mut after = doc.clone();
+        after.tracks.swap(0, 1);
+        solo.follow(&doc, &after);
+        assert!(solo.release(&after));
+        assert_eq!(heard(&solo, &after), [1, 3]);
+        solo.press(&after, 0, Press::Hold(true));
+        assert_eq!(heard(&solo, &after), [0, 1, 2, 3]);
+        assert!(solo.release(&after));
+        assert_eq!(heard(&solo, &after), [1, 3]);
+        assert!(!solo.release(&after));
     }
     #[test]
     fn solos_add_up_or_replace_each_other() {
