@@ -17,6 +17,26 @@ fn near(a: f64, b: f64) {
     assert!((a / b - 1.).abs() < 0.001, "{a} {b}");
 }
 #[test]
+fn center_playhead_wheel_keeps_selection_at_both_edges() -> Result<()> {
+    for forward in [false, true] {
+        let mut w = Window::new()?;
+        w.studio.choose_scrolling(scrolling::Mode::Center);
+        w.studio.span = Some(tools::Span::over(0..=0, &(2000..12000)));
+        let end = w.studio.end;
+        w.studio.cursor = if forward { end - 1 } else { 1 };
+        let at = w.at(0.5, 0, 0.5);
+        w.frame(vec![Event::PointerMoved(at)]);
+        w.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(if forward { -32. } else { 32. }, 0.),
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(w.studio.cursor, if forward { end } else { 0 });
+        assert_eq!(w.studio.timeline_range(), Some(2000..12000));
+    }
+    Ok(())
+}
+#[test]
 fn center_playhead_scroll_keeps_the_timeline_range() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.span = Some(tools::Span::over(0..=0, &(2000..12000)));
