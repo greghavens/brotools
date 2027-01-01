@@ -5,6 +5,10 @@ use std::fs;
 const TEXT: &str = "SESSION NAME:\tSynthetic\nSAMPLE RATE:\t48000.000000\n# OF AUDIO TRACKS:\t2\n\nC L I P  L I S T I N G\nCLIP NAME\tFILE NAME\nPrint\tAudio.wav\n\nT R A C K  L I S T I N G\nTRACK NAME:\tDialog\nCHANNEL\tEVENT\tCLIP NAME\tSTART TIME\tEND TIME\tDURATION\tSTATE\n1\t1\tPrint\t3\t5\t2\tUnmuted\n\nTRACK NAME:\tAlt\nSTATE:\tMuted\nCHANNEL\tEVENT\tCLIP NAME\tSTART TIME\tEND TIME\tDURATION\n1\t1\tPrint\t0\t2\t2\n";
 
 fn fixture() -> Result<tempfile::TempDir> {
+    fixture_frames(2)
+}
+
+fn fixture_frames(frames: usize) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let wav = dir.path().join("Audio.wav");
     let mut w = hound::WavWriter::create(
@@ -17,7 +21,9 @@ fn fixture() -> Result<tempfile::TempDir> {
         },
     )?;
     w.write_sample(8192i16)?;
-    w.write_sample(-8192i16)?;
+    for _ in 1..frames {
+        w.write_sample(-8192i16)?;
+    }
     w.finalize()?;
     Ok(dir)
 }
@@ -130,6 +136,93 @@ fn marker_table_imports_sample_locations_and_reports_invalid_rows() -> Result<()
         let report = fs::read_to_string(dest.join("Import.json"))?;
         assert_eq!(report.matches("marker retained in source only").count(), 2);
         assert_eq!(fs::read_to_string(dest.join("Source.txt"))?, text);
+    }
+    // The same printed values must describe every EDL row and its markers.
+    let dir = fixture_frames(8008)?;
+    let info = dir.path().join("printing.txt");
+    let listing = |header: &str, start: &str, end: &str, duration: &str, offset: &str| {
+        format!(
+            "SAMPLE RATE:\t48000\n{header}TRACK NAME:\tPiano\nCLIP NAME\tSTART TIME\tEND TIME\tDURATION{offset}\nAudio\t{start}\t{end}\t{duration}{}\n{heading}1\t{start}\t1|1\tTicks\tCue\t\n",
+            if offset.is_empty() { "" } else { "\t32" }
+        )
+    };
+    let trim = "\tSOURCE OFFSET (SAMPLES)";
+    let elapsed = listing(
+        "TIME FORMAT:\tMin:Secs\n",
+        "1:00.125",
+        "1:00.130",
+        "0:00.005",
+        trim,
+    );
+    let clock = listing(
+        "TIMECODE FORMAT:\t24 Frame\nSESSION START TIMECODE:\t01:00:00:00\n",
+        "01:00:01:00.50",
+        "01:00:01:01.75",
+        "00:00:00:01.25",
+        trim,
+    );
+    let drop = listing(
+        "TIME FORMAT:\tTimecode\nTIMECODE FORMAT:\t29.97 Drop Frame\nSESSION START TIMECODE:\t00:00:00;00\n",
+        "00:01:00;02",
+        "00:01:00;07",
+        "00:00:00;05",
+        "",
+    );
+    for (i, (edl, at, frames, offset, clock, kind)) in [
+        (&elapsed, 2_886_000, 240, 32, "00:00:00:00", "Minutes"),
+        (
+            &listing("", "0:00:00.010", "0:00:00.015", "0:00:00.005", trim),
+            480,
+            240,
+            32,
+            "00:00:00:00",
+            "Minutes",
+        ),
+        (&clock, 49_000, 2500, 32, "01:00:00:00", "Timecode"),
+        (&drop, 2_882_880, 8008, 0, "00:00:00;00", "Timecode"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs::write(&info, edl)?;
+        let dest = dir.path().join(format!("timed{i}"));
+        let path = convert(&info, dir.path(), &dest)?;
+        let doc = Session::load(&path)?;
+        let clip = &doc.tracks[0].clips[0];
+        assert_eq!((clip.start, clip.frames, clip.offset), (at, frames, offset));
+        assert_eq!(doc.locations[0].start, at);
+        assert_eq!(doc.timecode.show(0, doc.sample_rate), clock);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join("Import.json"))?)?;
+        assert_eq!(report["time_base"]["format"], kind);
+        assert_eq!(report["marker_warnings"], serde_json::json!([]));
+    }
+    let dest = dir.path().join("bad");
+    for invalid in [
+        elapsed.replace("1:00.125", "1:60.125"),
+        elapsed.replace("1:00.125", "1:00.12501"),
+        elapsed.replace("0:00.005", "240"),
+        elapsed.replace("Min:Secs", "Samples"),
+        elapsed.replace("Min:Secs", "Bars:Beats"),
+        elapsed.replace("SOURCE OFFSET (SAMPLES)", "SOURCE OFFSET"),
+        elapsed.replace("END TIME", "END TIME\tEND TIME"),
+        elapsed.replace("1:00.125", "18446744073709551615:00.125"),
+        clock.replace("TIMECODE FORMAT:\t24 Frame\n", ""),
+        clock.replace("SESSION START TIMECODE:\t01:00:00:00\n", ""),
+        clock.replace(
+            "SESSION START TIMECODE:\t01:00:00:00",
+            "SESSION START TIMECODE:\t01:00:01:01",
+        ),
+        clock.replace("24 Frame", "24 Frame\nTIMECODE FORMAT:\t25 Frame"),
+        clock.replace("01:00:01:00.50", "01:00:01:00.500"),
+        clock.replace("01:00:01:01.75", "01:00:01:01.76"),
+        drop.replace("00:01:00;02", "00:01:00;01"),
+        drop.replace("00:01:00;07", "00:01:00;06"),
+        drop.replace("29.97 Drop Frame", "29.97 Frame"),
+    ] {
+        fs::write(&info, &invalid)?;
+        assert!(convert(&info, dir.path(), &dest).is_err(), "{invalid}");
+        assert!(!dest.exists());
     }
     Ok(())
 }
