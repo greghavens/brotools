@@ -9,6 +9,8 @@
 //! control thread or a thread of their own, never on an audio thread: they
 //! allocate and talk to the operating system.
 mod button;
+#[cfg(target_os = "linux")]
+pub mod clock_source;
 mod codec;
 mod command8;
 mod console;
