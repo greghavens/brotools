@@ -74,6 +74,8 @@ impl Presets {
                 selected.extend(doc.members(i));
             }
         }
+        // The deletion API treats both stereo sides and all takes as a unit.
+        // Keep complete strips until deletion, then remove their inactive playlists.
         for row in doc.session_rows() {
             if row.tracks.iter().any(|i| selected.contains(i)) {
                 selected.extend(row.tracks);
@@ -85,6 +87,9 @@ impl Presets {
             .collect::<BTreeSet<_>>();
         if !gone.is_empty() {
             doc.delete_tracks(&gone, false)?;
+        }
+        if doc.tracks.iter().any(|t| t.props.aside) {
+            doc = doc.without_playlists()?.0.into_owned();
         }
         if doc.tracks.is_empty() {
             return Err("No tracks to save".into());
@@ -116,9 +121,6 @@ impl Presets {
             let r = range
                 .filter(|r| !r.is_empty())
                 .ok_or("Select an edit range first")?;
-            if doc.tracks.iter().any(|t| t.props.aside) {
-                return Err("Choose the main playlist alone for an edit-range preset".into());
-            }
             doc.settle_note_clips(None)?;
             let before = doc.clone();
             let all = (0..doc.tracks.len()).collect();
@@ -174,6 +176,17 @@ pub(super) fn check_bundle(studio: &mut Studio, root: &Path) -> Result<()> {
         range: true,
         ..Default::default()
     };
+    let mut grouped = original.clone();
+    let folder = grouped.add_folder("Band", 0, false)?;
+    let id = grouped.tracks[folder].props.folder.unwrap().id;
+    grouped.tracks[1].props.within = Some(id);
+    let mut folders = Presets::default();
+    let alone = folders.extract(grouped.clone(), [folder].into(), None)?;
+    assert_eq!(alone.tracks.len(), 1);
+    folders.members = true;
+    let together = folders.extract(grouped, [folder].into(), None)?;
+    assert_eq!(together.tracks.len(), 2);
+    assert_eq!(together.members(0), [1].into());
     let path = w.destination(root)?;
     let cut = w.extract(original.clone(), [0].into(), Some(240..480))?;
     assert_eq!(cut.tracks.len(), 1);
@@ -226,7 +239,6 @@ impl Studio {
         if self.collection.is_some() || self.taken() {
             return Err("Finish the current operation first".into());
         }
-        self.commit_pending_mix();
         let to = w.destination(self.rack.shelf.root())?;
         let mut doc = self.doc.clone().ok_or("Open a session")?;
         let selected = self.chosen();
