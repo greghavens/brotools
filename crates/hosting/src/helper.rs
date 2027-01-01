@@ -330,6 +330,19 @@ pub fn serve(
         }
         gone();
     })?;
+    // The plug-in is gone behind this.
+    let end = play(&asks, &mut to, open);
+    // Stays until Bro Tools has read the last word and cut the line. Windows can throw
+    // away what was not read yet when the one who said it ends.
+    let until = Instant::now() + Duration::from_secs(1);
+    while let Ok(Ok(_)) = asks.recv_timeout(until.saturating_duration_since(Instant::now())) {}
+    end
+}
+fn play(
+    asks: &Receiver<Result<Ask>>,
+    to: &mut impl Write,
+    open: impl FnOnce(Opening) -> Result<Box<dyn Unit>>,
+) -> Result<()> {
     let Ask::Open {
         version,
         rate,
@@ -347,10 +360,10 @@ pub fn serve(
     };
     if version != VERSION {
         let why = format!("the helper speaks version {VERSION}, not {version}");
-        return refuse(&mut to, why);
+        return refuse(to, why);
     }
     if rate == 0 {
-        return refuse(&mut to, "there is no rate of zero".into());
+        return refuse(to, "there is no rate of zero".into());
     }
     let mut unit = match open(Opening {
         name: &id,
@@ -360,7 +373,7 @@ pub fn serve(
         values: &values,
     }) {
         Ok(unit) => unit,
-        Err(e) => return refuse(&mut to, e.to_string()),
+        Err(e) => return refuse(to, e.to_string()),
     };
     drop(state);
     let (latency, mut tail) = (unit.latency(), unit.tail());
@@ -371,7 +384,7 @@ pub fn serve(
         omitted: unit.omitted(),
         knobs: unit.knobs(),
     }
-    .write(&mut to)?;
+    .write(to)?;
     let mut last = None;
     let mut desk = Desk {
         asked: None,
@@ -389,17 +402,17 @@ pub fn serve(
     loop {
         // Before it plays Bro Tools does not listen, but it can ask.
         if played || desk.asked.is_some() {
-            desk.look(&mut *unit, &mut to, REST)?;
+            desk.look(&mut *unit, to, REST)?;
         }
         let long = !desk.long.is_empty();
         if long && desk.blocks >= AHEAD {
-            desk.step(&mut to)?;
+            desk.step(to)?;
         }
         let next = if long {
             match asks.try_recv() {
                 Ok(next) => next,
                 Err(TryRecvError::Empty) => {
-                    desk.step(&mut to)?;
+                    desk.step(to)?;
                     continue;
                 }
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -424,7 +437,7 @@ pub fn serve(
                 desk.ask(&mut *unit, number);
                 continue;
             }
-            Ask::End => return desk.close(&mut *unit, &asks, &mut to),
+            Ask::End => return desk.close(&mut *unit, asks, to),
             Ask::Open { .. } => return Err("a second plug-in was asked for".into()),
         };
         // Behind a jump or a gap nothing from before may come out.
@@ -437,21 +450,21 @@ pub fn serve(
         unit.place(&block.places);
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
-            return refuse(&mut to, e.to_string());
+            return refuse(to, e.to_string());
         }
         (played, desk.blocks) = (true, desk.blocks + 1);
         if unit.latency() != latency {
             // From here on the audio is in another place than was prepared for,
             // so none of it goes back.
-            Answer::Latency(unit.latency()).write(&mut to)?;
-            return desk.close(&mut *unit, &asks, &mut to);
+            Answer::Latency(unit.latency()).write(to)?;
+            return desk.close(&mut *unit, asks, to);
         }
         // Ahead of the sound, so that whoever has the last of that knows of it.
         if unit.tail() != tail {
             tail = unit.tail();
-            Answer::Tail(tail).write(&mut to)?;
+            Answer::Tail(tail).write(to)?;
         }
-        Answer::Audio(block).write(&mut to)?;
+        Answer::Audio(block).write(to)?;
     }
 }
 
