@@ -483,6 +483,25 @@ pub(super) fn top(clips: &[Clip], at: u64) -> Option<usize> {
         .max_by_key(|(j, c)| (holds(c), c.props.layer, *j))
         .map(|(j, _)| j)
 }
+/// An edge that goes there, or ends at the clip beside it on any side of its track.
+pub(super) fn up_to_next(doc: &Session, (t, c): (usize, usize), zone: tools::Zone, to: u64) -> u64 {
+    let Some(own) = doc.tracks.get(t).and_then(|t| t.clips.get(c)) else {
+        return to;
+    };
+    let end = own.start + own.frames;
+    let rows = doc.linked([t]).into_iter();
+    let others = rows.flat_map(|t| &doc.tracks[t].clips);
+    match zone {
+        tools::Zone::TrimStart => {
+            let ends = others.map(|c| c.start + c.frames);
+            ends.filter(|e| *e <= own.start).fold(to, u64::max)
+        }
+        _ => {
+            let starts = others.map(|c| c.start);
+            starts.filter(|s| *s >= end).fold(to, u64::min)
+        }
+    }
+}
 
 /// A dragged end or fade of a clip, with the clips that end or start with it
 /// on the other tracks of its edit group. All ends move alike, as far as each
