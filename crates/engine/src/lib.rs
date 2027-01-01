@@ -156,7 +156,7 @@ pub use tracks::{Duplicate, Folder, InputOnly, Kind, Mark, TrackProps, Vca};
 mod transients;
 pub use transients::{Emphasis, Recorded, Transient, apart};
 mod triggers;
-pub use triggers::{Line, Triggers};
+pub use triggers::{BeatCollection, Line, Triggers};
 mod trim;
 pub use trim::{Edge, Trim};
 pub mod video;
