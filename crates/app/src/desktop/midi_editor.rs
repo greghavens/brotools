@@ -16,6 +16,7 @@ const RULER: f32 = tracks::RULER;
 #[derive(Default)]
 pub(super) struct Editors {
     pub open: Vec<Editor>,
+    last_dock: BTreeSet<usize>,
     next: u64,
     /// What is chosen on the tracks of the Edit window.
     pub edit: Hand,
@@ -87,6 +88,7 @@ impl Editors {
     /// Another session has other tracks.
     pub fn reset(&mut self) {
         self.open.clear();
+        self.last_dock.clear();
         self.edit.let_go();
         self.recent = None;
         self.changed.take();
@@ -117,6 +119,7 @@ impl Editors {
             return;
         }
         let to = |i: &usize| places.get(*i).copied().flatten();
+        self.last_dock = self.last_dock.iter().filter_map(to).collect();
         for ed in &mut self.open {
             ed.shown = ed.shown.iter().filter_map(to).collect();
             ed.pencil = ed.pencil.iter().filter_map(to).collect();
@@ -407,6 +410,7 @@ impl Studio {
     pub(super) fn toggle_dock(&mut self) {
         if let Some(n) = self.editors.open.iter().position(|ed| ed.docked) {
             let ed = self.editors.open.remove(n);
+            self.editors.last_dock = ed.shown;
             if self
                 .editors
                 .spot
@@ -416,7 +420,11 @@ impl Studio {
                 self.editors.spot = None;
             }
         } else if let Some(t) = self.midi_track() {
-            self.dock_midi([t].into());
+            let shown = std::mem::take(&mut self.editors.last_dock);
+            self.dock_midi(shown);
+            if !self.dock_open() {
+                self.dock_midi([t].into());
+            }
         }
     }
     pub(super) fn dock_open(&self) -> bool {
@@ -459,6 +467,7 @@ impl Studio {
         };
         let mut ed = self.editors.open.remove(n);
         let mut close = false;
+        let mut visible = false;
         self.editors.away = true;
         let max = (ctx.available_rect().height() * 0.75).max(50.);
         let panel = egui::TopBottomPanel::bottom("docked MIDI editor")
@@ -472,15 +481,29 @@ impl Studio {
                     close = ui.small_button("Close").clicked();
                 });
                 if ui.available_height() >= 140. && ui.available_width() >= 340. {
+                    visible = true;
                     ui.add_enabled_ui(free, |ui| self.midi_editor(ui, &mut ed));
                 } else {
                     ui.label("Enlarge this panel to edit notes.");
                     ed.dock_focus = false;
                 }
             });
-        if let Some(p) = ctx.input(|i| i.pointer.press_origin().filter(|_| i.pointer.any_pressed()))
-        {
-            ed.dock_focus = panel.response.rect.contains(p);
+        ed.dock_focus = visible
+            && free
+            && ctx.input(|i| {
+                if !i.focused || i.key_pressed(egui::Key::Tab) {
+                    return false;
+                }
+                if i.pointer.any_pressed() {
+                    return i
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|p| panel.response.rect.contains(p));
+                }
+                ed.dock_focus
+            });
+        if ctx.wants_keyboard_input() {
+            ed.dock_focus = false;
         }
         if free && ed.dock_focus && !ctx.wants_keyboard_input() {
             if let Some(action) = ctx.input_mut(window::tape_key) {
@@ -496,6 +519,7 @@ impl Studio {
         self.editors.away = false;
         self.note_turn(&mut ed);
         if close {
+            self.editors.last_dock = ed.shown;
             if self
                 .editors
                 .spot
@@ -808,7 +832,9 @@ impl Studio {
         };
         let struck = ctx.input(|i| window::struck(i, Key::Equals));
         if struck.is_some_and(|m| start::exact(m, closes)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if !ed.docked {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             return;
         }
         // Save As, as in the main window.
