@@ -249,7 +249,7 @@ impl Live {
     /// Whether it records right now, and whether it still plays, as others are told.
     pub fn standing(&self) -> [bool; 2] {
         let on = self.stopping.is_none();
-        let records = self.button.unwrap_or(!self.counting && self.within());
+        let records = !self.counting && self.button.unwrap_or_else(|| self.within());
         [on && records, on]
     }
     /// The Record button is down, whether or not a track records.
@@ -1197,7 +1197,11 @@ impl Studio {
     pub(super) fn stop_keys(&mut self, ctx: &egui::Context) {
         let sync = &mut self.sync;
         let Some(live) = &mut self.tape.live else {
-            if self.waiting() && ctx.input_mut(cancel_key) {
+            let machine = sync.machine().is_some();
+            if (machine || self.waiting()) && ctx.input_mut(cancel_key) {
+                if machine {
+                    self.sync.leave_machine();
+                }
                 self.give_up_wait();
             }
             if self.dialog_open() && ctx.input_mut(record_key) {
@@ -1210,6 +1214,9 @@ impl Studio {
         };
         let typing = ctx.wants_keyboard_input();
         if ctx.input_mut(cancel_key) {
+            if sync.machine().is_some() {
+                sync.leave_machine();
+            }
             sync.hand();
             live.cancel();
         } else if ctx.input_mut(record_key) {
