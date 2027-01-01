@@ -364,6 +364,7 @@ impl Session {
         let mut line = own.clone();
         line.rest();
         line.routing.sends.clear();
+        line.coalesce_trim()?;
         line.mute = line.stays_mute() && job.mute;
         let mut made = automation::Products::default();
         if job.masters {
