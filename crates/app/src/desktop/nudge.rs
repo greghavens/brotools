@@ -208,6 +208,7 @@ impl Studio {
             // The value itself.
             (all | alt, None),
         ];
+        let grid = alt | start::START;
         let find = |e: &egui::Event| {
             let egui::Event::Key {
                 key: key @ (Key::Plus | Key::Minus),
@@ -221,9 +222,27 @@ impl Studio {
             };
             // Only the keypad has a Plus of its own.
             let typed = *key == Key::Plus && physical_key.is_some_and(|k| k != Key::Plus);
-            let hit = keys.iter().find(|k| modifiers.matches_exact(k.0));
+            let hit = keys.iter().find(|k| start::exact(*modifiers, k.0));
             hit.filter(|_| !typed).map(|k| (k.1, *key == Key::Plus))
         };
+        let of_grid = |e: &egui::Event| match e {
+            egui::Event::Key {
+                key: key @ (Key::Plus | Key::Minus),
+                physical_key,
+                pressed: true,
+                modifiers,
+                ..
+            } if start::exact(*modifiers, grid) && *physical_key != Some(Key::Minus) => {
+                Some(*key == Key::Plus)
+            }
+            _ => None,
+        };
+        let steps = ctx.input_mut(|i| {
+            let all = i.events.iter().filter_map(of_grid).collect::<Vec<_>>();
+            i.events.retain(|e| of_grid(e).is_none());
+            all
+        });
+        steps.iter().for_each(|larger| self.step_grid(*larger));
         let struck = ctx.input_mut(|i| {
             let all = i.events.iter().filter_map(find).collect::<Vec<_>>();
             i.events.retain(|e| find(e).is_none());
@@ -242,7 +261,7 @@ impl Studio {
                 }
             }
         }
-        !struck.is_empty()
+        !struck.is_empty() || !steps.is_empty()
     }
     pub(super) fn nudge_selection(&mut self, what: What, later: bool, by: Value) {
         if self.doc.is_none() {
