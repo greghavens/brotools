@@ -3,7 +3,7 @@ use super::{
     Result, Unit,
     clap::{Found, Told},
     units,
-    wire::{Answer, Ask, GREETING, Knob, Long, Saved, VERSION, accepted},
+    wire::{Answer, Ask, GREETING, KNOBS, Knob, Long, Rides, Saved, VERSION, accepted},
 };
 use brotools_engine::plugins::value_at;
 use std::{
@@ -35,6 +35,129 @@ pub enum News {
     Moved(u32, f64),
     /// Its controls are others.
     Knobs(Vec<Knob>),
+}
+/// The controls that automation moves, on the side of the plug-in. Each stays where it was
+/// told to last, whatever the plug-in does with it. What it does is no edit.
+#[derive(Default)]
+struct Driven {
+    /// Those that can be moved, by their numbers.
+    knobs: HashMap<u32, Range>,
+    all: HashMap<u32, Aim>,
+    /// Those that are to be set again with the next block.
+    again: Vec<u32>,
+}
+struct Range {
+    place: usize,
+    least: f64,
+    most: f64,
+    steps: bool,
+}
+struct Aim {
+    spot: f32,
+    /// To be set again, and noted for that.
+    again: bool,
+    noted: bool,
+}
+impl Range {
+    fn at(&self, spot: f32) -> f64 {
+        value_at(self.least, self.most, self.steps, spot)
+    }
+}
+impl Driven {
+    fn new(knobs: &[Knob]) -> Self {
+        // None is added in the midst of the audio that would need more room.
+        let mut own = Self {
+            all: HashMap::with_capacity(KNOBS),
+            again: Vec::with_capacity(KNOBS),
+            ..Self::default()
+        };
+        own.renew(knobs);
+        own
+    }
+    /// It has these by now, so each is set again.
+    fn renew(&mut self, knobs: &[Knob]) {
+        let all = knobs.iter().enumerate();
+        let all = all.filter(|(_, k)| k.kind.automated && !k.kind.shows);
+        let all = all.map(|(place, k)| {
+            let [least, most] = k.range();
+            let steps = k.kind.steps;
+            (
+                k.id,
+                Range {
+                    place,
+                    least,
+                    most,
+                    steps,
+                },
+            )
+        });
+        self.knobs = all.collect();
+        for (id, aim) in &mut self.all {
+            Self::note(&mut self.again, *id, aim);
+        }
+    }
+    fn note(list: &mut Vec<u32>, id: u32, aim: &mut Aim) {
+        aim.again = true;
+        if !std::mem::replace(&mut aim.noted, true) {
+            list.push(id);
+        }
+    }
+    /// The plug-in has this one there by now. Returns whether that is no edit.
+    fn holds(&mut self, id: u32, value: f64) -> bool {
+        let Some(aim) = self.all.get_mut(&id) else {
+            return false;
+        };
+        aim.again = false;
+        if let Some(range) = self.knobs.get(&id) {
+            let away = (range.at(aim.spot) - value).abs();
+            if away > 1e-6 * (range.most - range.least) {
+                Self::note(&mut self.again, id, aim);
+            }
+        }
+        true
+    }
+    /// Somebody has set this one where it stands without automation.
+    fn was_set(&mut self, id: u32) {
+        if let Some(aim) = self.all.get_mut(&id) {
+            Self::note(&mut self.again, id, aim);
+        }
+    }
+    /// Moves them for the next block.
+    fn ride(&mut self, unit: &mut dyn Unit, rides: &Rides) {
+        for id in self.again.drain(..) {
+            let Some(aim) = self.all.get_mut(&id) else {
+                continue;
+            };
+            aim.noted = false;
+            if std::mem::take(&mut aim.again)
+                && let Some(range) = self.knobs.get(&id)
+            {
+                unit.ride(range.place, 0, range.at(aim.spot));
+            }
+        }
+        let within = unit.rides_within();
+        for &(id, at, spot) in rides.all() {
+            if self.all.len() >= KNOBS && !self.all.contains_key(&id) {
+                continue;
+            }
+            let aim = self.all.entry(id).or_insert(Aim {
+                spot,
+                again: false,
+                noted: false,
+            });
+            aim.spot = spot;
+            let Some(range) = self.knobs.get(&id) else {
+                continue;
+            };
+            if within || at == 0 {
+                unit.ride(range.place, at.into(), range.at(spot));
+                aim.again = false;
+            } else {
+                // Not ahead of its time, so the next block begins with it.
+                Self::note(&mut self.again, id, aim);
+            }
+        }
+    }
 }
 /// How a plug-in is to be opened.
 pub struct Opening<'a> {
@@ -89,8 +212,10 @@ struct Desk {
     blocks: u32,
     /// The last edit that the plug-in has.
     edit: u64,
-    /// Its controls are others.
-    others: bool,
+    /// Where automation has its controls.
+    driven: Driven,
+    /// Used again for each look.
+    news: Vec<News>,
 }
 impl Desk {
     fn ask(&mut self, unit: &mut dyn Unit, number: u64) {
@@ -111,20 +236,25 @@ impl Desk {
     }
     /// Passes on what the plug-in has done by itself.
     fn hear(&mut self, unit: &mut dyn Unit, to: &mut impl Write) -> Result<()> {
-        for news in unit.news() {
+        unit.news(&mut self.news);
+        let mut all = std::mem::take(&mut self.news);
+        for news in all.drain(..) {
             match news {
                 News::State => self.changed = true,
                 News::Tail(tail) => Answer::Tail(tail).write(to)?,
+                // It echoes what it was told, or is brought back to that.
+                News::Moved(id, value) if self.driven.holds(id, value) => {}
                 News::Moved(id, value) => {
                     self.changed = true;
                     Answer::Moved(id, value, self.edit).write(to)?;
                 }
                 News::Knobs(knobs) => {
-                    self.others = true;
+                    self.driven.renew(&knobs);
                     self.queue(&Answer::Knobs(knobs))?;
                 }
             }
         }
+        self.news = all;
         Ok(())
     }
     /// Takes what is there, and asks for what is due.
@@ -258,14 +388,11 @@ pub fn serve(
         knobs: unit.knobs(),
     }
     .write(&mut to)?;
-    // Where the moves of a block lead to, by the controls as they are.
-    let ranges = |knobs: &[Knob]| {
-        let all = knobs.iter().filter(|k| k.kind.automated && !k.kind.shows);
-        all.map(|k| (k.id, k.clone())).collect::<HashMap<_, _>>()
-    };
-    let mut knobs = ranges(&unit.knobs());
     let mut last = None;
-    let mut desk = Desk::default();
+    let mut desk = Desk {
+        driven: Driven::new(&unit.knobs()),
+        ..Desk::default()
+    };
     let mut played = false;
     loop {
         // Before it plays Bro Tools does not listen, but it can ask.
@@ -297,6 +424,7 @@ pub fn serve(
             Ask::Audio(block) => block,
             Ask::Set(id, value, edit) => {
                 unit.set(id, value);
+                desk.driven.was_set(id);
                 desk.edit = edit;
                 continue;
             }
@@ -313,16 +441,7 @@ pub fn serve(
         if last.replace(next).is_some_and(|l| !follows(l)) {
             unit.reset();
         }
-        if std::mem::take(&mut desk.others) {
-            knobs = ranges(&unit.knobs());
-        }
-        for &(id, at, spot) in block.rides.all() {
-            if let Some(knob) = knobs.get(&id) {
-                let [least, most] = knob.range();
-                let value = value_at(least, most, knob.kind.steps, spot);
-                unit.ride(id, at.into(), knob.fits(value));
-            }
-        }
+        desk.driven.ride(&mut *unit, &block.rides);
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
             return refuse(&mut to, e.to_string());
