@@ -212,8 +212,7 @@ impl Session {
     fn after(&self, project: &Path, pool: &mut MediaPool, clip: &Clip) -> Result<u64> {
         // Notes can follow behind the last one for as long as there is room.
         let mut length = Clip::OPEN;
-        for (media, sha256) in clip.files() {
-            let audio = self.recording(project, pool, media, sha256)?;
+        for audio in self.sound_of(project, pool, clip)? {
             length = length.min(audio.len() as u64);
         }
         Ok(length.saturating_sub(clip.offset.saturating_add(clip.frames)))
@@ -325,6 +324,7 @@ fn mends(a: &Clip, b: &Clip) -> bool {
         // Notes go by their own clock.
         && (place(a) == place(b) || a.holds_notes())
         && a.files().eq(b.files())
+        && a.live() == b.live()
         && note_clips::mends(a, b)
         && (a.gain, a.muted, a.fades) == (b.gain, b.muted, b.fades)
         && a.props.line == b.props.line
