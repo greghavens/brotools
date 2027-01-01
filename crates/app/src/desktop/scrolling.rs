@@ -10,13 +10,15 @@ pub(super) enum Mode {
     Page,
     /// Keep the playback cursor in the middle.
     Continuous,
+    Center,
 }
 impl Mode {
-    pub const ALL: [(Self, &str); 4] = [
+    pub const ALL: [(Self, &str); 5] = [
         (Self::Still, "No Scrolling"),
         (Self::After, "After Playback"),
         (Self::Page, "Page"),
         (Self::Continuous, "Continuous"),
+        (Self::Center, "Center Playhead"),
     ];
 }
 /// What calculating with the scroll bar can be off by, in frames.
@@ -107,8 +109,21 @@ impl Scrolling {
             (self.playing, self.ended) = (playing, !playing);
         }
     }
+    /// Center mode keeps the playhead fixed even at the first and last frames.
+    pub fn origin(&self, view: &View) -> f64 {
+        if self.mode == Mode::Center {
+            view.cursor as f64 - view.visible / 2.
+        } else {
+            view.start()
+        }
+    }
     /// Where the scroll bar belongs now.
     pub fn follow(&mut self, view: &View) -> f64 {
+        if self.mode == Mode::Center {
+            self.ended = false;
+            self.resume();
+            return view.centered();
+        }
         if !self.playing {
             let ended = std::mem::take(&mut self.ended);
             let show = ended && self.mode == Mode::After && view.away().is_some();
@@ -128,7 +143,7 @@ impl Scrolling {
             Mode::Still | Mode::After => view.scroll,
             Mode::Page if view.through() => view.starting(view.cursor as f64),
             Mode::Page => view.scroll,
-            Mode::Continuous => view.centered(),
+            Mode::Continuous | Mode::Center => view.centered(),
         };
         self.last = Some((view.zoom, to, view.chosen.clone()));
         to
@@ -161,6 +176,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn center_follows_the_cursor_at_both_edges_even_while_stopped() {
+        let mut s = with(Mode::Center);
+        for playing in [false, true] {
+            s.watch(playing);
+            for at in [0, 7000, 10000] {
+                let mut v = view(at);
+                v.scroll = s.follow(&v);
+                assert_eq!(s.origin(&v), at as f64 - 500.);
+            }
+        }
+    }
     #[test]
     fn a_page_turns_when_the_cursor_leaves_it() {
         let mut s = with(Mode::Page);
