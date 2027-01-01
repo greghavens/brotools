@@ -454,6 +454,90 @@ fn the_buttons_turn_what_they_name() -> Result<()> {
 }
 
 #[test]
+fn trim_write_to_extends_the_factor_over_the_original_curve_exactly_once() -> Result<()> {
+    use riding::to::To;
+    for policy in [usual::Coalesce::Pass, usual::Coalesce::Manual] {
+        let mut room = Room::new()?;
+        room.studio.preferences.usual.coalesce = policy;
+        room.studio.follow_usual();
+        let ramp = points(&[(0, 1., false), (40_000, 0.5, false), (48_000, 0.8, false)]);
+        change(&mut room, |doc| {
+            let track = &mut doc.tracks[0];
+            track.gain_points = ramp.clone();
+            if policy == usual::Coalesce::Manual {
+                track.set_trim_points(points(&[(0, 1., false), (40_000, 1., false)]));
+            }
+        })?;
+        let old = doc(&room).tracks[0].clone();
+        mode(&mut room, 0, AutomationMode::Latch);
+        room.studio.set_trim(0, true)?;
+        let step = steps(&room);
+        room.play()?;
+        room.step(10);
+        let punched = room.studio.cursor;
+        pull(&mut room, 0, 0.75);
+        release(&mut room);
+        room.step(12);
+        pull(&mut room, 0, 0.5);
+        release(&mut room);
+        room.step(6);
+        room.studio.write_to(To::Punch, false);
+        near(doc(&room).tracks[0].level_at(0), old.level_at(0));
+        near(
+            doc(&room).tracks[0].level_at(punched + 1_000),
+            0.5 * old.level_at(punched + 1_000),
+        );
+        room.step(4);
+        room.studio.write_to(To::Start, false);
+        near(doc(&room).tracks[0].level_at(0), 0.5);
+        assert!(room.studio.riding.writes_now(|w| w == What::Volume));
+        room.step(4);
+        room.studio.write_to(To::Next, false);
+        assert!(!room.studio.riding.writes_now(|w| w == What::Volume));
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        for frame in [0, 512, punched + 1_000, 20_000, 39_999, 40_000, 46_000] {
+            let factor = if frame < 40_000 { 0.5 } else { 1. };
+            near(track.level_at(frame), old.level_at(frame) * factor);
+        }
+        assert_eq!(track.has_trim(), policy == usual::Coalesce::Manual);
+        if track.has_trim() {
+            assert_eq!(track.gain_points, ramp);
+        }
+        assert_eq!(steps(&room), step + 1);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&room).tracks[0].gain_points, ramp);
+    }
+    Ok(())
+}
+#[test]
+fn trim_write_all_on_stop_stays_within_the_selection() -> Result<()> {
+    use riding::to::To;
+    let mut room = Room::new()?;
+    let ramp = points(&[(0, 1., false), (48_000, 0.5, false)]);
+    change(&mut room, |doc| doc.tracks[0].gain_points = ramp.clone())?;
+    let old = doc(&room).tracks[0].clone();
+    mode(&mut room, 0, AutomationMode::Latch);
+    room.studio.set_trim(0, true)?;
+    room.studio.riding.on_stop = Some((To::All, false));
+    room.play()?;
+    room.step(12);
+    pull(&mut room, 0, 0.75);
+    release(&mut room);
+    room.step(10);
+    let range = 1000..35000;
+    room.studio.mark(tools::Span::over(0..=0, &range))?;
+    room.studio.run(Action::Stop)?;
+    let track = &doc(&room).tracks[0];
+    assert!(!track.has_trim());
+    for frame in [0, 999, 1_000, 20_000, 34_999, 35_000, 45_000] {
+        let by = if range.contains(&frame) { 0.75 } else { 1. };
+        near(track.level_at(frame), old.level_at(frame) * by);
+    }
+    assert_eq!(room.studio.riding.on_stop, None);
+    Ok(())
+}
+#[test]
 fn what_is_written_goes_on_to_the_start_and_the_next_point_and_over_a_selection() -> Result<()> {
     use riding::to::{Shot, To, Which};
     let mut room = Room::new()?;
