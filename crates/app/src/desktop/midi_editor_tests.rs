@@ -779,7 +779,23 @@ fn windows_open_once_and_close_with_their_session() {
     });
     rig.studio.toggle_dock();
     assert!(!rig.studio.dock_open());
-    rig.studio.dock_midi([0, 1].into());
+    rig.studio.toggle_dock();
+    assert_eq!(rig.studio.editors.open[1].shown, [0, 1].into());
+    rig.studio.editors.open[1].dock_focus = true;
+    assert!(rig.studio.dock_focused());
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1130., 720.))),
+        events: vec![Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let _ = rig.ctx.run(input, |ctx| rig.studio.dock_panel(ctx, true));
+    assert!(!rig.studio.dock_focused());
     // A track in front of the others keeps every window on its own.
     let mut doc = rig.studio.doc.clone().unwrap();
     doc.tracks
