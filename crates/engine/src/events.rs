@@ -32,7 +32,7 @@ impl Session {
             if sides.iter().any(|s| s.0 < t && clips.contains(s)) {
                 continue;
             }
-            let marks = clip.props.warp.as_ref().map_or(&[][..], |w| &w.marks);
+            let marks = clip.props.warp.as_ref().map_or(&[][..], |w| w.handles());
             let map = Map::of(marks);
             let (first, last) = (clip.offset, clip.offset + clip.frames);
             let inside = |at: &u64| first < *at && *at < last;
