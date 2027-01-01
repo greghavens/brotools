@@ -511,6 +511,24 @@ fn set_attribute(own: &mut BTreeSet<Attribute>, what: Attribute, on: bool, held:
         set(what);
     }
 }
+#[test]
+fn start_click_changes_just_one_insert_or_send_row() {
+    use Attribute::*;
+    let mut own = BTreeSet::from([Mute, Plugin(2)]);
+    set_attribute(&mut own, Bypass(1), true, start::START);
+    assert_eq!(own, BTreeSet::from([Mute, Plugin(2), Plugin(1), Bypass(1)]));
+    set_attribute(&mut own, SendPan(1), true, start::START);
+    set_attribute(&mut own, Plugin(1), false, start::START);
+    assert_eq!(
+        own,
+        BTreeSet::from([Mute, Plugin(2), SendLevel(1), SendPan(1), SendMute(1)])
+    );
+    set_attribute(&mut own, SendMute(1), false, egui::Modifiers::NONE);
+    assert!(own.contains(&SendPan(1)));
+    set_attribute(&mut own, SendLevel(1), false, start::START);
+    assert_eq!(own, BTreeSet::from([Mute, Plugin(2)]));
+}
+
 fn matrix(ui: &mut egui::Ui, own: &mut BTreeSet<Attribute>, led: bool) {
     let mut tick = |ui: &mut egui::Ui, what: Attribute, name: &str| {
         let mut on = own.contains(&what);
