@@ -15,6 +15,7 @@ mod clip_list;
 mod clip_view;
 mod clipboard;
 mod collaboration;
+mod configurations;
 mod count;
 mod curves;
 mod cycle;
@@ -60,6 +61,7 @@ mod live;
 mod locations;
 mod machine;
 mod media;
+mod memory;
 mod menus;
 mod midi_edit;
 mod midi_editor;
@@ -302,6 +304,8 @@ struct Studio {
     scan: Option<preflight::Scan>,
     preflight: Option<brotools_engine::WavBatch>,
     locations: Option<locations::Editor>,
+    memory: memory::Memory,
+    configurations: configurations::Configurations,
     routes: Option<routes::Editor>,
     recovery: recovery::Recovery,
     collection: Option<media::Job>,
@@ -1245,6 +1249,8 @@ impl Studio {
         self.use_again(stays.unwrap_or_default());
         if replaces {
             self.videos.reset();
+            self.memory.reset();
+            self.configurations.reset();
         }
         self.videos.let_go();
         self.hush_scrub();
@@ -3043,6 +3049,7 @@ impl Studio {
             }
         }
         let mut open_tempo = false;
+        let mut on_mark = None;
         let mut identify = None;
         let mut warped = None;
         let mut gain_asked = None;
@@ -3209,11 +3216,13 @@ impl Studio {
             let row = ruler("Markers", C::from_gray(38), plain.1, &[]);
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
             let cues = self.score.cues.iter().map(|c| (c.frame, &c.name));
-            let all = cues.chain(doc.locations.iter().map(|l| (l.start, &l.name)));
+            let cues = cues.map(|(at, name)| (at, name, None));
+            let places = doc.locations.iter().filter(|l| !l.general.timeless);
+            let all = cues.chain(places.map(|l| (l.start, &l.name, Some(l.number))));
             let all = all.collect::<Vec<_>>();
             let mut starts = all.iter().map(|m| m.0).collect::<Vec<_>>();
             starts.sort_unstable();
-            for (at, name) in all {
+            for (at, name, number) in all {
                 let mark = Rect::from_min_size(pos2(x(at) - 5., row.top() + 2.), vec2(10., 13.));
                 if mark.right() < left || mark.left() > r.right() {
                     continue;
@@ -3242,6 +3251,21 @@ impl Studio {
                     plain.1,
                 );
                 if response.clicked() && pointer_at.is_some_and(|at| mark.contains(at)) {
+                    let held = window::click_keys(&response);
+                    let edits = response.double_clicked() || held.command;
+                    let press = match held.alt {
+                        true => memory::Press::Delete,
+                        false if edits => memory::Press::Edit,
+                        false => memory::Press::Recall,
+                    };
+                    let plain = doc.locations.iter().find(|l| Some(l.number) == number);
+                    let plain = plain.is_none_or(|l| l.general.is_plain());
+                    if let Some(number) = number
+                        && !(plain && matches!(press, memory::Press::Recall))
+                    {
+                        on_mark = Some((number, press));
+                        continue;
+                    }
                     match apart {
                         Some(_) => time_to = Some(at..at),
                         None => {
@@ -4318,6 +4342,9 @@ impl Studio {
             self.magnify(self.cursor, 1.);
             self.scrolling.resume();
         }
+        if let Some((number, press)) = on_mark {
+            self.press_location(number, press);
+        }
         if open_tempo {
             self.open_tempo();
         }
@@ -4814,6 +4841,10 @@ impl eframe::App for Studio {
             self.clip_list_dialog(ctx);
         } else if self.locations.is_some() {
             self.location_editor(ctx);
+        } else if self.memory.dialog.is_some() {
+            self.memory_dialog(ctx);
+        } else if self.configurations.dialog.is_some() {
+            self.configuration_dialog(ctx);
         } else if self.solo.fader {
             self.solo_fader(ctx);
         } else if self.routes.is_some() {
@@ -4954,6 +4985,7 @@ impl eframe::App for Studio {
         // Those that nothing else has asked for, as beside a button.
         keypad::claim(ctx);
         stop |= self.run_pads(ctx, free) && live;
+        self.run_configurations(ctx);
         if stop && !self.drives_machine(&Action::Stop) {
             self.sync.hand();
             if let Some(live) = &mut self.tape.live {
@@ -4998,6 +5030,8 @@ impl Studio {
             || self.workspace.asks()
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
+            || self.memory.dialog.is_some()
+            || self.configurations.dialog.is_some()
             || self.solo.fader
             || self.routes.is_some()
             || self.setup_open
