@@ -308,10 +308,19 @@ pub fn presets(folder: &Path, uri: &str) -> Result<Vec<Preset>> {
                 continue;
             };
             let mut seen = BTreeSet::new();
+            let (number, symbol) = (format!("{SETS}value"), core("symbol"));
             let value = |port: &Term| {
-                let value = facts.text(port, &format!("{SETS}value"))?;
-                let value = value.parse::<f64>().ok().filter(|x| x.is_finite())?;
-                let id = *controls.get(&*facts.text(port, &core("symbol"))?)?;
+                // Of two nobody knows which one is meant.
+                let only = |what| {
+                    let mut all = facts.of(port, what);
+                    match (all.next(), all.next()) {
+                        (Some(Term::Text(own, _)), None) => Some(own),
+                        _ => None,
+                    }
+                };
+                let value = only(&number)?.parse::<f64>().ok();
+                let value = value.filter(|x| x.is_finite())?;
+                let id = *controls.get(&**only(&symbol)?)?;
                 seen.insert(id).then_some((id, value))
             };
             let port = core("port");
