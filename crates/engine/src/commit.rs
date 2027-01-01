@@ -172,8 +172,19 @@ impl Session {
             });
         }
         let last = *options.tracks.last().ok_or("select a track first")?;
+        let wide = |j: &&Job| self.tracks[j.track].routing.wide.is_some();
+        if let Some(job) = jobs.iter().filter(wide).find(|j| {
+            let inserts = &self.tracks[j.track].inserts;
+            j.inserts < inserts.len()
+        }) {
+            let name = &self.tracks[job.track].name;
+            return Err(format!("{name} is a surround bus, whose channels share their plug-ins. Commit it with all of them.").into());
+        }
         // Refuse before rendering what could not be put in place.
-        let silent = vec![(vec![], 0); jobs.len()];
+        let silent = jobs
+            .iter()
+            .map(|j| (vec![vec![]; self.pairs_of(j.track)], 0));
+        let silent = silent.collect();
         self.placed(options, &jobs, silent, last)?;
         let root = parent(project).canonicalize()?;
         let made = self.render(project, pool, &jobs, &root, "cm", (reserved, watch))?;
@@ -204,7 +215,7 @@ impl Session {
         &self,
         options: &Commit,
         jobs: &[Job],
-        clips: Vec<(Vec<Clip>, u64)>,
+        clips: Vec<(Vec<Vec<Clip>>, u64)>,
         last: usize,
     ) -> Result<(Self, BTreeSet<usize>)> {
         let mut doc = self.clone();
@@ -213,16 +224,29 @@ impl Session {
         let mut lanes = automation::Products::default();
         let shut = takes::shut(&self.tracks);
         let mut anchors = Vec::new();
-        for (job, (clips, lead)) in jobs.iter().zip(clips) {
+        let sides = jobs.iter().zip(clips).flat_map(|(job, (sides, lead))| {
+            let sides = sides.into_iter().enumerate();
+            sides.map(move |(k, clips)| (job, k, clips, lead))
+        });
+        for (job, k, clips, lead) in sides {
             let i = job.track;
             let source = &self.tracks[i];
+            // A surround bus becomes a track for each pair of its channels.
+            let pair = source.routing.wide.map(|w| (w, k as u8));
+            let title = match pair {
+                Some((wide, _)) => format!("{} {}", source.name, wide.pair_name(k)),
+                None => source.name.clone(),
+            };
             let mut tries = (1..).map(|n| match n {
-                1 => format!("{}.cm", source.name),
-                n => format!("{}.cm{n}", source.name),
+                1 => format!("{title}.cm"),
+                n => format!("{title}.cm{n}"),
             });
             let name = tries.find(|n| !names.contains(n)).ok_or("no name left")?;
             names.insert(name.clone());
             let mut new = source.committed(name, options, job.inserts, clips);
+            if pair.is_some() {
+                (new.routing.wide, new.routing.pair) = (None, pair);
+            }
             if shut[i] {
                 // A lane that is not chosen is silent, and stays so without the
                 // others. A mute alone would let its sends sound.
@@ -309,6 +333,10 @@ impl Session {
         let mut jobs = Vec::new();
         for (n, &i) in options.tracks.iter().enumerate() {
             let track = self.source(i)?;
+            if track.routing.wide.is_some() {
+                let why = "is a surround bus. Write it with Bounce Mix";
+                return Err(format!("{} {why}", track.name).into());
+            }
             let name = match options.tracks.len() {
                 1 => base.to_owned(),
                 _ => format!("{base}_{}_{}", render::safe(&track.name), n + 1),
