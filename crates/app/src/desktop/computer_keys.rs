@@ -71,13 +71,31 @@ impl Keyboard {
         let mut out = Vec::new();
         let available = free && ctx.input(|i| i.focused && !i.viewport().close_requested());
         let typing = ctx.wants_keyboard_input() || super::keypad::is_typed_in(ctx);
-        if available && !typing && ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::K)) {
-            self.open = !self.open;
+        if available && !typing {
+            ctx.input_mut(|i| {
+                i.events.retain(|event| {
+                    if let Event::Key {
+                        key: Key::K,
+                        pressed: true,
+                        modifiers,
+                        repeat,
+                        ..
+                    } = event
+                        && super::start::exact(*modifiers, Modifiers::SHIFT)
+                    {
+                        if !repeat {
+                            self.open = !self.open;
+                        }
+                        return false;
+                    }
+                    true
+                })
+            });
         }
         if !self.open || !available || typing {
             self.silence(&mut out);
         }
-        if !self.open {
+        if !self.open || !free {
             return out;
         }
         if available && !typing {
