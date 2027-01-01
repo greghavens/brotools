@@ -3114,7 +3114,7 @@ impl Studio {
                     self.rolls.amounts = *was;
                     self.drag = None;
                 }
-                Some(tools::Drag::Edit(_)) => self.drag = None,
+                Some(tools::Drag::Edit(_) | tools::Drag::SongStart) => self.drag = None,
                 Some(tools::Drag::Time(_, was)) => {
                     if let Some(split) = &mut self.split {
                         split.range = was.clone();
@@ -3280,6 +3280,53 @@ impl Studio {
             if response.double_clicked() && pointer_at.is_some_and(|at| row.contains(at)) {
                 open_tempo = true;
             }
+            let origin = doc.song.as_ref().map_or(0, |s| s.start);
+            let pole = x(origin);
+            let flag = Rect::from_min_size(pos2(pole, row.top() + 1.), vec2(11., 10.));
+            let ink = C::from_rgb(245, 193, 85);
+            let paint = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
+            if pole >= left && pole <= row.right() {
+                paint.vline(pole, row.y_range(), Stroke::new(1., ink));
+                paint.add(egui::Shape::convex_polygon(
+                    vec![flag.left_top(), flag.right_center(), flag.left_bottom()],
+                    ink,
+                    Stroke::NONE,
+                ));
+                let hit = |at: egui::Pos2| at.x >= left && flag.expand(2.).contains(at);
+                if response.hover_pos().is_some_and(hit) {
+                    response
+                        .clone()
+                        .on_hover_text("Song Start · Start+Shift-drag to move by whole bars");
+                }
+                if response.drag_started_by(egui::PointerButton::Primary)
+                    && start::exact(
+                        start::pressed_with(ui.ctx()),
+                        start::START | egui::Modifiers::SHIFT,
+                    )
+                    && ui.input(|i| i.pointer.press_origin().is_some_and(hit))
+                    && !tools::escaped(ui.ctx())
+                {
+                    self.drag = Some(tools::Drag::SongStart);
+                }
+            }
+            if matches!(self.drag, Some(tools::Drag::SongStart)) {
+                let up = ui.input(zooming::released);
+                if let Some(pos) = up.map(|r| r.0).or(pointer_at) {
+                    let to = frame(pos.x.clamp(left, row.right()));
+                    paint.vline(x(to), row.y_range(), Stroke::new(2., C::WHITE));
+                    if up.is_some() && response.drag_stopped() && !under_way && to != origin {
+                        action = Some(
+                            edits::Command::SongStart(to, brotools_engine::Along::Nothing, None)
+                                .into(),
+                        );
+                    }
+                }
+                if up.is_some() || !ui.input(|i| i.pointer.primary_down()) {
+                    self.drag = None;
+                }
+            }
+        } else if matches!(self.drag, Some(tools::Drag::SongStart)) {
+            self.drag = None;
         }
         if self.show.meter {
             let marks = bars
@@ -3582,9 +3629,10 @@ impl Studio {
         }
         // Dragging along the ruler selects that time on every track.
         let last = doc.tracks.len().saturating_sub(1);
-        if let Some(pos) = response
-            .interact_pointer_pos()
-            .filter(|_| last < doc.tracks.len())
+        if !matches!(self.drag, Some(tools::Drag::SongStart))
+            && let Some(pos) = response
+                .interact_pointer_pos()
+                .filter(|_| last < doc.tracks.len())
         {
             // An arrow comes before the flag beside it.
             let arrow = |from: egui::Pos2| {
