@@ -245,7 +245,10 @@ impl Studio {
         }
     }
     pub(super) fn ask_copy_send(&mut self) {
-        self.open_edit(Dialog::CopySend(sends::CopyMix {
+        if self.doc.is_none() {
+            return;
+        }
+        self.editing.dialog = Some(Dialog::CopySend(sends::CopyMix {
             number: 1,
             level: true,
             mute: false,
