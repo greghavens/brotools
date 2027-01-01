@@ -181,7 +181,7 @@ impl Arm {
         };
         let tracks = match reach {
             Reach::Every => doc.rows().collect(),
-            Reach::Isolated => doc.sides(i),
+            Reach::Isolated => &doc.linked([i]) | &[i].into(),
             Reach::Picked => &doc.linked(picked.iter().copied()) | picked,
             // Mix groups can share these buttons.
             Reach::One => match how {
