@@ -1667,14 +1667,21 @@ fn a_line_is_found_quickly_among_many() {
     let doc = Document::decode(&song.raw).unwrap();
     let all = (0..MANY).map(|n| doc.sounds(n).unwrap());
     let all = all.collect::<Vec<_>>();
-    // Going through them from either end takes 450 million steps, and more than a second.
-    // A busy computer can hold up one try, and not all three.
+    // Going through them from either end takes 450 million steps, and about fifty times as
+    // long here. That is measured beside it with every hundredth, as computers differ. A busy
+    // one can hold up one try, and not all three.
     let mut took = vec![];
     while took
         .last()
-        .is_none_or(|t: &std::time::Duration| t.as_secs() > 0)
+        .is_none_or(|[own, all]: &[std::time::Duration; 2]| *own * 5 > *all * 100)
     {
         assert!(took.len() < 3, "{took:?}");
+        let clock = std::time::Instant::now();
+        for own in all.iter().step_by(100) {
+            let own = (own.0, own.1[..].into());
+            assert!(all.contains(&own));
+        }
+        let each = clock.elapsed();
         let clock = std::time::Instant::now();
         let mut entries = Entries::of(&doc);
         for (gain, line) in &all {
@@ -1685,7 +1692,7 @@ fn a_line_is_found_quickly_among_many() {
             // Some next to each other are the same once they are read.
             assert!(all[found as usize] == own);
         }
-        took.push(clock.elapsed());
+        took.push([clock.elapsed(), each]);
     }
     println!("{took:?}");
 }

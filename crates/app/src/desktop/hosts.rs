@@ -6,7 +6,7 @@ use brotools_engine::{
     plugins::{Foreign, Insert, Use},
 };
 use brotools_hosting::{
-    Helper, Pinned, Plugs,
+    Helper, Pinned, Plugs, State,
     clap::{CLAP, format},
     scan::{self, List, Outcome, Scan, Which},
     wire::Knob,
@@ -379,6 +379,35 @@ pub(super) fn explain(plugs: &Plugs, doc: &mut Session, track: usize, slot: usiz
                 kept.values.found(id, value);
             }
         }
+    }
+}
+/// What the bar of its window says of a plug-in of somebody else, on a track that is
+/// `active` or not.
+pub(super) fn word(plugs: Option<&Plugs>, own: &Foreign, active: bool) -> &'static str {
+    let Some(plugs) = plugs else { return "Missing" };
+    let asked = plugs.is_asked_for(own.instance);
+    if !asked && !active {
+        return "Offline";
+    }
+    let hosting = plugs.hosting(own.instance);
+    if plugs.is_open(own.instance)
+        && let Some(hosting) = &hosting
+    {
+        let all = hosting.statuses();
+        let any = |is: fn(State) -> bool| all.iter().any(|s| is(s.state()));
+        return match any(|s| s == State::Off) {
+            true => "Failed",
+            // It is started or opened again.
+            false if any(|s| s != State::Running) => "Opening",
+            false => "Native",
+        };
+    }
+    let there = |f: (&scan::Found, &Path)| f.0.id == own.id && format(f.1) == own.format;
+    // The one from before can play on until the next one is there.
+    match hosting.is_some() || plugs.is_opening(own.instance) {
+        true => "Opening",
+        false if plugs.list().found().any(there) => "Failed",
+        false => "Missing",
     }
 }
 /// An insert for one that was found.
