@@ -178,9 +178,29 @@ fn copies_go_where_they_are_told_and_away_with_a_cancelled_import() -> Result<()
     let folder = b.at("Own/Audio Files");
     std::fs::create_dir(&folder)?;
     let count = || std::fs::read_dir(&folder).unwrap().count();
+    let doc = b.studio.doc.as_mut().unwrap();
+    doc.container = brotools_engine::Container::Aiff;
+    doc.bit_depth = brotools_engine::Depth::Int24;
     let before = b.doc().clone();
     b.choose(path)?;
-    b.window().copy = true;
+    b.window().audio = AudioMedia::Force;
+    picker::FOLDER.set(Some(Some(folder.clone())));
+    b.press(Key::Enter);
+    let ready = b.window().ready.as_ref().ok_or("missing format notice")?;
+    assert!(
+        ready
+            .notes
+            .iter()
+            .any(|n| n.contains("AIFF, 24-bit") && n.contains("metadata"))
+    );
+    assert_eq!(count(), 2);
+    let made = folder.join("Bass.aif");
+    assert!(brotools_engine::holds_aiff(&made)?);
+    assert_eq!(inspect_wav(&made)?.0.bits_per_sample, 24);
+    assert_eq!(b.doc(), &before);
+    b.press(Key::Escape);
+    assert_eq!(count(), 0);
+    b.window().audio = AudioMedia::Copy;
     // No folder, no import.
     picker::FOLDER.set(Some(None));
     b.press(Key::Enter);

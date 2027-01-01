@@ -301,6 +301,79 @@ fn copies_stay_beside_files_of_the_same_name_and_are_made_once() -> Result<()> {
     for live in [false, true] {
         converted_stretch(live)?;
     }
+    converted_format()
+}
+
+fn converted_format() -> Result<()> {
+    use brotools_engine::{
+        Container, Depth, Reserved, WavTake, holds_aiff, inspect_wav, stamp, time_reference,
+    };
+    let pair = two(vec![], vec![])?;
+    let (from, to) = (pair.path(false), pair.path(true));
+    let file = from.with_file_name("Beat.wav");
+    let record = |path: &Path, peak: f32| -> Result<()> {
+        let f = std::fs::File::create_new(path)?;
+        let mut w = WavTake::new(&f, 1, RATE)?;
+        for _ in 0..4000 {
+            w.write_sample(peak)?;
+        }
+        w.finalize()?;
+        stamp(&f, 2400)
+    };
+    record(&file, 0.5)?;
+    let bytes = std::fs::read(&file)?;
+    let source = Session::stems(&from, std::slice::from_ref(&file))?;
+    let what = every(&source);
+    let wanted = source.session_media(&what);
+    let folder = to.with_file_name("Converted");
+    std::fs::create_dir(&folder)?;
+    let fetch = |src: &Session, files: &BTreeSet<PathBuf>, format| {
+        src.fetch_in_format(
+            (&from, &to),
+            files,
+            Some(&folder),
+            (&Reserved::default(), &Watch::default()),
+            Some((Some(RATE), Default::default())),
+            Some(format),
+        )
+    };
+    for container in Container::ALL {
+        for depth in Depth::ALL {
+            let batch = fetch(&source, &wanted, (container, depth))?;
+            assert_eq!(batch.files.len(), 1);
+            let path = &batch.files[0];
+            let (spec, frames) = inspect_wav(path)?;
+            assert_eq!((spec.sample_rate, frames), (RATE, 4000));
+            assert_eq!(u32::from(spec.bits_per_sample), depth.bytes() * 8);
+            assert_eq!(holds_aiff(path)?, container == Container::Aiff);
+            assert_eq!(time_reference(path)?, Some(2400));
+            if (container, depth) == (Container::Wav, Depth::Float) {
+                assert_eq!(std::fs::read(path)?, bytes);
+            }
+        }
+    }
+    let (scaled, _) = source.at_rate(44_100, &what)?;
+    let batch = fetch(&scaled, &wanted, (Container::Aiff, Depth::Int16))?;
+    let (spec, frames) = inspect_wav(&batch.files[0])?;
+    assert_eq!(
+        (spec.sample_rate, spec.bits_per_sample, frames),
+        (44_100, 16, 3675)
+    );
+    assert_eq!(time_reference(&batch.files[0])?, Some(2205));
+    let loud = from.with_file_name("Peak.wav");
+    record(&loud, 1.25)?;
+    let two = Session::stems(&from, &[file.clone(), loud])?;
+    let count = || std::fs::read_dir(&folder).unwrap().count();
+    let before = count();
+    let err = fetch(
+        &two,
+        &two.session_media(&every(&two)),
+        (Container::Wav, Depth::Int24),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("exceeds full scale"), "{err}");
+    assert_eq!(count(), before);
+    assert_eq!(std::fs::read(file)?, bytes);
     Ok(())
 }
 

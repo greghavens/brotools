@@ -30,12 +30,29 @@ impl Session {
     /// may all have to be at one certain rate.
     pub fn fetch_converted(
         &self,
+        places: (&Path, &Path),
+        wanted: &BTreeSet<PathBuf>,
+        folder: Option<&Path>,
+        rest: (&Reserved, &Watch),
+        convert: Option<(Option<u32>, Quality)>,
+    ) -> Result<Fetched> {
+        self.fetch_in_format(places, wanted, folder, rest, convert, None)
+    }
+    /// With an explicit target, matching media are copied byte for byte.
+    /// Other recordings are rewritten, preserving their time references but
+    /// leaving format-specific metadata behind on a container change.
+    pub fn fetch_in_format(
+        &self,
         (from, to): (&Path, &Path),
         wanted: &BTreeSet<PathBuf>,
         folder: Option<&Path>,
         (reserved, watch): (&Reserved, &Watch),
         convert: Option<(Option<u32>, Quality)>,
+        target: Option<(Container, Depth)>,
     ) -> Result<Fetched> {
+        if target.is_some() && !wanted.is_empty() && folder.is_none() {
+            return Err("choose a folder for the converted recordings".into());
+        }
         let root = editor::whole(parent(to));
         let known = assets::listed(self)?;
         let mut out = Fetched {
@@ -64,7 +81,10 @@ impl Session {
                 let rate = form
                     .filter(|_| quality.is_some())
                     .unwrap_or(self.sample_rate);
-                let checked = check(&full, identity.as_deref(), rate, watch);
+                let expected = target
+                    .and_then(|_| convert.and_then(|c| c.0))
+                    .unwrap_or(rate);
+                let checked = check(&full, identity.as_deref(), expected, watch);
                 watch.go_on()?;
                 let (path, identity) = match checked {
                     Err(e) => {
@@ -77,10 +97,14 @@ impl Session {
                             None => (full, hash),
                             Some(folder) => match copied.get(&hash) {
                                 Some(made) => made.clone(),
-                                None if quality.is_some() => {
+                                None if quality.is_some()
+                                    || requires_conversion(&full, target)? =>
+                                {
                                     let how = (self.sample_rate, quality.unwrap_or_default());
                                     let span = (watch, [part(n), part(n + 1)]);
-                                    let made = convert_file(&full, how, folder, reserved, span)?;
+                                    let made = resample::convert_as(
+                                        &full, how, folder, reserved, span, target,
+                                    )?;
                                     let new = (made.file.to_path_buf(), made.sha256);
                                     out.files.push(made.file);
                                     copied.insert(hash, new.clone());
@@ -123,6 +147,18 @@ impl Session {
         Ok(out)
     }
 }
+/// Match the actual encoding, including integer versus floating-point samples.
+fn requires_conversion(file: &Path, target: Option<(Container, Depth)>) -> Result<bool> {
+    let Some((container, depth)) = target else {
+        return Ok(false);
+    };
+    let spec = wav::open(file)?.spec();
+    Ok(Packing::of(file)?.is_some()
+        || wav::holds_aiff(file)? != (container == Container::Aiff)
+        || u32::from(spec.bits_per_sample) != depth.bytes() * 8
+        || (spec.sample_format == hound::SampleFormat::Float) != (depth == Depth::Float))
+}
+
 /// The identity of a recording that can be played in a session of this rate.
 fn check(path: &Path, identity: Option<&str>, rate: u32, watch: &Watch) -> Result<String> {
     if !path.try_exists()? {
