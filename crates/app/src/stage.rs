@@ -350,6 +350,7 @@ pub struct Stage {
     /// A bounce that is heard. It begins once nothing else plays.
     passes: Slot<Box<Printing>>,
     pass: Option<Box<Printing>>,
+    alone: bool,
     curves: Slot<Turning>,
     /// Taken in, but their players are not there yet, or some strips still have
     /// older ones to finish. Each player has at most one.
@@ -397,11 +398,14 @@ impl Stage {
             self.passes.give_back(old);
         }
         let plays = self.now.is_some() || self.leaving.is_some() || self.coming.is_some();
-        if !plays && self.pass.is_none() {
+        if self.pass.is_none() {
             self.pass = self.passes.next();
         }
+        self.alone = self.pass.is_some() && !plays;
         let room = self.leaving.as_ref().is_none_or(|p| p.faded());
-        if room && self.coming.is_none() {
+        if self.pass.is_some() {
+            // It has the output to itself, and nothing new comes until it is over.
+        } else if room && self.coming.is_none() {
             self.coming = self.programs.next();
             self.held[0] = 0;
         } else if self.held[0] > 0
@@ -570,10 +574,10 @@ impl Stage {
     }
     /// A block that took longer than it lasts was not there in time, whatever the system
     /// says of it.
-    fn look_late(&self, spent: Duration, samples: u64, second: u64) {
+    fn look_late(&mut self, spent: Duration, samples: u64, second: u64) {
         let late = spent.as_micros() * u128::from(second) > u128::from(samples) * 1_000_000;
-        if let Some(p) = self.pass.as_ref().filter(|_| late) {
-            p.skip(1);
+        if let Some(p) = self.pass.as_mut().filter(|_| late && self.alone) {
+            p.be_late();
         }
     }
     pub fn render<T: SizedSample + FromSample<f32>>(
@@ -588,7 +592,8 @@ impl Stage {
             if let Some(p) = now_playing {
                 p.trouble(kind, count);
             }
-            if let Some(p) = &self.pass
+            if let Some(p) = &mut self.pass
+                && self.alone
                 && kind == cpal::ErrorKind::Xrun
             {
                 p.skip(count);
@@ -596,6 +601,9 @@ impl Stage {
         });
         self.block = (out.len() / self.channels) as u64;
         self.turn();
+        if let Some(p) = &mut self.pass {
+            p.begin();
+        }
         if let Some(new) = self.inputs.next()
             && let Some(old) = self.heard.replace(new)
         {
@@ -699,7 +707,8 @@ impl Stage {
                     *x += old;
                 }
             }
-            if let Some(p) = &mut self.pass {
+            let mut pass = self.pass.as_mut().filter(|_| self.alone);
+            if let Some(p) = &mut pass {
                 p.fill(count);
                 for (x, own) in frames.iter_mut().flatten().zip(p.master().iter().flatten()) {
                     *x += own;
@@ -714,18 +723,14 @@ impl Stage {
             }
             let players = [&self.now, &self.leaving].into_iter().flatten();
             let voices = [&self.voice, &self.before].into_iter().flatten();
-            if let Some(p) = &mut self.pass {
-                // With the inputs that are heard beside it, as the device gets them.
-                for (output, _, own) in voices.clone().flat_map(|v| v.strips.placed()) {
-                    p.add(output, own);
-                }
-                p.keep(frames);
-            }
             let fresh = audio_io::place(chunk, self.channels, self.first, frames);
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
             let plain = players.clone().all(|p| p.placed().next().is_none());
-            let plain = plain && self.pass.iter().all(|p| p.placed().next().is_none());
+            let plain = plain && pass.iter().all(|p| p.placed().next().is_none());
             if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
+                if let Some(p) = pass {
+                    p.keep(frames);
+                }
                 continue;
             }
             let wide = &mut self.wide[..chunk.len()];
@@ -740,12 +745,12 @@ impl Stage {
                 let wide = &mut wide[from * self.channels..];
                 audio_io::add(wide, self.channels, pick(to), own.iter().copied());
             }
-            for (to, own) in self.pass.iter().flat_map(|p| p.placed()) {
+            for (to, own) in pass.iter().flat_map(|p| p.placed()) {
                 audio_io::add(wide, self.channels, pick(to), own.iter().copied());
             }
             // The players hold the rest, as with the buses, but only of outputs that
             // they have. In a take nothing else may lead to one.
-            for (output, to, own) in voices.flat_map(|v| v.strips.placed()) {
+            for (output, to, own) in voices.clone().flat_map(|v| v.strips.placed()) {
                 let has = [&self.now, &self.leaving].map(|p| p.as_ref().map(|p| p.reaches(output)));
                 let [now, before] = has.map(|has| f32::from(has.unwrap_or(false)));
                 let own = own.iter().zip(taken.clone());
@@ -756,6 +761,13 @@ impl Stage {
                 audio_io::add(wide, self.channels, pick(to), own);
             }
             audio_io::send(chunk, wide);
+            if let Some(p) = pass {
+                // The files have the inputs that are heard beside it as well, once each.
+                for (output, _, own) in voices.flat_map(|v| v.strips.placed()) {
+                    p.add(output, own);
+                }
+                p.keep(frames);
+            }
         }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
@@ -836,6 +848,7 @@ impl Out {
             coming: None,
             passes: pass,
             pass: None,
+            alone: false,
             curves: turning,
             turning: Default::default(),
             inputs: heard,

@@ -2,8 +2,8 @@
 //! menus ask for, the dialogs, and the render that runs beside the window.
 use super::*;
 use brotools_engine::{
-    Bounce, Cancelled, Clip, Commit, CommitSource, Committed, Depth, Format, Kind, MOST_SOURCES,
-    MixSource, Mixdown, NewFile, Pace, Printing, Reserved, Track, Watch, discard,
+    Bounce, Cancelled, Clip, Commit, CommitSource, Committed, Depth, Device, Format, Kind,
+    MOST_SOURCES, MixSource, Mixdown, NewFile, Pace, Printing, Reserved, Track, Watch, discard,
 };
 use egui::{Key as Button, Modifiers};
 use skin::*;
@@ -838,13 +838,31 @@ impl Studio {
                 let import = self.freezer.import;
                 let (to, from) = std::sync::mpsc::channel();
                 let heard = !self.freezer.offline;
-                if heard && self.playback.is_some() {
-                    self.end_playback("Stopped");
+                let mut channels = 0;
+                if heard {
+                    // It has the output to itself.
+                    self.quiet_auditions();
+                    if self.playback.is_some() {
+                        self.end_playback("Stopped");
+                    }
+                    channels = match self.open_out(rate) {
+                        Ok(out) => u16::try_from(out.channels).unwrap_or(u16::MAX),
+                        Err(e) => {
+                            self.status = format!("Error · {e}");
+                            return;
+                        }
+                    };
                 }
                 let done = self.render("Bounce Mix", move |doc, path, pool, reserved, watch| {
-                    let play = |pass| Ok(to.send(pass)?);
+                    let device = Device {
+                        play: &|pass| Ok(to.send(pass)?),
+                        channels,
+                        most: overdub::CHUNK,
+                    };
                     let files = match heard {
-                        true => doc.bounce_heard(path, pool, &options, reserved, (watch, &play))?,
+                        true => {
+                            doc.bounce_heard(path, pool, &options, reserved, (watch, device))?
+                        }
                         false => doc.bounce_mix(path, pool, &options, reserved, watch)?,
                     };
                     let clips = listed(doc, path, &files, &options.range, import, watch)?;
@@ -892,8 +910,10 @@ impl Studio {
             return;
         };
         let lost = self.ears.has_lost_output();
-        let mut trouble = (heard.pace.is_some() && lost)
-            .then(|| "the output has stopped, so there is no file".to_owned());
+        // Once all of it is there only the user can cancel it.
+        let plays = heard.pace.as_ref().is_some_and(|p| !p.is_whole());
+        let mut trouble =
+            (plays && lost).then(|| "the output has stopped, so there is no file".to_owned());
         if let Ok(pass) = heard.from.try_recv() {
             heard.pace = Some(pass.pace());
             let out = self.open_out(pass.rate());
