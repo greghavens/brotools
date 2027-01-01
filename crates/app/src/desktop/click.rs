@@ -138,6 +138,7 @@ fn counting(doc: &Session, bars: &Bars, at: u64, frames: u64) -> Option<Session>
             sign(0x58, vec![beats, unit.max(1).ilog2() as u8, 24, 8]),
         ],
         spread: vec![],
+        was: vec![],
     }));
     // The beat behind the last bar is the first of the session.
     own.minimum_frames = Some(frames - 1);
