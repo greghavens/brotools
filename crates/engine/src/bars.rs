@@ -421,7 +421,7 @@ impl Session {
                 *frame = frame.checked_add(length).ok_or(FAR)?;
                 Ok(())
             };
-            for spot in &mut self.locations {
+            for spot in self.locations.iter_mut().filter(|l| !l.general.timeless) {
                 if spot.start >= at {
                     late(&mut spot.start)?;
                 }
@@ -455,9 +455,11 @@ impl Session {
                 false => frame - (range.end - range.start),
             };
             // One goes if all of it was cut.
-            self.locations
-                .retain(|l| !range.contains(&l.start) || l.end.is_some_and(|end| end > range.end));
-            for spot in &mut self.locations {
+            self.locations.retain(|l| {
+                let inside = range.contains(&l.start) && !l.general.timeless;
+                !inside || l.end.is_some_and(|end| end > range.end)
+            });
+            for spot in self.locations.iter_mut().filter(|l| !l.general.timeless) {
                 spot.start = place(spot.start);
                 spot.end = spot.end.map(place);
             }
