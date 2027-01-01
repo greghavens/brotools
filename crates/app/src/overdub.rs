@@ -712,6 +712,7 @@ pub fn monitor(frames: usize, channels: usize) -> (MonitorIn, MonitorOut) {
         block,
         cushion: 0,
         flowing: false,
+        gone: 0,
         channels,
         way: WAYS.fetch_add(1, Relaxed),
         held: vec![0.; CHUNK * channels],
@@ -727,13 +728,15 @@ pub struct MonitorIn {
 }
 impl MonitorIn {
     /// Takes `count` whole frames, as far as there is room.
-    pub fn push(&mut self, count: usize, samples: impl Iterator<Item = f32>) {
+    /// Returns how many that were.
+    pub fn push(&mut self, count: usize, samples: impl Iterator<Item = f32>) -> usize {
         self.block.fetch_max(count, Relaxed);
         // A stalled output loses monitoring, never the take.
         let room = count.min(self.queue.slots() / self.channels);
         if let Ok(chunk) = self.queue.write_chunk_uninit(room * self.channels) {
             chunk.fill_from_iter(samples);
         }
+        room
     }
 }
 pub struct MonitorOut {
@@ -743,6 +746,8 @@ pub struct MonitorOut {
     /// that runs both directions in step never needs any.
     cushion: usize,
     flowing: bool,
+    /// Whole frames that were taken out, heard or not.
+    pub gone: u64,
     pub channels: usize,
     /// Tells this way from every other one.
     pub way: u64,
@@ -765,6 +770,7 @@ impl MonitorOut {
             && let Ok(stale) = self.queue.read_chunk((ready - most) * self.channels)
         {
             stale.commit_all();
+            self.gone += (ready - most) as u64;
         }
     }
     /// The next whole frames, up to `CHUNK`, or none while too few
@@ -777,7 +783,12 @@ impl MonitorOut {
         held[..first.len()].copy_from_slice(first);
         held[first.len()..].copy_from_slice(second);
         chunk.commit_all();
+        self.gone += count as u64;
         Some(held)
+    }
+    /// Whether the block that has begun gets all of its frames.
+    pub fn flows(&self) -> bool {
+        self.flowing
     }
 }
 
