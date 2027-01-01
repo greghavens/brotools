@@ -55,6 +55,7 @@ mod lane_edit;
 mod lanes;
 mod live;
 mod locations;
+mod machine;
 mod media;
 mod menus;
 mod midi_edit;
@@ -1059,6 +1060,7 @@ impl Studio {
         self.hosts.install(plugs);
         match replaces {
             true => {
+                self.sync.leave_machine();
                 // What was chosen belongs to the session before, even if this one
                 // is from the same file.
                 self.choices = Default::default();
