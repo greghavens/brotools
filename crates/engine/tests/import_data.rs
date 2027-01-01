@@ -648,6 +648,53 @@ fn different_tracks_do_not_take_each_other() -> Result<()> {
 }
 
 #[test]
+fn importing_harmony_scales_ticks_without_replacing_notes() -> Result<()> {
+    use midi::Harmony;
+    let mut pair = two(
+        vec![keys("Here", 480, 0, 480)],
+        vec![keys("There", 960, 0, 960)],
+    )?;
+    pair.here
+        .set_harmony(0, true, Some(Harmony::Chord("Old".into())))?;
+    let key = Harmony::Key {
+        sharps: -2,
+        minor: true,
+    };
+    let chord = Harmony::Chord("F7".into());
+    pair.there.set_harmony(960, false, Some(key.clone()))?;
+    pair.there.set_harmony(960, true, Some(chord.clone()))?;
+    let old = pair.here.clone();
+    let mut what = every(&pair.there);
+    pair.import(&what, false)?;
+    assert_eq!(pair.here.harmony(true), old.harmony(true));
+    assert!(pair.here.harmony(false).is_empty());
+    pair.here = old.clone();
+    what.to.fill(Destination::None);
+    what.harmony = true;
+    pair.import(&what, false)?;
+    assert_eq!(pair.here.harmony(false), [(480, key)].into());
+    assert_eq!(pair.here.harmony(true), [(480, chord)].into());
+    assert_eq!(pair.here.tracks.len(), 1);
+    let notes = |d: &Session| {
+        d.tracks[0]
+            .midi
+            .as_ref()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.status != 255)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(notes(&old), notes(&pair.here));
+    pair.there
+        .set_harmony(959, true, Some(Harmony::Chord("G".into())))?;
+    pair.here = old.clone();
+    assert!(pair.import(&what, false).is_err());
+    assert_eq!(pair.here, old);
+    Ok(())
+}
+#[test]
 fn bars_go_along_only_if_asked_for() -> Result<()> {
     // One second a beat there, half a second here.
     let there = vec![
