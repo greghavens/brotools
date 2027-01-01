@@ -530,7 +530,10 @@ fn what_is_left_without_them_is_named() -> Result<()> {
     b.doc
         .new_playlists(&set([at(&b.doc, "Two · R")]), None, true)?;
     let (plain, names) = b.doc.without_playlists()?;
-    let named = names.iter().map(|n| [&*n[0], &*n[1]]).collect::<Vec<_>>();
+    let named = names
+        .iter()
+        .map(|(_, n)| [&*n[0], &*n[1]])
+        .collect::<Vec<_>>();
     assert_eq!(named, [["Kick.01", "Kick"], ["Two.01", "Two"]]);
     assert_eq!(plain.tracks.len(), before.tracks.len());
     for (now, was) in plain.tracks.iter().zip(&before.tracks) {
@@ -779,7 +782,7 @@ fn no_two_playlists_get_one_name() -> Result<()> {
     b.doc.new_playlists(&set([0]), None, false)?;
     assert_eq!(lists(&b.doc, 0), ["Room · L", "Room", "Room.02"]);
     let named = b.doc.without_playlists()?.1;
-    assert_eq!(named[0], ["Room.02", "Room · L"]);
+    assert_eq!(named[0].1, ["Room.02", "Room · L"]);
     // An old session can have one name twice. The list still tells them apart.
     let lanes = b.doc.playlists(0);
     b.doc.tracks[lanes[1].lane].name = "Room · L".into();
@@ -1083,7 +1086,7 @@ fn labels_never_meet_a_real_name() -> Result<()> {
     let labels = lists(&b.doc, 0);
     assert_eq!(labels, ["Room (2)", "Room (3)", "Room (1)", "Kick.03"]);
     let named = b.doc.without_playlists()?.1;
-    let named = named.into_iter().map(|n| n[1].clone());
+    let named = named.into_iter().map(|n| n.1[1].clone());
     assert_eq!(named.collect::<Vec<_>>(), labels[..3]);
     Ok(())
 }

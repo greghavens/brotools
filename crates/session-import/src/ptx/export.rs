@@ -3,11 +3,12 @@
 //! nothing else of note, whose tracks go again.
 use super::{
     newcomers,
+    notice::{Notice, Owner, What},
     original::{Original, publish},
-    recordings, tree,
+    recordings, simple, tree,
 };
 use brotools_engine::{
-    Clip, Kind, MediaPool, Pan, Result, Session, file_sha256, inspect_wav, publish_folder,
+    Clip, Kind, MediaPool, Result, Session, file_sha256, inspect_wav, publish_folder,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -47,8 +48,54 @@ pub(super) fn blanks(depths: usize) -> Vec<(String, u16, u16)> {
 pub struct Export {
     stage: tempfile::TempDir,
     to: PathBuf,
-    /// What it does not have, one per line.
-    pub missing: Vec<String>,
+    /// What it does not have: the name of each track, and what of it. What concerns
+    /// the whole session stands first, under "Session".
+    pub missing: Vec<(String, Vec<String>)>,
+}
+/// What is lost, in words for somebody who never saw the file format.
+fn plainly(what: &What) -> String {
+    match what {
+        What::Whole(what) => format!("the whole track, {what}"),
+        What::Refused(why) => format!("the whole track, because {why}"),
+        What::Detail(what) => match what.as_str() {
+            "active or inactive" => "whether it is active".into(),
+            "shown or hidden" => "whether it is shown".into(),
+            "Automation Safe" => what.clone(),
+            "performance to restore" => "how its notes were played before they were changed".into(),
+            _ => format!("its {what}"),
+        },
+    }
+}
+/// Puts what belongs to one track together, in the order of the tracks. The places of
+/// the owners are those in `names`.
+fn by_track(notices: Vec<Notice>, names: Vec<String>) -> Vec<(String, Vec<String>)> {
+    let mut session = Vec::new();
+    let mut tracks = vec![Vec::<What>::new(); names.len()];
+    for notice in notices {
+        match (&notice.owner, &notice.what) {
+            (Some(Owner { at: Some(at), .. }), _) => tracks[*at].push(notice.what),
+            // It has no place in the file, and the reason for that names its owner.
+            (Some(_), What::Whole(_)) => {}
+            _ => session.push(notice.to_string()),
+        }
+    }
+    let tracks = tracks.into_iter().map(|own| {
+        // Nothing else counts on a track that is not there at all.
+        let whole = own.iter().find(|w| !matches!(w, What::Detail(_)));
+        if let Some(whole) = whole {
+            return vec![plainly(whole)];
+        }
+        let mut lines = Vec::new();
+        for line in own.iter().map(plainly) {
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        lines
+    });
+    let all = [("Session".to_owned(), session)].into_iter();
+    let all = all.chain(names.into_iter().zip(tracks));
+    all.filter(|(_, what)| !what.is_empty()).collect()
 }
 impl Export {
     /// Gives it its name. What is there stays. Returns the session file.
@@ -101,28 +148,25 @@ fn silence(channels: u16, bits: u16, rate: u32) -> Vec<u8> {
 /// Takes the clips out whose recordings cannot come along, and names each of those.
 fn part_with(
     session: &mut Session,
-    missing: &mut Vec<String>,
+    (rows, missing): (&[usize], &mut Vec<Notice>),
     mut why: impl FnMut(&Path, Option<&str>) -> Result<Option<String>>,
 ) -> Result<()> {
     let mut known = BTreeMap::<PathBuf, Option<String>>::new();
-    let mut named = BTreeSet::new();
-    for track in &mut session.tracks {
+    for (track, &row) in session.tracks.iter_mut().zip(rows) {
+        let mut named = BTreeSet::new();
         for (media, sha256) in track.clips.iter().flat_map(Clip::files) {
             if !known.contains_key(media) {
                 known.insert(media.to_owned(), why(media, sha256)?);
             }
             if let Some(Some(why)) = known.get(media) {
-                named.insert(format!(
-                    "{}: its clips of {}, {why}",
-                    track.name,
-                    media.display()
-                ));
+                named.insert(format!("clips of {}, {why}", media.display()));
             }
         }
         let fine = |c: &Clip| c.files().all(|(m, _)| matches!(known.get(m), Some(None)));
         track.clips.retain(fine);
+        let named = named.into_iter();
+        missing.extend(named.map(|what| Notice::detail(row, &track.name, what)));
     }
-    missing.extend(named);
     Ok(())
 }
 /// Collects every recording of the session next to the new file, under names of their
@@ -201,7 +245,11 @@ pub fn export(
     (project, pool): (&Path, &MediaPool),
     to: &Path,
 ) -> Result<Export> {
-    let session = &session.without_note_clips();
+    let mut session = session.without_note_clips();
+    // Each track is known by this, whatever is joined or left out on the way.
+    for (n, track) in (0..).zip(&mut session.tracks) {
+        track.origin = Some(n);
+    }
     match to.symlink_metadata() {
         Ok(_) => return Err(taken(to)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -219,12 +267,23 @@ pub fn export(
     let (now, aside) = session.without_playlists()?;
     let mut now = now.into_owned();
     now.join_sides();
-    let mut missing = aside
+    let names = now
+        .tracks
         .iter()
-        .map(|[track, name]| format!("{track}: alternate playlist {name}"))
+        .map(|t| t.name.clone())
         .collect::<Vec<_>>();
+    let aside = aside.into_iter().map(|(i, [track, name])| {
+        let own = now.tracks.iter().position(|t| t.origin == Some(i as u64));
+        match own {
+            Some(at) => Notice::detail(at, &track, format!("playlist {name}")),
+            None => format!("{track}: playlist {name}").into(),
+        }
+    });
+    let mut missing = aside.collect::<Vec<_>>();
     let heard = now.chosen();
     let mut n = 0;
+    // The places that the remaining tracks had.
+    let mut rows = Vec::new();
     now.tracks.retain_mut(|t| {
         n += 1;
         let what = match t.kind() {
@@ -233,18 +292,19 @@ pub fn export(
                 t.mute |= t.take.is_some() && !heard[n - 1];
                 (t.take, t.origin) = (None, None);
                 (t.props.chosen, t.props.playlist) = (false, None);
+                rows.push(n - 1);
                 return true;
             }
-            Kind::Auxiliary => "aux input",
-            Kind::Instrument => "instrument track",
-            Kind::Folder | Kind::RoutingFolder => "folder",
-            Kind::Vca => "VCA master",
+            Kind::Auxiliary => "as it is an Aux Input",
+            Kind::Instrument => "as it is an Instrument track",
+            Kind::Folder | Kind::RoutingFolder => "as it is a folder",
+            Kind::Vca => "as it is a VCA Master",
         };
-        missing.push(format!("{}: {what}", t.name));
+        missing.push(Notice::of(n - 1, &t.name, What::Whole(what)));
         false
     });
     let own = project.parent().unwrap_or(Path::new(""));
-    part_with(&mut now, &mut missing, |media, sha256| {
+    part_with(&mut now, (&rows, &mut missing), |media, sha256| {
         let file = own.join(media);
         Ok(match file.try_exists()? {
             false => Some("which is missing".into()),
@@ -255,7 +315,7 @@ pub fn export(
         })
     })?;
     collect(&mut now, (project, pool), (stage.path(), &audio))?;
-    part_with(&mut now, &mut missing, |media, _| {
+    part_with(&mut now, (&rows, &mut missing), |media, _| {
         let why = recordings::refusal(media, &home, rate)?;
         Ok(why.map(|w| w.trim_start_matches("new recording, ").to_owned()))
     })?;
@@ -275,39 +335,48 @@ pub fn export(
         let silent = silence(channels, bits, rate);
         publish(&audio.join(name), |f| Ok(f.write_all(&silent)?), || Ok(()))?;
     }
-    for t in &mut now.tracks {
+    for (t, &row) in now.tracks.iter_mut().zip(&rows) {
+        let mut lost = Vec::new();
         if let Some(bus) = t.routing.output.take() {
-            missing.push(format!(
-                "{}: output to {bus}, so it plays into the main output",
-                t.name
-            ));
+            lost.push(format!("output to {bus}. It plays into the main output"));
         }
         if t.frozen.take().is_some() {
-            missing.push(format!(
-                "{}: frozen audio, so its clips are there instead",
-                t.name
-            ));
+            lost.push("frozen audio. Its clips are there instead".into());
         }
         if t.props.within.take().is_some() {
-            missing.push(format!("{}: its folder", t.name));
+            lost.push("place in a folder".into());
         }
-        if t.pan.is_none() {
-            place(t, &home, now.pan_depth.decibels(), &mut missing);
+        if simple::place(t, &home, now.pan_depth.decibels()) {
+            lost.push("balance".into());
         }
+        let lost = lost.into_iter();
+        missing.extend(lost.map(|what| Notice::detail(row, &t.name, what)));
     }
 
     let path = home.join(name).with_added_extension("ptx");
     let project = path.with_extension("brotools");
     let raw = skeleton(depths, rate)?;
     let out = Original::blank(&path, raw, &project).rewrite(&now)?;
-    missing.extend(out.missing);
+    missing.extend(out.notices.into_iter().map(|mut notice| {
+        if let Some(owner) = &mut notice.owner {
+            owner.at = owner.at.map(|at| rows[at]);
+        }
+        notice
+    }));
     // Those that the document was made with go, as far as others take their places.
     let own = |t: &&brotools_engine::Track| newcomers::is_new(t);
     let all = &out.reopened.tracks;
     match all.iter().filter(own).count() {
         n if n == all.len() => {}
-        0 => missing.push("No audio track goes along, so the new session has an empty one".into()),
-        _ => missing.push("The new session has an empty track beside yours".into()),
+        0 => {
+            let empty = "No audio track goes along, so the new session has an empty one";
+            missing.push(empty.to_owned().into());
+        }
+        _ => missing.push(
+            "The new session has an empty track beside yours"
+                .to_owned()
+                .into(),
+        ),
     }
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
@@ -326,27 +395,6 @@ pub fn export(
     Ok(Export {
         stage,
         to: to.to_owned(),
-        missing,
+        missing: by_track(missing, names),
     })
-}
-/// A track without a pan plays its recordings as they are. Here it gets one that sounds
-/// the same.
-fn place(t: &mut brotools_engine::Track, home: &Path, center: f32, missing: &mut Vec<String>) {
-    let wide = |c: &Clip| {
-        let two = || inspect_wav(&home.join(&c.media)).is_ok_and(|(s, _)| s.channels == 2);
-        c.right.is_some() || c.props.channel.is_none() && two()
-    };
-    let stereo = t.clips.iter().any(wide);
-    if std::mem::take(&mut t.balance) != 0. {
-        missing.push(format!("{}: balance", t.name));
-    }
-    t.pan = Some(Pan {
-        left: if stereo { -1. } else { 0. },
-        right: stereo.then_some(1.),
-        center,
-    });
-    if !stereo {
-        // The center of a pan is quieter than no pan.
-        t.gain *= 10f32.powf(-center / 20.);
-    }
 }

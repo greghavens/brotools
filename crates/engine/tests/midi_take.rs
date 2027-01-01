@@ -191,6 +191,7 @@ fn passes_of_a_loop_add_up_or_replace_each_other() {
     assert_eq!(
         done,
         Written {
+            any: true,
             notes: 3,
             left_out: 0
         }

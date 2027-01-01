@@ -62,6 +62,8 @@ impl Way {
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Told {
     pub written: Written,
+    /// How many tracks got something that was played.
+    pub tracks: usize,
     /// Tracks that got nothing, and why.
     pub lost: Vec<String>,
     /// Tracks where notes stay as they were played, and why.
@@ -167,6 +169,7 @@ impl KeyTake {
             });
             match done {
                 Ok((new, why)) => {
+                    told.tracks += usize::from(new.any);
                     told.unmoved.extend(why.map(|why| format!("{name}: {why}")));
                     *doc = next;
                     told.written.notes += new.notes;

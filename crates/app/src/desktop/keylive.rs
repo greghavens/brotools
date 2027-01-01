@@ -511,7 +511,7 @@ impl Studio {
                 "playback stood still for a moment, and the notes follow what was heard".into(),
             );
         }
-        let count = tracks.len() - new.lost.len();
+        let count = new.tracks;
         match new.written.left_out {
             0 => {}
             1 => told[0].push("1 note ended ahead of bar 1 and is left out".into()),
