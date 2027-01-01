@@ -298,6 +298,103 @@ fn copies_stay_beside_files_of_the_same_name_and_are_made_once() -> Result<()> {
         .fetch_media((&from, &to), &wanted, folder, (&kept, &watch));
     assert!(failed.is_err());
     assert_eq!(std::fs::read_dir(folder.unwrap())?.count(), 4);
+    for live in [false, true] {
+        converted_stretch(live)?;
+    }
+    Ok(())
+}
+
+fn converted_stretch(live: bool) -> Result<()> {
+    use brotools_engine::{Elastic, Reserved, Side, WarpEdit};
+    let mut pair = two(vec![], vec![track("Beat", vec![clip("A.wav", 0, 0, 4000)])])?;
+    let (from, to) = (pair.path(false), pair.path(true));
+    let src = &mut pair.there;
+    let tracks = [0].into();
+    src.set_elastic(&tracks, Some(Elastic::Varispeed))?;
+    src.stretch_live(&tracks, live)?;
+    let mut pool = MediaPool::default();
+    let watch = Watch::default();
+    for edit in [
+        WarpEdit::Move(1000, 1200),
+        WarpEdit::Relocate(1200, 1400),
+        WarpEdit::Event(800, true),
+    ] {
+        src.warp_clips(
+            &from,
+            &mut pool,
+            &[((0, 0), edit)],
+            &Reserved::default(),
+            &watch,
+        )?;
+    }
+    let what = every(src);
+    let initial = src.clone();
+    pair.here.sample_rate = 96_000;
+    let (scaled, gone) = src.at_rate(pair.here.sample_rate, &what)?;
+    assert!(gone.is_empty());
+    assert_eq!(src, &initial);
+    let wanted = scaled.session_media(&what);
+    assert!(wanted.contains(Path::new("A.wav")));
+    assert_eq!(wanted.len(), if live { 1 } else { 2 });
+    let made = scaled.fetch_converted(
+        (&from, &to),
+        &wanted,
+        to.parent(),
+        (&Reserved::default(), &watch),
+        Some((Some(RATE), Default::default())),
+    )?;
+    assert!(made.missing.is_empty());
+    pair.here.import_session(&made.session, &what)?;
+    let saved = to.with_file_name("Imported.brotools");
+    pair.here.save_new(&saved)?;
+    let mut reopened = Session::load(&saved)?;
+    reopened.compile(&saved, &mut MediaPool::default())?;
+    let t = &reopened.tracks[0];
+    assert_eq!(t.props.real_time, live);
+    let clip = &t.clips[0];
+    assert_eq!(clip.frames, 8000);
+    assert!(clip.props.events.contains(&1600));
+    let w = clip.props.warp.as_ref().unwrap();
+    assert!(w.marks.iter().any(|m| (m.source, m.at) == (2000, 2400)));
+    assert!(w.handles().iter().any(|m| m.at == 2800));
+    assert_eq!(w.live.as_ref().map(|l| l.frames), live.then_some(8000));
+    let original = saved.parent().unwrap().join(&w.media);
+    assert_ne!(w.media, Path::new("A.wav"));
+    assert_eq!(
+        brotools_engine::inspect_wav(&original)?.0.sample_rate,
+        96_000
+    );
+    reopened.warp_clips(
+        &saved,
+        &mut MediaPool::default(),
+        &[((0, 0), WarpEdit::Clear)],
+        &Reserved::default(),
+        &watch,
+    )?;
+    assert!(reopened.tracks[0].clips[0].props.warp.is_none());
+    if live {
+        let w = src.tracks[0].clips[0].props.warp.as_mut().unwrap();
+        w.cuts = ["A.wav", "B.wav"]
+            .map(|m| Side {
+                media: m.into(),
+                sha256: None,
+            })
+            .to_vec();
+        let overlay = SessionData {
+            main: MainPlaylist::Overlay,
+            to: vec![Destination::Track(0)],
+            missing: ["B.wav".into()].into(),
+            ..what.clone()
+        };
+        let mut here = session(vec![track("Base", vec![])]);
+        let before = here.clone();
+        assert!(here.import_session(src, &overlay).is_err());
+        assert_eq!(here, before);
+    }
+    let marks = &mut src.tracks[0].clips[0].props.warp.as_mut().unwrap().marks;
+    marks[1].source = marks[0].source + 1;
+    marks[1].at = marks[0].at + 1;
+    assert!(src.at_rate(11_025, &what).is_err());
     Ok(())
 }
 
