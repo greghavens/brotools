@@ -24,6 +24,7 @@ mod mcu;
 mod midi;
 mod model;
 mod motor;
+pub mod motu;
 mod osc;
 mod profile;
 mod surface;
