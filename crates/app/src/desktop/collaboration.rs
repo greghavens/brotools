@@ -225,6 +225,9 @@ impl Studio {
         if !shared.begun {
             shared.begun = true;
             shared.member = doc.member().cloned();
+            if let Err(e) = doc.renew_stakes() {
+                self.status = format!("Error · {e}");
+            }
             for t in &doc.tracks {
                 let stake = t.props.mark.id().zip(t.props.shared.clone());
                 shared.stakes.extend(stake);
@@ -327,7 +330,14 @@ impl Studio {
         let here = doc.shared_tracks();
         let rested = shared.looked.is_some_and(|l| l.1.elapsed() >= REST);
         if shared.posts && rested {
-            let mine = changed.iter().filter_map(|track| {
+            let dated = board
+                .tracks
+                .iter()
+                .filter(|(_, own)| own.owner.as_ref() == Some(&member.id))
+                .filter(|(_, own)| own.latest.as_ref().is_some_and(|id| board.is_dated(id)));
+            let all = changed.iter().chain(dated.map(|d| d.0));
+            let mine = all.collect::<BTreeSet<_>>();
+            let mine = mine.into_iter().filter_map(|track| {
                 let own = board.tracks.get(track)?;
                 let asked = self.asked_about(track, here.get(track))?;
                 let free = own.owner.as_ref().is_none_or(|o| *o == member.id);
@@ -350,6 +360,7 @@ impl Studio {
                 let new = !gone && own.missing == 0 && is_new(own, base.as_ref(), member);
                 let id = own.latest.clone().filter(|id| new && !rests(id))?;
                 let asks = board.version(&id).is_some_and(|v| doc.groups_take(v));
+                let asks = asks || board.is_dated(&id);
                 (!asks).then_some(Want {
                     id,
                     from: base,
@@ -425,6 +436,23 @@ impl Studio {
         match order {
             Order::Say(what) => said = Some(what),
             Order::Post(mut all) => {
+                // With the first tempo go those that were posted without one.
+                let first = |a: &(Asked, _)| a.0.track.as_deref() == Some(shared::TEMPO);
+                if all.iter().any(first) && latest(shared::TEMPO).is_none() {
+                    let here = doc.shared_tracks();
+                    for (track, own) in board.iter().flat_map(|b| &b.tracks) {
+                        let free = own.owner.as_ref().is_none_or(|o| *o == member.id);
+                        let asked = here.get(track).and_then(|u| self.asked_of(u));
+                        let asked = asked.filter(|a| free && a.base == own.latest);
+                        let new = |a: &Asked| all.iter().all(|b| b.0 != *a);
+                        let dated = own.latest.as_ref().and_then(|id| board?.version(id));
+                        if let Some(asked) = asked.filter(new)
+                            && dated.is_some_and(shared::Version::lacks_tempo)
+                        {
+                            all.push((asked, own.latest.clone()));
+                        }
+                    }
+                }
                 // The tempo comes first, folders ahead of what is in them, and groups after
                 // the tracks that they name.
                 all.sort_by_key(|(asked, _)| match asked.track.as_deref() {
@@ -454,11 +482,12 @@ impl Studio {
                     let version = version.filter(|v| {
                         let own = board.and_then(|b| b.tracks.get(&v.track));
                         let base = doc.base_of(&v.track, here.get(&v.track)) == want.from;
-                        let known = own.is_some_and(|o| !o.unknown);
+                        let dated = board.is_some_and(|b| b.is_dated(&want.id));
+                        let known = own.is_some_and(|o| !o.unknown) && !dated;
                         known
                             && match &want.over {
                                 Some(over) => {
-                                    base && doc.thing_digest(&v.track).is_ok_and(|d| d == *over)
+                                    base && doc.seen_digest(&v.track).is_ok_and(|d| d == *over)
                                 }
                                 None => {
                                     want.apart
@@ -667,7 +696,8 @@ impl Studio {
             // It can have been given up since.
             let gone = board.is_some_and(|b| b.without.contains_key(&one.id));
             let fits = own.is_some_and(|o| is_settled(o, one.from.as_ref(), *alone));
-            let known = own.is_none_or(|o| !o.unknown);
+            let dated = board.is_some_and(|b| b.is_dated(&one.id));
+            let known = own.is_none_or(|o| !o.unknown) && !dated;
             !gone && known && (one.apart || one.over.is_some() || fits)
         });
         if all.len() < count {
@@ -909,11 +939,13 @@ impl Studio {
                         // One of its own that is on its way is not older than what is there.
                         let latest = own.latest.as_ref().and_then(|id| board.version(id));
                         let takes = thing && latest.is_some_and(|v| doc.groups_take(v));
+                        let dated = own.latest.as_ref().is_some_and(|id| board.is_dated(id));
                         let settled = !own.unknown && is_settled(own, base.as_ref(), false);
                         let newer = settled && base != own.latest;
                         let mine = own.owner.as_ref().is_none_or(|o| *o == member.id);
                         ui.label(match (there, changed, newer) {
                             _ if own.unknown => "Needs a later Bro Tools",
+                            _ if dated => "Has to be posted again",
                             _ if !settled => "On its way",
                             _ if own.missing > 0 => "Waits for recordings",
                             (false, ..) => "Not loaded",
@@ -923,11 +955,11 @@ impl Studio {
                             (_, false, true) => "Newer from others",
                             _ => "Up to date",
                         });
-                        if changed && mine && settled && !newer {
+                        if (changed || dated) && mine && settled && !newer {
                             post.extend(asked.clone().map(|a| (a, base.clone())));
                         }
                         let name = if newer { "Post Over Theirs" } else { "Post" };
-                        let may = changed && mine && settled;
+                        let may = (changed || dated && !newer) && mine && settled;
                         if ui.add_enabled(may, egui::Button::new(name)).clicked()
                             && let Some(asked) = asked
                         {
@@ -940,8 +972,8 @@ impl Studio {
                             (true, false) => "Load as New Track",
                             _ => "Load",
                         };
-                        let may = newer && own.missing == 0 && known.is_some();
-                        let over = || doc.thing_digest(track).ok().filter(|_| thing);
+                        let may = newer && !dated && own.missing == 0 && known.is_some();
+                        let over = || doc.seen_digest(track).ok().filter(|_| thing);
                         let want = |id: &PostId, apart: bool| Want {
                             id: id.clone(),
                             from: base.clone(),
@@ -972,7 +1004,10 @@ impl Studio {
                                 false => "Load as New Track",
                             };
                             let button = egui::Button::new(name);
-                            if ui.add_enabled(!own.unknown, button).clicked() {
+                            if ui
+                                .add_enabled(!own.unknown && !board.is_dated(id), button)
+                                .clicked()
+                            {
                                 let one = vec![want(id, true)];
                                 act = Some(Act::Order(Order::Load(one, false)));
                             }

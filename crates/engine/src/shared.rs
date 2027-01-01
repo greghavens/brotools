@@ -206,7 +206,7 @@ pub struct Arrived {
     pub from: Option<PostId>,
     /// It becomes a track of its own that is not shared.
     pub apart: bool,
-    /// What is no track is taken over this, which the user saw, see `thing_digest`.
+    /// What is no track is taken over this, which the user saw, see `seen_digest`.
     pub over: Option<String>,
 }
 /// Why something was not loaded.
@@ -856,7 +856,23 @@ impl Reader {
         board
     }
 }
+impl Version {
+    /// A version before this one has posted it, and nobody can tell from which tempo its
+    /// places are.
+    pub fn lacks_tempo(&self) -> bool {
+        let goes = |t: &Track| {
+            let ticks = t.props.timebase == Some(Timebase::Ticks);
+            t.frozen.is_none() && (t.midi.is_some() || ticks)
+        };
+        self.tempos.is_empty() && self.tracks.iter().any(goes)
+    }
+}
 impl Board {
+    /// Whether the track of this post has to be posted again before others can load it, as
+    /// they share a tempo by now.
+    pub fn is_dated(&self, id: &PostId) -> bool {
+        self.tracks.contains_key(TEMPO) && self.version(id).is_some_and(Version::lacks_tempo)
+    }
     pub fn version(&self, id: &PostId) -> Option<&Version> {
         match &self.posts.get(id)?.what {
             What::Track(version) => Some(version),
@@ -1061,7 +1077,16 @@ impl Session {
             _ => return None,
         })
     }
-    pub fn thing_digest(&self, track: &str) -> Result<String> {
+    /// The same with all that a load over it would take away, also from tracks that only
+    /// this session has. It is never posted.
+    pub fn seen_digest(&self, track: &str) -> Result<String> {
+        let own = self.tracks.iter().enumerate();
+        let own = own.filter(|(_, t)| track == GROUPS && t.props.shared.is_none());
+        let own = own.map(|(i, t)| (i, &t.name, &t.props.groups, t.props.vca));
+        let all = (self.thing(track), own.collect::<Vec<_>>());
+        Ok(sha256(&serde_json::to_vec(&all)?))
+    }
+    fn thing_digest(&self, track: &str) -> Result<String> {
         Ok(sha256(&serde_json::to_vec(&self.thing(track))?))
     }
     /// Whether this is not as it was when it was posted or loaded last. One that there is
@@ -1090,9 +1115,26 @@ impl Session {
         let Some(stake) = self.stake(unit) else {
             return true;
         };
-        let same = |digest: Result<String>| digest.is_ok_and(|d| d == stake.digest);
-        let place = || !matches!(self.place_of(unit), Within::Folder(_));
-        !(same(self.unit_digest(unit, now)) || place() && same(self.old_digest(unit)))
+        let now = self.unit_digest(unit, now);
+        now.ok().as_ref() != Some(&stake.digest)
+    }
+    /// Notes stakes of versions before this one anew, as long as the places are still those
+    /// that they were noted with. For a session that was just opened.
+    pub fn renew_stakes(&mut self) -> Result<()> {
+        if self.member().is_none() {
+            return Ok(());
+        }
+        let now = self.tempo_now()?;
+        for unit in self.shared_tracks().into_values() {
+            let Some(mut stake) = self.stake(&unit).cloned() else {
+                continue;
+            };
+            if stake.digest == self.old_digest(&unit)? {
+                stake.digest = self.unit_digest(&unit, &now)?;
+                self.set_stake(&unit, &stake);
+            }
+        }
+        Ok(())
     }
     pub fn set_thing(&mut self, stake: Stake) -> Result<()> {
         let member = self.grouping.shared.as_mut();
@@ -1436,7 +1478,7 @@ impl Session {
         let base = before.base_of(track, None);
         let same = base == one.from
             && match &one.over {
-                Some(over) => before.thing_digest(track).ok().as_ref() == Some(over),
+                Some(over) => before.seen_digest(track).ok().as_ref() == Some(over),
                 None => !before.is_thing_unposted(track) && !before.groups_take(&one.version),
             };
         if !same {
