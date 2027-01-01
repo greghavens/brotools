@@ -87,7 +87,7 @@
   <li><strong>Samples.</strong> Clips, notes and automation stay at their time and get other bars and beats.</li>
   <li><strong>Ticks.</strong> They keep their bars and beats. Notes get longer or shorter. A clip of audio keeps its length and goes by its start, or by its sync point. If clips then overlap, the later one is heard. A crossfade stays as long as it was, or goes if the clips come apart.</li>
 </ul>
-<p>Go back to the tempo from before, without an edit on the track in between, and everything is exactly where it was. Time that you insert or cut with the tempo and the meters takes along the tracks by ticks. Tracks with <a href="#elastic-audio">Elastic Audio</a> go by samples only.</p>
+<p>Go back to the tempo from before, without an edit on the track in between, and everything is exactly where it was. Time that you insert or cut with the tempo and the meters takes along the tracks by ticks. With <a href="#elastic-audio">Elastic Audio</a>, a track by ticks is stretched as well.</p>
 <p>With <strong>Options &rsaquo; Automation Follows Edit</strong> on, volume, pan and send automation goes along when you cut, copy, paste, move, repeat or delete clips and notes. Turn it off to leave automation in place. The button below the tools is blue when it is on and orange when it is off. Trimming and separating never move automation. Automation of a send stays out of a paste when the other track does not have that send, and the status line says so.</p>
 <h2 id="nudge">Nudge</h2>
 <p>Nudging moves clips by an exact amount, also while the session plays. Choose the amount from the <strong>Nudge</strong> menu below the grid: bars and notes, milliseconds, frames of timecode or samples. It uses the main time scale, or one of its own when <strong>Follow Main Time Scale</strong> is off.</p>
@@ -289,6 +289,9 @@
 </ul>
 <p>Both sound the same, and you can go from one to the other at any time. To save a track into a Pro Tools session (.ptx), choose <strong>Rendered Processing</strong> first.</p>
 <p>Files from earlier changes stay on the disk, as Undo needs them. Their clips stay in the <a href="#clip-list">Clip List</a>. Bro Tools never deletes these files.</p>
+<h3 id="elastic-ticks">Follow the tempo</h3>
+<p>Give a track with Elastic Audio the <a href="#track-timebase">timebase</a> Ticks, and its clips are stretched whenever the tempo changes. Every sound stays on its bar and beat, also where the tempo changes within a clip, and fades, sync points, clip gain and automation go along. Playlists that are not showing are stretched too. With <strong>Real-Time Processing</strong> you hear it at once while the session plays. With <strong>Rendered Processing</strong> the files are written right after.</p>
+<p>Sounds and tempo changes get warp markers by that, which you can move like any other. Go back to the earlier tempo before you edit the track, and its clips are as they were. A tempo that would stretch a clip to more than eight times its length, or to less than an eighth, is refused. A clip that you move to another place keeps its length until the tempo changes.</p>
 <h3>Quantize sounds within clips</h3>
 <p>Select clips or a range on tracks with Elastic Audio, choose <strong>Event &gt; MIDI Operations &gt; Quantize…</strong> and turn on <strong>Elastic Audio Events</strong>. The sound or warp marker nearest to each line of the grid goes there and becomes a warp marker, and the audio between them is stretched. Sounds that are not the nearest to a line move along with what lies around them. All options of the grid and the groove templates work as for notes, and selected notes are quantized in the same step. To take a groove from these sounds, use <a href="#beat-detective">Beat Detective</a>.</p>
 <h2 id="playlists">Playlists</h2>
