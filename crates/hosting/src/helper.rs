@@ -182,6 +182,8 @@ pub struct Opening<'a> {
     pub rate: u32,
     /// For a file, where nobody waits for the audio.
     pub offline: bool,
+    /// Its key input has a source.
+    pub keyed: bool,
     /// What it wants to be given back, before its controls are set.
     pub state: Option<&'a [u8]>,
     /// As they were set, one after the other. See `wire::accepted`.
@@ -526,6 +528,7 @@ fn play(
         version,
         rate,
         offline,
+        keyed,
         id,
         state,
         values,
@@ -548,6 +551,7 @@ fn play(
         name: &id,
         rate,
         offline,
+        keyed,
         state: state.as_deref(),
         values: &values,
     }) {
@@ -564,6 +568,7 @@ fn play(
         latency,
         tail,
         omitted: unit.omitted(),
+        key: unit.key(),
         knobs: unit.knobs(),
     }
     .write(to)?;
@@ -670,6 +675,7 @@ fn play(
         }
         desk.driven.ride(&mut *unit, &block.rides, &mut desk.hands);
         unit.place(&block.places);
+        unit.hear(block.key.as_ref());
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
             return refuse(to, e.to_string());
@@ -731,6 +737,7 @@ mod tests {
             version: VERSION,
             rate: 48_000,
             offline: false,
+            keyed: false,
             id: id.into(),
             state: state.map(Into::into),
             values: vec![],
