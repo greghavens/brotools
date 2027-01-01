@@ -145,6 +145,14 @@ fn files_hold_what_the_master_and_the_outputs_play() -> Result<()> {
             "{name}"
         );
     }
+    let side = dir.path().join("out/Single.L.wav");
+    std::fs::write(&side, b"reserved side")?;
+    bounce(
+        &doc,
+        &path,
+        &options(dir.path(), "Single", vec![MixSource::Master]),
+    )?;
+    assert_eq!(std::fs::read(side)?, b"reserved side");
     let names = doc.mix_sources().into_iter().map(|s| s.1);
     assert_eq!(
         names.collect::<Vec<_>>(),
