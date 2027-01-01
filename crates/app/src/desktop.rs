@@ -1,4 +1,5 @@
 //! Native editing surface. All document and filesystem work stays off the audio callback.
+mod alternates;
 mod arm;
 mod arrange;
 mod at_transients;
@@ -445,6 +446,7 @@ struct Studio {
     dialog: Option<dialogs::Dialog>,
     session_data: Option<Box<import_data::Window>>,
     field_search: Option<Box<field::Search>>,
+    alternates: alternates::Matches,
     exporting: Option<export_ptx::Exporting>,
     surfaces: surfaces::Surfaces,
     sync: sync::Sync,
@@ -1057,6 +1059,7 @@ impl Studio {
     fn reset_session_windows(&mut self) {
         self.effects.open = false;
         self.field_search = None;
+        self.alternates = Default::default();
         self.track_presets = None;
         self.last_width = None;
         self.give_up_wait();
@@ -5301,6 +5304,8 @@ impl eframe::App for Studio {
             self.audiosuite_progress(ctx);
         } else if self.dialog.is_some() {
             self.dialog_window(ctx);
+        } else if self.alternates.open() {
+            self.alternate_window(ctx);
         } else if self.field_search.is_some() {
             self.field_window(ctx);
         } else if self.session_data.is_some() {
@@ -5516,6 +5521,7 @@ impl Studio {
             || self.inputs.is_open()
             || self.asks_midi_out()
             || self.dialog.is_some()
+            || self.alternates.open()
             || self.field_search.is_some()
             || self.session_data.is_some()
             || self.exporting.is_some()
