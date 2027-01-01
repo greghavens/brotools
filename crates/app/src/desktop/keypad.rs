@@ -581,7 +581,7 @@ impl Studio {
         stop
     }
     fn run_pad(&mut self, pad: Pad, now: f64, free: bool) -> bool {
-        let Choices { mode, apart } = self.keypad.choices;
+        let Choices { mode, apart, .. } = self.keypad.choices;
         let way = self.keypad.way_at(now);
         if !way.takes(pad) {
             return false;
