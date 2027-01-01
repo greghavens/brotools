@@ -222,6 +222,16 @@ impl Studio {
             let tce = tool == Tool::Trim && self.warps.tce;
             let art = if tce { "tool-trim-tce" } else { art };
             icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
+            if tool == Tool::Grab {
+                egui::Popup::context_menu(&press).show(|ui| {
+                    for (separate, name) in [(false, "Time"), (true, "Separation")] {
+                        if skin::radio(ui, self.separation == separate, name).clicked() {
+                            (self.separation, self.tool) = (separate, tool);
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if tool == Tool::Trim {
                 egui::Popup::context_menu(&press).show(|ui| {
                     for (tce, name) in [(false, "Standard"), (true, "TCE")] {
