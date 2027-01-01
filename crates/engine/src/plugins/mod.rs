@@ -347,6 +347,8 @@ pub(super) trait Process: Send {
     fn link(&mut self, _others: usize) -> bool {
         false
     }
+    /// Which pair of the channels of a wide bus it gets. Call ahead of playback.
+    fn seat(&mut self, _pair: usize) {}
     /// The same as `run` with those.
     fn run_linked(&mut self, audio: &mut [Frame], _: Rest<'_>) -> f32 {
         self.run(audio, None)
@@ -944,9 +946,11 @@ impl Rack {
             slot.run(audio, keys, own, from, None);
         }
     }
-    /// The strip has so many more pairs of channels beside it. Call ahead of playback.
-    pub fn link(&mut self, others: usize) {
+    /// The strip has so many more pairs of channels beside it, and is this one of them.
+    /// Call ahead of playback.
+    pub fn link(&mut self, others: usize, own: usize) {
         for slot in &mut self.slots {
+            slot.process.seat(own);
             // A key is the same for all of them.
             slot.linked = slot.key.is_none() && slot.process.link(others);
         }
