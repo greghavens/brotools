@@ -371,7 +371,7 @@ pub(super) fn part(name: &str, offset: u32, frames: u32, media: u32, channel: u3
 }
 /// The generated session with records like that.
 pub(super) fn blocks(flag: u8) -> Vec<Vec<u8>> {
-    let mono = record(1, [1, 16], 96_000, "Pro Tools", 0x1234_5678, flag);
+    let mono = record(1, [1, 16], 96_000, "PTX Audio", 0x1234_5678, flag);
     let wide = record(2, [2, 16], 48_000, "Another", 0x0102_0304, flag);
     listing([mono, wide])
 }
@@ -806,7 +806,7 @@ fn an_earlier_take_that_is_gone_is_named() {
 #[test]
 fn oversized_models_and_sessions_take_no_recording() {
     let wide = || record(2, [2, 16], 48_000, "Another", 1, 0);
-    let mono = |zeros| padded(1, [1, 16], 96_000, "Pro Tools", 1, 0, zeros);
+    let mono = |zeros| padded(1, [1, 16], 96_000, "PTX Audio", 1, 0, zeros);
     for (zeros, fits) in [(8_000, true), (20_000, false)] {
         let mut song = Song::new(&listing([mono(zeros), wide()]));
         take(&song.file("Vox.wav"), MONO, 48_000, 900);
@@ -883,14 +883,14 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
         (([2, 16], 48_000, 44_100, WIDE), false),
     ];
     for (n, ((form, frames, rate, kind), fits)) in cases.into_iter().enumerate() {
-        let mono = record(1, [1, 16], 96_000, "Pro Tools", 1, 0);
+        let mono = record(1, [1, 16], 96_000, "PTX Audio", 1, 0);
         let song = Song::new(&listing([
             mono,
             record(2, [2, 16], 48_000, "Another", 1, 0),
         ]));
         let raw = document(
             &listing([
-                record(1, [1, 16], 96_000, "Pro Tools", 1, 0),
+                record(1, [1, 16], 96_000, "PTX Audio", 1, 0),
                 record(2, form, frames, "Another", 1, 0),
             ]),
             0xc5,
@@ -1179,7 +1179,7 @@ fn a_take_that_has_no_room_leaves_it_to_the_others() {
 
 #[test]
 fn a_track_that_cannot_be_written_costs_the_others_nothing() {
-    let mono = padded(1, [1, 16], 96_000, "Pro Tools", 1, 0, 8_000);
+    let mono = padded(1, [1, 16], 96_000, "PTX Audio", 1, 0, 8_000);
     let wide = record(2, [2, 16], 48_000, "Another", 1, 0);
     let mut song = Song::new(&listing([mono, wide]));
     take(&song.file("A.wav"), MONO, 48_000, 900);
@@ -1223,7 +1223,7 @@ fn a_track_that_cannot_be_written_costs_the_others_nothing() {
 
 #[test]
 fn a_track_with_two_takes_does_not_push_out_another() {
-    let mono = padded(1, [1, 16], 96_000, "Pro Tools", 1, 0, 8_000);
+    let mono = padded(1, [1, 16], 96_000, "PTX Audio", 1, 0, 8_000);
     let wide = padded(2, [2, 16], 48_000, "Another", 1, 0, 8_000);
     let mut song = Song::new(&listing([mono, wide]));
     for name in ["A.wav", "BB.wav"] {
@@ -1273,7 +1273,7 @@ fn a_track_with_two_takes_does_not_push_out_another() {
 
 #[test]
 fn a_take_that_fits_is_not_named_for_one_that_does_not() {
-    let mono = padded(1, [1, 16], 96_000, "Pro Tools", 1, 0, 8_000);
+    let mono = padded(1, [1, 16], 96_000, "PTX Audio", 1, 0, 8_000);
     let wide = padded(2, [2, 16], 48_000, "Another", 1, 0, 8_000);
     let mut song = Song::new(&listing([mono, wide]));
     take(&song.file("A.wav"), MONO, 48_000, 900);
@@ -1298,7 +1298,7 @@ fn a_take_that_fits_is_not_named_for_one_that_does_not() {
 
 #[test]
 fn a_take_of_the_recorder_brings_its_own_time() {
-    let mono = record(1, [1, 32], 96_000, "Pro Tools", 1, 0);
+    let mono = record(1, [1, 32], 96_000, "PTX Audio", 1, 0);
     let wide = record(2, [2, 16], 48_000, "Another", 1, 0);
     let mut song = Song::new(&listing([mono, wide]));
     take(&song.file("Mono.wav"), (1, 32, Float), 48_000, 96_000);
