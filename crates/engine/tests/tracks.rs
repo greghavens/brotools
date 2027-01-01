@@ -437,6 +437,28 @@ fn folders_hold_order_state_and_mutes() -> Result<()> {
     assert_eq!(b.doc.edit_tracks(&set([0])), set([0, 1, 2, 3]));
     assert_eq!(again(&b.doc), b.doc);
 
+    // Marker lines follow a rename and return to the ruler when the folder goes.
+    let mut scoped = b.doc.clone();
+    scoped.locations.push(brotools_engine::Location {
+        number: 1,
+        name: "Entry".into(),
+        start: 1,
+        end: None,
+        comments: String::new(),
+        general: Box::new(brotools_engine::General {
+            marker_folder: Some("Drums".into()),
+            ..Default::default()
+        }),
+    });
+    scoped.rename_tracks(&[(0, "Kit".into())].into())?;
+    assert_eq!(
+        scoped.locations[0].general.marker_folder.as_deref(),
+        Some("Kit")
+    );
+    assert_eq!(again(&scoped), scoped);
+    scoped.delete_tracks(&set([0]), false)?;
+    assert_eq!(scoped.locations[0].general.marker_folder, None);
+
     // The folder alone goes, and its members move up.
     let mut open = b.doc.clone();
     open.delete_tracks(&set([0]), false)?;
