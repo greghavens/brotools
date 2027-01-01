@@ -6,7 +6,7 @@
 use super::{
     frame::Frame,
     lv2c::{Feature, leaked, number_of, options},
-    pane::{Opened, Said, Size, Talk, View},
+    pane::{Opened, Size, Talk, View},
 };
 use brotools_hosting::{
     Result,
@@ -72,7 +72,7 @@ struct Ours {
 impl Ours {
     /// With a port in place of the number of a control.
     fn push(&self, hand: HandMove) {
-        self.talk.say(Said::Hand(hand));
+        self.talk.hand(hand);
     }
 }
 // SAFETY: the window calls it with what came with it, and a number where it says so.
