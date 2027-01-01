@@ -336,6 +336,21 @@ enum Ask {
 
 impl Studio {
     /// Show a track in the window that follows the Edit window.
+    /// Opens the window that follows the Edit window, or closes it, or the same with
+    /// the Score Editor.
+    pub(super) fn turn_midi_editor(&mut self, score: bool) {
+        let own = |e: &Editor| if score { e.score } else { e.target };
+        if let Some(at) = self.editors.open.iter().position(own) {
+            self.editors.open.remove(at);
+        } else if let Some(track) = self.midi_track() {
+            match score {
+                true => self.open_score_editor(track),
+                false => self.open_midi_editor(track),
+            }
+        } else {
+            self.status = "Error · Choose a MIDI or instrument track first.".into();
+        }
+    }
     pub(super) fn open_midi_editor(&mut self, track: usize) {
         let known = |d: &Session| d.tracks.get(track).is_some_and(|t| t.midi.is_some());
         if !self.doc.as_ref().is_some_and(known) {
@@ -550,6 +565,7 @@ impl Studio {
                     });
                 return open;
             }
+            start::tell_window(ctx);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(LIST))
                 .show(ctx, |ui| {
@@ -590,6 +606,16 @@ impl Studio {
             }
             return;
         }
+        let closes = match ed.score {
+            true => start::START | egui::Modifiers::ALT,
+            false => start::START,
+        };
+        let struck = ctx.input(|i| window::struck(i, Key::Equals));
+        if struck.is_some_and(|m| start::exact(m, closes)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        ctx.input_mut(start::drop_rest);
         // What counts is what was held with the key, as in the Edit window.
         let (alt, both) = (
             egui::Modifiers::ALT,
@@ -598,7 +624,7 @@ impl Studio {
         let pressed = |held: egui::Modifiers, own: Key| {
             let hit = |e: &egui::Event| {
                 matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
-                    if *key == own && modifiers.matches_exact(held))
+                    if *key == own && start::exact(*modifiers, held))
             };
             ctx.input(|i| i.events.iter().any(hit))
         };
