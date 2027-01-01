@@ -141,8 +141,9 @@ impl Profile {
         if self.tcp.is_some() && (!midi || self.units != 1) {
             return Err("tcp needs the midi protocol and a single unit".into());
         }
-        if self.asks.is_some() && self.tcp.is_none() {
-            return Err("only a device on tcp is asked anything".into());
+        if self.asks.is_some() != self.tcp.is_some() {
+            let why = "a device on tcp needs a question that it answers, as nothing else tells that it is gone. Name both tcp and asks";
+            return Err(why.into());
         }
         if !self.ports.is_empty() && (network || self.tcp.is_some()) {
             return Err("port names need a midi connection".into());
@@ -162,7 +163,7 @@ impl Profile {
             return Ok(pairs.to_vec());
         };
         let one = |p: &Pair| {
-            let name = tcp::name(&p.output, port)?;
+            let name = tcp::address(&p.output, port)?.to_string();
             Ok(Pair {
                 input: name.clone(),
                 output: name,
