@@ -615,6 +615,7 @@ impl Studio {
                 }
             }
             Ask::SendMeters(on) => self.meter_sends(on),
+            Ask::ReleasePreview => self.release_preview(i),
             Ask::Automation(mode) => {
                 if let Err(e) = self.set_automation(i, mode) {
                     self.status = format!("Error · {e}");
