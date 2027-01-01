@@ -3,12 +3,40 @@
 use super::*;
 use brotools_session_import::{Export, export_pro_tools};
 
+type Compacted = std::result::Result<(Session, Vec<brotools_engine::NewFile>), String>;
 pub(super) enum Exporting {
+    Compact(clip_list::Revision, thread::JoinHandle<Compacted>),
     Writing(thread::JoinHandle<std::result::Result<Export, String>>),
     Asking(Export),
     Clips(thread::JoinHandle<std::result::Result<String, String>>),
 }
 impl Studio {
+    pub(super) fn compact_rows(
+        &mut self,
+        rows: std::collections::BTreeSet<brotools_engine::Row>,
+    ) -> Result<()> {
+        if self.exporting.is_some() || self.recording.is_some() || self.tape.live.is_some() {
+            return Err("finish the current job first".into());
+        }
+        if rows.is_empty() {
+            return Err("select clips to compact".into());
+        }
+        self.audio_files()?;
+        self.commit_pending_mix();
+        let mut doc = self.doc.clone().ok_or("open a session")?;
+        let project = self.path.clone();
+        let reserved = self.history.reserved(&project, &doc);
+        let revision = self.revision();
+        let task = thread::Builder::new()
+            .name("compact clips".into())
+            .spawn(move || {
+                doc.compact_listed(&project, &rows, &reserved)
+                    .map(|files| (doc, files))
+                    .map_err(|e| e.to_string())
+            })?;
+        self.exporting = Some(Exporting::Compact(revision, task));
+        Ok(())
+    }
     pub(super) fn ask_export(&mut self) {
         if self.exporting.is_some() || self.doc.is_none() {
             return;
@@ -40,13 +68,45 @@ impl Studio {
     pub(super) fn is_exporting(&self) -> bool {
         matches!(
             self.exporting,
-            Some(Exporting::Writing(_) | Exporting::Clips(_))
+            Some(Exporting::Writing(_) | Exporting::Clips(_) | Exporting::Compact(..))
         )
     }
     pub(super) fn export_window(&mut self, ctx: &egui::Context) {
         let fresh = self.is_exporting();
         let made = match self.exporting.take() {
             None => return,
+            Some(Exporting::Compact(revision, job)) => {
+                if !job.is_finished() {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    egui::Modal::new("compact clips".into()).show(ctx, |ui| {
+                        ui.heading("Making compact audio copies…");
+                    });
+                    self.exporting = Some(Exporting::Compact(revision, job));
+                    return;
+                }
+                let apply = |s: &mut Studio| -> Result<String> {
+                    let (next, files) = job.join().map_err(|_| "compact worker stopped")??;
+                    let done = || -> Result<()> {
+                        if revision != s.revision()
+                            || s.recording.is_some()
+                            || s.tape.live.is_some()
+                        {
+                            return Err("the session changed during compaction".into());
+                        }
+                        let before = s.doc.clone().ok_or("open a session")?;
+                        s.refresh(next, s.path.clone(), s.pool.clone())?;
+                        s.history.record(before);
+                        Ok(())
+                    };
+                    done().map_err(|e| brotools_engine::discard(&files, e))?;
+                    Ok(format!(
+                        "Compacted to {} new files · originals kept",
+                        files.len()
+                    ))
+                };
+                self.status = apply(self).unwrap_or_else(|e| format!("Error · {e}"));
+                return;
+            }
             Some(Exporting::Clips(job)) => {
                 if job.is_finished() {
                     self.status = match job.join() {
