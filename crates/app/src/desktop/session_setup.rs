@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn film_can_have_its_own_rate_and_zero() -> Result<()> {
         use edit_dialogs::Dialog;
-        let (mut studio, _dir) = studio()?;
+        let (mut studio, dir) = studio()?;
         let ctx = egui::Context::default();
         click(&ctx, &mut studio, "24 fps");
         click(&ctx, &mut studio, "23.976 fps");
@@ -419,12 +419,24 @@ mod tests {
         submit(&mut studio, egui::Key::Enter);
         let doc = studio.doc.as_ref().unwrap();
         assert_eq!(doc.grouping.film.offset, -3);
-        let restored: Session = serde_json::from_slice(&serde_json::to_vec(doc)?)?;
+        let path = dir.path().join("reel.brotools");
+        doc.save_new(&path)?;
+        let restored = Session::load(&path)?;
         assert_eq!(restored.grouping.film, doc.grouping.film);
         assert_eq!(doc.tracks[0].clips[0].start, 0);
         assert_eq!(code(&studio), "30 00:00:00:00");
         assert_eq!(studio.cursor, 200);
         assert_eq!(studio.timeline_range(), Some(3500..8000));
+        studio.span = None;
+        studio.ask_film_position();
+        let Some(Dialog::FilmPosition { sample, text }) = &mut studio.editing.dialog else {
+            panic!()
+        };
+        assert_eq!((*sample, text.as_str()), (0, "-0+03"));
+        *text = "0+00".into();
+        submit(&mut studio, egui::Key::Escape);
+        assert!(studio.editing.dialog.is_none());
+        assert_eq!(studio.doc.as_ref().unwrap().grouping.film.offset, -3);
         studio.run(Action::Undo(false))?;
         assert_eq!(studio.doc.as_ref().unwrap().grouping.film.offset, 0);
         studio.run(Action::Undo(false))?;
