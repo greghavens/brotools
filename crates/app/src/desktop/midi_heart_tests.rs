@@ -73,6 +73,40 @@ fn line(run: u64, began: u64, round: Option<Range<u64>>) -> Line {
     }
 }
 
+#[test]
+fn beat_clock_tracks_tempo_loops_and_transport_without_notes() -> Result<()> {
+    let mut doc = session();
+    doc.set_tempo(480, Some(1_000_000))?;
+    let clock = brotools_engine::midi::Score::compile(&doc)?.beat_clock(48000);
+    let (port, mut heart) = (Port::default(), Heart::new("Module"));
+    heart.take(View {
+        beat: Some((Arc::new(clock), 100)),
+        hz: 48000,
+        ..Default::default()
+    })?;
+    heart.open(port.sink(), None)?;
+    let run = line(1, 0, Some(0..72000));
+    heart.turn(Some((run.clone(), 99.)))?;
+    assert!(port.got().is_empty());
+    for t in (0..24000).step_by(100) {
+        heart.turn(Some((run.clone(), f64::from(t + 100))))?;
+    }
+    let sent = port.got();
+    assert_eq!(sent[0], [0xfa]);
+    assert_eq!(sent[1..], vec![vec![0xf8]; 24]);
+    for t in (24000..72000).step_by(100) {
+        heart.turn(Some((run.clone(), f64::from(t + 100))))?;
+    }
+    assert_eq!(port.got(), vec![vec![0xf8]; 24]);
+    heart.turn(Some((run, 72100.)))?;
+    assert_eq!(port.got(), [vec![0xf8]]);
+    heart.turn(Some((line(2, 2000, None), 100.)))?;
+    assert_eq!(port.got(), [vec![0xfc], vec![0xfa], vec![0xf8]]);
+    heart.turn(None)?;
+    heart.turn(None)?;
+    assert_eq!(port.got(), [vec![0xfc]]);
+    Ok(())
+}
 /// A track plays equipment at its time, and nothing goes on sounding, whatever ends it.
 #[test]
 fn notes_reach_a_port_in_time_and_none_hangs() -> Result<()> {
@@ -90,6 +124,7 @@ fn notes_reach_a_port_in_time_and_none_hangs() -> Result<()> {
             hears: vec![(Listen::default(), 1)],
             echo: vec!["Module".into()],
             hz: 48_000,
+            beat: None,
         })
     };
     {
