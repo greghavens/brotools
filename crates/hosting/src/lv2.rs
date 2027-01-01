@@ -3,6 +3,7 @@ use super::{
     Result,
     clap::{LONG, MOST, is_here},
     turtle::{Facts, Term},
+    wire::{Room, STEP, Words},
 };
 use std::{
     collections::BTreeSet,
@@ -15,6 +16,7 @@ pub const CORE: &str = "http://lv2plug.in/ns/lv2core#";
 pub const URID_MAP: &str = "http://lv2plug.in/ns/ext/urid#map";
 pub const URID_UNMAP: &str = "http://lv2plug.in/ns/ext/urid#unmap";
 pub const OPTIONS: &str = "http://lv2plug.in/ns/ext/options#options";
+pub const WORKER: &str = "http://lv2plug.in/ns/ext/worker#schedule";
 pub const FIXED: &str = "http://lv2plug.in/ns/ext/buf-size#fixedBlockLength";
 /// Those that say how it is used, and hold here.
 pub const KEPT: [&str; 4] = [
@@ -61,6 +63,7 @@ pub struct Port {
     pub rated: bool,
     pub steps: bool,
     pub hidden: bool,
+    pub words: Words,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plugin {
@@ -113,8 +116,8 @@ impl Bundle {
         own.file("manifest.ttl")?;
         Ok(own)
     }
-    /// A file in the folder, wherever links lead. None if that is anywhere else.
-    fn place(&self, name: &str) -> Option<PathBuf> {
+    /// Where this name in the folder leads, which can be anywhere else if it is a link.
+    fn named(&self, name: &str) -> Option<PathBuf> {
         let mut plain = vec![];
         let mut rest = name.as_bytes();
         while let [first, more @ ..] = rest {
@@ -132,7 +135,12 @@ impl Bundle {
         let inside = |c: Component| matches!(c, Component::Normal(_) | Component::CurDir);
         let fits = !path.as_os_str().is_empty() && path.components().all(inside);
         let there = self.folder.join(path).canonicalize();
-        there.ok().filter(|p| fits && p.starts_with(&self.folder))
+        there.ok().filter(|_| fits)
+    }
+    /// A file in the folder, wherever links lead. None if that is anywhere else.
+    fn place(&self, name: &str) -> Option<PathBuf> {
+        let there = self.named(name);
+        there.filter(|p| p.starts_with(&self.folder))
     }
     fn file(&mut self, name: &str) -> Result<()> {
         let path = self
@@ -156,11 +164,13 @@ impl Bundle {
         let read = self.facts.read(&text);
         read.map_err(|e| format!("{name}, {e}").into())
     }
+    /// It may be a link out of the bundle, as the program of any other format may. What
+    /// that leads to is part of what the bundle is known by.
     fn library(&self, of: &Term) -> Option<PathBuf> {
         let binary = core("binary");
         let mut all = self.facts.of(of, &binary);
         match all.next()? {
-            Term::Name(name) => self.place(name),
+            Term::Name(name) => self.named(name),
             _ => None,
         }
     }
@@ -192,10 +202,13 @@ pub fn read(folder: &Path) -> Result<Vec<Plugin>> {
             }
         }
     }
-    let known = all.iter().take(MOST).filter_map(|p| plugin(&own, p));
+    // All of them share it, as the same steps can belong to many ports.
+    let mut room = Room::default();
+    let known = all.iter().take(MOST);
+    let known = known.filter_map(|p| plugin(&own, p, &mut room));
     Ok(known.collect())
 }
-fn plugin(own: &Bundle, of: &Term) -> Option<Plugin> {
+fn plugin(own: &Bundle, of: &Term, room: &mut Room) -> Option<Plugin> {
     let Term::Name(uri) = of else { return None };
     let facts = &own.facts;
     let text = |of: &Term, what: &str| -> Option<String> {
@@ -214,14 +227,14 @@ fn plugin(own: &Bundle, of: &Term) -> Option<Plugin> {
         all.flatten().find_map(|m| text(&m, name))
     };
     let number = |what: &str| text(of, &core(what)).unwrap_or_else(|| "0".into());
-    let ports = ports(facts, of);
+    let ports = ports(facts, of, room);
     let needs = core("requiredFeature");
     let needs = facts.of(of, &needs).filter_map(|t| match t {
         Term::Name(name) => Some(&**name),
         _ => None,
     });
     let needs = needs.collect::<Vec<_>>();
-    let offered = [URID_MAP, URID_UNMAP, OPTIONS, FIXED];
+    let offered = [URID_MAP, URID_UNMAP, OPTIONS, FIXED, WORKER];
     let missing = |n: &&&str| !offered.contains(n) && !KEPT.contains(n);
     let missing = needs.iter().find(missing);
     let is = |kind: &str| facts.is_a(of, &core(kind));
@@ -258,7 +271,70 @@ fn plugin(own: &Bundle, of: &Term) -> Option<Plugin> {
     }
     Some(made)
 }
-fn ports(facts: &Facts, of: &Term) -> Result<Vec<Port>> {
+/// The unit of a port and what its steps are called.
+fn words(facts: &Facts, port: &Term, room: &mut Room) -> Words {
+    let label = "http://www.w3.org/2000/01/rdf-schema#label";
+    let plain = |s: String| -> String {
+        let mut s = s.replace(char::is_control, "");
+        s.truncate(s.floor_char_boundary(STEP));
+        s.shrink_to_fit();
+        s
+    };
+    let units = "http://lv2plug.in/ns/extensions/units#";
+    let unit = facts.of(port, &format!("{units}unit")).next().cloned();
+    let unit = unit.and_then(|own| {
+        let known = match &own {
+            Term::Name(name) => name.strip_prefix(units).and_then(|n| {
+                let known = UNITS.iter().find(|u| u.0 == n);
+                known.map(|u| u.1.to_owned())
+            }),
+            _ => None,
+        };
+        known.or_else(|| facts.text(&own, &format!("{units}symbol")))
+    });
+    let point = core("scalePoint");
+    // Also those that are of no use count, as they take time.
+    let all = facts.of(port, &point).take_while(|_| room.takes(STEP));
+    let names = all.filter_map(|p| {
+        let value = facts.text(p, "http://www.w3.org/1999/02/22-rdf-syntax-ns#value")?;
+        let value = value.parse::<f64>().ok().filter(|x| x.is_finite())?;
+        Some((value, plain(facts.text(p, label)?)))
+    });
+    Words {
+        names: names.collect(),
+        unit: unit.map(plain).unwrap_or_default(),
+    }
+}
+/// The units that LV2 has, as they are written.
+const UNITS: [(&str, &str); 26] = [
+    ("bar", "bars"),
+    ("beat", "beats"),
+    ("bpm", "BPM"),
+    ("cent", "ct"),
+    ("cm", "cm"),
+    ("coef", ""),
+    ("db", "dB"),
+    ("degree", "°"),
+    ("frame", "frames"),
+    ("hz", "Hz"),
+    ("inch", "in"),
+    ("khz", "kHz"),
+    ("km", "km"),
+    ("m", "m"),
+    ("mhz", "MHz"),
+    ("midiNote", "MIDI note"),
+    ("mile", "mi"),
+    ("min", "min"),
+    ("mm", "mm"),
+    ("ms", "ms"),
+    ("oct", "oct"),
+    ("pc", "%"),
+    ("s", "s"),
+    ("semitone12TET", "semitones"),
+    ("volts", "V"),
+    ("dbfs", "dBFS"),
+];
+fn ports(facts: &Facts, of: &Term, names: &mut Room) -> Result<Vec<Port>> {
     let what = core("port");
     let all = facts.of(of, &what).collect::<Vec<_>>();
     if all.len() > PORTS {
@@ -353,6 +429,10 @@ fn ports(facts: &Facts, of: &Term) -> Result<Vec<Port>> {
             // What is counted out needs not be whole.
             steps: steps[0] || steps[1],
             hidden: named(&property, props) || for_host("enabled") || for_host("freeWheeling"),
+            words: match kind == Kind::Control && input {
+                true => words(facts, port, names),
+                false => Words::default(),
+            },
         });
     }
     if rooms > ROOM {

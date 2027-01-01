@@ -395,6 +395,7 @@ fn a_helper_ends_with_bro_tools_even_if_it_hangs() -> Result<()> {
             let open = Ask::Open {
                 version: VERSION,
                 rate: RATE,
+                offline: false,
                 id: id.into(),
                 state: None,
                 values: vec![],
