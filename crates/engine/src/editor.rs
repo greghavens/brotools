@@ -162,6 +162,11 @@ impl Mixer {
             (s.placed, s.asleep, taps.collect::<Vec<_>>())
         };
         let pick = |(i, own): (usize, &Arc<Strip>)| {
+            // All of a wide bus go by the one strip that its leader gets.
+            let (i, own) = match self.lead(i) {
+                lead if lead != i => (lead, &self.0[lead]),
+                _ => (i, own),
+            };
             let theirs = other.0.get(i).filter(|_| strips.contains(&i));
             theirs
                 .filter(|t| kinds(t) == kinds(own))
@@ -207,7 +212,7 @@ impl Mixer {
         }
     }
     pub(super) fn is_listened(&self, i: usize) -> bool {
-        let i = self.side(i).map_or(i, |s| s.lead);
+        let i = self.lead(i);
         self.2.on.get(i).is_some_and(|on| on.load(Relaxed))
     }
     /// The sends of all strips, one after the other.
@@ -224,9 +229,12 @@ impl Mixer {
     fn side(&self, i: usize) -> Option<&Side> {
         self.3.get(i)?.as_ref()
     }
-    /// It goes by the controls of another strip.
+    /// The strip whose controls this one goes by.
+    pub(super) fn lead(&self, i: usize) -> usize {
+        self.side(i).map_or(i, |s| s.lead)
+    }
     fn is_led(&self, i: usize) -> bool {
-        self.side(i).is_some_and(|s| s.lead != i)
+        self.lead(i) != i
     }
     /// The loudest samples behind the fader since the last call, on the two channels
     /// that this strip has of a wide bus or output.
