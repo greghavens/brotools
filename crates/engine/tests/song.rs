@@ -221,6 +221,27 @@ fn continuous_bpm_uses_the_integral_between_events() -> Result<()> {
         assert_eq!(Score::compile(&doc)?.frame_at_tick(1920)?, mid);
         doc.set_tempo(1920, Some(600_000))?;
         assert_eq!(doc.grouping.tempo_links, [[0, 1920], [1920, 3840]]);
+        doc.set_tempo(1920, Some(550_000))?;
+        assert_eq!(doc.grouping.tempo_links, [[0, 1920], [1920, 3840]]);
+        for links in [
+            vec![[1920, 3840], [0, 1920]],
+            vec![[0, 1920], [0, 1920]],
+            vec![[1, 1920]],
+            vec![[0, 3840]],
+        ] {
+            let mut invalid = doc.clone();
+            invalid.grouping.tempo_links = links;
+            assert!(Score::compile(&invalid).is_err());
+        }
+        let mut removed = doc.clone();
+        removed.set_tempo(1920, None)?;
+        assert!(removed.grouping.tempo_links.is_empty());
+        for count in [0, 4097] {
+            assert!(
+                doc.continuous_tempo(0, 3840, [60., 120.], Linear, count)
+                    .is_err()
+            );
+        }
         doc.tempo_ramp(0, 3840, [60., 120.], Linear, 1)?;
         assert!(doc.grouping.tempo_links.is_empty());
         assert_eq!(
