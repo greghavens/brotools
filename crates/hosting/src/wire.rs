@@ -226,6 +226,9 @@ pub struct Block {
     pub key: Option<[Frame; BLOCK]>,
     pub places: Places,
     pub rides: Rides,
+    /// All places of automated controls have come by this block that were asked for with this
+    /// number. Stays on this side.
+    pub told: u64,
 }
 /// Controls that move within a block, in the order of their samples. Each goes to a place
 /// between the least and the most that it has in the plug-in by then.
@@ -302,6 +305,7 @@ impl Default for Block {
             key: None,
             places: Places::default(),
             rides: Rides::default(),
+            told: 0,
         }
     }
 }
