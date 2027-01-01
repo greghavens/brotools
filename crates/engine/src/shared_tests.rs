@@ -432,7 +432,18 @@ fn shared_video_follows_content_and_keeps_local_changes() -> Result<()> {
     assert!(wrong.local_video().is_err());
     let media = folder.join(MEDIA).join(version.media[0].file());
     let mut pool = MediaPool::default();
-    fs::write(&media, b"altered movie bytes")?;
+    let mut corrupt = fs::read(&media)?;
+    corrupt[0] ^= 1;
+    fs::write(&media, &corrupt)?;
+    assert!(
+        ann.post_video(&source, Some(first.clone()), &mut reader)
+            .is_err()
+    );
+    assert_eq!(
+        reader.read(&folder)?.tracks[VIDEO].latest.as_ref(),
+        Some(&first)
+    );
+    assert_eq!(fs::read(&media)?, corrupt);
     assert!(ben.fetch_track(&target, &version, &mut pool).is_err());
     fs::copy(&local, &media)?;
     let tracks = ben
