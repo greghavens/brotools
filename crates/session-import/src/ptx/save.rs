@@ -1,5 +1,6 @@
 //! Writes edits back into the session they came from. Only the records of
 //! what changed are touched, and the result is read again before it counts.
+use super::notice::{Notice, Owner, What};
 use super::{
     Clock, Placed, Position,
     clips::{self, Changes, Heard, Unit, Written},
@@ -612,6 +613,8 @@ pub(super) fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
                 .all(|(a, b)| a.3 == b.3 || source(a.3, b.3) && like(&a.2, &b.2))
 }
 
+/// Said of a track that the file does not have.
+const NEW: &str = "new track";
 /// An edit that a reopened session does not show.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Lost {
@@ -740,14 +743,32 @@ pub(super) fn unite(lost: Vec<Lost>, whole: &[(&Track, [Option<u64>; 2])]) -> Ve
     }
     out
 }
-/// One line for each. `undone` is what an earlier save had put in the file
+/// One notice for each. `undone` is what an earlier save had put in the file
 /// and this one takes out again.
-pub(super) fn lines(lost: &[Lost], undone: &[Lost]) -> Vec<String> {
-    let line = |l: &Lost| match undone.iter().any(|u| u.meets(l)) {
-        true => format!("{l}, and what was saved of it before goes back to how it was opened"),
-        false => l.to_string(),
+pub(super) fn notices(lost: &[Lost], undone: &[Lost]) -> Vec<Notice> {
+    let notice = |l: &Lost| {
+        let back = match undone.iter().any(|u| u.meets(l)) {
+            true => ", and what was saved of it before goes back to how it was opened",
+            false => "",
+        };
+        // A recording is no track.
+        let track = l.track.as_ref().filter(|_| l.file.is_none());
+        let Some((origin, name)) = track else {
+            return format!("{l}{back}").into();
+        };
+        Notice {
+            owner: Some(Owner {
+                at: None,
+                origin: *origin,
+                name: name.clone(),
+            }),
+            what: match l.what {
+                NEW if back.is_empty() => What::Whole(NEW),
+                what => What::Detail(format!("{what}{back}")),
+            },
+        }
     };
-    lost.iter().map(line).collect()
+    lost.iter().map(notice).collect()
 }
 
 /// The extra track with the inserts of a master fader is named after it, so
@@ -1085,7 +1106,7 @@ pub(super) fn unwritten(now: &Session, (reopened, list): (&Session, &List), was:
             a.origin == b.origin && (a.origin.is_some() || a.name == b.name)
         });
         let Some(twin) = twin else {
-            out.push(Lost::of(a, "new track"));
+            out.push(Lost::of(a, NEW));
             continue;
         };
         left.remove(&twin);
