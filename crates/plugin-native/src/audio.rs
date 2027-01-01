@@ -15,6 +15,7 @@ use clack_host::{
     },
 };
 use std::{
+    collections::HashMap,
     sync::{
         Arc,
         atomic::Ordering::Relaxed,
@@ -26,6 +27,13 @@ use std::{
 /// So many blocks that fail one after the other are the end of it, which is a sixth of
 /// a second. One that fails now and then goes on.
 const FAILS: u32 = 64;
+
+/// Room for so many events of a block from the start.
+const EVENTS: usize = 256;
+/// Where each control is in its list.
+pub(super) fn places(knobs: &[Knob]) -> HashMap<u32, usize> {
+    knobs.iter().enumerate().map(|(n, k)| (k.id, n)).collect()
+}
 
 /// Every channel of every port.
 struct Buffers {
@@ -53,6 +61,8 @@ pub(super) struct Clap {
     /// Frames so far. Goes on over a reset, as it may only ever grow.
     time: u64,
     knobs: Vec<Knob>,
+    /// Their places by their numbers.
+    by: HashMap<u32, usize>,
     omitted: u32,
     /// Blocks that have failed, up to the last.
     fails: u32,
@@ -75,12 +85,13 @@ impl Clap {
             latency: ready.latency,
             tail: 0,
             time: 0,
+            by: places(&ready.knobs),
             knobs: ready.knobs,
             omitted: ready.omitted,
             fails: 0,
             news: vec![],
-            events: EventBuffer::new(),
-            said: EventBuffer::new(),
+            events: EventBuffer::with_capacity(EVENTS),
+            said: EventBuffer::with_capacity(EVENTS),
             saved: None,
             wishes,
             main,
@@ -128,6 +139,7 @@ impl Clap {
             }
         }
         if self.knobs != knobs {
+            self.by = places(&knobs);
             self.knobs.clone_from(&knobs);
             self.news.push(News::Knobs(knobs));
         }
@@ -211,7 +223,8 @@ impl Clap {
                 continue;
             };
             let id = event.param_id().map(|id| id.get());
-            let knob = self.knobs.iter_mut().find(|k| Some(k.id) == id);
+            let place = id.and_then(|id| self.by.get(&id));
+            let knob = place.and_then(|n| self.knobs.get_mut(*n));
             if let Some(knob) = knob.filter(|k| k.now != event.value()) {
                 knob.now = event.value().clamp(knob.least, knob.most);
                 self.news.push(News::Moved(knob.id, knob.now));
@@ -244,16 +257,21 @@ impl Unit for Clap {
         self.omitted
     }
     fn set(&mut self, id: u32, value: f64) {
-        self.ride(id, 0, value);
-    }
-    fn ride(&mut self, id: u32, at: usize, value: f64) {
         // By the list as it is now, which Bro Tools may not have seen yet.
         for (id, value) in accepted(&self.knobs, &[(id, value)]) {
-            if let Some(event) = turn(id, at, value) {
+            if let Some(event) = turn(id, 0, value) {
                 self.events.push(&event);
             }
             let knob = self.knobs.iter_mut().find(|k| k.id == id);
             knob.into_iter().for_each(|k| k.now = value);
+        }
+    }
+    fn ride(&mut self, knob: usize, at: usize, value: f64) {
+        if let Some(knob) = self.knobs.get_mut(knob)
+            && let Some(event) = turn(knob.id, at, value)
+        {
+            knob.now = value;
+            self.events.push(&event);
         }
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
@@ -298,7 +316,7 @@ impl Unit for Clap {
         self.saved = None;
         Some(saved)
     }
-    fn news(&mut self) -> Vec<News> {
+    fn news(&mut self, to: &mut Vec<News>) {
         if self.wishes.changed.swap(false, Relaxed) {
             self.news.push(News::State);
         }
@@ -306,7 +324,7 @@ impl Unit for Clap {
             self.omitted = omitted;
             self.renew(knobs);
         }
-        std::mem::take(&mut self.news)
+        to.append(&mut self.news);
     }
 }
 impl Drop for Clap {
