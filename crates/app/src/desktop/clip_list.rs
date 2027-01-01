@@ -372,12 +372,12 @@ impl Bin {
                 (By::FileLength, "File Length"),
                 (By::Width, "Track Format/Width"),
             ] {
-                ui.radio_value(&mut self.sort, by, name);
+                skin::radio_value(ui, &mut self.sort, by, name);
             }
             menus::later(ui, &["Original Time Stamp", "User Time Stamp", "Disk Name"]);
             ui.separator();
-            ui.radio_value(&mut self.descending, false, "Ascending");
-            ui.radio_value(&mut self.descending, true, "Descending");
+            skin::radio_value(ui, &mut self.descending, false, "Ascending");
+            skin::radio_value(ui, &mut self.descending, true, "Descending");
         });
         ui.separator();
         item(ui, any, "Clear…", Do::Clear);
@@ -392,8 +392,8 @@ impl Bin {
         menus::later(ui, &rest);
         ui.separator();
         ui.menu_button("Timeline Drop Order", |ui| {
-            ui.radio_value(&mut self.in_a_row, false, "Top to Bottom");
-            ui.radio_value(&mut self.in_a_row, true, "Left to Right");
+            skin::radio_value(ui, &mut self.in_a_row, false, "Top to Bottom");
+            skin::radio_value(ui, &mut self.in_a_row, true, "Left to Right");
         });
         out
     }
@@ -1046,7 +1046,7 @@ impl Studio {
                         (59., true, "Name clip only"),
                         (78., false, "Name clip and disk file"),
                     ] {
-                        let radio = egui::RadioButton::new(on, RichText::new(name).size(11.));
+                        let radio = skin::Radio::new(on, RichText::new(name).size(11.));
                         ui.scope(|ui| {
                             if !on {
                                 ui.disable();

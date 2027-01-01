@@ -1,9 +1,9 @@
 //! Devices as data. A profile names a protocol and the ways a device departs
 //! from it, in a TOML file anybody can edit.
 use crate::{
-    Button, Control, Map, Names, Pair,
+    Button, Control, Map, Names, Pair, Question,
     codec::{MOST_STRIPS, STRIPS},
-    console, generic, osc,
+    console, generic, osc, tcp,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
@@ -87,6 +87,13 @@ pub struct Profile {
     /// Accept MIDI Machine Control. Only for `midi`.
     #[serde(default)]
     pub mmc: bool,
+    /// The port on which the device takes MIDI over TCP, if it is on the network. Only
+    /// for `midi`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<u16>,
+    /// What that device is asked now and then, to learn whether it is still there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<Question>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<Control>,
 }
@@ -131,7 +138,14 @@ impl Profile {
         if (self.mmc || !self.controls.is_empty()) && !midi {
             return Err("controls and mmc need the midi protocol".into());
         }
-        if !self.ports.is_empty() && network {
+        if self.tcp.is_some() && (!midi || self.units != 1) {
+            return Err("tcp needs the midi protocol and a single unit".into());
+        }
+        if self.asks.is_some() != self.tcp.is_some() {
+            let why = "a device on tcp needs a question that it answers, as nothing else tells that it is gone. Name both tcp and asks";
+            return Err(why.into());
+        }
+        if !self.ports.is_empty() && (network || self.tcp.is_some()) {
             return Err("port names need a midi connection".into());
         }
         if self.osc.is_some() != network {
@@ -141,6 +155,21 @@ impl Profile {
             osc::check(map, self.width())?;
         }
         generic::check(&self.controls, self.width())
+    }
+    /// The same ports by the names under which two boards can be compared. For a device
+    /// on TCP that is its whole address. What is none is an error.
+    pub fn name_ports(&self, pairs: &[Pair]) -> Result<Vec<Pair>, String> {
+        let Some(port) = self.tcp else {
+            return Ok(pairs.to_vec());
+        };
+        let one = |p: &Pair| {
+            let name = tcp::address(&p.output, port)?.to_string();
+            Ok(Pair {
+                input: name.clone(),
+                output: name,
+            })
+        };
+        pairs.iter().map(one).collect()
     }
     pub(crate) fn width(&self) -> usize {
         self.strips.map_or(STRIPS, usize::from)
@@ -210,6 +239,8 @@ impl Profile {
             remap: BTreeMap::new(),
             osc: None,
             mmc: false,
+            tcp: None,
+            asks: None,
             controls: vec![],
         }
     }
@@ -265,6 +296,8 @@ const FILES: &[&str] = &[
     include_str!("../profiles/softube-console-1-fader.toml"),
     include_str!("../profiles/behringer-x32.toml"),
     include_str!("../profiles/midas-m32.toml"),
+    include_str!("../profiles/allen-heath-network.toml"),
+    include_str!("../profiles/allen-heath-usb.toml"),
     include_str!("../profiles/allen-heath-sq.toml"),
     include_str!("../profiles/allen-heath-qu.toml"),
     include_str!("../profiles/yamaha-dm3.toml"),

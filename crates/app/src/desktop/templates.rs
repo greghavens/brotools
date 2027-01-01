@@ -101,7 +101,7 @@ impl Saving {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         ui.set_width(313.);
         ui.heading("Save Session Template");
-        ui.radio_value(&mut self.install, true, "Install template in system");
+        skin::radio_value(ui, &mut self.install, true, "Install template in system");
         ui.add_enabled_ui(self.install, |ui| {
             egui::Grid::new("template").num_columns(2).show(ui, |ui| {
                 ui.label("Category:");
@@ -144,7 +144,7 @@ impl Saving {
             });
         });
         let words = "Select location for template…";
-        ui.radio_value(&mut self.install, false, words);
+        skin::radio_value(ui, &mut self.install, false, words);
         ui.checkbox(&mut self.media, "Include media");
         if !self.error.is_empty() {
             ui.colored_label(C::LIGHT_RED, &self.error);

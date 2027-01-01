@@ -200,7 +200,7 @@ impl KeyTake {
                 ("Latch", Merge::Latch),
                 ("Latch Until Next Event", Merge::UntilNext),
             ] {
-                if ui.radio(self.release == how, name).clicked() {
+                if skin::radio(ui, self.release == how, name).clicked() {
                     self.release = how;
                     ui.close();
                 }

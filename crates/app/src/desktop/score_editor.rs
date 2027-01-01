@@ -1392,7 +1392,7 @@ impl Studio {
                                 ("Tabloid", Some(Long::Tabloid), false),
                                 ("A4", None, true),
                             ] {
-                                if ui.radio(own.page().0 == name, name).clicked() {
+                                if skin::radio(ui, own.page().0 == name, name).clicked() {
                                     (own.long, own.a4) = (long, a4);
                                 }
                             }
@@ -1400,8 +1400,8 @@ impl Studio {
                         ui.end_row();
                         ui.label("Orientation:");
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut own.landscape, false, "Portrait");
-                            ui.radio_value(&mut own.landscape, true, "Landscape");
+                            skin::radio_value(ui, &mut own.landscape, false, "Portrait");
+                            skin::radio_value(ui, &mut own.landscape, true, "Landscape");
                         });
                         ui.end_row();
                         spacing_rows(ui, &mut own.spacing);
@@ -1558,8 +1558,8 @@ fn spacing_rows(ui: &mut egui::Ui, own: &mut Spacing) {
     ui.end_row();
     ui.label("Units:");
     ui.horizontal(|ui| {
-        ui.radio_value(&mut own.millimeters, false, "Inches");
-        ui.radio_value(&mut own.millimeters, true, "Millimeters");
+        skin::radio_value(ui, &mut own.millimeters, false, "Inches");
+        skin::radio_value(ui, &mut own.millimeters, true, "Millimeters");
     });
     ui.end_row();
 }

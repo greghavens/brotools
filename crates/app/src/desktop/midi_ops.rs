@@ -191,7 +191,7 @@ impl Picking {
         switched(ui, &mut self.position, "Position between", |ui, v| {
             two(ui, v, beat)
         });
-        ui.radio_value(&mut self.split, false, "Select notes");
+        skin::radio_value(ui, &mut self.split, false, "Select notes");
         ui.end_row();
         let split = &mut self.split;
         choice(ui, split, true, "Split notes:", |ui| {
@@ -633,7 +633,7 @@ fn choice<T: PartialEq>(
     name: &str,
     fields: impl FnOnce(&mut egui::Ui) -> bool,
 ) {
-    let picked = ui.radio(*how == this, name).clicked();
+    let picked = skin::radio(ui, *how == this, name).clicked();
     if ui.horizontal(fields).inner || picked {
         *how = this;
     }
