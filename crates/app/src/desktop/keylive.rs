@@ -297,6 +297,13 @@ impl Reel {
             }
         }
     }
+    /// Something of the take itself was heard, and did not pass in silence.
+    pub fn begun(&self) -> bool {
+        match self {
+            Self::Audio(take) => take.entered() && !take.early(),
+            Self::Keys(_) => !self.empty(),
+        }
+    }
     /// It ended before anything of the take was heard.
     pub fn empty(&self) -> bool {
         match self {
