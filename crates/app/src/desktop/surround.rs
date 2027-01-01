@@ -52,6 +52,27 @@ impl Window {
         }
     }
 }
+/// The track of this source and the other side of its pair, each with the place of the
+/// send. The other side has one of its own to the same bus, in the same order.
+fn sides(doc: &Session, (id, send): Source) -> Result<Vec<(usize, Option<usize>)>> {
+    let own = |t: &brotools_engine::Track| t.props.mark.id() == Some(id);
+    let t = doc.tracks.iter().position(own);
+    let t = t.ok_or("this track is gone")?;
+    let all = doc.sides(t).into_iter();
+    let Some(send) = send else {
+        return Ok(all.map(|side| (side, None)).collect());
+    };
+    let sends = &doc.tracks[t].routing.sends;
+    let n = sends.iter().position(|s| s.mark.id() == Some(send));
+    let n = n.ok_or("this send is gone")?;
+    let before = sends[..n].iter().filter(|s| s.bus == sends[n].bus).count();
+    let slot = |side: usize| {
+        let all = doc.tracks[side].routing.sends.iter().enumerate();
+        let mut same = all.filter(|(_, s)| s.bus == sends[n].bus);
+        same.nth(before).map(|(n, _)| (side, Some(n)))
+    };
+    Ok(all.filter_map(slot).collect())
+}
 impl Studio {
     pub(super) fn open_surround(&mut self) {
         self.surround.open = true;
@@ -97,35 +118,13 @@ impl Studio {
         }
         if let Some(((id, send), new)) = done {
             told = self.arrange("Surround panner", |doc| {
-                let own = |t: &brotools_engine::Track| t.props.mark.id() == Some(id);
-                let t = doc
-                    .tracks
-                    .iter()
-                    .position(own)
-                    .ok_or("this track is gone")?;
-                // The other side has a send of its own to the same bus, in the same order.
-                let way = send.map(|id| {
-                    let sends = &doc.tracks[t].routing.sends;
-                    let n = sends.iter().position(|s| s.mark.id() == Some(id));
-                    let n = n.ok_or("this send is gone")?;
-                    let bus = sends[n].bus.clone();
-                    let before = sends[..n].iter().filter(|s| s.bus == bus).count();
-                    Ok::<_, &str>((bus, before))
-                });
-                let way = way.transpose()?;
-                for side in doc.sides(t) {
+                for (side, slot) in sides(doc, (id, send))? {
                     let track = &mut doc.tracks[side];
-                    let to = match &way {
-                        None => Some(&mut track.props.surround),
-                        Some((bus, before)) => {
-                            let mut sends = track.routing.sends.iter_mut();
-                            let same = sends.by_ref().filter(|s| s.bus == *bus);
-                            same.map(|s| &mut s.surround).nth(*before)
-                        }
+                    let to = match slot {
+                        None => &mut track.props.surround,
+                        Some(n) => &mut track.routing.sends[n].surround,
                     };
-                    if let Some(to) = to {
-                        *to = Some(Box::new(new.clone()));
-                    }
+                    *to = Some(Box::new(new.clone()));
                 }
                 Ok(())
             });
@@ -139,21 +138,10 @@ impl Studio {
     }
     /// A hand moves these controls of a panner, as it does a pan: by themselves, or into
     /// the automation.
-    fn ride_room(&mut self, (id, send): Source, rides: &[(Axis, f32)]) -> Result<()> {
+    fn ride_room(&mut self, source: Source, rides: &[(Axis, f32)]) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let own = |t: &brotools_engine::Track| t.props.mark.id() == Some(id);
-        let t = doc
-            .tracks
-            .iter()
-            .position(own)
-            .ok_or("this track is gone")?;
-        let slot = |id| {
-            let mut sends = doc.tracks[t].routing.sends.iter();
-            let n = sends.position(|s| s.mark.id() == Some(id));
-            u8::try_from(n.ok_or("this send is gone")?).map_err(|_| "this send is gone")
-        };
-        let slot = send.map(slot).transpose()?;
-        for side in doc.sides(t) {
+        for (side, slot) in sides(doc, source)? {
+            let slot = slot.map(u8::try_from).transpose()?;
             for &(axis, spot) in rides {
                 self.turn_control(side, riding::What::Room(slot, axis), spot)?;
             }
@@ -285,32 +273,33 @@ impl Window {
             .filter(|t| doc.sides(*t).first() == Some(t));
         let ways = tracks.flat_map(|t| {
             let (own, id) = (&doc.tracks[t], doc.tracks[t].props.mark.id());
+            let off = own.is_automation_off();
             let plays = own.routing.output.as_deref() == Some(name);
             let sends = own.routing.sends.iter().enumerate();
             let sends = sends.filter(|(_, s)| s.bus == name);
             let sends = sends.filter_map(move |(n, s)| {
                 let title = format!("{} · Send {}", own.name, n + 1);
-                Some(((id?, Some(s.mark.id()?)), title, s.surround.as_deref()))
+                Some(((id?, Some(s.mark.id()?)), title, s.surround.as_deref(), off))
             });
             let place = own.props.surround.as_deref();
             let track = id.filter(|_| plays);
-            let track = track.map(|id| ((id, None), own.name.clone(), place));
+            let track = track.map(|id| ((id, None), own.name.clone(), place, off));
             track.into_iter().chain(sends)
         });
         let ways = ways.collect::<Vec<_>>();
         let known = ways.iter().find(|w| Some(w.0) == self.source);
-        let Some((own_id, title, now)) = known.or(ways.first()) else {
+        let Some((own_id, title, now, off)) = known.or(ways.first()) else {
             self.forget();
             ui.label("No track plays or sends into it.");
             return None;
         };
-        let own_id = *own_id;
+        let (own_id, off) = (*own_id, *off);
         self.source = Some(own_id);
         egui::ComboBox::from_id_salt("surround track")
             .width(200.)
             .selected_text(title)
             .show_ui(ui, |ui| {
-                for (id, title, _) in &ways {
+                for (id, title, ..) in &ways {
                     ui.selectable_value(&mut self.source, Some(*id), title);
                 }
             });
@@ -322,7 +311,8 @@ impl Window {
             return place.clicked().then(|| (own_id, Surround::default()));
         };
         let mut own = draft.map_or_else(|| now.clone(), |d| d.1);
-        let live = own.now(cursor);
+        // With its automation off it stands where it was set, and its points rest.
+        let live = if off { own.held() } else { own.now(cursor) };
         let mut at = live.at;
         let mut levels = [live.center, live.lfe];
         let (pad, touch) = ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
@@ -351,7 +341,9 @@ impl Window {
                 let slider = egui::Slider::new(&mut shown, from..=100.).suffix(" %");
                 let slider = ui.add(slider.fixed_decimals(0)).labelled_by(label.id);
                 ui.end_row();
-                let changed = slider.changed();
+                // It also rounds what it shows, which is no change by anybody.
+                let same = shown.round() == (*value * 100.).round();
+                let changed = slider.changed() && (slider.dragged() || !same);
                 if changed {
                     *value = shown / 100.;
                 }
@@ -377,7 +369,7 @@ impl Window {
             ..live.clone()
         };
         let rides = rides.into_iter().map(|a| (a, to.spot(a)));
-        if plays || !own.is_ridden() {
+        if plays || off || !own.is_ridden() {
             self.rides = rides.collect();
         } else {
             // What moves over time gets a point where the cursor stands.
@@ -394,7 +386,8 @@ impl Window {
             if own_id.1.is_none() && matches!(self.chosen, Some(WideStrips::Output(_))) {
                 settled |= ui.checkbox(&mut own.object, "Object").changed();
             }
-            let point = ui.button("Set Point").on_hover_text(
+            let point = ui.add_enabled(!off, egui::Button::new("Set Point"));
+            let point = point.on_hover_text(
                 "Keeps this place at the cursor. From the first point on, moves while it stands still count at the cursor",
             );
             if point.clicked() {
@@ -403,7 +396,7 @@ impl Window {
                 }
                 settled = true;
             }
-            let any = own.is_ridden();
+            let any = !off && own.is_ridden();
             let clear = ui.add_enabled(any, egui::Button::new("Clear Points"));
             if clear.clicked() {
                 own = live.clone();
