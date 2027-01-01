@@ -1286,6 +1286,10 @@ impl Hosting {
     pub fn knobs(&self) -> Arc<Vec<Knob>> {
         self.settings.with(|l| l.knobs())
     }
+    /// Whether it is open as one with a source for its key input has to be, or without.
+    pub(crate) fn fits(&self, keyed: bool) -> bool {
+        self.key.is_none() || self.keyed == keyed
+    }
     /// What its key input is called, if it has one. Of several that is the first.
     pub fn key(&self) -> Option<&str> {
         self.key.as_deref()
@@ -1321,6 +1325,12 @@ impl Hosting {
             Some(why) => Err(why.clone().into()),
             None => Ok(()),
         }
+    }
+    /// Writes into it what the plug-in has by now, and waits for that.
+    pub(crate) fn latest(&self, kept: &mut Foreign) -> std::result::Result<(), String> {
+        self.fetch(HAND).map_err(|e| e.to_string())?;
+        self.note(kept);
+        Ok(())
     }
     pub(crate) fn ask(&self, until: Instant) -> Option<Request> {
         self.settings.ask(until)
@@ -1494,6 +1504,34 @@ impl Host for Hosting {
         self.tail
     }
     fn start(&self, rate: u32) -> Box<dyn Outside> {
+        Box::new(self.far(rate))
+    }
+}
+/// One that is open for a key input while it should be without, or the other way round. What
+/// plays goes on with it, and whoever can wait for the right one does.
+pub(crate) struct Older {
+    pub hosting: Arc<Hosting>,
+    /// The right one is on its way.
+    pub opens: bool,
+}
+impl Host for Older {
+    fn latency(&self) -> usize {
+        self.hosting.latency()
+    }
+    fn tail(&self) -> f64 {
+        Host::tail(&*self.hosting)
+    }
+    fn opens(&self) -> bool {
+        self.opens
+    }
+    fn start(&self, rate: u32) -> Box<dyn Outside> {
+        let mut far = self.hosting.far(rate);
+        far.old = true;
+        Box::new(far)
+    }
+}
+impl Hosting {
+    fn far(&self, rate: u32) -> Far {
         // The helper with the window plays it, unless it does already.
         let seat = (rate == self.rate)
             .then(|| self.window.take_seat())
@@ -1506,7 +1544,7 @@ impl Host for Hosting {
             let mut far = Far::new(to, from, status, LEAD, self.latency(), rate);
             far.keyed = self.keyed;
             far.go_on(last.0, last.1);
-            return Box::new(far);
+            return far;
         }
         let (to, asks) = RingBuffer::new(ROOM);
         let (answers, from) = RingBuffer::new(ROOM);
@@ -1518,7 +1556,7 @@ impl Host for Hosting {
             from: answers,
         };
         self.keep(rate, ends, &status);
-        Box::new(far)
+        far
     }
 }
 
