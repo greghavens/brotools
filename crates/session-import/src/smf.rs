@@ -211,6 +211,11 @@ pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
         .filter_map(|t| t.midi.as_ref())
         .collect::<Vec<_>>();
     let first = tracks.first().ok_or("session has no MIDI tracks")?;
+    if tracks.iter().any(|m| m.events.iter().any(|e| e.muted())) {
+        return Err(
+            "MIDI files cannot store muted notes. Unmute or remove them before export.".into(),
+        );
+    }
     // A tempo map of its own goes first. The file begins at bar 1.
     let song = doc.song.as_ref().map(|s| {
         let mut events = s.events.clone();
