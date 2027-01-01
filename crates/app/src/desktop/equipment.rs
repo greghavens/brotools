@@ -16,8 +16,6 @@ pub(super) type Socket = Arc<Mutex<Option<Gear>>>;
 fn there(socket: &Socket) -> Option<Gear> {
     socket.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
-/// The part of a stamp that is of the plug-ins.
-pub(super) const LOWER: u64 = u32::MAX as u64;
 /// Where players get the plug-ins of others from, and equipment outside.
 #[derive(Clone, Default)]
 pub(super) struct Sources {
@@ -25,16 +23,20 @@ pub(super) struct Sources {
     pub socket: Socket,
 }
 impl Sources {
-    /// Mix equipment into the host identity, keeping the generation intact.
-    pub fn stamp(&self) -> u64 {
-        let gear = there(&self.socket).map_or(0, |g| g.stamp());
-        let plugs = self.plugs.as_ref().map_or(0, Plugs::stamp);
-        (u64::from(gear) << 32) ^ plugs
+    pub fn stamp(&self) -> brotools_engine::SourceStamp {
+        use brotools_engine::plugins::Hosts;
+        brotools_engine::SourceStamp {
+            plugins: Hosts::stamp(self),
+            hardware: self.hardware_stamp(),
+        }
     }
 }
 impl brotools_engine::plugins::Hosts for Sources {
     fn stamp(&self) -> u64 {
-        Self::stamp(self)
+        self.plugs.as_ref().map_or(0, Plugs::stamp)
+    }
+    fn hardware_stamp(&self) -> u32 {
+        there(&self.socket).map_or(0, |g| g.stamp())
     }
     fn host(&self, kept: &Foreign, place: &Place) -> Hosted {
         match &self.plugs {
