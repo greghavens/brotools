@@ -92,8 +92,16 @@ impl Session {
         let mut result = Session::stems(&path, &files)?;
         let frames = result.tracks[0].clips[0].frames;
         let bounds = range.unwrap_or(0..frames);
-        for (t, name) in result.tracks.iter_mut().zip(names) {
-            t.name = name;
+        let mut taken = std::collections::BTreeSet::new();
+        let mut rows = Vec::new();
+        for ((t, name), &index) in result.tracks.iter_mut().zip(names).zip(&indices) {
+            t.name = name.clone();
+            let mut number = 2;
+            while !taken.insert(t.name.to_lowercase()) {
+                t.name = format!("{name} ({number})");
+                number += 1;
+            }
+            rows.push(serde_json::json!({"source_track_index":index,"source_name":self.tracks[index].name,"label":t.name,"file":t.clips[0].media}));
             if t.clips[0].frames != bounds.end - bounds.start {
                 return Err("short stem render".into());
             }
@@ -102,7 +110,7 @@ impl Session {
         result.save_new(&path)?;
         let mapping = serde_json::json!({
             "schema":"brotools.stems/1","start_frame":bounds.start,"end_exclusive":bounds.end,
-            "source_track_indices":indices,"sample_rate":self.sample_rate,"path":title,"kind":kind,
+            "source_track_indices":indices,"stems":rows,"sample_rate":self.sample_rate,"path":title,"kind":kind,
             "scope":"Contributors to the selected path, in track order. Wide paths split each track into speaker channels."
         });
         publish(&root.join("Stems.json"), |f| {
