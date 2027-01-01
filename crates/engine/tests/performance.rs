@@ -119,7 +119,7 @@ fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
         .as_mut()
         .unwrap()
         .properties = Some(Default::default());
-    assert_eq!(pitches(&live.heard()?), [60, 62, 66, 67]);
+    assert_eq!(pitches(live.heard()?.as_ref()), [60, 62, 66, 67]);
     live.tracks[0].clips[0]
         .props
         .notes
@@ -130,10 +130,10 @@ fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
         ..Default::default()
     });
     let mut loaded: Session = serde_json::from_str(&serde_json::to_string(&live)?)?;
-    assert_eq!(pitches(&loaded.heard()?), [48, 50, 66, 67]);
+    assert_eq!(pitches(loaded.heard()?.as_ref()), [48, 50, 66, 67]);
     assert_eq!(pitches(&loaded), [60, 62, 64, 65]);
     loaded.tracks[0].clips[1].muted = true;
-    assert_eq!(pitches(&loaded.heard()?), [48, 50]);
+    assert_eq!(pitches(loaded.heard()?.as_ref()), [48, 50]);
     loaded.tracks[0].clips[1].muted = false;
     loaded.write_midi_properties(0)?;
     assert_eq!(pitches(&loaded), [48, 50, 66, 67]);
