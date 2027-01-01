@@ -44,6 +44,8 @@ pub use elastic::{Elastic, Live, MOST_CENTS, Stretched, Warp, WarpEdit, WarpMark
 mod folders;
 mod follow;
 pub use follow::Moved;
+mod field;
+pub use field::FieldMatches;
 mod freeze;
 pub use freeze::Frozen;
 mod grouping;
