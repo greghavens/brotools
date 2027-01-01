@@ -77,6 +77,8 @@ pub(super) struct Freezer {
     import: bool,
     /// Bounce the mix as fast as it goes, and not as it is heard.
     offline: bool,
+    /// The mix goes to equipment outside, which takes real time.
+    outside: bool,
     /// Folder beside the session, and the one chosen last.
     inside: String,
     folder: PathBuf,
@@ -126,6 +128,7 @@ impl Default for Freezer {
             place: Place::Session,
             import: false,
             offline: true,
+            outside: false,
             inside: "Bounced Files".into(),
             folder: std::env::home_dir().unwrap_or_default(),
         }
@@ -820,6 +823,7 @@ impl Studio {
         let rate = self.doc.as_ref().map_or(0, |d| d.sample_rate);
         let doc = self.doc.as_ref();
         let aside = doc.is_some_and(|d| d.have_aside(&self.freezer.commit.tracks, false));
+        self.freezer.outside = self.needs_real_time();
         egui::Modal::new("track render".into()).show(ctx, |ui| match dialog {
             Dialog::Commit => {
                 self.freezer
@@ -879,7 +883,7 @@ impl Studio {
                 options.sources = sources.map(|s| s.0.clone()).collect();
                 let import = self.freezer.import;
                 let (to, from) = std::sync::mpsc::channel();
-                let heard = !self.freezer.offline;
+                let heard = !self.freezer.offline || self.needs_real_time();
                 let mut channels = 0;
                 if heard {
                     // It has the output to itself.
@@ -1196,8 +1200,15 @@ impl Freezer {
         self.import &= fits;
         let import = egui::Checkbox::new(&mut self.import, "Import After Bounce");
         ui.add_enabled(fits, import);
-        ui.checkbox(&mut self.offline, "Offline")
-            .on_hover_text("Turn this off to bounce in real time and hear it");
+        let mut on = self.offline && !self.outside;
+        let tick = ui.add_enabled(!self.outside, egui::Checkbox::new(&mut on, "Offline"));
+        let tick = tick.on_hover_text("Turn this off to bounce in real time and hear it");
+        if tick.changed() {
+            self.offline = on;
+        }
+        if self.outside {
+            ui.label("Hardware inserts only play in real time");
+        }
         finish(ui, "Bounce", ok, cancel);
     }
     /// Where the files go.
