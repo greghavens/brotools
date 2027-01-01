@@ -35,6 +35,7 @@ pub(super) fn show(
                 .show(ctx, |ui| add(ui));
             return (open, None);
         }
+        start::tell_window(ctx);
         // Help wraps in a narrow window, and is not cut off at its edge.
         let style = ctx.style();
         let room = ctx.content_rect().width() - 24.;
@@ -61,8 +62,10 @@ pub(super) fn show(
 pub(super) fn session_key(i: &mut egui::InputState, typing: bool) -> Option<Action> {
     let key = tape_key(i);
     if key.is_some() || typing {
-        key
-    } else if live::play_key(i) {
+        return key;
+    }
+    start::drop_rest(i);
+    if live::play_key(i) {
         Some(Action::Play)
     } else {
         let undo = struck(i, egui::Key::Z).filter(|m| m.command);
@@ -84,7 +87,7 @@ fn place_struck(i: &egui::InputState) -> Option<Action> {
     let enter = struck(i, egui::Key::Enter);
     if presses(i, egui::Key::Enter) > 0 {
         Some(Action::Seek(0))
-    } else if enter.is_some_and(|m| m.command && !m.alt && !m.shift) {
+    } else if enter.is_some_and(|m| start::exact(m, egui::Modifiers::COMMAND)) {
         Some(Action::Seek(END))
     } else {
         (presses(i, egui::Key::Home) > 0).then_some(Action::Home)
@@ -93,14 +96,11 @@ fn place_struck(i: &egui::InputState) -> Option<Action> {
 /// The keys for recording, which every window of its own hears, also while
 /// something is typed.
 pub(super) fn tape_key(i: &mut egui::InputState) -> Option<Action> {
-    tape_keys(i, cfg!(target_os = "macos"))
-}
-pub(super) fn tape_keys(i: &mut egui::InputState, mac: bool) -> Option<Action> {
     if live::cancel_key(i) {
         Some(Action::Cancel)
     } else if let Some(records) = live::online_key(i) {
         Some(Action::Online(records))
-    } else if mac && live::pause_key(i) {
+    } else if live::pause_key(i) {
         // Before the windows look for Space, whatever is held with it.
         Some(Action::Pause)
     } else if live::record_key(i) {
