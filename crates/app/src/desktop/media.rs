@@ -5,6 +5,11 @@ mod candidate_tests {
     use super::*;
     #[test]
     fn name_matches_do_not_authorize_relinking() -> Result<()> {
+        for (name, exact) in [(true, false), (false, true), (true, true), (false, false)] {
+            assert_eq!(Match::Exact.accepts(name, exact), exact);
+            assert_eq!(Match::Name.accepts(name, exact), name);
+            assert_eq!(Match::Both.accepts(name, exact), name && exact);
+        }
         let mut w = super::super::tools::tests::Window::new()?;
         let mut doc = w.studio.doc.take().unwrap();
         doc.tracks.truncate(1);
@@ -50,12 +55,27 @@ pub(super) type Job = thread::JoinHandle<std::result::Result<PathBuf, String>>;
 
 type Scan = thread::JoinHandle<std::result::Result<Vec<brotools_engine::MediaCandidates>, String>>;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Match {
+    #[default]
+    Exact,
+    Name,
+    Both,
+}
+impl Match {
+    fn accepts(self, name: bool, exact: bool) -> bool {
+        match self {
+            Self::Name => name,
+            Self::Exact => exact,
+            Self::Both => name && exact,
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Candidates {
     scan: Option<Scan>,
     rows: Vec<brotools_engine::MediaCandidates>,
-    name: bool,
-    content: bool,
+    filter: Match,
     error: String,
 }
 impl Studio {
@@ -82,7 +102,6 @@ impl Studio {
             })?;
         self.candidates = Some(Candidates {
             scan: Some(scan),
-            content: true,
             ..Default::default()
         });
         Ok(())
@@ -116,8 +135,9 @@ impl Studio {
                 ui.label("No missing or changed audio references.");
             } else {
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(&mut w.name, "Same filename");
-                    ui.checkbox(&mut w.content, "Exact contents");
+                    ui.radio_value(&mut w.filter, Match::Exact, "Exact contents");
+                    ui.radio_value(&mut w.filter, Match::Name, "Same filename");
+                    ui.radio_value(&mut w.filter, Match::Both, "Both");
                 });
                 egui::ScrollArea::vertical()
                     .max_height(ctx.content_rect().height() * 0.55)
@@ -126,12 +146,12 @@ impl Studio {
                             ui.strong(row.source.display().to_string());
                             let mut shown = false;
                             for path in &row.exact {
-                                if !w.name || row.by_name.as_ref() == Some(path) {
+                                if w.filter.accepts(row.by_name.as_ref() == Some(path), true) {
                                     ui.label(format!("Exact · {}", path.display()));
                                     shown = true;
                                 }
                             }
-                            if !w.content
+                            if w.filter.accepts(true, false)
                                 && let Some(path) = &row.by_name
                                 && !row.exact.contains(path)
                             {
