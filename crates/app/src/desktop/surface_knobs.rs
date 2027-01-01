@@ -321,7 +321,11 @@ impl Studio {
                 let Some(doc) = &self.doc else { return };
                 // Only what is enabled for automation is written.
                 let all = riding::plugs::choices(&doc.tracks[i], list.slot);
-                let own = |w: &What| matches!(w, What::Plugin(_, p) if usize::from(*p) == n);
+                let id = match &list.knobs {
+                    Some(knobs) => knobs.get(n).map(|k| k.id),
+                    None => u32::try_from(n).ok(),
+                };
+                let own = |w: &What| matches!(w, What::Plugin(_, p) if Some(*p) == id);
                 all.iter()
                     .filter(|c| c.2 && own(&c.0))
                     .map(|c| c.0)
