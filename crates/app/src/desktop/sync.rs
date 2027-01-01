@@ -4,12 +4,13 @@
 //! What arrives waits in a queue that has an end, and is looked at once in a frame of the
 //! window. What is sent goes out on a thread of its own. Playback keeps the clock of the
 //! audio device, so a code that runs at another speed drifts, which the window tells.
+use super::machine::{Deck, Mail, State};
 use super::*;
 use crate::ltc::{kind, labelled};
 use brotools_engine::timecode::{Rate, Timecode};
 use brotools_surface::{
     Names,
-    timecode::{Code, Heard, Input, Machine, Output, Reader, command, full, quarter},
+    timecode::{Code, Heard, Input, Machine, Output, Reader, full, quarter},
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -251,41 +252,53 @@ struct Board {
     machine: Option<String>,
     /// A port is there again after something was lost, so all has to be told anew.
     anew: bool,
-    /// It is that of the machines.
-    back: bool,
-}
-enum Say {
-    /// To those that hear the code.
-    Code(Vec<u8>),
-    /// To the machines.
-    Machine(Vec<u8>),
+    /// What goes to the machine.
+    mail: Mail,
 }
 type Message = (Instant, Vec<u8>);
 struct Worker {
     heard: Receiver<Message>,
-    say: SyncSender<Say>,
+    say: SyncSender<Vec<u8>>,
     board: Arc<Mutex<Board>>,
     stop: Arc<AtomicBool>,
+    /// The machine that it serves: its port and its number.
+    to: (String, u8),
 }
 impl Worker {
-    fn start(setup: Setup, ctx: egui::Context) -> Result<Self> {
+    fn start(setup: Setup, mail: Mail, ctx: egui::Context) -> Result<Self> {
         let (tell, heard) = sync_channel(1024);
         let (say, said) = sync_channel(64);
-        let board = Arc::new(Mutex::new(Board::default()));
+        let board = Arc::new(Mutex::new(Board {
+            mail,
+            ..Default::default()
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let (theirs, ended) = (board.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("timecode".into());
-        thread.spawn(move || run(&setup, &tell, &said, &theirs, &ended, &ctx))?;
+        let to = (setup.master_port.clone(), setup.master_id);
+        thread.spawn(move || {
+            let mut machines = Port::new();
+            run(&setup, &tell, &said, &theirs, &ended, &ctx, &mut machines);
+            // Nobody lets go of a machine that may still record.
+            while open(&theirs).mail.owes() {
+                deliver(&setup, &mut machines, &theirs);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })?;
         Ok(Self {
             heard,
             say,
             board,
             stop,
+            to,
         })
     }
     fn board(&self) -> std::sync::MutexGuard<'_, Board> {
-        self.board.lock().unwrap_or_else(PoisonError::into_inner)
+        open(&self.board)
     }
+}
+fn open(board: &Mutex<Board>) -> std::sync::MutexGuard<'_, Board> {
+    board.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -331,17 +344,40 @@ impl Port<Output> {
         self.lost |= self.open.is_none();
     }
 }
+/// Sends the machine all there is for it, one after the other, as an end can come between.
+fn deliver(setup: &Setup, machines: &mut Port<Output>, board: &Mutex<Board>) {
+    machines.look(setup.master && !setup.master_port.is_empty(), || {
+        Output::open(&setup.master_port)
+    });
+    loop {
+        if machines.open.is_none() {
+            return open(board).mail.absent();
+        }
+        let next = {
+            let mail = &mut open(board).mail;
+            mail.open = true;
+            mail.next(Instant::now())
+        };
+        let Some((run, what, message)) = next else {
+            return;
+        };
+        machines.send(&message);
+        if machines.open.is_some() {
+            open(board).mail.done(run, what);
+        }
+    }
+}
 fn run(
     setup: &Setup,
     tell: &SyncSender<Message>,
-    said: &Receiver<Say>,
+    said: &Receiver<Vec<u8>>,
     board: &Mutex<Board>,
     stop: &AtomicBool,
     ctx: &egui::Context,
+    machines: &mut Port<Output>,
 ) {
     let mut input = Port::<Input>::new();
     let mut code = Port::<Output>::new();
-    let mut machines = Port::<Output>::new();
     let mut clock = Generator::default();
     let spoken = Arc::new(AtomicBool::new(false));
     while !stop.load(Relaxed) {
@@ -362,16 +398,13 @@ fn run(
         code.look(setup.generates && !setup.generator.is_empty(), || {
             Output::open(&setup.generator)
         });
-        machines.look(setup.master && !setup.master_port.is_empty(), || {
-            Output::open(&setup.master_port)
-        });
+        deliver(setup, machines, board);
         let (source, anew) = {
-            let mut board = board.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut board = open(board);
             let errors = [&input.error, &code.error, &machines.error];
             board.errors = errors.into_iter().flatten().cloned().collect();
             board.machine = machines.error.clone();
-            board.back |= machines.open.is_some() && machines.lost;
-            for port in [&mut code, &mut machines] {
+            for port in [&mut code, machines] {
                 board.anew |= port.open.is_some() && std::mem::take(&mut port.lost);
             }
             (board.source.clone(), board.anew)
@@ -391,8 +424,7 @@ fn run(
             }
         }
         match said.recv_timeout(rest) {
-            Ok(Say::Code(message)) => code.send(&message),
-            Ok(Say::Machine(message)) => machines.send(&message),
+            Ok(message) => code.send(&message),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -468,47 +500,6 @@ struct Told {
     records: bool,
     cursor: u64,
 }
-/// The machine that the transport can drive in place of the session. It never answers, so
-/// this is what it was asked for, and its timecode tells the rest.
-#[derive(Default)]
-pub(super) struct Reel {
-    /// The transport drives it.
-    on: bool,
-    pub rolls: bool,
-    pub records: bool,
-    /// Record is down for the next Play.
-    ready: bool,
-    /// It was sent here, and has not played since.
-    rests: Option<u64>,
-    /// It is to record from here on, and whether the code was seen ahead of that.
-    punch: Option<(u64, bool)>,
-    /// It was told to end while the session followed it.
-    halts: bool,
-    /// What has yet to go out, in this order: the end of a recording, a stop, a place,
-    /// Play and Record.
-    owed: [Option<Machine>; 5],
-}
-impl Reel {
-    /// Record waits for Play, or for a place of the code.
-    pub fn waits(&self) -> bool {
-        self.ready || self.punch.is_some()
-    }
-    fn end_record(&mut self) {
-        if std::mem::take(&mut self.records) {
-            self.owed[0] = Some(Machine::RecordEnd);
-        }
-        (self.owed[4], self.punch) = (None, None);
-    }
-    fn halt(&mut self, how: Machine) {
-        self.end_record();
-        (self.rolls, self.ready, self.rests) = (false, false, None);
-        (self.owed[1], self.owed[2], self.owed[3]) = (Some(how), None, None);
-    }
-    fn record(&mut self) {
-        (self.owed[4], self.records) = (Some(Machine::Record), true);
-        (self.ready, self.punch) = (false, None);
-    }
-}
 #[derive(Default)]
 pub(super) struct Sync {
     setup: Setup,
@@ -544,12 +535,11 @@ pub(super) struct Sync {
     drift: f64,
     trouble: String,
     told: Told,
-    reel: Reel,
-    /// So many samples pass before what plays now begins, for the machines to get there.
-    lead: u64,
-    /// The ends of a recording and of playback that others have yet to hear, whatever has
-    /// begun since.
-    owed: [bool; 2],
+    pub deck: Deck,
+    /// Older threads, which still owe a machine its end.
+    leaving: Vec<Arc<Mutex<Board>>>,
+    /// Where the player of what begins now starts, and how much passes before that.
+    start: Option<(u64, u64)>,
     #[cfg(test)]
     pub fake: Vec<Message>,
 }
@@ -563,13 +553,20 @@ impl Sync {
     }
     /// Uses the ports that are set up now.
     fn connect(&mut self, ctx: &egui::Context) {
-        self.worker = None;
-        self.reel = Reel {
-            on: self.reel.on && self.setup.master,
-            ..Default::default()
-        };
+        self.leave_machine();
+        self.deck.on &= self.setup.master;
+        let mut mail = Mail::new(self.setup.master_id);
+        if let Some(old) = self.worker.take() {
+            let (port, last) = &old.to;
+            // Two threads cannot both have the port.
+            if self.setup.master && *port == self.setup.master_port && *last == self.setup.master_id
+            {
+                mail = old.board().mail.handed_on(self.setup.master_id);
+            }
+            self.leaving.push(old.board.clone());
+        }
         if !self.setup.is_idle() {
-            match Worker::start(self.setup.clone(), ctx.clone()) {
+            match Worker::start(self.setup.clone(), mail, ctx.clone()) {
                 Ok(worker) => self.worker = Some(worker),
                 Err(e) => self.trouble = e.to_string(),
             }
@@ -631,11 +628,6 @@ impl Sync {
         let new = [std::mem::take(&mut self.fake), new].concat();
         new
     }
-    /// Returns whether it is on its way.
-    fn say(&self, what: Say) -> bool {
-        let worker = self.worker.as_ref();
-        worker.is_none_or(|w| w.say.try_send(what).is_ok())
-    }
     /// Any hand on the transport takes it offline, also while it waits for the code. What
     /// plays goes on.
     pub fn hand(&mut self) {
@@ -644,22 +636,33 @@ impl Sync {
             self.forget();
         }
     }
-    /// What the machine was asked for, if the transport drives that.
-    pub fn machine(&self) -> Option<&Reel> {
-        Some(&self.reel).filter(|r| r.on)
+    /// The machine, if the transport drives it.
+    pub fn machine(&self) -> Option<&Deck> {
+        Some(&self.deck).filter(|d| d.on)
+    }
+    /// Does this with the machine, if there is one.
+    fn with_deck(&mut self, act: impl FnOnce(&mut Deck, &mut Mail)) {
+        if let Some(worker) = &self.worker {
+            act(&mut self.deck, &mut worker.board().mail);
+        }
+    }
+    /// Every way out of what the machine does now: another session, another port, an error
+    /// or the end.
+    pub fn leave_machine(&mut self) {
+        self.with_deck(Deck::leave);
     }
     /// How many samples a machine needs to get along with what begins at `at`.
     pub fn machine_lead(&self, code: Timecode, at: u64, hz: u32) -> u64 {
-        if !self.setup.master || self.reel.on {
+        if !self.setup.master || self.deck.on {
             return 0;
         }
         let lead = code.rate.sample_of(self.setup.preroll.into(), hz);
         // No code comes before midnight.
         lead.min(code.origin(hz).saturating_add(at))
     }
-    /// So much really passes before it.
-    pub fn set_lead(&mut self, lead: u64) {
-        self.lead = lead;
+    /// Where the player starts, and how much really passes before it.
+    pub fn starts(&mut self, at: u64, passes: u64) {
+        self.start = Some((at, passes));
     }
     /// Nothing that was heard counts any more.
     fn forget(&mut self) {
@@ -684,7 +687,7 @@ impl Sync {
     fn silent(&self, now: Instant, rate: Rate) -> bool {
         let runs = self.follow == Follow::Runs;
         // Without end, but not for a machine that was told to stop.
-        let jams = runs && !self.reel.halts && self.setup.freewheel == Freewheel::Jam;
+        let jams = runs && !self.deck.halts && self.setup.freewheel == Freewheel::Jam;
         let Some(chase) = &self.chase else {
             return !jams;
         };
@@ -704,13 +707,31 @@ fn label_at(code: Timecode, at: u64, lead: u64, hz: u32) -> [u32; 4] {
     let place = code.origin(hz).saturating_add(at).saturating_sub(lead);
     labelled(code.rate, code.rate.frame_at(place, hz))
 }
+impl Drop for Sync {
+    /// The end of all. A machine that is there is told first.
+    fn drop(&mut self) {
+        self.leave_machine();
+        let all = self.worker.iter().map(|w| &w.board).chain(&self.leaving);
+        let all = all.cloned().collect::<Vec<_>>();
+        self.worker = None;
+        let until = Instant::now() + Duration::from_millis(500);
+        let owes = |board: &Arc<Mutex<Board>>| {
+            let mail = &open(board).mail;
+            mail.open && mail.owes()
+        };
+        while all.iter().any(owes) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
 impl Studio {
-    /// Whether the transport drives a machine or the session. What plays from here ends.
+    /// Whether the transport drives a machine or the session. What either does now ends.
     fn drive_machine(&mut self, on: bool) {
         if (self.playback.is_some() || self.aside) && !self.follows_code() {
             self.action(Action::Stop);
         }
-        self.sync.reel = Reel {
+        self.sync.leave_machine();
+        self.sync.deck = Deck {
             on: on && self.sync.setup.master,
             ..Default::default()
         };
@@ -719,7 +740,7 @@ impl Studio {
     pub(super) fn transport_choice(&mut self, ui: &mut egui::Ui) {
         ui.label("Transport");
         let busy = self.tape.live.is_some() || self.recording.is_some();
-        let (on, can) = (self.sync.reel.on, self.sync.setup.master && !busy);
+        let (on, can) = (self.sync.deck.on, self.sync.setup.master && !busy);
         if skin::radio(ui, !on, "Bro Tools").clicked() && on && !busy {
             self.drive_machine(false);
             ui.close();
@@ -733,149 +754,133 @@ impl Studio {
             "Turn on MIDI Machine Control Master in Setup > Peripherals > Machine Control first",
         );
     }
+    /// Why the machine cannot be asked for anything.
+    fn no_machine(&self) -> Option<String> {
+        if self.sync.setup.master_port.is_empty() {
+            let why = "choose a MIDI Out Port in Setup > Peripherals > Machine Control";
+            return Some(why.into());
+        }
+        self.sync.worker.as_ref()?.board().machine.clone()
+    }
     /// Sends this to the machine if the transport drives that. What the session plays by
     /// itself still hears it instead. Returns whether it is done.
     pub(super) fn drives_machine(&mut self, a: &Action) -> bool {
         let follows = self.follows_code();
         let session = self.playback.is_some() || self.tape.live.is_some();
         let free = follows || !session && self.recording.is_none();
-        let Some(doc) = self.doc.as_ref().filter(|_| free && !self.sync.own) else {
+        let deck = &self.sync.deck;
+        let Some(doc) = self
+            .doc
+            .as_ref()
+            .filter(|_| deck.on && free && !self.sync.own)
+        else {
             return false;
         };
         let (code, hz) = (doc.timecode, doc.sample_rate);
-        let Sync {
-            reel,
-            setup,
-            online,
-            ..
-        } = &mut self.sync;
-        if !reel.on {
+        let runs = deck.state != State::Rests || follows && !deck.halts;
+        let ends = match a {
+            Action::Stop | Action::Home => true,
+            Action::Play | Action::Pause => runs,
+            Action::Cancel => {
+                self.sync.leave_machine();
+                // What the session does goes on to its own end.
+                return false;
+            }
+            Action::Seek(_) | Action::Record => false,
+            _ => return false,
+        };
+        if ends {
+            // Nor does a take of the session begin later.
+            self.tape.ready = false;
+            self.drop_wait();
+            (self.sync.once, self.sync.waits, self.sync.again) = (false, None, false);
+        }
+        if matches!(a, Action::Stop | Action::Home) && follows && self.sync.deck.halts {
+            // It did not do as it was told, so the session ends by itself.
             return false;
         }
-        let label = |at: u64, lead: u64| {
-            let frame = code.rate.sample_of(1_000, hz) as f64 / 1_000.;
-            // The session is later than the code by this.
-            let late = (f64::from(setup.offset) * frame) as i64;
-            let at = (code.origin(hz) + at).saturating_add_signed(-late);
-            let own = Timecode { start: 0, ..code };
-            Machine::Locate(label_at(own, at, lead, hz))
-        };
-        let runs = reel.rolls || follows && !reel.halts;
+        if let Some(e) = self.no_machine().filter(|_| !ends) {
+            self.status = format!("Error · {e}");
+            return true;
+        }
         let mut to = None;
         match a {
-            // It did not do as it was told, so the session ends by itself.
-            Action::Stop | Action::Home if follows && reel.halts => return false,
-            Action::Record if reel.records => reel.end_record(),
-            Action::Record if runs => reel.record(),
-            Action::Play | Action::Record if !runs => {
-                reel.ready |= matches!(a, Action::Record);
-                let from = reel.rests.take();
-                // Offline the session has nothing to get along with.
-                let need = code.rate.sample_of(setup.preroll.into(), hz);
-                let need = if *online { need } else { 0 };
-                let from = from.filter(|_| need > 0);
-                if let Some(at) = from {
-                    reel.owed[2] = Some(label(at, need));
-                }
-                (reel.owed[3], reel.rolls, reel.halts) = (Some(Machine::Deferred), true, false);
-                match from {
-                    Some(at) if reel.ready => (reel.punch, reel.ready) = (Some((at, false)), false),
-                    _ if reel.ready => reel.record(),
-                    _ => {}
-                }
-            }
-            Action::Pause if !runs => {}
-            Action::Pause => {
-                reel.halt(Machine::Pause);
-                reel.halts = follows;
-            }
-            Action::Play | Action::Stop | Action::Home => {
-                reel.halt(Machine::Stop);
-                reel.halts = follows;
+            Action::Play | Action::Stop | Action::Home | Action::Pause if ends => {
+                let how = match a {
+                    Action::Pause => Machine::Pause,
+                    _ => Machine::Stop,
+                };
+                self.sync.with_deck(|deck, mail| deck.stop(mail, how));
+                self.sync.deck.halts = follows;
                 to = matches!(a, Action::Home).then_some(0);
             }
+            Action::Record => self.record_on_machine(),
+            Action::Play if self.sync.deck.ready => self.record_on_machine(),
+            Action::Play => self.sync.with_deck(Deck::play),
             Action::Seek(at) => to = Some(*at),
-            _ => return false,
+            _ => {}
         }
         if let Some(at) = to {
-            reel.end_record();
-            // What is sent to a place stops there, so it is told to go on.
-            reel.owed[2] = Some(label(at, 0));
-            let goes_on = runs && matches!(a, Action::Seek(_));
-            reel.owed[3] = goes_on.then_some(Machine::Deferred);
-            reel.rests = (!goes_on).then_some(at);
+            let frame = code.rate.sample_of(1_000, hz) as f64 / 1_000.;
+            // The session is later than the code by this.
+            let late = (f64::from(self.sync.setup.offset) * frame) as i64;
+            let place = (code.origin(hz) + at).saturating_add_signed(-late);
+            let label = labelled(code.rate, code.rate.frame_at(place, hz));
+            let goes_on = runs && !ends;
+            self.sync.with_deck(|deck, mail| {
+                deck.locate(mail, label, kind(code.rate).0);
+                if goes_on {
+                    deck.play(mail);
+                }
+            });
             if !session {
                 self.by_code(|s| s.action(Action::Seek(at)));
             }
         }
-        self.tell_machine();
         true
+    }
+    /// The only way to a recording on the machine that the transport drives: a hand that
+    /// wants it now, where the machine is. Online the session would follow it, and nobody
+    /// could tell where it is before its code comes.
+    fn record_on_machine(&mut self) {
+        if self.sync.deck.records() {
+            self.sync.with_deck(Deck::end_record);
+        } else if self.sync.online {
+            self.sync.deck.ready = false;
+            self.status = "Error · go offline to record on the machine".into();
+        } else {
+            self.sync.with_deck(Deck::record);
+        }
     }
     /// The Record button while the transport drives a machine.
     pub(super) fn machine_record(&mut self) -> bool {
-        let runs = self.follows_code() || self.sync.reel.rolls;
-        let reel = &mut self.sync.reel;
-        if !reel.on {
+        let deck = &mut self.sync.deck;
+        if !deck.on {
             return false;
         }
-        if reel.punch.take().is_some() {
-            return true;
-        } else if runs || reel.records {
+        if deck.state != State::Rests || self.sync.online {
             return self.drives_machine(&Action::Record);
         }
-        reel.ready ^= true;
+        deck.ready ^= true;
         true
     }
-    /// Sends what it is asked for, as far as there is room.
-    fn tell_machine(&mut self) -> bool {
-        let Some(doc) = self.doc.as_ref().filter(|_| self.sync.reel.on) else {
-            return true;
-        };
-        let (kind, _) = kind(doc.timecode.rate);
-        let id = self.sync.setup.master_id;
-        let missing = match &self.sync.worker {
-            _ if self.sync.setup.master_port.is_empty() => {
-                Some("choose a MIDI Out Port in Setup > Peripherals > Machine Control".into())
-            }
-            Some(worker) => worker.board().machine.clone(),
-            None => None,
-        };
-        if let Some(e) = missing.filter(|_| self.sync.reel.owed != [None; 5]) {
-            // Nothing of this comes later, when nobody expects it.
-            self.sync.reel = Reel {
-                on: true,
-                ..Default::default()
-            };
-            self.status = format!("Error · {e}");
-            return true;
+    /// Tells what did not get through to a machine.
+    fn hear_of_machines(&mut self) {
+        let sync = &mut self.sync;
+        let own = sync.worker.as_ref().and_then(|w| w.board().mail.told());
+        if own.is_some() {
+            (sync.deck.state, sync.deck.ready) = (State::Rests, false);
         }
-        for n in 0..self.sync.reel.owed.len() {
-            let Some(what) = self.sync.reel.owed[n] else {
-                continue;
-            };
-            if !self.sync.say(Say::Machine(command(id, what, kind))) {
-                return false;
-            }
-            self.sync.reel.owed[n] = None;
-        }
-        true
-    }
-    /// Has it record once its code comes to the place.
-    fn punch_machine(&mut self, now: Instant, hz: u32) {
-        let chase = self.sync.chase.as_ref();
-        let chase = chase.filter(|c| c.good >= 2 && !c.jumped);
-        let here = chase.and_then(|c| self.online_place(c.now(now, hz)));
-        let Some((here, (at, seen))) = here.zip(self.sync.reel.punch) else {
-            return;
-        };
-        let left = at as f64 - here;
-        if left > 0. {
-            self.sync.reel.punch = Some((at, true));
-        } else if seen && left > f64::from(hz) / -4. {
-            self.sync.reel.record();
-        } else if seen {
-            self.sync.reel.punch = None;
-            self.status = "Error · the machine went past the place where it was to record".into();
+        // Their threads let go of them at the end.
+        sync.leaving.retain(|b| Arc::strong_count(b) > 1);
+        let old = sync.leaving.iter().filter_map(|b| open(b).mail.told());
+        let all = old.chain(own).collect::<Vec<_>>();
+        if all.contains(&true) {
+            self.status = "Error · the machine could not be told to stop, and may still record. \
+                 Stop it by hand"
+                .into();
+        } else if !all.is_empty() && sync.deck.on {
+            self.status = "Error · the machine was not reached".into();
         }
     }
     /// Online or not. Going offline ends what the code has started.
@@ -892,6 +897,7 @@ impl Studio {
             self.by_code(|s| s.action(Action::Stop));
         }
         self.sync.forget();
+        self.sync.deck.ready = false;
         self.sync.online = !was;
         self.sync.trouble.clear();
     }
@@ -993,31 +999,29 @@ impl Studio {
                     // An end always counts, and nothing else while a dialog is open.
                     let ends = matches!(what, Machine::Stop | Machine::RecordEnd);
                     // One that is driven from here has no say.
-                    let remote = self.sync.setup.remote && !self.sync.reel.on;
+                    let remote = self.sync.setup.remote && !self.sync.deck.on;
                     if remote && ours && (free || ends) {
                         self.do_for_machine(what, code, hz);
                         self.sync.told = self.standing_for_others();
-                        (self.sync.jumped, self.sync.owed) = (false, [false; 2]);
+                        self.sync.jumped = false;
                     }
                 }
             }
         }
         if let Some((code, hz)) = clock.filter(|_| self.sync.online) {
             self.chase(now, code.rate, hz, free);
-            self.punch_machine(now, hz);
             ctx.request_repaint_after(Duration::from_millis(15));
-        } else {
-            // It was to record by the code.
-            self.sync.reel.punch = None;
         }
         // Once it has stopped, the next one is a new one.
-        self.sync.reel.halts &= self.follows_code();
-        if !self.tell_machine() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
+        self.sync.deck.halts &= self.follows_code();
         self.tell_others(ctx);
+        self.hear_of_machines();
     }
     fn stop_by_code(&mut self) {
+        // The machine stands still, jumps, or its code is gone. No tape goes on with that.
+        if self.sync.machine().is_some_and(Deck::records) {
+            self.sync.leave_machine();
+        }
         self.sync.again = self.sync.waits.is_some();
         self.by_code(|s| s.action(Action::Stop));
         self.sync.follow = Follow::Waits;
@@ -1049,12 +1053,20 @@ impl Studio {
             }
         }
         let runs = self.sync.follow == Follow::Runs;
+        // However long the session goes on without code, a tape does not record then.
+        let chase = self.sync.chase.as_ref();
+        let old = chase.is_none_or(|c| now.saturating_duration_since(c.at) > SOON);
+        if runs && old && self.sync.machine().is_some_and(Deck::records) {
+            self.sync.leave_machine();
+        }
         if self.sync.silent(now, rate) {
             // What is left of the old place must not start anything later.
             self.sync.chase = None;
             if runs {
                 self.sync.reader = Reader::default();
-                (self.sync.reel.rolls, self.sync.reel.records) = (false, false);
+                if self.sync.deck.on {
+                    self.sync.leave_machine();
+                }
                 self.stop_by_code();
             }
         }
@@ -1131,7 +1143,7 @@ impl Studio {
         self.quiet_auditions();
         self.set_out_from(at);
         self.settle_point();
-        self.sync.lead = 0;
+        self.sync.start = None;
         self.sync.follow = Follow::Runs;
         let done = if self.tape.ready {
             (self.sync.takes, self.sync.due) = (true, due);
@@ -1201,6 +1213,7 @@ impl Studio {
         let live = self.tape.live.as_ref().map(live::Live::standing);
         Told {
             plays: plays && live.is_none_or(|l| l[1]),
+            // What is counted or waited for ahead of it is no part of a recording.
             records: live.is_some_and(|l| l[0]),
             cursor: self.cursor,
         }
@@ -1210,20 +1223,23 @@ impl Studio {
     fn tell_others(&mut self, ctx: &egui::Context) {
         let now = self.standing_for_others();
         let Some((worker, doc)) = self.sync.worker.as_ref().zip(self.doc.as_ref()) else {
-            (self.sync.told, self.sync.jumped, self.sync.owed) = (now, false, [false; 2]);
+            (self.sync.told, self.sync.jumped) = (now, false);
             return;
         };
         let (code, hz) = (doc.timecode, doc.sample_rate);
         let (kind, _) = kind(code.rate);
         let lead = self.sync.machine_lead(code, now.cursor, hz);
         let [label, ahead] = [0, lead].map(|lead| label_at(code, now.cursor, lead, hz));
+        // No code comes before midnight, so the machine waits there for the rest of it.
+        let start = self.sync.start.filter(|_| now.plays);
+        let most = start.map_or(0, |(at, passes)| passes.min(code.origin(hz) + at));
+        let starts = start.map_or(label, |(at, _)| label_at(code, at, most, hz));
+        let left = self.playback.as_ref().filter(|_| start.is_some());
+        let early = left.is_some_and(|p| p.ctrl.waits.load(Relaxed) > most);
         let Setup {
-            generates,
-            master,
-            master_id: id,
-            ..
+            generates, master, ..
         } = self.sync.setup;
-        let (anew, back) = {
+        let anew = {
             let mut board = worker.board();
             let own = self.playback.as_ref().filter(|_| generates && now.plays);
             board.source = own.map(|p| Source {
@@ -1231,75 +1247,66 @@ impl Studio {
                 code,
                 hz,
             });
-            (
-                std::mem::take(&mut board.anew),
-                std::mem::take(&mut board.back),
-            )
+            std::mem::take(&mut board.anew)
         };
-        if back {
-            // What did not get through is not made up for.
-            self.sync.reel = Reel {
-                on: self.sync.reel.on,
-                ..Default::default()
-            };
-        }
         if anew {
             self.sync.told = Told {
                 plays: !now.plays,
-                records: !now.records,
+                // Nothing records in the middle of a take, from who knows where.
+                records: now.records,
                 cursor: self.sync.told.cursor,
             };
             self.sync.jumped = true;
         }
-        let leads = master && !self.sync.reel.on;
-        // At rest it waits so far ahead, and begins with the time that passes.
-        let mut lead = self.sync.lead;
-        let starts = label_at(code, now.cursor, lead, hz);
-        let machine = |what| !leads || self.sync.say(Say::Machine(command(id, what, kind)));
+        let leads = master && !self.sync.deck.on;
+        let mail = &mut worker.board.clone();
+        let deck = &mut self.sync.deck;
+        let mut machine = |act: &dyn Fn(&mut Deck, &mut Mail)| {
+            if leads {
+                act(deck, &mut open(mail).mail);
+            }
+        };
         let mut told = self.sync.told;
         let mut jumped = self.sync.jumped;
-        let mut owed = self.sync.owed;
-        owed[0] |= told.records && !now.records;
-        owed[1] |= told.plays && !now.plays;
-        let mut tell = || {
-            if owed[0] {
-                machine(Machine::RecordEnd).then_some(())?;
-                (told.records, owed[0]) = (false, false);
-            }
-            if owed[1] {
-                machine(Machine::Stop).then_some(())?;
-                // The place where it rests is told in any case.
-                (told.plays, owed[1], jumped) = (false, false, true);
-            }
-            if jumped || !told.plays && (now.plays || now.cursor != told.cursor) {
-                // Running code goes there by itself.
-                let still = generates && !now.plays;
-                (!still || self.sync.say(Say::Code(full(label, kind)))).then_some(())?;
-                let place = match (now.plays, told.plays) {
-                    (false, _) => ahead,
-                    (_, false) => starts,
-                    _ => label,
-                };
-                machine(Machine::Locate(place)).then_some(())?;
-                (told.cursor, jumped) = (now.cursor, false);
-                // There it stops, whatever it did before.
-                told.plays = false;
-            }
-            if now.plays && !told.plays {
-                machine(Machine::Deferred).then_some(())?;
-                (told.plays, lead) = (true, 0);
-            }
-            if now.records && !told.records {
-                machine(Machine::Record).then_some(())?;
-                told.records = true;
-            }
-            Some(())
-        };
-        if tell().is_none() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        if told.records && !now.records {
+            machine(&Deck::end_record);
+            told.records = false;
         }
-        (self.sync.told, self.sync.jumped, self.sync.owed) = (told, jumped, owed);
-        self.sync.lead = lead;
+        if told.plays && !now.plays {
+            machine(&|deck, mail| deck.stop(mail, Machine::Stop));
+            // The place where it rests is told in any case.
+            (told.plays, jumped) = (false, true);
+        }
+        // Running code goes there by itself.
+        let goes = jumped || !told.plays && (now.plays || now.cursor != told.cursor);
+        let still = goes && generates && !now.plays;
+        if still && worker.say.try_send(full(label, kind)).is_err() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if goes {
+            let place = match (now.plays, told.plays) {
+                (false, _) => ahead,
+                (_, false) => starts,
+                _ => label,
+            };
+            if !told.plays || jumped {
+                machine(&|deck, mail| deck.locate(mail, place, kind));
+            }
+            (told.cursor, jumped) = (now.cursor, false);
+            // There it stops, whatever it did before.
+            told.plays = false;
+        }
+        if now.plays && !told.plays && !early {
+            machine(&Deck::play);
+            told.plays = true;
+        }
+        if now.records && !told.records {
+            machine(&Deck::record);
+            told.records = true;
+        }
+        if !now.plays || told.plays {
+            self.sync.start = None;
+        }
+        (self.sync.told, self.sync.jumped) = (told, jumped);
     }
     /// What the Online button says.
     pub(super) fn online_words(&self) -> String {
