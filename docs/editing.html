@@ -468,6 +468,8 @@
 <p>On linked split pairs, mute, drag, trim, split, deletion and crossfade actions apply to both members in one history entry. A source trim preserves the offset difference between the left and right recordings.</p>
 <p>Mismatched clip placement blocks linked edits until the session has matching channel rows.</p>
 <h2 id="crossfades">Crossfades</h2>
+<p>Choose a curve in <strong>Edit → Fades</strong> for one overlap or every overlap on a track. Linear changes gain evenly. S-Curve starts and ends gently. Fast makes most of the change early and Slow makes it late. Each of these keeps the two gains adding to one. Equal Power keeps the sum of the squared gains at one.</p>
+<p>Set separate defaults for fade-ins, fade-outs and crossfades in <strong>Preferences → Editing</strong>. Loop crossfade settings offer the same five shapes. Native sessions keep the curves. PTX conversion still has <a href="open.html">limits</a> on fade shapes.</p>
 <p>Overlap two clips on a track, select one and put the cursor in the overlap. Choose <strong>Edit → Fades</strong>, or press <kbd>X</kbd> for equal power and <kbd>Shift X</kbd> for linear while all three <a href="#keyboard-focus">Keyboard Focus</a> buttons are off. With the commands on, <kbd>F</kbd> is equal power and <kbd>X</kbd> cuts. With a list on, the letters search or switch groups. Add <kbd>Alt</kbd> to process every overlap on the selected track in one undo step.</p>
 <figure class="shot"><img src="img/crossfade-1092.webp" srcset="img/crossfade-1092.webp 1092w" sizes="(max-width: 860px) 92vw, 720px" width="1092" height="376" alt="An equal-power crossfade between two guitar clips." loading="lazy"></figure>
 <p>Crossfades replace the two inner ramps and keep the outer fades and source positions.</p>
