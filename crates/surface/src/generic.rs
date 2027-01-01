@@ -478,24 +478,22 @@ pub struct Learn {
     values: Vec<((u8, u8), u8)>,
     last: Option<Control>,
 }
-/// How a knob counts that has sent these, as far as that shows. One with ends hardly ever
-/// sends the same twice in a row, or far from it.
-fn counts(values: &[u8]) -> Mode {
-    let clicks = |w: &[u8]| w[0] == w[1] || w[0].abs_diff(w[1]) > 40;
-    if values.len() < 3 || !values.windows(2).any(clicks) {
-        return Mode::Absolute;
-    }
-    let all = |a: std::ops::RangeInclusive<u8>, b: std::ops::RangeInclusive<u8>| {
-        values.iter().all(|v| a.contains(v) || b.contains(v))
-    };
-    if all(49..=79, 49..=79) {
-        Mode::Offset
-    } else if all(1..=15, 113..=127) {
-        Mode::TwosComplement
-    } else if all(1..=15, 65..=79) {
-        Mode::SignBit
+/// How a knob counts that has sent these, if that is certain. Small steps around 64 can be
+/// of a knob with ends as well, and so can steps one way only.
+fn counts(values: &[u8]) -> Option<Mode> {
+    let any = |range: std::ops::RangeInclusive<u8>| values.iter().any(|v| range.contains(v));
+    let (up, sign, down) = (any(1..=15), any(65..=79), any(113..=127));
+    let steps = |v: &u8| matches!(v, 1..=15 | 49..=79 | 113..=127);
+    if values.len() < 3 {
+        None
+    } else if !values.iter().all(steps) {
+        Some(Mode::Absolute)
+    } else if up && down && !any(49..=79) {
+        Some(Mode::TwosComplement)
+    } else if up && sign && !down && !any(49..=64) {
+        Some(Mode::SignBit)
     } else {
-        Mode::Absolute
+        None
     }
 }
 impl Learn {
@@ -540,18 +538,18 @@ impl Learn {
             Kind::Note => 0x90,
             Kind::Cc | Kind::Cc14 => 0xb0,
             Kind::Pitch => 0xe0,
+        } | (control.channel - 1);
+        let low = control.number + 32;
+        let own = |(s, n): (u8, u8)| {
+            s == status && (n == control.number || control.kind == Kind::Cc14 && n == low)
         };
-        let what = (status | (control.channel - 1), control.number);
-        let times = self.seen.iter().find(|(w, _)| *w == what);
-        times.map_or(0, |s| s.1)
+        let own = self.seen.iter().filter(|(what, _)| own(*what));
+        own.map(|s| s.1).sum()
     }
-    /// How the knob counts that was moved most. The user can know better.
-    pub fn guess(&self) -> Mode {
-        let Some(knob) = self.finish(Action::Pan(1), Mode::Absolute) else {
-            return Mode::Absolute;
-        };
+    /// How a knob counts, if that is certain. Otherwise the user has to say it.
+    pub fn guess(&self, knob: &Control) -> Option<Mode> {
         if knob.kind != Kind::Cc {
-            return Mode::Absolute;
+            return Some(Mode::Absolute);
         }
         let what = (0xb0 | (knob.channel - 1), knob.number);
         let own = self.values.iter().filter(|(w, _)| *w == what);
