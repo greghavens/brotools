@@ -500,7 +500,11 @@ impl Studio {
             .flatten();
         let written = self.edit_midi(|doc| write_all(doc, edits))?;
         if let Some(doc) = &self.doc {
-            hand.choose(doc, written);
+            if matches!(act, Do::Nudge(_)) {
+                hand.keep(doc, &self.score, reach.tracks, written);
+            } else {
+                hand.choose(doc, written);
+            }
         }
         if let Some((track, note)) = sound {
             self.sound_note(track, note.key, note.velocity);
