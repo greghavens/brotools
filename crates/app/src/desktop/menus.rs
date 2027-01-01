@@ -354,7 +354,11 @@ impl Studio {
                         ui.close();
                         self.open_midi_out();
                     }
-                    later(ui, &["Input Filter…", "MIDI Beat Clock…"]);
+                    if ui.button("Input Filter…").clicked() {
+                        ui.close();
+                        self.inputs.filter_dialog = Some(self.inputs.take.filter);
+                    }
+                    later(ui, &["MIDI Beat Clock…"]);
                 });
                 if ui.button("Click/Countoff…").clicked() {
                     ui.close();
