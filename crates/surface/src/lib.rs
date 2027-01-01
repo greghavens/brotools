@@ -1,5 +1,5 @@
 //! Control surfaces of any brand, reached through Mackie Control, HUI, the
-//! Command|8's own protocol, plain MIDI messages or OSC.
+//! own protocols of the Command|8, Digi 002 and 003, plain MIDI messages or OSC.
 //!
 //! The application sees tracks and buttons, never bytes. Call
 //! [`Driver::poll`], apply the events to the session, then pass the resulting
@@ -10,12 +10,15 @@
 mod button;
 mod codec;
 mod command8;
+mod console;
+mod digi;
 mod driver;
 mod generic;
 mod hui;
 mod identity;
 mod inputs;
 pub mod keys;
+pub mod ltc;
 mod mcu;
 mod midi;
 mod model;

@@ -602,6 +602,7 @@ impl Studio {
                 .flat_map(|d| &d.outputs)
                 // The pair that it is folded down to, if the device has no more.
                 .flat_map(|o| last_of(o).into_iter().chain([spot(o).last()]))
+                .chain(self.sync.code_output(self.io.output.as_ref()))
                 .collect(),
         }
     }
@@ -783,6 +784,8 @@ impl Studio {
             self.inputs.thru.connect(out.wire.take());
             self.ears.out = Some((route, out));
         }
+        // The callback knows of it before it gets anything that plays.
+        self.reserve_code()?;
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
     }
     /// Something is about to play or record that has nothing to do with what played
@@ -831,13 +834,19 @@ impl Studio {
             };
             format!("{name} is not heard: {device} has no output {at}")
         });
+        let lost = lost.chain(self.silent_code());
         let lost = lost.collect::<Vec<_>>().join(" · ");
         (!lost.is_empty()).then_some(lost)
     }
     /// Whether the open input can go on for these tracks. It need not open anew
     /// for tracks that came or moved, only for channels it could reach.
+    /// What the input has to have: those of the tracks, and the one with timecode.
+    fn inputs_of(&self, list: &[Listen]) -> Vec<Inputs> {
+        let code = self.sync.code_input().map(Inputs::Mono);
+        list.iter().map(|l| l.inputs).chain(code).collect()
+    }
     fn hears_all(&self, want: &Want, list: &[Listen]) -> bool {
-        let inputs = list.iter().map(|l| l.inputs).collect::<Vec<_>>();
+        let inputs = self.inputs_of(list);
         let ear = self.ears.ear.as_ref();
         ear.is_some_and(|(open, ear)| open == want && !ear.failed() && ear.covers(&inputs))
     }
@@ -847,7 +856,7 @@ impl Studio {
         self.ears.told.clear();
         let (route, mut out) = self.ears.out.take().ok_or("no output")?;
         out.sweep();
-        let inputs = list.iter().map(|l| l.inputs).collect::<Vec<_>>();
+        let inputs = self.inputs_of(list);
         // The choice in the setup may have changed since the output opened.
         // Nothing but the chosen input is ever heard or recorded.
         let mut beside = want.clone();
@@ -971,6 +980,7 @@ impl Studio {
             ear.sweep();
         }
         self.listen(ctx);
+        self.tap_code(ctx);
         if let Some(doc) = &self.doc {
             let held = self.riding.holds_plugins();
             let staged = self.riding.staged(doc);
@@ -986,6 +996,40 @@ impl Studio {
             ctx.request_repaint_after(left + Duration::from_millis(1));
         }
         self.turn_thru();
+    }
+    /// Has the timecode read from its input, and generated on its output.
+    /// Keeps the channel for the generated timecode free of all else, on the device that it
+    /// was chosen for and on no other.
+    fn reserve_code(&mut self) -> Result<()> {
+        let clock = self.doc.as_ref().map(|d| (d.timecode, d.sample_rate));
+        let Some((route, out)) = &mut self.ears.out else {
+            return Ok(());
+        };
+        let own = self.sync.code_output(route.device.as_ref());
+        let own = own.filter(|n| !self.ears.stands_in && usize::from(*n) < out.channels);
+        out.encode(own.zip(clock).map(|(n, (code, hz))| (n, code, hz)))
+    }
+    /// Why the timecode that is to be generated goes nowhere.
+    fn silent_code(&self) -> Option<String> {
+        let (device, n) = self.sync.coded_output()?;
+        let (route, out) = self.ears.out.as_ref()?;
+        let why = match () {
+            () if self.ears.stands_in || route.device != *device => "its device is not in use",
+            () if usize::from(n) >= out.channels => "the device is open without that channel",
+            () => return None,
+        };
+        Some(format!(
+            "LTC is not generated on output {}: {why}",
+            u32::from(n) + 1
+        ))
+    }
+    fn tap_code(&mut self, ctx: &egui::Context) {
+        let clock = self.doc.as_ref().map(|d| (d.timecode, d.sample_rate));
+        if let Err(e) = self.reserve_code() {
+            self.status = format!("Error · LTC is not generated: {e}");
+        }
+        let ear = self.ears.ear.as_mut().map(|e| &mut e.1);
+        self.sync.tap(ear, clock.map(|c| c.1), ctx);
     }
     /// Tests without simulated devices make no sound.
     pub(super) fn deaf(&self) -> bool {
@@ -1123,7 +1167,7 @@ impl Studio {
             on.contains(&i) || self.arm.has(i) || soon.contains(&i) || held(i)
         });
         let mut ready = ready.collect::<BTreeSet<_>>();
-        let needed = taking || !ready.is_empty();
+        let needed = taking || !ready.is_empty() || self.sync.code_input().is_some();
         let keys = self.thru_ready();
         let plays = !keys.is_empty();
         ready.extend(keys);

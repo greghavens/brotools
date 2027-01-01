@@ -5,10 +5,11 @@
 //! window. What is sent goes out on a thread of its own. Playback keeps the clock of the
 //! audio device, so a code that runs at another speed drifts, which the window tells.
 use super::*;
+use crate::ltc::{kind, labelled};
 use brotools_engine::timecode::{Rate, Timecode};
 use brotools_surface::{
     Names,
-    timecode::{Code, Heard, Input, Kind, Label, Machine, Output, Reader, command, full, quarter},
+    timecode::{Code, Heard, Input, Machine, Output, Reader, command, full, quarter},
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -20,9 +21,11 @@ use std::sync::{
 const FILE: &str = "sync.json";
 /// So long ahead of its first frame playback is made ready.
 const AHEAD: Duration = Duration::from_millis(250);
-/// The same for a take, which begins as soon as it can.
-const SOON: Duration = Duration::from_millis(60);
+/// The same for a take, which can have to open the devices first.
+const SOON: Duration = Duration::from_millis(500);
 /// How long a port that is not there or says nothing is left alone.
+/// With less than this there is no way to begin in time.
+const LEAST: Duration = Duration::from_millis(150);
 const AGAIN: Duration = Duration::from_secs(6);
 /// All machines.
 const ALL: u8 = 127;
@@ -37,6 +40,13 @@ pub(super) enum Freewheel {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Setup {
     reader: String,
+    /// Channels of the chosen input and output that carry timecode as a sound, counted
+    /// from zero. One that is read takes the place of MTC.
+    ltc_in: Option<u16>,
+    ltc_out: Option<u16>,
+    /// The device that this is a channel of. None is the system's default.
+    ltc_device: Option<String>,
+    generates_ltc: bool,
     generator: String,
     generates: bool,
     freewheel: Freewheel,
@@ -53,6 +63,10 @@ impl Default for Setup {
     fn default() -> Self {
         Self {
             reader: String::new(),
+            ltc_in: None,
+            ltc_out: None,
+            ltc_device: None,
+            generates_ltc: false,
             generator: String::new(),
             generates: false,
             freewheel: Freewheel::Frames(8),
@@ -72,6 +86,10 @@ impl Setup {
     fn written(&self) -> Value {
         json!({
             "mtc_reader": self.reader,
+            "ltc_input": self.ltc_in,
+            "ltc_output": self.ltc_out,
+            "ltc_output_device": self.ltc_device,
+            "generate_ltc": self.generates_ltc,
             "mtc_generator": self.generator,
             "generate_mtc": self.generates,
             "freewheel": match self.freewheel {
@@ -96,9 +114,18 @@ impl Setup {
             Some(n) if n <= ALL.into() => n as u8,
             _ => ALL,
         };
+        let channel = |name: &str| {
+            let n = file[name].as_u64();
+            n.and_then(|n| u16::try_from(n).ok())
+        };
         let offset = file["offset"].as_i64().and_then(|n| i32::try_from(n).ok());
         Self {
             reader: text("mtc_reader"),
+            ltc_in: channel("ltc_input"),
+            // Without its device it would belong to any.
+            ltc_out: channel("ltc_output").filter(|_| file.get("ltc_output_device").is_some()),
+            ltc_device: file["ltc_output_device"].as_str().map(str::to_owned),
+            generates_ltc: on("generate_ltc"),
             generator: text("mtc_generator"),
             generates: on("generate_mtc"),
             freewheel: match (file["freewheel"].as_u64(), file["freewheel"].as_str()) {
@@ -120,22 +147,6 @@ impl Setup {
     }
 }
 
-/// How the code counts at this rate, and how many frames of the session one of its frames
-/// is, as it has none faster than 30.
-fn kind(rate: Rate) -> (Kind, u32) {
-    let (kind, own) = match rate.count() {
-        24 | 48 => (0, 24),
-        25 | 50 | 100 => (1, 25),
-        _ if rate.drops() => (2, 30),
-        _ => (3, 30),
-    };
-    (kind, rate.count() / own)
-}
-/// The label of the code at a frame of the session, counted from midnight.
-fn labelled(rate: Rate, frame: u64) -> Label {
-    let [h, m, s, f] = rate.label(frame);
-    [h, m, s, f / kind(rate).1]
-}
 /// Samples from midnight to this place of the code. None if it counts in another way.
 fn placed(rate: Rate, code: &Code, hz: u32) -> Option<f64> {
     let (own, by) = kind(rate);
@@ -164,13 +175,22 @@ impl Chase {
     fn now(&self, at: Instant, hz: u32) -> f64 {
         ahead((self.at, self.place), at, hz)
     }
-    fn hear(own: &mut Option<Self>, place: f64, at: Instant, (rate, hz): (Rate, u32)) {
+    /// One that `tells` the time exactly is as good as all before it together.
+    fn hear(own: &mut Option<Self>, place: f64, at: Instant, (rate, hz): (Rate, u32), tells: bool) {
         let day = day(rate, hz);
+        let frame = f64::from(hz) * f64::from(kind(rate).1) / f64::from(rate.count());
         // Midnight is not a jump.
         let fit = |from: (Instant, f64)| {
             let wanted = ahead(from, at, hz);
             let place = place + ((wanted - place) / day).round() * day;
-            let near = (place - wanted).abs() < f64::from(hz) / 25.;
+            // Linear code goes on by a frame with each that is read. One that says the same
+            // again, or less, does not run.
+            let most = if tells {
+                frame / 2.
+            } else {
+                f64::from(hz) / 25.
+            };
+            let near = (place - wanted).abs() < most && (!tells || place > from.1);
             near.then_some((wanted, place))
         };
         let Some(chase) = own else {
@@ -185,7 +205,8 @@ impl Chase {
         };
         if let Some((wanted, place)) = fit((chase.at, chase.place)) {
             // No message comes exactly in time.
-            (chase.at, chase.place) = (at, wanted + (place - wanted) / 4.);
+            let part = if tells { 1. } else { 4. };
+            (chase.at, chase.place) = (at, wanted + (place - wanted) / part);
             (chase.good, chase.other) = (chase.good + 1, None);
         } else if let Some((_, place)) = chase.other.and_then(fit) {
             *chase = Self {
@@ -450,6 +471,19 @@ pub(super) struct Sync {
     own: bool,
     /// The take that begins right now follows the code, and has nothing ahead of it.
     pub takes: bool,
+    /// What it covers, if that was selected, and when its first frame is to be heard.
+    pub range: Option<std::ops::Range<u64>>,
+    pub due: Option<Instant>,
+    /// Only the selection was to be recorded, so the code is left after it.
+    once: bool,
+    /// Its end was reached.
+    done: bool,
+    /// Where the take begins that was asked for by the code, until it really has begun.
+    waits: Option<u64>,
+    /// The code went away before that, so it is to be recorded once it is back.
+    again: bool,
+    /// What comes of the input with timecode, its way and its channel.
+    linear: Option<(u64, u16, crate::ltc::Heard)>,
     /// Milliseconds that playback is ahead of the code.
     drift: f64,
     trouble: String,
@@ -476,6 +510,50 @@ impl Sync {
                 Ok(worker) => self.worker = Some(worker),
                 Err(e) => self.trouble = e.to_string(),
             }
+        }
+    }
+    /// The input channel that timecode is read from, while that is wanted.
+    pub fn code_input(&self) -> Option<u16> {
+        self.setup.ltc_in.filter(|_| self.online)
+    }
+    /// The output channel that it is to be generated on, and of which device.
+    pub fn coded_output(&self) -> Option<(&Option<String>, u16)> {
+        let own = self.setup.ltc_out.filter(|_| self.setup.generates_ltc);
+        own.map(|n| (&self.setup.ltc_device, n))
+    }
+    /// The same, if it is one of this device.
+    pub fn code_output(&self, device: Option<&String>) -> Option<u16> {
+        let own = self.coded_output();
+        own.filter(|(d, _)| d.as_ref() == device).map(|(_, n)| n)
+    }
+    /// Reads from the input that is open now.
+    pub fn tap(
+        &mut self,
+        ear: Option<&mut crate::listen::Ear>,
+        hz: Option<u32>,
+        ctx: &egui::Context,
+    ) {
+        let Some(((channel, ear), hz)) = self.code_input().zip(ear).zip(hz) else {
+            self.linear = None;
+            return;
+        };
+        let own = (ear.way, channel);
+        if self.linear.as_ref().is_some_and(|l| (l.0, l.1) == own) {
+            return;
+        }
+        if !ear.reaches(crate::multitrack::Inputs::Mono(channel)) {
+            self.trouble = format!("the input has no channel {}", u32::from(channel) + 1);
+            return;
+        }
+        let ctx = ctx.clone();
+        let made = crate::ltc::listen(channel, hz, move || ctx.request_repaint());
+        let made = made.and_then(|(tap, heard)| {
+            ear.tap(tap)?;
+            Ok(heard)
+        });
+        match made {
+            Ok(heard) => self.linear = Some((own.0, own.1, heard)),
+            Err(e) => self.trouble = e.to_string(),
         }
     }
     /// What plays follows the code, so it neither loops nor waits for anything.
@@ -505,8 +583,22 @@ impl Sync {
     }
     /// Nothing that was heard counts any more.
     fn forget(&mut self) {
+        (self.once, self.waits, self.again) = (false, None, false);
         (self.chase, self.still) = (None, None);
         (self.follow, self.reader) = (Follow::Waits, Reader::default());
+    }
+    /// A place of the code, by whichever way it came.
+    fn take_in(&mut self, at: Instant, code: &Code, clock: (Rate, u32), tells: bool) {
+        match placed(clock.0, code, clock.1) {
+            Some(place) => {
+                self.trouble.clear();
+                Chase::hear(&mut self.chase, place, at, clock, tells);
+            }
+            None => {
+                let name = ["24", "25", "29.97 drop", "30"][usize::from(code.kind & 3)];
+                self.trouble = format!("the code counts at {name}, and the session does not");
+            }
+        }
     }
     /// The code has been gone for longer than playback goes on without it.
     fn silent(&self, now: Instant, rate: Rate) -> bool {
@@ -529,8 +621,9 @@ impl Studio {
     /// Online or not. Going offline ends what the code has started.
     pub(super) fn turn_online(&mut self) {
         let was = self.sync.online;
-        if !was && !self.sync.setup.hears() {
-            self.status = "Error · choose an MTC Reader Port in Setup > Peripherals".into();
+        if !was && !self.sync.setup.hears() && self.sync.setup.ltc_in.is_none() {
+            self.status =
+                "Error · choose an MTC Reader Port or an LTC Input in Setup > Peripherals".into();
             return;
         }
         if was && self.sync.follow == Follow::Runs
@@ -601,29 +694,33 @@ impl Studio {
         let heard = self.sync.heard();
         let now = Instant::now();
         let clock = self.doc.as_ref().map(|d| (d.timecode, d.sample_rate));
+        let linear = self.sync.linear.as_ref();
+        let linear = linear.map(|l| l.2.words.try_iter().collect::<Vec<_>>());
+        for (at, own) in linear.unwrap_or_default() {
+            let Some(own) = own else {
+                // What runs goes on for as long as it may, and all else begins anew.
+                match &mut self.sync.chase {
+                    Some(chase) if self.sync.follow == Follow::Runs => chase.other = None,
+                    chase => *chase = None,
+                }
+                continue;
+            };
+            if let Some((code, hz)) = clock.filter(|_| self.sync.online) {
+                self.sync.take_in(at, &own, (code.rate, hz), true);
+            }
+        }
         for (at, message) in heard {
             let (Some(what), Some((code, hz))) = (self.sync.reader.read(&message), clock) else {
                 continue;
             };
             match what {
                 Heard::Quarter(own) => {
-                    let Some(own) = own.filter(|_| self.sync.online) else {
-                        continue;
-                    };
-                    match placed(code.rate, &own, hz) {
-                        Some(place) => {
-                            self.sync.trouble.clear();
-                            let clock = (code.rate, hz);
-                            Chase::hear(&mut self.sync.chase, place, at, clock);
-                        }
-                        None => {
-                            let name = ["24", "25", "29.97 drop", "30"][usize::from(own.kind)];
-                            self.sync.trouble =
-                                format!("the code counts at {name}, and the session does not");
-                        }
+                    let mtc = self.sync.online && self.sync.setup.ltc_in.is_none();
+                    if let Some(own) = own.filter(|_| mtc) {
+                        self.sync.take_in(at, &own, (code.rate, hz), false);
                     }
                 }
-                Heard::Still(own) if self.sync.online => {
+                Heard::Still(own) if self.sync.online && self.sync.setup.ltc_in.is_none() => {
                     if let Some(place) = placed(code.rate, &own, hz) {
                         (self.sync.chase, self.sync.still) = (None, Some(place));
                         if self.sync.follow == Follow::Runs {
@@ -651,6 +748,7 @@ impl Studio {
         self.tell_others(ctx);
     }
     fn stop_by_code(&mut self) {
+        self.sync.again = self.sync.waits.is_some();
         self.by_code(|s| s.action(Action::Stop));
         self.sync.follow = Follow::Waits;
     }
@@ -659,6 +757,26 @@ impl Studio {
         let idle = self.playback.is_none() && !busy;
         if idle {
             self.sync.follow = Follow::Waits;
+            let end = self.sync.range.as_ref().map(|r| r.end);
+            let done = self.sync.done || end.is_some_and(|end| self.cursor >= end);
+            if std::mem::take(&mut self.sync.once) && done {
+                // The selection is recorded.
+                self.sync.online = false;
+                return self.sync.forget();
+            }
+            let at = self.sync.waits.take();
+            if let Some(at) = at.filter(|_| std::mem::take(&mut self.sync.again)) {
+                if self.preferences.insertion {
+                    self.set_out_from(at);
+                }
+                self.tape.ready = true;
+            }
+        } else if let Some(live) = &self.tape.live {
+            let end = self.sync.range.as_ref().map(|r| r.end);
+            self.sync.done |= end.is_some_and(|end| live.at >= end);
+            if live.begun {
+                self.sync.waits = None;
+            }
         }
         let runs = self.sync.follow == Follow::Runs;
         if self.sync.silent(now, rate) {
@@ -677,7 +795,9 @@ impl Studio {
             }
         }
         let Some(chase) = self.sync.chase.as_ref().filter(|c| c.good >= 2) else {
-            if let Some(place) = self.sync.still.filter(|_| idle && free)
+            // An insertion that is to be recorded at stays where it is.
+            let goes = idle && free && !(self.tape.ready && self.preferences.insertion);
+            if let Some(place) = self.sync.still.filter(|_| goes)
                 && let Some(at) = self.online_place(place)
             {
                 self.sync.still = None;
@@ -693,33 +813,65 @@ impl Studio {
             if let Some((heard, place)) = heard.zip(self.online_place(here)) {
                 self.sync.drift = (heard - place) / f64::from(hz) * 1_000.;
             }
+            let clock = self.playback.as_ref().and_then(|p| p.clock());
+            if let Some(late) = clock.map(|c| c.before()).filter(|n| *n < 0) {
+                let late = -late as f64 / f64::from(hz) * 1_000.;
+                self.sync.trouble = format!("the take began {late:.0} ms late");
+            }
             return;
         }
         if !idle || !free {
             return;
         }
-        let ahead = if self.tape.ready { SOON } else { AHEAD };
-        let place = self.online_place(here + ahead.as_secs_f64() * f64::from(hz));
-        let Some(at) = place.filter(|at| *at >= 0.) else {
+        let Some(here) = self.online_place(here) else {
             return;
         };
-        let at = at as u64;
+        let speed = f64::from(hz);
+        let away = |at: u64| (at as f64 - here) / speed;
+        let insertion = self.tape.ready && self.preferences.insertion;
+        self.sync.range = None;
+        let at = if insertion {
+            // It waits until the code comes there.
+            let range = self.time_range().filter(|_| !self.tape.mode.punches());
+            let at = range.as_ref().map_or(self.cursor, |r| r.start);
+            self.sync.range = range;
+            if away(at) < LEAST.as_secs_f64() {
+                self.sync.trouble = "the code is past the insertion".into();
+                return;
+            }
+            at
+        } else {
+            let ahead = if self.tape.ready { SOON } else { AHEAD };
+            let at = (here + ahead.as_secs_f64() * speed).ceil();
+            if at < 0. {
+                return;
+            }
+            at as u64
+        };
+        let left = away(at);
+        if insertion && left > SOON.as_secs_f64() {
+            return;
+        }
         if !self.tape.ready && at >= self.end {
             return;
         }
+        // Exactly when the code is there, whenever the window has looked.
+        let due = Some(now + Duration::from_secs_f64(left.max(0.)));
         self.quiet_auditions();
         self.set_out_from(at);
         self.settle_point();
         self.sync.follow = Follow::Runs;
         let done = if self.tape.ready {
-            self.sync.takes = true;
+            (self.sync.takes, self.sync.due) = (true, due);
+            (self.sync.once, self.sync.done) = (self.sync.range.is_some(), false);
             // The code has begun it, and no note has to.
             let done = self.begin_recording(true, None);
-            self.sync.takes = false;
+            (self.sync.takes, self.sync.due) = (false, None);
+            (self.sync.waits, self.sync.again) = (Some(at), false);
             done
         } else {
             self.play_on(stage::Count {
-                due: Some(now + ahead),
+                due,
                 ..Default::default()
             })
         };
@@ -873,6 +1025,10 @@ impl Studio {
     }
     /// The Synchronization page of the Peripherals window.
     pub(super) fn sync_page(&mut self, ui: &mut egui::Ui, names: &Names) {
+        if !self.io.scanned && self.playback.is_none() {
+            // It tells how many channels there are.
+            self.io.scan();
+        }
         let mut own = self.sync.setup.clone();
         egui::Grid::new("sync").num_columns(2).show(ui, |ui| {
             port(ui, "MTC Reader Port", &mut own.reader, &names.inputs);
@@ -881,6 +1037,20 @@ impl Studio {
             ui.end_row();
             ui.label("");
             ui.checkbox(&mut own.generates, "Generate MTC while the session plays");
+            ui.end_row();
+            channel(ui, "LTC Input", &mut own.ltc_in, self.io.channels(true));
+            ui.end_row();
+            let old = own.ltc_out;
+            channel(ui, "LTC Output", &mut own.ltc_out, self.io.channels(false));
+            if own.ltc_out != old {
+                own.ltc_device = self.io.output.clone();
+            }
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(
+                &mut own.generates_ltc,
+                "Generate LTC while the session plays",
+            );
             ui.end_row();
             ui.label("Freewheel");
             ui.horizontal(|ui| {
@@ -930,7 +1100,9 @@ impl Studio {
     }
     fn take_setup(&mut self, ui: &mut egui::Ui, own: Setup) {
         if own != self.sync.setup {
-            if own.reader != self.sync.setup.reader && self.sync.online {
+            let was = &self.sync.setup;
+            let moved = own.reader != was.reader || own.ltc_in != was.ltc_in;
+            if moved && self.sync.online {
                 self.turn_online();
             }
             self.sync.setup = own;
@@ -949,6 +1121,19 @@ impl Studio {
             ui.colored_label(C::LIGHT_RED, e);
         }
     }
+}
+/// One channel of the audio interface, of so many that it has.
+fn channel(ui: &mut egui::Ui, label: &str, picked: &mut Option<u16>, count: u16) {
+    ui.label(label);
+    let name = |n: Option<u16>| n.map_or("None".into(), |n| format!("{}", u32::from(n) + 1));
+    egui::ComboBox::from_id_salt(label)
+        .width(300.)
+        .selected_text(name(*picked))
+        .show_ui(ui, |ui| {
+            for n in std::iter::once(None).chain((0..count).map(Some)) {
+                ui.selectable_value(picked, n, name(n));
+            }
+        });
 }
 fn port(ui: &mut egui::Ui, label: &str, picked: &mut String, all: &[String]) {
     ui.label(label);

@@ -3,7 +3,7 @@
 use crate::{
     Button, Control, Map, Names, Pair,
     codec::{MOST_STRIPS, STRIPS},
-    generic, osc,
+    console, generic, osc,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
@@ -20,6 +20,10 @@ pub enum Protocol {
     Hui,
     /// Digidesign Command|8 over its own USB port.
     Command8,
+    /// The control port of a Digi 002 console.
+    Digi002,
+    /// The control port of a 003 console.
+    Digi003,
     /// Any controller, message by message, from `controls`.
     Midi,
     /// Tablets and network mixers, address by address, from `osc`.
@@ -145,6 +149,17 @@ impl Profile {
     /// program gives them. A hyphen or a space more or less counts only where no port
     /// has the very name, and where several would do none is taken.
     pub fn find(&self, unit: usize, names: &Names) -> Pair {
+        if matches!(self.protocol, Protocol::Digi002 | Protocol::Digi003) {
+            let own = |n: &&String| console::serves(n, self.protocol);
+            let own = names.inputs.iter().filter(own).collect::<Vec<_>>();
+            return match own[..] {
+                [one] if unit == 0 => Pair {
+                    input: one.clone(),
+                    output: one.clone(),
+                },
+                _ => Pair::default(),
+            };
+        }
         let plain = |name: &str| {
             let letters = name.chars().filter(|c| !" -".contains(*c));
             letters.collect::<String>().to_lowercase()
@@ -266,6 +281,8 @@ const FILES: &[&str] = &[
     include_str!("../profiles/digidesign-003-bridge.toml"),
     include_str!("../profiles/digidesign-command-8.toml"),
     include_str!("../profiles/digidesign-command-8-midi.toml"),
+    include_str!("../profiles/digidesign-002.toml"),
+    include_str!("../profiles/digidesign-003.toml"),
     include_str!("../profiles/digidesign-003-midi.toml"),
     include_str!("../profiles/osc-tablet.toml"),
     include_str!("../profiles/behringer-x32-osc.toml"),

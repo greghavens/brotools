@@ -1,0 +1,6 @@
+schema = 1
+name = "Digidesign Digi 002"
+status = "unverified"
+note = "Linux only. Choose the port with the name of the console and \"(direct)\", for both directions. Never tried with a real console. Bro Tools waits fifteen seconds before it draws on it."
+protocol = "digi002"
+units = 1

@@ -49,6 +49,11 @@ pub(crate) trait Codec: Send {
     fn tick(&mut self, now: Duration, io: &mut Io);
     /// Whether the unit can be drawn on.
     fn ready(&self) -> bool;
+    /// Whether a released fader goes back by itself, so that a movement alone
+    /// does not prove a hand.
+    fn returns(&self) -> bool {
+        false
+    }
     /// Whether a fader reports the hand on it, if the profile says they do.
     fn feels(&self, _fader: usize) -> bool {
         true
@@ -70,6 +75,8 @@ pub(crate) fn codec(profile: &Profile, main: bool) -> Box<dyn Codec> {
         Protocol::MackieControl => Box::new(crate::mcu::Mcu::new(main, profile.lcd_meters)),
         Protocol::Hui => Box::new(crate::hui::Hui::default()),
         Protocol::Command8 => Box::new(crate::command8::Command8::default()),
+        Protocol::Digi002 => Box::new(crate::digi::Digi::new(crate::digi::Desk::Digi002)),
+        Protocol::Digi003 => Box::new(crate::digi::Digi::new(crate::digi::Desk::Digi003)),
         Protocol::Midi => Box::new(crate::generic::Generic::new(profile)),
         Protocol::Osc => Box::new(crate::osc::Osc::new(profile)),
     }
@@ -191,6 +198,21 @@ pub(crate) fn ring(pot: Pot) -> u8 {
     }
 }
 
+/// Which of up to 16 lamps around a knob are lit. The first is on the left.
+pub(crate) fn lamps(pot: Pot, count: u8) -> u16 {
+    let last = f32::from(count - 1);
+    let step = |x: f32, steps: f32| (x.clamp(0., 1.) * steps).round() as u16;
+    match pot {
+        Pot::Off => 0,
+        Pot::Pan(at) => 1 << step((at + 1.) / 2., last),
+        Pot::Level(x) => (2 << step(x, last)) - 1,
+        Pot::Width(x) => {
+            let side = step(x, last / 2.);
+            ((2 << (2 * side)) - 1) << (u16::from(count / 2) - side)
+        }
+    }
+}
+
 /// Lights on a twelve-step meter, from the HUI table.
 pub(crate) fn level(db: f32) -> u8 {
     const STEPS: [f32; 12] = [
@@ -212,6 +234,13 @@ impl Holds {
             self.0.push((source, end, now));
         }
         before != self.has(end)
+    }
+    /// What this control holds.
+    pub fn of(&self, source: usize) -> Option<Input> {
+        self.0.iter().find(|h| h.0 == source).map(|h| h.1)
+    }
+    pub fn sources(&self) -> Vec<usize> {
+        self.0.iter().map(|h| h.0).collect()
     }
     pub fn has(&self, end: Input) -> bool {
         self.0.iter().any(|h| h.1 == end)
