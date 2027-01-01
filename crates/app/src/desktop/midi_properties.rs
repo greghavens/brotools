@@ -49,9 +49,7 @@ impl Studio {
                 .filter(|t| t.midi.is_some() && t.frozen.is_none())
                 .ok_or("choose an unfrozen MIDI track")?;
             let clip = t.clips.get_mut(index).ok_or("choose a MIDI clip")?;
-            clip.editable()?;
-            let notes = clip.props.notes.as_mut().ok_or("choose a MIDI clip")?;
-            notes.properties = value;
+            clip.set_midi_override(value)?;
             Ok(Default::default())
         });
         self.editing.carry = false;
