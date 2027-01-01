@@ -1,9 +1,9 @@
 //! Devices as data. A profile names a protocol and the ways a device departs
 //! from it, in a TOML file anybody can edit.
 use crate::{
-    Button, Control, Map, Names, Pair,
+    Button, Control, Map, Names, Pair, Question,
     codec::{MOST_STRIPS, STRIPS},
-    console, generic, osc,
+    console, generic, osc, tcp,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::Read, path::Path};
@@ -91,6 +91,9 @@ pub struct Profile {
     /// for `midi`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp: Option<u16>,
+    /// What that device is asked now and then, to learn whether it is still there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<Question>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<Control>,
 }
@@ -138,6 +141,9 @@ impl Profile {
         if self.tcp.is_some() && (!midi || self.units != 1) {
             return Err("tcp needs the midi protocol and a single unit".into());
         }
+        if self.asks.is_some() && self.tcp.is_none() {
+            return Err("only a device on tcp is asked anything".into());
+        }
         if !self.ports.is_empty() && (network || self.tcp.is_some()) {
             return Err("port names need a midi connection".into());
         }
@@ -148,6 +154,21 @@ impl Profile {
             osc::check(map, self.width())?;
         }
         generic::check(&self.controls, self.width())
+    }
+    /// The same ports by the names under which two boards can be compared. For a device
+    /// on TCP that is its whole address. What is none is an error.
+    pub fn name_ports(&self, pairs: &[Pair]) -> Result<Vec<Pair>, String> {
+        let Some(port) = self.tcp else {
+            return Ok(pairs.to_vec());
+        };
+        let one = |p: &Pair| {
+            let name = tcp::name(&p.output, port)?;
+            Ok(Pair {
+                input: name.clone(),
+                output: name,
+            })
+        };
+        pairs.iter().map(one).collect()
     }
     pub(crate) fn width(&self) -> usize {
         self.strips.map_or(STRIPS, usize::from)
@@ -218,6 +239,7 @@ impl Profile {
             osc: None,
             mmc: false,
             tcp: None,
+            asks: None,
             controls: vec![],
         }
     }
