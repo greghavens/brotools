@@ -1450,6 +1450,9 @@ fn without_views(session: &mut Session) -> Vec<String> {
     if !std::mem::take(&mut session.grouping.film).is_plain() {
         out.push("Feet+Frames rate and offset".into());
     }
+    if !std::mem::take(&mut session.grouping.manual_tempo).is_plain() {
+        out.push("Manual Tempo mode and remembered BPM".into());
+    }
     if !std::mem::take(&mut session.grouping.configurations).is_empty() {
         out.push("Window configurations".into());
     }
