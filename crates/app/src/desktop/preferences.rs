@@ -311,7 +311,7 @@ impl Preferences {
                 && !self
                     .libraries
                     .iter()
-                    .any(|(n, p)| n.eq_ignore_ascii_case(&name) || *p == path)
+                    .any(|(n, _)| n.eq_ignore_ascii_case(&name))
             {
                 self.libraries.push((name, path));
             }
