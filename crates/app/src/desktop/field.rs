@@ -214,3 +214,34 @@ impl Search {
         Ok(true)
     }
 }
+
+#[test]
+fn channel_exchange_rechecks_selection_and_undoes_once() -> Result<()> {
+    let mut w = tools::tests::Window::new()?;
+    let studio = &mut w.studio;
+    let doc = studio.doc.as_ref().unwrap();
+    let before = doc.tracks[0].clips[0].clone();
+    let other = doc.tracks[1].clips[0].clone();
+    let steps = studio.history.done();
+    studio.pick_clip(1, 0);
+    assert!(
+        studio
+            .exchange_clip((0, 0), &before, other.clone(), "Channel")
+            .is_err()
+    );
+    studio.pick_clip(0, 0);
+    studio.exchange_clip((0, 0), &before, other.clone(), "Channel")?;
+    assert_eq!(
+        studio.doc.as_ref().unwrap().tracks[0].clips[0].media,
+        other.media
+    );
+    assert_eq!(studio.history.done(), steps + 1);
+    assert!(
+        studio
+            .exchange_clip((0, 0), &before, other, "Channel")
+            .is_err()
+    );
+    studio.run(Action::Undo(false))?;
+    assert_eq!(studio.doc.as_ref().unwrap().tracks[0].clips[0], before);
+    Ok(())
+}
