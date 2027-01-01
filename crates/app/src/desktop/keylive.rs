@@ -401,7 +401,7 @@ impl Studio {
         };
         let one = matches!(
             how,
-            arm::Press::Record(arm::Reach::One | arm::Reach::Picked)
+            arm::Press::Record(arm::Reach::One | arm::Reach::Isolated | arm::Reach::Picked)
         );
         if !one || !arm::playable(doc, i) || live.by_track().is_some() {
             return None;
