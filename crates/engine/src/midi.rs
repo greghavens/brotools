@@ -755,44 +755,119 @@ fn events(doc: &Session) -> impl Iterator<Item = &Event> {
     own.chain(sequences.flat_map(|m| m.events.iter()))
 }
 
+/// Shape in beats per minute as a function of musical position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempoShape {
+    Linear,
+    SCurve,
+    Exponential,
+    Logarithmic,
+}
 impl Session {
+    /// Write ordinary MIDI tempo events, including exact endpoint tempos. Existing
+    /// tempo events in the inclusive interval are replaced, leaving other events in order.
+    pub fn tempo_ramp(
+        &mut self,
+        start: u64,
+        end: u64,
+        bpm: [f64; 2],
+        shape: TempoShape,
+        steps: u32,
+    ) -> Result<()> {
+        let span = end
+            .checked_sub(start)
+            .filter(|&n| n > 0)
+            .ok_or("the end must follow the start")?;
+        if !(1..=4096).contains(&steps) {
+            return Err("choose 1 to 4096 tempo intervals".into());
+        }
+        let micros = |b: f64| -> Result<u32> {
+            let n = (60_000_000. / b).round();
+            if !(1.0..=16777215.).contains(&n) {
+                return Err("tempo is outside the MIDI range".into());
+            }
+            Ok(n as u32)
+        };
+        let [a, b] = bpm;
+        let (first, last) = (micros(a)?, micros(b)?);
+        let count = span.min(u64::from(steps));
+        let mut changes = Vec::with_capacity(count as usize + 1);
+        for i in 0..=count {
+            let offset = (u128::from(span) * u128::from(i) / u128::from(count)) as u64;
+            let x = offset as f64 / span as f64;
+            let at = match shape {
+                TempoShape::Linear => a + (b - a) * x,
+                TempoShape::SCurve => a + (b - a) * x * x * (3. - 2. * x),
+                TempoShape::Exponential => a * (b / a).powf(x),
+                TempoShape::Logarithmic => a + (b - a) * (1. + 9. * x).log10(),
+            };
+            let value = if i == 0 {
+                first
+            } else if i == count {
+                last
+            } else {
+                micros(at)?
+            };
+            changes.push(tempo_event(start + offset, value));
+        }
+        self.replace_tempos(start..=end, &changes)
+    }
     /// Replace simultaneous tempo changes with one conductor event or delete
     /// the changes at this tick. The original opaque payload order is stable.
     pub fn set_tempo(&mut self, tick: u64, micros: Option<u32>) -> Result<()> {
-        let conductor = self.tracks.iter().position(|t| t.midi.is_some());
-        let conductor = conductor.filter(|_| self.song.is_none());
         if micros.is_some_and(|m| !(1..=0x00ff_ffff).contains(&m)) {
             return Err("tempo must fit a positive 24-bit microsecond count".into());
         }
+        let changes = micros.map(|m| tempo_event(tick, m));
+        self.replace_tempos(tick..=tick, changes.as_slice())
+    }
+    fn replace_tempos(
+        &mut self,
+        range: std::ops::RangeInclusive<u64>,
+        changes: &[Event],
+    ) -> Result<()> {
+        let conductor = self
+            .tracks
+            .iter()
+            .position(|t| t.midi.is_some())
+            .filter(|_| self.song.is_none());
         let mut next = self.clone();
         if conductor.is_none() && self.song.is_none() {
-            // Tracks of audio can go by ticks too.
             next.put_song(self.gathered())?;
         }
-        if let Some(song) = next.song.as_mut().map(Arc::make_mut) {
-            song.spread.retain(|t| *t != tick);
-            let events = &mut song.events;
-            events.retain(|e| !(e.tick == tick && e.meta == Some(0x51)));
-            if let Some(value) = micros {
-                let pos = events.partition_point(|e| e.tick < tick);
-                events.insert(pos, tempo_event(tick, value));
+        let replaced = |e: &Event| range.contains(&e.tick) && e.meta == Some(0x51);
+        let insert = |events: &mut Vec<Event>| {
+            if changes.is_empty() {
+                return;
             }
+            let mut both = Vec::with_capacity(events.len() + changes.len());
+            let mut add = changes.iter().peekable();
+            for event in events.drain(..) {
+                while add.peek().is_some_and(|e| e.tick <= event.tick) {
+                    both.push(add.next().unwrap().clone());
+                }
+                both.push(event);
+            }
+            both.extend(add.cloned());
+            *events = both;
+        };
+        if let Some(song) = next.song.as_mut().map(Arc::make_mut) {
+            song.spread.retain(|t| !range.contains(t));
+            song.events.retain(|e| !replaced(e));
+            insert(&mut song.events);
         }
         for (i, t) in next.tracks.iter_mut().enumerate() {
             let Some(seq) = &mut t.midi else { continue };
-            let is_tempo = |e: &Event| e.tick == tick && e.meta == Some(0x51);
-            if !(seq.events.iter().any(is_tempo) || Some(i) == conductor && micros.is_some()) {
+            let add = Some(i) == conductor && !changes.is_empty();
+            if !add && !seq.events.iter().any(replaced) {
                 continue;
             }
             let events = Arc::make_mut(&mut seq.events);
-            events.retain(|e| !is_tempo(e));
-            if Some(i) == conductor
-                && let Some(value) = micros
-            {
+            events.retain(|e| !replaced(e));
+            if add {
                 let end = events.last_mut().ok_or("MIDI end event missing")?;
-                end.tick = end.tick.max(tick);
-                let pos = events.partition_point(|e| e.tick < tick);
-                events.insert(pos, tempo_event(tick, value));
+                end.tick = end.tick.max(*range.end());
+                insert(events);
             }
         }
         Score::compile(&next)?;
