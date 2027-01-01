@@ -231,14 +231,34 @@ fn marker_table_imports_sample_locations_and_reports_invalid_rows() -> Result<()
 fn distinct_edl_origins_cannot_silently_resolve_to_one_file() -> Result<()> {
     let dir = fixture()?;
     let info = dir.path().join("edit.txt");
+    let listed = TEXT.replace("Print\tAudio.wav", "Print\tA/Audio.wav\nOther\tB/Audio.wav");
+    let inline = concat!(
+        "SAMPLE RATE:\t48000\nTRACK NAME:\tEdit\n",
+        "CLIP NAME\tSOURCE FILE\tSTART TIME\tDURATION\n",
+        "First\tA/Audio.wav\t0\t2\nSecond\tB\\AUDIO.WAV\t2\t2\n"
+    );
+    let dest = dir.path().join("new");
+    for edl in [
+        listed.replace("Print\t0\t2", "Other\t0\t2"),
+        inline.to_owned(),
+        listed,
+    ] {
+        fs::write(&info, &edl)?;
+        let err = convert(&info, dir.path(), &dest).unwrap_err().to_string();
+        assert!(err.contains("conflicting original WAV references"), "{err}");
+        assert!(!dest.exists());
+    }
+    fs::copy(dir.path().join("Audio.wav"), dir.path().join("Other.wav"))?;
     fs::write(
         &info,
-        TEXT.replace("Print\tAudio.wav", "Print\tA/Audio.wav\nOther\tB/Audio.wav")
-            .replace("Print\t0\t2", "Other\t0\t2"),
+        TEXT.replace(
+            "Print\tAudio.wav",
+            "Print\tAudio.wav\nTake1\tA/Other.wav\nTake2\tB/Other.wav",
+        ),
     )?;
-    let dest = dir.path().join("new");
-    assert!(convert(&info, dir.path(), &dest).is_err());
-    assert!(!dest.exists());
+    let session = Session::load(&convert(&info, dir.path(), &dest)?)?;
+    assert_eq!(session.tracks.len(), 2);
+    assert_eq!(fs::read_dir(dest.join("Audio"))?.count(), 1);
     Ok(())
 }
 
@@ -282,6 +302,104 @@ fn trimmed_muted_events_and_static_gain_survive_restore() -> Result<()> {
         fs::write(&info, invalid)?;
         let bad = dir.path().join(format!("bad{i}"));
         assert!(convert(&info, dir.path(), &bad).is_err());
+        assert!(!bad.exists());
+    }
+
+    let mut wav = hound::WavWriter::create(
+        dir.path().join("Pair.wav"),
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for sample in [8192i16, -8192, 4096, -16384, 2048, -4096, 1024, -2048] {
+        wav.write_sample(sample)?;
+    }
+    wav.finalize()?;
+    let edl = concat!(
+        "SAMPLE RATE:\t48000\nCLIP NAME\tFILE NAME\tSOURCE OFFSET (SAMPLES)\tSOURCE CHANNEL\n",
+        "Spot\tPair.wav\t0\t1\nPickup\tPair.wav\t1\tRight\nTRACK NAME:\tSides\n",
+        "CLIP NAME\tSTART TIME\tEND TIME\nPickup\t0\t2\n",
+        "CLIP NAME\tSOURCE FILE\tSTART TIME\tDURATION\tSOURCE OFFSET (SAMPLES)\tFILE CHANNEL\n",
+        "Spot\tPair.wav\t2\t1\t0\tLeft\nMix\tPair.wav\t3\t1\t2\tStereo\n"
+    );
+    fs::write(&info, edl)?;
+    let dest = dir.path().join("sides");
+    let path = convert(&info, dir.path(), &dest)?;
+    let doc = Session::load(&path)?;
+    let clip = &doc.tracks[0].clips[0];
+    assert_eq!(
+        (
+            clip.offset,
+            clip.frames,
+            clip.props.name.as_deref(),
+            clip.props.channel
+        ),
+        (1, 2, Some("Pickup"), Some(1))
+    );
+    let mut out = [[0.; 2]; 4];
+    let mut player = doc.prepare(&path)?;
+    player.play();
+    player.render(&mut out);
+    assert_eq!(out, [[-0.5; 2], [-0.125; 2], [0.25; 2], [0.0625, -0.125]]);
+    assert_eq!(fs::read_dir(dest.join("Audio"))?.count(), 1);
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(dest.join("Import.json"))?)?;
+    let event = &report["tracks"][0]["events"][0];
+    assert_eq!(event["source"], "Pair.wav");
+    assert_eq!(event["offset"], 1);
+    assert_eq!(event["source_channel"], "Right");
+
+    let pickup = |column: &str, value: &str| {
+        edl.replace(
+            "END TIME\nPickup\t0\t2",
+            &format!("END TIME\t{column}\nPickup\t0\t2\t{value}"),
+        )
+    };
+    let bad = dir.path().join("rejected");
+    for (columns, values, field) in [
+        ("FILE NAME\tSOURCE FILE", "Pair.wav\tAudio.wav", "FILE NAME"),
+        (
+            "SOURCE OFFSET\tSOURCE OFFSET (SAMPLES)",
+            "1\t0",
+            "SOURCE OFFSET",
+        ),
+        (
+            "SOURCE CHANNEL\tFILE CHANNEL",
+            "Right\tLeft",
+            "SOURCE CHANNEL",
+        ),
+        ("STATE\tCLIP STATE", "Muted\tActive", "STATE"),
+        ("CLIP GAIN\tCLIP GAIN (DB)", "0 dB\t6", "CLIP GAIN"),
+        ("REGION NAME", "Spot", "CLIP NAME"),
+    ] {
+        fs::write(&info, pickup(columns, values))?;
+        let err = convert(&info, dir.path(), &bad).unwrap_err().to_string();
+        assert!(err.contains(&format!("ambiguous {field}")), "{err}");
+        assert!(!bad.exists());
+    }
+    for invalid in [
+        pickup("SOURCE OFFSET", "0"),
+        pickup("FILE CHANNEL", "Left"),
+        pickup("SOURCE FILE", "Audio.wav"),
+        pickup("CHANNEL", "2"),
+        pickup("SOURCE CHANNEL\tFILE CHANNEL", "Right\tRight"),
+        pickup("REGION NAME", "Pickup"),
+        edl.replace("SOURCE CHANNEL", "CHANNEL")
+            .replace("Right", "1"),
+        edl.replace(
+            "SOURCE OFFSET (SAMPLES)\tSOURCE CHANNEL",
+            "ORIGINAL TIME STAMP\tSOURCE CHANNEL",
+        ),
+        edl.replace("Pickup\tPair.wav\t1", "Pickup\tAudio.wav\t0"),
+        edl.replace("Right", "0"),
+        edl.replace("Pickup\t0\t2", "Pickup\t0\t"),
+        edl.replace("Pickup\t0\t2", "Pickup\t3\t2"),
+        edl.replace("Spot\tPair.wav\t2", "Spot\tPair.wav\t18446744073709551615"),
+    ] {
+        fs::write(&info, &invalid)?;
+        assert!(convert(&info, dir.path(), &bad).is_err(), "{invalid}");
         assert!(!bad.exists());
     }
     Ok(())
