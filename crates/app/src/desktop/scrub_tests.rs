@@ -58,6 +58,27 @@ fn the_scrubber_plays_under_the_hand_both_ways_and_leaves_the_insertion_there() 
     trim.button(to, false);
     assert_eq!(trim.studio.doc, original);
 
+    trim.studio.arrange("", |d| {
+        d.tracks[0].clips.clear();
+        Ok(())
+    })?;
+    let first = trim.at(0.2, 0, 0.97);
+    let last = trim.at(0.4, 0, 0.97);
+    trim.drag(first, last);
+    assert!(
+        edge(&trim, 1).abs_diff(19200) < 100,
+        "{}",
+        trim.studio.status
+    );
+    trim.studio.run(Action::Undo(false))?;
+    trim.studio
+        .begin_scrub_trim(vec![0, 1], 0., 12000, true, 100.)?;
+    trim.studio.move_scrub(10., 100., egui::Modifiers::COMMAND);
+    let own = trim.studio.scrub.as_ref().unwrap();
+    assert_eq!(own.trim.as_ref().unwrap().zone, tools::Zone::TrimEnd);
+    assert_eq!(own.place, 12100.);
+    trim.studio.hush_scrub();
+
     // A recording that only rises falls while it is played backwards.
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("rise.wav");
