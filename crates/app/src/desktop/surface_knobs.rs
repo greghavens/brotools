@@ -58,6 +58,16 @@ pub(super) struct Lists {
     kept: RefCell<Vec<Rc<Listed>>>,
     next: Cell<u64>,
 }
+impl Surfaces {
+    /// An insert that has moved or was replaced is no more what a hand has taken, also if
+    /// another one of its kind is there now.
+    pub fn follow_inserts(&mut self, trail: &plugins::Trail) {
+        let ids = &self.ids;
+        let track = |id| ids.iter().position(|own| *own == id);
+        let stays = |l: &Rc<Listed>| track(l.id).is_some_and(|i| trail.stays(i, l.slot));
+        self.lists.kept.get_mut().retain(stays);
+    }
+}
 /// As many as are kept, which is more than all surfaces show.
 const LISTS: usize = 32;
 
