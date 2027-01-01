@@ -417,6 +417,7 @@ pub struct Speaks {
     pub port: (String, String),
     /// The input of the same device, if that is sure.
     pub twin: Option<String>,
+    pub possible_inputs: Vec<String>,
 }
 /// All outputs, with what belongs to them.
 pub fn speakers() -> Result<Vec<Speaks>, String> {
@@ -438,6 +439,13 @@ pub fn speakers() -> Result<Vec<Speaks>, String> {
         Speaks {
             name,
             port: port.clone(),
+            possible_inputs: sources
+                .listed
+                .iter()
+                .zip(&heard)
+                .filter(|(p, _)| p.0 == port.0)
+                .map(|(_, n)| n.clone())
+                .collect(),
             twin: twin.map(|t| t.1.clone()),
         }
     });
