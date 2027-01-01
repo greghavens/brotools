@@ -541,14 +541,17 @@ impl Studio {
             }
         });
         ui.menu_button("Fades", |ui| {
-            for (name, batch, linear) in [
-                ("Create, Equal Power", false, false),
-                ("Create, Linear", false, true),
-                ("Create on Track, Equal Power", true, false),
-                ("Create on Track, Linear", true, true),
-            ] {
-                let on = self.selection.is_some();
-                p.item(ui, on, name, "", Action::Crossfade { batch, linear });
+            for (batch, label) in [(false, "Create"), (true, "Create on Track")] {
+                for (shape, name) in usual::SHAPES {
+                    let on = self.selection.is_some();
+                    p.item(
+                        ui,
+                        on,
+                        &format!("{label}, {name}"),
+                        "",
+                        Action::Crossfade { batch, shape },
+                    );
+                }
             }
         });
         if let Some(what) = p.0 {
