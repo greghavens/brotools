@@ -10,7 +10,9 @@ use skin::*;
 use window::plate;
 
 /// The strip with the track, the settings and the switches.
+/// With the row of the key input and of what it stands in for.
 const HEADER: egui::Vec2 = vec2(453., 84.);
+const ROW: f32 = 24.;
 
 /// The open plug-in windows. One of them is the target, whose place the next
 /// plug-in takes.
@@ -684,10 +686,12 @@ impl Studio {
             true => vec2(drum_steps::WIDE, drum_steps::HIGH),
             false => inside,
         };
-        let size = vec2(
-            inside.x.max(HEADER.x),
-            HEADER.y + row + inside.y.min(TALLEST),
-        );
+        let named = insert.as_ref().is_some_and(|i| i.compatibility.is_some());
+        let high = match own || named || s.is_some_and(|s| s.keyed) {
+            true => HEADER.y,
+            false => HEADER.y - ROW,
+        };
+        let size = vec2(inside.x.max(HEADER.x), high + row + inside.y.min(TALLEST));
         let title = match &insert {
             Some(i) => format!("{} · {}", track.name, i.title()),
             None => format!("{} · Insert {}", track.name, tracks::letter(rack.slot)),
@@ -696,7 +700,7 @@ impl Studio {
             id: egui::Id::new("plug-in").with(rack.id),
             title: &title,
             size,
-            least: vec2(size.x, size.y.min(HEADER.y + 150.)),
+            least: vec2(size.x, size.y.min(high + 150.)),
         };
         let mut look = Look {
             doc,
@@ -714,7 +718,7 @@ impl Studio {
             alt = ui.input(|i| i.modifiers.alt);
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             let width = ui.available_width().max(size.x);
-            let (top, _) = ui.allocate_exact_size(vec2(width, HEADER.y), egui::Sense::hover());
+            let (top, _) = ui.allocate_exact_size(vec2(width, high), egui::Sense::hover());
             ui.add_enabled_ui(free, |ui| {
                 wish = look.header(ui, top, next.as_mut()).or(wish.take());
                 if files {

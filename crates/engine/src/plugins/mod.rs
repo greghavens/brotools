@@ -162,6 +162,39 @@ impl Insert {
             ..Self::default()
         }
     }
+    /// The same as a new one begins, which can differ from the defaults.
+    pub fn fresh(plugin: &str) -> Self {
+        let mut own = Self::new(plugin);
+        for p in spec(plugin).map_or(&[][..], |s| s.params) {
+            own.set(p, p.start(plugin));
+        }
+        own
+    }
+    /// Sets a control by hand.
+    pub fn turn(&mut self, p: &Param, value: f32) {
+        self.set(p, value);
+        if let Some(mark) = self.mark(p.id) {
+            self.params.insert(mark.into(), 1.);
+        }
+    }
+    /// The hidden control that one of before gets once this one is turned.
+    pub fn mark(&self, id: &str) -> Option<&'static str> {
+        let own = [
+            "mode",
+            "limit",
+            "limit_low",
+            "limit_high",
+            "randomize",
+            "amount",
+        ];
+        (self.plugin == "velocitycontrol" && own.contains(&id)).then_some("alone")
+    }
+    /// The highest value of a control that has an effect with the others as they are.
+    pub fn highest(&self, p: &Param) -> f32 {
+        let low = self.plugin == "trim" && p.id == "gain";
+        let low = low && self.params.get("range").is_none_or(|r| *r < 0.5);
+        if low { 6. } else { p.max }
+    }
     /// Resolve a foreign identity. Unknown ones stay in place and pass audio.
     pub fn standing_in(identity: Identity) -> Self {
         Self {

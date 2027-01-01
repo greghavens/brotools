@@ -29,6 +29,8 @@ pub struct Param {
     pub log: bool,
     /// Changes latency, so it takes effect when the session is prepared again.
     pub structural: bool,
+    /// Not shown. Tells sessions of before, which have to sound as they did.
+    pub hidden: bool,
 }
 impl Param {
     pub fn tidy(&self, value: f32) -> f32 {
@@ -98,6 +100,7 @@ const fn knob(
         choices: &[],
         log: false,
         structural: false,
+        hidden: false,
     }
 }
 const fn sweep(
@@ -578,7 +581,7 @@ pub static CATALOG: &[Spec] = &[
         params: &[
             knob("input", "Input", -60., 0., -30., "dB"),
             knob("output", "Output", -60., 0., -18., "dB"),
-            sweep("attack", "Attack", 20., 800., 200., "us"),
+            sweep("attack", "Attack", 20., 800., 200., "µs"),
             sweep("release", "Release", 50., 1_100., 200., "ms"),
             pick("ratio", "Ratio", &["4:1", "8:1", "12:1", "20:1", "All"], 0.),
         ],
@@ -1629,6 +1632,10 @@ pub static CATALOG: &[Spec] = &[
             knob("limit_high", "Highest", 1., 127., 127., ""),
             switch("randomize", "Randomize", false),
             knob("amount", "Random amount", 0., 100., 10., "%"),
+            Param {
+                hidden: true,
+                ..switch("alone", "Limit and randomize without a change", false)
+            },
         ],
         replaces: &[("AVID", "VlCr")],
         role: Role::Notes,
@@ -1636,6 +1643,31 @@ pub static CATALOG: &[Spec] = &[
     },
 ];
 
+/// Where controls of a new insert stand, if not at their default. Inserts only keep what
+/// differs from that, so a default can never change without a change of old sessions.
+const STARTS: &[(&str, &[(&str, f32)])] = &[
+    (
+        "multiband",
+        &[
+            ("low_depth", -6.),
+            ("lowmid_depth", -6.),
+            ("highmid_depth", -6.),
+            ("high_depth", -6.),
+        ],
+    ),
+    ("velocitycontrol", &[("alone", 1.)]),
+];
+impl Param {
+    /// Where it stands in a new insert of this plug-in.
+    pub fn start(&self, plugin: &str) -> f32 {
+        let own = STARTS
+            .iter()
+            .find(|s| s.0 == plugin)
+            .map_or(&[][..], |s| s.1);
+        let own = own.iter().find(|s| s.0 == self.id);
+        own.map_or(self.default, |s| s.1)
+    }
+}
 pub fn spec(id: &str) -> Option<&'static Spec> {
     CATALOG.iter().find(|s| s.id == id)
 }

@@ -90,7 +90,7 @@ fn groups(s: &Spec) -> Vec<Group> {
     let lead = |p: &Param| p.id.split('_').next().unwrap_or(p.id);
     let together = |id: &str| s.params.iter().filter(|p| lead(p) == id).count() > 1;
     let mut found: Vec<(&str, Vec<&'static Param>)> = vec![("", vec![])];
-    for p in s.params {
+    for p in s.params.iter().filter(|p| !p.hidden) {
         let id = if together(lead(p)) { lead(p) } else { "" };
         match found.iter_mut().find(|g| g.0 == id) {
             Some(group) => group.1.push(p),
@@ -266,7 +266,7 @@ impl Face {
                         "In",
                     );
                     if button.clicked() {
-                        insert.set(on, f32::from(!lit));
+                        insert.turn(on, f32::from(!lit));
                     }
                     left = at.right() + 6.;
                 }
@@ -289,7 +289,7 @@ impl Face {
                     if cell.param.structural {
                         settled = Some((cell.param, value));
                     } else {
-                        insert.set(cell.param, value);
+                        insert.turn(cell.param, value);
                     }
                 }
             }
@@ -477,8 +477,14 @@ fn control(
             value = ui.data(|d| d.get_temp(draft)).unwrap_or(value);
         }
         let place = Rect::from_center_size(pos2(at.center().x, at.top() + 40.), vec2(34., 32.));
-        knob(ui, place, p, &mut value, ink, lit);
-        figure(ui, low, p, &mut value);
+        // It ends where more has no effect.
+        let own = Param {
+            max: insert.highest(p),
+            default: p.start(&insert.plugin),
+            ..*p
+        };
+        knob(ui, place, &own, &mut value, ink, lit);
+        figure(ui, low, &own, &mut value);
         if p.structural {
             let held = ui.input(|i| i.pointer.primary_down());
             if held && value != old {
@@ -739,7 +745,8 @@ mod tests {
                 }
             }
             shown.sort_unstable();
-            let mut wanted = s.params.iter().map(|p| p.id).collect::<Vec<_>>();
+            let seen = s.params.iter().filter(|p| !p.hidden);
+            let mut wanted = seen.map(|p| p.id).collect::<Vec<_>>();
             wanted.sort_unstable();
             assert_eq!(shown, wanted, "{}", s.id);
         }

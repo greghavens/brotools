@@ -632,6 +632,8 @@ impl Session {
             doc.each_insert(track, slot, Attribute::Plugin, |i| {
                 if i.plugin == plugin {
                     i.params.insert(id.into(), value);
+                    let mark = i.mark(id).map(|m| (m.into(), 1.));
+                    i.params.extend(mark);
                 }
             })?;
             doc.check_mix()

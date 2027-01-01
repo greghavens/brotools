@@ -356,7 +356,7 @@ impl Shelf {
     }
     /// A new insert with the settings chosen for new ones.
     pub fn fresh(&self, id: &str) -> Insert {
-        let mut insert = Insert::new(id);
+        let mut insert = Insert::fresh(id);
         if let Some((true, params)) = self.defaults.get(id) {
             insert.params = params.clone();
         }
@@ -396,7 +396,7 @@ impl Shelf {
     pub fn list(&mut self, s: &'static Spec, session: Option<&Path>) -> &[Preset] {
         let current = |f: &Found| f.plugin == s.id && f.session.as_deref() == session;
         let at = self.found.iter().position(current).unwrap_or_else(|| {
-            let mut list = vec![Preset::made(FACTORY, Params::new())];
+            let mut list = vec![Preset::made(FACTORY, Insert::fresh(s.id).params)];
             if let Some((_, params)) = self.defaults.get(s.id) {
                 list.push(Preset::made(USER, params.clone()));
             }

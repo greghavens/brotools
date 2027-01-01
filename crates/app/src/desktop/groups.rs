@@ -143,6 +143,13 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
                 None => insert.params.remove(id),
             };
         }
+        // What tells old ones apart goes along with the controls it is for.
+        if let Some(mark) = changed.iter().find_map(|id| next.mark(id)) {
+            match next.params.get(mark) {
+                Some(on) => insert.params.insert(mark.into(), *on),
+                None => insert.params.remove(mark),
+            };
+        }
     }
 }
 /// A send with its controls where they rest while automation is off.
