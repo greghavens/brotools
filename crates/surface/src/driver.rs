@@ -154,6 +154,13 @@ impl<P: Ports> Driver<P> {
         if surface.units() != self.lines.len() {
             return Err("the number of units has changed".into());
         }
+        if !self
+            .lines
+            .iter()
+            .all(|line| self.ports.carries(profile.protocol, &line.pair))
+        {
+            return Err("choose compatible ports before changing the desk protocol".into());
+        }
         surface.follow(&mut self.surface);
         surface.events();
         self.surface = surface;
