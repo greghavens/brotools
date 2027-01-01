@@ -259,9 +259,12 @@ fn crossfaded_guitars_go_along_in_an_export() {
     let lost = ["Guitar L", "Guitar R"].map(|t| {
         let overlap = "overlaps without a crossfade, where one clip ends and the next begins (2)";
         let curves = "fades with a curve, which are straight there (2)";
-        [format!("{t}: {curves}"), format!("{t}: {overlap}")]
+        (
+            t.to_owned(),
+            [curves, overlap].map(|l| format!("its {l}")).to_vec(),
+        )
     });
-    assert_eq!(made.missing, lost.concat());
+    assert_eq!(made.missing, lost);
     let there = open(&made.finish().unwrap(), &Choices::default());
     let there = there.unwrap().session;
     assert_eq!(there.tracks.len(), 2);
