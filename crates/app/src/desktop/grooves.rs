@@ -74,7 +74,9 @@ pub(super) fn read(path: &Path) -> Result<Groove> {
     groove.check().map_err(|e| told(&e))?;
     Ok(groove)
 }
-fn write(folder: &Path, name: &str, groove: &Groove) -> Result<()> {
+fn write(folder: &Path, name: &str, groove: &Groove) -> Result<PathBuf> {
+    groove.check()?;
+    let relative = format!("{}.{ENDING}", name.trim());
     let mut parts = name.trim().split('/').collect::<Vec<_>>();
     let name = parts.pop().unwrap_or_default();
     if !presets::usable(name) || parts.iter().any(|s| !presets::usable(s)) || parts.len() > DEPTH {
@@ -84,6 +86,7 @@ fn write(folder: &Path, name: &str, groove: &Groove) -> Result<()> {
         return Err("no folder for groove templates".into());
     }
     fs::create_dir_all(folder)?;
+    let saved = folder.join(relative);
     let root = folder.canonicalize()?;
     let mut folder = root.clone();
     for part in parts {
@@ -106,7 +109,34 @@ fn write(folder: &Path, name: &str, groove: &Groove) -> Result<()> {
             Err("a groove template with this name exists already".into())
         }
         Err(e) => Err(e.error.into()),
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(saved),
+    }
+}
+impl Chosen {
+    pub fn save_copy(
+        &self,
+        ctx: &egui::Context,
+        name: &str,
+        comment: &str,
+        options: brotools_engine::GrooveOptions,
+    ) -> Result<Self> {
+        let offer = ctx
+            .data(|d| d.get_temp::<Arc<Offer>>(offer_id()))
+            .ok_or("No groove folder")?;
+        let mut groove = (*self.groove).clone();
+        groove.options = Some(options);
+        groove.comment = comment.to_owned();
+        let path = write(&offer.root, name, &groove)?;
+        let name = path
+            .strip_prefix(&offer.root)?
+            .to_string_lossy()
+            .into_owned();
+        ctx.data_mut(|d| d.remove::<Arc<Offer>>(offer_id()));
+        Ok(Self {
+            name,
+            path: Some(path),
+            groove: Arc::new(groove),
+        })
     }
 }
 /// The entries of a menu. Tells why one could not be taken.
@@ -224,7 +254,9 @@ impl Studio {
     }
     pub(super) fn keep_groove(&mut self, groove: Groove, name: Option<&str>) -> Result<()> {
         match name {
-            Some(name) => write(&self.rack.shelf.grooves, name, &groove)?,
+            Some(name) => {
+                write(&self.rack.shelf.grooves, name, &groove)?;
+            }
             None => self.groove_clipboard(Some(Arc::new(groove))),
         }
         let place = name.map_or_else(|| CLIPBOARD.to_owned(), |n| n.trim().to_owned());
