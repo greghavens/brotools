@@ -2019,6 +2019,22 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn lookahead_inserts_keep_the_audible_place_when_added_and_removed() -> Result<()> {
+        use super::super::hear::tests::Room;
+        let mut room = Room::new()?;
+        room.play()?;
+        room.step(8);
+        let heard = |room: &Room| room.studio.playback.as_ref().unwrap().ctrl.reached();
+        let start = heard(&room);
+        room.studio.change_chain(0, Change::Add("limiter"))?;
+        let block = room.step(8).len() as u64 / 2;
+        assert!(heard(&room) > start + 8 * block);
+        room.studio.change_chain(0, Change::Remove(0))?;
+        room.step(8);
+        assert_eq!(heard(&room), start + 16 * block);
+        Ok(())
+    }
+    #[test]
     fn a_running_native_chain_keeps_its_place_and_audio() -> Result<()> {
         use super::super::hear::tests::Room;
         let mut room = Room::new()?;
