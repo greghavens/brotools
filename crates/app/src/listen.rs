@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 /// is heard.
 pub struct Intake {
     heard: MonitorIn,
+    gear: gear::Hearing,
     channels: usize,
     takes: Slot<Box<Capture>>,
     take: Option<Box<Capture>>,
@@ -23,10 +24,13 @@ impl Intake {
         f32: FromSample<T>,
     {
         // Whatever happened since the last block, happened to the last take.
-        let (last, code) = (&self.take, &mut self.code);
+        let (last, code, gear) = (&self.take, &mut self.code, &mut self.gear);
         self.line.trouble.take(|kind, count| {
             if let Some(code) = code.as_mut().filter(|_| kind == cpal::ErrorKind::Xrun) {
                 code.lose();
+            }
+            if kind == cpal::ErrorKind::Xrun {
+                gear.slip();
             }
             if let Some(take) = last {
                 take.shared.faults(kind, count);
@@ -41,7 +45,9 @@ impl Intake {
         // A broken sample must not reach the speakers.
         let whole = |x: f32| if x.is_finite() { x } else { 0. };
         let samples = data.iter().map(|x| whole(f32::from_sample(*x)));
-        self.heard.push(data.len() / self.channels, samples);
+        let count = data.len() / self.channels;
+        let taken = self.heard.push(count, samples);
+        self.gear.block(now, latency, count, taken);
         if let Some(take) = &mut self.take {
             take.push(data, now, latency);
         }
@@ -127,6 +133,7 @@ impl Ear {
         };
         let intake = Intake {
             heard,
+            gear: gear::Hearing::new(out.gear.clone(), way),
             channels,
             takes: slot,
             take: None,
