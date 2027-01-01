@@ -171,6 +171,7 @@ impl Insert {
         };
         let mut fixed = spec.params.iter().filter(|p| p.structural);
         (&self.plugin, &self.key, &self.impulse) == (&other.plugin, &other.key, &other.impulse)
+            && self.sequence == other.sequence
             && self.hardware == other.hardware
             && self.moves == other.moves
             && fixed.all(|p| self.value(p) == other.value(p))
@@ -367,6 +368,7 @@ impl Rest<'_> {
 pub(super) trait Process: Send {
     /// Values in catalog order.
     fn set(&mut self, params: &[f32]);
+    fn sequence(&mut self, _: &Sequence) {}
     /// See `Outside::ride`.
     fn ride(&mut self, _n: usize, _spot: f32) {}
     /// Returns the largest gain reduction in dB, zero or negative.
@@ -877,6 +879,9 @@ impl Rack {
                 None => (spec.make)(f64::from(rate), &values),
             };
             process.set(&values);
+            if let Some(steps) = insert.sequence.as_deref().filter(|s| s.on) {
+                process.sequence(steps);
+            }
             let key = insert.key.as_ref().map(|_| {
                 *keys += 1;
                 *keys - 1
