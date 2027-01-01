@@ -798,13 +798,20 @@ impl Studio {
     pub(super) fn missing_devices(&self) -> Vec<String> {
         let (io, ears) = (&self.io, &self.ears);
         let plays = ears.out.as_ref().is_some_and(|o| o.0.device == io.output);
+        let stands = plays && ears.stands_in;
         let silent = io.doubts(false);
-        let silent = silent.or((plays && ears.stands_in).then_some(audio_io::Doubt::Absent));
+        let silent = silent.filter(|d| stands || *d != audio_io::Doubt::Unsure);
         let deaf = io.doubts(true).filter(|d| *d != audio_io::Doubt::Unsure);
         let told = |input, why, what| format!("{}. {what}", io.told(input, why));
         let heard = silent.map(|why| told(false, why, "You hear the system's default output"));
         let kept = deaf.map(|why| told(true, why, "Nothing is recorded from another input"));
-        heard.into_iter().chain(kept).collect()
+        let back = (stands && io.doubts(false).is_none()).then(|| {
+            format!(
+                "Playback goes to {} from the next start on",
+                io.called(false)
+            )
+        });
+        heard.into_iter().chain(back).chain(kept).collect()
     }
     /// Names the outputs of the session that the open device has no channels for. The
     /// status line says so beside all else for as long as it is so.
