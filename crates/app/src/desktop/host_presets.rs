@@ -6,11 +6,12 @@ use brotools_engine::plugins::{Foreign, Insert, Settings, State, Values};
 use brotools_hosting::{
     Plugs,
     presets::{self, Preset},
+    scan::{List, Placed},
     wire::{KNOBS, STATE},
 };
 use plugins::{Change, Question, Rack};
 use skin::*;
-use std::{collections::BTreeMap, fs, io::Read, io::Write as _, sync::OnceLock};
+use std::{fs, io::Read, io::Write as _, sync::OnceLock};
 use window::plate;
 
 const FACTORY: &str = "<factory default>";
@@ -61,8 +62,8 @@ pub(super) enum Ask {
     Compare,
     /// A file, or the settings that the plug-in begins with.
     Take(Option<PathBuf>),
-    /// One that the plug-in brings.
-    Bring(usize),
+    /// One that the plug-in brings, and its place among them.
+    Bring(usize, Box<Preset>),
     Step(isize),
     /// Yes to going on with the last known sound.
     GoOn,
@@ -91,23 +92,37 @@ pub(super) struct Wanted {
 }
 /// What one brings along, or why nobody knows that.
 pub(super) type Named = std::result::Result<Vec<Preset>, String>;
-/// What the plug-ins bring along, by their kinds. Each is asked once, beside the window.
+/// What the plug-ins bring along, by their kinds and the files that they are in. Each is
+/// asked once after a scan, beside the window.
 #[derive(Clone, Default)]
-pub(super) struct Brought(BTreeMap<String, Arc<OnceLock<Named>>>);
+pub(super) struct Brought {
+    list: Arc<List>,
+    all: Vec<(String, Option<Placed>, Arc<OnceLock<Named>>)>,
+}
 impl Brought {
     /// None while it is asked for that.
     pub fn of(&mut self, plugs: &Plugs, own: &Foreign) -> Option<Arc<OnceLock<Named>>> {
-        let there = self.0.entry(own.key()).or_insert_with(|| {
+        let list = plugs.list();
+        if !Arc::ptr_eq(&list, &self.list) {
+            (self.list, self.all) = (list, vec![]);
+        }
+        if self.there(own).is_none() {
             let made = Arc::<OnceLock<_>>::default();
-            let (to, plugs, own) = (made.clone(), plugs.clone(), own.clone());
+            self.all
+                .push((own.key(), self.list.place(own), made.clone()));
+            let (plugs, list, own) = (plugs.clone(), self.list.clone(), own.clone());
             let ask = thread::Builder::new().name("plug-in presets".into());
-            let _ = ask.spawn(move || _ = to.set(plugs.presets(&own)));
-            made
-        });
-        Some(there.clone()).filter(|t| t.get().is_some())
+            let _ = ask.spawn(move || _ = made.set(plugs.presets(&list, &own)));
+        }
+        self.there(own).filter(|t| t.get().is_some()).cloned()
+    }
+    fn there(&self, own: &Foreign) -> Option<&Arc<OnceLock<Named>>> {
+        let (key, place) = (own.key(), self.list.place(own));
+        let mut all = self.all.iter();
+        all.find(|a| (&a.0, &a.1) == (&key, &place)).map(|a| &a.2)
     }
     fn known(&self, own: &Foreign) -> &[Preset] {
-        let all = self.0.get(&own.key()).and_then(|o| o.get());
+        let all = self.there(own).and_then(|o| o.get());
         all.and_then(|a| a.as_ref().ok()).map_or(&[], |a| a)
     }
 }
@@ -332,10 +347,11 @@ pub(super) fn header(
                 ui.weak(format!("From {}", own.name));
                 for (n, preset) in all.iter().enumerate() {
                     let row = ui.push_id(n, |ui| {
-                        ui.selectable_label(now.own == Some(n), &preset.name)
+                        let on = now.own == Some(n) && now.name == preset.name;
+                        ui.selectable_label(on, &preset.name)
                     });
                     if row.inner.clicked() {
-                        ask = Some(Ask::Bring(n));
+                        ask = Some(Ask::Bring(n, preset.clone().into()));
                     }
                 }
             }
@@ -520,6 +536,7 @@ impl Studio {
         }
         part.tracks = vec![only];
         let (capture, of) = (self.hosts.capture(&part), own.instance);
+        let keyed = track.inserts[rack.slot].key.is_some();
         let exports = matches!(ask, Ask::Export(_)) && ending(own).is_some();
         let (whole, rate) = (self.hosts.plugs().cloned(), doc.sample_rate);
         let whole = whole.filter(|_| exports);
@@ -533,7 +550,7 @@ impl Studio {
                     return (part, Ok(known));
                 };
                 // Its file has nothing but the state.
-                let state = plugs.whole(own, rate);
+                let state = plugs.whole(own, rate, keyed);
                 let done = state.map(|state| own.state = Some(state));
                 (part, done.map(|()| known))
             })?,
@@ -594,6 +611,10 @@ impl Studio {
         let mut now = wanted.now;
         let own = hosted(self.doc.as_ref(), now.instance).ok_or("this plug-in is gone")?;
         if own.2.values != wanted.values {
+            if matches!(wanted.ask, Ask::Export(_)) {
+                // Its state is from before that.
+                return self.answer_hosted(rack, wanted.ask);
+            }
             // It was turned while it was asked.
             now.values.clone_from(&own.2.values);
         }
@@ -609,7 +630,6 @@ impl Studio {
         };
         let of = now.instance;
         rack.hosted.follow(&now);
-        let brought = self.rack.brought.known(&now).len();
         let pick = match wanted.ask {
             Ask::Save => {
                 let path = rack
@@ -683,7 +703,7 @@ impl Studio {
                         presets::write_vst(state, &now.id).map_err(|e| e.to_string())?
                     }
                     "aupreset" if now.format == "au" => {
-                        presets::write_au(state).map_err(|e| e.to_string())?
+                        presets::write_au(state, &now.id).map_err(|e| e.to_string())?
                     }
                     ENDING => serde_json::to_vec(&now.settings())?,
                     _ => return Err("this plug-in has no files with this ending".into()),
@@ -694,15 +714,18 @@ impl Studio {
                 return Ok(());
             }
             Ask::Take(path) => (path, None),
-            Ask::Bring(n) => (None, Some(n)),
+            Ask::Bring(n, preset) => (None, Some((n, *preset))),
             Ask::Step(by) => {
                 // The settings that it begins with come first, and those that it brings last.
                 let files = list(&root, &now).into_iter().map(|p| (Some(p), None));
                 let all = std::iter::once((None, None)).chain(files);
-                let all = all.chain((0..brought).map(|n| (None, Some(n))));
+                let brought = self.rack.brought.known(&now).iter().cloned().enumerate();
+                let all = all.chain(brought.map(|own| (None, Some(own))));
                 let all = all.collect::<Vec<_>>();
                 let here = (&rack.hosted.path, rack.hosted.own);
-                let old = all.iter().position(|p| (&p.0, p.1) == here);
+                let old = all
+                    .iter()
+                    .position(|p| (&p.0, p.1.as_ref().map(|o| o.0)) == here);
                 let next = old.unwrap_or(0) as isize + by;
                 all[next.rem_euclid(all.len() as isize) as usize].clone()
             }
@@ -715,9 +738,7 @@ impl Studio {
                 let (new, locked) = read(path, &now)?;
                 (name_of(path), new, locked)
             }
-            (_, Some(n)) => {
-                let preset = self.rack.brought.known(&now).get(*n);
-                let preset = preset.ok_or("the plug-in has no such preset")?;
+            (_, Some((_, preset))) => {
                 let new = (preset.values.clone(), preset.state.clone());
                 (preset.name.clone(), new, false)
             }
@@ -726,7 +747,7 @@ impl Studio {
         let of = self.take_hosted(&now, new.clone())?;
         self.status = format!("Loaded {name}");
         rack.hosted = Hosted {
-            own: pick.1,
+            own: pick.1.map(|own| own.0),
             locked,
             ..hosted(of, name, pick.0, new)
         };
