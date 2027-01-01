@@ -400,6 +400,12 @@
 <p><strong>Scroll Next</strong> shows the next line in the middle of the window, and <kbd>Alt</kbd>-click shows the one before. <strong>Show Trigger Time</strong> writes the bar and beat beside each line.</p>
 <p>If you do not know how long the selection is, type its start and the time signature. Then start playback and click <strong>Tap End B|B</strong> with the beat until the end stops changing.</p>
 <p>To use the beats of one track on others, such as a bass drum for a whole kit, analyze it by itself. Then add the other tracks to the selection without changing its start or end, and click <strong>Separate</strong>.</p>
+<h2 id="clip-effects">Clip Effects</h2>
+<p>Select one or more whole audio clips and choose <strong>Window → Clip Effects</strong>. Adjust input trim, polarity and output level. Enable the expander, compressor or EQ as needed, then choose whether the EQ and filters come before or after dynamics. <strong>Compare</strong> swaps the current controls with the previous settings. <strong>Apply</strong> changes every selected clip in one undo step, including clips grouped with the selection.</p>
+<p>Click a numbered preset to recall it. Hold <kbd>Ctrl</kbd> (<kbd>Command</kbd> on Mac) and click to save or replace one of five presets. Use <strong>Save New…</strong> and <strong>Load…</strong> for separate JSON files.</p>
+<p>The effects run after Elastic Audio and before clip gain and fades. The first playback preparation after a change can take longer for a long recording. Bro Tools processes from the beginning of the source so filters and dynamics sound the same after a split, trim or seek. Allow eight bytes per source frame in the local audio cache for each different set of controls.</p>
+<p>Choose <strong>View → Clip → Clip Effects Status</strong> to show FX or FX off. Use <strong>Clip → Clip Effects</strong> to bypass, copy, paste, clear or render settings. The Special submenus under Edit also let you cut, copy, paste and clear effects independently of the audio.</p>
+<p><strong>Render Clip Effects</strong> writes active processing to a new recording and keeps clip gain and fades editable. Render or clear effects before rendering clip gain. PTX export reports omitted settings. Render effects first to include their sound in a PTX session.</p>
 <h2 id="clip-gain">Clip gain</h2>
 <p>Clip gain belongs to the clip and goes wherever the clip goes. Select one or more clips, or a range inside them. <strong>View → Clip</strong> shows the gain as a value and as a line.</p>
 <figure class="shot"><img src="img/clip-gain-1092.webp" srcset="img/clip-gain-1092.webp 1092w" sizes="(max-width: 860px) 92vw, 720px" width="1092" height="376" alt="Two vocal clips with their clip gain lines." loading="lazy"></figure>
@@ -572,6 +578,7 @@
       <a href="#own-keys">Your own shortcuts</a>
       <a href="#tab">Tab to Transients</a>
       <a href="#beat-detective">Beat Detective</a>
+      <a href="#clip-effects">Clip Effects</a>
       <a href="#clip-gain">Clip gain</a>
       <a href="#elastic-audio">Elastic Audio</a>
       <a href="#playlists">Playlists</a>
