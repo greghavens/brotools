@@ -200,7 +200,8 @@ impl Recorded {
             // sustained tone. A gap entirely after the cut cannot hide an
             // attack that still sounds on the first sample.
             let first = level(begin..begin + 1);
-            let separated = first == 0. && level(begin..begin + 2) == 0.;
+            let second = level(begin + 1..begin + 2);
+            let separated = first == 0. && (second == 0. || second >= least);
             begin < part.len()
                 && own
                 && !separated
@@ -223,7 +224,7 @@ impl Recorded {
             Some(t) if begin < part.len() && !rings(&t) => {
                 let mut part = part.to_vec();
                 let first = begin..begin + hop.min(part.len() - begin);
-                let silent = (level(begin..begin + 2) == 0.).then_some(begin..begin + 2);
+                let silent = (level(begin..begin + 1) == 0.).then_some(begin..begin + 1);
                 let all = [silent, Some(first.clone()), tail(&t), gap(&t)]
                     .into_iter()
                     .flatten();
@@ -779,7 +780,11 @@ mod tests {
     }
     #[test]
     fn a_short_tail_at_the_cut_differs_from_a_new_hit_after_silence() {
-        for (tail, next, expected) in [(3, None, 20_000), (0, Some(8), 20_008)] {
+        for (tail, next, expected) in [
+            (3, None, 20_000),
+            (0, Some(1), 20_001),
+            (0, Some(8), 20_008),
+        ] {
             let mut audio = vec![[0.; 2]; RATE as usize];
             audio[19_970..20_000 + tail].fill([0.8; 2]);
             if let Some(gap) = next {
