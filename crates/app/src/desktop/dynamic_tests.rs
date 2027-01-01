@@ -2,6 +2,35 @@
 use super::*;
 
 #[test]
+fn dynamic_selection_jump_is_optional() -> Result<()> {
+    for jump in [false, true] {
+        let mut desk = Desk::new()?;
+        desk.studio.span = Some(tools::Span::over(0..=0, &(24000..36000)));
+        desk.studio.cursor = 24000;
+        desk.studio.preferences.stays = true;
+        desk.studio.preferences.jump = jump;
+        desk.studio.turn_dynamic();
+        desk.studio.run(Action::Play)?;
+        desk.step(3);
+        desk.studio.set_time(2000..14000, false);
+        desk.poll();
+        desk.step(3);
+        assert_eq!(desk.studio.cycle.active(), Some(2000..14000));
+        assert_eq!(desk.studio.dynamic.at, 24000);
+        let at = desk.studio.cursor;
+        assert!(
+            if jump {
+                (2000..14000).contains(&at)
+            } else {
+                at >= 24000
+            },
+            "{jump}: {at}"
+        );
+        desk.studio.run(Action::Stop)?;
+    }
+    Ok(())
+}
+#[test]
 fn playback_starts_from_its_own_marker_and_the_insertion_stays() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.studio.span = Some(tools::Span::over(0..=0, &(24_000..36_000)));
