@@ -120,7 +120,7 @@ impl Studio {
     /// The loop for playback from here. The marker can be behind it, and then it plays on.
     pub(super) fn looped(&self, from: u64) -> Option<Range<u64>> {
         if let Some(alone) = &self.alone {
-            return alone.looped();
+            return alone.looped(self.end);
         }
         let own = self.cycle.active();
         let own = own.filter(|_| !self.sync.leads());
