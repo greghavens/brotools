@@ -107,12 +107,16 @@ impl<R: Read + Seek> Flac<R> {
         let mut head = [0; 4];
         file.read_exact(&mut head)?;
         let mut info = None;
-        for n in 0.. {
-            if n > MOST_NOTES {
-                return Err(DAMAGED.into());
-            }
+        let mut notes = 0;
+        loop {
             file.read_exact(&mut head).map_err(|_| DAMAGED)?;
             let long = u32::from_be_bytes([0, head[1], head[2], head[3]]);
+            if head[0] & 0x7f != 1 {
+                notes += 1;
+                if notes > MOST_NOTES + 1 {
+                    return Err(DAMAGED.into());
+                }
+            }
             match head[0] & 0x7f {
                 0 if info.is_none() && long == 34 => {
                     let mut own = [0; 34];
