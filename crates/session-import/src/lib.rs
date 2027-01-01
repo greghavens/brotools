@@ -14,7 +14,7 @@ mod ptx;
 mod smf;
 pub use ptx::{
     PluginRef,
-    export::{Export, export as export_pro_tools},
+    export::{Export, export as export_ptx},
     inspect as inspect_ptx,
     original::{Copies, Moved, Original, Rewritten, Strips},
     seconds::{Second, Seconds},
@@ -83,7 +83,7 @@ pub struct Opened {
     pub note: String,
     /// Edits in this session that did not come across, one per line.
     pub left_out: Vec<String>,
-    /// The Pro Tools file this session is saved to.
+    /// The PTX file this session is saved to.
     pub original: Option<Original>,
 }
 /// Open another application's session, converting whatever it needs.
