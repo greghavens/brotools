@@ -917,10 +917,28 @@ impl Studio {
                 // Notes that were chosen themselves are meant alone. A clip that
                 // was chosen after them is, too.
                 let audio = sound && !(hand && own);
-                let clip = audio && !hand && !self.ranged() && self.selection.is_some();
-                let audio = audio.then_some(area).transpose();
+                let holds = |&(t, c): &(usize, usize)| doc.tracks[t].clips[c].holds_notes();
+                // All of a clip or group that was chosen last is meant, whichever part of
+                // it was clicked, and no notes that were chosen before.
+                let clip = !hand && !self.ranged() && self.selection.is_some();
+                let all = area.as_ref().map(|a| a.clips.clone()).unwrap_or_default();
+                let inside = clip.then(|| doc.notes_of(&all)).transpose()?;
+                let inside = inside.filter(|notes| audio || !notes.is_empty());
+                let mut audio = audio.then_some(area).transpose();
+                if let Ok(Some(area)) = &mut audio {
+                    // The notes of MIDI clips change, and the clips stay where they are.
+                    area.clips.retain(|one| !holds(one));
+                    let whole = (!area.clips.is_empty()).then(|| doc.whole_clips(&area.clips));
+                    if whole.transpose()?.is_some_and(|all| all.iter().any(holds)) {
+                        return Err("a clip group here has audio and MIDI clips. Ungroup it, \
+                                    or turn off Audio Clips"
+                            .into());
+                    }
+                }
                 // Either may be missing from a selection that has the other.
-                let notes = (own && !clip).then(|| self.picked_notes());
+                // A clip without any asks for none.
+                let none = inside.as_ref().is_some_and(|notes| notes.is_empty());
+                let notes = (own && !none).then(|| inside.map_or_else(|| self.picked_notes(), Ok));
                 let notes = notes.transpose();
                 let (notes, audio) = match (notes, audio) {
                     (Err(e), Ok(None)) | (Ok(None), Err(e)) => return Err(e),
@@ -1352,10 +1370,15 @@ impl Studio {
             }
             Command::Repeat(times) => {
                 let area = self.work()?;
-                let made = if strangers(doc, &area) {
-                    if shuffle {
-                        return Err("shuffle needs a clip without others in its range".into());
-                    }
+                let strangers = strangers(doc, &area);
+                if strangers && shuffle {
+                    return Err("shuffle needs a clip without others in its range".into());
+                }
+                let held = clipboard::Audio::members(doc, &area, follow)?;
+                let made = if held.has_note_clips() {
+                    let on = [area.tracks.iter().copied().collect(), vec![]];
+                    held.repeat(doc, &on, area.range.end, *times, shuffle, follow)?
+                } else if strangers {
                     repeat_members(doc, &area, *times, follow)?
                 } else {
                     let range = area.range.clone();

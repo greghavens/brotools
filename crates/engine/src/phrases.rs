@@ -138,6 +138,10 @@ impl Phrase {
         });
         Ok(back.map(|back| Some((at, back))).collect())
     }
+    /// Refuses more copies than one edit may make.
+    pub fn fits(&self, times: u32) -> Result<()> {
+        self.copies(times.into(), 1).map(drop)
+    }
     /// How often this goes into a length, unless that makes too much.
     fn copies(&self, length: u64, own: u64) -> Result<u64> {
         if own == 0 {
@@ -903,8 +907,8 @@ impl Session {
                 .collect()
         });
         let copies = copies.collect::<Vec<_>>();
-        let gone = (how == Paste::Replace).then_some(&ticks);
-        self.put(track, gone, new, &copies)
+        let gone = (how == Paste::Replace).then_some(ticks);
+        self.put(track, gone.as_slice(), new, &copies)
     }
     /// Put one copy on each of these tracks along with audio, in place of what
     /// is in this range. Every note is kept, also those that a slower tempo puts
@@ -918,7 +922,7 @@ impl Session {
         let score = Score::compile(self)?;
         // At a slower tempo it can lie inside a single tick.
         let ticks = first_tick(&score, range.start)?..first_tick(&score, range.end)?;
-        let gone = (how == Paste::Replace).then_some(&ticks);
+        let gone = (how == Paste::Replace).then_some(ticks);
         let all = rows.iter().map(|r| r.1).collect::<Vec<_>>();
         for new in &all {
             landing(&score, range.start, new)?;
@@ -928,7 +932,7 @@ impl Session {
             let mut changed = false;
             for (track, new) in rows {
                 let copy = new.beside_audio(&score, &range, back)?;
-                changed |= doc.put(*track, gone, new, &[copy])?;
+                changed |= doc.put(*track, gone.as_slice(), new, &[copy])?;
             }
             Ok(changed)
         })
@@ -949,13 +953,41 @@ impl Session {
             false => from.checked_add(new.ticks).ok_or(FAR)?,
         };
         let gone = (how == Paste::Replace).then_some(from..to);
-        self.put(track, gone.as_ref(), new, &[new.whole(from)])
+        self.put(track, gone.as_slice(), new, &[new.whole(from)])
+    }
+    /// Put the same on these tracks at each of these places, along with clips of notes.
+    pub fn paste_passes(
+        &mut self,
+        rows: &[(usize, &Phrase)],
+        passes: &[NotePass],
+        how: Paste,
+    ) -> Result<()> {
+        let score = Score::compile(self)?;
+        // A note just ahead of a range is not in it, however near its tick is.
+        let ticks = passes.iter().map(|p| {
+            let end = p.at.checked_add(p.notes).ok_or(FAR)?;
+            Ok(first_tick(&score, p.at)?..first_tick(&score, end)?)
+        });
+        let ticks = ticks.collect::<Result<Vec<_>>>()?;
+        let gone = if how == Paste::Replace {
+            &ticks[..]
+        } else {
+            &[]
+        };
+        for (track, new) in rows {
+            if let Some(first) = passes.first() {
+                landing(&score, first.at, new)?;
+            }
+            let copies = ticks.iter().map(|t| new.whole(t.start));
+            self.put(*track, gone, new, &copies.collect::<Vec<_>>())?;
+        }
+        Ok(())
     }
     /// Put in copies, each given as the places of all its events.
     fn put(
         &mut self,
         track: usize,
-        gone: Option<&Range<u64>>,
+        gone: &[Range<u64>],
         new: &Phrase,
         copies: &[Vec<Place>],
     ) -> Result<bool> {
@@ -966,9 +998,7 @@ impl Session {
             if ppq != new.ppq {
                 return Err("the copied notes have another resolution".into());
             }
-            if let Some(ticks) = gone {
-                sheet.clear(ticks);
-            }
+            gone.iter().for_each(|ticks| sheet.clear(ticks));
             let (mut notes, mut events) = (Vec::new(), Vec::new());
             for copy in copies {
                 let mut ids = BTreeMap::new();
@@ -1269,7 +1299,7 @@ impl Session {
                 let whole = (0..times).filter(|_| !audio);
                 let whole = whole.map(|n| Ok(new.whole(own.end + n * new.ticks)));
                 let all = beside.chain(whole).collect::<Result<Vec<_>>>()?;
-                doc.put(*i, None, new, &all)?;
+                doc.put(*i, &[], new, &all)?;
             }
             Ok(())
         })?;

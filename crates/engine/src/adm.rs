@@ -432,7 +432,13 @@ impl Session {
             return Err(format!("a file has {MOST} channels at most").into());
         }
         let range = options.range.clone();
-        let (reels, range) = doc.reels(project, pool, &froms, (range, &options.folder), watch)?;
+        let (reels, range) = doc.reels(
+            project,
+            pool,
+            &froms,
+            (range, &options.folder),
+            (watch, None),
+        )?;
         let rate = self.sample_rate;
         if ticks(range.end - range.start, rate) == 0 {
             return Err("the selection is too short for the times of an ADM file".into());

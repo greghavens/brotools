@@ -41,6 +41,47 @@ impl Session {
     pub(super) fn displace(&mut self, moves: &ClipMoves) -> Result<()> {
         self.displace_as(moves, false)
     }
+    /// The same for clips that move as one. Clips of notes among them stay as far apart
+    /// as they are, at any tempo.
+    fn displace_block(&mut self, moves: &ClipMoves) -> Result<()> {
+        self.staged(|doc| {
+            doc.displace(moves)?;
+            doc.carry_notes(moves.iter().map(|(&at, &by)| (at, (None, by))))
+        })
+    }
+    /// Gives clips of notes with one key the distance in ticks of the first of them.
+    fn carry_notes(
+        &mut self,
+        moved: impl Iterator<Item = ((usize, usize), (Option<groups::Key>, i64))>,
+    ) -> Result<()> {
+        let mut units = BTreeMap::<_, Vec<(u64, i128, (usize, usize))>>::new();
+        let mut score = None;
+        for ((t, c), key) in moved.filter(|m| m.1.1 != 0) {
+            let clip = &self.tracks[t].clips[c];
+            if clip.holds_notes() {
+                if score.is_none() {
+                    score = Some(Score::compile(self)?);
+                }
+                let from = score.as_ref().map(|s| clip.first_tick(s)).transpose()?;
+                if let Some(from) = from.flatten() {
+                    units
+                        .entry(key)
+                        .or_default()
+                        .push((clip.start, from, (t, c)));
+                }
+            }
+        }
+        for unit in units.into_values() {
+            let Some((&(start, from, _), score)) = unit.iter().min().zip(score.as_ref()) else {
+                continue;
+            };
+            let by = i128::from(score.tick_at_frame(start)?) - from;
+            for (_, _, (t, c)) in unit {
+                self.tracks[t].clips[c].carry(by);
+            }
+        }
+        Ok(())
+    }
     /// The same for Quantize, which can be taken back later.
     pub(super) fn displace_noted(&mut self, moves: &ClipMoves) -> Result<()> {
         self.displace_as(moves, true)
@@ -48,6 +89,12 @@ impl Session {
     fn displace_as(&mut self, moves: &ClipMoves, noted: bool) -> Result<()> {
         self.staged(|doc| {
             let mut tracks = BTreeSet::new();
+            // Each clip group is one.
+            let keys = moves.iter().filter_map(|(&(t, c), &by)| {
+                let key = doc.tracks[t].clips[c].outer()?;
+                Some(((t, c), (Some(key), by)))
+            });
+            let keys = keys.collect::<Vec<_>>();
             for (&(t, c), &by) in moves.iter().filter(|m| *m.1 != 0) {
                 let clip = &mut doc.tracks[t].clips[c];
                 clip.movable()?;
@@ -60,6 +107,7 @@ impl Session {
                 }
                 tracks.insert(t);
             }
+            doc.carry_notes(keys.into_iter())?;
             for lane in doc.lanes(&tracks)? {
                 let row = moves.range((lane[0], 0)..(lane[0] + 1, 0));
                 let mut blocks = BTreeMap::<i64, BTreeSet<usize>>::new();
@@ -80,7 +128,7 @@ impl Session {
     /// Move whole clips by this many frames, earlier or later.
     pub fn nudge_clips(&mut self, clips: &Clips, by: i64) -> Result<()> {
         let whole = self.whole_clips(clips)?;
-        self.displace(&whole.into_iter().map(|c| (c, by)).collect())
+        self.displace_block(&whole.into_iter().map(|c| (c, by)).collect())
     }
     /// Move everything in a range, cutting clips at its ends. Returns where
     /// the range is now.
@@ -105,13 +153,13 @@ impl Session {
             if inside.is_empty() {
                 return Err("select clips to shift".into());
             }
-            doc.displace(&inside)
+            doc.displace_block(&inside)
         })?;
         Ok(moved)
     }
     /// Move a selection as a block, up against a neighbour or a position.
     pub fn snap_clips(&mut self, clips: &Clips, to: Snap) -> Result<()> {
-        self.displace(&self.snap_moves(clips, to)?)
+        self.displace_block(&self.snap_moves(clips, to)?)
     }
     /// How far that moves each clip.
     pub fn snap_moves(&self, clips: &Clips, to: Snap) -> Result<ClipMoves> {

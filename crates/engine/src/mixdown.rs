@@ -2,6 +2,7 @@
 //! into them, written to files in one pass.
 use super::{
     commit::Format,
+    printing::{self, Device},
     render::{self, LONGEST, Mode, Piece, float},
     *,
 };
@@ -143,8 +144,28 @@ impl Session {
     ) -> Result<Vec<NewFile>> {
         let own = self.hosted(pool, plugins::Use::Print);
         render::whole(Some(watch), || {
-            own.mix_once(project, pool, options, reserved, watch)
+            own.mix_once(project, pool, options, reserved, (watch, None))
         })
+    }
+    /// The same at the pace of a device, which is heard meanwhile. `device` plays it.
+    pub fn bounce_heard(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        options: &Mixdown,
+        reserved: &Reserved,
+        (watch, device): (&Watch, Device),
+    ) -> Result<Vec<NewFile>> {
+        // Each pair of speakers by itself, where the device has all of them.
+        let shown = self.for_width(Some(device.channels));
+        let own = printing::once_open(watch, || {
+            let own = shown.hosted(pool, plugins::Use::Play);
+            let all = own.tracks.iter().flat_map(|t| &t.inserts);
+            let mut all = all.filter_map(|i| i.outside.as_ref());
+            let opens = all.any(|h| h.0.opens());
+            (own, opens)
+        })?;
+        own.mix_once(project, pool, options, reserved, (watch, Some(device)))
     }
     fn mix_once(
         &self,
@@ -152,7 +173,7 @@ impl Session {
         pool: &mut MediaPool,
         options: &Mixdown,
         reserved: &Reserved,
-        watch: &Watch,
+        (watch, start): (&Watch, Option<Device>),
     ) -> Result<Vec<NewFile>> {
         let base = render::base(&options.name)?;
         let count = options.sources.len();
@@ -232,7 +253,12 @@ impl Session {
         let count = jobs.len();
         let froms = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
         let range = (options.range.clone(), &*options.folder);
-        let (mut reels, range) = doc.reels(project, pool, &froms, range, watch)?;
+        let (mut reels, range) = doc.reels(project, pool, &froms, range, (watch, start))?;
+        let played = if start.is_some() {
+            printing::SHARE
+        } else {
+            0.5
+        };
         let mut ready = Vec::new();
         let mut apart = Vec::new();
         for (first, layout, name) in wides.into_iter().rev() {
@@ -267,7 +293,7 @@ impl Session {
         }
         ready.extend(apart.into_iter().rev().flatten());
         for (n, (reel, (_, mono, paths))) in reels.into_iter().zip(jobs).enumerate() {
-            watch.reach(0.5 + n as f32 / count as f32 / 2.)?;
+            watch.reach(played + n as f32 / count as f32 * (1. - played))?;
             let piece = Piece {
                 file: tempfile::NamedTempFile::from_parts(File::open(&reel)?, reel),
                 start: range.start,
@@ -309,7 +335,7 @@ impl Session {
         pool: &mut MediaPool,
         froms: &[Option<usize>],
         (range, folder): (Option<Range<u64>>, &Path),
-        watch: &Watch,
+        (watch, start): (&Watch, Option<Device>),
     ) -> Result<(Vec<tempfile::TempPath>, Range<u64>)> {
         if range.as_ref().is_some_and(Range::is_empty) {
             return Err("select a range first".into());
@@ -371,8 +397,17 @@ impl Session {
             }
             Ok(())
         };
-        if !sounding.is_empty() {
-            player.blocks_beside(sounding, reach, write)?;
+        match start {
+            _ if sounding.is_empty() => {}
+            None => player.blocks_beside(sounding, reach, write)?,
+            Some(start) => {
+                printing::at_pace(player, &sounding, froms, start, watch, |n, x| {
+                    if !x.is_finite() {
+                        return Err("the mix is too loud to render".into());
+                    }
+                    Ok(reels[n].writer.write_sample(x)?)
+                })?;
+            }
         }
         for reel in &mut reels {
             for n in 0..rest {
