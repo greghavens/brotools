@@ -22,6 +22,7 @@ pub(super) struct View {
     first: f64,
     visible: f64,
     tall: f32,
+    notes: Notes,
 }
 impl View {
     pub(super) fn visible(&self) -> f64 {
@@ -38,11 +39,19 @@ impl View {
         near(self.first, other.first) && near(self.visible, other.visible)
     }
     fn alike(&self, other: &Self) -> bool {
-        self.beside(other) && (self.tall / other.tall - 1.).abs() < 1e-5
+        self.notes == other.notes
+            && self.beside(other)
+            && (self.tall / other.tall - 1.).abs() < 1e-5
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(super) struct Notes {
+    pub tight: bool,
+    pub steps: i8,
+}
 pub(super) struct Zooming {
+    pub notes: Notes,
     /// Frames to a point.
     pub presets: [f64; 5],
     /// How much the waveforms are drawn out.
@@ -60,6 +69,7 @@ pub(super) struct Zooming {
 impl Default for Zooming {
     fn default() -> Self {
         Self {
+            notes: Notes::default(),
             presets: [4096., 1024., 256., 64., 16.],
             tall: 1.,
             before: None,
@@ -89,6 +99,7 @@ pub(super) enum Look {
     Whole(bool),
     /// The waveforms at their usual height.
     Plain,
+    Notes(i8),
     Selection,
     Overview,
     /// As it was before the last change.
@@ -139,6 +150,12 @@ pub(super) fn look_keys(commands: bool) -> Vec<(Modifiers, Key, Look)> {
         keys.push((alt, Key::E, Look::Toggle));
     }
     let start = start::START;
+    let notes = all | Modifiers::SHIFT;
+    keys.extend([
+        (notes, closer, Look::Notes(1)),
+        (notes, wider, Look::Notes(-1)),
+        (notes | start, wider, Look::Notes(0)),
+    ]);
     keys.extend([
         (all | start, closer, Look::Selection),
         (all | start, wider, Look::Whole(false)),
@@ -162,6 +179,7 @@ impl Studio {
             first: self.scroll * (self.end as f64 - visible).max(0.),
             visible,
             tall: self.zooming.tall,
+            notes: self.zooming.notes,
         }
     }
     /// A single frame can fill the window, however long the session is.
@@ -196,6 +214,17 @@ impl Studio {
                 }
             }
             Look::Plain => self.zooming.tall = 1.,
+            Look::Notes(0) => {
+                self.zooming.notes = Notes {
+                    tight: true,
+                    steps: 0,
+                }
+            }
+            Look::Notes(step) => {
+                let n = &mut self.zooming.notes;
+                n.steps = (n.steps + step).clamp(-14, 14);
+            }
+
             Look::Selection => {
                 let range = self.time_range();
                 let range = range.or_else(|| Some(self.area().ok()?.span().range()));
@@ -216,6 +245,7 @@ impl Studio {
                     return;
                 };
                 self.zooming.tall = before.tall;
+                self.zooming.notes = before.notes;
                 // Playback goes on scrolling if only the height has changed.
                 if before.visible > 0. && !before.beside(&was) {
                     self.show_from(before.first, before.visible);
@@ -228,6 +258,7 @@ impl Studio {
     /// A view from before, as far as the session still has it.
     pub(super) fn show_view(&mut self, view: View) {
         self.zooming.tall = view.tall;
+        self.zooming.notes = view.notes;
         if view.visible > 0. && !view.beside(&self.sight()) {
             self.show_from(view.first, view.visible);
             self.scrolling.hold();
@@ -323,12 +354,20 @@ impl Studio {
         }
         icons::mark(ui, whole, "zoom-audio", LABEL);
         let place = toolbar::at(o, 13., 54., 33., 22.);
-        key(
-            ui,
-            place,
-            Face::new("Notes higher", "MIDI zoom").enabled(false),
-        );
-        icons::mark(ui, place, "zoom-midi", LABEL.gamma_multiply(0.4));
+        key(ui, place, Face::new("MIDI zoom", "MIDI zoom"));
+        let (up, down) = place.split_top_bottom_at_fraction(0.5);
+        for (area, step, help) in [
+            (up, 1, "Higher MIDI notes · Ctrl+Shift+]"),
+            (down, -1, "Lower MIDI notes · Ctrl+Shift+["),
+        ] {
+            let response = ui
+                .interact(area, ui.id().with(help), egui::Sense::click())
+                .on_hover_text(help);
+            if response.clicked() {
+                self.look(Look::Notes(step));
+            }
+        }
+        icons::mark(ui, place, "zoom-midi", LABEL);
         for n in 0..5 {
             let place = toolbar::at(o, 50., 6. + n as f32 * 19., 20., 18.);
             self.preset_button(ui, place, n);
