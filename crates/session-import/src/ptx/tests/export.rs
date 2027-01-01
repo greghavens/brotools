@@ -1019,6 +1019,8 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
         send("One side", 1.),
         send("Cinema", 0.4),
     ];
+    now.tracks[1].balance = 0.25;
+    now.tracks[1].clips[0].gain = 0.75;
     now.tracks[1].routing.sends = vec![Send {
         pan: Some(pan(-0.5, Some(0.75))),
         surround: Some(Box::default()),
@@ -1049,7 +1051,10 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
     let missing = [
         ("Voice", vec!["its send to One side", "its send to Cinema"]),
         ("Hall", vec!["its folder. It is an Aux Input there"]),
-        ("Keys", vec!["its surround position of the send to Hall"]),
+        (
+            "Keys",
+            vec!["its surround position of the send to Hall", "its balance"],
+        ),
         (
             "One side",
             vec!["the whole track, as it is an Aux Input with one channel"],
@@ -1095,6 +1100,10 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
     // It was on both sides, and a pan in the center makes it quieter.
     near(sends[2].gain, 0.25 * 1.4125);
     near(track("Hall").routing.sends[0].gain, 0.3);
+    assert_eq!(now.tracks[3].balance, 0.25);
+    assert_eq!(track("Keys").balance, 0.);
+    near(track("Keys").clips[0].gain, 0.75);
+    near(track("Keys").gain, 1.);
     let send = &track("Keys").routing.sends[0];
     assert!(now.tracks[3].routing.sends[0].surround.is_some());
     assert_eq!(now.tracks[2].kind(), brotools_engine::Kind::RoutingFolder);
