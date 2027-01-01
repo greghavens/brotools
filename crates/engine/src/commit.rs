@@ -175,6 +175,10 @@ impl Session {
             if t.routing.auxiliary
                 || t.frozen.is_some()
                 || !t.inserts.is_empty()
+                || t.routing
+                    .sends
+                    .iter()
+                    .any(|s| s.bus == bus.name && s.rides())
                 || delay.offset_off
                 || delay.offset == 0
                 || delay.offset.unsigned_abs() > limit
