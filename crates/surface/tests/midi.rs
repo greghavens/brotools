@@ -98,7 +98,7 @@ fn motors_without_touch_do_not_feed_back() {
         s.receive(0, &[0xb0, 1, step, 0x21, 0x7f], ms(at));
         assert_eq!(s.events(), [], "{at}");
         s.show(&state, ms(at));
-        assert_eq!(s.output(0), [], "{at}");
+        assert!(s.output(0).is_empty(), "{at}");
     }
     // A hand is still noticed.
     s.receive(0, &[0xb0, 1, 100, 0x21, 0x7f], ms(1950));
@@ -121,7 +121,7 @@ fn a_hand_on_a_motor_without_touch_stops_it() {
     assert_eq!(positions(&mut s), [(100, 40)]);
     state.tracks[0].fader = 0.9;
     s.show(&state, ms(2110));
-    assert_eq!(s.output(0), [], "fought the hand");
+    assert!(s.output(0).is_empty(), "fought the hand");
     // Fader 2 is never sent anywhere, so nothing of it is an echo.
     state.tracks[1].fader = 1.;
     s.show(&state, ms(3000));
@@ -213,7 +213,7 @@ fn a_doubtful_touch_outlives_the_release_of_another() {
     assert_eq!(s.events(), [touch(false)]);
     state.tracks[0].fader = 1.;
     s.show(&state, ms(4));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     // A move takes hold again, and a second cut ends that too.
     s.receive(0, &[0xb0, 1, 64], ms(5));
     s.receive(0, &[0x80, 3, 0xb0], ms(6));
@@ -223,7 +223,7 @@ fn a_doubtful_touch_outlives_the_release_of_another() {
         [touch(true), Event::Fader { on, position }, touch(false)]
     );
     s.show(&state, ms(7));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     s.receive(0, &[0x80, 3, 0], ms(8));
     s.show(&state, ms(8));
     assert_eq!(s.output(0), [0xb0, 1, 127]);
@@ -232,7 +232,7 @@ fn a_doubtful_touch_outlives_the_release_of_another() {
     s.receive(0, &[0x90, 4, 9, 0x90, 3, 0x80, 4, 0], ms(9));
     assert_eq!(s.events(), [touch(true), touch(false)]);
     s.show(&state, ms(10));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     // A release that is cut was no press.
     s.receive(0, &[0x90, 3, 9, 3, 0, 4, 9, 0x80, 3, 0x80, 4, 0], ms(11));
     s.show(&state, ms(11));
