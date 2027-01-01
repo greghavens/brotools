@@ -45,6 +45,10 @@ impl Drive {
     pub fn forget(&mut self) {
         (0..self.all.len()).for_each(|n| self.owe(n));
     }
+    /// Whether the plug-in has been told all that it is to know.
+    pub fn is_through(&self) -> bool {
+        self.queue.is_empty()
+    }
     fn add(&mut self, rides: &mut Rides, n: usize, at: usize) -> bool {
         let own = &mut self.all[n];
         if let Some(last) = own
