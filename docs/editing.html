@@ -181,6 +181,8 @@
 </ul>
 <p>Import Audio copies common text fields from FLAC Vorbis comments and ordinary ID3v2.3 and ID3v2.4 tags into the track comments. Double-click the track name to see them. Supported fields include title, artist, album, album artist, track number, genre, date and composer. The original keeps artwork, extended tags and other metadata. Tag blocks over 1 MiB and individual values over 1 KiB are skipped.</p>
 <h2 id="clip-list">Clip List</h2>
+<p>Select audio clips and choose <strong>Export Clips as Files…</strong> to write separate 32-bit float WAV files at the session rate. Each file keeps its mono or stereo width, trim and clip gain. As in Clip List audition, track effects, track automation, timeline fades and timeline mute are left out. Existing names receive a new number.</p>
+<p><strong>Export Clip Definitions…</strong> creates a new Bro Tools JSON file with the selected clip definitions, the session sample rate and the media folder. It contains file paths, which may reveal local folder names, and references the original media. It contains no audio. Choose a new filename.</p>
 <p>The Clip List on the right names every recording in the session. Whole files are in bold, and those that cannot be found are dimmed and slanted. A clip stays in the list when you delete it from its track. Parts of one recording that share a name show which part they are.</p>
 <p>Click a name to go to its first clip. Hold <kbd>Shift</kbd> to select everything up to another name, or Ctrl to add and take away single ones (Command on a Mac). Alt-click a name to hear the clip by itself while playback is stopped, and again to end that.</p>
 <h3>Placing clips</h3>
