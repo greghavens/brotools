@@ -1,6 +1,7 @@
 //! Long recordings are not held in memory. Files read them in place, and what plays
-//! for the ears has them from a cache that a thread of its own fills ahead of it.
-use super::{Frame, Result, assets, sound, wav};
+//! for the ears has them from a cache that a thread of its own fills ahead of it. What
+//! is stretched while it plays comes the same way.
+use super::{Frame, Result, assets, sound, warped::Sounds, wav};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -104,17 +105,26 @@ impl Media {
     }
     /// Whether both have the same samples.
     pub fn sounds_like(&self, other: &Self) -> Result<bool> {
-        Ok(match (&self.kind, &other.kind) {
-            (Kind::Disk(a), Kind::Disk(b)) => {
-                (a.frames, a.sound, a.spec) == (b.frames, b.sound, b.spec)
-            }
+        let filed = |media: &Self| match &media.kind {
+            Kind::Disk(own) => match &own.from {
+                From::File(own) => Some((own.frames, own.sound, own.spec)),
+                From::Warp(..) => None,
+            },
+            Kind::Held(_) => None,
+        };
+        Ok(match (filed(self), filed(other)) {
+            (Some(a), Some(b)) => a == b,
             _ => self.whole()? == other.whole()?,
         })
     }
     pub fn summary(&self) -> Arc<sound::Summary> {
         match &self.kind {
             Kind::Held(audio) => Arc::new(sound::Summary::new(audio)),
-            Kind::Disk(own) => own.summary.clone(),
+            Kind::Disk(own) => match &own.from {
+                From::File(own) => own.summary.clone(),
+                // Nothing draws these. What their recordings have is drawn.
+                From::Warp(..) => Arc::new(sound::Summary::new(&[])),
+            },
         }
     }
     /// No more than a `PIECE` for a player, unless it is held. `live` never waits.
@@ -149,7 +159,7 @@ pub(super) fn size(frames: usize) -> u64 {
 }
 
 /// A file that is read in place. Every block read is the one that was hashed.
-pub(super) struct Recording {
+struct Filed {
     path: PathBuf,
     /// Where its samples begin.
     at: u64,
@@ -160,12 +170,42 @@ pub(super) struct Recording {
     /// The digest of its samples as they are in the file.
     sound: [u8; 32],
     summary: Arc<sound::Summary>,
+}
+enum From {
+    File(Filed),
+    /// One of several that are stretched.
+    Warp(Arc<Sounds>, usize),
+}
+/// What is not held in memory as a whole.
+pub(super) struct Recording {
+    from: From,
+    frames: usize,
     id: u32,
     /// Where its pages are in the cache, counted from one.
     pages: Vec<AtomicU32>,
     cache: Arc<Cache>,
 }
 impl Recording {
+    fn media(from: From, frames: usize, cache: &Arc<Cache>) -> Media {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let own = Self {
+            from,
+            frames,
+            id: NEXT.fetch_add(1, Relaxed),
+            pages: std::iter::repeat_with(AtomicU32::default)
+                .take(frames.div_ceil(PAGE))
+                .collect(),
+            cache: cache.clone(),
+        };
+        Media {
+            mark: Default::default(),
+            kind: Kind::Disk(Arc::new(own)),
+        }
+    }
+    /// One of these that are stretched, made as it is needed.
+    pub fn warped(sounds: &Arc<Sounds>, own: usize, cache: &Arc<Cache>) -> Media {
+        Self::media(From::Warp(sounds.clone(), own), sounds.length, cache)
+    }
     /// Also whether it has two channels. None if it has to be decoded as a whole.
     /// `expected` is its identity.
     pub fn open(
@@ -174,7 +214,6 @@ impl Recording {
         expected: Option<&str>,
         cache: &Arc<Cache>,
     ) -> Result<Option<(Media, bool)>> {
-        static NEXT: AtomicU32 = AtomicU32::new(1);
         let (hash, verified) = assets::Verified::new(File::open(path)?, path, &|| false)?;
         if expected.is_some_and(|e| *e != hash) {
             return Err(super::mismatch(path).into());
@@ -185,7 +224,7 @@ impl Recording {
         let Some(layout) = wav::layout(verified)?.filter(fits) else {
             return Ok(None);
         };
-        let mut own = Self {
+        let mut own = Filed {
             path: path.into(),
             at: layout.at,
             spec: layout.spec,
@@ -194,11 +233,6 @@ impl Recording {
             last: Mutex::default(),
             sound: [0; 32],
             summary: Arc::new(sound::Summary::new(&[])),
-            id: NEXT.fetch_add(1, Relaxed),
-            pages: std::iter::repeat_with(AtomicU32::default)
-                .take(layout.frames.div_ceil(PAGE))
-                .collect(),
-            cache: cache.clone(),
         };
         let (mut sound, mut summary) = (Sha256::new(), sound::Gathering::default());
         for from in (0..own.frames).step_by(PAGE) {
@@ -211,12 +245,55 @@ impl Recording {
             summary.add(&frames);
         }
         (own.sound, own.summary) = (sound.finalize().into(), Arc::new(summary.finish()));
-        let media = Media {
-            mark: Default::default(),
-            kind: Kind::Disk(Arc::new(own)),
-        };
+        let media = Self::media(From::File(own), layout.frames, cache);
         Ok(Some((media, layout.spec.channels == 2)))
     }
+    fn read(&self, range: Range<usize>) -> Result<Vec<Frame>> {
+        match &self.from {
+            From::File(own) => own.read(range),
+            From::Warp(sounds, own) => sounds.read(*own, range),
+        }
+    }
+    fn key(&self, page: usize) -> u64 {
+        u64::from(self.id) << 32 | page as u64
+    }
+    /// For the callback: what is in the cache by now, and silence for the rest. Returns
+    /// whether all was there.
+    fn take(&self, mut from: usize, mut out: &mut [Frame]) -> bool {
+        let mut all = true;
+        while !out.is_empty() {
+            let (page, at) = (from / PAGE, from % PAGE);
+            let count = out.len().min(PAGE - at);
+            let (own, rest) = std::mem::take(&mut out).split_at_mut(count);
+            if !self.copy(page, at, own) {
+                own.fill([0.; 2]);
+                all = false;
+            }
+            (out, from) = (rest, from + count);
+        }
+        all
+    }
+    fn copy(&self, page: usize, at: usize, out: &mut [Frame]) -> bool {
+        let place = self.pages[page].load(Acquire) as usize;
+        let slot = place.checked_sub(1).map(|n| &self.cache.slots[n]);
+        let Some((slot, room)) = slot.and_then(|s| Some((s, s.room.get()?))) else {
+            return false;
+        };
+        let key = self.key(page);
+        if slot.key.load(Acquire) != key {
+            return false;
+        }
+        for (own, x) in out.iter_mut().zip(&room[at..]) {
+            let both = x.load(Relaxed);
+            *own = [both as u32, (both >> 32) as u32].map(f32::from_bits);
+        }
+        // It has not become another page meanwhile.
+        fence(Acquire);
+        slot.key.load(Relaxed) == key
+    }
+}
+
+impl Filed {
     fn align(&self) -> usize {
         usize::from(self.spec.channels) * usize::from(self.spec.bits_per_sample / 8)
     }
@@ -276,43 +353,6 @@ impl Recording {
     }
     fn read(&self, range: Range<usize>) -> Result<Vec<Frame>> {
         Ok(self.decode(&self.bytes(range)?))
-    }
-    fn key(&self, page: usize) -> u64 {
-        u64::from(self.id) << 32 | page as u64
-    }
-    /// For the callback: what is in the cache by now, and silence for the rest. Returns
-    /// whether all was there.
-    fn take(&self, mut from: usize, mut out: &mut [Frame]) -> bool {
-        let mut all = true;
-        while !out.is_empty() {
-            let (page, at) = (from / PAGE, from % PAGE);
-            let count = out.len().min(PAGE - at);
-            let (own, rest) = std::mem::take(&mut out).split_at_mut(count);
-            if !self.copy(page, at, own) {
-                own.fill([0.; 2]);
-                all = false;
-            }
-            (out, from) = (rest, from + count);
-        }
-        all
-    }
-    fn copy(&self, page: usize, at: usize, out: &mut [Frame]) -> bool {
-        let place = self.pages[page].load(Acquire) as usize;
-        let slot = place.checked_sub(1).map(|n| &self.cache.slots[n]);
-        let Some((slot, room)) = slot.and_then(|s| Some((s, s.room.get()?))) else {
-            return false;
-        };
-        let key = self.key(page);
-        if slot.key.load(Acquire) != key {
-            return false;
-        }
-        for (own, x) in out.iter_mut().zip(&room[at..]) {
-            let both = x.load(Relaxed);
-            *own = [both as u32, (both >> 32) as u32].map(f32::from_bits);
-        }
-        // It has not become another page meanwhile.
-        fence(Acquire);
-        slot.key.load(Relaxed) == key
     }
 }
 
