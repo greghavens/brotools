@@ -930,7 +930,7 @@ impl Studio {
                 return;
             }
             Button::Marker => return self.drop_marker(),
-            Button::MemoryLocations => return self.open_locations(),
+            Button::MemoryLocations => return self.turn_memory(),
             Button::ShowMix => return self.view = mix::View::Mix,
             Button::ShowEdit => return self.view = mix::View::Edit,
             Button::ShowTransport => {
