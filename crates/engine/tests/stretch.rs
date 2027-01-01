@@ -221,6 +221,7 @@ fn both_sides_of_a_pair_move_together() -> Result<()> {
 fn frozen_tracks_keep_their_automation_in_use() -> Result<()> {
     let (_dir, _, mut doc) = session(48_000)?;
     doc.tracks[0].frozen = Some(Box::new(Frozen {
+        more: vec![],
         made: 1,
         lead: 0,
         shift: 0,
