@@ -3742,10 +3742,13 @@ impl Studio {
                     let has_labels = look.has_labels(whole, sides);
                     clip_view::cover(&mut covered, whole.x_range(), |part| {
                         if has_labels {
-                            free.push(part);
+                            // The takes are in order.
+                            let n = taken.partition_point(|t| t.max < part.min - 0.5);
+                            let after = taken.get(n).is_some_and(|t| t.max < part.min + 0.5);
+                            free.push((part, after));
                         }
                     });
-                    look.labels(&p, &shown[j], whole, sides, (&free, &taken));
+                    look.labels(&p, &shown[j], whole, sides, &free);
                 }
                 clip_view::groups(&p, shown, self.clip_show.name, lane, x);
                 if self.auto_lanes.view(i).is_some() {
