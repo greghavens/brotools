@@ -37,6 +37,9 @@ pub(super) enum Part {
     Grid,
     Quantize,
     Transport,
+    Midi,
+    Sync,
+    Meters,
 }
 const fn group(
     part: Part,
@@ -57,6 +60,9 @@ pub(super) const GROUPS: &[arrange::Group<Part>] = &[
         Some(("Quantize Controls", true)),
     ),
     group(Part::Transport, "transport", Some(("Transport", true))),
+    group(Part::Midi, "midi", Some(("MIDI Controls", false))),
+    group(Part::Sync, "sync", Some(("Synchronization", false))),
+    group(Part::Meters, "meters", Some(("Output Meters", false))),
 ];
 /// The button of the toolbar's own menu, in its upper right corner.
 const CORNER: f32 = 13.;
@@ -70,6 +76,9 @@ pub(super) fn size(part: Part) -> (f32, f32) {
         Part::Grid => (166., 0.),
         Part::Quantize => (quantize_bar::WIDE, 0.),
         Part::Transport => (326., 0.),
+        Part::Midi => (162., CORNER),
+        Part::Sync => (116., CORNER),
+        Part::Meters => (48., CORNER),
     }
 }
 
@@ -112,6 +121,36 @@ impl Studio {
                 Part::Grid => self.grids(ui, o),
                 Part::Quantize => self.edit_quantize(ui, o),
                 Part::Transport => self.transport(ui, o, Form::Bar),
+                Part::Midi => {
+                    let count = self.count_shown();
+                    well(ui, at(o, 12., 8., 24., 144.));
+                    self.count_field(ui, at(o, 18., 8., 11., 137.), &count);
+                    self.midi_controls(ui, o + vec2(0., 34.), false);
+                }
+                Part::Meters => self.output_meter(ui, o + vec2(0., 17.), false),
+                Part::Sync => {
+                    let help = self.online_words();
+                    let lit = self.sync.online && (self.follows_code() || arm::blink(ui));
+                    let look = Key::new("Online", &help)
+                        .lit(lit, BLUE)
+                        .enabled(self.doc.is_some());
+                    let button = word(ui, at(o, 15., 10., 22., 94.), look);
+                    if button.clicked() {
+                        self.turn_online();
+                    }
+                    button.context_menu(|ui| self.transport_choice(ui));
+                    let name = if self.sync.machine().is_some() {
+                        "MMC"
+                    } else {
+                        "Bro Tools"
+                    };
+                    let master = word(
+                        ui,
+                        at(o, 44., 10., 22., 94.),
+                        Key::new(name, "Transport Master"),
+                    );
+                    egui::Popup::menu(&master).show(|ui| self.transport_choice(ui));
+                }
             }
             divider(ui, o.x + place.width() - 2., o.y + 4.0..=o.y + HIGH - 4.);
         }
@@ -137,14 +176,14 @@ impl Studio {
         let mut changed = bar.choice(ui, Part::Zoom);
         changed |= bar.choice(ui, Part::Quantize);
         changed |= bar.choice(ui, Part::Transport);
+        for part in [Part::Midi, Part::Sync, Part::Meters] {
+            changed |= bar.choice(ui, part);
+        }
         menus::later(
             ui,
             &[
-                "MIDI Controls",
-                "Synchronization",
                 "Ableton Link",
                 "Learn",
-                "Output Meters",
                 "EUCON",
                 "Renderer",
                 "Expanded Transport",
