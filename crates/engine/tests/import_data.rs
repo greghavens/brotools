@@ -730,6 +730,7 @@ fn timecode_says_where_everything_goes() -> Result<()> {
         start,
         end,
         comments: String::new(),
+        general: Default::default(),
     };
     // A frame has 1600 samples.
     two.there.timecode.start = 100;
