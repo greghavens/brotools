@@ -135,6 +135,7 @@ pub(super) struct Origin {
     /// The user chose or saved this file here. Settings that only look like
     /// those of a file never replace or delete it.
     pub loaded: bool,
+    pub baseline: Option<Box<Sequence>>,
     held: Option<(Params, Option<Box<Sequence>>)>,
 }
 impl Origin {
@@ -144,11 +145,8 @@ impl Origin {
     }
     pub fn edited(&self, now: &Params, steps: Option<&Sequence>) -> bool {
         *now != self.preset.params
-            || self
-                .preset
-                .sequence
-                .as_deref()
-                .is_some_and(|s| steps.map_or_else(|| s != &Sequence::default(), |now| s != now))
+            || self.baseline.as_deref().unwrap_or(&Sequence::default())
+                != steps.unwrap_or(&Sequence::default())
     }
     pub fn comparable(&self, now: &Params, steps: Option<&Sequence>) -> bool {
         self.edited(now, steps) || self.held.is_some()
@@ -160,10 +158,7 @@ impl Origin {
     ) -> (Params, Option<Box<Sequence>>) {
         if self.edited(now, steps.as_deref()) {
             self.held = Some((now.clone(), steps.clone()));
-            return (
-                self.preset.params.clone(),
-                self.preset.sequence.clone().or_else(|| steps.clone()),
-            );
+            return (self.preset.params.clone(), self.baseline.clone());
         }
         self.held
             .take()
@@ -514,6 +509,7 @@ impl Shelf {
     pub fn start(plugin: &str, preset: Preset) -> Origin {
         Origin {
             plugin: plugin.into(),
+            baseline: preset.sequence.clone(),
             preset,
             loaded: true,
             held: None,
@@ -671,6 +667,15 @@ mod tests {
         let params = Params::new();
         let legacy = shelf.save_as(spec, "old", &params, None)?;
         assert!(legacy.sequence.is_none());
+        let mut old = Shelf::start(spec.id, legacy);
+        old.baseline = Some(Box::new(steps.clone()));
+        let mut changed = steps.clone();
+        changed.swing = 0;
+        let edited = Some(Box::new(changed));
+        assert!(old.comparable(&params, edited.as_deref()));
+        let (_, back) = old.compare(&params, &edited);
+        assert_eq!(back.as_deref(), Some(&steps));
+        assert_eq!(old.compare(&params, &back).1, edited);
         let preset = shelf.add(spec, "beat", &params, Some(&steps), false, None)?;
         let locked = shelf.lock(spec, &preset, true)?;
         let mut dest = Shelf::at(other.path());
