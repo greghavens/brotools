@@ -40,6 +40,7 @@ pub(super) enum Do {
     /// One more below this one.
     Add(u64),
     Remove(u64),
+    Move(u64, usize),
     Turn(u64, What),
     /// This one and no other.
     Only(What),
@@ -289,6 +290,17 @@ impl Lanes {
                     }
                 }
             }
+            Do::Move(id, at) => {
+                if let Some(own) = self.own.get_mut(&i)
+                    && let Some(from) = own.lanes.iter().position(|l| l.id == id)
+                {
+                    let lane = own.lanes.remove(from);
+                    let to = at
+                        .saturating_sub(usize::from(from < at))
+                        .min(own.lanes.len());
+                    own.lanes.insert(to, lane);
+                }
+            }
             Do::Turn(id, what) => {
                 // Another control makes it another lane. An earlier selection of
                 // points is not one of these.
@@ -423,6 +435,35 @@ impl Lanes {
                 controls(ui, head, sight, i, (lane, n, area.top()), &self.sums)
             });
             act = own.inner.or(act);
+            let strip = Rect::from_min_size(head.min, vec2(13., (head.height() - 3.).max(0.)));
+            let drag = ui.interact(
+                strip,
+                ui.id().with(("move automation lane", i, lane.id)),
+                egui::Sense::drag(),
+            );
+            if drag.hovered() || drag.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            let released = drag.drag_stopped_by(egui::PointerButton::Primary);
+            if (drag.dragged_by(egui::PointerButton::Primary) || released)
+                && let Some(pos) = drag.interact_pointer_pos()
+                && area.contains(pos)
+            {
+                let mut y = area.top();
+                let mut at = 0;
+                for other in lanes {
+                    if pos.y < y + other.high * 0.5 {
+                        break;
+                    }
+                    y += other.high;
+                    at += 1;
+                }
+                ui.painter().hline(area.x_range(), y, (2., NUMBER));
+                if released {
+                    act = Some(Do::Move(lane.id, at));
+                }
+            }
+            drag.on_hover_text("Drag to reorder automation lanes");
         }
         let at = ui.input(|i| i.pointer.latest_pos());
         (act, ask, at.is_some_and(|p| area.y_range().contains(p.y)))
