@@ -144,6 +144,21 @@ const MARKER: &str = "play_start_marker_follows_selection";
 const SCRIPTS: &str = "answer_scripts";
 const DISARMS: &str = "disable_input_when_disarming_track";
 const MUTES: &str = "mute_record_armed_tracks_while_stopped";
+const AUTO_NAME: &str = "auto_name_memory_locations";
+const DEFAULT_MARKER: &str = "default_to_marker";
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LocationOptions {
+    pub auto: bool,
+    pub marker: bool,
+}
+impl Default for LocationOptions {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            marker: true,
+        }
+    }
+}
 const POINTS: &str = "double_click_selects_automation_breakpoints";
 const DELAY_MODE: &str = "delay_compensation_time_mode";
 const INSERTION: &str = "record_online_at_insertion";
@@ -209,6 +224,7 @@ pub(super) struct Draft {
     pub send_meters: bool,
     /// Double-Click Selects Automation Breakpoints.
     pub points: bool,
+    pub locations: LocationOptions,
     /// Record Online at Insertion/Selection.
     pub insertion: bool,
     /// Delays are shown in milliseconds, not samples.
@@ -245,6 +261,7 @@ pub(super) struct Preferences {
     pub bare_sends: bool,
     /// A double-click in a lane selects a clip, and not between two points.
     pub whole_clips: bool,
+    pub locations: LocationOptions,
     /// An online recording begins at the insertion, and not once the code is there.
     pub insertion: bool,
     /// Delays are shown in milliseconds, not samples.
@@ -336,6 +353,12 @@ impl Preferences {
         *thru_off = !saved["midi"]["thru"].as_bool().unwrap_or(!*thru_off);
         let insertion = &saved["operation"][INSERTION];
         self.insertion = insertion.as_bool().unwrap_or(self.insertion);
+        self.locations.auto = saved["editing"][AUTO_NAME]
+            .as_bool()
+            .unwrap_or(self.locations.auto);
+        self.locations.marker = saved["editing"][DEFAULT_MARKER]
+            .as_bool()
+            .unwrap_or(self.locations.marker);
         let points = &saved["editing"][POINTS];
         self.whole_clips = !points.as_bool().unwrap_or(!self.whole_clips);
         match saved["mixing"][DELAY_MODE].as_str() {
@@ -374,6 +397,16 @@ impl Studio {
     pub(super) fn keep_preference(&mut self, page: &str, name: &str, value: Value) {
         if let Err(e) = self.preferences.save(page, name, value) {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
+        }
+    }
+    pub(super) fn location_options(&mut self, options: LocationOptions) {
+        let previous = self.preferences.locations;
+        self.preferences.locations = options;
+        if previous.auto != options.auto {
+            self.keep_preference("editing", AUTO_NAME, options.auto.into());
+        }
+        if previous.marker != options.marker {
+            self.keep_preference("editing", DEFAULT_MARKER, options.marker.into());
         }
     }
     pub(super) fn keep_rename(&mut self, i: usize, rule: names::Rule) {
@@ -469,6 +502,7 @@ impl Studio {
             monitor: self.preferences.monitor,
             send_meters: !self.preferences.bare_sends,
             points: !self.preferences.whole_clips,
+            locations: self.preferences.locations,
             insertion: self.preferences.insertion,
             delay_ms: self.preferences.delay_ms,
             zoom: self.zooming.toggle.choices,
@@ -525,6 +559,9 @@ impl Studio {
         if now.insertion != was.insertion {
             self.preferences.insertion = now.insertion;
             self.keep_preference("operation", INSERTION, now.insertion.into());
+        }
+        if now.locations != was.locations {
+            self.location_options(now.locations);
         }
         if now.points != was.points {
             self.preferences.whole_clips = !now.points;
@@ -703,6 +740,20 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Automation");
             let name = "Double-Click Selects Automation Breakpoints";
             check(ui, at(252., 152., 20., 380.), &mut draft.points, name);
+            let head = at(284., 14., 16., 200.).left_center();
+            text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Memory Locations");
+            check(
+                ui,
+                at(282., 152., 20., 380.),
+                &mut draft.locations.auto,
+                "Auto-Name Memory Locations When Playing",
+            );
+            check(
+                ui,
+                at(306., 152., 20., 380.),
+                &mut draft.locations.marker,
+                "Default To Marker",
+            );
         }
         Page::Mixing => {
             let head = at(120., 14., 16., 262.).left_center();
