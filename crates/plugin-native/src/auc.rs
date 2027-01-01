@@ -236,6 +236,7 @@ unsafe extern "C" {
         value: f32,
         frame: u32,
     ) -> Status;
+    fn MusicDeviceMIDIEvent(unit: Handle, status: u32, one: u32, two: u32, frame: u32) -> Status;
     fn AudioUnitRender(
         unit: Handle,
         flags: *mut u32,
@@ -874,6 +875,8 @@ impl Instance {
     /// its key input gets. Without any that is left alone, as some go by what comes in there.
     pub fn begin(&self, rate: u32, channels: [u32; 2], key: u32) -> Result<()> {
         let ways = [INPUT, OUTPUT].into_iter().zip(channels);
+        // An instrument has no input.
+        let ways = ways.filter(|(_, n)| *n > 0);
         let ways = ways.map(|(scope, n)| (scope, Format::of(rate, n)));
         let from = Callback {
             feed,
@@ -889,7 +892,9 @@ impl Instance {
             }
             let status = self.put(MOST_FRAMES, GLOBAL, &(BLOCK as u32));
             good(status, "it does not take blocks of this length")?;
-            good(self.put(CALLBACK, INPUT, &from), "it takes no audio")?;
+            if channels[0] > 0 {
+                good(self.put(CALLBACK, INPUT, &from), "it takes no audio")?;
+            }
             if key > 0 {
                 let from = Callback {
                     feed,
@@ -916,7 +921,7 @@ impl Instance {
         let key = [2, 1].into_iter().find(|n| keyed && has(INPUT, 1, *n));
         self.sides.store(key.unwrap_or(0), Relaxed);
         let mut ways = [INPUT, OUTPUT].into_iter().zip(channels);
-        ways.all(|(scope, n)| has(scope, 0, n)) && key.is_some() == keyed
+        ways.all(|(scope, n)| n == 0 || has(scope, 0, n)) && key.is_some() == keyed
     }
     /// Only after `begin`. After an error it may still be started.
     pub fn stop(&self) -> Result<()> {
@@ -1103,6 +1108,14 @@ impl Instance {
         // SAFETY: it lives until `end`, which takes the instance for itself.
         #[allow(unsafe_code)]
         unsafe { &*self.here }.set(spot, rate, goes_on);
+    }
+    /// A note or a controller as MIDI, for this frame of the next part that is played.
+    pub fn midi(&self, [status, one, two]: [u8; 3], at: u32) -> Result<()> {
+        // SAFETY: the unit is there, and nothing renders meanwhile.
+        #[allow(unsafe_code)]
+        let status =
+            unsafe { MusicDeviceMIDIEvent(self.unit, status.into(), one.into(), two.into(), at) };
+        good(status, "it does not take a note")
     }
     /// Plays a block or a part of one, with as many channels in and out as it was started
     /// with. What comes into its key input is as long.
