@@ -1409,7 +1409,13 @@ fn a_click_by_the_keyboard_goes_by_the_keys_of_the_frame() {
                 }
                 let away = Rect::from_center_size(away, vec2(20., 20.));
                 ui.interact(away, ui.id().with("away"), egui::Sense::click());
-                asked.extend(tracks::switches(ui, places, &track, (false, false), lamp));
+                asked.extend(tracks::switches(
+                    ui,
+                    places,
+                    &track,
+                    (false, false, false),
+                    lamp,
+                ));
             });
         });
     }
