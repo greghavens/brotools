@@ -118,18 +118,11 @@ pub(super) fn edit_keys() -> (Vec<(Modifiers, Key, Do)>, usize) {
     }
     // With Shift the key is another one on some systems.
     for key in [Key::Slash, Key::Questionmark] {
-        keys.extend([
-            (
-                alt | shift,
-                key,
-                ask(|s| s.snapshot(Shot::Glide, Which::Enabled)),
-            ),
-            (
-                start | shift,
-                key,
-                ask(|s| s.snapshot(Shot::Glide, Which::Pans)),
-            ),
-        ]);
+        keys.extend([(
+            alt | shift,
+            key,
+            ask(|s| s.snapshot(Shot::Glide, Which::Enabled)),
+        )]);
     }
     keys.extend([
         (
@@ -530,7 +523,7 @@ impl Studio {
             let glide = Do::Ask(|s| s.snapshot(Shot::Glide, Which::Enabled));
             p.item(ui, any, "Glide to All Enabled", "Alt+Shift+/", glide);
             let glide = Do::Ask(|s| s.snapshot(Shot::Glide, Which::Pans));
-            p.item(ui, any, "Glide Pan Only", "Win+Shift+/", glide);
+            p.item(ui, any, "Glide Pan Only", "", glide);
             ui.separator();
             for (name, how) in [
                 (
