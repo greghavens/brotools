@@ -72,6 +72,7 @@ unsafe extern "system" fn make(_: This, id: *const Iid, _: *const Iid, to: *mut 
             let sound = Sound {
                 level: level.clone(),
                 line: Mutex::new(vec![[0.; 2]; LATE]),
+                keys: Mutex::new(tells::Keys::new()),
             };
             let sound = Ours::new(sound);
             Ours::new(Effect { level, sound }).given()
@@ -125,6 +126,10 @@ unsafe extern "system" fn mode(_: This, _: i32) -> i32 {
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn how_many(_: This, media: i32, way: i32) -> i32 {
+    if tells::plays() {
+        // Notes in, sound out.
+        return i32::from(media != way);
+    }
     i32::from(media == 0) + i32::from(media == 0 && way == 0 && tells::keyed())
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
@@ -213,15 +218,16 @@ impl Give for Effect {
 struct Sound {
     level: Arc<AtomicU64>,
     line: Mutex<Vec<[f32; 2]>>,
+    keys: Mutex<tells::Keys>,
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn arrange(_: This, _: *mut u64, i: i32, _: *mut u64, o: i32) -> i32 {
-    if (i, o) == (1 + i32::from(tells::keyed()), 1) {
-        OK
-    } else {
-        NO
-    }
+    let inputs = match tells::plays() {
+        true => 0,
+        false => 1 + i32::from(tells::keyed()),
+    };
+    if (i, o) == (inputs, 1) { OK } else { NO }
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
@@ -244,12 +250,92 @@ unsafe extern "system" fn latency(_: This) -> u32 {
 unsafe extern "system" fn setup(_: This, how: *mut Setup) -> i32 {
     i32::from(unsafe { (*how).rate } != 48_000.)
 }
+/// The controls behind this one are the controllers of each channel.
+const WHEELS: u32 = 1000;
+const MANY: u32 = 130;
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn control(
+    _: This,
+    _: i32,
+    channel: i16,
+    controller: i16,
+    to: *mut u32,
+) -> i32 {
+    unsafe { to.write(WHEELS + channel as u32 * MANY + controller as u32) };
+    OK
+}
+struct Map;
+impl Give for Map {
+    type Table = Mapping;
+    const TABLE: &'static Mapping = &Mapping {
+        unknown: unknown::<Self>(),
+        control,
+    };
+}
+/// As an instrument.
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe fn play(own: &Sound, data: &Data) -> i32 {
+    let mut all = vec![];
+    unsafe {
+        let changes = data.changes[0];
+        let table = *changes.cast::<*const ChangesTable>();
+        for n in 0..((*table).count)(changes) {
+            let queue = ((*table).queue)(changes, n);
+            let table = *queue.cast::<*const QueueTable>();
+            let Some(id) = ((*table).id)(queue).checked_sub(WHEELS) else {
+                continue;
+            };
+            for n in 0..((*table).count)(queue) {
+                let (mut at, mut value) = (0, 0.);
+                ((*table).point)(queue, n, &mut at, &mut value);
+                let (channel, whole) = ((id / MANY) as u8, (value * 127.).round() as u8);
+                let bytes = match id % MANY {
+                    128 => [0xd0 | channel, whole, 0],
+                    129 => [0xe0 | channel, 0, (value * 128.).min(127.) as u8],
+                    n => [0xb0 | channel, n as u8, whole],
+                };
+                all.push((at, bytes));
+            }
+        }
+        let events = data.events[0];
+        let table = *events.cast::<*const EventsTable>();
+        for n in 0..((*table).count)(events) {
+            let mut event = Event::default();
+            assert_eq!(((*table).event)(events, n, &mut event), OK);
+            let note = event.body[0].to_ne_bytes();
+            let at = if event.kind == Event::ON { 2 } else { 1 };
+            let velocity = (f32::from_bits(event.body[at]) * 127.).round() as u8;
+            let kind = if event.kind == Event::ON { 0x90 } else { 0x80 };
+            all.push((event.at, [kind | note[0], note[2], velocity]));
+        }
+        all.sort_by_key(|e| e.0);
+        let mut all = all.into_iter().peekable();
+        let (mut line, mut keys) = (own.line.lock().unwrap(), own.keys.lock().unwrap());
+        let out = *(*data.buses[1]).all.cast::<[*mut f32; 2]>();
+        for n in 0..data.frames {
+            while let Some((_, bytes)) = all.next_if(|e| e.0 <= n) {
+                keys.midi(bytes);
+            }
+            line.push([keys.level(); 2]);
+            for (to, x) in out.into_iter().zip(line.remove(0)) {
+                *to.add(n as usize) = x;
+            }
+        }
+        assert!(all.next().is_none(), "behind the end");
+    }
+    OK
+}
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn process(this: This, data: *mut Data) -> i32 {
     unsafe {
         let own = own::<Sound>(this);
         let data = &*data;
+        if tells::plays() {
+            return play(own, data);
+        }
         let changes = data.changes[0];
         let table = *changes.cast::<*const ChangesTable>();
         for n in 0..((*table).count)(changes) {
@@ -601,6 +687,9 @@ impl Give for Knobs {
         handler,
         view,
     };
+    fn other(&self, id: &Iid) -> Option<This> {
+        (*id == Mapping::IID && tells::plays()).then(|| Ours::new(Map).given())
+    }
 }
 
 // SAFETY: a library of its own, which has this name once.

@@ -61,6 +61,51 @@ pub fn keyed() -> bool {
 pub fn programs() -> bool {
     wanted("programs")
 }
+/// They are instruments, and sound their notes.
+#[allow(dead_code)]
+pub fn plays() -> bool {
+    wanted("plays")
+}
+/// The notes that are held, as a level that changes at the very sample of each start and end.
+#[derive(Debug, Default)]
+pub struct Keys {
+    held: Vec<[u8; 3]>,
+    /// The pedal, one more controller, the bend, the pressure and the sound.
+    other: [u8; 5],
+}
+#[allow(dead_code)]
+impl Keys {
+    pub const fn new() -> Self {
+        Self {
+            held: vec![],
+            other: [0, 0, 64, 0, 0],
+        }
+    }
+    pub fn midi(&mut self, [status, key, value]: [u8; 3]) {
+        let channel = status & 15;
+        let same = |h: &[u8; 3]| h[..2] == [channel, key];
+        match status >> 4 {
+            9 => self.held.push([channel, key, value]),
+            8 => {
+                let n = self.held.iter().position(same);
+                self.held.remove(n.expect("a note ends that has not begun"));
+            }
+            11 if key == 64 => self.other[0] = value,
+            11 if key == 74 => self.other[1] = value,
+            14 => self.other[2] = value,
+            13 => self.other[3] = key,
+            12 => self.other[4] = key,
+            _ => {}
+        }
+    }
+    pub fn level(&self) -> f32 {
+        let note = |h: &[u8; 3]| u32::from(h[1]) * u32::from(h[2]) * (1 + u32::from(h[0]));
+        let notes = self.held.iter().map(note).sum::<u32>();
+        let [pedal, other, bend, press, program] = self.other.map(u32::from);
+        let more = pedal + other * 3 + (bend + 1) * 5 + press * 7 + program * 11;
+        (notes + more) as f32 / (1 << 20) as f32
+    }
+}
 fn wanted(what: &str) -> bool {
     std::env::var("BROTOOLS_TEST_PLUGIN").is_ok_and(|all| all.split(',').any(|w| w == what))
 }

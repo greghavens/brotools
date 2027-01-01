@@ -63,6 +63,8 @@ struct Soft {
     names: [u32; 2],
     /// Those of what is said of a place.
     place: [u32; 8],
+    midi: u32,
+    keys: tells::Keys,
     /// The last place that it was told, and the samples since.
     told: Option<(tells::Heard, i64)>,
     schedule: *const Schedule,
@@ -84,7 +86,7 @@ unsafe extern "C" fn make(
         );
         let mut schedule = null();
         let mut names = None;
-        let mut place = [0; 8];
+        let (mut place, mut midi) = ([0; 8], 0);
         while !(*all).is_null() {
             let one = &**all;
             if CStr::from_ptr(one.uri) == c"http://lv2plug.in/ns/ext/worker#schedule" {
@@ -110,6 +112,7 @@ unsafe extern "C" fn make(
                     c"http://lv2plug.in/ns/ext/time#beatsPerMinute",
                 ];
                 place = time.map(name);
+                midi = name(c"http://lv2plug.in/ns/ext/midi#MidiEvent");
             }
             all = all.add(1);
         }
@@ -122,6 +125,8 @@ unsafe extern "C" fn make(
             times: 1.,
             names,
             place,
+            midi,
+            keys: tells::Keys::new(),
             told: None,
             schedule,
             asked: 0,
@@ -190,6 +195,24 @@ unsafe extern "C" fn run(this: This, frames: u32) {
         let [input, output, level, late, events, side] = (*own).ports;
         *late = LATE as f32;
         let list = events.cast::<u32>();
+        if tells::plays() {
+            let end = (*list as usize + 8) / 4;
+            let mut next = 4;
+            for n in 0..frames {
+                while next < end && list.add(next).cast::<i64>().read_unaligned() <= n.into() {
+                    if *list.add(next + 3) == (*own).midi {
+                        let bytes = list.add(next + 4).cast::<[u8; 3]>();
+                        (*own).keys.midi(bytes.read());
+                    }
+                    next += 4 + (*list.add(next + 2) as usize).div_ceil(8) * 2;
+                }
+                assert!(next >= end || n + 1 < frames, "behind the end");
+                let level = (*own).keys.level();
+                (*own).line.push(level);
+                *output.add(n as usize) = (*own).line.remove(0);
+            }
+            return;
+        }
         if tells::asked() {
             let end = (*list as usize + 8) / 4;
             let mut next = 4;

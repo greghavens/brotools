@@ -1,10 +1,12 @@
 //! A plug-in for the tests: half the level, and whatever `BROTOOLS_TEST_PLUGIN`
 //! asks for. It checks that it is called as CLAP demands.
-use clack_extensions::{audio_ports::*, latency::*, params::*, state::*, tail::*, thread_check::*};
+use clack_extensions::{
+    audio_ports::*, latency::*, note_ports::*, params::*, state::*, tail::*, thread_check::*,
+};
 use clack_plugin::{
     events::event_types::{
-        ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent, TransportEvent,
-        TransportFlags,
+        MidiEvent, NoteOffEvent, NoteOnEvent, ParamGestureBeginEvent, ParamGestureEndEvent,
+        ParamValueEvent, TransportEvent, TransportFlags,
     },
     prelude::*,
     stream::{InputStream, OutputStream},
@@ -278,7 +280,11 @@ impl PluginLatencyImpl for Main<'_> {
 }
 impl PluginAudioPortsImpl for Main<'_> {
     fn count(&self, input: bool) -> u32 {
-        if asked("instrument") && input { 0 } else { 2 }
+        if (asked("instrument") || tells::plays()) && input {
+            0
+        } else {
+            2
+        }
     }
     fn get(&self, index: u32, input: bool, writer: &mut AudioPortInfoWriter) {
         // The main one is not always the first.
@@ -303,6 +309,19 @@ impl PluginAudioPortsImpl for Main<'_> {
         });
     }
 }
+impl PluginNotePortsImpl for Main<'_> {
+    fn count(&self, input: bool) -> u32 {
+        u32::from(input)
+    }
+    fn get(&self, _: u32, _: bool, writer: &mut NotePortInfoWriter) {
+        writer.set(&NotePortInfo {
+            id: ClapId::new(1),
+            name: b"notes",
+            supported_dialects: NoteDialects::CLAP | NoteDialects::MIDI,
+            preferred_dialect: Some(NoteDialect::Clap),
+        });
+    }
+}
 impl Plugin for Gain {
     type AudioProcessor<'a> = Audible<'a>;
     type Shared<'a> = Shared<'a>;
@@ -312,6 +331,9 @@ impl Plugin for Gain {
             .register::<PluginAudioPorts>()
             .register::<PluginParams>()
             .register::<PluginTail>();
+        if tells::plays() {
+            all.register::<PluginNotePorts>();
+        }
         if !asked("forgets") {
             all.register::<PluginState>();
         }
@@ -333,7 +355,11 @@ impl DefaultPluginFactory for Gain {
         PluginDescriptor::new("org.brotools.test.gain", "Test\nGain")
             .with_vendor("Bro Tools")
             .with_version("1.2")
-            .with_features([c"audio-effect"])
+            .with_features([if tells::plays() {
+                c"instrument"
+            } else {
+                c"audio-effect"
+            }])
     }
     fn new_shared(host: HostSharedHandle<'_>) -> Result<Shared<'_>, PluginError> {
         // This must not get in the way of what the helper says.
@@ -391,6 +417,7 @@ struct Audible<'a> {
     /// The time of the block before.
     time: Option<u64>,
     line: VecDeque<[f32; 2]>,
+    keys: tells::Keys,
 }
 impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
     fn activate(
@@ -416,6 +443,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
             count: 0,
             time: None,
             line: vec![[0.; 2]; late].into(),
+            keys: tells::Keys::new(),
         })
     }
     fn process(
@@ -466,6 +494,45 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
         self.shared.tell(events.output);
         if self.count == 60 && asked("fail") {
             return Err(PluginError::Message("it has failed"));
+        }
+        if tells::plays() {
+            let midi = |event: &clack_plugin::events::UnknownEvent| {
+                use clack_plugin::events::Match::Specific;
+                let note = |kind: u8, pckn: clack_plugin::events::Pckn, velocity: f64| {
+                    let (Specific(channel), Specific(key)) = (pckn.channel, pckn.key) else {
+                        panic!("whose note is it?");
+                    };
+                    let velocity = (velocity * 127.).round() as u8;
+                    [kind << 4 | channel as u8, key as u8, velocity]
+                };
+                let on = event.as_event::<NoteOnEvent>();
+                let on = on.map(|e| note(9, e.pckn(), e.velocity()));
+                let off = event.as_event::<NoteOffEvent>();
+                let off = off.map(|e| note(8, e.pckn(), e.velocity()));
+                on.or(off)
+                    .or_else(|| Some(event.as_event::<MidiEvent>()?.data()))
+            };
+            let all = events.input.iter();
+            let all = all.filter_map(|e| Some((e.header().time(), midi(e)?)));
+            let mut all = all.peekable();
+            let mut port = audio
+                .output_port(1)
+                .ok_or(PluginError::Message("no main port"))?;
+            let channels = port.channels()?.into_f32();
+            let channels = channels.ok_or(PluginError::Message("no 32 bits"))?;
+            let mut out = [[0f32; 2]; 128];
+            for (n, out) in out.iter_mut().enumerate() {
+                while let Some((_, bytes)) = all.next_if(|e| e.0 as usize <= n) {
+                    self.keys.midi(bytes);
+                }
+                self.line.push_back([self.keys.level(); 2]);
+                *out = self.line.pop_front().unwrap_or_default();
+            }
+            assert!(all.next().is_none(), "not in order");
+            for (c, channel) in channels.into_iter().enumerate() {
+                channel.iter_mut().zip(&out).for_each(|(to, f)| *to = f[c]);
+            }
+            return Ok(ProcessStatus::Continue);
         }
         // Nobody has called it on the main thread by now.
         let tells = tells::asked();
