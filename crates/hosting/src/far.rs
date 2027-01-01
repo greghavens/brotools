@@ -73,7 +73,7 @@ pub struct Far {
     helper: u64,
     /// The sound for its key input goes along.
     pub keyed: bool,
-    /// Its helper is still open as it was before its settings or its key input changed.
+    /// Its helper is still open as it was before its key input changed.
     pub old: bool,
 }
 impl Far {
@@ -239,7 +239,7 @@ impl Outside for Far {
     fn fault(&self) -> Option<&str> {
         let late = self.status.missed() > 0;
         match self.old {
-            true => Some("a plug-in is still open as it was before it was to change"),
+            true => Some("a plug-in is still open as it was before its key input changed"),
             false => late.then_some("a plug-in did not answer in time"),
         }
     }

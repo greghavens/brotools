@@ -1507,8 +1507,7 @@ impl Host for Hosting {
         Box::new(self.far(rate))
     }
 }
-/// One that is open for a key input while it should be without or the other way round, or has
-/// the settings from before. What
+/// One that is open for a key input while it should be without, or the other way round. What
 /// plays goes on with it, and whoever can wait for the right one does.
 pub(crate) struct Older {
     pub hosting: Arc<Hosting>,
