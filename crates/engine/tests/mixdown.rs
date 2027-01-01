@@ -225,6 +225,37 @@ fn master_faders_set_the_level_of_their_paths_ahead_of_their_plug_ins() -> Resul
     let mut stems = options(dir.path(), "Stem", vec![MixSource::Master]);
     stems.stems = true;
     let parts = bounce(&doc, &path, &stems)?;
+    assert_eq!(parts.len(), 2);
+    let sum = (0..4_800).map(|n| [0, 1].map(|ch| parts[0][2 * n + ch] + parts[1][2 * n + ch]));
+    near(&sum.collect::<Vec<_>>(), &plain[0]);
+    // It goes with its output through an edit, and the one of the other output ends.
+    let mut doc = doc;
+    for (i, name) in [(5, "Desk"), (6, "Cans")] {
+        doc.tracks.push(Track::master_fader(name, false, None));
+        doc.set_master_path(i, MasterPath::To(name.into()))?;
+    }
+    doc.set_outputs(vec![(Some(1), output("Desk", 2))])?;
+    assert_eq!(doc.master_of(&MasterPath::To("Desk".into())), Some(6));
+    let path = &doc.tracks[5].routing.master.as_ref().unwrap().path;
+    assert_eq!(*path, MasterPath::Nothing);
+    Ok(())
+}
+#[test]
+fn stems_of_any_path_add_up_to_it() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    // The bus delays what it passes on, and the first track also plays into it.
+    doc.tracks[2].inserts = vec![with("gate", &[("look_ahead", 1.), ("threshold", -80.)])];
+    doc.tracks[2].routing.sends = vec![send("Cans", 0.5, false)];
+    let sources = vec![
+        MixSource::Master,
+        MixSource::Output(1),
+        MixSource::Bus(2),
+        MixSource::Output(0),
+    ];
+    let whole = bounce(&doc, &path, &options(dir.path(), "Mix", sources.clone()))?;
+    let mut stems = options(dir.path(), "Stem", sources);
+    stems.stems = true;
+    let parts = bounce(&doc, &path, &stems)?;
     for (source, label, indices) in [
         (MixSource::Output(1), "Cans", vec![1, 2]),
         (MixSource::Bus(2), "Room", vec![0, 1]),
@@ -264,37 +295,6 @@ fn master_faders_set_the_level_of_their_paths_ahead_of_their_plug_ins() -> Resul
         );
         assert_eq!(Session::load(&file)?, printed);
     }
-    assert_eq!(parts.len(), 2);
-    let sum = (0..4_800).map(|n| [0, 1].map(|ch| parts[0][2 * n + ch] + parts[1][2 * n + ch]));
-    near(&sum.collect::<Vec<_>>(), &plain[0]);
-    // It goes with its output through an edit, and the one of the other output ends.
-    let mut doc = doc;
-    for (i, name) in [(5, "Desk"), (6, "Cans")] {
-        doc.tracks.push(Track::master_fader(name, false, None));
-        doc.set_master_path(i, MasterPath::To(name.into()))?;
-    }
-    doc.set_outputs(vec![(Some(1), output("Desk", 2))])?;
-    assert_eq!(doc.master_of(&MasterPath::To("Desk".into())), Some(6));
-    let path = &doc.tracks[5].routing.master.as_ref().unwrap().path;
-    assert_eq!(*path, MasterPath::Nothing);
-    Ok(())
-}
-#[test]
-fn stems_of_any_path_add_up_to_it() -> Result<()> {
-    let (dir, path, mut doc) = mix()?;
-    // The bus delays what it passes on, and the first track also plays into it.
-    doc.tracks[2].inserts = vec![with("gate", &[("look_ahead", 1.), ("threshold", -80.)])];
-    doc.tracks[2].routing.sends = vec![send("Cans", 0.5, false)];
-    let sources = vec![
-        MixSource::Master,
-        MixSource::Output(1),
-        MixSource::Bus(2),
-        MixSource::Output(0),
-    ];
-    let whole = bounce(&doc, &path, &options(dir.path(), "Mix", sources.clone()))?;
-    let mut stems = options(dir.path(), "Stem", sources);
-    stems.stems = true;
-    let parts = bounce(&doc, &path, &stems)?;
     let mut twins = doc.clone();
     twins.tracks[1].name = twins.tracks[0].name.clone();
     let printed = twins.print_path_stems(
