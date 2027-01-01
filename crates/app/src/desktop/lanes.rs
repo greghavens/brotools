@@ -160,7 +160,12 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
         let place = Rect::from_x_y_ranges(across, field.y_range());
         p.rect_filled(place, 0., C::from_white_alpha(40));
     }
-    let touch = ui.interact(field, ui.id().with("values"), egui::Sense::click_and_drag());
+    let editable = field.with_min_x(field.left().max((sight.x)(0)));
+    let touch = ui.interact(
+        editable,
+        ui.id().with("values"),
+        egui::Sense::click_and_drag(),
+    );
     let (origin, now, m) = ui.input(|i| {
         let p = &i.pointer;
         (p.press_origin(), p.latest_pos(), window::mouse_keys(i))
