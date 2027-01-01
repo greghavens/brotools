@@ -88,6 +88,7 @@ struct Ready {
 enum AudioMedia {
     Link,
     Copy,
+    Consolidate,
     Force,
 }
 
@@ -96,6 +97,7 @@ impl AudioMedia {
         match self {
             Self::Link => "Link to source media (where possible)",
             Self::Copy => "Copy from source media",
+            Self::Consolidate => "Consolidate from source media",
             Self::Force => "Force to target session format",
         }
     }
@@ -109,6 +111,7 @@ pub(super) struct Window {
     own: Vec<SessionRow>,
     what: SessionData,
     audio: AudioMedia,
+    handles_ms: u32,
     quality: Quality,
     /// What became too short at the rate of this session.
     gone: Vec<String>,
@@ -169,6 +172,7 @@ impl Window {
             rows,
             what,
             audio: AudioMedia::Link,
+            handles_ms: 1000,
             quality: Quality::default(),
             gone: vec![],
             unlink: false,
@@ -352,11 +356,25 @@ impl Window {
         cluster(ui, "Media Options", |ui| {
             ui.label("Audio Media Options:");
             combo(ui, "audio media", self.audio.label()).show_ui(ui, |ui| {
-                for choice in [AudioMedia::Link, AudioMedia::Copy, AudioMedia::Force] {
+                for choice in [
+                    AudioMedia::Link,
+                    AudioMedia::Copy,
+                    AudioMedia::Consolidate,
+                    AudioMedia::Force,
+                ] {
                     ui.selectable_value(&mut self.audio, choice, choice.label());
                 }
-                menus::later(ui, &["Consolidate from source media"]);
             });
+            if self.audio == AudioMedia::Consolidate {
+                ui.horizontal(|ui| {
+                    ui.label("Handles on each side:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.handles_ms)
+                            .range(0..=60000)
+                            .suffix(" ms"),
+                    );
+                });
+            }
         });
         let (from, to) = (self.source.session.sample_rate, doc.sample_rate);
         if from != to {
@@ -849,6 +867,10 @@ impl Studio {
             None
         };
         let convert = (converts || target.is_some()).then_some((Some(from_rate), w.quality));
+        let consolidate = (w.audio == AudioMedia::Consolidate && !wanted.is_empty()).then(|| {
+            w.gone.push("Consolidation creates trimmed WAV copies where possible. File metadata other than time reference may stay behind. Extra audio needed by edits is kept.".into());
+            (w.what.clone(), (u64::from(w.handles_ms)*u64::from(doc.sample_rate)).div_ceil(1000))
+        });
         let reserved = self.history.reserved(&self.path, doc);
         let from = w.source.project.clone();
         let (to, watch) = (self.path.clone(), Arc::new(Watch::default()));
@@ -864,6 +886,12 @@ impl Studio {
                     convert,
                     target,
                 )
+                .and_then(|made| match (consolidate, folder.as_deref()) {
+                    (Some((what, handles)), Some(folder)) => {
+                        made.consolidate_import(&to, folder, &what, handles, &reserved, &seen)
+                    }
+                    _ => Ok(made),
+                })
                 .map_err(|e| e.to_string())
         };
         let worker = thread::Builder::new().name("session-data".into());
