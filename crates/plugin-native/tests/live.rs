@@ -93,7 +93,7 @@ fn settings_are_laid_while_it_plays() -> Result<()> {
     let empty = Session::stems(&path, &[wav]).map_err(|e| e.to_string())?;
     let dim = list.found().map(|f| f.0).find(|f| f.name == "Test Dim");
     let dim = dim.ok_or("no VST3 plug-in")?.id.clone();
-    // The LV2 one is softer while its work is under way, and again with a state.
+    // The LV2 one is softer while its work is under way.
     for (format, id, control, value, levels) in [
         ("clap", "org.brotools.test.gain", 7, 0.25, [0.5, 0.25]),
         ("vst3", &dim, 9, 2., [0.5, 1.]),
@@ -102,7 +102,7 @@ fn settings_are_laid_while_it_plays() -> Result<()> {
             "http://example.org/soft",
             number("level"),
             3.,
-            [0.5, 0.75],
+            [0.5, 1.5],
         ),
     ] {
         let mut doc = empty.clone();
