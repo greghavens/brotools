@@ -411,6 +411,10 @@ enum Wish {
 
 impl Studio {
     pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
+        let here = |r: &Rack| (r.track, r.slot) == (track, slot);
+        if self.reveals() && self.rack.open.iter().any(here) {
+            return;
+        }
         self.rack.show(track, slot);
     }
     /// Something outside the main window holds a control.

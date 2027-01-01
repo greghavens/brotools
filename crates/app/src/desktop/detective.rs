@@ -308,6 +308,7 @@ fn playing(track: &brotools_engine::Track, range: &Range<u64>) -> Vec<Stretch> {
 
 impl Studio {
     pub(super) fn open_detective(&mut self) {
+        self.reveals();
         if self.doc.is_none() {
             self.status = "Error · open a session".into();
         } else if self.editing.detective.is_none() {

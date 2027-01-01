@@ -948,10 +948,23 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
             name,
         );
     }
+    // Control and Start show the automation of a control.
+    let mut shows = None;
+    let mut show = |ui: &egui::Ui, press: &egui::Response, what: riding::What| {
+        let held = window::click_keys(press);
+        if press.clicked()
+            && start::exact(held, egui::Modifiers::COMMAND | start::START)
+            && riding::What::lanes(track).contains(&what)
+        {
+            ui.memory_mut(|m| m.surrender_focus(press.id));
+            shows = Some(Ask::View(Some(what)));
+        }
+    };
     ui.scope(|ui| {
         numbers(ui);
-        ui.put(row(0.), mix::decibel_field(&mut gain))
-            .on_hover_text("Volume");
+        let press = ui.put(row(0.), mix::decibel_field(&mut gain));
+        show(ui, &press, riding::What::Volume);
+        press.on_hover_text("Volume");
         if !whole_strip {
             return;
         }
@@ -965,16 +978,30 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
         let both = sides.right.is_some();
         let half = vec2(whole.width() / if both { 2. } else { 1. }, 17.);
         let left = Rect::from_min_size(whole.min, half);
-        ui.put(left, pan_field(&mut sides.left))
-            .on_hover_text("Pan");
+        let press = ui.put(left, pan_field(&mut sides.left));
+        show(
+            ui,
+            &press,
+            riding::What::Pan(brotools_engine::PanSide::Left),
+        );
+        press.on_hover_text("Pan");
         if let Some(right) = &mut sides.right {
             let place = left.translate(vec2(half.x, 0.));
-            ui.put(place, pan_field(right)).on_hover_text("Right pan");
+            let press = ui.put(place, pan_field(right));
+            show(
+                ui,
+                &press,
+                riding::What::Pan(brotools_engine::PanSide::Right),
+            );
+            press.on_hover_text("Right pan");
         }
         if pan.is_none() {
             balance = split.left;
         }
     });
+    if shows.is_some() {
+        return shows;
+    }
     ((gain, balance, pan) != (track.gain, track.balance, track.pan)).then(|| {
         Ask::Mix(Box::new(Track {
             gain,
