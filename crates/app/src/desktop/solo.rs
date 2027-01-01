@@ -41,7 +41,7 @@ impl Solo {
     /// Another track's solo keeps this one quiet.
     pub fn hides(&self, i: usize, track: &Track) -> bool {
         // Folders and masters have no sound that could be kept quiet.
-        let silent = matches!(track.kind(), Kind::Folder | Kind::Vca);
+        let silent = matches!(track.kind(), Kind::Folder | Kind::Vca | Kind::Master);
         self.any()
             && self.mode == SoloMode::Sip
             && !silent
@@ -56,7 +56,8 @@ impl Solo {
         // can share their solos.
         let mut both = doc.linked([i]);
         both.insert(i);
-        let all = doc.followers(i, Attribute::Solo);
+        let mut all = doc.followers(i, Attribute::Solo);
+        all.retain(|&n| !doc.tracks[n].is_master());
         let on = self.has(i);
         match how {
             // With a path of their own solos hide nobody.
@@ -66,7 +67,10 @@ impl Solo {
                 self.safe.extend(both.into_iter().map(|n| (n, safe)));
             }
             Press::Every if on => self.on.clear(),
-            Press::Every => self.on = doc.rows().collect(),
+            Press::Every => {
+                let all = doc.rows().filter(|&n| !doc.tracks[n].is_master());
+                self.on = all.collect();
+            }
             Press::Toggle if on => self.on.retain(|n| !all.contains(n)),
             Press::Toggle => {
                 if self.alone {
