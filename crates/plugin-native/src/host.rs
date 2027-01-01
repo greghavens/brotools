@@ -4,6 +4,7 @@ use brotools_hosting::{
     Result,
     clap::parts,
     helper::Opening,
+    table::Table,
     wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved, accepted},
 };
 use clack_extensions::{
@@ -26,13 +27,14 @@ use clack_host::{
     process::StoppedPluginAudioProcessor,
     utils::ClapId,
 };
+use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     collections::BTreeSet,
     ffi::CString,
     io::Write,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock, PoisonError,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel},
     },
@@ -59,15 +61,36 @@ pub(super) struct Wishes {
     pub changed: AtomicBool,
     /// Its controls are others, or stand elsewhere.
     scan: AtomicBool,
-    knobs: Mutex<Option<(Vec<Knob>, u32)>>,
     main: OnceLock<ThreadId>,
     pub audio: OnceLock<ThreadId>,
 }
-impl Wishes {
-    /// The controls, if they were read again.
-    pub fn take_knobs(&self) -> Option<(Vec<Knob>, u32)> {
-        let knobs = self.knobs.lock();
-        knobs.unwrap_or_else(PoisonError::into_inner).take()
+/// Makes what the thread of the audio takes up, and keeps each until that has let go of it.
+pub(super) struct Maker<T> {
+    to: Producer<Arc<T>>,
+    pub kept: Vec<Arc<T>>,
+}
+impl<T> Maker<T> {
+    pub fn new() -> (Self, Consumer<Arc<T>>) {
+        let (to, from) = RingBuffer::new(4);
+        (Self { to, kept: vec![] }, from)
+    }
+    pub fn keep(&mut self, own: T) -> Arc<T> {
+        let own = Arc::new(own);
+        self.kept.push(own.clone());
+        own
+    }
+    /// Hands it over, if there is room. Otherwise it is to be made again later.
+    pub fn give(&mut self, make: impl FnOnce() -> T) -> bool {
+        if self.to.is_full() {
+            return false;
+        }
+        let own = self.keep(make());
+        self.to.push(own).is_ok()
+    }
+    /// Lets go of those that nobody has any more.
+    pub fn sweep(&mut self, spent: impl Fn(&T) -> bool) {
+        self.kept
+            .retain(|own| Arc::strong_count(own) > 1 || !spent(own));
     }
 }
 pub(super) struct Shared(Arc<Wishes>);
@@ -156,9 +179,7 @@ pub(super) struct Ready {
     pub audio: Stopped,
     pub latency: u32,
     pub ports: [Ports; 2],
-    pub knobs: Vec<Knob>,
-    /// Controls that make no sense.
-    pub omitted: u32,
+    pub table: Arc<Table>,
 }
 /// Sets a control, from this frame of the next block on.
 pub(super) fn turn(id: u32, at: usize, value: f64) -> Option<ParamValueEvent> {
@@ -195,9 +216,11 @@ impl Write for Limited {
         Ok(())
     }
 }
+/// The same with what it wishes, and later lists of its controls.
+type Opened = (Ready, Arc<Wishes>, Consumer<Arc<Table>>);
 /// What the audio thread asks of the main one.
 pub(super) enum Word {
-    Open(Whole, SyncSender<Result<(Ready, Arc<Wishes>)>>),
+    Open(Whole, SyncSender<Result<Opened>>),
     Save(SyncSender<Saved>),
     /// Stop it here, start it again and give it back.
     Again(Stopped, SyncSender<Result<Ready>>),
@@ -220,8 +243,8 @@ impl Door {
             values: how.values.into(),
         };
         self.0.send(Word::Open(whole, answer)).map_err(|_| ENDED)?;
-        let (ready, wishes) = answered.recv().map_err(|_| ENDED)??;
-        Clap::new(ready, how.rate, wishes, self.0.clone())
+        let (ready, wishes, tables) = answered.recv().map_err(|_| ENDED)??;
+        Clap::new(ready, how.rate, (wishes, tables), self.0.clone())
     }
 }
 /// The main thread of the helper.
@@ -229,6 +252,7 @@ pub(super) struct Main(Receiver<Word>);
 struct One {
     instance: PluginInstance<Tools>,
     wishes: Arc<Wishes>,
+    maker: Maker<Table>,
     rate: u32,
 }
 impl Main {
@@ -243,10 +267,10 @@ impl Main {
         loop {
             match self.0.recv_timeout(LOOK) {
                 Ok(Word::Open(whole, answer)) => {
-                    let made = One::open(&whole).map(|(one, ready)| {
+                    let made = One::open(&whole).map(|(one, ready, tables)| {
                         let wishes = one.wishes.clone();
                         own = Some(one);
-                        (ready, wishes)
+                        (ready, wishes, tables)
                     });
                     let _ = answer.send(made);
                 }
@@ -279,18 +303,22 @@ impl Main {
             {
                 one.instance.call_on_main_thread_callback();
             }
+            if let Some(one) = &mut own {
+                one.maker.sweep(|_| true);
+            }
             if let Some(one) = &mut own
                 && one.wishes.scan.swap(false, Relaxed)
             {
-                let knobs = one.knobs();
-                let fresh = one.wishes.knobs.lock();
-                *fresh.unwrap_or_else(PoisonError::into_inner) = Some(knobs);
+                let (knobs, omitted) = one.knobs();
+                if !one.maker.give(|| Table::new(knobs, omitted)) {
+                    one.wishes.scan.store(true, Relaxed);
+                }
             }
         }
     }
 }
 impl One {
-    fn open(how: &Whole) -> Result<(Self, Ready)> {
+    fn open(how: &Whole) -> Result<(Self, Ready, Consumer<Arc<Table>>)> {
         let (id, file) = parts(&how.name).ok_or("this names no plug-in")?;
         let entry = load(Path::new(file))?;
         let id = CString::new(id)?;
@@ -302,9 +330,11 @@ impl One {
         let shared = Shared(wishes.clone());
         let made = PluginInstance::<Tools>::new(|_| shared, |s| Own(s), &entry, &id, &host);
         let instance = made.map_err(|e| format!("{}: {e}", id.to_string_lossy()))?;
+        let (maker, tables) = Maker::new();
         let mut own = Self {
             instance,
             wishes,
+            maker,
             rate: how.rate,
         };
         if let Some(state) = &how.state {
@@ -312,7 +342,7 @@ impl One {
         }
         own.set(&how.values);
         let ready = own.ready()?;
-        Ok((own, ready))
+        Ok((own, ready, tables))
     }
     fn save(&mut self) -> Saved {
         let plugin = self.instance.plugin_handle();
@@ -424,8 +454,7 @@ impl One {
             audio,
             latency,
             ports,
-            knobs,
-            omitted,
+            table: self.maker.keep(Table::new(knobs, omitted)),
         })
     }
     /// Its ports, one of which is the main one. Which that is has to be clear, or the
