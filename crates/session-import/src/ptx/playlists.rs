@@ -9,7 +9,7 @@ use super::{
     save::{Origin, origin},
 };
 use brotools_engine::{Kind as Track, Result, Session, Take};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Owner {
     /// What the track is, which goes by its strip if that has two sides.
@@ -20,13 +20,26 @@ struct Owner {
     rights: Vec<u64>,
 }
 /// The tracks that have several, if the document says so in a way that is known.
-fn owners(raw: &[u8], doc: &Document) -> Vec<Owner> {
+fn owners(raw: &[u8], doc: &Document) -> (Vec<Owner>, BTreeMap<u64, String>) {
     let (Ok(c), Ok(Some(mixer))) = (Container::parse(raw), &doc.mixer) else {
-        return vec![];
+        return Default::default();
     };
-    let Ok(numbers) = Numbers::read(&c, doc) else {
-        return vec![];
+    let Ok(numbers) = Numbers::for_playlists(&c, doc) else {
+        return Default::default();
     };
+    // Native playlists only hold audio. Identify instrument alternates in
+    // the open report, keeping their original names and muted playback.
+    let mut parents = BTreeMap::new();
+    for (strip, instrument) in mixer
+        .strips
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.kind == Kind::Instrument)
+    {
+        for row in numbers.others(strip) {
+            parents.insert(origin(Origin::Midi, row), instrument.name.clone());
+        }
+    }
     let mut firsts = vec![0];
     for track in &doc.tracks {
         firsts.push(firsts[firsts.len() - 1] + track.channels.len());
@@ -55,7 +68,7 @@ fn owners(raw: &[u8], doc: &Document) -> Vec<Owner> {
             });
         }
     }
-    out
+    (out, parents)
 }
 fn at(session: &Session, origins: &[u64]) -> Option<usize> {
     let own = |t: &brotools_engine::Track| t.origin.is_some_and(|o| origins.contains(&o));
@@ -82,7 +95,8 @@ pub(crate) fn fold(session: &mut Session, raw: &[u8]) -> Vec<String> {
     let Ok(doc) = Document::decode(raw) else {
         return vec![];
     };
-    for owner in owners(raw, &doc) {
+    let (audio, parents) = owners(raw, &doc);
+    for owner in audio {
         let whole = |i: usize| {
             let track = &session.tracks[i];
             track.kind() == Track::Audio && track.take.is_none()
@@ -125,7 +139,10 @@ pub(crate) fn fold(session: &mut Session, raw: &[u8]) -> Vec<String> {
     let spare = spares(&doc);
     let left = session.tracks.iter();
     left.filter(|t| !t.props.aside && t.origin.is_some_and(|o| spare.contains(&o)))
-        .map(|t| t.name.clone())
+        .map(|t| match t.origin.and_then(|o| parents.get(&o)) {
+            Some(parent) => format!("{} (instrument {})", t.name, parent),
+            None => t.name.clone(),
+        })
         .collect()
 }
 /// The opposite, for the writer: every lane that is a row of the document is a track
