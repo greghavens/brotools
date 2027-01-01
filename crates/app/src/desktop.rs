@@ -701,6 +701,7 @@ enum Action {
     ),
     /// Drag an end or a fade of a clip to a new place.
     Edge(usize, usize, tools::Zone, u64),
+    ScrubTrim(Vec<(usize, usize)>, tools::Zone, u64),
     Seek(u64),
     /// Undo or redo until this many operations are done.
     Recall(usize),
@@ -1563,6 +1564,31 @@ impl Studio {
         }
         self.carry_out(a)
     }
+    fn trim_edges(&mut self, targets: &[(usize, usize)], zone: tools::Zone, to: u64) -> Result<()> {
+        let before = self.doc.clone().ok_or("open a session")?;
+        let mut next = before.clone();
+        let files = (&self.pool, self.path.as_path());
+        let mut changed = std::collections::BTreeSet::new();
+        for &target in targets {
+            for ((t, c), mut new) in edits::edges(&before, files, target, zone, to)? {
+                if !changed.insert((t, c)) {
+                    continue;
+                }
+                let old = &mut next.tracks[t].clips[c];
+                self.preferences.usual.shape(old, &mut new);
+                edits::may_change(old, &new, self.allowed())?;
+                *old = new;
+            }
+        }
+        if next == before {
+            return Ok(());
+        }
+        self.editing.steady = true;
+        self.refresh(next, self.path.clone(), self.pool.clone())?;
+        self.history.record(before);
+        self.status = "Timeline edited · Source audio unchanged".into();
+        Ok(())
+    }
     fn carry_out(&mut self, a: Action) -> Result<()> {
         self.catch_up();
         if let (Action::Place(at), Some(split)) = (&a, &mut self.split) {
@@ -1920,24 +1946,8 @@ impl Studio {
                 let edit = brotools_engine::WarpEdit::Stretch(start, to);
                 self.warp(vec![((track, clip), edit)])?;
             }
-            Action::Edge(track, clip, zone, to) => {
-                let before = self.doc.clone().ok_or("open a session")?;
-                let mut next = before.clone();
-                let files = (&self.pool, self.path.as_path());
-                for ((t, c), mut new) in edits::edges(&before, files, (track, clip), zone, to)? {
-                    let old = &mut next.tracks[t].clips[c];
-                    self.preferences.usual.shape(old, &mut new);
-                    edits::may_change(old, &new, self.allowed())?;
-                    *old = new;
-                }
-                if next == before {
-                    return Ok(());
-                }
-                self.editing.steady = true;
-                self.refresh(next, self.path.clone(), self.pool.clone())?;
-                self.history.record(before);
-                self.status = "Timeline edited · Source audio unchanged".into();
-            }
+            Action::Edge(track, clip, zone, to) => self.trim_edges(&[(track, clip)], zone, to)?,
+            Action::ScrubTrim(targets, zone, to) => self.trim_edges(&targets, zone, to)?,
             Action::Move(track, clip, to) => {
                 self.command(edits::Command::Move(track, clip, to))?;
             }
@@ -3104,6 +3114,7 @@ impl Studio {
         // Where the Timeline goes by itself, or what of it is selected.
         let mut time_to = None;
         let mut scrub_from = None;
+        let mut trim_from = None;
         if let Some(detective) = &mut self.editing.detective {
             detective.missed(ui.ctx());
         }
@@ -4013,6 +4024,19 @@ impl Studio {
                     let start = touch.drag_started_by(egui::PointerButton::Primary)
                         && start::is_held(start::pressed_with(ui.ctx()));
                     let zone = match self.tool {
+                        tools::Tool::Trim
+                            if self.warps.scrub_trim
+                                && hit.is_some()
+                                && touch.drag_started_by(egui::PointerButton::Primary) =>
+                        {
+                            let left = hit.is_some_and(|(_, r)| from.x < r.center().x);
+                            trim_from = Some(if left ^ start::pressed_with(ui.ctx()).alt {
+                                tools::Zone::TrimStart
+                            } else {
+                                tools::Zone::TrimEnd
+                            });
+                            tools::Zone::Scrub
+                        }
                         tools::Tool::Select if start => tools::Zone::Scrub,
                         tool => tools::zone(tool, hit.map(|h| h.1), from),
                     };
@@ -4639,8 +4663,13 @@ impl Studio {
         }
         if let Some((i, from)) = scrub_from {
             let at = frame(from.x).min(self.end);
-            let own = scrub::under(&rows, i, from, self.span.as_ref(), Some(at));
-            match self.begin_scrub(own, from.x, at) {
+            let span = self.span.as_ref().filter(|_| trim_from.is_none());
+            let own = scrub::under(&rows, i, from, span, Some(at));
+            let result = match trim_from {
+                Some(zone) => self.begin_scrub_trim(own, from.x, at, zone, 1. / scale),
+                None => self.begin_scrub(own, from.x, at),
+            };
+            match result {
                 Ok(()) => self.drag = Some(tools::Drag::Scrub),
                 Err(e) => self.status = format!("Error · {e}"),
             }
