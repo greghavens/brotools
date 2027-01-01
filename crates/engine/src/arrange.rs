@@ -43,7 +43,7 @@ impl Session {
     }
     /// The same for clips that move as one. Clips of notes among them stay as far apart
     /// as they are, at any tempo.
-    fn displace_block(&mut self, moves: &ClipMoves) -> Result<()> {
+    pub(super) fn displace_block(&mut self, moves: &ClipMoves) -> Result<()> {
         self.staged(|doc| {
             doc.displace(moves)?;
             doc.carry_notes(moves.iter().map(|(&at, &by)| (at, (None, by))))
