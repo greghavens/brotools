@@ -1121,5 +1121,24 @@ fn a_control_of_others_is_written_kept_and_bounced_to_the_sample() -> Result<()>
             "{n} {x} {plain}"
         );
     }
+    // One that moves its control by itself, to half of the range, is brought back.
+    let mut insert = track(&desk.studio).inserts[0].clone();
+    let points = insert.moves.values_mut().next().unwrap();
+    *points = vec![point(0, 0.75)].into();
+    let own = insert.foreign.as_mut().unwrap();
+    (own.id, own.instance) = ("test/moves/20".into(), 0);
+    doc.tracks[0].inserts = vec![insert];
+    let again = dir.path().join("again.wav");
+    doc.bounce_file(&path, &mut pool, &again, Some(0..20_000))?;
+    let again = read(again)?;
+    for (n, (x, plain)) in again.iter().zip(&without).enumerate() {
+        let level = match n / 2 {
+            0..2_560 => 0.75,
+            2_560..2_688 => continue,
+            _ => 0.375,
+        };
+        assert!((x - plain * level).abs() < 1e-5, "{n} {x} {plain}");
+    }
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.5));
     Ok(())
 }
