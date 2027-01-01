@@ -129,10 +129,10 @@ impl Insert {
     }
     fn values(&self, spec: &Spec) -> Vec<f32> {
         if self.outside.is_some() {
-            // Where they stand between their least and their most.
+            // Where they stand between their least and their most, if anybody knows.
             let own = self.others().into_iter();
             let own = own.map(|id| self.resting(&id.to_string()));
-            return own.map(Option::unwrap_or_default).collect();
+            return own.map(|spot| spot.unwrap_or(f32::NAN)).collect();
         }
         spec.params.iter().map(|p| self.value(p)).collect()
     }
@@ -341,13 +341,8 @@ impl Rest<'_> {
 pub(super) trait Process: Send {
     /// Values in catalog order.
     fn set(&mut self, params: &[f32]);
-    /// See `Outside::ride` and `Outside::forgot`.
-    fn ride(&mut self, _id: u32, _spot: f32) -> bool {
-        true
-    }
-    fn forgot(&mut self) -> bool {
-        false
-    }
+    /// See `Outside::ride`.
+    fn ride(&mut self, _n: usize, _spot: f32) {}
     /// Returns the largest gain reduction in dB, zero or negative.
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32;
     /// The same, but whoever listens to the key hears `own` instead.
@@ -481,9 +476,8 @@ impl Live {
             slot.store(p.tidy(insert.value(p)).to_bits(), Relaxed);
         }
         for (slot, id) in self.values.iter().zip(&self.others) {
-            if let Some(spot) = insert.resting(&id.to_string()) {
-                slot.store(spot.to_bits(), Relaxed);
-            }
+            let spot = insert.resting(&id.to_string()).unwrap_or(f32::NAN);
+            slot.store(spot.to_bits(), Relaxed);
         }
         // Behind the settings, so that none is read before it is there.
         for (own, rides) in self
@@ -720,9 +714,6 @@ struct Slot {
     listens: bool,
     /// Something was set by hand since that was worked out.
     turned: bool,
-    /// The control of a plug-in of others that is said first, as there may be no room for
-    /// all at once.
-    turn: usize,
     current: Vec<f32>,
     /// Index into the graph's key buffers.
     key: Option<usize>,
@@ -766,11 +757,15 @@ impl Rack {
             };
             let values = insert.values(spec);
             let mut process = match &insert.outside {
-                Some(outside) => Box::new(outside::Far {
-                    own: outside.0.start(rate),
-                    late: outside.0.latency(),
-                    tail: outside.0.tail(),
-                }),
+                Some(outside) => {
+                    let mut own = outside.0.start(rate);
+                    own.drive(&insert.others());
+                    Box::new(outside::Far {
+                        own,
+                        late: outside.0.latency(),
+                        tail: outside.0.tail(),
+                    })
+                }
                 None => (spec.make)(f64::from(rate), &values),
             };
             process.set(&values);
@@ -805,7 +800,6 @@ impl Rack {
                 rings: 0.,
                 listens: false,
                 turned: false,
-                turn: 0,
                 // One of others may stand anywhere by now.
                 current: match from {
                     Some(_) => vec![f32::NAN; values.len()],
@@ -1319,21 +1313,12 @@ impl Slot {
         self.process.set(&self.current);
         heard.min(MAX_TAIL)
     }
-    /// Tells a plug-in of others where its controls are. What finds no room comes first the
-    /// next time.
+    /// Tells a plug-in of others which of its controls go elsewhere.
     fn ride(&mut self) {
-        if self.process.forgot() {
-            self.current.fill(f32::NAN);
-        }
-        let count = self.current.len();
-        for n in (0..count).map(|n| (self.turn + n) % count) {
-            if self.current[n] != self.want[n] {
-                if !self.process.ride(self.live.others[n], self.want[n]) {
-                    self.turn = n;
-                    return;
-                }
-                self.current[n] = self.want[n];
-            }
+        let all = self.current.iter_mut().zip(&self.want).enumerate();
+        for (n, (now, want)) in all.filter(|(_, (now, want))| *now != *want && !want.is_nan()) {
+            self.process.ride(n, *want);
+            *now = *want;
         }
     }
     /// Move the controls part of the way to their live values.
