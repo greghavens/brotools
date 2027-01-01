@@ -838,6 +838,7 @@ fn oversized_models_and_sessions_take_no_recording() {
         known: Default::default(),
         limits: Default::default(),
         folded: false,
+        bare: Default::default(),
     };
     let doc = Document::decode(&song.raw).unwrap();
     let fresh = || tree::Document::read(&song.raw).unwrap();
@@ -910,6 +911,7 @@ fn a_record_that_is_not_about_its_file_is_no_model() {
             known: Default::default(),
             limits: Default::default(),
             folded: false,
+            bare: Default::default(),
         };
         let doc = Document::decode(&raw).unwrap();
         let mut tree = tree::Document::read(&raw).unwrap();
@@ -1472,6 +1474,7 @@ fn many_takes_that_shut_each_other_out_are_given_up() {
             ..Default::default()
         },
         folded: false,
+        bare: Default::default(),
     };
     save::rewrite(
         &song.raw,
