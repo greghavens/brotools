@@ -1822,6 +1822,7 @@ fn a_send_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
         doc.tracks[1].routing.output = Some("Bus".into());
         doc.tracks[0].gain = 0.;
         doc.tracks[0].routing.sends = vec![Send {
+            suspended: Default::default(),
             surround: None,
             mark: Default::default(),
             bus: "Bus".into(),
