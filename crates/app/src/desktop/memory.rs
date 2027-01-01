@@ -266,7 +266,7 @@ impl Studio {
     }
     /// A click on a marker, with what was held.
     pub(super) fn press_location(&mut self, number: u32, press: Press) {
-        if self.holds_back(true) {
+        if self.holds_back(!self.dialog_open()) {
             return;
         }
         let Some(doc) = &self.doc else { return };
