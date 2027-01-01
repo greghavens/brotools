@@ -43,6 +43,7 @@ pub(super) struct PathRef {
 /// Breakpoints of one control. A single point means it never moves.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Lane {
+    pub control: Option<usize>,
     /// False where the document has no record for it, or none that can take points.
     pub present: bool,
     /// There is a record, and its values have a width nothing is known about.
@@ -387,13 +388,22 @@ fn insert(c: &Container, b: &Block, budget: &mut usize) -> Result<Slot> {
         None => vec![],
     };
     let mut controls = BTreeMap::new();
+    let mut index = 0;
     for set in b.of(0x2614) {
         for control in set.of(0x260f) {
             let points = control.only(0x260b)?;
             let mut r = c.after(control, points);
             r.text()?;
             r.skip(12)?;
-            controls.insert(r.text()?, lane(c, points, budget)?);
+            let name = r.text()?;
+            let mut next = lane(c, points, budget)?;
+            if controls.contains_key(&name) {
+                next.odd = true;
+            } else {
+                next.control = Some(index);
+            }
+            index += 1;
+            controls.insert(name, next);
         }
     }
     Ok(Slot {
@@ -455,6 +465,7 @@ fn lane(c: &Container, b: &Block, budget: &mut usize) -> Result<Lane> {
         return Err("automation lane has a wrong point count".into());
     }
     Ok(Lane {
+        control: None,
         // Without points any width gets by, and only these two can be written.
         present: matches!(width, 2 | 4),
         odd: !matches!(width, 2 | 4),
