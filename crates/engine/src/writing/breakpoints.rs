@@ -70,6 +70,8 @@ enum Place {
     Cut(Range<u64>),
     /// These come in place of what is in this range.
     Lay(Range<u64>, Vec<Held>),
+    /// Those in this range go that lie this close to the line between the others.
+    Thin(Range<u64>, f64),
 }
 /// What becomes of the values of these points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,6 +223,12 @@ fn edited(
             if out.len() == line.len() {
                 return Err(NONE.into());
             }
+        }
+        Place::Thin(ref range, share) => {
+            out = match pans {
+                true => placed(&out, |p| stretch::thinned(p, range, share)),
+                false => stretch::thinned(&out, range, share),
+            };
         }
         Place::Cut(ref range) => {
             out = match pans {

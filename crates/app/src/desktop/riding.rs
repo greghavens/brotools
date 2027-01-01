@@ -775,8 +775,8 @@ struct Hold {
     from: u64,
     /// Where it was heard first in this pass.
     began: u64,
-    /// What the session had before this pass, if that was written further since.
-    first: Option<Line>,
+    /// Where its way back ended when an edit made that part of the curve.
+    way: Option<u64>,
 }
 impl Hold {
     /// The tracks whose sound it changes.
@@ -2443,14 +2443,19 @@ impl Studio {
             }
         }
         let tails = self.riding.tails.take().unwrap_or_default();
-        let written = self.riding.holds.iter_mut().filter(|h| !h.fresh);
-        written.for_each(|h| h.rest.restart());
+        let back = self.riding.back(next);
+        for hold in self.riding.holds.iter_mut().filter(|h| !h.fresh) {
+            hold.rest.restart();
+            hold.way = hold
+                .rest
+                .last()
+                .map(|last| last.saturating_add(back.max(1)));
+        }
         let Some(to) = self.doc.as_ref().filter(|to| **to != from) else {
             return;
         };
         let places = solo::Solo::places(&from, next);
         let pairs = from.tracks.iter().zip(&to.tracks).zip(places);
-        let back = self.riding.back(next);
         for (i, ((was, is), place)) in pairs.enumerate() {
             let Some(track) = place.and_then(|n| next.tracks.get_mut(n)) else {
                 continue;
@@ -2811,7 +2816,7 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
         wrote: None,
         from: at,
         began: at,
-        first: None,
+        way: None,
     }
 }
 
