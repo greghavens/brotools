@@ -228,11 +228,13 @@ impl Film {
     /// Reach a whole number of film frames away, keeping the position
     /// within the frame. Reel zero has no bearing on a length.
     pub fn step(self, sample: u64, by: i64, hz: u32) -> Option<u64> {
-        Timecode {
+        let target = self.rate.frame_at(sample, hz).checked_add_signed(by)?;
+        let next = Timecode {
             rate: self.rate,
             start: 0,
         }
-        .step(sample, by, hz)
+        .step(sample, by, hz)?;
+        (self.rate.frame_at(next, hz) == target).then_some(next)
     }
 
     /// Snap a position for the redefine dialog, breaking ties forward.
@@ -240,7 +242,9 @@ impl Film {
         let n = self.rate.frame_at(sample, hz);
         let from = self.rate.sample_of(n, hz);
         let to = self.rate.sample_of(n.saturating_add(1), hz);
-        if sample - from < to.saturating_sub(sample) {
+        if self.rate.frame_at(to, hz) == n
+            || sample.saturating_sub(from) < to.saturating_sub(sample)
+        {
             from
         } else {
             to
@@ -747,6 +751,8 @@ mod tests {
     #[test]
     fn feet_redefine_a_reel_without_changing_its_pace() {
         let film = Film::default();
+        assert_eq!(film.step(0, i64::MAX, 48000), None);
+        assert_eq!(film.nearest(u64::MAX, 48000), u64::MAX / 2000 * 2000);
         assert_eq!(film.at(31999, 48000), 15);
         assert_eq!(film.at(32000, 48000), 16);
         assert_eq!(film.nearest(32999, 48000), 32000);
