@@ -907,6 +907,17 @@ fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
     // It is all in the file, and a session without any of it has nothing new.
     let doc = desk.room.studio.doc.clone().unwrap();
     let again = serde_json::from_str::<Session>(&serde_json::to_string(&doc)?)?;
+    let mut old = serde_json::to_value(&doc)?;
+    let g = &mut old["locations"][0]["general"];
+    g["hidden"] = serde_json::json!(["Other"]);
+    g["groups"] = serde_json::json!({"edit":[0],"mix":[]});
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.brotools");
+    std::fs::write(&path, serde_json::to_vec(&old)?)?;
+    let migrated = Session::load(&path)?;
+    let saved = &migrated.locations[0].general;
+    assert!(saved.hidden.as_ref().unwrap()["Other"]);
+    assert_eq!(saved.groups.as_ref().unwrap()[&0], [true, false]);
     assert_eq!(again.locations, doc.locations);
     assert_eq!(again.grouping, doc.grouping);
     assert!(!serde_json::to_string(&Desk::new()?.room.studio.doc)?.contains("general"));
