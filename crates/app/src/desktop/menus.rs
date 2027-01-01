@@ -540,6 +540,13 @@ impl Studio {
                     ui.close();
                     self.turn_memory();
                 }
+                if ui
+                    .add_enabled(open, egui::Button::new("Project Notes"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_project_notes();
+                }
                 let files = egui::Button::new("Workspace").selected(self.workspace.open);
                 if ui
                     .add(files.shortcut_text(key_table::shown(ui.ctx(), "", "Alt+;")))
