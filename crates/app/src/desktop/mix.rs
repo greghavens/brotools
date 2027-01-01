@@ -473,6 +473,7 @@ impl Studio {
                         momentary: self.solo.momentary,
                         safe: self.solo.safe(i, track),
                         arm: arm::Lamp {
+                            hw_bypassed: self.pool.raw_inputs,
                             picked,
                             follows: follows == Some(i),
                             ..self.arm.displayed(
@@ -1157,7 +1158,14 @@ fn strip(
         ui.painter().rect_filled(place, 2., SHADE);
         if sounds {
             let place = at(y + 9., 5., 44., slot);
-            ask = delay_view::show(ui, place, &look.delay, track.props.delay).or(ask);
+            ask = delay_view::show(
+                ui,
+                place,
+                &look.delay,
+                track.props.delay,
+                arm::records(track).then_some(look.arm),
+            )
+            .or(ask);
         }
         y += delay_view::HIGH;
     }

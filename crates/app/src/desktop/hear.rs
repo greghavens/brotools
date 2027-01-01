@@ -583,8 +583,13 @@ fn spot(o: &brotools_engine::HardwareOutput) -> audio_io::Pick {
 }
 /// What these tracks sound through, with the plug-ins as they are at the cursor.
 /// The first note may come before anybody could tell them.
-fn bare(doc: &Session, heard: &BTreeSet<usize>, frame: u64) -> (Session, BTreeSet<usize>) {
-    let (mut made, reached) = doc.stripped(heard);
+fn bare(
+    doc: &Session,
+    heard: &BTreeSet<usize>,
+    frame: u64,
+    aligned: &BTreeSet<usize>,
+) -> (Session, BTreeSet<usize>) {
+    let (mut made, reached) = doc.monitor_strips(heard, aligned);
     for (own, track) in made.tracks.iter_mut().zip(&doc.tracks) {
         for (own, insert) in own.inserts.iter_mut().zip(&track.inserts) {
             *own = track.insert_at(insert, frame).into_owned();
@@ -666,7 +671,7 @@ impl Studio {
             && (old.way, &old.tracks, &old.routes) == (way, &ready, &routes)
         {
             if old.stale {
-                let new = bare(doc, &ready, self.cursor);
+                let new = bare(doc, &ready, self.cursor, &self.arm.aligned);
                 // Tracks that changed places can look the same.
                 let mut both = new.0.tracks.iter().zip(&old.made.tracks);
                 old.stale = new.0 != old.made || !both.all(|(a, b)| a.is(b));
@@ -684,7 +689,8 @@ impl Studio {
                 return Ok(());
             }
         }
-        let (made, reached) = made.unwrap_or_else(|| bare(doc, &ready, self.cursor));
+        let (made, reached) =
+            made.unwrap_or_else(|| bare(doc, &ready, self.cursor, &self.arm.aligned));
         // The last ones are still fading. The next poll comes back to this, and
         // until then nobody has to let go of what stays the same.
         if !out.keeps_up()[1] {

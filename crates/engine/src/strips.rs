@@ -184,6 +184,24 @@ impl Session {
         };
         (bare, reached)
     }
+    /// Select direct live monitoring on the stripped session only.
+    pub fn monitor_strips(
+        &self,
+        heard: &BTreeSet<usize>,
+        aligned: &BTreeSet<usize>,
+    ) -> (Self, BTreeSet<usize>) {
+        let (mut made, reached) = self.stripped(heard);
+        if self.is_compensated() {
+            for &i in heard.difference(aligned) {
+                if let Some(t) = made.tracks.get_mut(i)
+                    && !t.routing.auxiliary
+                {
+                    t.routing.raw_input = true;
+                }
+            }
+        }
+        (made, reached)
+    }
     /// The tracks and buses that sound through the same plug-ins and go the same
     /// way in both of what `stripped` returned. What controls reach may differ,
     /// such as levels, pans and most of what plug-ins are set to.
@@ -205,6 +223,7 @@ impl Session {
                 && a.inserts.iter().zip(&b.inserts).all(|(a, b)| a.reaches(b))
                 && a.midi.as_ref().map(|m| m.patch) == b.midi.as_ref().map(|m| m.patch)
                 && a.props.delay == b.props.delay
+                && a.routing.raw_input == b.routing.raw_input
                 && pan(a.pan) == pan(b.pan)
                 && (a.routing.auxiliary, a.routing.frozen)
                     == (b.routing.auxiliary, b.routing.frozen)
