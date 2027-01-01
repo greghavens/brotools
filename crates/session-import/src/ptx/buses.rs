@@ -327,10 +327,21 @@ pub(super) fn places(
     let mut tree = tree::Document::read(&out)?;
     let mut rows = vec![listed(&buses[0].name, &buses[0].id, 1)];
     let mut paths = vec![];
+    let mut used = mixer.paths.keys().copied().collect::<BTreeSet<_>>();
+    used.extend([main.1, Id::default()]);
     for (name, _) in names.iter().filter(|n| n.1) {
+        // In aux(), the ID is followed by 00 02 00 00 00 00 00. An ID
+        // ending in 5A xx makes those nine bytes look like a block header.
+        // Keep the original ID when possible. Only new buses get IDs here.
+        let seed = format!("{opened} bus {name}");
+        let alternatives = (1..=32).map(|n| hashed::<8>(&format!("{seed} {n}")));
+        let id = std::iter::once(hashed(&seed))
+            .chain(alternatives)
+            .find(|id| id[6] != 0x5a && used.insert(*id))
+            .ok_or("could not assign a distinct bus identifier")?;
         let bus = Bus {
             row: u16::try_from(buses.len())?,
-            id: hashed(&format!("{opened} bus {name}")),
+            id,
             name: name.clone(),
         };
         rows.push(listed(name, &bus.id, next));
