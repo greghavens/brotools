@@ -220,7 +220,7 @@ impl Hand {
             return false;
         };
         let mut others = self.others(doc).0.into_iter();
-        if self.what.is_plugin() {
+        if self.what.is_spot() {
             return others.any(|i| self.what.has_plug_point(&doc.tracks[i], frame));
         }
         let Some(knob) = self.what.knob() else {
@@ -237,7 +237,7 @@ impl Hand {
         let mut next = doc.clone();
         let (others, frozen) = self.others(doc);
         let mut apart = 0;
-        if self.what.is_plugin() {
+        if self.what.is_spot() {
             for edit in &self.edits {
                 apart = self.what.edit_plugs(&mut next, self.track, &others, edit)?;
             }
@@ -448,7 +448,7 @@ fn refused(
     i: usize,
     what: What,
 ) -> Option<&'static str> {
-    if what.knob().is_none() && !what.is_plugin() && !records {
+    if what.knob().is_none() && !what.is_spot() && !records {
         return Some(MUTES);
     }
     held_by(doc, riding, records, i, what)
