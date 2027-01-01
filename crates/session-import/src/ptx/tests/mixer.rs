@@ -592,14 +592,13 @@ fn masters_keys_and_several_listeners_keep_the_signal_flow() {
     // The fader comes first and the inserts of a master fader after it.
     let top = find(&doc, "Top");
     near(top.gain, 0.5012);
-    assert!(top.inserts.is_empty());
-    assert_eq!(top.routing.output.as_deref(), Some("Top inserts"));
-    let rack = find(&doc, "Top inserts");
+    assert!(top.is_master());
+    assert_eq!(top.inserts.len(), 1);
     assert_eq!(
-        (rack.inserts.len(), rack.routing.output.as_deref()),
-        (1, None)
+        top.routing.master.as_ref().unwrap().path,
+        brotools_engine::MasterPath::Main
     );
-    assert_eq!(find(&doc, "Wide").routing.output.as_deref(), Some("Top"));
+    assert_eq!(find(&doc, "Wide").routing.output, None);
     let keys = find(&doc, "Keys");
     assert_eq!(keys.routing.output.as_deref(), Some("First"));
     let others = keys.routing.sends.iter().map(|s| (s.bus.as_str(), s.gain));
