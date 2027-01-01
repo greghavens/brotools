@@ -2,7 +2,112 @@
 use super::*;
 pub(super) type Job = thread::JoinHandle<std::result::Result<PathBuf, String>>;
 
+type Scan = thread::JoinHandle<std::result::Result<Vec<brotools_engine::MediaCandidates>, String>>;
+
+#[derive(Default)]
+pub(super) struct Candidates {
+    scan: Option<Scan>,
+    rows: Vec<brotools_engine::MediaCandidates>,
+    name: bool,
+    content: bool,
+    error: String,
+}
 impl Studio {
+    fn find_candidates(&mut self) -> Result<()> {
+        let Some(path) = FileDialog::new()
+            .set_title("Choose a native session")
+            .add_filter("Native session", &["brotools", "json"])
+            .pick_file()
+        else {
+            return Ok(());
+        };
+        let Some(folder) = FileDialog::new()
+            .set_title("Search this folder for audio copies")
+            .pick_folder()
+        else {
+            return Ok(());
+        };
+        let scan = thread::Builder::new()
+            .name("media candidates".into())
+            .spawn(move || {
+                Session::load(&path)
+                    .and_then(|doc| doc.media_candidates(&path, &folder))
+                    .map_err(|e| e.to_string())
+            })?;
+        self.candidates = Some(Candidates {
+            scan: Some(scan),
+            content: true,
+            ..Default::default()
+        });
+        Ok(())
+    }
+    pub(super) fn candidates_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut w) = self.candidates.take() else {
+            return;
+        };
+        if let Some(scan) = w.scan.take() {
+            if scan.is_finished() {
+                match scan.join() {
+                    Ok(Ok(rows)) => w.rows = rows,
+                    Ok(Err(error)) => w.error = error,
+                    Err(_) => w.error = "Media search stopped".into(),
+                }
+            } else {
+                w.scan = Some(scan);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Modal::new("media candidates".into()).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.).clamp(260., 680.));
+            ui.heading("Find Missing Media");
+            ui.label("Preview only. Relink and collect requires an exact copy.");
+            if w.scan.is_some() {
+                ui.spinner();
+            } else if !w.error.is_empty() {
+                ui.label(&w.error);
+            } else if w.rows.is_empty() {
+                ui.label("No missing or changed audio references.");
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut w.name, "Same filename");
+                    ui.checkbox(&mut w.content, "Exact contents");
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.55)
+                    .show(ui, |ui| {
+                        for row in &w.rows {
+                            ui.strong(row.source.display().to_string());
+                            let mut shown = false;
+                            for path in &row.exact {
+                                if !w.name || row.by_name.as_ref() == Some(path) {
+                                    ui.label(format!("Exact · {}", path.display()));
+                                    shown = true;
+                                }
+                            }
+                            if !w.content
+                                && let Some(path) = &row.by_name
+                                && !row.exact.contains(path)
+                            {
+                                ui.label(format!("Name only · {}", path.display()));
+                                shown = true;
+                            }
+                            if !row.identified {
+                                ui.weak("No stored identity. Restore the original first.");
+                            } else if !shown {
+                                ui.weak("No matching candidate");
+                            }
+                            ui.separator();
+                        }
+                    });
+            }
+            close |= ui.button("Done").clicked();
+        });
+        if !close {
+            self.candidates = Some(w);
+        }
+    }
+
     fn collect(&mut self, from_disk: bool, relink: bool) -> Result<()> {
         let (mut doc, path) = if from_disk {
             let Some(path) = FileDialog::new()
@@ -200,6 +305,18 @@ impl Studio {
                 self.action(Action::RecoveryCopy);
             }
             ui.separator();
+            if ui
+                .add_enabled(
+                    self.collection.is_none(),
+                    egui::Button::new("Find Missing Media…"),
+                )
+                .clicked()
+            {
+                ui.close();
+                if let Err(e) = self.find_candidates() {
+                    self.status = e.to_string();
+                }
+            }
             for (caption, disk, relink) in [
                 ("Collect current project…", false, false),
                 ("Relink and collect current project…", false, true),
