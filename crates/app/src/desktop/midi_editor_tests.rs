@@ -422,6 +422,11 @@ fn escape_closes_a_menu_and_keeps_the_notes() {
     rig.key(Key::Escape, Modifiers::NONE);
     assert!(!egui::Popup::is_any_open(&rig.ctx));
     assert_eq!(rig.ed.hand.chosen, chosen);
+    for mute in [true, false] {
+        rig.studio.midi_command(&mut rig.ed, Do::Mute(mute));
+        assert_eq!(rig.ed.hand.chosen, chosen);
+        assert_eq!(rig.studio.notes_muted(&rig.ed), mute);
+    }
     // The next one is for the notes.
     rig.key(Key::Escape, Modifiers::NONE);
     assert!(rig.ed.hand.chosen.is_empty());
