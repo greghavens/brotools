@@ -62,6 +62,10 @@ pub struct Warp {
     pub right: Option<Side>,
     /// In order. Ahead of the first and behind the last one nothing is stretched.
     pub marks: Vec<WarpMark>,
+    /// Editable anchors after a marker-only drag. Playback keeps using marks
+    /// until an actual timing edit consumes the new positions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    handles: Vec<WarpMark>,
     /// How much higher it sounds, in hundredths of a semitone.
     #[serde(default, skip_serializing_if = "is_unshifted")]
     pub cents: i32,
@@ -162,6 +166,40 @@ impl Clip {
     }
 }
 impl Warp {
+    pub fn handles(&self) -> &[WarpMark] {
+        if self.handles.is_empty() {
+            &self.marks
+        } else {
+            &self.handles
+        }
+    }
+
+    fn relocate(&mut self, from: Option<u64>, to: u64) -> Result<()> {
+        let mut handles = self.handles().to_vec();
+        let source = Map::of(&self.marks).source(to as f64).round();
+        if source < 0. || source > (1u64 << 40) as f64 {
+            return Err("marker beyond the recording".into());
+        }
+        let next = WarpMark {
+            source: source as u64,
+            at: to,
+        };
+        if let Some(at) = from {
+            let i = handles
+                .binary_search_by_key(&at, |m| m.at)
+                .map_err(|_| "no warp marker there")?;
+            handles[i] = next;
+        } else if let Err(i) = handles.binary_search_by_key(&to, |m| m.at) {
+            handles.insert(i, next);
+        }
+        Map::of(&handles).check()?;
+        self.handles = if handles == self.marks {
+            vec![]
+        } else {
+            handles
+        };
+        Ok(())
+    }
     /// Every recording it was made from, without those that only share its cuts.
     pub(super) fn files(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
         let right = self.right.iter();
@@ -190,6 +228,8 @@ pub enum WarpEdit {
     /// From where to where. Without a marker there, a new one is moved. The ends of the
     /// clip hold still.
     Move(u64, u64),
+    /// Change only the position of an existing interior handle.
+    Relocate(u64, u64),
     /// The start, or the end, goes there, and all of the clip is stretched.
     Stretch(bool, u64),
     /// It sounds so many hundredths of a semitone higher than its recording, and has
@@ -373,7 +413,15 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
             return Err("ungroup the clip first".into());
         }
     }
-    let marks = clip.props.warp.as_ref().map_or(&[][..], |w| &w.marks);
+    let apply = matches!(
+        change,
+        Change::Moves(_) | Change::Edit(WarpEdit::Move(..) | WarpEdit::Remove(_))
+    );
+    let marks = clip
+        .props
+        .warp
+        .as_ref()
+        .map_or(&[][..], |w| if apply { w.handles() } else { &w.marks });
     let cents = match change {
         Change::Edit(WarpEdit::Tune(cents, _)) => cents,
         Change::Edit(WarpEdit::Clear) => 0,
@@ -415,6 +463,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
     };
     match edit {
         _ if bent.is_some() => {}
+        Some(WarpEdit::Relocate(..)) => return Err("relocation needs an existing marker".into()),
         Some(WarpEdit::Add(at)) => {
             inside(place(at))?;
             mark(&mut map, place(at));
@@ -563,10 +612,18 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
             sha256: side.sha256.clone(),
             right: side.right.clone(),
             marks: vec![],
+            handles: vec![],
             cents,
             live: None,
             cuts: vec![],
         });
+        if apply || matches!(edit, Some(WarpEdit::Clear)) {
+            warp.handles.clear();
+        } else {
+            for handle in &mut warp.handles {
+                handle.at = settle(handle.at);
+            }
+        }
         (warp.how, warp.marks, warp.cents) = (how, marks.clone(), cents);
         (new.start, new.offset, new.frames) = (start, first, last - first);
         new.fades = side.fades.map(|f| {
@@ -600,8 +657,12 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
         new.props.warp = (!marks.is_empty()).then(|| Box::new(warp));
         new
     };
+    let clips: Vec<_> = sides.iter().map(turn).collect();
+    for warp in clips.iter().filter_map(|c| c.props.warp.as_ref()) {
+        Map::of(warp.handles()).check()?;
+    }
     Ok(Plan {
-        clips: sides.iter().map(turn).collect(),
+        clips,
         map: made,
         length,
     })
@@ -657,7 +718,12 @@ impl Session {
         let own = self.tracks.get(t).and_then(|t| t.clips.get(c));
         let own = own.ok_or("choose an audio clip")?;
         let place = |c: &Clip| (c.start, c.frames, c.offset, c.props.layer);
-        let marks = |c: &Clip| c.props.warp.as_ref().map(|w| (w.marks.clone(), w.cents));
+        let marks = |c: &Clip| {
+            c.props
+                .warp
+                .as_ref()
+                .map(|w| (w.marks.clone(), w.handles.clone(), w.cents))
+        };
         let mut all = vec![(t, c)];
         for other in self.paired([t]).into_iter().filter(|o| *o != t) {
             let mut clips = self.tracks[other].clips.iter();
@@ -829,6 +895,43 @@ impl Session {
         };
         for (t, _) in &places {
             self.tracks[*t].thawed()?;
+        }
+        let only = match edit {
+            Change::Edit(WarpEdit::Relocate(from, to)) => Some((Some(from), to)),
+            Change::Edit(WarpEdit::Add(to))
+                if self.tracks[own.0].clips[own.1]
+                    .props
+                    .warp
+                    .as_ref()
+                    .is_some_and(|w| !w.handles.is_empty()) =>
+            {
+                Some((None, to))
+            }
+            _ => None,
+        };
+        if let Some((from, to)) = only {
+            for (t, c) in places {
+                let clip = &mut self.tracks[t].clips[c];
+                clip.editable()?;
+                if !clip.props.groups.is_empty() {
+                    return Err("ungroup the clip first".into());
+                }
+                let file = |at: u64| {
+                    let rel = at
+                        .checked_sub(clip.start)
+                        .filter(|n| *n > 0 && *n < clip.frames)
+                        .ok_or("choose a place inside the clip")?;
+                    clip.offset.checked_add(rel).ok_or("marker beyond the file")
+                };
+                let from = from.map(file).transpose()?;
+                let to = file(to)?;
+                clip.props
+                    .warp
+                    .as_mut()
+                    .ok_or("no warp marker there")?
+                    .relocate(from, to)?;
+            }
+            return Ok(());
         }
         let sides = places.iter().map(|(t, c)| &self.tracks[*t].clips[*c]);
         let sides = sides.collect::<Vec<_>>();
