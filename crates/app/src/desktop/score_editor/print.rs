@@ -22,9 +22,8 @@ pub(super) struct Print {
 pub(in super::super) struct Job(Told<Done>);
 enum Done {
     Over(Said),
-    /// The whole file waits beside another one, which has the name. `.2` is what else
-    /// there is to say.
-    Meets(tempfile::NamedTempFile, PathBuf, String),
+    /// The whole file waits beside another one, which has the name.
+    Meets(tempfile::NamedTempFile, PathBuf),
 }
 /// Runs it beside the window.
 fn aside<T: Send + 'static>(
@@ -54,11 +53,16 @@ fn printers() -> Said<Vec<String>> {
     Ok(names.lines().map(|l| l.trim().to_owned()).collect())
 }
 /// Opens a PDF in the program of the system that prints it. That reads the file after
-/// this, so it stays in a folder of our own until the next one comes.
+/// this, so it stays in a folder of our own until the program has been started again.
 fn hand_over(pdf: &[u8]) -> Result<String> {
     let folder = surfaces::settings("Printed Scores")?;
     std::fs::create_dir_all(&folder)?;
-    for old in std::fs::read_dir(&folder)?.flatten() {
+    static CLEARED: AtomicBool = AtomicBool::new(false);
+    let old = match CLEARED.swap(true, Relaxed) {
+        true => None,
+        false => Some(std::fs::read_dir(&folder)?),
+    };
+    for old in old.into_iter().flatten().flatten() {
         let name = old.file_name();
         let name = name.to_string_lossy();
         if name.starts_with("Score ") && name.ends_with(".pdf") {
@@ -107,17 +111,18 @@ fn write(pdf: &[u8], path: &Path) -> Result<tempfile::NamedTempFile> {
     file.as_file().sync_all()?;
     Ok(file)
 }
-/// Gives it its name, which no other file loses by that but the `old` one.
+/// Gives it its name, which no other file loses by that but the `old` one. That is there
+/// until this one takes its place.
 fn publish(file: tempfile::NamedTempFile, path: PathBuf, old: Option<NewFile>) -> Done {
-    let told = old.map(|old| brotools_engine::discard(&[old], "".into()).to_string());
-    let told = told.unwrap_or_default();
-    let told = told.trim_start_matches(". ").to_owned();
-    match file.persist_noclobber(&path) {
+    // What is known of the old one holds it open, and is gone by then.
+    let done = match old.is_some_and(|old| old.ours(&path)) {
+        true => file.persist(&path),
+        false => file.persist_noclobber(&path),
+    };
+    match done {
         Ok(_) => Done::Over(Ok(format!("Saved {}", path.display()))),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Done::Meets(e.file, path, told)
-        }
-        Err(e) => Done::Over(Err(format!("{}: {} {told}", path.display(), e.error))),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Done::Meets(e.file, path),
+        Err(e) => Done::Over(Err(format!("{}: {}", path.display(), e.error))),
     }
 }
 impl Studio {
@@ -263,16 +268,19 @@ impl Studio {
         self.editors.printing = None;
         match done {
             Done::Over(said) => self.status = said.unwrap_or_else(|e| format!("Error · {e}")),
-            Done::Meets(file, path, told) => {
+            Done::Meets(file, path) => {
                 // The one that is there now, and no other.
                 let old = std::fs::File::open(&path).ok();
                 let old = NewFile::made(path.clone(), old);
-                let words = format!("{} exists already. Replace it? {told}", path.display());
-                if picker::ask("Save Score", words) == rfd::MessageDialogResult::Yes {
+                let words = format!("{} exists already. Replace it?", path.display());
+                if !old.ours(&path) {
+                    let told = format!("Error · {} cannot be replaced.", path.display());
+                    self.status = told;
+                } else if picker::ask("Save Score", words) == rfd::MessageDialogResult::Yes {
                     let job = move || publish(file, path, Some(old));
                     self.start_print(ctx, "Saving the score", job);
                 } else {
-                    self.status = format!("The score was not saved. {told}");
+                    self.status = "The score was not saved.".into();
                 }
             }
         }
