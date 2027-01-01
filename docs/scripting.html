@@ -84,7 +84,9 @@ brotools script takes.jsonl</code></pre>
 <p>Times are in samples. A <code>track</code> is its number from 1 on, or its name.</p>
 <ul>
   <li><code>session</code>, <code>tracks</code>, <code>transport</code>, <code>selection</code> and <code>locations</code> tell what there is.</li>
-  <li><code>play</code>, <code>stop</code>, <code>record</code> and <code>locate</code> with <code>"at"</code> run the transport.</li>
+  <li><code>open</code> takes the absolute <code>"file"</code> path of an existing .brotools, .json or .ptx session. <code>close</code> leaves the application running. Both return the session description and refuse unsaved changes or a busy transport. Resolve import questions in the window first.</li>
+  <li><code>pause</code> pauses playback. Repeating it leaves playback paused. Use <code>play</code> to resume.</li>
+  <li><code>play</code>, <code>pause</code>, <code>stop</code>, <code>record</code> and <code>locate</code> with <code>"at"</code> run the transport.</li>
   <li><code>select</code> takes <code>"start"</code>, <code>"end"</code> and <code>"tracks": [first, last]</code>.</li>
   <li><code>new_track</code> takes a <code>"name"</code>, a <code>"kind"</code> (<code>audio</code>, <code>aux</code>, <code>instrument</code>, <code>vca</code>, <code>routing_folder</code> or <code>folder</code>) and <code>"stereo"</code>. All three can be left out.</li>
   <li><code>rename</code> takes a <code>"track"</code> and a <code>"name"</code>.</li>
