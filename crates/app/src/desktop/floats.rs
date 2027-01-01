@@ -49,6 +49,15 @@ impl Parts {
         let least = if self.menu { MENU_HIGH } else { 0. };
         vec2(self.size().x, self.size().y.max(least))
     }
+    /// What is stored of it in a window configuration.
+    pub fn switches(&mut self) -> Vec<(&'static str, &mut bool)> {
+        vec![
+            ("counters", &mut self.counters),
+            ("midi", &mut self.midi),
+            ("meters", &mut self.meters),
+            ("expanded", &mut self.expanded),
+        ]
+    }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.counters, "Counters");
         ui.checkbox(&mut self.midi, "MIDI Controls");
@@ -109,7 +118,7 @@ impl Studio {
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         self.fit_grid();
         let mut act = None;
-        let mut keys = [const { None }; 14];
+        let mut keys = [const { None }; 16];
         // It also stops a take on armed tracks.
         let open = free && !self.asked();
         if self.floats.transport {
@@ -149,6 +158,8 @@ impl Studio {
         (keys[6], clock) = self.setup_window(ctx, free);
         keys[7] = self.preferences_window(ctx);
         keys[13] = self.keys_window(ctx);
+        keys[14] = self.memory_window(ctx, free);
+        keys[15] = self.configuration_list(ctx, free);
         keys[11] = self.hardware_window(ctx, free);
         keys[12] = self.surround_window(ctx, free);
         let beats;
