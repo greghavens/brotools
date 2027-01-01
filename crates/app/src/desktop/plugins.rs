@@ -56,6 +56,12 @@ impl Trail {
         let (to, chain) = self.0.get(track)?.as_ref()?;
         Some((*to, chain.get(slot)?.as_ref()?.0))
     }
+    /// Whether the insert at this place of this track is the one that was there before,
+    /// with the settings it had.
+    pub fn stays(&self, track: usize, slot: usize) -> bool {
+        let mut own = self.0.iter().flatten().filter(|t| t.0 == track);
+        own.any(|(_, chain)| chain.get(slot) == Some(&Some((slot, true))))
+    }
     /// Go on by all that this one went.
     pub fn join(&mut self, next: &Self) {
         for track in &mut self.0 {
