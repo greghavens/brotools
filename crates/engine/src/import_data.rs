@@ -243,7 +243,7 @@ impl Session {
         }
         doc.locations.retain(|spot| {
             let stays = spot.end.is_none_or(|end| end > spot.start);
-            if !stays {
+            if !stays && what.memory {
                 let name = &spot.name;
                 gone.push(format!(
                     "Memory location {name}: shorter than a frame at {rate} Hz"
