@@ -571,7 +571,9 @@ impl Studio {
                 Command::Mute | Command::Color(Paint::Clips, _) => true,
                 Command::Delete | Command::Split | Command::SeparateOnGrid(_) => true,
                 Command::Heal | Command::Consolidate | Command::Trim(_) => true,
-                Command::Fade(_) | Command::Crossfade | Command::Snap(_) => true,
+                Command::Fade(_) | Command::Crossfade | Command::Space(_) | Command::Snap(_) => {
+                    true
+                }
                 Command::Shift(_) | Command::Nudge(..) | Command::NudgeEnd(..) => true,
                 Command::Slip(..) => true,
                 Command::Repeat(_) | Command::Silence | Command::Strip(..) => true,
