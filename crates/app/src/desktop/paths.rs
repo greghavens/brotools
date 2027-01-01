@@ -4,10 +4,10 @@ use audio_io::Pick;
 use brotools_engine::{HardwareOutput, Layout, MOST_OUTPUTS, Track};
 
 /// The grid shows no more than this, also of a wider device.
-const COLUMNS: u16 = 128;
+pub(super) const COLUMNS: u16 = 128;
 const CELL: f32 = 24.;
-const NAME: f32 = 190.;
-const FORMAT: f32 = 84.;
+pub(super) const NAME: f32 = 190.;
+pub(super) const FORMAT: f32 = 84.;
 /// Where the channels begin.
 const GRID: f32 = NAME + FORMAT + 16.;
 
@@ -91,7 +91,7 @@ fn count(o: &HardwareOutput) -> u16 {
     o.wide.map_or(stereo, |w| w.speakers().len() as u16)
 }
 /// Whether any of its channels is one of these.
-fn covers(o: &HardwareOutput, p: Pick) -> bool {
+pub(super) fn covers(o: &HardwareOutput, p: Pick) -> bool {
     p.first < o.first.saturating_add(count(o)) && o.first <= p.last()
 }
 fn meet(a: Pick, b: Pick) -> bool {
@@ -345,25 +345,25 @@ fn uses(draft: &Session, to: impl Fn(&str) -> bool) -> [usize; 2] {
     ]
 }
 /// Room for one row of the grid.
-fn line(ui: &mut egui::Ui, columns: u16) -> Rect {
+pub(super) fn line(ui: &mut egui::Ui, columns: u16) -> Rect {
     let wide = GRID + f32::from(columns) * CELL;
     ui.allocate_exact_size(vec2(wide, 24.), egui::Sense::hover())
         .0
 }
-fn part(row: Rect, from: f32, wide: f32) -> Rect {
+pub(super) fn part(row: Rect, from: f32, wide: f32) -> Rect {
     Rect::from_min_size(row.min + vec2(from, 1.), vec2(wide, row.height() - 2.))
 }
-fn cell(row: Rect, n: u16) -> Rect {
+pub(super) fn cell(row: Rect, n: u16) -> Rect {
     part(row, GRID + f32::from(n) * CELL, CELL)
 }
-fn kind(stereo: bool) -> &'static str {
+pub(super) fn kind(stereo: bool) -> &'static str {
     match stereo {
         true => "Stereo",
         false => "Mono",
     }
 }
 /// The channels of a path, and the one that is clicked if it is one of the rows.
-fn cells(
+pub(super) fn cells(
     ui: &egui::Ui,
     row: Rect,
     (at, wide): (Pick, Option<Layout>),
