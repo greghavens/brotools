@@ -102,6 +102,7 @@ pub(super) struct View {
     /// The keyboard that is this very device, which sounds by itself.
     pub echo: Vec<Arc<str>>,
     pub hz: u32,
+    pub beat: Option<(Arc<brotools_engine::midi::BeatClock>, i32)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -184,6 +185,8 @@ pub(super) struct Heart {
     /// How far it has got, in played frames.
     sent: i64,
     last_run: Option<u64>,
+    /// Last pulse sent for the active transport run.
+    pulse: Option<(u64, u64)>,
     wrapped: u64,
 }
 /// What comes next, the first of all. Ends go ahead of what begins with the same frame.
@@ -204,6 +207,7 @@ impl Heart {
             cursors: BTreeMap::new(),
             sent: 0,
             last_run: None,
+            pulse: None,
             wrapped: 0,
         }
     }
@@ -218,6 +222,7 @@ impl Heart {
     }
     /// The port is there, maybe again. What it still owes goes first.
     pub fn open(&mut self, sink: Sink, place: Option<Place>) -> Sent {
+        self.pulse = None;
         self.sink = Some(sink);
         for channel in self.channels() {
             if let Some(has) = self.has.get_mut(&channel) {
@@ -652,12 +657,63 @@ impl Heart {
         self.cursors.insert(lane.mark, cursor);
         Ok(())
     }
+    fn realtime(&mut self, status: u8) -> Sent {
+        let sink = self.sink.as_mut().ok_or("the port is not open")?;
+        sink(&[status])
+    }
+    fn stop_clock(&mut self) -> Sent {
+        if self.pulse.take().is_some() {
+            self.realtime(0xfc)?;
+        }
+        Ok(())
+    }
+    fn beat_clock(&mut self, line: &Line, now: i64) -> Sent {
+        let Some((clock, later)) = &self.view.beat else {
+            return self.stop_clock();
+        };
+        let heard = now.saturating_sub(i64::from(*later));
+        if heard < 0 {
+            if self.pulse.is_some_and(|(run, _)| run != line.run) {
+                self.stop_clock()?;
+            }
+            return Ok(());
+        }
+        let (turn, at) = line.place(heard as u64);
+        if line.round.is_none() && at >= line.end {
+            return self.stop_clock();
+        }
+        let mut phase = clock.phase(at) - clock.phase(line.began);
+        if let Some(r) = &line.round {
+            phase += turn as f64 * (clock.phase(r.end) - clock.phase(r.start));
+        }
+        let pulse = (phase + 1e-8).floor() as u64;
+        let count = match self.pulse {
+            Some((run, last)) if run == line.run => {
+                if pulse <= last {
+                    return Ok(());
+                }
+                // Skip stale ticks after a long delay rather than flooding the port.
+                if pulse - last > 8 { 1 } else { pulse - last }
+            }
+            _ => {
+                self.stop_clock()?;
+                self.realtime(0xfa)?;
+                1
+            }
+        };
+        for _ in 0..count {
+            self.realtime(0xf8)?;
+        }
+        self.pulse = Some((line.run, pulse));
+        Ok(())
+    }
     /// Follows playback. Returns how long nothing is due.
     pub fn turn(&mut self, place: Option<Place>) -> Result<Option<Duration>, String> {
         if !self.is_open() {
             return Ok(None);
         }
         let Some((line, heard)) = place else {
+            self.stop_clock()?;
             if self.line.is_some() {
                 self.begin(None)?;
             }
@@ -665,6 +721,7 @@ impl Heart {
         };
         // The nearest frame counts.
         let now = (heard + 0.5).floor() as i64;
+        self.beat_clock(&line, now)?;
         match &self.line {
             Some(old) if old.goes_on(&line) => self.line = Some(line),
             // The same stream with another loop.
@@ -673,7 +730,12 @@ impl Heart {
         }
         let next = self.send_due(now)?;
         let left = next.map(|at| (at as f64 - heard).max(0.) / f64::from(self.view.hz.max(1)));
-        Ok(left.map(|s| Duration::from_secs_f64(s.min(1.))))
+        let sleep = left.map(|s| Duration::from_secs_f64(s.min(1.)));
+        if self.view.beat.is_some() {
+            let tick = Duration::from_micros(500);
+            return Ok(Some(sleep.map_or(tick, |s| s.min(tick))));
+        }
+        Ok(sleep)
     }
     /// Whether a track has anything left to send or to end.
     pub fn is_through(&self) -> bool {
