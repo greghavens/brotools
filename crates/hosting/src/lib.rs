@@ -5,6 +5,7 @@
 //! The threads speak with the helper over pipes, see `wire`. No code of a
 //! plug-in is loaded into Bro Tools itself.
 pub mod clap;
+mod drive;
 mod far;
 pub mod helper;
 mod keep;
