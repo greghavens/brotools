@@ -876,4 +876,22 @@ fn instrument_tracks_go_along_in_an_export() {
     assert_eq!(score.frame_at_tick(onset.tick).unwrap(), 48_001);
     let pedal = events.iter().find(|e| e.status >> 4 == 11).unwrap();
     assert_eq!(score.frame_at_tick(pedal.tick).unwrap(), 24_001);
+    // A placement before the first bar cannot be represented by unsigned
+    // song ticks. Preserve its absolute time, including the opening pedal.
+    for (label, tick, sample) in [
+        ("Pickup", 2_880_000, 72_000),
+        ("Inconsistent", 960_040, 24_100),
+    ] {
+        let mut tree = super::super::tree::Document::read(&raw).unwrap();
+        let table = super::super::fresh::tempo_table(&[(tick, 120.)], sample).unwrap();
+        *tree.table(0x2028).unwrap().flat().unwrap() = table;
+        let file = path.with_file_name(format!("{label}.ptx"));
+        fs::write(&file, tree.write().unwrap()).unwrap();
+        let there = open(&file, &Choices::default()).unwrap().session;
+        let score = brotools_engine::midi::Score::compile(&there).unwrap();
+        assert_eq!(score.start(), 0);
+        let events = &there.tracks[0].midi.as_ref().unwrap().events;
+        let pedal = events.iter().find(|e| e.status >> 4 == 11).unwrap();
+        assert_eq!(score.frame_at_tick(pedal.tick).unwrap(), 24_001);
+    }
 }
