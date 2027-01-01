@@ -1115,15 +1115,15 @@ impl Session {
             })
         })
     }
-    /// Clear these ticks on every MIDI track, and give what begins later other
+    /// Clear these ticks on these MIDI tracks, and give what begins later other
     /// places in the same order. Cues, lyrics and keys go along, and the key
     /// that counts behind these ticks still does, as do the controllers. The
-    /// notes or the keys can stay as they are.
+    /// keys can stay as they are, or go along on every track.
     pub(super) fn slide_ticks(
         &mut self,
         ticks: Range<u64>,
         place: impl Fn(u64) -> Result<u64>,
-        notes: bool,
+        notes: &BTreeSet<usize>,
         keys: bool,
     ) -> Result<bool> {
         if keys {
@@ -1133,10 +1133,9 @@ impl Session {
         let tracks = tracks.collect();
         let shows = self.tracks.iter().map(Track::shows_note_clips);
         let shows = shows.collect::<Vec<_>>();
-        if notes {
-            self.carry_windows(&ticks, &place)?;
-        }
+        self.carry_windows(notes, &ticks, &place)?;
         self.each_sheet(&tracks, |i, _, sheet| {
+            let notes = notes.contains(&i);
             if notes {
                 sheet.clear_sounds(&ticks);
             }
