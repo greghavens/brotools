@@ -243,9 +243,15 @@ impl Look<'_> {
             for free in free {
                 let free = Rect::from_x_y_ranges(*free, part.y_range());
                 let p = p.with_clip_rect(free.intersect(rect.shrink(1.)).intersect(p.clip_rect()));
-                let cut = taken.iter().any(|t| (t.max - free.left()).abs() < 0.5);
-                let whole =
-                    |s: &&egui::Shape| !cut || s.visual_bounding_rect().left() > free.left() - 0.5;
+                let after = taken.iter().any(|t| (t.max - free.left()).abs() < 0.5);
+                // The plate of a label goes, and with it all that stands on it.
+                let bounds = shapes.iter().map(egui::Shape::visual_bounding_rect);
+                let cut = bounds.filter(|b| after && b.left() < free.left() - 0.5);
+                let cut = cut.map(|b| b.expand(1.)).collect::<Vec<_>>();
+                let whole = |s: &&egui::Shape| {
+                    let middle = s.visual_bounding_rect().center();
+                    !cut.iter().any(|plate| plate.contains(middle))
+                };
                 p.extend(shapes.iter().filter(whole).cloned());
             }
         }
