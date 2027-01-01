@@ -303,6 +303,7 @@ pub(super) fn art(track: &Track) -> &'static str {
         Kind::Folder => "track-folder",
         Kind::RoutingFolder => "track-routing-folder",
         Kind::Vca => "track-vca",
+        Kind::Master => "track-master",
     }
 }
 
@@ -336,6 +337,8 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     }
     let kind = track.kind();
     let sounds = !matches!(kind, Kind::Folder | Kind::Vca);
+    // It has no sends, no pan and no buttons.
+    let plain = sounds && kind != Kind::Master;
     let sizes = |ui: &mut egui::Ui, ask: &mut Option<Ask>| {
         for (name, size) in HEIGHTS {
             let press = ui.selectable_label(high == size, name);
@@ -535,7 +538,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         let first = at(4., x + 3., 17., 69.);
         let bank = column % 2 * 5;
         if column > 1 {
-            if sounds {
+            if plain {
                 let bottom = area.bottom() - 3.;
                 let own = look.rack.show(ui, first, bank..bank + 5, bottom, track);
                 ask = own.or(ask);
@@ -559,7 +562,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             ask = levels(ui, at(46., x + 4., 36., 77.), track).or(ask);
         }
     } else if look.show.io && sounds {
-        if slots > 0 {
+        if slots > 0 && plain {
             let place = at(4., x + 3., 17., 79.);
             let choice = arm::source(ui, place, look.doc, look.track, look.arm.width);
             ask = choice.map(Ask::Source).or(ask);
@@ -692,6 +695,9 @@ pub(super) fn switches(
     lamp: arm::Lamp,
 ) -> Option<Ask> {
     let mut ask = None;
+    if track.is_master() {
+        return ask;
+    }
     let label = |ui: &egui::Ui, at: Rect, ink: C, name: &str| {
         text(ui, at.center(), Align2::CENTER_CENTER, 11., ink, name);
     };
@@ -913,6 +919,17 @@ pub(super) fn output(
     paths: &paths::Names,
 ) -> Option<Ask> {
     let mut ask = None;
+    if let Some(master) = &track.routing.master {
+        let now = &master.path;
+        let press = field(ui, place, "Output", now.name(), true);
+        egui::Popup::menu(&press).show(|ui| {
+            let to = paths.master_menu(ui, track, now);
+            if let Some(to) = to.filter(|to| to != now) {
+                ask = Some(Ask::Wire(mix::Wire::Path(usize::MAX, to)));
+            }
+        });
+        return ask;
+    }
     let now = track.routing.output.as_deref().unwrap_or("Master");
     let press = field(ui, place, "Output", now, true);
     let notes = track.props.outlets.iter();
@@ -944,7 +961,7 @@ fn levels(ui: &mut egui::Ui, place: Rect, track: &Track) -> Option<Ask> {
             vec2(place.width() - 24., 17.),
         )
     };
-    let whole_strip = track.props.vca.is_none();
+    let whole_strip = track.props.vca.is_none() && !track.is_master();
     let names = if whole_strip {
         &["vol", "pan"][..]
     } else {

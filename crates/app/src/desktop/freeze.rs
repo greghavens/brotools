@@ -45,7 +45,7 @@ impl Kinds {
             Kind::Auxiliary | Kind::RoutingFolder => self.aux,
             Kind::Instrument => self.instrument,
             Kind::Audio => self.audio,
-            Kind::Folder | Kind::Vca => false,
+            Kind::Folder | Kind::Vca | Kind::Master => false,
         }
     }
 }
@@ -280,6 +280,9 @@ pub(super) fn track_menu(ui: &mut egui::Ui, track: &Track) -> Option<Do> {
         ("Commit…", Press::Commit),
         ("Bounce…", Press::Bounce),
     ] {
+        // What a Master Fader gets can be written to a file, and stays where it is.
+        let bounces = name.starts_with("Bounce") && track.is_master();
+        let on = on || bounces && !track.props.inactive;
         if ui.add_enabled(on, egui::Button::new(name)).clicked() {
             ask = Some(Do::Render(press));
             ui.close();

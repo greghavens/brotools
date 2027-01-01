@@ -151,7 +151,7 @@ impl Session {
         // Both sides of a linked pair are one track.
         let mut options = options.clone();
         for i in options.tracks.clone() {
-            self.source(i)?;
+            self.source(i)?.check_not_master("committed")?;
             options.tracks.extend(self.sides(i));
         }
         let options = &options;

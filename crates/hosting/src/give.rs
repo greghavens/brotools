@@ -30,6 +30,7 @@ use std::{
         atomic::Ordering::Relaxed,
         mpsc::{Receiver, RecvTimeoutError, SyncSender},
     },
+    thread,
     time::Duration,
 };
 
@@ -128,7 +129,16 @@ impl Giver {
     /// Until nobody has a word for it any more.
     pub fn run(mut self, words: &Receiver<Word>) {
         loop {
-            match words.recv_timeout(LOOK) {
+            // Windows wakes a thread that waits for a word with a limit only every 15 ms, and
+            // one that sleeps in time.
+            let wait = match cfg!(windows) {
+                true => {
+                    thread::sleep(LOOK);
+                    Duration::ZERO
+                }
+                false => LOOK,
+            };
+            match words.recv_timeout(wait) {
                 Ok(word) => {
                     self.heed(word);
                     while let Ok(word) = words.try_recv() {

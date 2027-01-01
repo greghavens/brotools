@@ -3,6 +3,12 @@ use super::*;
 use std::{fs, ops::Range};
 
 impl Session {
+    /// Whether what this track plays into a path is a stem of that. A Master Fader plays
+    /// into none, as it is a part of its path.
+    pub(super) fn gives_stem(&self, i: usize) -> bool {
+        let track = &self.tracks[i];
+        self.is_active(i) && !track.is_control() && !track.is_master()
+    }
     /// Offline only. Every WAV has a common origin and length. The caller
     /// chooses a new destination so failed renders cannot replace user media.
     pub fn print_stems(
@@ -28,6 +34,14 @@ impl Session {
         range: Option<Range<u64>>,
         pool: &mut MediaPool,
     ) -> Result<PathBuf> {
+        // They are what the Master Fader of the stereo master gets.
+        if let Some(own) = self.master_of(&MasterPath::Main) {
+            let mut bare = self.clone();
+            if let Some(master) = &mut bare.tracks[own].routing.master {
+                master.path = MasterPath::Nothing;
+            }
+            return bare.stems_once(project, destination, range, pool);
+        }
         let mut player = self.compile(project, pool)?;
         player.whole = range.is_none();
         // What plays, not what the document says.
@@ -63,7 +77,7 @@ impl Session {
             .master_inputs()
             .filter(|&i| {
                 let track = doc.tracks[i].routing.folds.unwrap_or(i);
-                self.is_active(track) && !self.tracks[track].is_control()
+                self.gives_stem(track)
             })
             .collect::<Vec<_>>();
         // A surround bus plays into the master by a strip that folds it down.

@@ -160,7 +160,8 @@ fn settings_are_laid_while_it_plays() -> Result<()> {
         let mut steps = heard.concat();
         steps.dedup();
         let wanted = [0., levels[0] / 2., levels[1] / 2.].map(|x| [x; 2]);
-        assert_eq!((format, &steps[..]), (format, &wanted[..]));
+        let told = hosts.poll(&doc).now;
+        assert_eq!((format, &steps[..]), (format, &wanted[..]), "{told:?}");
         let hosting = hosts.hosting(own(&doc).instance).ok_or("gone")?;
         assert_eq!(
             hosting.statuses().iter().map(|s| s.missed()).sum::<u64>(),
