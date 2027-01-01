@@ -797,15 +797,15 @@ impl View<'_> {
                 if s == 0 {
                     for (n, (tick, label)) in own.chords.iter().enumerate() {
                         let x = self.x(*tick);
-                        let next = own
-                            .chords
-                            .get(n + 1)
-                            .map_or(self.edges[bar - first + 1], |m| self.x(m.0));
-                        let width = (next - x) * self.zoom;
+                        let next = own.chords.get(n + 1).map_or_else(
+                            || self.spot(self.edges[bar - first + 1], low).x,
+                            |m| self.x(m.0),
+                        );
+                        let width = next - x;
                         if width < space {
                             continue;
                         }
-                        let at = self.spot(x, low - 6.8 * SPACE);
+                        let at = pos2(x, self.spot(0., low - 6.8 * SPACE).y);
                         let rect = Rect::from_min_size(at, vec2(width, 2. * space));
                         p.with_clip_rect(rect.intersect(p.clip_rect())).text(
                             at,
