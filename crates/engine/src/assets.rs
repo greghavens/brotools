@@ -244,8 +244,14 @@ struct Mapping {
     previously_verified: bool,
 }
 
-fn index_folder(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
-    let mut index = BTreeMap::new();
+pub struct MediaCandidates {
+    pub source: PathBuf,
+    pub identified: bool,
+    pub by_name: Option<PathBuf>,
+    pub exact: Vec<PathBuf>,
+}
+
+fn inspect_folder(folder: &Path, mut visit: impl FnMut(String, PathBuf)) -> Result<()> {
     for item in fs::read_dir(folder)? {
         let item = item?;
         let path = item.path();
@@ -256,10 +262,56 @@ fn index_folder(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
             })
         {
             let digest = transfer(&path, io::sink())?;
-            index.entry(digest).or_insert(path);
+            visit(digest, path);
         }
     }
+    Ok(())
+}
+fn index_folder(folder: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let mut index = BTreeMap::new();
+    inspect_folder(folder, |digest, path| {
+        index.entry(digest).or_insert(path);
+    })?;
     Ok(index)
+}
+impl Session {
+    /// Read-only report. Only exact content is eligible for collection.
+    pub fn media_candidates(&self, project: &Path, folder: &Path) -> Result<Vec<MediaCandidates>> {
+        let mut by_name = BTreeMap::new();
+        let mut exact = BTreeMap::<String, Vec<PathBuf>>::new();
+        inspect_folder(folder, |digest, path| {
+            if let Some(name) = path.file_name() {
+                by_name.insert(name.to_owned(), path.clone());
+            }
+            exact.entry(digest).or_default().push(path);
+        })?;
+        let mut reports = Vec::new();
+        for (source, expected) in listed(self)? {
+            let original = parent(project).join(&source);
+            if original.is_file()
+                && transfer(&original, io::sink())
+                    .is_ok_and(|h| expected.as_ref().is_none_or(|s| *s == h))
+            {
+                continue;
+            }
+            let mut matches = expected
+                .as_ref()
+                .and_then(|h| exact.get(h))
+                .cloned()
+                .unwrap_or_default();
+            matches.sort();
+            reports.push(MediaCandidates {
+                by_name: source
+                    .file_name()
+                    .and_then(|name| by_name.get(name))
+                    .cloned(),
+                identified: expected.is_some(),
+                exact: matches,
+                source,
+            });
+        }
+        Ok(reports)
+    }
 }
 
 impl Session {

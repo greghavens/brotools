@@ -1,8 +1,179 @@
 //! Collection works on a document snapshot without holding a UI or audio lock.
 use super::*;
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+    #[test]
+    fn name_matches_do_not_authorize_relinking() -> Result<()> {
+        for (name, exact) in [(true, false), (false, true), (true, true), (false, false)] {
+            assert_eq!(Match::Exact.accepts(name, exact), exact);
+            assert_eq!(Match::Name.accepts(name, exact), name);
+            assert_eq!(Match::Both.accepts(name, exact), name && exact);
+        }
+        let mut w = super::super::tools::tests::Window::new()?;
+        let mut doc = w.studio.doc.take().unwrap();
+        doc.tracks.truncate(1);
+        doc.tracks[0].clips.truncate(1);
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("Missing.brotools");
+        let folder = dir.path().join("copies");
+        std::fs::create_dir(&folder)?;
+        let original = folder.join("Take.wav");
+        std::fs::write(&original, b"unrelated")?;
+        let clip = &mut doc.tracks[0].clips[0];
+        clip.media = "Take.wav".into();
+        clip.sha256 = Some(brotools_engine::sha256(b"wanted"));
+        let before = doc.clone();
+        let reports = doc.media_candidates(&project, &folder)?;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].by_name.as_ref(), Some(&original));
+        assert!(reports[0].exact.is_empty());
+        let destination = dir.path().join("Collected");
+        assert!(
+            doc.collect_with_pool(&project, &destination, Some(&folder), None)
+                .is_err()
+        );
+        assert!(!destination.exists());
+        for name in ["new.wav", "also.BWF"] {
+            std::fs::write(folder.join(name), b"wanted")?;
+        }
+        let reports = doc.media_candidates(&project, &folder)?;
+        assert_eq!(
+            reports[0].exact,
+            [folder.join("also.BWF"), folder.join("new.wav")]
+        );
+        assert_eq!(doc, before);
+        doc.tracks[0].clips[0].sha256 = None;
+        let reports = doc.media_candidates(&project, &folder)?;
+        assert!(!reports[0].identified && reports[0].exact.is_empty());
+        assert_eq!(std::fs::read(original)?, b"unrelated");
+        Ok(())
+    }
+}
+
 pub(super) type Job = thread::JoinHandle<std::result::Result<PathBuf, String>>;
 
+type Scan = thread::JoinHandle<std::result::Result<Vec<brotools_engine::MediaCandidates>, String>>;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Match {
+    #[default]
+    Exact,
+    Name,
+    Both,
+}
+impl Match {
+    fn accepts(self, name: bool, exact: bool) -> bool {
+        match self {
+            Self::Name => name,
+            Self::Exact => exact,
+            Self::Both => name && exact,
+        }
+    }
+}
+#[derive(Default)]
+pub(super) struct Candidates {
+    scan: Option<Scan>,
+    rows: Vec<brotools_engine::MediaCandidates>,
+    filter: Match,
+    error: String,
+}
 impl Studio {
+    fn find_candidates(&mut self) -> Result<()> {
+        let Some(path) = FileDialog::new()
+            .set_title("Choose a native session")
+            .add_filter("Native session", &["brotools", "json"])
+            .pick_file()
+        else {
+            return Ok(());
+        };
+        let Some(folder) = FileDialog::new()
+            .set_title("Search this folder for audio copies")
+            .pick_folder()
+        else {
+            return Ok(());
+        };
+        let scan = thread::Builder::new()
+            .name("media candidates".into())
+            .spawn(move || {
+                Session::load(&path)
+                    .and_then(|doc| doc.media_candidates(&path, &folder))
+                    .map_err(|e| e.to_string())
+            })?;
+        self.candidates = Some(Candidates {
+            scan: Some(scan),
+            ..Default::default()
+        });
+        Ok(())
+    }
+    pub(super) fn candidates_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut w) = self.candidates.take() else {
+            return;
+        };
+        if let Some(scan) = w.scan.take() {
+            if scan.is_finished() {
+                match scan.join() {
+                    Ok(Ok(rows)) => w.rows = rows,
+                    Ok(Err(error)) => w.error = error,
+                    Err(_) => w.error = "Media search stopped".into(),
+                }
+            } else {
+                w.scan = Some(scan);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Modal::new("media candidates".into()).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.).clamp(260., 680.));
+            ui.heading("Find Missing Media");
+            ui.label("Preview only. Relink and collect requires an exact copy.");
+            if w.scan.is_some() {
+                ui.spinner();
+            } else if !w.error.is_empty() {
+                ui.label(&w.error);
+            } else if w.rows.is_empty() {
+                ui.label("No missing or changed audio references.");
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut w.filter, Match::Exact, "Exact contents");
+                    ui.radio_value(&mut w.filter, Match::Name, "Same filename");
+                    ui.radio_value(&mut w.filter, Match::Both, "Both");
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.55)
+                    .show(ui, |ui| {
+                        for row in &w.rows {
+                            ui.strong(row.source.display().to_string());
+                            let mut shown = false;
+                            for path in &row.exact {
+                                if w.filter.accepts(row.by_name.as_ref() == Some(path), true) {
+                                    ui.label(format!("Exact · {}", path.display()));
+                                    shown = true;
+                                }
+                            }
+                            if w.filter.accepts(true, false)
+                                && let Some(path) = &row.by_name
+                                && !row.exact.contains(path)
+                            {
+                                ui.label(format!("Name only · {}", path.display()));
+                                shown = true;
+                            }
+                            if !row.identified {
+                                ui.weak("No stored identity. Restore the original first.");
+                            } else if !shown {
+                                ui.weak("No matching candidate");
+                            }
+                            ui.separator();
+                        }
+                    });
+            }
+            close |= ui.button("Done").clicked();
+        });
+        if !close {
+            self.candidates = Some(w);
+        }
+    }
+
     fn collect(&mut self, from_disk: bool, relink: bool) -> Result<()> {
         let (mut doc, path) = if from_disk {
             let Some(path) = FileDialog::new()
@@ -200,6 +371,18 @@ impl Studio {
                 self.action(Action::RecoveryCopy);
             }
             ui.separator();
+            if ui
+                .add_enabled(
+                    self.collection.is_none(),
+                    egui::Button::new("Find Missing Media…"),
+                )
+                .clicked()
+            {
+                ui.close();
+                if let Err(e) = self.find_candidates() {
+                    self.status = e.to_string();
+                }
+            }
             for (caption, disk, relink) in [
                 ("Collect current project…", false, false),
                 ("Relink and collect current project…", false, true),
