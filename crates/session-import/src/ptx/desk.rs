@@ -594,17 +594,18 @@ impl<'a> Desk<'a> {
             let own = [home, Some(origin(Origin::Rack, place))];
             let mut tracks = tracks.iter_mut().filter(|t| own.contains(&t.origin));
             let mut left = *budget;
-            if let Some(insert) = tracks.find_map(|t| t.inserts.get_mut(n))
-                && let Some((own, points)) = match id {
-                    BYPASS => bypasses(lane, insert, clock, &mut left)
-                        .map(|p| Some((plugins::BYPASS, p?))),
-                    id => settings::scale(insert, |s| s.id == id)
-                        .map(|s| Ok(Some((s.to, turns(lane, &s, clock, &mut left)?))))
-                        .transpose()
-                        .map(|p| p.flatten().and_then(|(to, p)| Some((to, p?)))),
-                }
-                .ok()
-                .flatten()
+            let Some(insert) = tracks.find_map(|t| t.inserts.get_mut(n)) else {
+                continue;
+            };
+            let (own, read) = if id == BYPASS {
+                (plugins::BYPASS, bypasses(lane, insert, clock, &mut left))
+            } else {
+                let Some(scale) = settings::scale(insert, |s| s.id == id) else {
+                    continue;
+                };
+                (scale.to, turns(lane, &scale, clock, &mut left))
+            };
+            if let Ok(Some(points)) = read
                 && let Some(moving) = self.moving.get_mut(&place)
             {
                 insert.moves.insert(own.into(), points);
@@ -775,7 +776,8 @@ impl Desk<'_> {
             let own = self.channels(id);
             let whole = own.len() == 2 && own[0] != own[1] && self.hardware(id);
             // What plays there, or into another output.
-            let fits = |to: &Id| self.channels(to) == own || !self.hardware(to) && !self.meet(to, id);
+            let fits =
+                |to: &Id| self.channels(to) == own || !self.hardware(to) && !self.meet(to, id);
             let mut others = strips.iter().enumerate().filter(|s| s.0 != place);
             whole
                 && others.all(|(_, s)| {
