@@ -98,7 +98,7 @@ impl Lane {
 pub(super) struct View {
     pub lanes: Vec<Lane>,
     /// What tracks take from keyboards.
-    pub hears: Vec<(Listen, u64)>,
+    pub hears: Vec<(Listen, u64, crate::thru::Monitor)>,
     /// The keyboard that is this very device, which sounds by itself.
     pub echo: Vec<Arc<str>>,
     pub hz: u32,
@@ -110,7 +110,11 @@ enum Owner {
     /// A track and the frame that its note begins with.
     Track { mark: u64, start: u64, turn: u64 },
     /// A keyboard and the channel it was played on there.
-    Keys { port: Arc<str>, channel: u8 },
+    Keys {
+        port: Arc<str>,
+        channel: u8,
+        input: u8,
+    },
 }
 struct Note {
     owner: Owner,
@@ -391,6 +395,7 @@ impl Heart {
                     Owner::Keys {
                         port,
                         channel: from,
+                        ..
                     } => self.hears(port, *from, channel).then_some(None),
                 });
             }
@@ -443,21 +448,29 @@ impl Heart {
     }
     /// Whether what this keyboard plays goes to this channel now.
     fn hears(&self, port: &Arc<str>, from: u8, channel: u8) -> bool {
+        self.monitor(port, from, channel).is_some()
+    }
+    fn monitor(&self, port: &Arc<str>, from: u8, channel: u8) -> Option<crate::thru::Monitor> {
+        if self.view.echo.contains(port) {
+            return None;
+        }
         let played = Played {
             port: port.clone(),
             at: Instant::now(),
             bytes: [0x90 | from, 0, 0],
         };
-        let wants = |l: &Lane| {
-            let mut all = self.view.hears.iter();
-            all.any(|h| h.1 == l.mark && h.0.takes(&played))
-        };
-        let mut lanes = self
-            .view
+        // A shared destination has always received a single copy of each strike.
+        self.view
             .lanes
             .iter()
-            .filter(|l| l.is_on(&self.name, channel));
-        !self.view.echo.contains(port) && lanes.any(|l| wants(l) && self.is_open_lane(l))
+            .filter(|l| l.is_on(&self.name, channel) && self.is_open_lane(l))
+            .find_map(|l| {
+                self.view
+                    .hears
+                    .iter()
+                    .find(|h| h.1 == l.mark && h.0.takes(&played))
+                    .map(|h| h.2)
+            })
     }
 
     /// Each track goes on behind what has been sent by now.
@@ -762,16 +775,17 @@ impl Heart {
                 == Owner::Keys {
                     port: port.clone(),
                     channel: from,
+                    input: first,
                 }
         };
         if matches!(status >> 4, 8 | 9) && (status >> 4 == 8 || second == 0) {
             // Wherever it went, whatever has changed since.
             for channel in self.channels() {
                 let notes = self.has.get(&channel).map_or(&[][..], |h| &h.notes);
-                let at = notes.iter().position(|n| own(&n.owner) && n.key == first);
+                let at = notes.iter().position(|n| own(&n.owner));
                 if let Some(at) = at {
                     let release = if status >> 4 == 8 { second } else { OFF };
-                    self.raw(channel, [0x80, first, release])?;
+                    self.raw(channel, [0x80, notes[at].key, release])?;
                     if let Some(has) = self.has.get_mut(&channel) {
                         has.notes.remove(at);
                     }
@@ -780,10 +794,14 @@ impl Heart {
             return Ok(());
         }
         for channel in self.channels() {
-            if !self.hears(port, from, channel) {
+            let Some(monitor) = self.monitor(port, from, channel) else {
                 continue;
-            }
-            let bytes = [status & 0xf0, first, second];
+            };
+            let input = first;
+            let Some(bytes @ [_, first, second]) = monitor.apply([status & 0xf0, first, second])
+            else {
+                continue;
+            };
             match status >> 4 {
                 9 => {
                     self.raw(channel, bytes)?;
@@ -791,6 +809,7 @@ impl Heart {
                         owner: Owner::Keys {
                             port: port.clone(),
                             channel: from,
+                            input,
                         },
                         key: first,
                         release: OFF,
