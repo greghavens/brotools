@@ -1024,7 +1024,7 @@ impl Studio {
         if self.deaf() {
             return Ok(None);
         }
-        let play = self.start_audition(player)?;
+        let play = self.preview_audio(player)?;
         let ctrl = play.ctrl.clone();
         // It is swept away some seconds after it should be over.
         let over = Instant::now() + Duration::from_secs_f64(length);
