@@ -80,7 +80,7 @@ impl Studio {
                     }
                 });
                 ui.menu_button("Export", |ui| {
-                    let export = egui::Button::new("Pro Tools Session…");
+                    let export = egui::Button::new("PTX Session…");
                     if ui.add_enabled(open, export).clicked() {
                         ui.close();
                         self.ask_export();
