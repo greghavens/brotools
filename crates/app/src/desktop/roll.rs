@@ -979,7 +979,7 @@ impl Hand {
         let (m, began, origin, now) = ui.input(|i| {
             let p = &i.pointer;
             (
-                i.modifiers,
+                window::mouse_keys(i),
                 p.primary_pressed(),
                 p.press_origin(),
                 p.latest_pos(),
