@@ -129,6 +129,54 @@ impl Studio {
                                     ui.selectable_value(&mut controls.grid, n, grid(n));
                                 }
                             });
+                        if controls.grid != 0 {
+                            ui.collapsing("Grid options", |ui| {
+                                let mut tuple = controls.tuplet.is_some();
+                                if ui.checkbox(&mut tuple, "Tuplet").changed() {
+                                    controls.tuplet = tuple.then_some((3, 2));
+                                }
+                                if let Some((n, of)) = &mut controls.tuplet {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::DragValue::new(n).range(1..=255));
+                                        ui.label("in the time of");
+                                        ui.add(egui::DragValue::new(of).range(1..=255));
+                                    });
+                                }
+                                ui.add(
+                                    egui::Slider::new(&mut controls.swing, 0..=300)
+                                        .text("Swing")
+                                        .suffix("%"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut controls.grid_offset, -2000..=2000)
+                                        .text("Grid offset (ticks)"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut controls.strength, 0..=100)
+                                        .text("Strength")
+                                        .suffix("%"),
+                                );
+                                let mut include = controls.include.is_some();
+                                if ui
+                                    .checkbox(&mut include, "Include nearby notes only")
+                                    .changed()
+                                {
+                                    controls.include = include.then_some(100);
+                                }
+                                if let Some(range) = &mut controls.include {
+                                    ui.add(
+                                        egui::Slider::new(range, 0..=100)
+                                            .text("Include")
+                                            .suffix("%"),
+                                    );
+                                }
+                                ui.add(
+                                    egui::Slider::new(&mut controls.random, 0..=100)
+                                        .text("Randomize")
+                                        .suffix("%"),
+                                );
+                            });
+                        }
                         ui.add(
                             egui::Slider::new(&mut controls.duration, 1..=400)
                                 .text("Duration")
