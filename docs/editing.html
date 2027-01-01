@@ -120,7 +120,7 @@
   <li>Hold <kbd>Ctrl</kbd> (<kbd>Command</kbd> on a Mac) to move ten times finer.</li>
   <li>Hold <kbd>Alt</kbd> (<kbd>Option</kbd> on a Mac) to shuttle. The further you drag from where you pressed, the faster it goes, up to eight times.</li>
   <li>The insertion goes to where you stop, unless you turn off <strong>Edit Insertion Follows Scrub/Shuttle</strong> on the Operation page of the preferences. Let go with <kbd>Shift</kbd> held to extend the selection to there.</li>
-  <li>On a Mac, hold <kbd>Control</kbd> to scrub with the Selector. <kbd>Control</kbd> with <kbd>1</kbd> to <kbd>9</kbd> of the keypad locks the shuttle at a speed: 5 is normal, higher is faster, lower goes back. Plus and minus change the direction, <kbd>0</kbd> stops, and <kbd>Space</kbd> or <kbd>Esc</kbd> ends it.</li>
+  <li>Hold the <kbd>Windows</kbd> key, or <kbd>Control</kbd> on a Mac, to scrub with the Selector. The same key with <kbd>1</kbd> to <kbd>9</kbd> of the keypad locks the shuttle at a speed: 5 is normal, higher is faster, lower goes back. Plus and minus change the direction, <kbd>0</kbd> stops, and <kbd>Space</kbd> or <kbd>Esc</kbd> ends it.</li>
 </ul>
 <p>The Smart Tool is on <kbd>F6</kbd> and <kbd>F7</kbd> together, or <kbd>Ctrl+7</kbd> (<kbd>Command+7</kbd> on a Mac).</p>
 <h2 id="smart-tool">Smart Tool</h2>
@@ -188,8 +188,46 @@
 <li><kbd>M</kbd>, <kbd>/</kbd>: nudge earlier or later by the value above it in the menu</li>
 <li><kbd>P</kbd>, <kbd>;</kbd>: go to the track above or below. Hold Shift to extend the selection.</li>
 </ul>
-<p>On a Mac, Control with one of these keys does the same while the button is off.</p>
+<p>Hold the Windows key, or Control on a Mac, and one of these keys does the same while the button is off.</p>
 <p>With the Clip List on, type the start of a clip’s name to select it. With the Groups List on, type a group’s letter as the list shows it, such as <kbd>b</kbd> or <kbd>2</kbd> <kbd>a</kbd>, to switch it on or off.</p>
+<h2 id="start-keys">Shortcuts with the Windows key</h2>
+<p><strong>Win</strong> stands for the <kbd>Windows</kbd> key, which Linux calls Super. On a Mac use <kbd>Control</kbd> for it, <kbd>Command</kbd> for Ctrl and <kbd>Option</kbd> for Alt.</p>
+<table>
+<tr><th scope="col">Keys</th><th scope="col">What they do</th></tr>
+<tr><td><kbd>Win Space</kbd></td><td>Pause</td></tr>
+<tr><td><kbd>Win Enter</kbd></td><td>Go to the song start</td></tr>
+<tr><td><kbd>Win 1</kbd> to <kbd>Win 9</kbd> on the keypad</td><td>Shuttle</td></tr>
+<tr><td><kbd>Ctrl Win P</kbd></td><td>Dynamic Transport</td></tr>
+<tr><td><kbd>Ctrl Win S</kbd></td><td>Save As</td></tr>
+<tr><td><kbd>Ctrl Win C</kbd>, <kbd>X</kbd>, <kbd>B</kbd></td><td>Copy, cut or clear, with all automation where a lane is selected</td></tr>
+<tr><td><kbd>Ctrl Win V</kbd></td><td>Paste to the current automation type</td></tr>
+<tr><td><kbd>Ctrl Win R</kbd>, <kbd>Y</kbd>, <kbd>T</kbd></td><td>Trim the clip to the start of its file, to the end, or to both</td></tr>
+<tr><td><kbd>Ctrl Win F</kbd></td><td>Crossfade</td></tr>
+<tr><td><kbd>Win P</kbd>, <kbd>Win ;</kbd></td><td>Move the selection to the track above or below. Add <kbd>Shift</kbd> to extend it, or <kbd>Alt</kbd> to remove the top or the bottom track.</td></tr>
+<tr><td><kbd>Ctrl Alt Win L</kbd>, <kbd>'</kbd></td><td>Move the selection left or right by its length. Add <kbd>Shift</kbd> to halve or double it.</td></tr>
+<tr><td><kbd>Ctrl Alt Win Shift D</kbd></td><td>Duplicate and extend the selection</td></tr>
+<tr><td><kbd>Ctrl Alt Win K</kbd></td><td>Set the pre-roll or post-roll from the cursor</td></tr>
+<tr><td><kbd>Alt Win ,</kbd>, <kbd>.</kbd></td><td>Snap to the clip before or after</td></tr>
+<tr><td><kbd>Alt Win L</kbd></td><td>Time lock</td></tr>
+<tr><td><kbd>Alt Win V</kbd></td><td>Copy the selection to the main playlist</td></tr>
+<tr><td><kbd>Alt Win +</kbd>, <kbd>-</kbd> on the keypad</td><td>Larger or smaller grid value, among the notes</td></tr>
+<tr><td><kbd>Win Up</kbd>, <kbd>Win Down</kbd></td><td>Higher or lower tracks and lanes</td></tr>
+<tr><td><kbd>Ctrl Win Left</kbd>, <kbd>Right</kbd></td><td>Previous or next Track View. Add <kbd>Alt</kbd> for every track.</td></tr>
+<tr><td><kbd>Ctrl Win [</kbd>, <kbd>]</kbd></td><td>Show the whole session, or the selection</td></tr>
+<tr><td><kbd>Win \</kbd></td><td>New playlist. Add <kbd>Ctrl</kbd> to duplicate the one that shows.</td></tr>
+<tr><td><kbd>Win =</kbd>, <kbd>Alt Win =</kbd></td><td>Open or close the MIDI Editor, or the Score Editor</td></tr>
+<tr><td><kbd>Win Left</kbd>, <kbd>Win Right</kbd></td><td>With notes selected, move where they start</td></tr>
+</table>
+<p>Hold the key and click:</p>
+<ul>
+<li><strong>Play</strong> to turn Loop Playback on or off, and <strong>Record</strong> to go to the next record mode.</li>
+<li>A clip with the Grabber to put its start at the cursor or at the start of the selection. Add <kbd>Shift</kbd> for its sync point or <kbd>Ctrl</kbd> for its end.</li>
+<li>An insert or a send to bypass or mute it and all below it. Add <kbd>Alt</kbd> for every track.</li>
+<li>A track name, with <kbd>Shift</kbd>, to scroll to the track.</li>
+<li>A group in the Groups List to show its tracks only.</li>
+<li>A clip in the Clip List, with <kbd>Alt</kbd>, to put it at the cursor on the track you chose.</li>
+</ul>
+<p>Your system may keep some of these for itself, and then they never reach Bro Tools. Windows does so with <kbd>Win L</kbd>, <kbd>Win 1</kbd> to <kbd>9</kbd> of the number row, <kbd>Win Space</kbd>, <kbd>Win Tab</kbd>, <kbd>Win</kbd> with an arrow, <kbd>Win =</kbd>, <kbd>Win</kbd> with many letters, <kbd>Win</kbd> with a comma, a period or a semicolon, and <kbd>Ctrl Win Left</kbd>, <kbd>Right</kbd>, <kbd>D</kbd> and <kbd>F</kbd>. GNOME and KDE take <kbd>Super</kbd> with an arrow, <kbd>Tab</kbd>, <kbd>Space</kbd>, the numbers and some letters, and move a window when you drag or click it with <kbd>Super</kbd>. A Mac uses <kbd>Control Up</kbd>, <kbd>Down</kbd>, <kbd>Left</kbd> and <kbd>Right</kbd> for its desktops and <kbd>Control Space</kbd> for the keyboard layout. On Linux and on a Mac you can change them in the system settings. The menus, buttons and right-click menus of Bro Tools have almost all of it without these keys.</p>
 <h2 id="tab">Tab and Tab to Transients</h2>
 <p>Click in a track and press <kbd>Tab</kbd>. The cursor goes to the next start, end or sync point of a clip. To go back, press <kbd>Ctrl Tab</kbd>, or <kbd>Option Tab</kbd> on a Mac. Hold <kbd>Shift</kbd> as well to move the end of the selection instead.</p>
 <p>Turn on <strong>Tab to Transients</strong> with its button below the edit tools, or with <kbd>Ctrl Alt T</kbd> (Command+Option+Tab on a Mac). <kbd>Tab</kbd> then stops just ahead of drum hits, plucked strings and other sudden sounds, at both ends of every clip, and where MIDI notes begin and end. With several tracks selected it stops at the sounds of all of them. Hits within a fiftieth of a second count as one.</p>
@@ -316,7 +354,7 @@
 </ul>
 <p>If you delete a track, its playlists go with it, and Undo brings them all back. Insert Time and Cut Time move the clips of all playlists, so that they stay in time with the song.</p>
 <p>New playlists are named after the track with a number: Kick, Kick.01, Kick.02. New recordings take the name of the playlist they are made on.</p>
-<p><kbd>Shift</kbd>+<kbd>Down</kbd> and <kbd>Shift</kbd>+<kbd>Up</kbd> show the next and the previous playlist of the selected tracks. On a Mac, <kbd>Control</kbd>+<kbd>\</kbd> makes a new playlist on the first selected track and <kbd>Command</kbd>+<kbd>Control</kbd>+<kbd>\</kbd> duplicates the one that shows. Add <kbd>Option</kbd> for every track, or <kbd>Option</kbd>+<kbd>Shift</kbd> for all selected tracks.</p>
+<p><kbd>Shift</kbd>+<kbd>Down</kbd> and <kbd>Shift</kbd>+<kbd>Up</kbd> show the next and the previous playlist of the selected tracks. <kbd>Windows</kbd>+<kbd>\</kbd> makes a new playlist on the first selected track and <kbd>Ctrl</kbd>+<kbd>Windows</kbd>+<kbd>\</kbd> duplicates the one that shows. Add <kbd>Alt</kbd> for every track, or <kbd>Alt</kbd>+<kbd>Shift</kbd> for all selected tracks. On a Mac use <kbd>Control</kbd> for the Windows key, <kbd>Command</kbd> for Ctrl and <kbd>Option</kbd> for Alt.</p>
 <p>Both sides of a stereo pair change together, and so do the tracks of an edit group that is on. A new playlist gets the same number on all of them. If you go back to Kick.01, every track of the group shows its own .01, and a track that joined later gets an empty one.</p>
 <p>All playlists are saved in the Bro Tools session and collected with it. When you save a Pro Tools session, the playlist that shows on each track goes into the file, and so do the others that the file already had. Bro Tools lists new ones before it saves and keeps them open. Save as a Bro Tools session to keep them all.</p>
 <h2 id="zoom">Zoom</h2>
@@ -379,6 +417,7 @@
       <a href="#workspace">Workspace</a>
       <a href="#clip-list">Clip List</a>
       <a href="#keyboard-focus">Keyboard Focus</a>
+      <a href="#start-keys">Windows key shortcuts</a>
       <a href="#tab">Tab to Transients</a>
       <a href="#beat-detective">Beat Detective</a>
       <a href="#clip-gain">Clip gain</a>
