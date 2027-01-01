@@ -860,7 +860,7 @@ fn a_player_keeps_the_stamp_of_what_it_was_made_with() -> Result<()> {
         assert!(tries < 10);
     };
     let since = Instant::now();
-    while plugs.stamp() == made {
+    while plugs.stamp() == made.plugins {
         assert!(since.elapsed() < LIMIT);
         thread::sleep(Duration::from_millis(5));
     }
@@ -872,7 +872,8 @@ fn a_player_keeps_the_stamp_of_what_it_was_made_with() -> Result<()> {
     // A pause does not make that the right one.
     desk.studio.run(Action::Pause)?;
     desk.studio.run(Action::Play)?;
-    assert_eq!(desk.studio.prepared.4, plugs.stamp());
+    assert_eq!(desk.studio.prepared.4.plugins, plugs.stamp());
+    assert_eq!(desk.studio.prepared.4.hardware, made.hardware);
     desk.until("plays", |_| !hosting.statuses().is_empty());
     Ok(())
 }
