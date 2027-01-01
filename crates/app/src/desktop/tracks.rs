@@ -679,8 +679,15 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                     format!("Quantize {grid}"),
                 ),
                 (
-                    controls.duration != 100,
-                    format!("Duration {}%", controls.duration),
+                    controls.duration != 100
+                        || controls.length_mode != brotools_engine::MidiLength::Scale
+                        || controls.minimum_ticks.is_some()
+                        || controls.maximum_ticks.is_some(),
+                    if controls.length_mode == brotools_engine::MidiLength::Scale {
+                        format!("Duration {}%", controls.duration)
+                    } else {
+                        format!("{} {}", controls.length_mode.label(), controls.length_ticks)
+                    },
                 ),
                 (controls.delay != 0, format!("Delay {:+}", controls.delay)),
                 (
@@ -765,11 +772,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                                 }
                             }
                         });
-                        ui.add(
-                            egui::Slider::new(&mut controls.duration, 1..=400)
-                                .text("Duration")
-                                .suffix("%"),
-                        );
+                        midi_properties::duration(ui, &mut controls);
                         ui.add(
                             egui::Slider::new(&mut controls.delay, -38400..=38400)
                                 .text("Delay (ticks)"),
