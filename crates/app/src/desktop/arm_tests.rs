@@ -547,7 +547,7 @@ fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
             w.studio.arm(i, Press::Record(Reach::One));
         }
         assert!(w.armed().is_empty() && !lamp(&w, 5).input);
-        // Folders and VCAs have no such buttons. Those of the others are here.
+        // The VCA adds one Input Monitor. Folders have neither button.
         w.find("Solo", 7);
         w.find(record, 4);
         let shown = w.ctx.viewport(|v| {
@@ -558,7 +558,7 @@ fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
             let named = |n: &str| names.iter().filter(|l| *l == n).count();
             [named(record), named("Input Monitor"), named("Solo")]
         });
-        assert_eq!(shown, [5, 5, 8]);
+        assert_eq!(shown, [5, 6, 8]);
         // One that is made inactive is put out.
         w.press(record, 1, SAFE | Modifiers::ALT);
         w.press(record, 0, Modifiers::NONE);
