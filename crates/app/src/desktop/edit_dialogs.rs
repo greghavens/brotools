@@ -386,18 +386,19 @@ impl Studio {
                     let value = egui::DragValue::new(&mut l.ms).range(1..=10_000);
                     ui.put(at(ui, 32., 110., 17., 134.), value);
                     let place = at(ui, 56., 14., 17., 90.);
-                    label(ui, place, Align2::LEFT_CENTER, "Link");
-                    for (left, shape, name) in [
-                        (110., FadeShape::EqualPower, "Equal Power"),
-                        (196., FadeShape::Linear, "Linear"),
-                    ] {
-                        let name = RichText::new(name).size(11.);
-                        let radio = skin::Radio::new(l.shape == shape, name);
-                        let wide = if left > 150. { 60. } else { 86. };
-                        if ui.put(at(ui, 56., left, 17., wide), radio).clicked() {
-                            l.shape = shape;
+                    label(ui, place, Align2::LEFT_CENTER, "Curve");
+                    let name = usual::SHAPES
+                        .iter()
+                        .find(|(shape, _)| *shape == l.shape)
+                        .unwrap()
+                        .1;
+                    let field =
+                        tracks::field(ui, at(ui, 56., 110., 17., 134.), "Curve", name, true);
+                    window::choices(&field, |ui| {
+                        for (shape, name) in usual::SHAPES {
+                            ui.selectable_value(&mut l.shape, shape, name);
                         }
-                    }
+                    });
                     if press(ui, at(ui, 92., 168., 17., 78.), "OK", true) || ok || done {
                         l.settings = false;
                     }
