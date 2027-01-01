@@ -24,6 +24,7 @@ pub(super) enum Kit {
     Trim,
     Select,
     Grab,
+    Scrub,
     Pencil,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -435,6 +436,7 @@ impl Pane<'_> {
         };
         let aim = match (kit, hit) {
             (Kit::Zoom, _) => Aim::Zoom,
+            (Kit::Scrub, _) => Aim::Nothing,
             (Kit::Select, _) if m.alt || staff => Aim::Notes,
             (Kit::Select, _) => Aim::Span,
             (Kit::Trim, Some((_, r))) => Aim::Trim(staff || at.x > r.center().x),
