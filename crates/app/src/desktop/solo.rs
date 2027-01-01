@@ -49,15 +49,14 @@ impl Solo {
             && !self.safe(i, track)
     }
     pub fn press(&mut self, doc: &Session, i: usize, how: Press) {
-        let Some(track) = doc.tracks.get(i) else {
+        let Some(track) = doc.tracks.get(i).filter(|t| !t.is_master()) else {
             return;
         };
         // Both sides of a linked pair are one track to the ear, and mix groups
         // can share their solos.
         let mut both = doc.linked([i]);
         both.insert(i);
-        let mut all = doc.followers(i, Attribute::Solo);
-        all.retain(|&n| !doc.tracks[n].is_master());
+        let all = doc.followers(i, Attribute::Solo);
         let on = self.has(i);
         match how {
             // With a path of their own solos hide nobody.
@@ -67,10 +66,7 @@ impl Solo {
                 self.safe.extend(both.into_iter().map(|n| (n, safe)));
             }
             Press::Every if on => self.on.clear(),
-            Press::Every => {
-                let all = doc.rows().filter(|&n| !doc.tracks[n].is_master());
-                self.on = all.collect();
-            }
+            Press::Every => self.on = doc.rows().collect(),
             Press::Toggle if on => self.on.retain(|n| !all.contains(n)),
             Press::Toggle => {
                 if self.alone {
@@ -89,13 +85,16 @@ impl Solo {
             self.on.clear();
         }
         self.mode = mode;
+        // A Master Fader has no solo, and what it plays is all of its path.
+        let plays = |i: &usize| doc.tracks.get(*i).is_none_or(|t| !t.is_master());
+        self.on.retain(plays);
         self.reach = self.on.iter().flat_map(|&i| doc.solo_reach(i)).collect();
         // Folders and masters stand for their members. A bus has these in it already.
         let own = |&i: &usize| match doc.tracks.get(i).map(Track::kind) {
             Some(Kind::Folder | Kind::Vca) => doc.solo_reach(i),
             _ => BTreeSet::from([i]),
         };
-        self.ear = self.on.iter().flat_map(own).collect();
+        self.ear = self.on.iter().flat_map(own).filter(plays).collect();
     }
     pub fn is_listened(&self, i: usize) -> bool {
         self.ear.contains(&i)
