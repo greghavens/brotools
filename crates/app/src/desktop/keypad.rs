@@ -515,7 +515,14 @@ fn take(ctx: &egui::Context, enter: bool) {
     }
     let [before, now] = focus(ctx);
     if is_unsure(ctx) {
-        wait(ctx, |e| sign(e).is_some());
+        if shuttle {
+            ctx.data_mut(|d| d.remove::<u16>(shuttle_id()));
+        }
+        wait(ctx, |e| {
+            sign(e).is_some()
+                || shuttle
+                    && matches!(e,egui::Event::Key{physical_key:Some(place),pressed:false,..} if PADS[..10].iter().any(|p|p.0==*place))
+        });
         return;
     }
     // A button that has the focus is pressed with it.
@@ -541,6 +548,8 @@ fn take(ctx: &egui::Context, enter: bool) {
                     } => {
                         if let Some((_, Pad::Digit(n))) = PADS.iter().find(|p| p.0 == *place) {
                             mask &= !(1u16 << n);
+                            // A second claim in this frame must not replay an earlier release.
+                            return false;
                         }
                     }
                     egui::Event::WindowFocused(false)
@@ -842,21 +851,20 @@ pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
         "Numeric Keypad Mode",
     );
     for (n, (mode, name)) in [
-        (Some(Mode::Classic), "Classic"),
-        (Some(Mode::Transport), "Transport"),
-        (Some(Mode::Shuttle), "Shuttle"),
+        (Mode::Classic, "Classic"),
+        (Mode::Transport, "Transport"),
+        (Mode::Shuttle, "Shuttle"),
     ]
     .into_iter()
     .enumerate()
     {
         let place = at(104., 150. + n as f32 * 100., 96.);
         edit_dialogs::left(ui, place, |ui: &mut egui::Ui| {
-            let on = mode == Some(own.mode);
-            let press = ui.add_enabled(mode.is_some(), skin::Radio::new(on, name));
-            if let Some(mode) = mode.filter(|_| press.clicked()) {
+            let press = ui.add(skin::Radio::new(mode == own.mode, name));
+            if press.clicked() {
                 own.mode = mode;
             }
-            press.on_disabled_hover_text("Not available yet")
+            press
         });
     }
     ui.add_enabled_ui(own.mode == Mode::Transport, |ui| {
