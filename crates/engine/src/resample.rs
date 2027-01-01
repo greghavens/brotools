@@ -235,14 +235,19 @@ pub fn convert_file(
     reserved: &Reserved,
     (watch, span): (&Watch, [f32; 2]),
 ) -> Result<Converted> {
-    let mut converted = convert_inner(
-        from,
-        (rate, quality),
-        folder,
-        reserved,
-        (watch, span),
-        false,
-    )?;
+    convert_as(from, (rate, quality), folder, reserved, (watch, span), None)
+}
+
+/// An explicit destination format must never silently fall back to a different depth.
+pub(super) fn convert_as(
+    from: &Path,
+    rate: (u32, Quality),
+    folder: &Path,
+    reserved: &Reserved,
+    span: (&Watch, [f32; 2]),
+    target: Option<(Container, Depth)>,
+) -> Result<Converted> {
+    let mut converted = convert_inner(from, rate, folder, reserved, span, false, target)?;
     converted.pop().ok_or_else(|| "no audio converted".into())
 }
 /// Import a wide FLAC as one independent mono file per channel in stream order.
@@ -253,7 +258,7 @@ pub fn convert_tracks(
     reserved: &Reserved,
     span: (&Watch, [f32; 2]),
 ) -> Result<Vec<Converted>> {
-    convert_inner(from, rate, folder, reserved, span, true)
+    convert_inner(from, rate, folder, reserved, span, true, None)
 }
 fn convert_inner(
     from: &Path,
@@ -262,6 +267,7 @@ fn convert_inner(
     reserved: &Reserved,
     (watch, span): (&Watch, [f32; 2]),
     split: bool,
+    target: Option<(Container, Depth)>,
 ) -> Result<Vec<Converted>> {
     let folder = folder.canonicalize()?;
     let seen = |path: &Path| -> Result<_> {
@@ -271,10 +277,11 @@ fn convert_inner(
     let before = seen(from)?;
     packed::learn(from, &|| watch.go_on().is_err())?;
     let spec = wav::open(from)?.spec();
-    let container = match wav::holds_aiff(from)? {
+    let original = match wav::holds_aiff(from)? {
         true => Container::Aiff,
         false => Container::Wav,
     };
+    let container = target.map_or(original, |t| t.0);
     let packed = Packing::of(from)?;
     let comments = packed.map(|_| packed::comments(from)).unwrap_or_default();
     let outputs = if split && packed == Some(Packing::Flac) && spec.channels > 2 {
@@ -293,7 +300,7 @@ fn convert_inner(
             Depth::Int24 => whole && !same,
             Depth::Float => true,
         };
-        if made.is_none() && fits {
+        if made.is_none() && target.map_or(fits, |t| depth == t.1) {
             let file = (0..outputs)
                 .map(|_| tempfile::NamedTempFile::new_in(&folder))
                 .collect::<std::io::Result<Vec<_>>>()?;
@@ -308,10 +315,17 @@ fn convert_inner(
             made = frames.map(|frames| (file, frames));
         }
     }
-    let (file, frames) = made.ok_or("the audio cannot be converted")?;
+    let (file, frames) = made.ok_or_else(|| format!("{} exceeds full scale at the target depth. Choose a floating-point format or copy the source media.",from.display()))?;
     if packed.is_none() {
         let rates = (spec.sample_rate, rate);
-        notes::carry(from, file[0].as_file(), rates, frames, watch)?;
+        notes::carry(
+            from,
+            file[0].as_file(),
+            rates,
+            frames,
+            watch,
+            original == container,
+        )?;
     }
     if seen(from)? != before {
         return Err(format!("{} changed while it was converted", from.display()).into());
@@ -514,6 +528,7 @@ mod notes {
         (old, new): (u32, u32),
         frames: u64,
         watch: &Watch,
+        same_container: bool,
     ) -> Result<()> {
         let aiff = wav::holds_aiff(from)?;
         // No place lies behind the audio.
@@ -551,6 +566,11 @@ mod notes {
                     now
                 },
             )?;
+        }
+        // The time reference has an encoding in either format. Other chunks
+        // are container-specific, including the byte order of marker tables.
+        if !same_container {
+            return Ok(());
         }
         let four = |b: &[u8], at: usize| {
             let b = b.get(at..at + 4)?;
