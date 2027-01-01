@@ -23,6 +23,13 @@ pub(super) struct Scrub {
     /// The speed of Shuttle Lock, which goes on without a hand.
     lock: Option<f64>,
     held: bool,
+    trim: Option<Trim>,
+}
+struct Trim {
+    targets: Vec<(usize, usize)>,
+    zone: tools::Zone,
+    revision: clip_list::Revision,
+    frames: f64,
 }
 impl Scrub {
     pub fn heard(&self) -> u64 {
@@ -71,6 +78,39 @@ impl Studio {
     /// Begins at this frame. Only tracks of recordings are heard, and no more than two.
     pub(super) fn begin_scrub(&mut self, tracks: Vec<usize>, x: f32, at: u64) -> Result<()> {
         self.begin_aim(tracks, x, Aim::new(at), None)
+    }
+    pub(super) fn begin_scrub_trim(
+        &mut self,
+        tracks: Vec<usize>,
+        x: f32,
+        at: u64,
+        zone: tools::Zone,
+        frames: f64,
+    ) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let mut targets = Vec::new();
+        for i in tracks {
+            let track = &doc.tracks[i];
+            if track.kind() == Kind::Audio
+                && let Some(j) = edits::top(&track.clips, at)
+            {
+                targets.push((i, j));
+            }
+            if targets.is_empty() {
+                return Err("choose an audio clip to scrub trim".into());
+            }
+        }
+        let revision = self.revision();
+        self.begin_scrub(targets.iter().map(|p| p.0).collect(), x, at)?;
+        if let Some(own) = &mut self.scrub {
+            own.trim = Some(Trim {
+                targets,
+                zone,
+                revision,
+                frames,
+            });
+        }
+        Ok(())
     }
     pub(super) fn held_shuttle(&mut self, request: Option<(f64, bool)>) {
         let held = self.scrub.as_ref().is_some_and(|s| s.held);
@@ -125,6 +165,7 @@ impl Studio {
             place: at as f64,
             lock: held,
             held: held.is_some(),
+            trim: None,
         });
         Ok(())
     }
@@ -135,7 +176,7 @@ impl Studio {
             return;
         };
         let by = f64::from(x - std::mem::replace(&mut own.last, x)) * frames;
-        if keys.alt {
+        if keys.alt && own.trim.is_none() {
             own.aim.run(f64::from((x - own.from) / EACH));
             // From here on again without the key.
             own.place = own.heard() as f64;
@@ -194,6 +235,12 @@ impl Studio {
             over || !self.carries(p)
         });
         let mouse = own.lock.is_none();
+        if let Some(trim) = &own.trim
+            && (trim.revision != self.revision() || !ctx.input(|i| i.focused) || self.dialog_open())
+        {
+            self.hush_scrub();
+            return;
+        }
         let dragged = matches!(self.drag, Some(tools::Drag::Scrub));
         let away = mouse && (!dragged || self.view != mix::View::Edit);
         if lost || away || mouse && tools::escaped(ctx) {
@@ -201,6 +248,25 @@ impl Studio {
             return;
         }
         let held = ctx.input(|i| i.pointer.primary_down() && zooming::released(i).is_none());
+        if mouse
+            && !held
+            && let Some(trim) = &own.trim
+        {
+            let frames = trim.frames;
+            let release = ctx.input(zooming::released);
+            if let Some((at, keys)) = release {
+                self.move_scrub(at.x, frames, keys);
+            }
+            let trim = self.scrub.as_mut().and_then(|s| s.trim.take());
+            let to = self.scrub.as_ref().map_or(0, |s| s.place.round() as u64);
+            self.hush_scrub();
+            if release.is_some()
+                && let Some(trim) = trim
+            {
+                self.action(Action::ScrubTrim(trim.targets, trim.zone, to));
+            }
+            return;
+        }
         if mouse && !held {
             let extends = ctx.input(|i| i.modifiers.shift);
             self.end_scrub(extends);
