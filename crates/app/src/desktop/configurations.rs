@@ -234,6 +234,13 @@ impl Studio {
         let active = self.active_configuration();
         self.arrange(done, |d| d.put_configuration(new, old))?;
         let state = &mut self.configurations;
+        if let Some((_, saved)) = &mut state.before
+            && saved
+                .as_ref()
+                .is_some_and(|s| s.0 == own.0 || Some(s.0) == old)
+        {
+            *saved = None;
+        }
         state.chosen = Some(own.0);
         // What was stored before under another number is still the active one.
         let is = match old {
@@ -258,6 +265,12 @@ impl Studio {
         if active.is_some_and(|n| !keep(n)) {
             self.configurations.active = None;
         }
+        if let Some((_, saved)) = &mut self.configurations.before
+            && saved.as_ref().is_some_and(|s| !keep(s.0))
+        {
+            *saved = None;
+        }
+        self.configurations.chosen = self.configurations.chosen.filter(|n| keep(*n));
         let done = self.arrange("Cleared window configurations", |d| {
             d.keep_configurations(keep);
             Ok(())
@@ -303,6 +316,7 @@ impl Studio {
                 now.retain(|name, _| before.contains_key(name));
                 state.before = Some((now, state.active.clone()));
                 if before.contains_key("layout") {
+                    state.chosen = active.as_ref().map(|s| s.0);
                     state.active = active;
                 }
                 self.show_windows(ctx, &before);
