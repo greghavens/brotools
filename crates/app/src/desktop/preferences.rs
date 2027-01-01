@@ -16,6 +16,8 @@ const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
 const KEYS: &str = "keyboard_shortcuts";
+const DYNAMIC: &str = "dynamic_transport";
+const JUMP: &str = "dynamic_follows_during_playback";
 const MARKER: &str = "play_start_marker_follows_selection";
 const SCRIPTS: &str = "answer_scripts";
 const DISARMS: &str = "disable_input_when_disarming_track";
@@ -73,6 +75,7 @@ pub(super) struct Draft {
     pub follows: bool,
     /// The Play Start Marker goes along with the selection.
     pub marker: bool,
+    pub jump: bool,
     /// Disable "Input" When Disarming Track.
     pub disarms: bool,
     /// Mute Record-Armed Tracks While Stopped.
@@ -100,6 +103,8 @@ pub(super) struct Preferences {
     pub follows: bool,
     /// The Play Start Marker does not go along with the selection.
     pub stays: bool,
+    pub jump: bool,
+    pub dynamic: bool,
     /// Taking a track out of record enable while stopped ends its Input Only.
     pub disarms: bool,
     /// Armed tracks are not heard while stopped, but for those in Input Only.
@@ -152,6 +157,8 @@ impl Preferences {
         let marker = &saved["operation"][MARKER];
         self.stays = !marker.as_bool().unwrap_or(!self.stays);
         let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
+        self.jump = own(JUMP, self.jump);
+        self.dynamic = own(DYNAMIC, self.dynamic);
         self.disarms = own(DISARMS, self.disarms);
         self.mutes = own(MUTES, self.mutes);
         self.scripts = own(SCRIPTS, self.scripts);
@@ -206,6 +213,12 @@ impl Studio {
     fn keep_preference(&mut self, page: &str, name: &str, value: Value) {
         if let Err(e) = self.preferences.save(page, name, value) {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
+        }
+    }
+    pub(super) fn keep_dynamic(&mut self) {
+        if self.preferences.dynamic != self.dynamic.on {
+            self.preferences.dynamic = self.dynamic.on;
+            self.keep_preference("operation", DYNAMIC, self.dynamic.on.into());
         }
     }
     pub(super) fn keep_keys(&mut self, keys: key_table::Own) {
@@ -263,6 +276,7 @@ impl Studio {
         let now = Draft {
             follows: self.preferences.follows,
             marker: !self.preferences.stays,
+            jump: self.preferences.jump,
             disarms: self.preferences.disarms,
             mutes: self.preferences.mutes,
             scripts: self.preferences.scripts,
@@ -282,6 +296,10 @@ impl Studio {
         // What was not touched here may have changed elsewhere since.
         if now.follows != was.follows {
             self.follow_playback(now.follows);
+        }
+        if now.jump != was.jump {
+            self.preferences.jump = now.jump;
+            self.keep_preference("operation", JUMP, now.jump.into());
         }
         if now.marker != was.marker {
             self.preferences.stays = !now.marker;
@@ -461,6 +479,12 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             keypad::page(ui, all, &mut draft.keypad);
             let place = at(82., 14., 20., 400.);
             check(ui, place, &mut draft.marker, dynamic::FOLLOWS);
+            check(
+                ui,
+                at(262., 14., 20., 530.),
+                &mut draft.jump,
+                "Dynamic Transport Follows Timeline Selection During Playback",
+            );
             let name = "Disable \"Input\" When Disarming Track (In \"Stop\")";
             check(ui, at(188., 14., 20., 400.), &mut draft.disarms, name);
             let name = "Mute Record-Armed Tracks While Stopped";
