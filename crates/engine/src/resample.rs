@@ -234,6 +234,34 @@ pub fn convert_file(
     reserved: &Reserved,
     (watch, span): (&Watch, [f32; 2]),
 ) -> Result<Converted> {
+    let mut converted = convert_inner(
+        from,
+        (rate, quality),
+        folder,
+        reserved,
+        (watch, span),
+        false,
+    )?;
+    converted.pop().ok_or_else(|| "no audio converted".into())
+}
+/// Import a wide FLAC as one independent mono file per channel in stream order.
+pub fn convert_tracks(
+    from: &Path,
+    rate: (u32, Quality),
+    folder: &Path,
+    reserved: &Reserved,
+    span: (&Watch, [f32; 2]),
+) -> Result<Vec<Converted>> {
+    convert_inner(from, rate, folder, reserved, span, true)
+}
+fn convert_inner(
+    from: &Path,
+    (rate, quality): (u32, Quality),
+    folder: &Path,
+    reserved: &Reserved,
+    (watch, span): (&Watch, [f32; 2]),
+    split: bool,
+) -> Result<Vec<Converted>> {
     let folder = folder.canonicalize()?;
     let seen = |path: &Path| -> Result<_> {
         let now = path.metadata()?;
@@ -247,6 +275,11 @@ pub fn convert_file(
         false => Container::Wav,
     };
     let packed = Packing::of(from)?;
+    let outputs = if split && packed == Some(Packing::Flac) && spec.channels > 2 {
+        usize::from(spec.channels)
+    } else {
+        1
+    };
     let whole = spec.sample_format == hound::SampleFormat::Int && spec.bits_per_sample <= 24;
     // What was lost in an MP3 is more than that rounds.
     let whole = whole || packed == Some(Packing::Mp3);
@@ -259,10 +292,13 @@ pub fn convert_file(
             Depth::Float => true,
         };
         if made.is_none() && fits {
-            let file = tempfile::NamedTempFile::new_in(&folder)?;
-            let frames = write_at(
+            let file = (0..outputs)
+                .map(|_| tempfile::NamedTempFile::new_in(&folder))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let files = file.iter().map(|f| f.as_file()).collect::<Vec<_>>();
+            let frames = write_outputs(
                 from,
-                file.as_file(),
+                &files,
                 (container, depth),
                 (rate, quality),
                 (watch, span),
@@ -273,37 +309,57 @@ pub fn convert_file(
     let (file, frames) = made.ok_or("the audio cannot be converted")?;
     if packed.is_none() {
         let rates = (spec.sample_rate, rate);
-        notes::carry(from, file.as_file(), rates, frames, watch)?;
+        notes::carry(from, file[0].as_file(), rates, frames, watch)?;
     }
     if seen(from)? != before {
         return Err(format!("{} changed while it was converted", from.display()).into());
     }
-    file.as_file().sync_all()?;
-    let sha256 = watch.hash(file.path())?;
-    let stem = from.file_stem().unwrap_or_default().to_string_lossy();
-    let mut ready = file;
-    for n in 1..100_000 {
-        watch.go_on()?;
-        let path = folder.join(match n {
-            1 => format!("{stem}.{}", container.ending()),
-            n => format!("{stem}-{n:02}.{}", container.ending()),
-        });
-        if path.symlink_metadata().is_ok() || reserved.contains(&path) {
-            continue;
-        }
-        match NewFile::publish(ready, path) {
-            Ok(file) => {
-                return Ok(Converted {
-                    file,
-                    sha256,
-                    frames,
-                });
+    let base = from.file_stem().unwrap_or_default().to_string_lossy();
+    let publish = |i: usize, file: tempfile::NamedTempFile| -> Result<Converted> {
+        file.as_file().sync_all()?;
+        let sha256 = watch.hash(file.path())?;
+        let stem = if outputs > 1 {
+            format!("{base}-ch{:02}", i + 1)
+        } else {
+            base.to_string()
+        };
+        let mut ready = file;
+        for n in 1..100_000 {
+            watch.go_on()?;
+            let path = folder.join(match n {
+                1 => format!("{stem}.{}", container.ending()),
+                n => format!("{stem}-{n:02}.{}", container.ending()),
+            });
+            if path.symlink_metadata().is_ok() || reserved.contains(&path) {
+                continue;
             }
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => ready = e.file,
-            Err(e) => return Err(e.error.into()),
+            match NewFile::publish(ready, path) {
+                Ok(file) => {
+                    return Ok(Converted {
+                        file,
+                        sha256,
+                        frames,
+                    });
+                }
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => ready = e.file,
+                Err(e) => return Err(e.error.into()),
+            }
+        }
+        Err("no free file name".into())
+    };
+    let mut out: Vec<Converted> = vec![];
+    for (i, temp) in file.into_iter().enumerate() {
+        match publish(i, temp) {
+            Ok(made) => out.push(made),
+            Err(e) => {
+                return Err(discard(
+                    &out.iter().map(|m| m.file.clone()).collect::<Vec<_>>(),
+                    e,
+                ));
+            }
         }
     }
-    Err("no free file name".into())
+    Ok(out)
 }
 /// Returns how many frames were written, or None if whole numbers cannot hold a peak.
 pub(super) fn write_at(
@@ -313,10 +369,30 @@ pub(super) fn write_at(
     (rate, quality): (u32, Quality),
     (watch, [begin, end]): (&Watch, [f32; 2]),
 ) -> Result<Option<u64>> {
+    write_outputs(
+        from,
+        &[to],
+        (container, depth),
+        (rate, quality),
+        (watch, [begin, end]),
+    )
+}
+fn write_outputs(
+    from: &Path,
+    to: &[&File],
+    (container, depth): (Container, Depth),
+    (rate, quality): (u32, Quality),
+    (watch, [begin, end]): (&Watch, [f32; 2]),
+) -> Result<Option<u64>> {
     let mut reader = wav::open(from)?;
     let (spec, frames) = (reader.spec(), u64::from(reader.duration()));
     let channels = usize::from(spec.channels);
-    if !(1..=2).contains(&channels) || frames == 0 {
+    if !(if to.len() == 1 {
+        (1..=2).contains(&channels)
+    } else {
+        (3..=8).contains(&channels) && to.len() == channels
+    }) || frames == 0
+    {
         return Err("expected mono or stereo audio".into());
     }
     let mut samples: Box<dyn Iterator<Item = hound::Result<f32>>> = match spec.sample_format {
@@ -337,7 +413,11 @@ pub(super) fn write_at(
         )?),
     };
     let mut read = 0;
-    let mut out = WavTake::within(container, to, spec.channels, rate, depth)?;
+    let width = if to.len() == 1 { spec.channels } else { 1 };
+    let mut out = to
+        .iter()
+        .map(|&file| WavTake::within(container, file, width, rate, depth))
+        .collect::<Result<Vec<_>>>()?;
     let (mut held, mut ready) = (Vec::with_capacity(BLOCK * channels), Vec::new());
     loop {
         held.clear();
@@ -358,18 +438,20 @@ pub(super) fn write_at(
                 }
             }
         }
-        for x in ready.drain(..) {
+        for (n, x) in ready.drain(..).enumerate() {
             if depth != Depth::Float && x.abs() > 1. {
                 return Ok(None);
             }
-            out.write_sample(x)?;
+            out[n % to.len()].write_sample(x)?;
         }
         watch.reach(begin + (end - begin) * (read as f32 / frames as f32).min(1.))?;
         if last {
             break;
         }
     }
-    out.finalize()?;
+    for file in &mut out {
+        file.finalize()?;
+    }
     Ok(Some(turn.map_or(read, |t| t.made)))
 }
 
