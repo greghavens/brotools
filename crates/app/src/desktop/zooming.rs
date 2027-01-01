@@ -55,7 +55,7 @@ struct Stretch {
     from: View,
     origin: egui::Pos2,
     frame: u64,
-    vertical: bool,
+    vertical: Option<bool>,
     tracks: Vec<usize>,
     original: Scales,
 }
@@ -249,21 +249,19 @@ impl Studio {
             )
         });
         if let Some((i, origin, frame)) = begin
-            && let Some(at) = at
             && let Some(doc) = &self.doc
         {
-            let way = at - origin;
             let tracks = doc.edit_tracks(&[i].into()).into_iter().collect();
             self.zooming.stretch = Some(Stretch {
                 from: self.sight(),
                 origin,
                 frame,
                 tracks,
-                vertical: way.y.abs() > way.x.abs(),
+                vertical: None,
                 original: self.zooming.scales.clone(),
             });
         }
-        let Some(drag) = self.zooming.stretch.take() else {
+        let Some(mut drag) = self.zooming.stretch.take() else {
             return;
         };
         if tools::escaped(ctx)
@@ -272,13 +270,20 @@ impl Studio {
             || !ctx.input(|i| i.focused)
         {
             self.zooming.scales = drag.original;
-            if !drag.vertical {
+            if drag.vertical == Some(false) {
                 self.show_view(drag.from);
             }
             return;
         }
         let way = at.unwrap() - drag.origin;
-        if drag.vertical {
+        if drag.vertical.is_none() && way.length_sq() < 9. {
+            if down {
+                self.zooming.stretch = Some(drag);
+            }
+            return;
+        }
+        let vertical = *drag.vertical.get_or_insert(way.y.abs() > way.x.abs());
+        if vertical {
             let factor = 2_f32.powf(-way.y / 30.);
             for &i in &drag.tracks {
                 let old = drag.original.get(&i).copied().unwrap_or(1.);
@@ -304,7 +309,7 @@ impl Studio {
         ctx.request_repaint();
         if down {
             self.zooming.stretch = Some(drag);
-        } else if drag.vertical {
+        } else if vertical {
             if self.zooming.scales != drag.original {
                 self.zooming.before = Some(self.sight());
                 self.zooming.previous_scales = Some(drag.original);
