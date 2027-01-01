@@ -101,17 +101,6 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
     };
     (means && modifiers.is_none()).then_some((pad, *repeat))
 }
-/// The place of the key of the keypad that types this.
-pub(super) fn place(key: Key) -> Option<Key> {
-    let digit = DIGITS.iter().position(|d| *d == key);
-    let own = match key {
-        Key::Period | Key::Comma => Pad::Point,
-        Key::Enter => Pad::Enter,
-        Key::Minus => return Some(Key::F32),
-        _ => Pad::Digit(u8::try_from(digit?).ok()?),
-    };
-    PADS.iter().find(|p| p.1 == own).map(|p| p.0)
-}
 fn pressed_id() -> egui::Id {
     egui::Id::new("keys of the keypad")
 }
