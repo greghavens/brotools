@@ -589,6 +589,55 @@ impl Track {
     }
 }
 impl Session {
+    /// Render an output as a speaker mix. Render the bed at its original width,
+    /// converting its fixed channels only once. Objects retain independent panners
+    /// and follow their trajectories on the destination speakers.
+    pub fn render_objects(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        options: &mixdown::Mixdown,
+        target: Layout,
+        reserved: &Reserved,
+        watch: &render::Watch,
+    ) -> Result<Vec<render::NewFile>> {
+        let [mixdown::MixSource::Output(output)] = options.sources[..] else {
+            return Err("choose one surround output".into());
+        };
+        if options.stems {
+            return Err("render objects as one mix".into());
+        }
+        if !self.reached().contains(&output) {
+            return Err("nothing plays into this output".into());
+        }
+        let mut doc = self.clone();
+        let out = doc.outputs.get_mut(output).ok_or("this output is gone")?;
+        let layout = out.wide.replace(target).ok_or("choose a surround output")?;
+        let name = out.name.clone();
+        if layout != target {
+            let bed = doc.behind("Speaker bed");
+            let bed_name = doc.tracks[bed].name.clone();
+            doc.tracks[bed].routing.wide = Some(layout);
+            doc.tracks[bed].routing.output = Some(name.clone());
+            for track in &mut doc.tracks[..bed] {
+                if track.is_master() || track.is_control() {
+                    continue;
+                }
+                let object =
+                    track.has_place() && track.props.surround.as_ref().is_some_and(|s| s.object);
+                if !object && track.routing.output.as_ref() == Some(&name) {
+                    track.routing.output = Some(bed_name.clone());
+                }
+                // Sends are part of the bed, even on an object track.
+                for send in &mut track.routing.sends {
+                    if send.bus == name {
+                        send.bus.clone_from(&bed_name);
+                    }
+                }
+            }
+        }
+        doc.bounce_mix(project, pool, options, reserved, watch)
+    }
     /// A strip behind the tracks, with a name that nothing else has.
     fn behind(&mut self, like: &str) -> usize {
         // Outputs that are not strips yet will be some by the same names.
