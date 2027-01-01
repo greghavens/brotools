@@ -655,6 +655,77 @@ fn places_are_exact_on_both_sides_of_a_tempo_change() {
     assert_eq!(rig.notes()[1], (62, 6 * q, q, 90, 0));
 }
 #[test]
+fn event_message_insertion_keeps_channels_and_checks_exclusive_bytes() {
+    for (kind, status, data) in [
+        (Kind::Bend, 0xe2, vec![1, 64]),
+        (Kind::Program, 0xc2, vec![1]),
+        (Kind::Control(7), 0xb2, vec![7, 1]),
+        (Kind::Mono, 0xd2, vec![1]),
+        (Kind::Poly, 0xa2, vec![60, 1]),
+        (Kind::Exclusive, 0xf0, vec![0x7d, 1, 0xf7]),
+    ] {
+        let mut rig = Rig::new(&[note(62, 0, 100)]);
+        let before = rig.doc().clone();
+        rig.studio.press_event(0, Press::Message(kind));
+        let Some(Dialog::Message(message)) = &mut rig.studio.event_list.dialog else {
+            panic!("no insert dialog")
+        };
+        message.channel = 3;
+        message.tick = 0;
+        message.value = 1;
+        if kind == Kind::Exclusive {
+            message.hex = "F0 01 F7".into();
+            rig.plain(K::Enter);
+            assert_eq!(rig.doc(), &before);
+            let Some(Dialog::Message(message)) = &mut rig.studio.event_list.dialog else {
+                panic!("no correction dialog")
+            };
+            assert!(!message.error.is_empty());
+            message.hex = "7d 01".into();
+        }
+        rig.plain(K::Enter);
+        assert!(
+            rig.studio.event_list.dialog.is_none(),
+            "{}",
+            rig.studio.status
+        );
+        let index = rig
+            .events()
+            .iter()
+            .position(|e| e.status == status && e.data == data)
+            .unwrap();
+        assert!(index < rig.studio.score.notes[0][0].on);
+        assert_eq!(rig.studio.event_list.head, Some(index));
+        rig.studio.run(Action::Undo(false)).unwrap();
+        assert_eq!(rig.doc(), &before);
+    }
+}
+#[test]
+fn event_message_and_note_share_the_captured_playhead() {
+    let mut rig = Rig::new(&[note(62, 0, 100)]);
+    let q = rig.ppq();
+    let s = &mut rig.studio;
+    s.unlink();
+    s.put_insertion(0);
+    s.cursor = s.score.frame_at_tick(q * 3 / 4).unwrap();
+    s.grid = brotools_engine::midi::Grid::Quarter;
+    for (where_to, tick) in [
+        (insert::Location::Edit, 0),
+        (insert::Location::Playback, q * 3 / 4),
+        (insert::Location::Grid, q),
+    ] {
+        s.event_list.location = where_to;
+        s.enter_note(false);
+        let entry = s.event_list.entry.take().unwrap();
+        assert_eq!(s.entry_start(&entry), Some(tick));
+        s.begin_message(Kind::Mono).unwrap();
+        let Some(Dialog::Message(message)) = s.event_list.dialog.take() else {
+            panic!()
+        };
+        assert_eq!(message.tick, tick);
+    }
+}
+#[test]
 fn go_to_moves_the_insertion_point() {
     let all: Vec<_> = (0..300).map(|n| note(60, n * 240, 100)).collect();
     let mut rig = Rig::new(&all);
