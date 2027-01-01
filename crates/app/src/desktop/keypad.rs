@@ -593,9 +593,9 @@ pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
     .enumerate()
     {
         let place = at(104., 150. + n as f32 * 100., 96.);
-        ui.put(place, |ui: &mut egui::Ui| {
+        edit_dialogs::left(ui, place, |ui: &mut egui::Ui| {
             let on = mode == Some(own.mode);
-            let press = ui.add_enabled(mode.is_some(), egui::RadioButton::new(on, name));
+            let press = ui.add_enabled(mode.is_some(), skin::Radio::new(on, name));
             if let Some(mode) = mode.filter(|_| press.clicked()) {
                 own.mode = mode;
             }

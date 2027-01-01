@@ -435,8 +435,8 @@ impl Usual {
                     head(ui, top, word);
                     for (n, (own, word)) in Lights::ALL.into_iter().enumerate() {
                         let place = at(top + 24. + 22. * n as f32, 14., 20., 300.);
-                        let button = egui::RadioButton::new(*lights == own, word);
-                        if ui.put(place, button).clicked() {
+                        let button = skin::Radio::new(*lights == own, word);
+                        if edit_dialogs::left(ui, place, button).clicked() {
                             *lights = own;
                         }
                     }

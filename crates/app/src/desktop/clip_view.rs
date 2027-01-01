@@ -176,8 +176,8 @@ impl Studio {
         menus::later(ui, &["Clip Effects Status"]);
         ui.checkbox(&mut show.all_channels, "Display on All Channels");
         ui.separator();
-        ui.radio_value(&mut show.times, false, "No Time");
-        ui.radio_value(&mut show.times, true, "Current Time");
+        skin::radio_value(ui, &mut show.times, false, "No Time");
+        skin::radio_value(ui, &mut show.times, true, "Current Time");
         menus::later(ui, &["Original Time Stamp", "User Time Stamp"]);
     }
 }

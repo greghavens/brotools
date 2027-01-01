@@ -431,7 +431,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                 ui.menu_button("Elastic Audio", |ui| {
                     let kinds = brotools_engine::Elastic::ALL.map(|(how, name)| (Some(how), name));
                     for (how, name) in [(None, "None")].into_iter().chain(kinds) {
-                        if ui.radio(own.props.elastic == how, name).clicked() {
+                        if skin::radio(ui, own.props.elastic == how, name).clicked() {
                             ask = Some(Ask::Elastic(how));
                             ui.close();
                         }

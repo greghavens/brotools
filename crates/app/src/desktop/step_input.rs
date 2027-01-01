@@ -292,9 +292,9 @@ impl StepInput {
             ui.label("Note Length:");
             upto(ui, &mut self.length, 1..=100);
             ui.end_row();
-            ui.radio_value(&mut self.fixed, false, "Use Input Velocity");
+            skin::radio_value(ui, &mut self.fixed, false, "Use Input Velocity");
             ui.end_row();
-            ui.radio_value(&mut self.fixed, true, "Set Velocity To:");
+            skin::radio_value(ui, &mut self.fixed, true, "Set Velocity To:");
             self.fixed |= velocity(ui, &mut self.velocity);
             ui.end_row();
         });

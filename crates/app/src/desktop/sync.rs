@@ -1054,18 +1054,18 @@ impl Studio {
             ui.end_row();
             ui.label("Freewheel");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut own.freewheel, Freewheel::None, "None");
+                skin::radio_value(ui, &mut own.freewheel, Freewheel::None, "None");
                 let mut frames = match own.freewheel {
                     Freewheel::Frames(n) => n,
                     _ => 8,
                 };
                 let on = matches!(own.freewheel, Freewheel::Frames(_));
-                let pressed = ui.radio(on, "Frames").clicked();
+                let pressed = skin::radio(ui, on, "Frames").clicked();
                 let value = egui::DragValue::new(&mut frames).range(4..=40);
                 if ui.add_enabled(on, value).changed() || pressed {
                     own.freewheel = Freewheel::Frames(frames);
                 }
-                ui.radio_value(&mut own.freewheel, Freewheel::Jam, "Jam Sync");
+                skin::radio_value(ui, &mut own.freewheel, Freewheel::Jam, "Jam Sync");
             });
             ui.end_row();
             ui.label("External Timecode Offset");

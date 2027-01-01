@@ -68,6 +68,7 @@ mod nudge;
 mod overwrite;
 mod palette;
 mod paths;
+mod pdf;
 mod picker;
 mod playlists;
 mod plugins;
@@ -144,6 +145,8 @@ const PALETTE: [C; 6] = [
 
 /// The look and the key rules of every window.
 fn prepare(ctx: &egui::Context) {
+    // There is one look, whatever the system has or changes to.
+    ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
     skin::dress(&mut style);
@@ -4274,6 +4277,7 @@ impl eframe::App for Studio {
         let [first, played] = self.part_played(played);
         self.editing.steps.hear(played);
         self.editors.sweep();
+        self.poll_print(ctx);
         self.poll_scrub(ctx);
         let free = !self.dialog_open();
         self.poll_sync(ctx, free);
@@ -4683,7 +4687,7 @@ impl Studio {
         } else if self.fetching() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Import still running · cancel it or wait".into();
-        } else if self.is_exporting() {
+        } else if self.is_exporting() || self.editors.printing.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "Export still writing · close when it completes".into();
         } else if !self.drop_session_data() {

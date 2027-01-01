@@ -388,8 +388,8 @@ impl Studio {
                         ui.colored_label(C::LIGHT_RED, movie::MISSING);
                     }
                     ui.label("Location");
-                    ui.radio_value(&mut place, Place::Start, "Session Start");
-                    ui.radio_value(&mut place, Place::Insertion, "Insertion");
+                    skin::radio_value(ui, &mut place, Place::Start, "Session Start");
+                    skin::radio_value(ui, &mut place, Place::Insertion, "Insertion");
                     let from = egui::Checkbox::new(&mut sounds, "Import Audio from File");
                     ui.add_enabled(movie.sound_late().is_some(), from);
                     ui.horizontal(|ui| {
@@ -588,8 +588,8 @@ impl Studio {
                     .text(at, Align2::LEFT_TOP, words, font, C::LIGHT_RED);
             }
             back.context_menu(|ui| {
-                ui.radio_value(&mut videos.stretch, false, "Pillarbox/Letterbox");
-                ui.radio_value(&mut videos.stretch, true, "Stretch");
+                skin::radio_value(ui, &mut videos.stretch, false, "Pillarbox/Letterbox");
+                skin::radio_value(ui, &mut videos.stretch, true, "Stretch");
                 ui.separator();
                 let to = egui::Button::new("Move Selected Clip to This Frame");
                 if ui.add_enabled(videos.shown.is_some(), to).clicked() {
@@ -744,7 +744,7 @@ impl Studio {
                 ("Online", !video.offline, Cut::Offline),
                 ("Frames View", video.pictures, Cut::Pictures),
             ] {
-                if ui.radio(on, name).clicked() {
+                if skin::radio(ui, on, name).clicked() {
                     cut = Some(what);
                     ui.close();
                 }

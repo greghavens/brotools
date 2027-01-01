@@ -104,11 +104,68 @@ impl Look {
 pub struct ScoreSetup {
     pub title: String,
     pub composer: String,
-    /// The pages are A4, and otherwise Letter.
+    /// The pages are A4, and otherwise Letter, unless they are `long`.
     pub a4: bool,
     pub landscape: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long: Option<Long>,
+    #[serde(skip_serializing_if = "Spacing::is_plain")]
+    pub spacing: Spacing,
+}
+/// Pages that are longer than the usual ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Long {
+    Legal,
+    Tabloid,
+}
+/// How large the staves are and how far all is apart, in hundredths of a point.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Spacing {
+    /// From the lowest line of a staff to the highest.
+    pub staff: u32,
+    pub staves: u32,
+    pub systems: u32,
+    /// From the title and the composer to the first staff.
+    pub title: u32,
+    /// Top, bottom, left and right.
+    pub margins: [u32; 4],
+    /// They are entered in millimeters, and otherwise in inches.
+    pub millimeters: bool,
+}
+impl Default for Spacing {
+    fn default() -> Self {
+        Self {
+            staff: 2_400,
+            staves: 4_200,
+            systems: 6_600,
+            title: 4_600,
+            margins: [4_000; 4],
+            millimeters: false,
+        }
+    }
+}
+impl Spacing {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
 }
 impl ScoreSetup {
+    /// The name of the pages, and how wide and high they are in points.
+    pub fn page(&self) -> (&'static str, [f32; 2]) {
+        let (name, [wide, high]) = match (self.long, self.a4) {
+            (Some(Long::Legal), _) => ("Legal", [612., 1008.]),
+            (Some(Long::Tabloid), _) => ("Tabloid", [792., 1224.]),
+            (None, true) => ("A4", [595., 842.]),
+            (None, false) => ("Letter", [612., 792.]),
+        };
+        let size = if self.landscape {
+            [high, wide]
+        } else {
+            [wide, high]
+        };
+        (name, size)
+    }
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
     }
