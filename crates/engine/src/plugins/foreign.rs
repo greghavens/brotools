@@ -116,6 +116,9 @@ pub struct Settings {
     pub values: Values,
     #[serde(deserialize_with = "Option::deserialize")]
     pub state: Option<State>,
+    /// Nothing may replace or delete the file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 impl Foreign {
     pub fn settings(&self) -> Settings {
@@ -126,6 +129,7 @@ impl Foreign {
             plugin: self.name.clone(),
             values: self.values.clone(),
             state: self.state.clone(),
+            locked: false,
         }
     }
     /// The same text for no other kind of plug-in, fit for the name of a folder.
