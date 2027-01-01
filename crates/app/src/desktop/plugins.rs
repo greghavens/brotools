@@ -760,7 +760,7 @@ impl Studio {
             copied: self.rack.hosted.is_some(),
             knobs: hosting.as_ref().map(|h| h.knobs()),
             key: hosting.and_then(|h| h.key().map(Into::into)),
-            brought: brought.as_ref().and_then(|b| b.get()),
+            brought: brought.as_ref(),
         };
         let mut next = insert.clone();
         let (mut wish, mut held, mut alt) = (None, false, false);
@@ -1121,7 +1121,7 @@ struct Look<'a> {
     /// What its key input is called there, if it has one.
     key: Option<String>,
     /// What it brings along to choose from, once that is known.
-    brought: Option<&'a host_presets::Named>,
+    brought: Option<&'a Arc<host_presets::Told>>,
 }
 /// Plug-ins by what they do, as the families come in the catalog.
 pub(super) fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {

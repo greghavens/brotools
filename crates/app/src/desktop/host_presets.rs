@@ -63,7 +63,7 @@ pub(super) enum Ask {
     /// A file, or the settings that the plug-in begins with.
     Take(Option<PathBuf>),
     /// One that the plug-in brings, and its place among them.
-    Bring(usize, Box<Preset>),
+    Bring(usize, Arc<Told>),
     Step(isize),
     /// Yes to going on with the last known sound.
     GoOn,
@@ -92,38 +92,45 @@ pub(super) struct Wanted {
 }
 /// What one brings along, or why nobody knows that.
 pub(super) type Named = std::result::Result<Vec<Preset>, String>;
-/// What the plug-ins bring along, by their kinds and the files that they are in. Each is
-/// asked once after a scan, beside the window.
-#[derive(Clone, Default)]
-pub(super) struct Brought {
+/// What one brings along, with the list and the file that it was asked by.
+#[derive(Debug)]
+pub(super) struct Told {
+    key: String,
     list: Arc<List>,
-    all: Vec<(String, Option<Placed>, Arc<OnceLock<Named>>)>,
+    place: Option<Placed>,
+    named: OnceLock<Named>,
 }
+impl Told {
+    pub fn named(&self) -> Option<&Named> {
+        self.named.get()
+    }
+    /// Whether this plug-in is still found in the same way.
+    fn is_of(&self, list: &Arc<List>, own: &Foreign) -> bool {
+        Arc::ptr_eq(&self.list, list) && self.key == own.key() && self.place == list.place(own)
+    }
+}
+/// What the plug-ins bring along. Each is asked once after a scan, beside the window.
+#[derive(Clone, Default)]
+pub(super) struct Brought(Vec<Arc<Told>>);
 impl Brought {
     /// None while it is asked for that.
-    pub fn of(&mut self, plugs: &Plugs, own: &Foreign) -> Option<Arc<OnceLock<Named>>> {
+    pub fn of(&mut self, plugs: &Plugs, own: &Foreign) -> Option<Arc<Told>> {
         let list = plugs.list();
-        if !Arc::ptr_eq(&list, &self.list) {
-            (self.list, self.all) = (list, vec![]);
+        self.0.retain(|t| Arc::ptr_eq(&t.list, &list));
+        if let Some(there) = self.0.iter().find(|t| t.is_of(&list, own)) {
+            return Some(there.clone()).filter(|t| t.named().is_some());
         }
-        if self.there(own).is_none() {
-            let made = Arc::<OnceLock<_>>::default();
-            self.all
-                .push((own.key(), self.list.place(own), made.clone()));
-            let (plugs, list, own) = (plugs.clone(), self.list.clone(), own.clone());
-            let ask = thread::Builder::new().name("plug-in presets".into());
-            let _ = ask.spawn(move || _ = made.set(plugs.presets(&list, &own)));
-        }
-        self.there(own).filter(|t| t.get().is_some()).cloned()
-    }
-    fn there(&self, own: &Foreign) -> Option<&Arc<OnceLock<Named>>> {
-        let (key, place) = (own.key(), self.list.place(own));
-        let mut all = self.all.iter();
-        all.find(|a| (&a.0, &a.1) == (&key, &place)).map(|a| &a.2)
-    }
-    fn known(&self, own: &Foreign) -> &[Preset] {
-        let all = self.there(own).and_then(|o| o.get());
-        all.and_then(|a| a.as_ref().ok()).map_or(&[], |a| a)
+        let made = Arc::new(Told {
+            key: own.key(),
+            place: list.place(own),
+            list,
+            named: OnceLock::new(),
+        });
+        self.0.push(made.clone());
+        let (plugs, own) = (plugs.clone(), own.clone());
+        let ask = thread::Builder::new().name("plug-in presets".into());
+        let _ = ask.spawn(move || _ = made.named.set(plugs.presets(&made.list, &own)));
+        None
     }
 }
 /// The ending of the files that other programs have for this format, if there is one.
@@ -270,7 +277,7 @@ pub(super) fn header(
     root: &Path,
     own: &Foreign,
     now: &Hosted,
-    (copied, brought): (bool, Option<&Named>),
+    (copied, brought): (bool, Option<&Arc<Told>>),
 ) -> Option<Ask> {
     let at = |top: f32, left: f32, high: f32, wide: f32| {
         Rect::from_min_size(all.min + vec2(left, top), vec2(wide, high))
@@ -332,7 +339,7 @@ pub(super) fn header(
                 ask = Some(Ask::Take(Some(path)));
             }
         }
-        match brought {
+        match brought.and_then(|b| b.named()) {
             Some(Ok(all)) if all.is_empty() => {}
             None => {
                 ui.separator();
@@ -351,7 +358,7 @@ pub(super) fn header(
                         ui.selectable_label(on, &preset.name)
                     });
                     if row.inner.clicked() {
-                        ask = Some(Ask::Bring(n, preset.clone().into()));
+                        ask = brought.map(|b| Ask::Bring(n, b.clone()));
                     }
                 }
             }
@@ -714,13 +721,21 @@ impl Studio {
                 return Ok(());
             }
             Ask::Take(path) => (path, None),
-            Ask::Bring(n, preset) => (None, Some((n, *preset))),
+            Ask::Bring(n, told) => (None, Some((n, told))),
             Ask::Step(by) => {
                 // The settings that it begins with come first, and those that it brings last.
                 let files = list(&root, &now).into_iter().map(|p| (Some(p), None));
                 let all = std::iter::once((None, None)).chain(files);
-                let brought = self.rack.brought.known(&now).iter().cloned().enumerate();
-                let all = all.chain(brought.map(|own| (None, Some(own))));
+                let plugs = self.hosts.plugs();
+                let told = plugs.and_then(|p| self.rack.brought.of(p, &now));
+                let brought = told.iter().flat_map(|told| {
+                    let count = told
+                        .named()
+                        .and_then(|n| n.as_ref().ok())
+                        .map_or(0, Vec::len);
+                    (0..count).map(move |n| (None, Some((n, told.clone()))))
+                });
+                let all = all.chain(brought);
                 let all = all.collect::<Vec<_>>();
                 let here = (&rack.hosted.path, rack.hosted.own);
                 let old = all
@@ -738,7 +753,15 @@ impl Studio {
                 let (new, locked) = read(path, &now)?;
                 (name_of(path), new, locked)
             }
-            (_, Some((_, preset))) => {
+            (_, Some((n, told))) => {
+                let list = self.hosts.plugs().map(|p| p.list());
+                if !list.is_some_and(|l| told.is_of(&l, &now)) {
+                    let name = &now.name;
+                    let why = format!("{name} was looked for again meanwhile. Choose once more");
+                    return Err(why.into());
+                }
+                let all = told.named().and_then(|a| a.as_ref().ok());
+                let preset = all.and_then(|a| a.get(*n)).ok_or("no such preset")?;
                 let new = (preset.values.clone(), preset.state.clone());
                 (preset.name.clone(), new, false)
             }
