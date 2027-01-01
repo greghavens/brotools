@@ -25,6 +25,8 @@ enum Turns {
     Pan,
     /// The level of the send in this slot of every strip.
     Send(u8),
+    /// Pan plus the sends of one channel, in groups of seven.
+    ChannelSends(bool),
     /// The controls of an insert of the selected track.
     Plugin,
 }
@@ -33,6 +35,8 @@ enum Turns {
 pub(super) struct Reach {
     turns: Turns,
     flip: bool,
+    masters: bool,
+    channel_insert: bool,
     slot: usize,
     page: usize,
     /// The second line has the names of the sends.
@@ -447,6 +451,26 @@ impl Studio {
         };
         let edits = reach.turns == Turns::Plugin;
         match button {
+            Button::MasterFaders => {
+                reach.masters ^= true;
+                reach.turns = Turns::Pan;
+                reach.flip = false;
+            }
+            Button::PluginWindow => {
+                if let Some((i, slot)) = self.reached(desk) {
+                    self.toggle_rack_at(i, slot);
+                }
+                return true;
+            }
+            Button::ChannelPanSend => {
+                reach.turns = Turns::ChannelSends(false);
+            }
+            Button::Left | Button::Right if matches!(reach.turns, Turns::ChannelSends(_)) => {
+                let more = track
+                    .zip(self.doc.as_ref())
+                    .is_some_and(|(i, doc)| doc.tracks[i].routing.sends.len() >= PAGE);
+                reach.turns = Turns::ChannelSends(button == Button::Right && more);
+            }
             Button::AssignPan => reach.turns = Turns::Pan,
             // Once more goes on to the next one.
             Button::AssignSend => {
@@ -462,7 +486,10 @@ impl Studio {
                 let again = reach.turns == Turns::Send(n);
                 reach.turns = Turns::Send(if again { n + 5 } else { n });
             }
-            Button::AssignPlugin => {
+            Button::AssignPlugin | Button::ChannelInsert => {
+                let channel = button == Button::ChannelInsert;
+                let edits = edits && reach.channel_insert == channel;
+                reach.channel_insert = channel;
                 let next = (reach.slot + 1) % count.max(1);
                 (reach.slot, reach.page) = (if edits { next } else { 0 }, 0);
                 reach.turns = Turns::Plugin;
@@ -483,6 +510,7 @@ impl Studio {
                     self.status = format!("Error · {} has no {what} plug-in", track.name);
                     return true;
                 };
+                reach.channel_insert = false;
                 (reach.turns, reach.slot, reach.page) = (Turns::Plugin, slot, 0);
             }
             Button::Flip => reach.flip ^= true,
@@ -578,6 +606,22 @@ impl Studio {
         let Some(doc) = &self.doc else { return };
         state.flip = reach.flip;
         let mut lit = vec![];
+        if reach.masters {
+            lit.push(Button::MasterFaders);
+            state.tracks.retain(|t| {
+                self.surfaces
+                    .track(t.id)
+                    .is_some_and(|i| doc.tracks[i].is_master())
+            });
+        }
+        if !self.floats.hidden
+            && self
+                .reached(desk)
+                .and_then(|(i, slot)| self.rack_at(i, slot))
+                .is_some()
+        {
+            lit.push(Button::PluginWindow);
+        }
         if let Some(own) = self.picked_strip().map(|i| &doc.tracks[i].props.automation) {
             lit.extend(match own.mode {
                 AutomationMode::Off => vec![Button::AutoOff],
@@ -607,7 +651,14 @@ impl Studio {
                 ];
                 lit.extend([Button::AssignSend, all[usize::from(n) % 5]]);
             }
+            Turns::ChannelSends(later) => {
+                lit.push(Button::ChannelPanSend);
+                state.knobs = Some(self.channel_sends(doc, later));
+            }
             Turns::Plugin => {
+                if reach.channel_insert {
+                    lit.push(Button::ChannelInsert);
+                }
                 let slot = insert.map_or(0, |i| i.0);
                 let letter = tracks::letter(slot).to_string().to_uppercase();
                 state.assignment = format!("P{letter}");
@@ -643,6 +694,51 @@ impl Studio {
         }
         state.lights.extend(lit);
     }
+    fn channel_sends(&self, doc: &Session, later: bool) -> Vec<Knob> {
+        let Some(i) = self.picked_strip() else {
+            return vec![];
+        };
+        let Some(&id) = self.surfaces.ids.get(i) else {
+            return vec![];
+        };
+        let track = self.riding.shown(doc, i, self.cursor);
+        let pair = self.riding.place(doc, i, self.cursor);
+        let pan = pair.map_or(track.balance, |p| {
+            p.right.map_or(p.left, |r| (p.left + r) / 2.)
+        });
+        let mut knobs = vec![if track.is_master() {
+            Knob::default()
+        } else {
+            Knob {
+                name: track.name.clone(),
+                value: tracks::pan_text(pan),
+                pot: Pot::Pan(pan),
+                fader: (pan + 1.) / 2.,
+                on: On::Bond(Bond([id, PAN, 0, 0])),
+            }
+        }];
+        let sends = &track.routing.sends;
+        let start = if later && sends.len() >= PAGE {
+            PAGE - 1
+        } else {
+            0
+        };
+        for (n, send) in sends.iter().enumerate().skip(start).take(PAGE - 1) {
+            let Some(mark) = send.mark.id() else {
+                knobs.push(Knob::default());
+                continue;
+            };
+            let level = mix::throw(send.gain);
+            knobs.push(Knob {
+                name: format!("{} {}", tracks::letter(n).to_uppercase(), send.bus),
+                value: mix::written(send.gain),
+                fader: level,
+                pot: Pot::Level(level),
+                on: On::Bond(Bond([id, SEND, mark, 0])),
+            });
+        }
+        knobs
+    }
     fn show_strip(&self, doc: &Session, reach: Reach, shown: &mut brotools_surface::Track) {
         let bond = |kind, which| On::Bond(Bond([shown.id, kind, which, 0]));
         let level = shown.fader;
@@ -674,7 +770,9 @@ impl Studio {
                 }
             }
             // Those lie over the strips.
-            Turns::Plugin => (0., shown.pot, On::Nothing, shown.value.clone()),
+            Turns::ChannelSends(_) | Turns::Plugin => {
+                (0., shown.pot, On::Nothing, shown.value.clone())
+            }
         };
         shown.value = value;
         if reach.flip {

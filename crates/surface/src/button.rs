@@ -55,6 +55,10 @@ pub enum Button {
     ShowAlternate,
     MemoryLocations,
     // What the V-Pots control
+    ChannelInsert,
+    ChannelPanSend,
+    MasterFaders,
+    PluginWindow,
     AssignTrack,
     AssignSend,
     AssignPan,
