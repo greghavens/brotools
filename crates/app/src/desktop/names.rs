@@ -89,7 +89,15 @@ fn optional(ui: &mut egui::Ui, name: &str, text: &mut Option<String>) {
     let edit = TextEdit::singleline(text.as_mut().unwrap_or(&mut none));
     ui.add_enabled_ui(on, |ui| ui.add_sized(WIDE, edit));
 }
-pub(super) fn batch(ui: &mut egui::Ui, how: &mut BatchRename, ok: &mut bool, done: &mut bool) {
+/// The same dialog for tracks and for clips. Those have an `order` to be numbered in: that of
+/// the timeline, or of the list.
+pub(super) fn batch(
+    ui: &mut egui::Ui,
+    how: &mut BatchRename,
+    order: Option<&mut bool>,
+    ok: &mut bool,
+    done: &mut bool,
+) {
     ui.input_mut(|i| {
         for (key, on) in [
             (Key::R, &mut how.replace.on),
@@ -101,7 +109,9 @@ pub(super) fn batch(ui: &mut egui::Ui, how: &mut BatchRename, ok: &mut bool, don
         }
     });
     ui.set_width(420.);
-    ui.heading("Batch Track Rename");
+    if order.is_none() {
+        ui.heading("Batch Track Rename");
+    }
     let r = &mut how.replace;
     ui.checkbox(&mut r.on, "Replace");
     ui.add_enabled_ui(r.on, |ui| {
@@ -200,6 +210,17 @@ pub(super) fn batch(ui: &mut egui::Ui, how: &mut BatchRename, ok: &mut bool, don
             ui.checkbox(&mut n.letters, "Use A..Z");
         });
     });
+    if let Some(timeline) = order {
+        ui.separator();
+        ui.label("Process Order");
+        skin::radio_value(
+            ui,
+            timeline,
+            true,
+            "Timeline Order (Left to Right, Top to Bottom)",
+        );
+        skin::radio_value(ui, timeline, false, "Clip List Sort Order");
+    }
     dialogs::buttons(ui, "OK", ok, done);
 }
 

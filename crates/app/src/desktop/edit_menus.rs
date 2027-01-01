@@ -487,6 +487,14 @@ impl Studio {
             (start, Key::Equals, ask(|s| s.turn_midi_editor(false))),
             (alt | start, Key::Equals, ask(|s| s.turn_midi_editor(true))),
             (start, Key::Enter, ask(Self::go_to_song_start)),
+            (start | shift, Key::Enter, ask(Self::extend_to_song_start)),
+            (
+                start | shift,
+                Key::R,
+                ask(|s| s.clip_list_do(clip_list::Do::Batch)),
+            ),
+            (far, Key::ArrowUp, ask(Self::fit_tracks)),
+            (far, Key::ArrowDown, ask(Self::fit_tracks)),
         ]);
         keys.extend(gain_keys().map(|(key, what)| (start | shift, key, what)));
         // Held down, only the steps and nudges from here on go on.

@@ -312,7 +312,7 @@ impl Studio {
         if pressed(all | Modifiers::ALT | Modifiers::SHIFT, Key::I) {
             self.ask_video();
         } else if pressed(all, Key::Num9) {
-            self.videos.open ^= true;
+            self.videos.open = self.turned(self.videos.open);
         } else if self.has_video() && pressed(all | Modifiers::SHIFT, Key::J) {
             self.cut_video(Cut::Offline);
         } else {
@@ -464,6 +464,7 @@ impl Studio {
         match self.add_video(movie, at, sound) {
             Ok(()) => {
                 self.videos.open = true;
+                self.reveals();
                 let words = self.uneven_words().map(|w| format!(" · {w}"));
                 self.status = format!("Video imported{}", words.unwrap_or_default());
             }
@@ -906,7 +907,10 @@ impl Studio {
                 .button("Move Selected Audio Clip to This Frame")
                 .clicked();
         });
-        self.videos.open |= shows;
+        if shows {
+            self.videos.open = true;
+            self.reveals();
+        }
         if imports {
             self.ask_video();
         }

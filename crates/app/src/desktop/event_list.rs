@@ -405,9 +405,11 @@ fn left_of(row: Rect, start: f32, sub: bool) -> f32 {
 impl Studio {
     /// Alt and =, or the Window menu.
     pub(super) fn turn_event_list(&mut self) {
-        match self.event_list.open {
-            true => self.event_list.close(),
-            false => self.open_event_list(None),
+        let was = self.event_list.open;
+        if !was {
+            self.open_event_list(None);
+        } else if !self.turned(was) {
+            self.event_list.close();
         }
     }
     /// Show this track, or the chosen one.
@@ -417,6 +419,7 @@ impl Studio {
             self.status = "Error · Choose a MIDI or instrument track first.".into();
             return;
         };
+        self.reveals();
         let id = self.track_mark(track);
         self.turn_events(id);
         (self.event_list.open, self.event_list.fresh) = (true, true);

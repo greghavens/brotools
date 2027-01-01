@@ -2,12 +2,120 @@
 //! controls their layouts share.
 use super::*;
 use skin::*;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct Shell<'a> {
     pub id: egui::Id,
     pub title: &'a str,
     pub size: egui::Vec2,
     pub least: egui::Vec2,
+}
+
+/// The floating windows, by what was asked for in the last picture and in this one.
+#[derive(Clone, Default)]
+struct Floating {
+    /// They are hidden: these, until one is opened that is none of them.
+    hides: bool,
+    known: HashSet<egui::Id>,
+    asked: HashSet<egui::Id>,
+    /// Where each is, with the size that it asked for.
+    places: HashMap<egui::Id, (egui::Vec2, egui::Pos2, egui::Vec2)>,
+    /// The same as they were hidden, to open there again.
+    kept: HashMap<egui::Id, (egui::Vec2, egui::Pos2, egui::Vec2)>,
+}
+fn floating<T>(ctx: &egui::Context, with: impl FnOnce(&mut Floating) -> T) -> T {
+    let id = egui::Id::new("floating windows");
+    ctx.data_mut(|d| with(d.get_temp_mut_or_default(id)))
+}
+/// Before the windows of a picture. They show again if a command asked for one of them.
+/// Returns whether they are hidden.
+pub(super) fn begin(ctx: &egui::Context, asked_for: bool) -> bool {
+    floating(ctx, |f| {
+        f.hides &= !asked_for;
+        let asked = std::mem::take(&mut f.asked);
+        match f.hides {
+            // One that was closed meanwhile shows when it is opened again.
+            true => f.known.retain(|id| asked.contains(id)),
+            false => f.known = asked,
+        }
+        f.hides &= !f.known.is_empty();
+        f.hides
+    })
+}
+pub(super) fn hides(ctx: &egui::Context) -> bool {
+    floating(ctx, |f| f.hides)
+}
+pub(super) fn any_floats(ctx: &egui::Context) -> bool {
+    floating(ctx, |f| !f.known.is_empty())
+}
+/// Hides all floating windows, or shows them again.
+pub(super) fn turn_floats(ctx: &egui::Context) {
+    floating(ctx, |f| {
+        f.hides = !f.hides && !f.known.is_empty();
+        if f.hides {
+            f.kept = f.places.clone();
+        }
+    });
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+/// The keys for that, in every window.
+pub(super) fn float_keys(ctx: &egui::Context) -> bool {
+    use egui::{Key, Modifiers};
+    let held = Modifiers::COMMAND | Modifiers::ALT | start::START;
+    let mut first = false;
+    let mut any = false;
+    ctx.input_mut(|i| {
+        i.events.retain(|event| match event {
+            egui::Event::Key {
+                key: Key::W,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if start::exact(*modifiers, held) => {
+                any = true;
+                first |= !repeat;
+                false
+            }
+            _ => true,
+        });
+    });
+    if first {
+        turn_floats(ctx);
+    }
+    any
+}
+/// A floating window on its place, or none while they are hidden.
+pub(super) fn placed(
+    ctx: &egui::Context,
+    id: egui::Id,
+    size: egui::Vec2,
+    builder: egui::ViewportBuilder,
+) -> Option<egui::ViewportBuilder> {
+    floating(ctx, |f| {
+        f.asked.insert(id);
+        if f.hides && f.known.contains(&id) {
+            return None;
+        }
+        f.hides = false;
+        let Some((asked, at, inner)) = f.kept.get(&id) else {
+            return Some(builder);
+        };
+        let builder = builder.with_position(*at);
+        Some(match *asked == size {
+            true => builder.with_inner_size(*inner),
+            false => builder,
+        })
+    })
+}
+/// From within it, where it is now.
+pub(super) fn note_place(ctx: &egui::Context, id: egui::Id, size: egui::Vec2) {
+    let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+    if let (Some(outer), Some(inner)) = (outer, inner) {
+        floating(ctx, |f| {
+            f.places.insert(id, (size, outer.min, inner.size()))
+        });
+    }
 }
 
 /// Show a window of its own, or one inside the main window where the system
@@ -23,6 +131,9 @@ pub(super) fn show(
         .with_inner_size(shell.size)
         .with_min_inner_size(shell.least)
         .with_always_on_top();
+    let Some(builder) = placed(ctx, shell.id, shell.size, builder) else {
+        return (true, None);
+    };
     let id = egui::ViewportId(shell.id);
     ctx.show_viewport_immediate(id, builder, |ctx, class| {
         if class == egui::ViewportClass::Embedded {
@@ -36,6 +147,8 @@ pub(super) fn show(
             return (open, None);
         }
         start::tell_window(ctx);
+        note_place(ctx, shell.id, shell.size);
+        float_keys(ctx);
         // Help wraps in a narrow window, and is not cut off at its edge.
         let style = ctx.style();
         let room = ctx.content_rect().width() - 24.;

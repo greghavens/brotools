@@ -65,6 +65,9 @@ pub(super) struct Floats {
     pub counter: bool,
     pub undo: bool,
     pub automation: bool,
+    /// All floating windows are hidden, and a command asked for one of them.
+    pub hidden: bool,
+    pub asked: bool,
     /// Show when each operation was made.
     times: bool,
     steps: Vec<brotools_engine::Step>,
@@ -92,6 +95,17 @@ fn float(
 impl Studio {
     /// `free` is false while a dialog or a recording holds the session. Returns
     /// whether a key that stops a recording was pressed in one of them then.
+    /// Shows all floating windows again if they are hidden, for a command that is about one.
+    /// Returns whether they were.
+    pub(super) fn reveals(&mut self) -> bool {
+        self.floats.asked |= self.floats.hidden;
+        self.floats.hidden
+    }
+    /// Whether a window is open after the command that opens and closes it. One that is
+    /// hidden only shows.
+    pub(super) fn turned(&mut self, open: bool) -> bool {
+        !open || self.reveals()
+    }
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         self.fit_grid();
         let mut act = None;

@@ -933,7 +933,10 @@ impl Studio {
             Button::MemoryLocations => return self.open_locations(),
             Button::ShowMix => return self.view = mix::View::Mix,
             Button::ShowEdit => return self.view = mix::View::Edit,
-            Button::ShowTransport => return self.floats.transport ^= true,
+            Button::ShowTransport => {
+                self.floats.transport = self.turned(self.floats.transport);
+                return;
+            }
             Button::CounterMode => {
                 let all = rulers::Units::ALL;
                 let at = all.iter().position(|u| u.0 == self.units).unwrap_or(0);

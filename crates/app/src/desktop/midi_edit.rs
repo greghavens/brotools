@@ -39,6 +39,8 @@ pub(super) enum Do {
     /// Rows up or down, and whether the notes themselves stay.
     Transpose(i8, bool),
     Octave(i8, bool),
+    /// Steps of the scale of the key signature.
+    InKey(i8, bool),
     Louder(i32),
     /// Move the end, or else the start, one grid step or the next larger one.
     Trim {
@@ -130,8 +132,12 @@ fn struck(key: egui::Key, m: egui::Modifiers, any: bool) -> Option<Do> {
     }
     match key {
         Key::Delete | Key::Backspace if !m.command && !start => Some(Do::Clear),
-        Key::ArrowUp | Key::ArrowDown if !start => {
+        Key::ArrowUp | Key::ArrowDown if start && (m.command || m.shift) => None,
+        Key::ArrowUp | Key::ArrowDown => {
             let up = if key == Key::ArrowUp { 1 } else { -1 };
+            if start {
+                return Some(Do::InKey(up, m.alt));
+            }
             Some(match (m.command, m.shift) {
                 (true, large) => Do::Louder(i32::from(up) * if large { 15 } else { 5 }),
                 (_, true) => Do::Octave(up, m.alt),
@@ -412,9 +418,14 @@ impl Studio {
                     return Err("choose two or more notes of one pitch".into());
                 }
             }
-            Do::Transpose(by, copy) | Do::Octave(by, copy) => {
+            Do::Transpose(by, copy) | Do::Octave(by, copy) | Do::InKey(by, copy) => {
                 let octave = matches!(act, Do::Octave(..));
-                let goes = |key: u8| -> Option<u8> {
+                let in_key = matches!(act, Do::InKey(..)).then(|| doc.steps_in_key());
+                let goes = |key: u8, tick: u64| -> Option<u8> {
+                    if let Some(steps) = &in_key {
+                        let to = steps(key.into(), tick, by.into());
+                        return u8::try_from(to).ok().filter(|k| *k < 128);
+                    }
                     if octave {
                         let to = i16::from(key) + i16::from(by) * 12;
                         return u8::try_from(to).ok().filter(|k| *k < 128);
@@ -426,13 +437,17 @@ impl Studio {
                         .copied()
                 };
                 for ((t, on), note) in notes {
-                    let key = goes(note.key).ok_or("the notes are at the last key already")?;
+                    let key =
+                        goes(note.key, note.tick).ok_or("the notes are at the last key already")?;
                     let new = Some(NoteEdit { key, ..note });
                     let write = match copy {
                         true => copied(new, kin(doc, score, (t, on))),
                         false => plain((Some(on), new)),
                     };
                     edits.push((t, write));
+                }
+                if in_key.is_some() && clash(doc, score, &edits) {
+                    return Err("two notes would be at one pitch at once".into());
                 }
             }
             Do::Louder(by) => edits.extend(
@@ -455,7 +470,7 @@ impl Studio {
         if edits.is_empty() {
             return Ok(());
         }
-        let sound = matches!(act, Do::Transpose(..) | Do::Octave(..))
+        let sound = matches!(act, Do::Transpose(..) | Do::Octave(..) | Do::InKey(..))
             .then(|| edits.first().and_then(|e| Some((e.0, e.1.0.1?))))
             .flatten();
         let written = self.edit_midi(|doc| write_all(doc, edits))?;
@@ -769,6 +784,40 @@ fn copied(new: Option<NoteEdit>, (ends, was): Kin) -> NoteWrite {
 }
 fn plain(change: NoteChange) -> NoteWrite {
     (change, None, Past::Own)
+}
+/// Whether a note that is written sounds at once with another of its pitch and channel, be
+/// that written as well or there already.
+fn clash(doc: &Session, score: &Score, edits: &[(usize, NoteWrite)]) -> bool {
+    let gone = edits.iter().filter_map(|(t, w)| Some((*t, w.0.0?)));
+    let gone = gone.collect::<BTreeSet<Id>>();
+    let tracks = edits.iter().map(|e| e.0).collect::<BTreeSet<_>>();
+    let rest = tracks.into_iter().flat_map(|t| {
+        let all = score.notes.get(t).into_iter().flatten();
+        all.map(move |n| (t, n.on))
+    });
+    let rest = rest.filter(|id| !gone.contains(id));
+    let rest = rest.filter_map(|id| Some((id.0, roll::read(doc, score, id)?, false)));
+    let new = edits.iter().filter_map(|(t, w)| Some((*t, w.0.1?, true)));
+    let all = new.chain(rest).map(|(t, n, new)| {
+        let end = n.tick + n.length.max(1);
+        ((t, n.channel, n.key), n.tick, end, new)
+    });
+    let mut all = all.collect::<Vec<_>>();
+    all.sort_unstable();
+    // The last end so far of any note, and of a written one.
+    let mut last = [0; 2];
+    let mut pitch = None;
+    all.into_iter().any(|(own, start, end, new)| {
+        if pitch.replace(own) != Some(own) {
+            last = [0; 2];
+        }
+        let hit = start < last[usize::from(!new)];
+        last[0] = last[0].max(end);
+        if new {
+            last[1] = last[1].max(end);
+        }
+        hit
+    })
 }
 fn write_all(
     doc: &mut Session,

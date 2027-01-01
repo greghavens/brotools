@@ -22,6 +22,18 @@ pub(super) enum Choice {
     Own(&'static Spec),
     Other(Box<Insert>),
 }
+impl Choice {
+    fn is(&self, insert: &Insert) -> bool {
+        match (self, &insert.foreign) {
+            (Self::Own(s), None) => insert.plugin == s.id,
+            (Self::Other(own), Some(is)) => {
+                let own = own.foreign.as_ref();
+                own.is_some_and(|f| (&f.format, &f.id) == (&is.format, &is.id))
+            }
+            _ => false,
+        }
+    }
+}
 impl From<&'static Spec> for Choice {
     fn from(s: &'static Spec) -> Self {
         Self::Own(s)
@@ -392,6 +404,11 @@ impl Studio {
     /// From the menu: into the targeted window, or into a new one.
     pub(super) fn open_audiosuite(&mut self, plugin: impl Into<Choice>) {
         let plugin = plugin.into();
+        let hidden = self.reveals();
+        let same = |s: &Suite| s.target && plugin.is(&s.job.insert);
+        if hidden && self.suites.open.iter().any(same) {
+            return;
+        }
         if let Some(own) = self.suites.open.iter_mut().find(|s| s.target) {
             own.load(plugin);
             return;
@@ -808,6 +825,9 @@ impl Studio {
             .with_max_inner_size(vec2(size.x, 2_000.))
             .with_always_on_top();
         let id = egui::ViewportId::from_hash_of(("audiosuite", own.id));
+        let Some(builder) = window::placed(ctx, id.0, size, builder) else {
+            return true;
+        };
         ctx.show_viewport_immediate(id, builder, |ctx, class| {
             if class == egui::ViewportClass::Embedded {
                 let mut open = true;
@@ -821,6 +841,8 @@ impl Studio {
                 return open;
             }
             start::tell_window(ctx);
+            window::note_place(ctx, id.0, size);
+            window::float_keys(ctx);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(BAR))
                 .show(ctx, |ui| {
