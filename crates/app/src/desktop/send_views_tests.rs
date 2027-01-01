@@ -78,17 +78,25 @@ fn button(pos: Pos2, pressed: bool, modifiers: Modifiers) -> Event {
         modifiers,
     }
 }
+// Preserve the press modifiers across frames, as the native wrapper does.
+fn press_with(ctx: &egui::Context, at: Pos2, held: Modifiers) -> Vec<Event> {
+    let mut input = egui::RawInput {
+        events: vec![button(at, true, held)],
+        ..Default::default()
+    };
+    start::tell(ctx, &mut input);
+    input.events
+}
 fn click(w: &mut Window, at: Pos2, held: Modifiers) {
     w.run(vec![Event::PointerMoved(at)], held);
-    for pressed in [true, false] {
-        w.run(vec![button(at, pressed, held)], held);
-    }
+    w.run(press_with(&w.ctx, at, held), held);
+    w.run(vec![button(at, false, held)], held);
     rest(w);
 }
 /// Takes hold and moves there, and does not let go.
 fn pull(w: &mut Window, from: Pos2, to: Pos2) {
     w.frame(vec![Event::PointerMoved(from)]);
-    w.button(from, true);
+    w.frame(press_with(&w.ctx, from, Modifiers::NONE));
     for n in 1..=4 {
         w.frame(vec![Event::PointerMoved(from.lerp(to, n as f32 / 4.))]);
     }
@@ -226,24 +234,11 @@ fn a_drag_is_one_step_and_takes_the_group_along() -> Result<()> {
         let (steps, at) = (w.studio.history.done(), slot(&w, 0));
         let (from, to) = (cap(at, 0.5), cap(at, 0.2));
         w.frame(vec![Event::PointerMoved(from)]);
-        let mut input = egui::RawInput {
-            events: vec![button(from, true, start::START)],
-            ..Default::default()
-        };
-        start::tell(&w.ctx, &mut input);
-        w.frame(input.events);
+        w.frame(press_with(&w.ctx, from, start::START));
         for part in [0.4, 0.7, 1.] {
             w.frame(vec![Event::PointerMoved(from.lerp(to, part))]);
         }
         w.button(to, false);
-        // This harness bypasses the native wrapper for subsequent gestures.
-        start::tell(
-            &w.ctx,
-            &mut egui::RawInput {
-                events: vec![Event::WindowFocused(false)],
-                ..Default::default()
-            },
-        );
         rest(&mut w);
         let now = gains(&w);
         assert!(now[0][0] < 0.45 && now[1][0] == 0.5, "{now:?}");
@@ -276,21 +271,9 @@ fn a_drag_is_one_step_and_takes_the_group_along() -> Result<()> {
         click(&mut w, from, Modifiers::ALT);
         assert_eq!((gains(&w)[0][0], gains(&w)[1][0]), (1., 1.));
         let mute = spot(at, 44., 43.);
-        let mut input = egui::RawInput {
-            events: vec![button(mute, true, start::START)],
-            ..Default::default()
-        };
-        start::tell(&w.ctx, &mut input);
         click(&mut w, mute, start::START);
         assert!(sent(&w, 0, 0).mute && !sent(&w, 1, 0).mute);
         w.studio.run(Action::Undo(false))?;
-        start::tell(
-            &w.ctx,
-            &mut egui::RawInput {
-                events: vec![button(mute, true, Modifiers::NONE)],
-                ..Default::default()
-            },
-        );
         click(&mut w, mute, Modifiers::NONE);
         assert!(sent(&w, 0, 0).mute && sent(&w, 1, 0).mute && !sent(&w, 0, 1).mute);
         click(&mut w, spot(at, 62., 43.), Modifiers::NONE);
@@ -1417,7 +1400,11 @@ fn a_bus_with_an_output_of_its_own_is_metered_during_a_preview() -> Result<()> {
 fn solo_gestures_in_edit_and_mix() -> Result<()> {
     for view in BOTH {
         let mut w = window(view)?;
-        w.studio.solo.momentary = true;
+        change(&mut w.studio, |doc| {
+            let mut group = Group::new(1, "Solo");
+            group.attributes = Some([Attribute::Solo].into());
+            doc.put_group(group, &[0, 1].into(), None, true).unwrap();
+        })?;
         let at = w
             .shapes(vec![])
             .iter()
@@ -1429,6 +1416,14 @@ fn solo_gestures_in_edit_and_mix() -> Result<()> {
             })
             .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
             .unwrap();
+        click(&mut w, at, start::START);
+        assert!(w.studio.solo.has(0) && !w.studio.solo.has(1));
+        click(&mut w, at, start::START);
+        assert!(!w.studio.solo.any());
+        click(&mut w, at, Modifiers::NONE);
+        assert!(w.studio.solo.has(0) && w.studio.solo.has(1));
+        click(&mut w, at, Modifiers::NONE);
+        w.studio.solo.momentary = true;
         let alt = Modifiers::ALT;
         w.run(vec![Event::PointerMoved(at)], alt);
         w.run(vec![button(at, true, alt)], alt);
