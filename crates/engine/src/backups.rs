@@ -31,8 +31,12 @@ fn time(now: &Metadata) -> Option<String> {
 /// does not say where.
 fn id(path: &Path, now: &Metadata) -> Option<String> {
     let (made, place) = mark(now, path);
-    let ((disk, file), made) = (place?, made.and_then(nanos).unwrap_or_default());
-    Some(format!("{disk} {file} {made}"))
+    let (disk, file) = place?;
+    Some(match made.and_then(nanos) {
+        // Some disks get another number with each start of the system.
+        Some(made) if cfg!(unix) => format!("{file} {made}"),
+        made => format!("{disk} {file} {}", made.unwrap_or_default()),
+    })
 }
 /// Nothing else leads to this file.
 fn is_single(path: &Path, now: &Metadata) -> bool {
