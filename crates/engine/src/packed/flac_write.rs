@@ -253,7 +253,7 @@ fn put_side(bits: &mut Bits, x: &[i64], depth: u32, way: &Way) {
         from = to;
     }
 }
-/// Writes a FLAC file of 16 or 24 bits, in mono or stereo.
+/// Writes a FLAC file of 16 or 24 bits, with one to eight channels.
 pub struct FlacTake<W: Write + Seek> {
     out: W,
     channels: usize,
@@ -268,8 +268,8 @@ pub struct FlacTake<W: Write + Seek> {
 }
 impl<W: Write + Seek> FlacTake<W> {
     pub fn new(mut out: W, channels: u16, rate: u32, depth: Depth, title: &str) -> Result<Self> {
-        if !(1..=2).contains(&channels) || !(1..1 << 20).contains(&rate) || depth == Depth::Float {
-            return Err("a FLAC file holds mono or stereo in 16 or 24 bits".into());
+        if !(1..=8).contains(&channels) || !(1..1 << 20).contains(&rate) || depth == Depth::Float {
+            return Err("a FLAC file holds one to eight channels in 16 or 24 bits".into());
         }
         let mut head = b"fLaC".to_vec();
         // What the audio is like is known at the end.
@@ -361,7 +361,11 @@ impl<W: Write + Seek> FlacTake<W> {
         bits.put(long as u64 - 1, 16);
         let sum = bits.out.iter().fold(0, |s, b| eight(s, *b));
         bits.put(sum.into(), 8);
-        for ((x, way), more) in sides.iter().zip(&ways).zip(more) {
+        for ((x, way), more) in sides
+            .iter()
+            .zip(&ways)
+            .zip(more.into_iter().chain(std::iter::repeat(0)))
+        {
             put_side(&mut bits, x, depth + more, way);
         }
         bits.align();
