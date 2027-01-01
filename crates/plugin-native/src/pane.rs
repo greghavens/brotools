@@ -3,27 +3,212 @@
 //!
 //! The window is ours, and the plug-in puts its own into it, as most can do no other. One
 //! that can only open a window by itself does so.
+//!
+//! What a hand does in there and the end of the window go to the thread of the audio in one
+//! row, see `Talk`. That thread never waits for any of it, and only reads what is ready.
 use super::{
-    frame::{Event, Frame},
+    frame::Frame,
     gui::lock,
-    host::Word,
+    host::{Make, Word},
 };
 use brotools_hosting::{
-    Result,
-    wire::{Pane as Told, Show},
+    Door, Result,
+    wire::{Ask, HandMove, Pane as Told, Show},
 };
-
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
-    sync::{Arc, Mutex, mpsc::Sender},
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::SeqCst},
+        mpsc::Sender,
+    },
     time::{Duration, Instant},
 };
+
+/// What is ready for the audio at once. The rest waits on the main thread.
+const READY: usize = 1024;
+/// So much of it is taken with one block.
+pub const TAKES: usize = 256;
+/// One that does not close in this time hangs, and the helper begins anew for that.
+const HANGS: Duration = Duration::from_secs(5);
+/// So many closings can wait at once, each with its own time.
+const CLOSES: usize = 64;
+
+/// One after the other, as it happened.
+#[derive(Debug)]
+pub enum Said {
+    Hand(HandMove),
+    /// With the number of the opening, or of the closing that asked for it.
+    Pane(u64, Told),
+}
+struct Row {
+    left: VecDeque<Said>,
+    ring: Producer<Said>,
+}
+impl Row {
+    /// Values are merged, and nothing else is ever left out.
+    fn say(&mut self, said: Said) {
+        if let Said::Hand(HandMove::To(id, to)) = said {
+            let last = self.left.iter_mut().rev().find(|s| match s {
+                Said::Hand(HandMove::On(n) | HandMove::To(n, _) | HandMove::Off(n)) => *n == id,
+                _ => true,
+            });
+            if let Some(Said::Hand(HandMove::To(_, old))) = last {
+                *old = to;
+                return;
+            }
+        }
+        self.left.push_back(said);
+    }
+    fn flush(&mut self) {
+        while !self.ring.is_full()
+            && let Some(one) = self.left.pop_front()
+        {
+            let _ = self.ring.push(one);
+        }
+    }
+}
+/// The end of the main thread. Nobody else waits for its lock.
+#[derive(Clone)]
+pub struct Talk(Arc<Mutex<Row>>);
+impl Talk {
+    pub fn say(&self, said: Said) {
+        let mut own = lock(&self.0);
+        own.say(said);
+        own.flush();
+    }
+    /// Passes on what had no room. Returns whether anybody still listens.
+    pub fn flush(&self) -> bool {
+        let mut own = lock(&self.0);
+        own.flush();
+        !own.ring.is_abandoned()
+    }
+}
+/// When each window was asked to close. Nobody locks it.
+struct Clock {
+    first: Instant,
+    /// In milliseconds since then, by the end of the number.
+    times: [AtomicU64; CLOSES],
+    asked: AtomicU64,
+    done: AtomicU64,
+}
+impl Clock {
+    fn ask(&self) -> u64 {
+        let own = self.asked.load(SeqCst) + 1;
+        let now = self.first.elapsed().as_millis() as u64;
+        self.times[own as usize % CLOSES].store(now, SeqCst);
+        self.asked.store(own, SeqCst);
+        own
+    }
+    /// Whether one of them takes too long.
+    fn hangs(&self) -> bool {
+        let (done, asked) = (self.done.load(SeqCst), self.asked.load(SeqCst));
+        let now = self.first.elapsed().as_millis() as u64;
+        let long = HANGS.as_millis() as u64;
+        (done + 1..=asked).take(CLOSES).any(|n| {
+            let then = self.times[n as usize % CLOSES].load(SeqCst);
+            now.saturating_sub(then) > long
+        })
+    }
+}
+/// One closing, which is told once it is done.
+pub struct Close {
+    number: u64,
+    own: u64,
+    clock: Arc<Clock>,
+    talk: Talk,
+}
+impl Close {
+    pub fn done(self) {
+        self.clock.done.fetch_max(self.own, SeqCst);
+        self.talk.say(Said::Pane(self.number, Told::Closed));
+    }
+}
+/// The end of the thread of the audio.
+pub struct Line {
+    told: Consumer<Said>,
+    clock: Arc<Clock>,
+    pub talk: Talk,
+    /// The window is open, as far as this thread has heard.
+    pub open: bool,
+}
+impl Line {
+    /// The main thread looks after it from now on.
+    pub fn new(main: &Sender<Word>) -> Self {
+        let (ring, told) = RingBuffer::new(READY);
+        let left = VecDeque::new();
+        let talk = Talk(Arc::new(Mutex::new(Row { left, ring })));
+        let own = talk.clone();
+        let _ = main.send(Word::Watch(Box::new(move || own.flush())));
+        Self {
+            told,
+            talk,
+            clock: Arc::new(Clock {
+                first: Instant::now(),
+                times: [const { AtomicU64::new(0) }; CLOSES],
+                asked: AtomicU64::new(0),
+                done: AtomicU64::new(0),
+            }),
+            open: false,
+        }
+    }
+    /// Takes what Bro Tools asks for the window, on the thread that reads it. `make` is for
+    /// a plug-in that is not the one of the main thread itself.
+    pub fn door(
+        &self,
+        main: &Sender<Word>,
+        mut make: impl FnMut() -> Option<Make> + Send + 'static,
+    ) -> Door {
+        let (main, talk, clock) = (main.clone(), self.talk.clone(), self.clock.clone());
+        Box::new(move |ask| {
+            let word = match ask {
+                Ask::Show(show) => Word::Show(show, make(), talk.clone()),
+                Ask::Hide(number) => Word::Hide(Some(Close {
+                    number,
+                    own: clock.ask(),
+                    clock: clock.clone(),
+                    talk: talk.clone(),
+                })),
+                _ => return,
+            };
+            let _ = main.send(word);
+        })
+    }
+    pub fn said(&mut self) -> Option<Said> {
+        let said = self.told.pop().ok()?;
+        if let Said::Pane(_, pane) = &said {
+            self.open = *pane == Told::Open;
+        }
+        Some(said)
+    }
+    /// The sound goes on while a window does nothing, which may be a menu or a question of
+    /// its own. Only once it is to close it has to answer.
+    pub fn check(&self) -> Result<()> {
+        match self.clock.hangs() {
+            true => Err("its window hangs".into()),
+            false => Ok(()),
+        }
+    }
+}
 
 /// How large it is, in the units of the system.
 pub type Size = (u32, u32);
 /// More than any screen has.
 const MOST: u32 = 16_384;
+/// So much of what happens to the window is looked at in one turn.
+const EVENTS: usize = 64;
 
+/// What happens to a window of ours.
+// Not every system has all of them.
+#[allow(dead_code)]
+pub enum Event {
+    /// Somebody closes it, or the system has.
+    Close,
+    Size(Size),
+    /// It is on a screen where all is this much larger than usual.
+    Scale(f32),
+}
 /// What the window of a plug-in begins with.
 pub struct Opened {
     /// None if it does not know that before it is there.
@@ -32,13 +217,15 @@ pub struct Opened {
     /// It has a window by itself, and needs none of ours.
     pub floats: bool,
 }
-/// The window of a plug-in of any format.
+/// The window of a plug-in of any format. After `open`, `close` comes in any case.
 pub trait View {
     fn open(&mut self, show: &Show) -> Result<Opened>;
-    /// Puts it into this window of ours.
+    fn scale(&mut self, by: f32);
+    /// Puts it into this window of ours, which stays until behind `close`.
     fn attach(&mut self, frame: &Frame) -> Result<()>;
-    /// It is this large by now. Returns what it makes of that.
-    fn fit(&mut self, size: Size) -> Size;
+    /// It is to be this large, as it has `asked` for itself or a hand wants it. Returns how
+    /// large it is by then.
+    fn fit(&mut self, size: Size, asked: bool) -> Size;
     /// The size that it has asked for since.
     fn wants(&mut self) -> Option<Size>;
     /// What it does all the time.
@@ -51,138 +238,102 @@ pub trait View {
     fn raise(&mut self) {}
     fn close(&mut self);
 }
-/// The window comes and goes no more often than this between two looks.
-const PANES: usize = 64;
-/// One that does not close in this time hangs, and the helper begins anew for that.
-const HANGS: Duration = Duration::from_secs(5);
-/// What the thread of the audio knows of the window.
-pub struct Line {
-    told: Consumer<Told>,
-    tell: Arc<Mutex<Producer<Told>>>,
-    /// Since when it is to close.
-    closes: Option<Instant>,
-}
-impl Default for Line {
-    fn default() -> Self {
-        let (tell, told) = RingBuffer::new(PANES);
-        Self {
-            told,
-            tell: Arc::new(Mutex::new(tell)),
-            closes: None,
-        }
-    }
-}
-impl Line {
-    /// How the main thread tells of a window that is opened now.
-    pub fn show(&mut self) -> Tell {
-        let to = self.tell.clone();
-        Box::new(move |pane| {
-            let _ = lock(&to).push(pane);
-        })
-    }
-    pub fn hide(&mut self, main: &Sender<Word>) {
-        let (now, tell) = (Instant::now(), self.show());
-        self.closes.get_or_insert(now);
-        let _ = main.send(Word::Hide);
-        // Also if there is none to close.
-        let call = Box::new(move || tell(Told::Closed));
-        let _ = main.send(Word::Call(call));
-    }
-    pub fn said(&mut self) -> Option<Told> {
-        let pane = self.told.pop().ok()?;
-        if pane != Told::Open {
-            self.closes = None;
-        }
-        Some(pane)
-    }
-    /// The sound goes on while a window does nothing, which may be a menu or a question of
-    /// its own. Only once it is to close it has to answer.
-    pub fn check(&self) -> Result<()> {
-        match self.closes.is_some_and(|t| t.elapsed() > HANGS) {
-            true => Err("its window hangs".into()),
-            false => Ok(()),
-        }
-    }
-}
-/// Tells Bro Tools how it stands with the window.
-pub type Tell = Box<dyn Fn(Told) + Send>;
 pub struct Pane {
     frame: Option<Frame>,
-    tell: Tell,
+    number: u64,
+    talk: Talk,
 }
 fn sound((wide, high): Size) -> Size {
     (wide.clamp(1, MOST), high.clamp(1, MOST))
 }
+/// The only way for any size: the plug-in says what it makes of it, and ours follows.
+fn settle(frame: &mut Frame, view: &mut dyn View, size: Size, asked: bool) {
+    let size = sound(size);
+    let made = sound(view.fit(size, asked));
+    if frame.size() != made {
+        frame.set_size(made);
+    }
+}
 impl Pane {
     /// Opens it. What goes wrong is told, and nothing of it is left then.
-    pub fn open(view: &mut dyn View, show: &Show, tell: Tell) -> Option<Self> {
-        let made = (|| {
+    pub fn open(view: &mut dyn View, show: &Show, talk: Talk) -> Option<Self> {
+        // It has to be there until the plug-in has closed its own, whatever goes wrong.
+        let mut frame = None;
+        let made = (|| -> Result<()> {
             let opened = view.open(show)?;
             if opened.floats {
-                return Ok(None);
+                return Ok(());
             }
             let size = sound(opened.size.unwrap_or((400, 300)));
-            let mut frame = Frame::open(show, size, opened.resizes)?;
-            view.attach(&frame)?;
-            if let Some(size) = view.wants().or_else(|| match opened.size {
-                Some(_) => None,
-                None => frame.inside(),
-            }) {
-                frame.set_size(sound(size));
+            let own = frame.insert(Frame::open(show, size, opened.resizes)?);
+            if let Some(by) = own.scale().filter(|s| *s != show.scale) {
+                view.scale(by);
             }
-            frame.raise();
-            Ok(Some(frame))
+            view.attach(own)?;
+            let inside = || match opened.size {
+                Some(_) => None,
+                None => own.inside(),
+            };
+            if let Some(size) = view.wants().or_else(inside) {
+                settle(own, view, size, true);
+            }
+            own.raise();
+            Ok(())
         })();
+        let number = show.number;
         match made {
-            Ok(frame) => {
-                tell(Told::Open);
-                Some(Self { frame, tell })
+            Ok(()) => {
+                talk.say(Said::Pane(number, Told::Open));
+                Some(Self {
+                    frame,
+                    number,
+                    talk,
+                })
             }
             Err(e) => {
-                let e: Box<dyn std::error::Error + Send + Sync> = e;
                 view.close();
-                tell(Told::None(e.to_string()));
+                drop(frame);
+                talk.say(Said::Pane(number, Told::None(e.to_string())));
                 None
             }
         }
     }
-    pub fn raise(&mut self, view: &mut dyn View) {
+    pub fn raise(&mut self, view: &mut dyn View, number: u64) {
         match &mut self.frame {
             Some(frame) => frame.raise(),
             None => view.raise(),
         }
+        self.number = number;
+        self.talk.say(Said::Pane(number, Told::Open));
     }
     /// Returns whether it is still there.
     pub fn turn(&mut self, view: &mut dyn View) -> bool {
         let mut closes = view.is_gone();
         if let Some(frame) = &mut self.frame {
-            while let Some(event) = frame.next() {
-                match event {
-                    Event::Close => closes = true,
-                    Event::Size(size) => {
-                        let made = sound(view.fit(size));
-                        if made != size {
-                            frame.set_size(made);
-                        }
-                    }
+            for _ in 0..EVENTS {
+                match frame.next().filter(|_| !closes) {
+                    None => break,
+                    Some(Event::Close) => closes = true,
+                    Some(Event::Size(size)) => settle(frame, view, size, false),
+                    Some(Event::Scale(by)) => view.scale(by),
                 }
             }
-            if let Some(size) = view.wants() {
-                let size = sound(size);
-                frame.set_size(size);
-                view.fit(size);
+            if !closes && let Some(size) = view.wants() {
+                settle(frame, view, size, true);
             }
         }
-        view.turn();
         if closes {
             self.close(view);
+            let closed = Said::Pane(self.number, Told::Closed);
+            self.talk.say(closed);
+            return false;
         }
-        !closes
+        view.turn();
+        true
     }
+    /// The plug-in takes its own window out of ours first.
     pub fn close(&mut self, view: &mut dyn View) {
-        // The plug-in takes its own window out of ours first.
         view.close();
         self.frame = None;
-        (self.tell)(Told::Closed);
     }
 }
