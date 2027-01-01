@@ -611,26 +611,40 @@ impl Session {
         let from = if player.processed() { 0 } else { first };
         let all = (end - from).max(1) as f32;
         let mut frame = vec![[0.; 2]; pairs];
-        player.blocks_beside(
-            from..end,
-            |_| Ok(()),
-            |start, frames, player| {
-                progress((start - from) as f32 / all)?;
-                for (n, (at, x)) in (start..).zip(frames).enumerate() {
-                    if at < begin {
-                        continue;
+        // Without echoes there is only silence behind the end of the session.
+        let sounds = match job.range.is_none() || player.processed() {
+            true => end,
+            false => end.min(player.end() + early).max(from),
+        };
+        if from < sounds {
+            player.blocks_beside(
+                from..sounds,
+                |_| Ok(()),
+                |start, frames, player| {
+                    progress((start - from) as f32 / all)?;
+                    for (n, (at, x)) in (start..).zip(frames).enumerate() {
+                        if at < begin {
+                            continue;
+                        }
+                        frame[0] = *x;
+                        for (x, exit) in frame.iter_mut().zip(&exits) {
+                            let mut all = player.outputs(frames.len());
+                            let own = all.find(|o| o.0 == *exit).map(|o| o.1[n]);
+                            *x = own.ok_or("a pair of channels is missing")?;
+                        }
+                        tape.take(at, &frame)?;
                     }
-                    frame[0] = *x;
-                    for (x, exit) in frame.iter_mut().zip(&exits) {
-                        let mut all = player.outputs(frames.len());
-                        let own = all.find(|o| o.0 == *exit).map(|o| o.1[n]);
-                        *x = own.ok_or("a pair of channels is missing")?;
-                    }
-                    tape.take(at, &frame)?;
-                }
-                Ok(())
-            },
-        )?;
+                    Ok(())
+                },
+            )?;
+        }
+        let silence = vec![[0.; 2]; pairs];
+        for at in sounds.max(begin)..end {
+            if at.is_multiple_of(BLOCK as u64) {
+                progress((at - from) as f32 / all)?;
+            }
+            tape.take(at, &silence)?;
+        }
         tape.close()?;
         let first = tape.done.iter().map(|p| p.start).min();
         let lead = first.map_or(0, |first| early.saturating_sub(first));

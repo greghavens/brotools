@@ -681,3 +681,57 @@ fn a_bounce_in_real_time_is_the_same_to_the_sample() -> Result<()> {
     }
     Ok(())
 }
+/// The Timeline selection says what is bounced, and how long a stretched edit is.
+#[test]
+fn files_and_stretched_edits_go_by_the_timeline_selection() -> Result<()> {
+    let mut w = Window::new()?;
+    let span = |range: std::ops::Range<u64>| tools::Span::over(0..=0, &range);
+    w.studio.mark(span(10_000..22_000))?;
+    w.studio.turn_link();
+    w.studio.mark(span(6_000..30_000))?;
+    w.studio.units = rulers::Units::Samples;
+    w.studio.ask_mix();
+    w.frame(vec![]);
+    w.frame(vec![]);
+    assert!(w.word("10000 to 22000").is_some());
+    w.studio.freezer.mix.name = "Part".into();
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    let folder = w.studio.path.with_file_name("Bounced Files");
+    let file =
+        hound::WavReader::open(folder.join("Part.wav")).map_err(|e| format!("{status} {e}"))?;
+    assert_eq!(file.duration(), 12_000);
+    // Two clips in the edit, each half as long in its place. What lies around them stays.
+    w.studio.rework("", |d, _, _| {
+        d.separate_range(&set([0]), 12_000..30_000)?;
+        Ok(set([0]))
+    })?;
+    w.studio.mark(span(6_000..30_000))?;
+    let (before, steps) = (doc(&w).clone(), w.studio.history.done());
+    let places = |w: &Window| {
+        let clips = doc(w).tracks[0].clips.iter();
+        let mut all = clips.map(|c| (c.start, c.frames)).collect::<Vec<_>>();
+        all.sort_unstable();
+        all
+    };
+    w.studio.fit_to_timeline();
+    let status = wait(&mut w);
+    let fitted = [(0, 6_000), (6_000, 3_000), (9_000, 9_000), (30_000, 18_000)];
+    assert_eq!(places(&w), fitted, "{status}");
+    assert_eq!(w.studio.time_range(), Some(6_000..18_000));
+    assert_eq!(w.studio.history.done(), steps + 1);
+    w.studio.action(Action::Undo(false));
+    assert!(doc(&w).tracks == before.tracks);
+    // Longer, it takes the place of what comes behind it.
+    w.studio.mark(span(6_000..12_000))?;
+    w.studio.fit_to_timeline();
+    let status = wait(&mut w);
+    let fitted = [
+        (0, 6_000),
+        (6_000, 12_000),
+        (18_000, 12_000),
+        (30_000, 18_000),
+    ];
+    assert_eq!(places(&w), fitted, "{status}");
+    Ok(())
+}
