@@ -1,6 +1,30 @@
 //! The menu bar. Every command keeps its usual menu, name and place.
 use super::*;
 
+/// Modifier for applying the clicked state across one display menu.
+pub(super) fn all(press: &egui::Response) -> bool {
+    press.clicked()
+        && start::exact(
+            window::click_keys(press),
+            start::START | egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+        )
+}
+pub(super) fn checks(ui: &mut egui::Ui, entries: &mut [(&mut bool, &str)]) -> Option<bool> {
+    let mut whole = None;
+    for (value, name) in entries.iter_mut() {
+        let press = ui.checkbox(value, *name);
+        if all(&press) {
+            whole = Some(**value);
+        }
+    }
+    if let Some(on) = whole {
+        for (value, _) in entries {
+            **value = on;
+        }
+    }
+    whole
+}
+
 /// A command that is listed in its place and not built yet.
 pub(super) fn later(ui: &mut egui::Ui, names: &[&str]) {
     for name in names {
@@ -110,22 +134,32 @@ impl Studio {
             ui.menu_button("Edit", |ui| self.edit_menu(ui));
             ui.menu_button("View", |ui| {
                 ui.menu_button("Edit Window Views", |ui| {
-                    ui.checkbox(&mut self.show.inserts, "Inserts A-E");
-                    ui.checkbox(&mut self.show.more_inserts, "Inserts F-J");
-                    ui.checkbox(&mut self.show.sends, "Sends A-E");
-                    ui.checkbox(&mut self.show.more_sends, "Sends F-J");
-                    ui.checkbox(&mut self.show.io, "I/O");
-                    ui.checkbox(&mut self.show.color, "Track Color");
+                    checks(
+                        ui,
+                        &mut [
+                            (&mut self.show.inserts, "Inserts A-E"),
+                            (&mut self.show.more_inserts, "Inserts F-J"),
+                            (&mut self.show.sends, "Sends A-E"),
+                            (&mut self.show.more_sends, "Sends F-J"),
+                            (&mut self.show.io, "I/O"),
+                            (&mut self.show.color, "Track Color"),
+                        ],
+                    );
                 });
                 ui.menu_button("Mix Window Views", |ui| {
                     let show = &mut self.mixer_show;
-                    ui.checkbox(&mut show.inserts, "Inserts A-E");
-                    ui.checkbox(&mut show.more_inserts, "Inserts F-J");
-                    ui.checkbox(&mut show.sends, "Sends A-E");
-                    ui.checkbox(&mut show.more_sends, "Sends F-J");
-                    ui.checkbox(&mut show.io, "I/O");
-                    ui.checkbox(&mut show.delays, "Delay Compensation");
-                    ui.checkbox(&mut show.faders, "Meters and Faders");
+                    checks(
+                        ui,
+                        &mut [
+                            (&mut show.inserts, "Inserts A-E"),
+                            (&mut show.more_inserts, "Inserts F-J"),
+                            (&mut show.sends, "Sends A-E"),
+                            (&mut show.more_sends, "Sends F-J"),
+                            (&mut show.io, "I/O"),
+                            (&mut show.delays, "Delay Compensation"),
+                            (&mut show.faders, "Meters and Faders"),
+                        ],
+                    );
                 });
                 ui.menu_button("Expanded Sends", |ui| self.expanded_menu(ui));
                 let narrow = egui::Button::new("Narrow Mix").selected(self.mixer_show.narrow);
@@ -137,19 +171,29 @@ impl Studio {
                     self.mixer_show.narrow ^= true;
                 }
                 ui.menu_button("Rulers", |ui| {
-                    ui.checkbox(&mut self.show.bars, "Bars|Beats");
-                    ui.checkbox(&mut self.show.minutes, "Min:Secs");
-                    ui.checkbox(&mut self.show.timecode, "Timecode");
-                    ui.checkbox(&mut self.show.samples, "Samples");
-                    ui.checkbox(&mut self.show.tempo, "Tempo");
-                    ui.checkbox(&mut self.show.keys, "Key Signatures");
-                    ui.checkbox(&mut self.show.chords, "Chords");
-                    ui.checkbox(&mut self.show.meter, "Meter");
-                    ui.checkbox(&mut self.show.markers, "Markers");
+                    checks(
+                        ui,
+                        &mut [
+                            (&mut self.show.bars, "Bars|Beats"),
+                            (&mut self.show.minutes, "Min:Secs"),
+                            (&mut self.show.timecode, "Timecode"),
+                            (&mut self.show.samples, "Samples"),
+                            (&mut self.show.tempo, "Tempo"),
+                            (&mut self.show.keys, "Key Signatures"),
+                            (&mut self.show.chords, "Chords"),
+                            (&mut self.show.meter, "Meter"),
+                            (&mut self.show.markers, "Markers"),
+                        ],
+                    );
                 });
                 ui.menu_button("Marker Displays", |ui| {
-                    ui.checkbox(&mut self.show.ruler_lines, "Ruler Lines");
-                    ui.checkbox(&mut self.show.folder_lines, "Folder Lines");
+                    checks(
+                        ui,
+                        &mut [
+                            (&mut self.show.ruler_lines, "Ruler Lines"),
+                            (&mut self.show.folder_lines, "Folder Lines"),
+                        ],
+                    );
                 });
                 ui.menu_button("Other Displays", |ui| {
                     ui.checkbox(&mut self.show.tracks, "Track List");
