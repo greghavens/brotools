@@ -16,6 +16,8 @@ mod clips;
 pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
 pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
+mod masters;
+pub use masters::{MasterFader, MasterPath, MasterWay};
 mod mixdown;
 pub use mixdown::{MOST_SOURCES, MixSource, Mixdown};
 mod consolidate;
@@ -747,7 +749,7 @@ impl Session {
                 return Err("invalid mixer settings".into());
             }
             if t.routing.wide.is_some() {
-                if !t.routing.auxiliary {
+                if !t.routing.auxiliary && !t.is_master() {
                     return Err(format!("{} cannot be a surround bus", t.name).into());
                 }
                 plugins::check_wide(&t.inserts, &t.name)?;
