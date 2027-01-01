@@ -1202,6 +1202,7 @@ impl Studio {
                 self.zooming.toggle.forget_rows();
             }
         }
+        self.auto_lanes.initial_views(&doc);
         let kept = |d: &Session| edits::same_tracks(d, &doc);
         if self.path != path || !self.doc.as_ref().is_some_and(kept) {
             self.editing.forget();
