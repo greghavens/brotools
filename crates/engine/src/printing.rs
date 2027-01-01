@@ -8,7 +8,7 @@ use super::{
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*, fence},
     time::{Duration, Instant},
 };
 
@@ -461,9 +461,12 @@ pub(super) fn at_pace(
     loop {
         watch.go_on()?;
         pace.fault()?;
-        // Asked ahead of the ring, or the last frames could be missed.
-        let (whole, ended) = (pace.is_whole(), pace.ended.load(Acquire));
-        let ended = ended || from.is_abandoned();
+        // In the other order than the callback has it: its end, whether that was a good one,
+        // and then the ring, which has all of it by then.
+        let gone = from.is_abandoned();
+        fence(Acquire);
+        let ended = pace.ended.load(Acquire) || gone;
+        let whole = pace.is_whole();
         let count = from.slots() / width * width;
         if count > 0 {
             for (n, x) in from.read_chunk(count)?.into_iter().enumerate() {
