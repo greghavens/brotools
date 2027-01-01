@@ -632,7 +632,7 @@ impl Studio {
         let rolls = machine.is_some_and(|m| m.0 != machine::State::Rests);
         let playing = rolls || rolling || (self.playback.is_some() && !self.paused);
         let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate.max(1));
-        let mut act = None;
+        let (mut act, mut far) = (None, None);
         let mut winds = vec![];
         // Where a wind goes from here, and the button that is spent once it is over.
         let mut wind = None;
@@ -665,7 +665,15 @@ impl Studio {
             let press = key(ui, place, Key::new(name, help).enabled(open));
             icons::mark(ui, place, art, LABEL);
             match action {
-                Some(action) if press.clicked() => act = Some(action),
+                Some(action) if press.clicked() => {
+                    let held = window::mouse_keys_of(ui.ctx());
+                    match (start::is_held(held), held.shift, name) {
+                        (false, ..) => act = Some(action),
+                        (_, true, _) => far = Some(riding::to::To::All),
+                        (.., "Go to End") => far = Some(riding::to::To::End),
+                        _ => far = Some(riding::to::To::Start),
+                    }
+                }
                 None => {
                     let forward = name == "Fast Forward";
                     // In the toolbar a press with Ctrl may become a move of the
@@ -748,6 +756,9 @@ impl Studio {
             // Several at once go where all of them lead together.
             let forward = if to == from { *forward } else { to > from };
             wind = Some((from, to, forward, *last));
+        }
+        if let Some(to) = far {
+            self.write_to(to, false);
         }
         let place = spot(0.);
         let (words, on) = (self.online_words(), self.sync.online);

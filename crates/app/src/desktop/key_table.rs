@@ -7,6 +7,7 @@ use super::*;
 use edits::Command;
 use egui::{Event, Key, Modifiers};
 use gain_commands::Gain;
+use riding::to::{Shot, Which};
 use special::Special;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -331,6 +332,11 @@ const TABLE: &[(&str, Names)] = &[
             ("Clear with All Automation", "Ctrl+Win+B"),
             ("Paste to Current Automation Type", "Ctrl+Win+V"),
             ("Duplicate with All Automation", "Ctrl+Win+D"),
+            ("Write to Current", "Ctrl+/"),
+            ("Write to All Enabled", "Ctrl+Alt+/"),
+            ("Glide to Current", "Alt+/"),
+            ("Glide to All Enabled", "Alt+Shift+/"),
+            ("Glide Pan Only", "Win+Shift+/"),
             ("Insert Silence", "Ctrl+Win+Shift+E"),
             ("Duplicate", "Ctrl+D"),
             ("Repeat", "Alt+R"),
@@ -425,7 +431,6 @@ const TABLE: &[(&str, Names)] = &[
             ("Clip Gain Earlier", "Win+Shift+M"),
             ("Clip Gain Earlier, second key", "Win+Shift+,"),
             ("Clip Gain Later", "Win+Shift+."),
-            ("Clip Gain Later, second key", "Win+Shift+/"),
         ],
     ),
     (
@@ -567,6 +572,11 @@ const TABS: &str = match cfg!(target_os = "macos") {
     true => "Ctrl+Alt+Tab",
     false => "Ctrl+Alt+T",
 };
+/// Elsewhere Tab to Transients has it.
+const THIN: &str = match cfg!(target_os = "macos") {
+    true => "Ctrl+Alt+T",
+    false => "",
+};
 /// Commands of the menus that no key of the list has. The one that has is done here as well.
 const RUNS: &[(&str, &str, &str, Run)] = &[
     (
@@ -601,6 +611,9 @@ const RUNS: &[(&str, &str, &str, Run)] = &[
     }),
     ("Edit", "Merge MIDI", "", |s| {
         s.does(Command::Special(Special::Merge));
+    }),
+    ("Edit", "Thin", THIN, |s| {
+        s.within(|s| s.snapshot(Shot::Thin, Which::Current));
     }),
     ("Edit", "Thin All", "", |s| {
         s.does(Command::Special(Special::Thin));

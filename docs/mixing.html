@@ -241,6 +241,22 @@
 <p>What is not written plays as in read, whatever the mode of its track. If you turn a type off while you hold its control, what you did so far is kept and the control glides back to its earlier automation. Each session opens with all of them on.</p>
 <p><strong>Automation Safe</strong> protects one part of a track for good. For the volume, pan and mute of a track, choose it at the foot of its automation mode menu. For a send, click <strong>Safe</strong> in its window. No mode writes a safe control, on the screen or from a control surface, also when others in its group are written. It is saved with the session, and undo takes it back. A <code>.ptx</code> file has no place for it, and Save tells you so.</p>
 <p>Plug-in windows have a <strong>Safe</strong> button too, and the Automation window has <strong>PLUG IN</strong> for all plug-in controls.</p>
+<h2 id="write-further">Write further than the moment</h2>
+<p>You found the right level in the middle of a pass? The buttons under <strong>Manual Write</strong> in the Automation window write it where you need it, while the session plays and a control is being written:</p>
+<ul>
+  <li><strong>START</strong> writes the value back to the start of the track, and <strong>PUNCH</strong> back to where the pass began to write. The control goes on being written.</li>
+  <li><strong>END</strong> writes it up to the end of the track, <strong>NEXT</strong> up to the next point that was there, and <strong>ALL</strong> over the whole track. The control is then no longer written, except in write mode.</li>
+</ul>
+<p>With a range selected on the track, START, END and ALL stay inside it. Hold <kbd>Alt</kbd>+<kbd>Shift</kbd> as you click to do it on the selected tracks alone. In the transport, click <strong>Return to Zero</strong> or <strong>Go to End</strong> with the <kbd>Windows</kbd> key held (<kbd>Control</kbd> on a Mac) for START or END, and add <kbd>Shift</kbd> for ALL. They leave controls alone that are in trim mode. All of it belongs to the step of the pass, so one <strong>Undo</strong> takes it back.</p>
+<p>The buttons under <strong>Write on Stop</strong> do the same once, when the next pass ends, whether it wrote anything or not. <kbd>Alt</kbd>-click one to keep it on. NEXT always stays on.</p>
+<h2 id="automation-snapshots">Set automation over a selection</h2>
+<p>Select a range and choose one of these under <strong>Edit &gt; Automation</strong>. <strong>Current</strong> is the lane you selected, and its edit group goes along. <strong>All Enabled</strong> is every control with automation on the selected tracks that the Automation window enables: volume, pan, mutes, sends, surround places and plug-in controls.</p>
+<ul>
+  <li><strong>Write to Current</strong> (<kbd>Ctrl</kbd>+<kbd>/</kbd>) and <strong>Write to All Enabled</strong> (<kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>/</kbd>) write where the controls stand over the range. Outside of it nothing changes. Without a range they write one point at the cursor, and the curve goes from there to the next point.</li>
+  <li><strong>Glide to Current</strong> (<kbd>Alt</kbd>+<kbd>/</kbd>), <strong>Glide to All Enabled</strong> (<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>/</kbd>) and <strong>Glide Pan Only</strong> (<kbd>Win</kbd>+<kbd>Shift</kbd>+<kbd>/</kbd>) go from the automation at the start of the range to where the controls stand at its end, and stay there up to the next point. Mutes and other switches do not glide.</li>
+  <li><strong>Thin</strong> leaves out points of the lane that hardly matter, by the <strong>Degree of Thinning</strong> in the preferences. <strong>Thin All</strong> does it for every control of the selected tracks.</li>
+</ul>
+<p>A control with automation shows what is written at the cursor. To set it to something else first, choose <strong>off</strong> as the automation mode of its track, move it, write it, and choose <strong>read</strong> again.</p>
 <h2 id="plug-in-automation">Write plug-in controls</h2>
 <p>Click <strong>Auto</strong> in the window of a plug-in and choose the controls to automate, or <strong>Enable All</strong>. Then choose touch, latch or write for the track, press Play and turn them. Each enabled control has an automation lane of its own, where you can add, move, trim and nudge its points. Disabling a control removes its automation, and undo brings it back.</p>
 <p>Plug-ins of other makers work in the same way, for every control that the plug-in says can be automated. A lane shows the units and the names of steps that the plug-in gives. The automation belongs to the control itself, so it still fits when a newer version of the plug-in has more controls. If the plug-in is missing, its curves stay in the session and can be edited. In CLAP and VST3 plug-ins and in Audio Units a control moves every 32 samples, in LV2 plug-ins every 128.</p>
@@ -356,6 +372,8 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#write-volume-moves">Write volume, pan and send moves</a>
       <a href="#trim-automation">Trim what is written</a>
       <a href="#automation-window">Choose what is written</a>
+      <a href="#write-further">Write further than the moment</a>
+      <a href="#automation-snapshots">Set automation over a selection</a>
       <a href="#plug-in-automation">Write plug-in controls</a>
       <a href="#automation-lanes">See automation in lanes</a>
       <a href="#automation-on-the-track">See automation on the track itself</a>
