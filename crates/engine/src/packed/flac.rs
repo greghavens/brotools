@@ -84,8 +84,7 @@ impl<R: Read> Bits<R> {
         if empty { Ok(()) } else { Err(DAMAGED.into()) }
     }
 }
-/// No file has more notes ahead of its audio.
-const MOST_NOTES: usize = 1 << 10;
+
 pub struct Flac<R> {
     bits: Bits<R>,
     form: Form,
@@ -101,22 +100,22 @@ pub struct Flac<R> {
     sides: Vec<Vec<i64>>,
 }
 impl<R: Read + Seek> Flac<R> {
-    pub fn new(mut file: R) -> Result<Self> {
+    pub fn new(file: R) -> Result<Self> {
+        Self::read_header(file, false)
+    }
+    pub(super) fn probe(file: R) -> Result<Form> {
+        Ok(Self::read_header(file, true)?.form)
+    }
+    fn read_header(mut file: R, probe: bool) -> Result<Self> {
         skip_tag(&mut file)?;
         let mut file = BufReader::with_capacity(1 << 16, file);
         let mut head = [0; 4];
         file.read_exact(&mut head)?;
         let mut info = None;
-        let mut notes = 0;
+
         loop {
             file.read_exact(&mut head).map_err(|_| DAMAGED)?;
             let long = u32::from_be_bytes([0, head[1], head[2], head[3]]);
-            if head[0] & 0x7f != 1 {
-                notes += 1;
-                if notes > MOST_NOTES + 1 {
-                    return Err(DAMAGED.into());
-                }
-            }
             match head[0] & 0x7f {
                 0 if info.is_none() && long == 34 => {
                     let mut own = [0; 34];
@@ -127,7 +126,7 @@ impl<R: Read + Seek> Flac<R> {
                 _ if info.is_none() => return Err(DAMAGED.into()),
                 _ => file.seek_relative(long.into())?,
             }
-            if head[0] & 0x80 != 0 {
+            if probe || head[0] & 0x80 != 0 {
                 break;
             }
         }
