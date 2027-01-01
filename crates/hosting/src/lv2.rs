@@ -113,8 +113,16 @@ impl Plugin {
         let own = all.filter(|(_, p)| p.kind == Kind::Audio && p.input && p.aside);
         let mut own = own.collect::<Vec<_>>();
         let first = own.first()?.1;
-        own.retain(|(_, p)| p.group == first.group);
-        own.truncate(2);
+        // Two belong together by one group, or as a left and a right one without any.
+        let pair = own.iter().skip(1).position(|(_, p)| match &first.group {
+            Some(_) => p.group == first.group,
+            None => p.group.is_none() && p.side * first.side == -1,
+        });
+        own = [Some(0), pair.map(|n| n + 1)]
+            .into_iter()
+            .flatten()
+            .map(|n| own[n])
+            .collect();
         own.sort_by_key(|p| p.1.side);
         let group = first.group.as_ref().map(|g| &*g.1);
         let name = group.filter(|g| !g.is_empty()).unwrap_or(&first.name);
