@@ -717,6 +717,70 @@ mod tests {
     use super::super::{MediaPool, Player, Session, WavTake};
     use super::*;
 
+    #[test]
+    fn zero_budget_preview_silence_and_consolidation_use_pages() -> Result<()> {
+        use crate::{Container, Depth, Quiet, Strip};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Session.brotools");
+        for kind in [Container::Wav, Container::Aiff] {
+            let file = dir.path().join(format!("Source.{}", kind.ending()));
+            let mut take = WavTake::within(kind, File::create_new(&file)?, 2, 48000, Depth::Int24)?;
+            let frames = 3 * PAGE + 99;
+            let quiet = PAGE - 1..2 * PAGE + 3;
+            for i in 0..frames {
+                let sample = if quiet.contains(&i) { 0. } else { 0.5 };
+                take.write_sample(sample)?;
+                take.write_sample(-sample)?;
+            }
+            take.finalize()?;
+            let mut doc = Session::stems(&path, std::slice::from_ref(&file))?;
+            doc.bind_media(&path)?;
+            let mut preview = MediaPool::default();
+            preview.limit = Some(0);
+            assert!(preview.read(&file, frames as u64 - 1, &|| false).is_err());
+            assert!(preview.read(&file, frames as u64, &|| true).is_err());
+            let (rate, length, digest) = preview.read(&file, frames as u64, &|| false)?;
+            assert_eq!((rate, length), (48000, frames as u64));
+            assert_eq!(digest, crate::file_sha256(&file)?);
+            let mut player = doc.audition(&path, &mut preview)?;
+            assert!(!player.room[0].is_empty());
+            player.seek((PAGE - 3) as u64);
+            player.play();
+            let mut out = [[0.; 2]; 8];
+            player.render(&mut out);
+            assert_eq!(out[..2], [[0.5, -0.5]; 2]);
+            assert_eq!(out[2..], [[0., 0.]; 6]);
+            let tracks = [0].into();
+            let settings = Quiet {
+                below: 0.1,
+                least: 100,
+                before: 0,
+                after: 0,
+            };
+            let range = 0..length;
+            let mut pool = MediaPool::default();
+            pool.limit = Some(0);
+            let found = doc.find_silence(&path, &mut pool, &tracks, &range, &settings)?;
+            let expected = quiet.start as u64..quiet.end as u64;
+            assert_eq!(found[0].spans(), std::slice::from_ref(&expected));
+            assert!(doc.strip_silence(&found, Strip::Strip, None)?);
+            assert_eq!(doc.tracks[0].clips.len(), 2);
+            let record = doc.sound_of(&path, &mut pool, &doc.tracks[0].clips[0])?;
+            assert_eq!(record[0].size(), 0);
+            let output =
+                doc.consolidate_clips(&path, &mut pool, &tracks, range, &Default::default())?;
+            let mut printed = hound::WavReader::open(&output[0])?;
+            assert_eq!(printed.duration() as u64, length);
+            let mut stream = printed.samples::<f32>();
+            for n in 0..frames {
+                let sample = if quiet.contains(&n) { 0. } else { 0.5 };
+                assert_eq!(stream.next().unwrap()?, sample);
+                assert_eq!(stream.next().unwrap()?, -sample);
+            }
+        }
+        Ok(())
+    }
+
     /// Recordings that are read from the disk sound as those that are held, through a
     /// seek and a loop as well. What is not there in time is silent and counted, and
     /// goes into no file.
