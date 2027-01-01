@@ -773,6 +773,10 @@ struct Hold {
     wrote: Option<(Line, Line)>,
     /// Where a mute was pressed last. It is played from here on.
     from: u64,
+    /// Where it was heard first in this pass.
+    began: u64,
+    /// What the session had before this pass, if that was written further since.
+    first: Option<Line>,
 }
 impl Hold {
     /// The tracks whose sound it changes.
@@ -801,6 +805,7 @@ impl Hold {
         };
         if std::mem::take(&mut self.fresh) {
             self.moved = false;
+            self.began = at;
             self.ride = Moves::new(at, level);
             self.rest = self.ride.clone();
         } else {
@@ -905,6 +910,8 @@ pub(super) struct Riding {
     picked: BTreeSet<usize>,
     /// The Automation window.
     pub writing: auto_window::Writing,
+    /// How far to write once a pass ends, and whether the next one does so too.
+    pub on_stop: Option<(to::To, bool)>,
     /// Tracks in write mode that had a control written until it was barred. They
     /// go on in touch mode once the pass is over.
     passed: BTreeSet<usize>,
@@ -1045,7 +1052,7 @@ impl Riding {
         self.punched.clear();
         self.picked.clear();
         self.passed.clear();
-        self.writing = Default::default();
+        (self.writing, self.on_stop) = Default::default();
         self.bounds.clear();
     }
     /// There are moves that the session does not have yet.
@@ -1490,6 +1497,8 @@ fn near(doc: &Session) -> u64 {
 
 #[path = "riding_plugs.rs"]
 pub(super) mod plugs;
+#[path = "riding_to.rs"]
+pub(super) mod to;
 
 impl Studio {
     /// Automation is written while the session plays. A take has its own plans
@@ -2325,10 +2334,13 @@ impl Studio {
     pub(super) fn finish_pass(&mut self) -> bool {
         self.advance();
         let at = self.riding.place.map_or(self.cursor, |p| p.0);
+        let held = !self.riding.holds.is_empty();
+        if self.riding.place.is_some() {
+            self.write_on_stop(at);
+        }
         (self.riding.place, self.riding.first) = (None, None);
         // Their turns are written, and the next pass counts from none again.
         self.riding.loops.clear();
-        let held = !self.riding.holds.is_empty();
         if held {
             // Nobody has heard these up to there.
             self.drop_fresh(|_| true);
@@ -2798,6 +2810,8 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
         stood: None,
         wrote: None,
         from: at,
+        began: at,
+        first: None,
     }
 }
 

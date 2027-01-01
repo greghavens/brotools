@@ -473,6 +473,32 @@ impl Session {
         }
         Ok(apart)
     }
+    /// Puts these points, counted from its start and with the values that are seen, in place
+    /// of what is in this range. All else keeps its values, but nothing goes on behind it if
+    /// it is `open`.
+    pub fn lay_curve(
+        &mut self,
+        track: usize,
+        curve: CurveOf,
+        (range, open): (Range<u64>, bool),
+        points: &[GainPoint],
+    ) -> Result<()> {
+        check(&range)?;
+        let track = self.tracks.get_mut(track).ok_or("unknown track")?;
+        let own = Own::of(track, curve).ok_or("this track has no such control")?;
+        let steps = match &own {
+            Own::Switch(..) => true,
+            Own::Spot(own) => own.switch,
+            _ => false,
+        };
+        let point = |p: &GainPoint| ((p.frame, [p.gain; 2]), p.step || steps);
+        let mut own = own.laid(range.clone(), points.iter().map(point).collect())?;
+        if open && own.has_any(range.end, u64::MAX) {
+            own = own.turned(&Place::Delete(range.end, u64::MAX), Turn::Same)?;
+        }
+        own.put(track, curve);
+        Ok(())
+    }
     /// Puts pieces in place of what is in this range of these curves, each as
     /// often as it takes to fill it. All else keeps its values. If one of them
     /// cannot go there, nothing changes.

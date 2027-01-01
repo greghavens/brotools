@@ -5,6 +5,7 @@ use edits::{Command, Cut, Select};
 use egui::{Key, Modifiers};
 use gain_commands::Gain;
 use linking::Ends;
+use riding::to::{Shot, Which};
 use special::Special;
 
 /// A command that is listed in its place and not built yet.
@@ -297,13 +298,23 @@ impl Studio {
         );
         ui.menu_button("TCE Edit to", |ui| later(ui, &["Timeline Selection"]));
         ui.menu_button("Automation", |ui| {
-            later(ui, &["Copy to Send…", "Thin"]);
+            later(ui, &["Copy to Send…"]);
+            let lane = self.chosen_lane().is_some();
+            let thin = Do::Ask(|s| s.snapshot(Shot::Thin, Which::Current));
+            p.item(ui, lane && ranged, "Thin", "", thin);
             p.item(ui, any, "Thin All", "", Command::Special(Special::Thin));
             ui.separator();
-            later(ui, &["Write to Current", "Write to All Enabled"]);
+            let write = Do::Ask(|s| s.snapshot(Shot::Write, Which::Current));
+            p.item(ui, lane, "Write to Current", "Ctrl+/", write);
+            let write = Do::Ask(|s| s.snapshot(Shot::Write, Which::Enabled));
+            p.item(ui, open, "Write to All Enabled", "Ctrl+Alt+/", write);
             later(ui, &["Trim to Current", "Trim to All Enabled"]);
-            later(ui, &["Glide to Current", "Glide to All Enabled"]);
-            later(ui, &["Glide Pan Only"]);
+            let glide = Do::Ask(|s| s.snapshot(Shot::Glide, Which::Current));
+            p.item(ui, lane && ranged, "Glide to Current", "Alt+/", glide);
+            let glide = Do::Ask(|s| s.snapshot(Shot::Glide, Which::Enabled));
+            p.item(ui, any, "Glide to All Enabled", "Alt+Shift+/", glide);
+            let glide = Do::Ask(|s| s.snapshot(Shot::Glide, Which::Pans));
+            p.item(ui, any, "Glide Pan Only", "Win+Shift+/", glide);
             ui.separator();
             for (name, how) in [
                 (
@@ -444,6 +455,43 @@ impl Studio {
         ];
         let start = start::START;
         let far = all | alt | start;
+        if cfg!(target_os = "macos") {
+            // Elsewhere the list has these for Tab to Transients too.
+            let thin = ask(|s| s.snapshot(Shot::Thin, Which::Current));
+            keys.push((all | alt, Key::T, thin));
+        }
+        // With Shift the key is another one on some systems.
+        for key in [Key::Slash, Key::Questionmark] {
+            keys.extend([
+                (
+                    alt | shift,
+                    key,
+                    ask(|s| s.snapshot(Shot::Glide, Which::Enabled)),
+                ),
+                (
+                    start | shift,
+                    key,
+                    ask(|s| s.snapshot(Shot::Glide, Which::Pans)),
+                ),
+            ]);
+        }
+        keys.extend([
+            (
+                all,
+                Key::Slash,
+                ask(|s| s.snapshot(Shot::Write, Which::Current)),
+            ),
+            (
+                all | alt,
+                Key::Slash,
+                ask(|s| s.snapshot(Shot::Write, Which::Enabled)),
+            ),
+            (
+                alt,
+                Key::Slash,
+                ask(|s| s.snapshot(Shot::Glide, Which::Current)),
+            ),
+        ]);
         // The guide's keys with Start, which is Control on a Mac.
         keys.extend([
             (far | shift, Key::Quote, Select::Double.into()),

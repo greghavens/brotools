@@ -142,7 +142,7 @@ impl Curves {
 
 impl Studio {
     /// The tracks and the time that automation is edited in.
-    fn stretch(&self) -> Result<(BTreeSet<usize>, Range<u64>)> {
+    pub(super) fn stretch(&self) -> Result<(BTreeSet<usize>, Range<u64>)> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (tracks, range) = match self.span.as_ref().filter(|_| self.ranged()) {
             Some(span) => (reach(doc, span.tracks()), span.range()),
@@ -183,7 +183,7 @@ impl Studio {
         self.clipboard.as_ref().is_some_and(|c| c.is_tune())
     }
     /// The tracks that automation is pasted on, and where.
-    fn landing(&self, doc: &Session) -> Result<(BTreeSet<usize>, u64)> {
+    pub(super) fn landing(&self, doc: &Session) -> Result<(BTreeSet<usize>, u64)> {
         let tracks = match &self.span {
             Some(span) => reach(doc, span.tracks()),
             None => reach(doc, self.selection.map(|s| s.0).or(self.paste_target)),

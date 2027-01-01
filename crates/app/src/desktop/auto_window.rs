@@ -2,7 +2,7 @@
 //! is safe from them. A control that may not be written plays as in read mode.
 use super::*;
 use brotools_engine::Part;
-use riding::{Riding, What};
+use riding::{Riding, What, to::To};
 use skin::*;
 use window::plate;
 
@@ -154,12 +154,19 @@ impl Studio {
         let now = self.riding.writing;
         let writes = Type::ALL.map(|(one, ..)| self.riding.writes_now(|w| Type::of(w) == one));
         let free = free && self.doc.is_some();
-        let mut next = now;
+        let (mut next, mut on_stop, mut far) = (now, self.riding.on_stop, None);
         let (stays, key) = window::show(ctx, &shell, |ui| {
             let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
-            ui.add_enabled_ui(free, |ui| next = face(ui, all, now, writes));
+            ui.add_enabled_ui(free, |ui| {
+                next = face(ui, all, now, writes);
+                far = reaches(ui, all, writes.contains(&true), &mut on_stop).or(far);
+            });
         });
         self.floats.automation = stays;
+        self.riding.on_stop = on_stop;
+        if let Some((to, chosen)) = far {
+            self.write_to(to, chosen);
+        }
         if next != now {
             self.set_writing(next);
         }
@@ -217,18 +224,6 @@ fn face(ui: &mut egui::Ui, all: Rect, now: Writing, writes: [bool; Type::ALL.len
             word,
         );
     };
-    let writes = [
-        (10., 0., "START", "Write Automation to Start"),
-        (38., 0., "ALL", "Write Automation to All"),
-        (66., 0., "END", "Write Automation to End"),
-        (23., 19., "PUNCH", "Write Automation to Punch Point"),
-        (52., 19., "NEXT", "Write Automation to Next Breakpoint"),
-    ];
-    for (x, y, word, name) in writes {
-        later(ui, [x, 152. + y, 26.], word, name);
-        let x = if x > 23. || y == 0. { x - 1. } else { x };
-        later(ui, [x, 212. + y, 26.], word, &format!("{name} on Stop"));
-    }
     for (y, wide, word, name) in [
         (258., 94., "AUTO JOIN", "AutoJoin"),
         (278., 94., "AUTO MATCH", "AutoMatch"),
@@ -240,6 +235,52 @@ fn face(ui: &mut egui::Ui, all: Rect, now: Writing, writes: [bool; Type::ALL.len
     later(ui, [71., 299., 26.], "PUNCH", "Punch Preview");
     later(ui, [71., 319., 26.], "PUNCH", "Punch Capture");
     next
+}
+
+/// The buttons that write further than the moment: now, and once a pass is over. Returns
+/// one that was clicked, and whether it is for the selected tracks alone.
+fn reaches(
+    ui: &mut egui::Ui,
+    all: Rect,
+    writes: bool,
+    on_stop: &mut Option<(To, bool)>,
+) -> Option<(To, bool)> {
+    let at = |x: f32, y: f32| Rect::from_min_size(all.min + vec2(x, y), vec2(26., 17.));
+    let (open, held) = (ui.is_enabled(), window::mouse_keys_of(ui.ctx()));
+    let alt = ui.ctx().format_modifiers(egui::Modifiers::ALT);
+    let mut far = None;
+    for (x, y, word, name, to) in [
+        (10., 0., "START", "Start", To::Start),
+        (38., 0., "ALL", "All", To::All),
+        (66., 0., "END", "End", To::End),
+        (23., 19., "PUNCH", "Punch Point", To::Punch),
+        (52., 19., "NEXT", "Next Breakpoint", To::Next),
+    ] {
+        let own = format!("Write Automation to {name}");
+        let help = format!("{own} · with {alt} and Shift on the selected tracks alone");
+        let face = Key::new(&own, &help).enabled(open && writes);
+        if plate(ui, at(x, 152. + y), face, word).clicked() {
+            far = Some((to, held.alt && held.shift));
+        }
+        let own = format!("{own} on Stop");
+        let help = format!("{own} · {alt}-click keeps it on for each pass");
+        let now = on_stop.filter(|o| o.0 == to);
+        let color = if now.is_some_and(|o| o.1) {
+            WRITES
+        } else {
+            PICKED
+        };
+        let face = Key::new(&own, &help)
+            .lit(now.is_some(), color)
+            .enabled(open);
+        let x = if x > 23. || y == 0. { x - 1. } else { x };
+        if plate(ui, at(x, 212. + y), face, word).clicked() {
+            // The next point is never for one pass alone.
+            let stays = held.alt || to == To::Next;
+            *on_stop = now.is_none().then_some((to, stays));
+        }
+    }
+    far
 }
 
 #[cfg(test)]
