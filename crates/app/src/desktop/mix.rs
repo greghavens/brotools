@@ -627,7 +627,7 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
-            Ask::View(what) => self.do_lanes(i, auto_lanes::Do::View(what)),
+            Ask::View(what) => self.choose_track_view(i, what),
             Ask::Safe(part, on) => {
                 if let Err(e) = self.set_safe(i, part, on) {
                     self.status = format!("Error · {e}");
