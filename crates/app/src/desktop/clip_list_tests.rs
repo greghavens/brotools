@@ -129,6 +129,34 @@ fn selected_clips_export_without_touching_existing_files() -> Result<()> {
     Ok(())
 }
 #[test]
+fn rating_sort_places_unrated_clips_below_one_star() -> Result<()> {
+    let mut w = listed()?;
+    w.studio.arrange("Rate clips", |doc| {
+        for (n, stars) in [(0, 5), (1, 1)] {
+            doc.rate_listed(&[doc.loose[n].row()].into(), Some(stars))?;
+        }
+        Ok(())
+    })?;
+    w.studio.clip_list.sort = By::Rating;
+    for descending in [false, true] {
+        w.studio.clip_list.descending = descending;
+        w.studio.sync_list();
+        let ratings = w
+            .studio
+            .clip_list
+            .rows
+            .iter()
+            .map(|r| r.rating)
+            .collect::<Vec<_>>();
+        let mut expected = [None, Some(1), Some(5)];
+        if descending {
+            expected.reverse();
+        }
+        assert_eq!(ratings, expected);
+    }
+    Ok(())
+}
+#[test]
 fn listed_ratings_round_trip_and_undo() -> Result<()> {
     let mut w = listed()?;
     let before = doc(&w).clone();
