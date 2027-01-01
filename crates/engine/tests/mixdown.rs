@@ -199,6 +199,7 @@ fn master_faders_set_the_level_of_their_paths_ahead_of_their_plug_ins() -> Resul
     near(&frames(&file[0])[..4_800], &expected);
     let (reserved, watch) = (Reserved::default(), Watch::default());
     let own = brotools_engine::Bounce {
+        flac: false,
         tracks: [3].into(),
         range: Some(0..4_800),
         volume: true,
