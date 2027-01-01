@@ -148,6 +148,7 @@ impl Studio {
                             (&mut self.show.more_inserts, "Inserts F-J"),
                             (&mut self.show.sends, "Sends A-E"),
                             (&mut self.show.more_sends, "Sends F-J"),
+                            (&mut self.show.midi_properties, "Real-Time Properties"),
                             (&mut self.show.io, "I/O"),
                             (&mut self.show.color, "Track Color"),
                         ],

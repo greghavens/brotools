@@ -645,7 +645,7 @@ impl Studio {
         let hears = self.played_tracks().into_iter().filter_map(|(i, listen)| {
             let doc = self.doc.as_ref()?;
             let props = &doc.tracks.get(i)?.props;
-            Some((listen, props.mark.id()?, props.midi_properties.into()))
+            Some((listen, props.mark.id()?, self.monitor_settings(i)?))
         });
         let hears = hears.collect::<Vec<_>>();
         let heard = |i: usize| {

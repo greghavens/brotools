@@ -3520,7 +3520,14 @@ impl Studio {
             .racks()
             .into_iter()
             .map(|(on, name)| (on, name, 75.));
-        let columns = columns.chain([(self.show.io, "I / O", 85.)]);
+        let columns = columns.chain([
+            (
+                self.show.midi_properties,
+                "REAL-TIME PROPERTIES",
+                tracks::PROPERTIES,
+            ),
+            (self.show.io, "I / O", 85.),
+        ]);
         for (on, name, wide) in columns.rev() {
             if on {
                 column -= wide;
