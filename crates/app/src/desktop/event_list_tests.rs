@@ -14,6 +14,10 @@ const HIGH: f32 = 460.;
 #[test]
 fn event_markers_follow_properties_even_when_the_notes_do_not_change() -> Result<()> {
     let mut rig = Rig::new(&[note(60, 480, 240)]);
+    let played = |rig: &Rig| -> Result<String> {
+        Ok(midi_projection::Values::read(rig.studio.doc.as_ref().unwrap(), 0)?.row(0))
+    };
+    assert!(played(&rig)?.contains("Note 60"));
     assert!(!rig.shows("T"));
     rig.studio.set_midi_properties(
         0,
@@ -24,12 +28,19 @@ fn event_markers_follow_properties_even_when_the_notes_do_not_change() -> Result
         false,
     )?;
     assert!(rig.shows("T"));
+    let row = played(&rig)?;
+    assert!(
+        row.contains("Note 62") && row.contains("Length 240 ticks"),
+        "{row}"
+    );
+    assert_eq!(rig.studio.score.notes[0][0].key, 60);
     rig.studio.track_do_on(0, board::Do::NoteClips(true));
     rig.studio.edit_midi(|doc| {
         doc.tracks[0].clips[0].set_midi_override(Some(Default::default()))?;
         Ok(Default::default())
     })?;
     assert!(rig.shows("R"));
+    assert!(played(&rig)?.contains("Note 60"));
     assert!(!rig.shows("T"));
     rig.studio.run(Action::Undo(false))?;
     assert!(rig.shows("T"));
