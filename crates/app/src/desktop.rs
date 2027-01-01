@@ -674,7 +674,7 @@ enum Action {
     CompTake(usize),
     Crossfade {
         batch: bool,
-        linear: bool,
+        shape: brotools_engine::FadeShape,
     },
     Delete,
     ToggleClipMute,
@@ -2109,9 +2109,8 @@ impl Studio {
                             edits::may_change(old, &new, allow)?;
                             next.tracks[i].clips[j] = new;
                         }
-                        Action::Crossfade { batch, linear } => {
-                            let (batch, linear) = (*batch, *linear);
-                            use brotools_engine::FadeShape;
+                        Action::Crossfade { batch, shape } => {
+                            let (batch, shape) = (*batch, *shape);
                             let selected = &next.tracks[i].clips[j];
                             if !batch
                                 && !(selected.start..selected.start + selected.frames)
@@ -2119,11 +2118,6 @@ impl Studio {
                             {
                                 return Err("place the cursor in the selected clip overlap".into());
                             }
-                            let shape = if linear {
-                                FadeShape::Linear
-                            } else {
-                                FadeShape::EqualPower
-                            };
                             let at = (!batch).then_some(self.insertion());
                             edits::permit(allow, &mut next, |doc| {
                                 doc.tracks[i].crossfade(at, shape)
@@ -2649,7 +2643,11 @@ impl Studio {
                 } else if let Some(held) = without(Key::X) {
                     Some(Action::Crossfade {
                         batch: held.alt,
-                        linear: held.shift,
+                        shape: if held.shift {
+                            brotools_engine::FadeShape::Linear
+                        } else {
+                            brotools_engine::FadeShape::EqualPower
+                        },
                     })
                 } else if let Some(held) = without(Key::T).filter(|m| !m.alt) {
                     self.selection.map(|(track, _)| {
