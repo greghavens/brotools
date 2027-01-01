@@ -321,6 +321,7 @@ mod tests {
         )?;
         song.set_harmony(240, true, Some(Harmony::Chord("Dmaj7".into())))?;
         song.set_harmony(241, true, Some(Harmony::Chord("G7<&>".into())))?;
+        song.set_harmony(190000, true, Some(Harmony::Chord("Coda".into())))?;
         s.open_score_editor(0);
         s.open_score_editor(1);
         let setup = &mut s.doc.as_mut().ok_or("no session")?.grouping.score;
@@ -352,7 +353,8 @@ mod tests {
                 .skip(1)
                 .map(|x| x.split('<').next().unwrap().parse::<f64>())
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            assert_eq!(offsets.len(), 2);
+            assert_eq!(offsets.len(), 3);
+            assert_eq!(xml.matches("<words>Coda</words>").count(), 1);
             assert!(offsets[0] > 0. && offsets[0] < offsets[1]);
             assert!((offsets[0] * 241. - offsets[1] * 240.).abs() < 0.00001);
             picker::ANSWER.set(Some(answer.clone()));
