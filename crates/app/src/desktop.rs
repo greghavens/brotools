@@ -3124,6 +3124,7 @@ impl Studio {
                 _ => {}
             }
         }
+        let mut song_gesture = matches!(self.drag, Some(tools::Drag::SongStart));
         let mut open_tempo = false;
         let mut on_mark = None;
         let mut identify = None;
@@ -3307,6 +3308,7 @@ impl Studio {
                     && ui.input(|i| i.pointer.press_origin().is_some_and(hit))
                     && !tools::escaped(ui.ctx())
                 {
+                    song_gesture = true;
                     self.drag = Some(tools::Drag::SongStart);
                 }
             }
@@ -3601,7 +3603,9 @@ impl Studio {
         if tracks::field(ui, place, "Commands Keyboard Focus", "a–z", on).clicked() {
             self.board.press_focus(focus::Focus::Commands);
         }
-        if found || on_mark.is_some() {
+        if song_gesture {
+            time_to = None;
+        } else if found || on_mark.is_some() {
             (action, time_to) = (None, None);
         } else if action.is_none()
             && time_to.is_none()
@@ -3630,7 +3634,7 @@ impl Studio {
         }
         // Dragging along the ruler selects that time on every track.
         let last = doc.tracks.len().saturating_sub(1);
-        if !matches!(self.drag, Some(tools::Drag::SongStart))
+        if !song_gesture
             && let Some(pos) = response
                 .interact_pointer_pos()
                 .filter(|_| last < doc.tracks.len())
