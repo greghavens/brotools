@@ -1160,6 +1160,10 @@ pub fn replace_keeping(
         // The file is saved. What goes wrong here leaves a backup too many.
         let _ = backups::keep(path, &backup, known, most);
     }
+    if suffix == ".json" {
+        // The replacement already succeeded even if its optional index cannot be written.
+        let _ = backups::remember(path, &backup, known);
+    }
     Ok(backup)
 }
 /// Gives a file the name of a backup beside it.
