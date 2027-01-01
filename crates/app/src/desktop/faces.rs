@@ -245,8 +245,6 @@ impl Face {
             panels,
         }
     }
-    /// Shows everything and moves what the user moves. A control that changes
-    /// the latency is handed back instead, once its new value is settled.
     /// Hit test before drawing so a shortcut never switches the parameter itself.
     pub fn automation_at(&self, ui: &egui::Ui, s: &Spec) -> Option<u32> {
         let shift = ui.next_widget_position().to_vec2();
@@ -267,6 +265,8 @@ impl Face {
         }
         None
     }
+    /// Shows everything and moves what the user moves. A control that changes
+    /// the latency is handed back instead, once its new value is settled.
     pub fn show(
         &self,
         ui: &mut egui::Ui,
