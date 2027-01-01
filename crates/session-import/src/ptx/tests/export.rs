@@ -509,6 +509,7 @@ fn tempos_markers_and_moves_go_along_in_an_export() {
         start,
         end: None,
         comments: String::new(),
+        general: Default::default(),
     };
     now.locations = vec![place(7, "Refrain é", 234_567), place(2, "Verse", 1)];
     now.locations.push(Location {
