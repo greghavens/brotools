@@ -364,7 +364,7 @@ impl Session {
         let mut line = own.clone();
         line.rest();
         line.routing.sends.clear();
-        line.mute = line.stays_mute() && job.mute && !own.is_master();
+        line.mute = line.stays_mute() && job.mute;
         let mut made = automation::Products::default();
         if job.masters {
             self.apply(&mut line, &self.masters(job.track), &mut made)?;
@@ -387,6 +387,7 @@ impl Session {
         if !job.mute && !job.switched {
             line.mute_points = Default::default();
         }
+        line.stay_open();
         line.fold_mutes(self.sample_rate, false, &mut made)?;
         let track = &mut doc.tracks[job.track];
         track.mute = line.mute;
