@@ -184,6 +184,34 @@ fn a_session_becomes_a_new_ptx_session() {
     );
     // Without a pan it was three decibels louder than one in the center.
     assert!((there.tracks[0].gain - 1.4125).abs() < 0.01);
+    // A duplicate does not get to take a later track's explicit name or output.
+    let mut duplicate = now.clone();
+    for (track, name) in duplicate.tracks.iter_mut().zip(["Lead", "Lead", "Lead 2"]) {
+        track.name = name.into();
+    }
+    duplicate.tracks[1].routing.output = Some("Room".into());
+    duplicate.tracks.push(Track::auxiliary("Room".into()));
+    let named = dir.path().join("Names");
+    let made = as_built(|| export(&duplicate, (&project, &MediaPool::default()), &named)).unwrap();
+    assert_eq!(made.missing.len(), 1, "{:?}", made.missing);
+    assert_eq!(made.missing[0].1, ["name, which is Lead 3 there"]);
+    let saved = open(&made.finish().unwrap(), &Choices::default()).unwrap();
+    let leads = saved
+        .session
+        .tracks
+        .iter()
+        .take(3)
+        .map(|t| (t.name.as_str(), t.routing.output.as_deref()));
+    assert_eq!(
+        leads.collect::<Vec<_>>(),
+        [
+            ("Lead", None),
+            ("Lead 3", Some("Room")),
+            ("Lead 2", Some("Verb"))
+        ]
+    );
+    assert_eq!(duplicate.tracks[1].name, "Lead");
+
     let empty = Session {
         tracks: vec![],
         ..now.clone()
@@ -207,6 +235,45 @@ fn a_session_becomes_a_new_ptx_session() {
             .count(),
         0
     );
+
+    // Reopening an export invokes the ordinary writer. A model must
+    // come from this document and match both the width and depth.
+    let record = |path: &Path, channels, bits, fits| {
+        use super::recordings::{clip, take};
+        let raw = fs::read(path).unwrap();
+        let mut opened = open(path, &Choices::default()).unwrap();
+        let name = format!("Take-{channels}-{bits}.wav");
+        let file = path.parent().unwrap().join("Audio Files").join(&name);
+        take(
+            &file,
+            (channels, bits, hound::SampleFormat::Int),
+            opened.session.sample_rate,
+            480,
+        );
+        opened.session.tracks[0]
+            .clips
+            .push(clip(&name, 960, 0, 480));
+        opened.session.bind_media(&opened.project).unwrap();
+        let out = opened.original.unwrap().rewrite(&opened.session).unwrap();
+        if fits {
+            assert!(out.missing.is_empty(), "{:?}", out.missing);
+            check::indexed(&out.bytes).unwrap();
+            let copy = path.with_file_name("With Take.ptx");
+            fs::write(&copy, &out.bytes).unwrap();
+            let again = open(&copy, &Choices::default()).unwrap();
+            let cuts = &again.session.tracks[0].clips;
+            assert_eq!(cuts.len(), 2);
+            assert_eq!(cuts[1].media, Path::new("Audio Files").join(name));
+            assert_eq!((cuts[1].start, cuts[1].frames), (960, 480));
+        } else {
+            let why =
+                format!("{name}: new recording, the session has none of the same kind to go by");
+            assert!(out.missing.contains(&why), "{:?}", out.missing);
+            assert!(out.bytes == raw);
+        }
+        assert!(fs::read(path).unwrap() == raw);
+    };
+    record(&empty_path, 1, 24, false);
 
     // A real recording can have the same name and length as an old template.
     for (folder, silent) in [("Short", false), ("Silent", true)] {
@@ -268,6 +335,9 @@ fn a_session_becomes_a_new_ptx_session() {
             expected[479] = [0., -0.5];
         }
         assert_eq!(frames, expected);
+        record(&path, 2, 24, true);
+        record(&path, 1, 24, false);
+        record(&path, 2, 16, false);
     }
 
     // Nothing is ever replaced.
