@@ -612,7 +612,28 @@ impl Studio {
     /// paused. The output has room for one of them.
     pub(super) fn start_audition(&mut self, player: Player) -> Result<Playback> {
         self.lend_output();
-        self.open_out(player.sample_rate())?.audition(player)
+        self.open_out(player.sample_rate())?.audition(player, None)
+    }
+    pub(super) fn preview_audio(&mut self, player: Player) -> Result<Playback> {
+        let Some((doc, name)) = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.grouping.audition.as_ref().map(|n| (d, n)))
+        else {
+            return self.start_audition(player);
+        };
+        let path = doc
+            .outputs
+            .iter()
+            .find(|o| &o.name == name && o.wide.is_none())
+            .ok_or("choose a mono or stereo audition path in I/O Setup")?;
+        let pick = audio_io::Pick {
+            first: path.first,
+            stereo: path.stereo,
+        };
+        self.lend_output();
+        self.open_out(player.sample_rate())?
+            .audition(player, Some(pick))
     }
     /// End the transport's stream for a preview. A pause goes on afterwards,
     /// also one that an earlier preview ended.
