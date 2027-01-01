@@ -232,6 +232,42 @@ pub(super) fn edit_keys() -> (Vec<(Modifiers, Key, Do)>, usize) {
     // Held down, only the steps and nudges from here on go on.
     let once = keys.len();
     keys.extend([
+        (
+            far | shift,
+            Key::P,
+            Select::SameKind {
+                down: false,
+                extend: true,
+            }
+            .into(),
+        ),
+        (
+            far | shift,
+            Key::Semicolon,
+            Select::SameKind {
+                down: true,
+                extend: true,
+            }
+            .into(),
+        ),
+        (
+            far,
+            Key::P,
+            Select::SameKind {
+                down: false,
+                extend: false,
+            }
+            .into(),
+        ),
+        (
+            far,
+            Key::Semicolon,
+            Select::SameKind {
+                down: true,
+                extend: false,
+            }
+            .into(),
+        ),
         (far, Key::Quote, Select::Right.into()),
         (far, Key::L, Select::Left.into()),
         (start | shift, Key::P, Select::ExtendUp.into()),
