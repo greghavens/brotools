@@ -1167,7 +1167,7 @@ impl Studio {
                 })
         };
         let mut found = (0..ALL.len()).filter(fits).collect::<Vec<_>>();
-        self.keys.lists.order(own, &mut found);
+        self.keys.lists.order(self, &mut found);
         found
     }
     fn keys_list(&mut self, ui: &mut egui::Ui) {
