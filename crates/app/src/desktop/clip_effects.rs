@@ -221,7 +221,10 @@ impl Studio {
         if toggle {
             self.effects.floating = !floating;
         }
-        let released = !ctx.input(|i| i.pointer.any_down()) && !ctx.wants_keyboard_input();
+        // Slider focus can outlast the keypress. Wait for actual release,
+        // and for numeric text entry to finish, even when the slider keeps focus.
+        let released = ctx.input(|i| !i.pointer.any_down() && i.keys_down.is_empty())
+            && ctx.output(|o| o.ime.is_none());
         if free
             && (apply
                 || self.effects.pending && released && self.effects.live && !self.effects.mixed)
@@ -371,7 +374,30 @@ fn clip_effects_commands_and_storage() -> Result<()> {
     w.studio.effects.floating = true;
     w.studio.effects.draft.controls.insert("trim".into(), 3.);
     w.studio.effects.pending = true;
+    let arrow = |w: &mut tools::tests::Window, pressed: bool| {
+        let event = egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let input = egui::RawInput {
+            events: vec![event],
+            ..Default::default()
+        };
+        let _ = w.ctx.run(input, |ctx| w.studio.effects_panel(ctx, true));
+    };
+    arrow(&mut w, true);
     frame(&mut w);
+    assert!(w.studio.effects.pending);
+    assert!(
+        w.studio.doc.as_ref().unwrap().tracks[1].clips[0]
+            .props
+            .effects
+            .is_none()
+    );
+    arrow(&mut w, false);
     assert_eq!(
         w.studio.doc.as_ref().unwrap().tracks[1].clips[0]
             .props
