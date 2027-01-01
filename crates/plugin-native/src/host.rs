@@ -661,7 +661,7 @@ impl One {
             return Err(format!("it has {count} audio {way}s").into());
         }
         let mut ports = Ports::default();
-        let mut main = vec![];
+        let (mut main, mut names) = (vec![], vec![]);
         for n in 0..count {
             let mut room = AudioPortInfoBuffer::new();
             let port = all.get(&plugin, n, input, &mut room);
@@ -671,9 +671,8 @@ impl One {
             }
             if port.flags.contains(AudioPortFlags::IS_MAIN) {
                 main.push(n as usize);
-            } else if ports.key.is_none() && port.channel_count > 0 {
-                ports.key = Some((n as usize, key_name(port.name)));
             }
+            names.push(key_name(port.name));
             ports.channels.push(port.channel_count as usize);
         }
         ports.main = match (&main[..], count) {
@@ -685,6 +684,10 @@ impl One {
                 return Err(format!("{many} of its {count} audio {way}s are the main one").into());
             }
         };
+        // Only another one can be for a key.
+        let others = names.into_iter().enumerate();
+        let mut others = others.filter(|(n, _)| *n != ports.main && ports.channels[*n] > 0);
+        ports.key = others.next();
         match ports.channels[ports.main] {
             1 | 2 => Ok(ports),
             n => Err(format!("its main {way} has {n} channels, not one or two").into()),
