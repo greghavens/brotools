@@ -307,6 +307,7 @@ impl Session {
             jobs.drain(own.clone());
             let own = reels.drain(own).collect::<Vec<_>>();
             let shape = |mask| adm::Shape {
+                allow_rf64: !options.flac,
                 rate,
                 depth: options.depth,
                 mask,

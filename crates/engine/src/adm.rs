@@ -20,8 +20,82 @@ pub(super) struct Shape {
     pub depth: Depth,
     /// The speakers of its channels, if they are nothing else.
     pub mask: Option<u32>,
+    /// Intermediate WAVs for the FLAC encoder must fit the RIFF reader.
+    pub allow_rf64: bool,
     /// Chunks ahead of the audio.
     pub chunks: Vec<([u8; 4], Vec<u8>)>,
+}
+/// The RIFF length excludes its signature and size. The data length excludes the
+/// pad byte. For RF64, ds64 follows WAVE and adds 36 bytes to the RIFF length.
+fn wave_header(
+    out: &mut impl std::io::Write,
+    chunks: &[u8],
+    bytes: u64,
+    frames: u64,
+    allow_rf64: bool,
+) -> Result<()> {
+    let whole = bytes
+        .checked_add(bytes % 2)
+        .and_then(|n| n.checked_add(chunks.len() as u64))
+        .and_then(|n| n.checked_add(12))
+        .ok_or("WAV length overflow")?;
+    let size = if let Ok(short) = u32::try_from(whole) {
+        out.write_all(b"RIFF")?;
+        out.write_all(&short.to_le_bytes())?;
+        out.write_all(b"WAVE")?;
+        u32::try_from(bytes)?
+    } else {
+        if !allow_rf64 {
+            return Err(
+                "the surround mix is too long for FLAC conversion. Choose WAV for RF64".into(),
+            );
+        }
+        let total = whole.checked_add(36).ok_or("RF64 length overflow")?;
+        out.write_all(b"RF64")?;
+        out.write_all(&u32::MAX.to_le_bytes())?;
+        out.write_all(b"WAVEds64")?;
+        out.write_all(&28u32.to_le_bytes())?;
+        out.write_all(&total.to_le_bytes())?;
+        out.write_all(&bytes.to_le_bytes())?;
+        out.write_all(&frames.to_le_bytes())?;
+        out.write_all(&0u32.to_le_bytes())?;
+        u32::MAX
+    };
+    out.write_all(chunks)?;
+    out.write_all(b"data")?;
+    out.write_all(&size.to_le_bytes())?;
+    Ok(())
+}
+#[test]
+fn rf64_includes_chunk_sizes_and_odd_audio_padding() -> Result<()> {
+    let chunks = b"fmt \0\0\0\0axml\x01\0\0\0x\0";
+    let fits = u64::from(u32::MAX) - 1 - 12 - chunks.len() as u64;
+    let mut out = Vec::new();
+    wave_header(&mut out, chunks, fits, fits / 2, true)?;
+    assert_eq!(&out[..4], b"RIFF");
+    assert_eq!(&out[4..8], &(u32::MAX - 1).to_le_bytes());
+    assert_eq!(&out[8..12], b"WAVE");
+    assert_eq!(&out[12..12 + chunks.len()], chunks);
+    assert_eq!(&out[out.len() - 4..], &(fits as u32).to_le_bytes());
+    for bytes in [fits + 1, 1 << 33] {
+        out.clear();
+        assert!(wave_header(&mut out, chunks, bytes, bytes / 3, false).is_err());
+        assert!(out.is_empty());
+        wave_header(&mut out, chunks, bytes, bytes / 3, true)?;
+        assert_eq!(&out[..4], b"RF64");
+        assert_eq!(&out[4..8], &[255; 4]);
+        assert_eq!(&out[8..16], b"WAVEds64");
+        assert_eq!(&out[16..20], &28u32.to_le_bytes());
+        let whole = out.len() as u64 - 8 + bytes.next_multiple_of(2);
+        assert_eq!(&out[20..28], &whole.to_le_bytes());
+        assert_eq!(&out[28..36], &bytes.to_le_bytes());
+        assert_eq!(&out[36..44], &(bytes / 3).to_le_bytes());
+        assert_eq!(&out[44..48], &[0; 4]);
+        assert_eq!(&out[48..48 + chunks.len()], chunks);
+        assert_eq!(&out[out.len() - 8..out.len() - 4], b"data");
+        assert_eq!(&out[out.len() - 4..], &[255; 4]);
+    }
+    Ok(())
 }
 /// Puts these channels into one file, each a side of a reel in float.
 pub(super) fn combine(
@@ -37,11 +111,12 @@ pub(super) fn combine(
     }
     let frames = all.first().map_or(0, |r| r.len() as u64 / 2);
     let size = u64::from(shape.depth.bytes());
-    let bytes = frames * size * picks.len() as u64;
-    let extra: u64 = shape.chunks.iter().map(|c| c.1.len() as u64 + 9).sum();
-    if picks.is_empty() || picks.len() > MOST || bytes + extra + 100 > u64::from(u32::MAX) {
-        return Err("so many channels are too long for one WAV file".into());
+    if picks.is_empty() || picks.len() > MOST {
+        return Err(format!("a WAV file takes between 1 and {MOST} channels").into());
     }
+    let bytes = frames
+        .checked_mul(size * picks.len() as u64)
+        .ok_or("WAV length overflow")?;
     let float = shape.depth == Depth::Float;
     let align = picks.len() as u16 * size as u16;
     let mut format = Vec::new();
@@ -49,7 +124,13 @@ pub(super) fn combine(
     format.extend(shape.mask.map_or(plain, |_| 0xfffe).to_le_bytes());
     format.extend((picks.len() as u16).to_le_bytes());
     format.extend(shape.rate.to_le_bytes());
-    format.extend((shape.rate * u32::from(align)).to_le_bytes());
+    format.extend(
+        shape
+            .rate
+            .checked_mul(u32::from(align))
+            .ok_or("WAV byte rate overflow")?
+            .to_le_bytes(),
+    );
     format.extend(align.to_le_bytes());
     format.extend((size as u16 * 8).to_le_bytes());
     if let Some(mask) = shape.mask {
@@ -59,23 +140,18 @@ pub(super) fn combine(
         format.extend(plain.to_le_bytes());
         format.extend([0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]);
     }
-    let mut head = b"WAVEfmt ".to_vec();
+    let mut head = b"fmt ".to_vec();
     head.extend((format.len() as u32).to_le_bytes());
     head.extend(format);
     for (name, body) in &shape.chunks {
         head.extend(name);
-        head.extend((body.len() as u32).to_le_bytes());
+        head.extend(u32::try_from(body.len())?.to_le_bytes());
         head.extend(body);
         head.resize(head.len().next_multiple_of(2), 0);
     }
-    head.extend(b"data");
-    head.extend((bytes as u32).to_le_bytes());
     let file = tempfile::NamedTempFile::new_in(folder)?;
     let mut out = BufWriter::new(file.as_file());
-    out.write_all(b"RIFF")?;
-    let whole = head.len() as u64 + bytes.next_multiple_of(2);
-    out.write_all(&(whole as u32).to_le_bytes())?;
-    out.write_all(&head)?;
+    wave_header(&mut out, &head, bytes, frames, shape.allow_rf64)?;
     let mut now = vec![[0f32; 2]; all.len()];
     for n in 0..frames {
         if n.is_multiple_of(1 << 14) {
@@ -460,6 +536,7 @@ impl Session {
             rate,
             depth: Depth::Int24,
             mask: None,
+            allow_rf64: true,
             chunks: vec![(*b"axml", text.into_bytes()), (*b"chna", table)],
         };
         let file = combine(&options.folder, &reels, &picks, &shape, watch)?;
