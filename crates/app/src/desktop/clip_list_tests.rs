@@ -86,6 +86,48 @@ fn listed() -> Result<Window> {
     w.frame(vec![]);
     Ok(w)
 }
+#[test]
+fn selected_clips_export_without_touching_existing_files() -> Result<()> {
+    let w = listed()?;
+    let doc = doc(&w);
+    let project = &w.studio.path;
+    let folder = tempfile::tempdir()?;
+    let dest = folder.path();
+    let clips = doc
+        .loose
+        .iter()
+        .take(2)
+        .map(Clip::off_track)
+        .collect::<Vec<_>>();
+    let keep = dest.join("Anna-01.wav");
+    std::fs::write(&keep, b"other audio")?;
+    let files = doc.export_listed(project, &clips, dest, &Default::default())?;
+    assert_eq!(files.len(), 2);
+    for (n, file) in files.iter().enumerate() {
+        let (spec, frames) = brotools_engine::inspect_wav(file)?;
+        assert_eq!(
+            (spec.channels, spec.bits_per_sample, frames),
+            (n as u16 + 1, 32, 24000)
+        );
+    }
+    let defs = dest.join("Definitions.json");
+    definitions_to(project, doc.sample_rate, &clips, &defs)?;
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&defs)?)?;
+    assert_eq!(
+        serde_json::from_value::<Vec<Clip>>(json["clips"].clone())?,
+        clips
+    );
+    assert!(definitions_to(project, doc.sample_rate, &[], &defs).is_err());
+    let mut bad = clips;
+    bad[1].media = "missing.wav".into();
+    assert!(
+        doc.export_listed(project, &bad, dest, &Default::default())
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(dest)?.count(), 4);
+    assert_eq!(std::fs::read(keep)?, b"other audio");
+    Ok(())
+}
 fn spot(w: &mut Window, name: &str) -> Result<Pos2> {
     // The list is below the tracks, which can show the same name.
     let texts = w.shapes(vec![]);
