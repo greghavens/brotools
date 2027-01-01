@@ -602,7 +602,7 @@ impl Studio {
                 .flat_map(|d| &d.outputs)
                 // The pair that it is folded down to, if the device has no more.
                 .flat_map(|o| last_of(o).into_iter().chain([spot(o).last()]))
-                .chain(self.sync.code_output())
+                .chain(self.sync.code_output(self.io.output.as_ref()))
                 .collect(),
         }
     }
@@ -784,6 +784,8 @@ impl Studio {
             self.inputs.thru.connect(out.wire.take());
             self.ears.out = Some((route, out));
         }
+        // The callback knows of it before it gets anything that plays.
+        self.reserve_code()?;
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
     }
     /// Something is about to play or record that has nothing to do with what played
@@ -832,6 +834,7 @@ impl Studio {
             };
             format!("{name} is not heard: {device} has no output {at}")
         });
+        let lost = lost.chain(self.silent_code());
         let lost = lost.collect::<Vec<_>>().join(" · ");
         (!lost.is_empty()).then_some(lost)
     }
@@ -995,12 +998,35 @@ impl Studio {
         self.turn_thru();
     }
     /// Has the timecode read from its input, and generated on its output.
+    /// Keeps the channel for the generated timecode free of all else, on the device that it
+    /// was chosen for and on no other.
+    fn reserve_code(&mut self) -> Result<()> {
+        let clock = self.doc.as_ref().map(|d| (d.timecode, d.sample_rate));
+        let Some((route, out)) = &mut self.ears.out else {
+            return Ok(());
+        };
+        let own = self.sync.code_output(route.device.as_ref());
+        let own = own.filter(|n| !self.ears.stands_in && usize::from(*n) < out.channels);
+        out.encode(own.zip(clock).map(|(n, (code, hz))| (n, code, hz)))
+    }
+    /// Why the timecode that is to be generated goes nowhere.
+    fn silent_code(&self) -> Option<String> {
+        let (device, n) = self.sync.coded_output()?;
+        let (route, out) = self.ears.out.as_ref()?;
+        let why = match () {
+            () if self.ears.stands_in || route.device != *device => "its device is not in use",
+            () if usize::from(n) >= out.channels => "the device is open without that channel",
+            () => return None,
+        };
+        Some(format!(
+            "LTC is not generated on output {}: {why}",
+            u32::from(n) + 1
+        ))
+    }
     fn tap_code(&mut self, ctx: &egui::Context) {
         let clock = self.doc.as_ref().map(|d| (d.timecode, d.sample_rate));
-        if let Some((_, out)) = &mut self.ears.out {
-            let output = self.sync.code_output().zip(clock);
-            // A device that does not answer is told of by whoever plays on it.
-            let _ = out.encode(output.map(|(n, (code, hz))| (n, code, hz)));
+        if let Err(e) = self.reserve_code() {
+            self.status = format!("Error · LTC is not generated: {e}");
         }
         let ear = self.ears.ear.as_mut().map(|e| &mut e.1);
         self.sync.tap(ear, clock.map(|c| c.1), ctx);
