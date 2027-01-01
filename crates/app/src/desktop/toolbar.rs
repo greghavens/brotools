@@ -40,6 +40,7 @@ pub(super) enum Part {
     Midi,
     Sync,
     Meters,
+    Input,
 }
 const fn group(
     part: Part,
@@ -63,6 +64,11 @@ pub(super) const GROUPS: &[arrange::Group<Part>] = &[
     group(Part::Midi, "midi", Some(("MIDI Controls", false))),
     group(Part::Sync, "sync", Some(("Synchronization", false))),
     group(Part::Meters, "meters", Some(("Output Meters", false))),
+    group(
+        Part::Input,
+        "midi-input",
+        Some(("MIDI Input Display", false)),
+    ),
 ];
 /// The button of the toolbar's own menu, in its upper right corner.
 const CORNER: f32 = 13.;
@@ -79,6 +85,7 @@ pub(super) fn size(part: Part) -> (f32, f32) {
         Part::Midi => (162., CORNER),
         Part::Sync => (116., CORNER),
         Part::Meters => (48., CORNER),
+        Part::Input => (176., CORNER),
     }
 }
 
@@ -128,6 +135,30 @@ impl Studio {
                     self.midi_controls(ui, o + vec2(0., 34.), false);
                 }
                 Part::Meters => self.output_meter(ui, o + vec2(0., 17.), false),
+                Part::Input => {
+                    let place = at(o, 14., 7., 54., 160.);
+                    well(ui, place);
+                    let (port, message) = self
+                        .inputs
+                        .display()
+                        .unwrap_or_else(|| ("MIDI Input", "Waiting…".into()));
+                    let clipped = ui
+                        .painter()
+                        .with_clip_rect(ui.clip_rect().intersect(place.shrink(4.)));
+                    for (y, value, color) in
+                        [(30., port, NUMBER_DIM), (51., message.as_str(), NUMBER)]
+                    {
+                        clipped.text(
+                            o + vec2(15., y),
+                            Align2::LEFT_CENTER,
+                            value,
+                            egui::FontId::proportional(11.),
+                            color,
+                        );
+                    }
+                    ui.interact(place, ui.id().with("last midi"), egui::Sense::hover())
+                        .on_hover_text(port);
+                }
                 Part::Sync => {
                     let word = |ui: &mut egui::Ui, place: Rect, look: Key<'_>| {
                         let press = key(ui, place, look);
@@ -188,7 +219,7 @@ impl Studio {
         let mut changed = bar.choice(ui, Part::Zoom);
         changed |= bar.choice(ui, Part::Quantize);
         changed |= bar.choice(ui, Part::Transport);
-        for part in [Part::Midi, Part::Sync, Part::Meters] {
+        for part in [Part::Midi, Part::Sync, Part::Meters, Part::Input] {
             changed |= bar.choice(ui, part);
         }
         menus::later(
@@ -199,7 +230,6 @@ impl Studio {
                 "EUCON",
                 "Renderer",
                 "Expanded Transport",
-                "MIDI Input Display",
             ],
         );
         ui.checkbox(&mut self.universe.open, "Universe");
