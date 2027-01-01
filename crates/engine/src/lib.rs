@@ -1496,6 +1496,7 @@ impl Player {
                     t.retarget(level, (self.rate / 200).max(1));
                 }
             }
+            self.graph.iter().for_each(|g| g.align(trims));
         }
         if let Some(graph) = &mut self.graph {
             graph.aim();
@@ -1551,7 +1552,8 @@ impl Player {
         }
         self.monitor = Some(
             (0..self.curves.len())
-                .map(|i| self.mixer.read(i).map(automation::Trim::fixed))
+                .map(|i| self.mixer.read(self.mixer.lead(i)))
+                .map(|levels| levels.map(automation::Trim::fixed))
                 .collect(),
         );
         if let Some(graph) = &mut self.graph {
