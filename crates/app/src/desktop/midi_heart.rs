@@ -100,7 +100,7 @@ pub(super) struct View {
     /// What tracks take from keyboards.
     pub hears: Vec<(Listen, u64)>,
     /// The keyboard that is this very device, which sounds by itself.
-    pub echo: Option<Arc<str>>,
+    pub echo: Vec<Arc<str>>,
     pub hz: u32,
 }
 
@@ -183,6 +183,8 @@ pub(super) struct Heart {
     cursors: BTreeMap<u64, Cursor>,
     /// How far it has got, in played frames.
     sent: i64,
+    last_run: Option<u64>,
+    wrapped: u64,
 }
 /// What comes next, the first of all. Ends go ahead of what begins with the same frame.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -201,6 +203,8 @@ impl Heart {
             line: None,
             cursors: BTreeMap::new(),
             sent: 0,
+            last_run: None,
+            wrapped: 0,
         }
     }
     pub fn is_open(&self) -> bool {
@@ -221,6 +225,11 @@ impl Heart {
                 has.live.clear();
             }
             self.release(channel, |_| false)?;
+        }
+        if let Some((line, _)) = &place
+            && self.last_run != Some(line.run)
+        {
+            return self.begin(Some(line.clone()));
         }
         self.join(place.map(|p| (p.0, p.1.floor() as i64)))
     }
@@ -370,9 +379,10 @@ impl Heart {
         for channel in self.channels() {
             let mut until = vec![];
             let notes = self.has.get(&channel).map_or(&[][..], |h| &h.notes);
+            let mut used = std::collections::BTreeSet::new();
             for note in notes {
                 until.push(match &note.owner {
-                    Owner::Track { .. } => self.still(channel, note).map(Some),
+                    Owner::Track { .. } => self.still(channel, note, &mut used).map(Some),
                     Owner::Keys {
                         port,
                         channel: from,
@@ -399,7 +409,12 @@ impl Heart {
         Ok(())
     }
     /// When a note of a track ends, if that still has it and it still sounds.
-    fn still(&self, channel: u8, note: &Note) -> Option<i64> {
+    fn still(
+        &self,
+        channel: u8,
+        note: &Note,
+        used: &mut std::collections::BTreeSet<(u64, u64, usize)>,
+    ) -> Option<i64> {
         let Owner::Track { mark, start, turn } = note.owner else {
             return None;
         };
@@ -410,9 +425,13 @@ impl Heart {
         }
         let events = &lane.spoken.events;
         let from = events.partition_point(|e| e.0 < start);
-        let mut same = events[from..].iter().take_while(|e| e.0 == start);
-        let end = same.find_map(|e| match e.1 {
-            What::Note { key, end, .. } if key == note.key => Some(end),
+        let same = events[from..].iter().take_while(|e| e.0 == start);
+        let end = same.enumerate().find_map(|(i, e)| match e.1 {
+            What::Note { key, end, .. }
+                if key == note.key && used.insert((mark, turn, from + i)) =>
+            {
+                Some(end)
+            }
             _ => None,
         })?;
         Some(ends(line, turn, start, end) + lane.later).filter(|at| *at > self.sent)
@@ -433,7 +452,7 @@ impl Heart {
             .lanes
             .iter()
             .filter(|l| l.is_on(&self.name, channel));
-        self.view.echo.as_ref() != Some(port) && lanes.any(|l| wants(l) && self.is_open_lane(l))
+        !self.view.echo.contains(port) && lanes.any(|l| wants(l) && self.is_open_lane(l))
     }
 
     /// Each track goes on behind what has been sent by now.
@@ -464,6 +483,8 @@ impl Heart {
                 has.sound.program = None;
             }
         }
+        self.last_run = line.as_ref().map(|l| l.run);
+        self.wrapped = 0;
         self.line = line;
         self.aim();
         self.settle()
@@ -562,6 +583,10 @@ impl Heart {
         let mut cursor = self.cursor(&lane);
         if let Due::Turn { .. } = due {
             cursor.turn += 1;
+            if cursor.turn > self.wrapped {
+                self.leave(|_| true)?;
+                self.wrapped = cursor.turn;
+            }
             let start = line.turn(cursor.turn).start;
             cursor.next = lane.spoken.events.partition_point(|e| e.0 < start);
             self.cursors.insert(lane.mark, cursor);
@@ -690,6 +715,13 @@ impl Heart {
                 0xa => self.raw(channel, bytes)?,
                 kind => {
                     self.set(channel, bytes)?;
+                    if kind == 11 && first == 121 {
+                        self.has
+                            .entry(channel)
+                            .or_default()
+                            .live
+                            .retain(|l| rest(l.2.0, l.2.1).is_none());
+                    }
                     let number = if kind == 0xb { first } else { 0 };
                     let what = (status & 0xf0, number);
                     if let Some(rest) = rest(what.0, number) {
