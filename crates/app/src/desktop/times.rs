@@ -791,6 +791,7 @@ mod tests {
             start: 144_000,
             events: vec![],
             spread: vec![],
+            was: vec![],
         }));
         w.studio.score = brotools_engine::midi::Score::compile(doc)?;
         let doc = doc.clone();
