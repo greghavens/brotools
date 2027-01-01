@@ -237,6 +237,13 @@ impl Session {
                 let clip = &mut doc.tracks[t].clips[c];
                 clip.in_force()?;
                 clip.gain *= by;
+                let rest = clip.gain / MAX_CLIP_GAIN;
+                if rest > 1. && !clip.props.line.is_empty() {
+                    // The line takes what the one value has no room for.
+                    let mut line = clip.props.line.to_vec();
+                    line.iter_mut().for_each(|p| p.gain *= rest);
+                    (clip.gain, clip.props.line) = (MAX_CLIP_GAIN, line.into());
+                }
                 clip.settle_gain()?;
             }
             for (t, c) in parts {
@@ -265,6 +272,7 @@ impl Session {
                     continue;
                 }
                 clip.in_force()?;
+                clips::loud(clip)?;
                 let mut line = clip.props.line.to_vec();
                 let frame = clip.offset + (at - clip.start);
                 let n = line.partition_point(|p| p.frame < frame);
