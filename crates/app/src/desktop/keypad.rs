@@ -486,7 +486,7 @@ impl Studio {
         typed.push(char::from(b'0' + digit));
         self.keypad.typed = Some((typed, now));
     }
-    fn recall_number(&mut self, typed: &str, free: bool) {
+    pub(super) fn recall_number(&mut self, typed: &str, free: bool) {
         if !free || self.records_now() {
             let why = match self.records_now() {
                 true => live::BUSY,

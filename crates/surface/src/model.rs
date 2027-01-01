@@ -2,11 +2,35 @@
 use crate::Button;
 use std::collections::BTreeSet;
 
+/// What a control turns, as the application names it. It comes back with everything that
+/// a hand does there, so nothing of that can reach another control.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Bond(pub [u64; 4]);
+/// What a fader or a knob of a strip is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum On {
+    /// The volume or the pan of its track.
+    #[default]
+    Own,
+    Bond(Bond),
+    Nothing,
+}
+impl On {
+    pub(crate) fn target(self, track: Option<u64>) -> Option<Target> {
+        match self {
+            Self::Own => track.map(Target::Track),
+            Self::Bond(bond) => Some(Target::Bond(bond)),
+            Self::Nothing => None,
+        }
+    }
+}
+
 /// A fader's owner. Tracks carry whatever stable number the application
 /// gives them in [`Track::id`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
     Track(u64),
+    Bond(Bond),
     Master,
 }
 
@@ -34,30 +58,76 @@ pub enum Wheel {
 pub enum Event {
     /// A hand took hold of a fader or let go of it. Every hold ends, even
     /// when the unit is unplugged or the bank moves under the hand.
-    Touch { on: Target, held: bool },
+    Touch {
+        on: Target,
+        held: bool,
+    },
     /// Fader travel from 0 at the bottom to 1 at the top. Use the taper of the
     /// on-screen fader so both agree.
-    Fader { on: Target, position: f32 },
+    Fader {
+        on: Target,
+        position: f32,
+    },
     /// Clicks of the V-Pot above a track, clockwise positive.
-    Pan { track: u64, ticks: i32 },
+    Pan {
+        track: u64,
+        ticks: i32,
+    },
     /// A pan knob with ends was turned. -1 is left and 1 is right.
-    PanTo { track: u64, at: f32 },
+    PanTo {
+        track: u64,
+        at: f32,
+    },
+    /// Clicks of a knob with a bond, where it was turned to if it has ends, from 0 to 1,
+    /// and that it was pressed.
+    Turn {
+        on: Bond,
+        ticks: i32,
+    },
+    TurnTo {
+        on: Bond,
+        at: f32,
+    },
+    Push {
+        on: Bond,
+    },
     /// A strip button went down.
-    Strip { track: u64, key: StripKey },
+    Strip {
+        track: u64,
+        key: StripKey,
+    },
     /// A mixer changed a mute or solo of its own. Take over the state instead
     /// of switching to the other one.
-    Set { track: u64, key: StripKey, on: bool },
+    Set {
+        track: u64,
+        key: StripKey,
+        on: bool,
+    },
     /// Transport and every other button. Every press ends in a release.
-    Button { button: Button, down: bool },
+    Button {
+        button: Button,
+        down: bool,
+    },
     /// The first strip now shows this position in the track list.
-    Bank { first: usize },
+    Bank {
+        first: usize,
+    },
     /// Clicks of the jog wheel, clockwise positive.
-    Jog { wheel: Wheel, ticks: i32 },
-    /// Clicks of a plug-in parameter knob. HUI has four, and a scroll knob
-    /// numbered 4.
-    Parameter { knob: u8, ticks: i32 },
+    Jog {
+        wheel: Wheel,
+        ticks: i32,
+    },
+    /// Clicks of a plug-in parameter knob without a bond. HUI has four, and a
+    /// scroll knob numbered 4.
+    Parameter {
+        knob: u8,
+        ticks: i32,
+    },
     /// A unit answered or stopped answering.
-    Link { unit: usize, up: bool },
+    Link {
+        unit: usize,
+        up: bool,
+    },
 }
 
 /// What the lights around a V-Pot show.
@@ -73,6 +143,17 @@ pub enum Pot {
     Width(f32),
 }
 
+impl Pot {
+    /// Where a knob with ends stands for it, from 0 to 1.
+    pub(crate) fn place(self) -> Option<f32> {
+        match self {
+            Self::Pan(at) => Some((at + 1.) / 2.),
+            Self::Level(at) => Some(at),
+            Self::Off | Self::Width(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Track {
     /// Unique, and unchanged while the track exists.
@@ -82,7 +163,9 @@ pub struct Track {
     pub value: String,
     /// Fader travel from 0 to 1.
     pub fader: f32,
+    pub fader_on: On,
     pub pot: Pot,
+    pub pot_on: On,
     pub mute: bool,
     pub solo: bool,
     pub arm: bool,
@@ -99,7 +182,9 @@ impl Default for Track {
             name: String::new(),
             value: String::new(),
             fader: 0.,
+            fader_on: On::Own,
             pot: Pot::Off,
+            pot_on: On::Own,
             mute: false,
             solo: false,
             arm: false,
@@ -226,11 +311,29 @@ impl Counter {
     }
 }
 
+/// A knob that belongs to no track.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Knob {
+    /// Both are shown in place of those of the track below.
+    pub name: String,
+    pub value: String,
+    pub pot: Pot,
+    /// The same as travel of a fader, from 0 to 1.
+    pub fader: f32,
+    pub on: On,
+}
 /// Everything the units can show. Give all tracks in mixer order: the surface
 /// picks the ones in view.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct State {
     pub tracks: Vec<Track>,
+    /// What the knobs turn from the left on, over all units, if that is nothing of the
+    /// tracks. Knobs without an entry do nothing then.
+    pub knobs: Option<Vec<Knob>>,
+    /// The faders have those, and the knobs are for the tracks.
+    pub flip: bool,
+    /// Lights around the four parameter knobs of a HUI, and what they turn.
+    pub parameters: [(Pot, On); 4],
     /// Travel of the master fader, from 0 to 1.
     pub master: f32,
     /// Buttons that are lit. A remapped button lights with its new function.
