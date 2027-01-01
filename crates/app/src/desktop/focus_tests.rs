@@ -354,3 +354,56 @@ fn sides_that_disagree_are_not_crossfaded() -> Result<()> {
     assert_eq!(w.studio.doc, before);
     Ok(())
 }
+
+#[test]
+fn number_keys_follow_the_preset_preference() -> Result<()> {
+    let mut w = window(0)?;
+    w.frame(vec![]);
+    assert!(!w.studio.preferences.usual.effects_keys);
+    let mut effect = brotools_engine::ClipEffects::default();
+    effect.controls.insert("trim".into(), 3.);
+    w.studio.preferences.effects[1] = Some(effect.clone());
+    w.studio.zooming.presets[1] = 1.;
+    let applied = |w: &Window| {
+        w.studio.doc.as_ref().unwrap().tracks[0].clips[0]
+            .props
+            .effects
+            .clone()
+    };
+    let both = Modifiers {
+        ctrl: true,
+        mac_cmd: true,
+        command: true,
+        ..Default::default()
+    };
+    for (focus, preferred, other) in [
+        (Focus::Commands, Modifiers::NONE, Modifiers::COMMAND),
+        (Focus::Off, start::START, both),
+    ] {
+        for effects in [false, true] {
+            w.studio.board.focus = focus;
+            w.studio.preferences.usual.effects_keys = effects;
+            w.studio.pick_clip(0, 0);
+            w.studio.zoom = 1.;
+            let (zoom, fx) = if effects {
+                (other, preferred)
+            } else {
+                (preferred, other)
+            };
+            press(&mut w, Key::Num2, zoom);
+            assert!(w.studio.zoom > 1.);
+            assert!(applied(&w).is_none());
+            let zoomed = w.studio.zoom;
+            press(&mut w, Key::Num2, fx);
+            assert_eq!(applied(&w).as_deref(), Some(&effect), "{}", w.studio.status);
+            assert_eq!(w.studio.zoom, zoomed);
+            assert!(!w.studio.setup.open);
+            w.studio.run(Action::Undo(false))?;
+            assert!(applied(&w).is_none());
+        }
+    }
+    press(&mut w, Key::Num4, start::START);
+    assert!(w.studio.status.contains("empty"));
+    assert!(applied(&w).is_none());
+    Ok(())
+}
