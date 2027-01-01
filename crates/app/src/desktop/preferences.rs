@@ -776,21 +776,21 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
         }
         Page::Editing => {
             zoom_toggle::page(ui, all, &mut draft.zoom);
-            let head = at(254., 14., 16., 200.).left_center();
+            let head = at(246., 14., 16., 130.).left_center();
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Automation");
             let name = "Double-Click Selects Automation Breakpoints";
-            check(ui, at(252., 152., 20., 380.), &mut draft.points, name);
-            let head = at(284., 14., 16., 200.).left_center();
+            check(ui, at(244., 152., 20., 380.), &mut draft.points, name);
+            let head = at(268., 14., 16., 130.).left_center();
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, "Memory Locations");
             check(
                 ui,
-                at(282., 152., 20., 380.),
+                at(266., 152., 20., 380.),
                 &mut draft.locations.auto,
                 "Auto-Name Memory Locations When Playing",
             );
             check(
                 ui,
-                at(306., 152., 20., 380.),
+                at(288., 152., 20., 380.),
                 &mut draft.locations.marker,
                 "Default To Marker",
             );
