@@ -91,7 +91,8 @@ struct Work {
 }
 enum Done {
     Render(Session, Vec<PathBuf>, MediaPool),
-    Preview(Session, MediaPool, tempfile::TempDir, u64),
+    /// With the frame of the session that it begins at.
+    Preview((Session, u64), MediaPool, tempfile::TempDir, u64),
 }
 struct Preview {
     owner: u64,
@@ -304,7 +305,8 @@ impl Studio {
             if !job.reverse {
                 let folder = std::path::Path::new("");
                 let quick = Progress::default();
-                let doc = job.preview(&before, &path, &mut self.pool, &target, folder, &quick)?;
+                let doc =
+                    job.preview_at(&before, &path, &mut self.pool, &target, folder, &quick)?;
                 return self.play_preview(own.id, job, doc, None);
             }
         }
@@ -323,7 +325,8 @@ impl Studio {
                     if preview {
                         let folder = tempfile::tempdir()?;
                         let at = folder.path().canonicalize()?;
-                        let made = job.preview(&doc, &project, &mut pool, &target, &at, &told)?;
+                        let made =
+                            job.preview_at(&doc, &project, &mut pool, &target, &at, &told)?;
                         return Ok(Done::Preview(made, pool, folder, owner));
                     }
                     let mut made = doc;
@@ -348,10 +351,13 @@ impl Studio {
         &mut self,
         owner: u64,
         job: AudioSuite,
-        doc: Session,
+        (doc, from): (Session, u64),
         folder: Option<tempfile::TempDir>,
     ) -> Result<()> {
         let mut player = doc.metered(&self.path, &mut self.pool)?;
+        if let Some(session) = &self.doc {
+            player.follow_tempo_of(session, from)?;
+        }
         player.set_loop(Some(0..player.end()))?;
         let play = if self.deaf() {
             None
@@ -442,7 +448,7 @@ impl Studio {
             Err(e) => Err(e.into()),
             Ok(Done::Preview(doc, pool, folder, owner)) => {
                 let own = self.suites.open.iter().find(|s| s.id == owner);
-                let job = own.map(|s| s.order(doc.sample_rate));
+                let job = own.map(|s| s.order(doc.0.sample_rate));
                 self.pool = pool;
                 job.map_or(Ok(()), |job| {
                     self.play_preview(owner, job, doc, Some(folder))

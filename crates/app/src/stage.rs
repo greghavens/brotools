@@ -644,6 +644,12 @@ impl Stage {
                 let (width, way) = (h.channels, h.way);
                 h.read(count).map(|all| (all, width, way))
             });
+            // Ahead of its first frame, and for what is tried, nothing rolls.
+            let on = self
+                .now
+                .as_ref()
+                .filter(|p| p.wait == 0 && !p.retiring && !p.aside);
+            let rolls = on.and_then(|p| p.player.rolls());
             let (keys, cue) = match &mut self.now {
                 Some(p) => p.beside(count),
                 None => (None, None),
@@ -652,6 +658,7 @@ impl Stage {
             let voices = [(&mut self.voice, true), (&mut self.before, false)];
             for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
                 if let Some(voice) = voice {
+                    voice.strips.rolls = rolls;
                     let spare = [&mut one[..count], &mut two[..count]];
                     voice
                         .strips

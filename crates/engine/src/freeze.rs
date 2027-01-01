@@ -167,6 +167,15 @@ impl Session {
         if kept && (self.has_clicks() || next.has_clicks()) && self.accents() != next.accents() {
             return Err("the meter cannot change while a click may be frozen".into());
         }
+        if kept && (self.follows_tempo() || next.follows_tempo()) {
+            let map = |doc: &Self| -> Result<plugins::Map> {
+                Ok(midi::Score::compile(doc)?.tempo_map(doc))
+            };
+            if map(self)? != map(next)? {
+                let why = "the meter cannot change while a plug-in that follows it may be frozen";
+                return Err(why.into());
+            }
+        }
         Ok(())
     }
     /// A number no frozen track has.
