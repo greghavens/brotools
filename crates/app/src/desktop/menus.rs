@@ -499,6 +499,14 @@ impl Studio {
                         self.open_midi_editor(track);
                     }
                 }
+                let keyboard = egui::Button::new("MIDI Keyboard")
+                    .selected(self.inputs.keyboard.open)
+                    .shortcut_text("Shift+K");
+                if ui.add_enabled(open, keyboard).clicked() {
+                    self.inputs.keyboard.open = !self.inputs.keyboard.open;
+                    ui.close();
+                    ui.ctx().request_repaint();
+                }
                 let list = egui::Button::new("MIDI Event List").selected(self.event_list.open);
                 let list = list.shortcut_text(key_table::shown(ui.ctx(), "", "Alt+="));
                 if ui.add_enabled(midi.is_some(), list).clicked() {
