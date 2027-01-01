@@ -213,13 +213,24 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
         }
         for edit in edits {
             let voice = live.tracks[0].clips[0].stretched();
+            let original = if matches!(edit, WarpEdit::Relocate(..)) {
+                Some(heard(&live, &mut MediaPool::default(), 0, false)?)
+            } else {
+                None
+            };
             let edit = [(own, edit)];
             written.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
             let before = files()?;
             live.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
             assert_eq!(files()?, before);
-            if matches!(edit[0].1, WarpEdit::Relocate(..)) {
+            if let Some(original) = original {
                 assert_eq!(live.tracks[0].clips[0].stretched(), voice);
+                let place = dir.path().join(format!("Relocated {how:?}.brotools"));
+                live.save_new(&place)?;
+                let reopened = Session::load(&place)?;
+                assert_eq!(reopened, live);
+                let moved = heard(&reopened, &mut MediaPool::default(), 0, false)?;
+                assert!(original == moved, "{how:?} relocation changed live samples");
             }
             let (a, b) = (&written.tracks[0].clips[0], &live.tracks[0].clips[0]);
             assert_eq!((a.start, a.offset, a.frames), (b.start, b.offset, b.frames));
