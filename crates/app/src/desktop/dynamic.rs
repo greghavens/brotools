@@ -67,6 +67,7 @@ impl Studio {
             return;
         }
         self.dynamic.on ^= true;
+        self.keep_dynamic();
         self.dynamic.sought = false;
         if self.dynamic.on {
             self.dynamic.links = self.split.is_none();
@@ -232,7 +233,24 @@ impl Studio {
             self.dynamic.sought = (self.paused || self.aside) && self.alone.is_none();
         }
         if let Some(own) = self.loopable().filter(|_| self.cycle.enabled) {
+            let start = own.start;
             self.cycle.recall(Some(own));
+            if self.preferences.jump
+                && self.playback.is_some()
+                && !self.paused
+                && self.alone.is_none()
+                && !self.sync.leads()
+            {
+                let marker = self.dynamic.at;
+                self.dynamic.at = start;
+                self.sync.jumped = true;
+                let result = self.play_marker(false);
+                self.dynamic.at = marker;
+                if let Err(e) = result {
+                    self.status = format!("Error · {e}");
+                }
+                return;
+            }
             // What plays goes on, and into the new loop once it gets there.
             self.take_loop();
         }
@@ -250,7 +268,7 @@ impl Studio {
         for (key, to) in [
             (Key::ArrowLeft, start),
             (Key::ArrowRight, end),
-            (Key::ArrowDown, start),
+            (Key::ArrowDown, self.edited().start),
             (Key::ArrowUp, self.cursor),
         ] {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
