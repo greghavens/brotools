@@ -162,6 +162,7 @@ fn plug_ins_of_every_format_hear_where_the_session_is() -> Result<()> {
             event(1920, 0x58, &[3, 3, 24, 8]),
         ],
         spread: vec![],
+        was: vec![],
     };
     for (format, id) in [
         ("clap", "org.brotools.test.gain"),
