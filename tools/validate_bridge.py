@@ -370,6 +370,39 @@ class Bridge(unittest.TestCase):
         publish(self.data, other)
         self.convert(other, True)
 
+        # Bind equal names only when the selected folder contains both exact originals.
+        other = self.root / "Other" / self.media.name
+        other.parent.mkdir()
+        contents = self.media.read_bytes()
+        changed = contents[:-2] + b"\x00\x40"
+        other.write_bytes(changed)
+        fixture = Fixture(self.ptx)
+        files = fixture.tables[pt.CId_GetFileLocation][1]
+        files[0].path = str(self.media)
+        files.append(pt.FileLocation(file_id="g", path=str(other)))
+        data = capture(fixture, self.ptx, pt, self.root)
+        self.assertEqual(data["source_media_subfolders"], {"g": "Other"})
+        data["clips"].append(self.data["clips"][-1])
+        data["elements"]["a"] = [event]
+        nested = self.root / "bound.ptbridge"
+        publish(data, nested)
+        self.dest = self.root / "takes"
+        other.write_bytes(contents)
+        self.convert(nested, False, takes=True, verified=True)
+        other.write_bytes(changed)
+        missing = deepcopy(data)
+        del missing["source_media_sha256"]["g"]
+        absent = self.root / "missing.ptbridge"
+        publish(missing, absent)
+        self.convert(absent, False, takes=True, verified=True)
+        self.convert(absent, True, verified=True)
+        self.dest = self.root / "both"
+        self.convert(nested, True, takes=True, verified=True)
+        report = json.loads((self.dest / "Import.json").read_bytes())
+        self.assertEqual(len(report["checked_capture_media"]), 2)
+        self.assertEqual([(self.dest / e["media"]).read_bytes() for e in report["events"]],
+                         [contents, changed])
+
     def test_live_edits_and_unreported_total(self):
         class Unsaved(Fixture):
             def run_command(self, command, request):
