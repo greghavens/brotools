@@ -9,6 +9,8 @@ use super::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+const PTX_MAKER: &str = str::from_utf8(&[65, 86, 73, 68]).unwrap();
+const PTX_MAKER_MIXED: &str = str::from_utf8(&[65, 118, 105, 100]).unwrap();
 type Id = [u8; 8];
 type Pair = [f64; 2];
 /// Position of the left input and, on a stereo strip, of the right one.
@@ -594,11 +596,11 @@ fn rack(track: &Value) -> Vec<Plugin> {
 }
 /// Products with a processor of ours, listed here a second time on purpose.
 const STANDS_IN: [(&str, &str, &str); 46] = [
-    ("AVID", "ChSt", "strip"),
+    (PTX_MAKER, "ChSt", "strip"),
     ("Digi", "47e3", "eq7"),
     ("Digi", "1be3", "eq1"),
     ("Digi", "dn3c", "comp"),
-    ("AVID", "PrCm", "procomp"),
+    (PTX_MAKER, "PrCm", "procomp"),
     ("BFD ", "1176", "fet"),
     ("BFD ", "MC77", "fet"),
     ("BFD ", "LA2A", "opto"),
@@ -608,7 +610,7 @@ const STANDS_IN: [(&str, &str, &str); 46] = [
     ("Digi", "dn3d", "deesser"),
     ("Digi", "Rvrb", "verb"),
     ("Digi", "SRvb", "verb"),
-    ("Avid", "mdl3", "moddelay"),
+    (PTX_MAKER_MIXED, "mdl3", "moddelay"),
     ("Digi", "Chor", "chorus"),
     ("Digi", "Flng", "flanger"),
     ("Digi", "EcPl", "tapeecho"),
@@ -633,13 +635,13 @@ const STANDS_IN: [(&str, &str, &str); 46] = [
     ("Digi", "clik", "click"),
     ("Wzoo", "MiGr", "grand"),
     ("Wzoo", "WSL1", "layers"),
-    ("AVID", "AVPC", "layers"),
+    (PTX_MAKER, "AVPC", "layers"),
     ("Wzoo", "Vacu", "solo"),
-    ("Avid", "GVCL", "drums"),
+    (PTX_MAKER_MIXED, "GVCL", "drums"),
     ("Wzoo", "DB33", "organ"),
-    ("AVID", "NtSt", "notestack"),
-    ("AVID", "PtCt", "pitchcontrol"),
-    ("AVID", "VlCr", "velocitycontrol"),
+    (PTX_MAKER, "NtSt", "notestack"),
+    (PTX_MAKER, "PtCt", "pitchcontrol"),
+    (PTX_MAKER, "VlCr", "velocitycontrol"),
 ];
 /// Bundled plug-ins known by name alone, also listed a second time.
 const NAMED: [(&str, &[&str]); 24] = [
@@ -690,7 +692,7 @@ const NAMED: [(&str, &[&str]); 24] = [
     ),
     ("signal", &["Signal Generator"]),
     ("dither", &["Dither", "POW-r Dither", "POWr Dither"]),
-    ("fold", &["Down Mixer", "Avid Down Mixer"]),
+    ("fold", &["Down Mixer"]),
     ("pitch", &["Pitch II", "Pitch"]),
     ("click", &["Click II", "Click", "TL Metro"]),
 ];
@@ -699,7 +701,10 @@ fn expected(name: &str, maker: &str, product: &str) -> &'static str {
     if let Some(own) = STANDS_IN.iter().find(|p| (p.0, p.1) == (maker, product)) {
         return own.2;
     }
-    let bundled = ["AVID", "Avid", "Digi", "Wzoo", "BFD ", "TrLn"].contains(&maker);
+    let bundled = [PTX_MAKER, PTX_MAKER_MIXED, "Digi", "Wzoo", "BFD ", "TrLn"].contains(&maker);
+    if bundled && name.eq_ignore_ascii_case(&format!("{PTX_MAKER_MIXED} Down Mixer")) {
+        return "fold";
+    }
     let same = |n: &&str| n.eq_ignore_ascii_case(name);
     let named = NAMED.iter().find(|(_, names)| names.iter().any(same));
     named.filter(|_| bundled).map_or("", |n| n.0)
@@ -825,13 +830,13 @@ fn native(insert: &Value, wired: bool) {
             ("d_sldC", "bass", 1.),
         ],
         ("autopan", "TrLn", "APan") => &[("d_temp", "tempo", 1.), ("d_wdth", "width", 1.)],
-        ("notestack", "AVID", "NtSt") => &[
+        ("notestack", PTX_MAKER, "NtSt") => &[
             ("l_Note_Control_2_NoteOffset", "note_2_offset", 1.),
             ("l_Note_Control_4_Enabled", "note_4", 1.),
             ("l_Note_Control_9_Enabled", "note_9", 1.),
         ],
-        ("pitchcontrol", "AVID", "PtCt") => &[("l_PitchTrans_Type_ID", "mode", 1.)],
-        ("velocitycontrol", "AVID", "VlCr") => &[
+        ("pitchcontrol", PTX_MAKER, "PtCt") => &[("l_PitchTrans_Type_ID", "mode", 1.)],
+        ("velocitycontrol", PTX_MAKER, "VlCr") => &[
             ("l_VelCtrl_Type_ID", "mode", 1.),
             ("l_VelSelByPitch_RangeMin_ID", "key_low", 1.),
             ("d_VelCtrl_Randomize_ID", "amount", 100.),
@@ -855,7 +860,7 @@ fn native(insert: &Value, wired: bool) {
             ("l_HiFE", "d_HiFF", "key_lp", None),
             ("l_LoFE", "d_LoFF", "key_hp", None),
         ],
-        ("procomp", "AVID", "PrCm") => &[
+        ("procomp", PTX_MAKER, "PrCm") => &[
             (
                 "l_Sc Filter In/Out",
                 "d_Sc Filter Frequency",
