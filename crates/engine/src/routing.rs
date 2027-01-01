@@ -125,6 +125,8 @@ pub struct Send {
     /// Multiplies the gain over time.
     #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub gain_points: Arc<[GainPoint]>,
+    #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
+    pub trim_points: Arc<[GainPoint]>,
     /// Mutes over time, in place of the mute button.
     #[serde(default, skip_serializing_if = "<[MutePoint]>::is_empty")]
     pub mute_points: Arc<[MutePoint]>,
@@ -181,7 +183,9 @@ pub(super) fn silent_from(points: &[GainPoint]) -> u64 {
 impl Send {
     /// Whether anything of it moves by itself.
     pub(super) fn rides(&self) -> bool {
-        let still = self.gain_points.is_empty() && self.pan_points.is_empty();
+        let still = self.gain_points.is_empty()
+            && self.pan_points.is_empty()
+            && self.trim_points.is_empty();
         !still
             || !self.mute_points.is_empty()
             || self.surround.as_ref().is_some_and(|s| s.is_ridden())

@@ -510,6 +510,7 @@ fn after(bus: &mut Track, clips: &mut [Clip], span: &Range<u64>, printed: bool) 
                 surround: None,
                 still: None,
                 suspended: Default::default(),
+                trim_points: Default::default(),
                 safe: false,
             });
         }

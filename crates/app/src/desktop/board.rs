@@ -104,6 +104,7 @@ pub(super) enum Do {
     Eye(usize),
     Convert,
     Coalesce,
+    CoalesceTrim,
     /// Mute these sends, or have all of them back.
     MuteSends(Bank),
     ClearClips,
@@ -303,6 +304,13 @@ pub(super) fn menu(ui: &mut egui::Ui, track: &Track, folders: &Folders) -> Optio
     }
     ui.separator();
     p.0 = freeze::track_menu(ui, track).or(p.0);
+    p.item(
+        ui,
+        kind != Kind::Folder,
+        "Coalesce Trim Automation",
+        "",
+        Do::CoalesceTrim,
+    );
     if kind == Kind::Vca {
         let name = "Coalesce VCA Master Automation";
         p.item(ui, true, name, "", Do::Coalesce);
@@ -739,6 +747,7 @@ impl Studio {
                     Ok(tracks)
                 })?;
             }
+            Do::CoalesceTrim => self.coalesce_trim(&some()?)?,
             Do::Coalesce => {
                 let tracks = some()?;
                 self.rework("Coalesced the VCA master", |d, _, _| {
@@ -1117,7 +1126,11 @@ impl Studio {
         p.item(ui, open, "Create Click Track", "", Do::Click);
         let name = "Clear All Clip Indicators";
         p.item(ui, open, name, "Alt+C", Do::ClearClips);
-        later(ui, &["Coalesce Trim Automation"]);
+        let trim = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| chosen.iter().any(|&i| doc.tracks[i].has_trim()));
+        p.item(ui, trim, "Coalesce Trim Automation", "", Do::CoalesceTrim);
         let vca = all(Kind::Vca);
         p.item(ui, vca, "Coalesce VCA Master Automation", "", Do::Coalesce);
         for (name, only) in [("Input Only", true), ("Auto Input", false)] {

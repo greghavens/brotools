@@ -334,6 +334,45 @@ fn a_mode_goes_to_the_whole_group() -> Result<()> {
     Ok(())
 }
 #[test]
+fn separate_trim_matches_merged_playback_and_rejects_lossy_commits() -> Result<()> {
+    let mut doc = led(0.5, 0.8);
+    let raw: Points = vec![point(0, 0.25), point(1000, 1.)].into();
+    let trim: Points = vec![point(0, 1.5), point(1000, 0.25)].into();
+    let master = &mut doc.tracks[0];
+    master.gain_points = raw.clone();
+    master.set_trim_points(trim.clone());
+    let before = doc.heard()?.into_owned();
+    let mut merged = doc.clone();
+    merged.tracks[0].coalesce_trim()?;
+    assert!(!merged.tracks[0].has_trim());
+    let after = merged.heard()?;
+    for at in [0, 1, 127, 500, 983, 1000, 1010] {
+        let combined = doc.tracks[0].level_at(at);
+        assert!((combined - after.tracks[0].level_at(at)).abs() < 0.00002);
+        assert!((combined * 0.8 - before.tracks[1].level_at(at)).abs() < 0.00002);
+        assert!((combined * 0.8 - after.tracks[1].level_at(at)).abs() < 0.00002);
+    }
+    doc.tracks[0].props.automation.suspended.volume = true;
+    assert!(doc.heard()?.tracks[1].gain_points.is_empty());
+    assert_eq!(doc.tracks[0].gain_points, raw);
+    assert_eq!(doc.tracks[0].trim_points(), &trim);
+    let mut vox = track(1., &[]);
+    vox.set_trim_points(trim);
+    vox.routing.sends.push(Send {
+        bus: "Verb".into(),
+        gain: 4.,
+        gain_points: vec![point(0, 4.)].into(),
+        trim_points: vec![point(0, 2.)].into(),
+        ..Default::default()
+    });
+    let before = vox.clone();
+    assert!(vox.coalesce_trim().is_err());
+    assert_eq!(before, vox);
+    vox.routing.sends[0].trim_points = vec![point(10, 1.), point(0, 1.)].into();
+    assert!(vox.coalesce_trim().is_err());
+    Ok(())
+}
+#[test]
 fn a_vca_master_with_automation_off_holds_its_members() -> Result<()> {
     let mut master = track(1., &[(0, 0.5), (1_000, 0.)]);
     master.props.vca = Some(Vca { group: Some(1) });
@@ -1885,6 +1924,7 @@ fn a_send_changes_over_to_a_hand_and_back_without_a_jump() -> Result<()> {
         doc.tracks[0].gain = 0.;
         doc.tracks[0].routing.sends = vec![Send {
             suspended: Default::default(),
+            trim_points: Default::default(),
             surround: None,
             mark: Default::default(),
             bus: "Bus".into(),

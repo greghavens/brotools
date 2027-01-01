@@ -87,6 +87,37 @@ fn touch_writes_a_send_while_it_is_held() -> Result<()> {
     Ok(())
 }
 #[test]
+fn deferred_send_trim_keeps_the_original_send_and_plays_once() -> Result<()> {
+    let (mut room, verb) = room()?;
+    room.studio.preferences.usual.coalesce = usual::Coalesce::Manual;
+    room.studio.follow_usual();
+    mode(&mut room, 0, TOUCH);
+    room.studio.set_trim(0, true)?;
+    room.play()?;
+    sounds(&mut room, verb, 0.5);
+    let from = room.studio.cursor;
+    turn(&mut room, 0, |s| s.gain = 0.5);
+    sounds(&mut room, verb, 0.25);
+    room.step(15);
+    release(&mut room);
+    room.step(2);
+    room.studio.run(Action::Stop)?;
+    let at = from + 1_000;
+    assert!(send(&room, 0).gain_points.is_empty());
+    near(send(&room, 0).gain, 0.5);
+    near(send(&room, 0).trim_at(at), 0.5);
+    room.studio.run(Action::Seek(at))?;
+    room.play()?;
+    sounds(&mut room, verb, 0.25);
+    room.studio.run(Action::Stop)?;
+    room.studio.coalesce_trim(&[0].into())?;
+    assert!(send(&room, 0).trim_points.is_empty());
+    near(send(&room, 0).level_at(at), 0.25);
+    room.studio.run(Action::Undo(false))?;
+    near(send(&room, 0).trim_at(at), 0.5);
+    Ok(())
+}
+#[test]
 fn a_hand_takes_over_from_a_send_that_moves() -> Result<()> {
     for mode in [LATCH, AutomationMode::TouchLatch] {
         let (mut room, verb) = room()?;

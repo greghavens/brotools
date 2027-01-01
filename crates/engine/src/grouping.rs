@@ -804,6 +804,7 @@ impl Session {
             let track = &mut doc.tracks[vca];
             track.gain = 1.;
             track.stand(1.);
+            track.set_trim_points(Default::default());
             (track.mute, track.mute_points) = (false, Default::default());
             doc.bake(&before, lost, &BTreeSet::from([vca]))?;
             doc.check_less(&before)
