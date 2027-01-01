@@ -217,13 +217,7 @@ pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
             .iter()
             .any(|&(_, _, value)| value != micros)
         {
-            let song = fixed.song.iter().flat_map(|s| &s.events);
-            let notes = fixed
-                .tracks
-                .iter()
-                .filter_map(|t| t.midi.as_ref())
-                .flat_map(|m| m.events.iter());
-            if song.chain(notes).any(|e| e.meta == Some(0x51)) {
+            if fixed.has_tempo_events() {
                 return Err("Enable the Conductor before MIDI export to preserve the tempo map. A MIDI file cannot retain both that map and Manual Tempo.".into());
             }
             fixed.set_tempo(0, Some(micros))?;
