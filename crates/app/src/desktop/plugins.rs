@@ -23,6 +23,8 @@ pub(super) struct Racks {
     next: u64,
     /// The pointer holds a control in one of them.
     held: bool,
+    /// The windows that plug-ins of others have themselves.
+    pub owns: own_windows::Owns,
     /// Where the next change puts things, when that is known.
     pub plan: Option<Trail>,
     /// Copied settings of a plug-in of somebody else.
@@ -154,6 +156,8 @@ pub(super) struct Rack {
     pub slot: usize,
     /// The settings of a plug-in of somebody else.
     pub hosted: host_presets::Hosted,
+    /// Whether that one has its own window, or sliders here.
+    pub own: own_windows::Own,
     /// What it shows of the drum machine.
     drums: drum_steps::Shown,
     /// Deepest recent gain reduction, falling back between updates.
@@ -348,7 +352,7 @@ impl Racks {
     }
     /// One move of a control is one step to undo, however long it takes.
     pub fn holding(&self) -> bool {
-        self.held
+        self.held || self.owns.holding()
     }
 }
 /// A change to the chain, as opposed to a change of one control.
@@ -637,7 +641,7 @@ impl Studio {
                 *old = rack;
             }
         }
-        if !self.rack.held && !self.surfaces.holding() {
+        if !self.rack.holding() && !self.surfaces.holding() {
             self.rack.gesture = None;
         }
         pressed
@@ -678,7 +682,12 @@ impl Studio {
         let s = insert.as_ref().and_then(|i| spec(&i.plugin));
         let face = s.map(Face::new);
         let own = insert.as_ref().is_some_and(|i| i.foreign.is_some());
-        let bare = vec2(HEADER.x, if own { 260. } else { 96. });
+        let bare = match (own, rack.own.sliders) {
+            (true, true) => 260.,
+            (true, false) => 0.,
+            _ => 96.,
+        };
+        let bare = vec2(HEADER.x, bare);
         let inside = face.as_ref().map_or(bare, |f| f.size);
         let plugs = self.hosts.plugs().cloned();
         let files = s.is_some_and(|s| s.impulse);
@@ -756,7 +765,9 @@ impl Studio {
                             settled.map(|(p, v)| Wish::Chain(Change::Structural(slot, p, v)))
                         }
                         (_, _, Some(insert)) if insert.foreign.is_some() => {
-                            hosts::sliders(ui, insert, plugs.as_ref());
+                            if look.rack.own.sliders {
+                                hosts::sliders(ui, insert, plugs.as_ref());
+                            }
                             None
                         }
                         (_, _, insert) => {
@@ -1195,6 +1206,7 @@ impl Look<'_> {
             let root = self.shelf.root();
             let ask = host_presets::header(ui, all, root, own, &self.rack.hosted, self.copied);
             wish = ask.map(Wish::Hosted).or(wish);
+            own_windows::choice(ui, all, &mut self.rack.own);
         }
         let knobs = self.knobs.as_ref().map(|k| &k[..]);
         let known = riding::plugs::all_choices(track, slot, knobs);
