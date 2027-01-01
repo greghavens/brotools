@@ -220,9 +220,16 @@ impl Track {
             )
             .into());
         }
-        if self.is_automation_off() || self.suspended().mute {
+        if self.suspended().mute {
             return Err(format!(
-                "{} has its mute automation off and cannot take over mutes that move. Set it to read first.",
+                "Resume mute automation on {} before taking over moving mutes.",
+                self.name
+            )
+            .into());
+        }
+        if self.is_automation_off() {
+            return Err(format!(
+                "{} has its automation off and cannot take over mutes that move. Set it to read first.",
                 self.name
             )
             .into());
@@ -520,6 +527,15 @@ impl Session {
         }
         let masters = masters.iter().map(|&m| &self.tracks[m]);
         let level = masters.clone().map(|m| m.level()).product::<f32>();
+        // Playback has already removed suspended curves. A persistent merge
+        // would otherwise hide the master's moves along with this member's.
+        if track.suspended().volume && masters.clone().any(|m| m.is_ridden()) {
+            return Err(format!(
+                "Resume volume automation on {} before taking over moving levels.",
+                track.name
+            )
+            .into());
+        }
         if let Some(still) = &mut track.props.automation.still {
             if let Some(master) = masters.clone().find(|m| m.is_ridden()) {
                 return Err(format!(
