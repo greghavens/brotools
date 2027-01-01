@@ -384,12 +384,20 @@ impl Unit for Audio {
     }
     fn saved(&mut self) -> Option<Saved> {
         if let Some((asked, until)) = self.waits {
-            if self.core().instance.is_done(asked) {
+            let core = self.core();
+            let before = core.instance.asked();
+            let done = core.instance.is_done(asked);
+            // An answer can lead to more work, which is part of it as well.
+            let after = core.instance.asked();
+            if done && after == before {
                 self.waits = None;
                 self.say();
             } else if Instant::now() >= until {
                 self.waits = None;
-                return Some(Saved::Failed("its work does not end in time".into()));
+                let why = "its state is incomplete, as its work does not end in time";
+                return Some(Saved::Failed(why.into()));
+            } else if done {
+                self.waits = Some((after, until));
             }
         }
         let saved = match self.saved.as_ref()?.try_recv() {
