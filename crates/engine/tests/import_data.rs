@@ -285,6 +285,7 @@ fn copies_stay_beside_files_of_the_same_name_and_are_made_once() -> Result<()> {
     // Reduce a fresh copy to the used audio and available handles.
     let mut spans = two.there.clone();
     spans.tracks[0].clips = vec![clip("A.wav", 0, 7, 25), clip("A.wav", 50, 3970, 25)];
+    spans.tracks[0].clips[1].props.events.insert(3971);
     let what = every(&spans);
     let (from, to) = (two.path(false), two.path(true));
     let folder = to.with_file_name("Trimmed");
@@ -305,6 +306,7 @@ fn copies_stay_beside_files_of_the_same_name_and_are_made_once() -> Result<()> {
     assert_eq!(std::fs::read_dir(&folder)?.count(), 2);
     let clips = &made.session.tracks[0].clips;
     assert_eq!((clips[0].offset, clips[1].offset), (7, 10));
+    assert!(clips[1].props.events.contains(&11));
     for (clip, frames) in clips.iter().zip([42, 40]) {
         let wav = hound::WavReader::open(to.parent().unwrap().join(&clip.media))?;
         assert_eq!(wav.duration(), frames);
