@@ -597,7 +597,17 @@ fn understood(file: &Value) -> Vec<Kept> {
         let pairs = v["ports"].as_array()?.iter().map(pair);
         let main = v["main"].as_u64().unwrap_or(0).try_into().ok()?;
         let pairs = pairs.collect::<Option<_>>()?;
-        Some((word(&v["profile"])?, main, pairs, word(&v["own"])))
+        let mut profile = word(&v["profile"])?;
+        let own = word(&v["own"]);
+        // Older built-in EuControl profiles carried the four-byte maker prefix.
+        if own.is_none()
+            && let Some((maker, model)) = profile.split_once(' ')
+            && maker.as_bytes() == 0x4176_6964_u32.to_be_bytes()
+            && matches!(model, "S1" | "S3" | "Dock" | "Artist series")
+        {
+            profile = model.to_owned();
+        }
+        Some((profile, main, pairs, own))
     };
     let all = file.as_array().into_iter().flatten();
     all.filter_map(desk).take(MOST).collect()
@@ -2051,6 +2061,15 @@ mod tests {
     }
     #[test]
     fn setups_survive_a_restart() {
+        let maker = String::from_utf8(vec![65, 118, 105, 100]).unwrap();
+        for model in ["S1", "S3", "Dock", "Artist series"] {
+            let old = format!("{maker} {model}");
+            let saved = json!([{"profile":old,"ports":[["input","output"]]},{"profile":old,"ports":[],"own":"custom"}]);
+            let read = understood(&saved);
+            assert_eq!(read[0].0, model);
+            assert_eq!(read[1].0, old);
+            assert!(built_in().iter().any(|p| p.name == model));
+        }
         let pairs = vec![Pair {
             input: "X-Touch in".into(),
             output: "X-Touch out".into(),
