@@ -240,7 +240,7 @@ impl Studio {
         if let Some(span) = cut {
             let tracks = board::reach(&next, span.tracks());
             edits::permit(self.allowed(), &mut next, |doc| {
-                Ok(doc.separate_range(&tracks, span.range())?)
+                doc.separate_range(&tracks, span.range())
             })?;
             if next.clips_in(&tracks, &span.range()) != *clips {
                 return Err("the selected clips changed during the drag".into());
