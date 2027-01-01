@@ -120,6 +120,7 @@ pub struct SessionData {
     pub markers: bool,
     /// Memory locations with a selection.
     pub memory: bool,
+    pub windows: bool,
     /// New tracks go behind this one, or else to the end.
     pub after: Option<usize>,
     /// Recordings that cannot be used. Their tracks are made inactive.
@@ -326,6 +327,8 @@ struct Import<'a> {
     /// What each track of the source is called here. None if nothing stands for it.
     names: BTreeMap<String, Option<String>>,
     groups: BTreeMap<u8, u8>,
+    /// How many memory locations were here before.
+    places: usize,
     folders: BTreeMap<u32, u32>,
     home: Option<u32>,
     notes: Vec<String>,
@@ -415,7 +418,8 @@ impl<'a> Import<'a> {
             }
         }
         let chosen = src.chosen_tracks(what);
-        if chosen.is_empty() && !(what.tempo || what.markers || what.memory) {
+        let other = what.tempo || what.markers || what.memory || what.windows;
+        if chosen.is_empty() && !other {
             return Err("choose a destination for a track first".into());
         }
         let after = what.after.and_then(|i| doc.tracks.get(i));
@@ -432,6 +436,7 @@ impl<'a> Import<'a> {
             chosen,
             names: BTreeMap::new(),
             groups: BTreeMap::new(),
+            places: 0,
             folders: BTreeMap::new(),
             home,
             notes: vec![],
@@ -464,6 +469,7 @@ impl<'a> Import<'a> {
         // What masters did in the source is compared with the result.
         let source = self.src.clone();
         let tracks = self.place()?;
+        self.views()?;
         self.compare(&source);
         self.doc.check_mix()?;
         Ok(Imported {
@@ -569,11 +575,14 @@ impl<'a> Import<'a> {
     fn locate(&mut self, lag: i64) -> Result<()> {
         let numbers = self.doc.locations.iter().map(|l| l.number);
         let mut last = numbers.max().unwrap_or(0);
+        self.places = self.doc.locations.len();
         for mut spot in std::mem::take(&mut self.src.locations) {
-            let wanted = match spot.end {
-                Some(_) => self.what.memory,
-                None => self.what.markers,
+            let timeless = spot.general.timeless;
+            let wanted = match spot.end.is_some() || timeless {
+                true => self.what.memory,
+                false => self.what.markers,
             };
+            let lag = if timeless { 0 } else { lag };
             if !wanted {
                 continue;
             }
@@ -589,6 +598,43 @@ impl<'a> Import<'a> {
             last = last.checked_add(1).ok_or("too many memory locations")?;
             spot.number = last;
             self.doc.locations.push(spot);
+        }
+        Ok(())
+    }
+    /// Window configurations, and what the new memory locations recall, in the names and
+    /// numbers that are in force here. What is not here is left out.
+    fn views(&mut self) -> Result<()> {
+        let mut numbers = BTreeMap::new();
+        let all = std::mem::take(&mut self.src.grouping.configurations);
+        for mut one in all.into_iter().filter(|_| self.what.windows) {
+            let here = &mut self.doc.grouping.configurations;
+            let free = |n: &u8| here.iter().all(|c| c.number != *n);
+            let number = (1..=MOST_CONFIGURATIONS).find(free);
+            let number = number.ok_or("too many window configurations")?;
+            numbers.insert(one.number, number);
+            one.number = number;
+            here.push(one);
+            here.sort_by_key(|c| c.number);
+        }
+        for place in &mut self.doc.locations[self.places..] {
+            let general = &mut place.general;
+            let here = |n: &str| {
+                let now = self.names.get(n).cloned();
+                now.unwrap_or_else(|| Some(n.to_owned()))
+            };
+            general.rename(here);
+            general.windows = general.windows.and_then(|n| numbers.get(&n).copied());
+            if let Some(on) = &mut general.groups {
+                for ids in [&mut on.edit, &mut on.mix] {
+                    *ids = ids
+                        .iter()
+                        .filter_map(|id| self.groups.get(id))
+                        .copied()
+                        .collect();
+                }
+            }
+            // Without its groups it would switch off those that are here.
+            general.groups.take_if(|on| *on == Enabled::default());
         }
         Ok(())
     }
