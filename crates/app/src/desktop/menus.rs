@@ -317,7 +317,7 @@ impl Studio {
                     .clicked()
                 {
                     ui.close();
-                    self.setup.open ^= true;
+                    self.setup.open = self.turned(self.setup.open);
                 }
                 ui.menu_button("MIDI", |ui| {
                     if ui.button("Input Devices…").clicked() {
@@ -389,14 +389,14 @@ impl Studio {
                 if ui.add_enabled(open, shown).clicked() {
                     ui.close();
                     match self.surround.open {
-                        true => self.surround.open = false,
+                        true => self.surround.open = self.turned(true),
                         false => self.open_surround(),
                     }
                 }
                 let transport = egui::Button::new("Transport");
                 if ui.add(transport.selected(self.floats.transport)).clicked() {
                     ui.close();
-                    self.floats.transport ^= true;
+                    self.floats.transport = self.turned(self.floats.transport);
                 }
                 if ui
                     .add_enabled(open, egui::Button::new("Memory Locations"))
@@ -413,7 +413,7 @@ impl Studio {
                 let counter = egui::Button::new("Big Counter");
                 if ui.add(counter.selected(self.floats.counter)).clicked() {
                     ui.close();
-                    self.floats.counter ^= true;
+                    self.floats.counter = self.turned(self.floats.counter);
                 }
                 let automation = egui::Button::new("Automation").selected(self.floats.automation);
                 let keys = format!(
@@ -422,12 +422,12 @@ impl Studio {
                 );
                 if ui.add(automation.shortcut_text(keys)).clicked() {
                     ui.close();
-                    self.floats.automation ^= true;
+                    self.floats.automation = self.turned(self.floats.automation);
                 }
                 let undo = egui::Button::new("Undo History").selected(self.floats.undo);
                 if ui.add(undo).clicked() {
                     ui.close();
-                    self.floats.undo ^= true;
+                    self.floats.undo = self.turned(self.floats.undo);
                 }
                 let video = egui::Button::new("Video").selected(self.videos.open);
                 let there = self.has_video();
@@ -436,17 +436,17 @@ impl Studio {
                     .clicked()
                 {
                     ui.close();
-                    self.videos.open ^= true;
+                    self.videos.open = self.turned(self.videos.open);
                 }
                 let usage = egui::Button::new("System Usage").selected(self.usage.open);
                 if ui.add(usage).clicked() {
                     ui.close();
-                    self.usage.open ^= true;
+                    self.usage.open = self.turned(self.usage.open);
                 }
                 let colors = egui::Button::new("Color Palette").selected(self.palette.open);
                 if ui.add(colors).clicked() {
                     ui.close();
-                    self.palette.open ^= true;
+                    self.palette.open = self.turned(self.palette.open);
                 }
             });
             ui.menu_button("Help", |ui| {
