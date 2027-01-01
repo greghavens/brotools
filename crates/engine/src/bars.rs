@@ -220,11 +220,12 @@ impl Session {
             let to = at.checked_add(length).ok_or(FAR)?;
             let from = Score::compile(doc)?.frame_at_tick(at)?;
             let heard = doc.lasting(&(at..at))?;
-            doc.slide_ticks(at..at, by(at, to), true, true)?;
+            let tracks = doc.framed(true, samples);
+            doc.slide_ticks(at..at, by(at, to), &tracks, true)?;
             doc.put_song(song)?;
             doc.sounds(&heard)?;
             let long = Score::compile(doc)?.frame_at_tick(to)? - from;
-            doc.put_frames(from, long, &doc.framed(true, samples), samples)
+            doc.put_frames(from, long, &tracks, samples)
         })
     }
     /// Take these ticks out of the bars. Meters in them go, and what follows
@@ -241,10 +242,11 @@ impl Session {
             let score = Score::compile(doc)?;
             let frames = score.frame_at_tick(range.start)?..score.frame_at_tick(range.end)?;
             let heard = doc.lasting(&range)?;
-            doc.slide_ticks(range.clone(), by(range.end, range.start), true, true)?;
+            let tracks = doc.framed(true, samples);
+            doc.slide_ticks(range.clone(), by(range.end, range.start), &tracks, true)?;
             doc.put_song(song)?;
             doc.sounds(&heard)?;
-            doc.take_frames(frames, &doc.framed(true, samples), samples)
+            doc.take_frames(frames, &tracks, samples)
         })
     }
     /// Put empty time into a stretch of samples. What moves with it moves by
@@ -255,11 +257,13 @@ impl Session {
             let long = range.end - range.start;
             let mut song = doc.gathered();
             let ahead = range.start < song.start;
+            let tracks = doc.framed(shifts.notes, shifts.samples);
+            let notes = shifts.notes || tracks.iter().any(|&i| doc.tracks[i].midi.is_some());
             if ahead && (shifts.rulers || shifts.notes) {
                 doc.with_notes(shifts)?;
                 song.start = song.start.checked_add(long).ok_or(FAR)?;
                 doc.put_song(song)?;
-            } else if shifts.rulers || shifts.notes {
+            } else if shifts.rulers || notes {
                 doc.put_song(song.clone())?;
                 let score = Score::compile(doc)?;
                 let rate = doc.sample_rate;
@@ -274,9 +278,8 @@ impl Session {
                         let tick = score.tick_at_frame(frame.checked_add(long).ok_or(FAR)?)?;
                         Ok(tick.max(first))
                     };
-                    doc.slide_ticks(at..at, place, true, false)?;
+                    doc.slide_ticks(at..at, place, &tracks, false)?;
                     doc.sounds(&heard)?;
-                    let tracks = doc.framed(true, shifts.samples);
                     return doc.put_frames(range.start, long, &tracks, shifts.samples);
                 }
                 let to = {
@@ -293,7 +296,7 @@ impl Session {
                 }
                 let ppq = song.ppq;
                 widen(&mut song, at, to - at, true)?;
-                doc.slide_ticks(at..at, by(at, to), shifts.notes, true)?;
+                doc.slide_ticks(at..at, by(at, to), &tracks, true)?;
                 doc.put_song(song)?;
                 // A cut of the same samples has to find the same ticks.
                 let made = Score::compile(doc)?;
@@ -305,7 +308,6 @@ impl Session {
                 }
                 doc.sounds(&heard)?;
             }
-            let tracks = doc.framed(shifts.notes, shifts.samples);
             doc.put_frames(range.start, long, &tracks, shifts.samples)
         })
     }
@@ -314,7 +316,9 @@ impl Session {
         self.staged(|doc| {
             doc.shiftable(&range, shifts)?;
             let mut song = doc.gathered();
-            if shifts.rulers || shifts.notes {
+            let tracks = doc.framed(shifts.notes, shifts.samples);
+            let notes = shifts.notes || tracks.iter().any(|&i| doc.tracks[i].midi.is_some());
+            if shifts.rulers || notes {
                 // What the range has of the time ahead of bar 1.
                 let lead = range.end.min(song.start).saturating_sub(range.start);
                 if lead > 0 {
@@ -330,7 +334,7 @@ impl Session {
                 };
                 let ticks = score.tick_at_frame(range.start)?..end;
                 // Notes that stay where they are are not cut.
-                let gone = if shifts.notes { ticks.clone() } else { 0..0 };
+                let gone = if notes { ticks.clone() } else { 0..0 };
                 let heard = doc.lasting(&gone)?;
                 if ticks.is_empty() && lead == 0 {
                     return Err(SHORT.into());
@@ -341,19 +345,18 @@ impl Session {
                 }
                 let (start, end) = (ticks.start, ticks.end);
                 if shifts.rulers {
-                    doc.slide_ticks(ticks, by(end, start), shifts.notes, true)?;
+                    doc.slide_ticks(ticks, by(end, start), &tracks, true)?;
                 } else {
                     let place = |t| {
                         let frame = score.frame_at_tick(t)?;
                         let frame = frame.saturating_sub(range.end - range.start);
                         Ok(score.tick_at_frame(frame)?.max(start))
                     };
-                    doc.slide_ticks(ticks, place, true, false)?;
+                    doc.slide_ticks(ticks, place, &tracks, false)?;
                 }
                 doc.put_song(song)?;
                 doc.sounds(&heard)?;
             }
-            let tracks = doc.framed(shifts.notes, shifts.samples);
             doc.take_frames(range, &tracks, shifts.samples)
         })
     }
@@ -387,12 +390,6 @@ impl Session {
             false => Err("ahead of the first bar the rulers and MIDI tracks move together".into()),
         }
     }
-    /// The tracks that move in frames. Of MIDI tracks that is the automation.
-    pub(super) fn framed(&self, notes: bool, samples: bool) -> BTreeSet<usize> {
-        let goes = |t: &Track| if t.midi.is_some() { notes } else { samples };
-        let all = 0..self.tracks.len();
-        all.filter(|&i| goes(&self.tracks[i])).collect()
-    }
     fn with_sounds(&self, tracks: &BTreeSet<usize>) -> BTreeSet<usize> {
         let sounds = |i: &&usize| self.tracks[**i].midi.is_none();
         tracks.iter().filter(sounds).copied().collect()
@@ -410,6 +407,7 @@ impl Session {
         tracks: &BTreeSet<usize>,
         samples: bool,
     ) -> Result<()> {
+        self.set_placed(tracks.iter().copied());
         if length == 0 {
             return Ok(());
         }
@@ -444,6 +442,7 @@ impl Session {
         tracks: &BTreeSet<usize>,
         samples: bool,
     ) -> Result<()> {
+        self.set_placed(tracks.iter().copied());
         if range.is_empty() {
             return Ok(());
         }
