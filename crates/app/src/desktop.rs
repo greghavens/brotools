@@ -97,6 +97,7 @@ mod routes;
 mod rulers;
 mod score_editor;
 mod scripts;
+mod search;
 pub(crate) use scripts::send as send_script;
 mod scrolling;
 mod scrub;
@@ -410,6 +411,7 @@ struct Studio {
     preferences: preferences::Preferences,
     midi_out: midi_out::MidiOut,
     keys: key_table::Keys,
+    search: Option<search::Search>,
     keypad: keypad::Keypad,
     /// Where playback first began, through every pause since.
     began: Option<u64>,
@@ -5019,6 +5021,8 @@ impl eframe::App for Studio {
             self.export_window(ctx);
         } else if self.freezer.busy() {
             self.freezer_window(ctx);
+        } else if self.search.is_some() {
+            self.show_search(ctx);
         } else if self.board.dialog.is_some() {
             self.track_dialog(ctx);
         } else if self.editing.dialog.is_some() {
@@ -5198,7 +5202,8 @@ impl Studio {
     /// The same but for a take on armed tracks, which leaves the transport and
     /// the faders in use.
     fn asked(&self) -> bool {
-        self.recording.is_some()
+        self.search.is_some()
+            || self.recording.is_some()
             || self.confirm_close
             || self.scan.as_ref().is_some_and(|scan| !scan.dismissed)
             || self.left_out_open
