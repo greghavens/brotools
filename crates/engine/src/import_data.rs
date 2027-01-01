@@ -247,6 +247,14 @@ impl Session {
         for spot in &mut doc.locations {
             spot.start = go(spot.start)?;
             spot.end = spot.end.map(go).transpose()?;
+            let general = &mut spot.general;
+            general.rolls = match general.rolls {
+                Some([a, b]) => Some([go(a)?, go(b)?]),
+                None => None,
+            };
+            if let Some(zoom) = &mut general.zoom {
+                zoom.frames *= f64::from(rate) / f64::from(self.sample_rate.max(1));
+            }
         }
         doc.locations.retain(|spot| {
             let stays = spot.end.is_none_or(|end| end > spot.start);
@@ -713,23 +721,16 @@ impl<'a> Import<'a> {
         }
         for place in &mut self.doc.locations[self.places..] {
             let general = &mut place.general;
-            let here = |n: &str| {
-                let now = self.names.get(n).cloned();
-                now.unwrap_or_else(|| Some(n.to_owned()))
-            };
-            general.rename(here);
+            // A track that did not come along is none of those here, whatever its name.
+            general.rename(|n| self.names.get(n).cloned().flatten());
+            general.hidden.take_if(|all| all.is_empty());
+            general.heights.take_if(|all| all.is_empty());
             general.windows = general.windows.and_then(|n| numbers.get(&n).copied());
-            if let Some(on) = &mut general.groups {
-                for ids in [&mut on.edit, &mut on.mix] {
-                    *ids = ids
-                        .iter()
-                        .filter_map(|id| self.groups.get(id))
-                        .copied()
-                        .collect();
-                }
-            }
-            // Without its groups it would switch off those that are here.
-            general.groups.take_if(|on| *on == Enabled::default());
+            general.groups = general.groups.take().map(|on| {
+                let here = |(id, on)| Some((*self.groups.get(&id)?, on));
+                on.into_iter().filter_map(here).collect::<Enabled>()
+            });
+            general.groups.take_if(|on| on.is_empty());
         }
         Ok(())
     }
