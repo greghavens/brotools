@@ -162,7 +162,7 @@ fn machine(room: &mut Room) -> Arc<Mutex<Board>> {
         say: sync_channel(64).0,
         board: board.clone(),
         stop: Default::default(),
-        to: ("Made up".into(), ALL),
+        to: "Made up".into(),
     });
     board
 }
@@ -275,6 +275,19 @@ fn a_machine_does_what_the_transport_says_and_no_way_out_leaves_it_recording() -
         assert_eq!(sent(&board), [Machine::RecordEnd, Machine::Stop], "{name}");
         assert_eq!(room.studio.sync.deck.state, State::Rests, "{name}");
     }
+    // One that follows a failure nobody has heard of is ended as well.
+    let board = machine(&mut room);
+    room.studio.drive_machine(true);
+    room.studio.action(Action::Record);
+    sent(&board);
+    open(&board).mail.absent();
+    open(&board).mail.open = true;
+    room.studio.sync.with_deck(Deck::record);
+    room.studio.poll_sync(&ctx, true);
+    let ends = [Machine::RecordEnd, Machine::Stop];
+    assert_eq!(sent(&board), [&ends[..], &[Machine::Record]].concat());
+    room.studio.action(Action::Cancel);
+    assert_eq!(sent(&board), ends);
     // A Record that comes too late does not go out.
     let board = machine(&mut room);
     room.studio.drive_machine(true);
