@@ -300,7 +300,7 @@ fn trimmed_muted_events_and_static_gain_survive_restore() -> Result<()> {
     wav.finalize()?;
     let edl = concat!(
         "SAMPLE RATE:\t48000\nCLIP NAME\tFILE NAME\tSOURCE OFFSET (SAMPLES)\tSOURCE CHANNEL\n",
-        "Pickup\tPair.wav\t1\tRight\nTRACK NAME:\tSides\n",
+        "Spot\tPair.wav\t0\t1\nPickup\tPair.wav\t1\tRight\nTRACK NAME:\tSides\n",
         "CLIP NAME\tSTART TIME\tEND TIME\nPickup\t0\t2\n",
         "CLIP NAME\tSOURCE FILE\tSTART TIME\tDURATION\tSOURCE OFFSET (SAMPLES)\tFILE CHANNEL\n",
         "Spot\tPair.wav\t2\t1\t0\tLeft\nMix\tPair.wav\t3\t1\t2\tStereo\n"
