@@ -96,6 +96,10 @@ impl Studio {
     /// Has what plays go on with the loop as it is now, and not end with a selection that
     /// was played by itself.
     pub(super) fn take_loop(&mut self) {
+        if self.alone.is_some() {
+            // That plays what it was given. The loop is for what comes after it.
+            return;
+        }
         let part = self.part.take();
         if self.paused || self.aside {
             // It is prepared anew once it goes on.
@@ -115,8 +119,11 @@ impl Studio {
     }
     /// The loop for playback from here. The marker can be behind it, and then it plays on.
     pub(super) fn looped(&self, from: u64) -> Option<Range<u64>> {
+        if let Some(alone) = &self.alone {
+            return alone.looped();
+        }
         let own = self.cycle.active();
-        let own = own.filter(|_| !self.sync.leads() && self.alone.is_none());
+        let own = own.filter(|_| !self.sync.leads());
         own.filter(|r| !self.dynamic.on || from < r.end)
     }
     /// Puts the insertion there. Playback goes on, and comes back to that.
@@ -178,6 +185,7 @@ impl Studio {
             self.come_back(false);
         }
         let mut p = self.player(&doc)?;
+        self.alone = None;
         let looped = self.looped(at);
         p.set_loop(looped.clone())?;
         match &looped {
@@ -221,7 +229,7 @@ impl Studio {
         let Some(range) = range else { return };
         if !self.preferences.stays {
             self.dynamic.at = range.start;
-            self.dynamic.sought = self.paused || self.aside;
+            self.dynamic.sought = (self.paused || self.aside) && self.alone.is_none();
         }
         if let Some(own) = self.loopable().filter(|_| self.cycle.enabled) {
             self.cycle.recall(Some(own));
