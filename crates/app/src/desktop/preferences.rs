@@ -663,9 +663,17 @@ impl Studio {
         self.pool.backups = usual.backups.into();
         // A take and a render keep to what they began with.
         let busy = self.tape.live.is_some() || self.recording.is_some() || self.rendering();
+        let flags = (!usual.compensate_keys, !usual.compensate_inputs);
+        let changed = !busy && (self.pool.raw_keys, self.pool.raw_inputs) != flags;
+        if changed {
+            (self.pool.raw_keys, self.pool.raw_inputs) = flags;
+            self.ears.stale();
+        }
         let later = i64::from(usual.midi_offset);
         if self.pool.midi_offset != later && !busy {
             self.offset_notes(later);
+        } else if changed {
+            self.prepare_again();
         }
         self.riding.usual = usual;
         self.meters.hold = usual.peaks;

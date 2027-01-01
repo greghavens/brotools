@@ -94,6 +94,8 @@ impl Coalesce {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Usual {
     pub coalesce: Coalesce,
+    pub compensate_keys: bool,
+    pub compensate_inputs: bool,
     pub tips: bool,
     /// More than one track can be armed.
     pub latch: bool,
@@ -135,6 +137,8 @@ impl Default for Usual {
     fn default() -> Self {
         Self {
             coalesce: Coalesce::Pass,
+            compensate_keys: true,
+            compensate_inputs: true,
             tips: true,
             latch: true,
             undo: 128,
@@ -210,7 +214,7 @@ pub(super) fn coding(ui: &mut egui::Ui, all: Rect, own: &mut Option<Coding>) {
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 25] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 27] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -229,6 +233,16 @@ impl Usual {
                 "mixing",
                 "coalesce_trim",
                 named(&Coalesce::ALL, self.coalesce).into(),
+            ),
+            (
+                "mixing",
+                "compensate_side_chains",
+                self.compensate_keys.into(),
+            ),
+            (
+                "mixing",
+                "compensate_hw_inputs",
+                self.compensate_inputs.into(),
             ),
             ("mixing", "sends_default_to_inf", self.quiet_sends.into()),
             (
@@ -296,6 +310,8 @@ impl Usual {
             cross,
             punch,
             coalesce,
+            keys,
+            inputs,
             quiet,
             pan,
             lights,
@@ -318,6 +334,8 @@ impl Usual {
         for (own, value) in [
             (&mut self.tips, tips),
             (&mut self.latch, latch),
+            (&mut self.compensate_keys, keys),
+            (&mut self.compensate_inputs, inputs),
             (&mut self.quiet_sends, quiet),
             (&mut self.follow_pan, pan),
             (&mut self.f11, f11),
@@ -465,6 +483,18 @@ impl Usual {
             }
             Page::Mixing => {
                 head(ui, 40., "Setup");
+                check(
+                    ui,
+                    at(298., 14., 20., 262.),
+                    &mut self.compensate_keys,
+                    "Compensate Side Chains",
+                );
+                check(
+                    ui,
+                    at(320., 14., 20., 262.),
+                    &mut self.compensate_inputs,
+                    "Compensate HW Inputs",
+                );
                 for (n, (on, word)) in [
                     (&mut self.quiet_sends, "Sends Default to -INF"),
                     (&mut self.follow_pan, "Send Pans Default to Follow Main Pan"),

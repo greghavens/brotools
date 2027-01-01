@@ -135,6 +135,7 @@ struct Sound {
     stale: bool,
     /// The plug-ins that they were made with, see `hosts::Hosts::stamp`.
     stamp: brotools_engine::SourceStamp,
+    raw: (bool, bool),
     /// What is still right while they are stale and others have to wait.
     right: BTreeSet<usize>,
 }
@@ -669,7 +670,8 @@ impl Studio {
                 // Tracks that changed places can look the same.
                 let mut both = new.0.tracks.iter().zip(&old.made.tracks);
                 old.stale = new.0 != old.made || !both.all(|(a, b)| a.is(b));
-                old.stale |= old.stamp != stamp;
+                old.stale |=
+                    old.stamp != stamp || old.raw != (self.pool.raw_keys, self.pool.raw_inputs);
                 made = Some(new);
             }
             if !old.stale {
@@ -731,6 +733,7 @@ impl Studio {
             gates: gates.clone(),
             way,
             stamp,
+            raw: (self.pool.raw_keys, self.pool.raw_inputs),
             set: 0,
             made,
             live: strips.handle(),

@@ -461,6 +461,10 @@ pub struct MediaPool {
     pub how: plugins::Use,
     /// Frames that notes play later than they are written, or earlier below zero.
     pub midi_offset: i64,
+    /// Skip alignment of plug-in key inputs when compiling a compensated graph.
+    pub raw_keys: bool,
+    /// Skip the alignment pads on physical inputs of live monitoring strips.
+    pub raw_inputs: bool,
     /// The backups that stay when a session is saved with this. Zero is for all.
     pub backups: usize,
     /// Whoever waits for a file can give up on the plug-ins with this.

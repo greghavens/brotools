@@ -169,10 +169,21 @@ impl Session {
             let theirs = |i: &super::Insert| i.foreign.is_some() || i.hardware.is_some();
             self.is_active(i) && all.any(|i| theirs(i) && i.outside.is_none())
         };
-        if !(0..self.tracks.len()).any(open) {
+        let raw_keys = pool.raw_keys && self.is_compensated();
+        let keyed = |t: &crate::Track| t.inserts.iter().any(|i| i.key.is_some());
+        let changed = self
+            .tracks
+            .iter()
+            .any(|t| keyed(t) && t.routing.raw_keys != raw_keys);
+        if !changed && !(0..self.tracks.len()).any(open) {
             return Cow::Borrowed(self);
         }
         let mut doc = self.clone();
+        if changed {
+            for track in &mut doc.tracks {
+                track.routing.raw_keys = raw_keys && keyed(track);
+            }
+        }
         for one in self.hardware_used() {
             let insert = &mut doc.tracks[one.track].inserts[one.slot];
             let track = &self.tracks[one.track];

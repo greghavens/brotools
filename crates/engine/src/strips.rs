@@ -224,7 +224,22 @@ impl Session {
         heard: &BTreeSet<usize>,
         most: usize,
     ) -> Result<Strips> {
-        let mut player = self.metered(path, pool)?;
+        let mut direct;
+        let session = if pool.raw_inputs && self.is_compensated() {
+            direct = self.clone();
+            for &i in heard {
+                if let Some(track) = direct.tracks.get_mut(i)
+                    && track.midi.is_none()
+                    && !track.routing.auxiliary
+                {
+                    track.routing.raw_input = true;
+                }
+            }
+            &direct
+        } else {
+            self
+        };
+        let mut player = session.metered(path, pool)?;
         player.enable_monitoring();
         let there = |i: &usize| *i < self.tracks.len();
         let buses = self.tracks.iter().enumerate();

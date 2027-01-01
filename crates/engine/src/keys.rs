@@ -124,7 +124,11 @@ impl Session {
         let graph = own.graph.as_mut().ok_or("missing routing graph")?;
         graph.direct_capture = false;
         graph.name_sends(&sends);
-        let whole = player.latency();
+        let whole = if pool.raw_keys && self.is_compensated() {
+            0
+        } else {
+            player.latency()
+        };
         let late = |&i: &usize| (i, Pad::new(whole.saturating_sub(graph.late[i])));
         let pads = sources.iter().map(late).collect();
         own.tap = Some(Feed::new(&doc.tracks, sources, most));

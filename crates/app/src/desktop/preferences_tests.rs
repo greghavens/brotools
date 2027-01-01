@@ -47,6 +47,54 @@ fn draft(follows: bool) -> Draft {
     }
 }
 #[test]
+fn input_delay_settings_load_independently_and_follow_live_offsets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    std::fs::write(&file, br#"{"mixing":{"existing":"keep"}}"#)?;
+    let load = || {
+        let mut p = Preferences {
+            file: Some(file.clone()),
+            ..Default::default()
+        };
+        p.load(&mut Default::default(), &mut false, &mut Default::default());
+        (p.usual.compensate_keys, p.usual.compensate_inputs)
+    };
+    assert_eq!(load(), (true, true));
+    let mut room = super::super::hear::tests::Room::new()?;
+    room.studio.preferences.file = Some(file.clone());
+    room.play()?;
+    room.step(4);
+    let mut was = draft(false);
+    for (keys, inputs, offset) in [
+        (false, true, 23),
+        (true, true, 0),
+        (true, false, 31),
+        (false, false, 42),
+    ] {
+        let mut now = was;
+        now.usual.compensate_keys = keys;
+        now.usual.compensate_inputs = inputs;
+        now.usual.midi_offset = offset;
+        room.studio.take_preferences(was, now);
+        room.step(4);
+        let studio = &room.studio;
+        assert_eq!(load(), (keys, inputs));
+        assert_eq!(
+            (studio.pool.raw_keys, studio.pool.raw_inputs),
+            (!keys, !inputs)
+        );
+        assert_eq!(
+            (studio.prepared.5, studio.prepared.6),
+            (i64::from(offset), !keys)
+        );
+        assert!(studio.playback.is_some());
+        was = now;
+    }
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    assert_eq!(stored["mixing"]["existing"], "keep");
+    Ok(())
+}
+#[test]
 fn dynamic_choices_survive_a_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join(FILE);
@@ -144,6 +192,8 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
     let (was, mut now) = studio.preferences.open.ok_or("not open")?;
     now.usual = Usual {
         coalesce: usual::Coalesce::Exit,
+        compensate_keys: false,
+        compensate_inputs: false,
         copies: true,
         quality: brotools_engine::Quality::Best,
         tips: false,

@@ -11,7 +11,7 @@ const GRAY: C = C::from_rgb(120, 120, 120);
 /// The delays of the session, worked out again after each change.
 #[derive(Default)]
 pub(super) struct Delays {
-    seen: Option<(u64, brotools_engine::SourceStamp)>,
+    seen: Option<(u64, brotools_engine::SourceStamp, bool)>,
     pub now: Timing,
     pub(super) over: bool,
     pub(super) unavailable: bool,
@@ -84,7 +84,7 @@ impl Studio {
         }
     }
     pub(super) fn time_delays(&mut self) {
-        let key = (self.edits, self.pool.sources());
+        let key = (self.edits, self.pool.sources(), self.pool.raw_keys);
         if self.delays.seen == Some(key) {
             return;
         }

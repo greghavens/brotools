@@ -317,6 +317,7 @@ type Prepared = (
     brotools_engine::SourceStamp,
     // See `MediaPool::midi_offset`.
     i64,
+    bool,
 );
 #[derive(Default)]
 struct Studio {
@@ -1106,6 +1107,7 @@ impl Studio {
         let plugs = self.hosts.next(replaces);
         self.hosts.equip(plugs.as_ref(), &mut pool);
         (pool.midi_offset, pool.backups) = (self.pool.midi_offset, self.pool.backups);
+        (pool.raw_keys, pool.raw_inputs) = (self.pool.raw_keys, self.pool.raw_inputs);
         if let Some(plugs) = &plugs {
             plugs.settle(&mut doc, self.doc.as_ref().filter(|_| !replaces));
         }
@@ -2207,6 +2209,7 @@ impl Studio {
             self.io.output_pick,
             self.hosts.stamp(),
             self.pool.midi_offset,
+            self.pool.raw_keys,
         )
     }
     /// Whether the input of a track is heard in place of its recording.
