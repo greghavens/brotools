@@ -25,11 +25,11 @@ pub(super) struct Sources {
     pub socket: Socket,
 }
 impl Sources {
-    /// The plug-ins count in the lower half.
+    /// Mix equipment into the host identity, keeping the generation intact.
     pub fn stamp(&self) -> u64 {
         let gear = there(&self.socket).map_or(0, |g| g.stamp());
         let plugs = self.plugs.as_ref().map_or(0, Plugs::stamp);
-        u64::from(gear) << 32 | plugs & LOWER
+        (u64::from(gear) << 32) ^ plugs
     }
 }
 impl brotools_engine::plugins::Hosts for Sources {
