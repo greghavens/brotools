@@ -37,7 +37,7 @@ const MODELS: usize = 3;
 /// save wrote.
 const ROUNDS: usize = 8;
 /// How often a track can give up more of what it has.
-const GIVES: u8 = 2;
+const GIVES: u8 = 3;
 fn more(bare: &BTreeMap<usize, u8>, at: usize) -> bool {
     bare.get(&at).is_none_or(|n| *n < GIVES)
 }
@@ -340,7 +340,12 @@ fn longer(
 }
 /// The session with these new tracks at their places, and what they have that a first
 /// save leaves out. The others have no place.
-fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<Notice>) {
+fn at_places(
+    now: &Session,
+    made: &[Made],
+    bare: &BTreeMap<usize, u8>,
+    still: &BTreeSet<(usize, usize)>,
+) -> (Session, Vec<Notice>) {
     let mut user = now.clone();
     let mut left = Vec::new();
     user.tracks
@@ -350,10 +355,16 @@ fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<Notice>) {
     for one in made {
         let track = &mut user.tracks[one.at];
         track.origin = Some(one.main);
+        // Moves go along, unless the track was refused with the simplest clips.
+        let plain = !more(bare, one.at);
+        let goes = [0, 1, 2].map(|lane| plain || still.contains(&(one.at, lane)));
         for (what, has) in [
-            ("volume automation", !track.gain_points.is_empty()),
-            ("pan automation", !track.pan_points.is_empty()),
-            ("mute automation", !track.mute_points.is_empty()),
+            (
+                "volume automation",
+                goes[0] && !track.gain_points.is_empty(),
+            ),
+            ("pan automation", goes[1] && !track.pan_points.is_empty()),
+            ("mute automation", goes[2] && !track.mute_points.is_empty()),
             ("plug-ins", !track.inserts.is_empty()),
             ("sends", !track.routing.sends.is_empty()),
         ] {
@@ -361,13 +372,31 @@ fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<Notice>) {
                 left.push(Notice::detail(one.at, &track.name, what));
             }
         }
-        track.gain_points = Default::default();
-        track.pan_points = Default::default();
-        track.mute_points = Default::default();
+        if goes[0] {
+            track.gain_points = Default::default();
+        }
+        if goes[1] {
+            track.pan_points = Default::default();
+        }
+        if goes[2] {
+            track.mute_points = Default::default();
+        }
         track.inserts.clear();
         track.routing.sends.clear();
     }
     (user, left)
+}
+/// The lanes of these tracks that move, by place and kind, with the longest first.
+fn longest(now: &Session, made: &[Made]) -> Vec<(usize, usize)> {
+    let lanes = made.iter().flat_map(|m| {
+        let t = &now.tracks[m.at];
+        let all = [t.gain_points.len(), t.pan_points.len(), t.mute_points.len()];
+        let all = all.into_iter().enumerate().filter(|l| l.1 > 0);
+        all.map(|(lane, points)| (points, (m.at, lane)))
+    });
+    let mut lanes = lanes.collect::<Vec<_>>();
+    lanes.sort_unstable_by(|a, b| b.cmp(a));
+    lanes.into_iter().map(|l| l.1).collect()
 }
 /// What an earlier save wrote, with the places that its new tracks have this time.
 /// Those that are gone since are in no list any more.
@@ -469,6 +498,8 @@ fn save_each(
     let listed = clips.flat_map(|c| c.files()).map(|f| f.0);
     let listed = listed.collect::<BTreeSet<_>>();
     let mut bare = BTreeMap::<usize, u8>::new();
+    // Lanes that are too long for the rest of the mixer to open with them.
+    let mut still = BTreeSet::new();
     for round in 1.. {
         wants.retain(|w| !refused.contains_key(&w.at));
         let (ready, less) = prepared(now, &doc, &listed, &wants, &bare, project)?;
@@ -488,7 +519,7 @@ fn save_each(
         let made = long.made;
         let new = made.iter().filter(|m| !m.saved).map(|m| m.at);
         let new = new.collect::<Vec<_>>();
-        let (session, left) = at_places(&ready, &made);
+        let (session, left) = at_places(&ready, &made, &bare, &still);
         let last = match earlier.last {
             Before::Known(last) => Some(last_at_places(last, &made)),
             _ => None,
@@ -510,6 +541,22 @@ fn save_each(
             }
             Err(e) => return Err(e),
         };
+        // Opening leaves the whole mixer out if it has too much in it.
+        let opens = || -> Result<bool> {
+            let file = Document::decode(&out.bytes)?;
+            let file = assemble(&file, folder, chosen, Place::Keep(project))?;
+            Ok(!file.homes.is_empty())
+        };
+        if !made.is_empty() && !opens()? {
+            let lanes = longest(&ready, &made);
+            if still.len() >= lanes.len() {
+                return Err("nothing was saved, as the mixer would not open again".into());
+            }
+            // Twice as many each time, so that few attempts are needed.
+            let count = (2 * still.len()).max(1);
+            still = lanes.into_iter().take(count).collect();
+            continue;
+        }
         // A track without its own clips is not the user's.
         let right = |one: &Made| {
             let own = &ready.tracks[one.at];

@@ -891,7 +891,7 @@ pub(super) mod tests {
         Ok(())
     }
     #[test]
-    fn a_refused_open_keeps_the_meters_and_a_missing_clock_is_explained() -> Result<()> {
+    fn a_refused_open_keeps_the_meters_and_a_missing_clock_is_no_obstacle() -> Result<()> {
         let mut window = Window::new()?;
         let studio = &mut window.studio;
         studio.meters.strips.resize(2, Default::default());
@@ -899,8 +899,7 @@ pub(super) mod tests {
         assert!(studio.run(Action::Open("Other.brotools".into())).is_err());
         assert_eq!(studio.meters.strips.len(), 2);
         studio.open_tempo();
-        assert!(studio.tempo.is_none());
-        assert!(studio.status.contains("MIDI track"));
+        assert!(studio.tempo.is_some());
         Ok(())
     }
     #[test]

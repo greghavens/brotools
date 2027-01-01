@@ -969,7 +969,7 @@ impl Studio {
         &mut self,
         mut doc: Session,
         path: PathBuf,
-        pool: MediaPool,
+        mut pool: MediaPool,
         bound: bool,
     ) -> Result<()> {
         if let Some(old) = self.doc.as_ref().filter(|_| self.path == path) {
@@ -977,8 +977,16 @@ impl Studio {
                 self.editing.steady = Default::default();
                 return Err(e);
             }
-            doc.settle(Some(old))?;
+            if !std::mem::take(&mut self.warps.searched)
+                && !old.says_tempo(&doc)
+                && !doc.stretch_ready(&path, &pool)
+            {
+                self.editing.steady = Default::default();
+                return Err(self.lay_later(doc, pool)?.into());
+            }
+            doc.settle_in(Some(old), &path, &mut pool)?;
             doc.keep_listed(old);
+            self.warps.follow(old, &doc, &mut self.editing.carry);
         } else {
             doc.settle(None)?;
         }
@@ -1075,6 +1083,7 @@ impl Studio {
                 self.event_list.renew();
                 self.editors.mark = None;
                 self.clip_list.forget();
+                self.warps.forget();
                 self.hush_file();
                 self.held_clips.clear();
                 self.board.sought = None;

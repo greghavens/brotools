@@ -214,6 +214,14 @@ impl Desk {
         self.look();
         plugs.hosting(instance).unwrap()
     }
+    /// Plays until `test/learn/40` has had its blocks. Those that came too late on a
+    /// busy computer do not count.
+    fn learns(&mut self, hosting: &Hosting) {
+        self.until("has learnt", |s| {
+            let missed = hosting.statuses().last().map_or(0, |p| p.missed());
+            s.cursor > (42 + missed) * 128
+        });
+    }
 }
 fn level(x: f64) -> Option<Kept> {
     Some(Kept(x.to_le_bytes().into()))
@@ -675,10 +683,10 @@ fn a_render_with_old_settings_has_to_be_wanted() -> Result<()> {
 }
 #[test]
 fn a_save_behind_the_end_of_playback_and_edits_has_all_of_it() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/learn/40"])?;
-    desk.opened(&plugs, 0);
+    let (mut desk, plugs) = Desk::hosting_long(&["test/learn/40"])?;
+    let hosting = desk.opened(&plugs, 0);
     desk.studio.run(Action::Play)?;
-    desk.until("has learnt", |s| s.cursor > 42 * 128);
+    desk.learns(&hosting);
     desk.studio.run(Action::Stop)?;
     desk.studio.run(Action::Save(false))?;
     // It waits, takes no other session in its place, and goes on being edited.
@@ -706,11 +714,11 @@ fn a_save_behind_the_end_of_playback_and_edits_has_all_of_it() -> Result<()> {
 }
 #[test]
 fn copies_that_are_written_elsewhere_have_the_state_as_well() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/learn/40"])?;
-    desk.opened(&plugs, 0);
+    let (mut desk, plugs) = Desk::hosting_long(&["test/learn/40"])?;
+    let hosting = desk.opened(&plugs, 0);
     desk.studio.run(Action::Play)?;
     let mut doc = desk.studio.doc.clone().unwrap();
-    desk.until("has learnt", |s| s.cursor > 42 * 128);
+    desk.learns(&hosting);
     let capture = desk.studio.hosts.capture(&doc);
     capture.note(&mut doc, "Collected");
     let kept = doc.tracks[0].inserts[0].foreign.as_ref().unwrap();
@@ -884,11 +892,11 @@ fn a_render_that_waits_for_a_plug_in_can_be_cancelled() -> Result<()> {
 /// Two answer a save, one of them late. The other is gone from the session by then.
 #[test]
 fn a_save_has_what_was_said_by_one_that_is_gone_since() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/learn/40", "test/heavy/900"])?;
+    let (mut desk, plugs) = Desk::hosting_long(&["test/learn/40", "test/heavy/900"])?;
     let first = desk.opened(&plugs, 0);
     desk.opened(&plugs, 1);
     desk.studio.run(Action::Play)?;
-    desk.until("has learnt", |s| s.cursor > 42 * 128);
+    desk.learns(&first);
     let old = Session::load(&desk.studio.path)?;
     assert!(old.tracks[0].inserts.is_empty());
     let instance = desk.kept(0).instance;

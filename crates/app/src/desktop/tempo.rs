@@ -16,13 +16,8 @@ impl Editor {
 }
 impl Studio {
     pub(super) fn open_tempo(&mut self) {
-        let tick = match self.score.tick_at_frame(self.cursor) {
-            Ok(tick) => tick,
-            Err(e) => {
-                self.status = format!("Error · {e}");
-                return;
-            }
-        };
+        let Some(doc) = &self.doc else { return };
+        let tick = rulers::Bars::new(doc, &self.score).tick(self.cursor);
         self.tempo = Some(Editor {
             tick,
             bpm: 60_000_000. / f64::from(self.score.tempo_at_tick(tick)),
@@ -44,14 +39,15 @@ impl Studio {
         egui::Modal::new("clock events".into()).show(ctx,|ui|{
             ui.set_width(534.);
             ui.heading("Tempo map");
-            ui.label("Tempo changes move MIDI events and grid lines. Audio clips and cues stay where they are.");
+            ui.label("Tempo changes move tracks by ticks, MIDI events and grid lines. Tracks by samples and cues stay where they are.");
             ui.separator();
             ui.horizontal(|ui|{
                 ui.label("Start");
                 let read = |units, text: &str| event_rows::read_place(units, text, &bars).ok();
                 times::place_field(ui, &mut edit.tick, &mut edit.typed, (self.units, 1.), show, read);
-                if ui.button("Cursor").clicked()
-                    && let Ok(tick) = self.score.tick_at_frame(self.cursor) {(edit.tick, edit.typed) = (tick, None);}
+                if ui.button("Cursor").clicked() {
+                    (edit.tick, edit.typed) = (bars.tick(self.cursor), None);
+                }
                 ui.label("BPM");
                 ui.add(egui::DragValue::new(&mut edit.bpm).speed(0.1).range(3.576279..=60_000_000.).fixed_decimals(4));
             });
@@ -107,6 +103,7 @@ impl Studio {
             });
             match outcome {
                 Ok(()) => return,
+                Err(e) if e.is::<elastic::Later>() => return,
                 Err(e) => edit.error = e.to_string(),
             }
         }
