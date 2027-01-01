@@ -689,13 +689,19 @@ impl Studio {
         (self.freezer.sources, self.freezer.offered) = (sources, offered);
         self.freezer.open = Some(Dialog::Mix);
     }
-    /// The whole mix as one file, for a script.
-    pub(super) fn bounce_to(&mut self, name: String, folder: PathBuf) -> Result<()> {
+    /// A single source as one file, for a script.
+    pub(super) fn bounce_to(
+        &mut self,
+        name: String,
+        folder: PathBuf,
+        source: MixSource,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Result<()> {
         let options = Mixdown {
-            sources: vec![MixSource::Master],
+            sources: vec![source],
             name,
             folder,
-            range: None,
+            range,
             stems: false,
             rate: None,
             flac: false,
