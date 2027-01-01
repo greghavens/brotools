@@ -28,6 +28,8 @@ pub(super) struct Editors {
     /// The insertion point as a tick, and the cursor that stands for it. The
     /// cursor itself cannot leave the session, but new notes may.
     pub mark: Option<(u64, u64)>,
+    /// A score that is on its way to a file or a printer.
+    pub printing: Option<score_editor::print::Job>,
     /// Notes stay quiet while they are edited, in every window.
     pub silent: bool,
     /// Sounding notes and when they began.
@@ -603,6 +605,12 @@ impl Studio {
         if pressed(both, Key::Num0) {
             self.quantize_now();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
+        if let Some(sheet) = &mut ed.sheet
+            && pressed(egui::Modifiers::COMMAND, Key::P)
+        {
+            sheet.asks[1] = true;
             return;
         }
         let page = [
@@ -2194,10 +2202,10 @@ fn window_menu(ui: &mut egui::Ui, ed: &mut Editor, layout: &mut Layout) -> bool 
             (Scrolling::Page, "Page"),
             (Scrolling::Continuous, "Continuous"),
         ] {
-            ui.radio_value(&mut ed.scrolling, value, name);
+            skin::radio_value(ui, &mut ed.scrolling, value, name);
         }
         for name in ["Center Playhead", "Follow Edit Window"] {
-            ui.add_enabled(false, egui::RadioButton::new(false, name));
+            ui.add_enabled(false, skin::Radio::new(false, name));
         }
     });
     ui.separator();

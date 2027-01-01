@@ -344,6 +344,7 @@ impl Studio {
                 ask(|s| s.open_midi_ops(Some(midi_ops::Page::Quantize))),
             ),
             (alt, Key::R, ask(Self::ask_repeat)),
+            (all, Key::P, ask(Self::ask_for_print)),
             (
                 alt,
                 Key::P,

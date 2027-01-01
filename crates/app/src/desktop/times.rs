@@ -439,8 +439,8 @@ impl Window {
             true => (&mut self.alone, "Song Start Only"),
             false => (&mut self.ruler_only, "Meter Ruler Only"),
         };
-        ui.radio_value(only, true, name);
-        ui.radio_value(only, false, "Tempo Rulers, MIDI Tracks and:");
+        skin::radio_value(ui, only, true, name);
+        skin::radio_value(ui, only, false, "Tempo Rulers, MIDI Tracks and:");
         let along = !*only;
         ui.add_enabled_ui(along, |ui| {
             ui.horizontal(|ui| {

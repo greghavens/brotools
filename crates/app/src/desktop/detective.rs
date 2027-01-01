@@ -1099,7 +1099,7 @@ impl Detective {
                 _ => None,
             };
             let on = own == Some(self.mode);
-            let press = ui.add_enabled(own.is_some(), egui::RadioButton::new(on, mode));
+            let press = ui.add_enabled(own.is_some(), skin::Radio::new(on, mode));
             if let Some(own) = own.filter(|_| press.clicked()) {
                 self.mode = own;
             }
@@ -1221,13 +1221,10 @@ impl Detective {
     }
     fn smoothing(&mut self, ui: &mut egui::Ui) -> Option<Press> {
         ui.strong("Smoothing");
-        if ui.radio(self.fade.is_none(), "Fill Gaps").clicked() {
+        if skin::radio(ui, self.fade.is_none(), "Fill Gaps").clicked() {
             self.fade = None;
         }
-        if ui
-            .radio(self.fade.is_some(), "Fill And Crossfade")
-            .clicked()
-        {
+        if skin::radio(ui, self.fade.is_some(), "Fill And Crossfade").clicked() {
             self.fade = self.fade.or(Some(5));
         }
         if let Some(fade) = &mut self.fade {
@@ -1295,7 +1292,7 @@ impl Detective {
         ui.label("Resolution");
         ui.horizontal(|ui| {
             for (pulse, name, _) in PULSES {
-                ui.radio_value(&mut self.down_to, pulse, name);
+                skin::radio_value(ui, &mut self.down_to, pulse, name);
             }
         });
         self.cutting(ui).or(press)

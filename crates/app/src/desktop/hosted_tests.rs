@@ -785,9 +785,8 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
     let (mut desk, plugs) = Desk::hosting_long(&["test/half", "test/half", "test/half"])?;
     // Whatever opens from here on is not in a player with this.
     let before = plugs.stamp();
-    // One crashes while the take goes on.
     desk.studio
-        .rewire(mix::Wire::Found(0, Box::new(echo("test/crash/3"))))?;
+        .rewire(mix::Wire::Found(0, Box::new(echo("test/half"))))?;
     desk.arm(&[2]);
     desk.studio.cursor = 5000;
     // Nobody waits for them. On a busy computer they can be open by then, so the take
@@ -813,8 +812,15 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
     desk.land();
     desk.look();
     assert!(!told(&desk.studio, "was not open"));
-    // The next one plays them, and one of those fails.
-    let hosting = plugs.hosting(desk.kept(0).instance).unwrap();
+    // The next one plays them, and one of those fails. It comes only now, as it could
+    // be open in time for the first take and fail there.
+    desk.studio
+        .rewire(mix::Wire::Found(0, Box::new(echo("test/crash/3"))))?;
+    let track = &desk.studio.doc.as_ref().unwrap().tracks[0];
+    let mut all = track.inserts.iter().filter_map(|i| i.foreign.as_ref());
+    let failing = all.next_back().unwrap().instance;
+    desk.until("opened", |_| plugs.hosting(failing).is_some());
+    let hosting = plugs.hosting(failing).unwrap();
     desk.record()?;
     desk.until("has failed", |s| {
         told(s, "Echo on Backing: The plug-in crashed")
