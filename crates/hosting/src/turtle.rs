@@ -15,13 +15,21 @@ const DEEP: usize = 32;
 const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Literal {
+    Plain,
+    Language,
+    Bare,
+    Typed(Arc<str>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Term {
     /// An address. One that begins nowhere belongs to the folder of the file.
     Name(Arc<str>),
     /// Something without a name, by a number that no other file has.
     Blank(usize),
-    /// Also numbers, as they are written, and whether it is in a language.
-    Text(Arc<str>, bool),
+    /// The original spelling of a number, or text with its optional type.
+    Text(Arc<str>, Literal),
 }
 /// All that some files say, by what they say it of.
 #[derive(Debug, Default)]
@@ -36,8 +44,11 @@ pub struct Facts {
     blanks: usize,
 }
 impl Facts {
+    pub fn properties(&self, of: &Term) -> &[(Arc<str>, Term)] {
+        self.all.get(of).map_or(&[][..], |all| all)
+    }
     pub fn of<'a>(&'a self, of: &Term, what: &'a str) -> impl Iterator<Item = &'a Term> + use<'a> {
-        let own = self.all.get(of).map_or(&[][..], |all| all);
+        let own = self.properties(of);
         own.iter().filter(move |f| *f.0 == *what).map(|f| &f.1)
     }
     pub fn is_a(&self, of: &Term, kind: &str) -> bool {
@@ -56,7 +67,7 @@ impl Facts {
     /// Text of this kind, rather one that is in no language.
     pub fn text(&self, of: &Term, what: &str) -> Option<String> {
         let all = self.of(of, what).filter_map(|t| match t {
-            Term::Text(text, foreign) => Some((*foreign, text)),
+            Term::Text(text, kind) => Some((matches!(kind, Literal::Language), text)),
             _ => None,
         });
         all.min_by_key(|t| t.0).map(|t| t.1.to_string())
@@ -253,13 +264,13 @@ impl<'a> Reader<'a> {
             let number = own.trim_end_matches('.');
             self.at -= own.len() - number.len();
             return match number.parse::<f64>() {
-                Ok(_) => self.text(number, false),
+                Ok(_) => self.text(number, Literal::Bare),
                 Err(_) => Err("a number makes no sense".into()),
             };
         }
         let name = self.name()?;
         if name == "true" || name == "false" {
-            return self.text(&name, false);
+            return self.text(&name, Literal::Bare);
         }
         let full = self.full(&name)?;
         Ok(Term::Name(self.facts.name(&full)?))
@@ -313,9 +324,9 @@ impl<'a> Reader<'a> {
             false => format!("{}{own}", self.base),
         })
     }
-    fn text(&mut self, own: &str, foreign: bool) -> Result<Term> {
+    fn text(&mut self, own: &str, kind: Literal) -> Result<Term> {
         self.facts.grow(own.len())?;
-        Ok(Term::Text(own.into(), foreign))
+        Ok(Term::Text(own.into(), kind))
     }
     fn string(&mut self) -> Result<Term> {
         let rest = self.rest();
@@ -364,21 +375,23 @@ impl<'a> Reader<'a> {
             all.push(sign.ok_or("a text makes no sense")?);
             self.at += digits;
         }
-        let foreign = self.text[self.at..].starts_with('@');
-        if foreign {
+        let kind = if self.text[self.at..].starts_with('@') {
             self.at += 1;
             self.run(|c| c.is_ascii_alphanumeric() || c == '-');
+            Literal::Language
         } else if self.text[self.at..].starts_with("^^") {
-            // What kind of text it is shows where it is used.
             self.at += 2;
-            match self.text[self.at..].starts_with('<') {
+            let uri = match self.text[self.at..].starts_with('<') {
                 true => self.address()?,
                 false => {
                     let name = self.name()?;
                     self.full(&name)?
                 }
             };
-        }
-        self.text(&all, foreign)
+            Literal::Typed(self.facts.name(&uri)?)
+        } else {
+            Literal::Plain
+        };
+        self.text(&all, kind)
     }
 }
