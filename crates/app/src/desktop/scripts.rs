@@ -403,6 +403,7 @@ impl Studio {
             end,
             name,
             comments: String::new(),
+            general: Default::default(),
         });
         Location::validate(&all)?;
         self.commit_locations(all)
