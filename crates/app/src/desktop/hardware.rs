@@ -15,6 +15,9 @@ fn khz(rate: u32) -> String {
 }
 impl Studio {
     pub(super) fn open_hardware(&mut self) {
+        if self.hardware.open && self.reveals() {
+            return;
+        }
         self.hardware.open = true;
         self.look_for_hardware();
     }
