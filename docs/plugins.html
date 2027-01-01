@@ -93,7 +93,7 @@
 <h1>Plug-ins</h1>
 <p class="lead">All 51 effects and instruments of Bro Tools, with every control.</p>
 <h2 id="use-a-plug-in">Use a plug-in</h2>
-<p>Click an empty insert of a track and choose a plug-in. The sound runs through the inserts from top to bottom, ahead of the fader. More about this under <a href="mixing.html#plug-ins">Mixing</a>.</p>
+<p>Click an empty insert of a track and choose a plug-in. The menu groups them as this page does, with those of other makers below. The sound runs through the inserts from top to bottom, ahead of the fader. More about this under <a href="mixing.html#plug-ins">Mixing</a>.</p>
 <p>Drag a knob to turn it, and hold <kbd>Ctrl</kbd>, or <kbd>Cmd</kbd> on a Mac, for fine steps. Double-click it for its default, or type a value into the number below it. The top of the window has the rest:</p>
 <ul>
 <li><strong>Track</strong> and the letter beside it show another track or insert in the same window. The plug-in name below them changes the plug-in.</li>
@@ -483,7 +483,8 @@
 <h3 id="bro-mod-delay"><a href="#bro-mod-delay">Bro Mod Delay</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-mod-delay-1200.webp" srcset="img/plugin-bro-mod-delay-600.webp 600w, img/plugin-bro-mod-delay-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="1336" alt="Bro Mod Delay with 300 ms on the left and 450 ms on the right." loading="lazy"></figure>
 <p>Two delays, one for each side, with all controls of their own. <strong>Low pass</strong> sits in the feedback, so every repeat gets darker. <strong>Rate</strong> and <strong>Depth</strong> sway the delay time by up to 10 ms. Negative feedback turns the repeats upside down. At 100% the repeats never end.</p>
-<p><strong>Try it:</strong> Put it on an auxiliary track with both <strong>Mix</strong> knobs at 100%. At 100 BPM, set the left side to 300 ms, an eighth note, and the right side to 450 ms, a dotted eighth. Give both 30% feedback and a low pass of 5 kHz. For other tempos, a quarter note is 60,000 divided by the BPM, in milliseconds.</p>
+<p><strong>Try it:</strong> Put it on an auxiliary track with both <strong>Mix</strong> knobs at 100%. At 100 BPM, set the left side to 300 ms, an eighth note, and the right side to 450 ms, a dotted eighth. Give both 30% feedback and a low pass of 5 kHz. For other tempos, a quarter note is 60,000 divided by the BPM, in milliseconds. Or turn <strong>Follow tempo</strong> on and pick the notes.</p>
+<p>With <strong>Follow tempo</strong> the delays are the chosen notes at the tempo of the session, and glide to their new length where it changes. A note longer than 5 s is halved.</p>
 <p>In a Pro Tools session that you open, it does the job of Mod Delay II, AIR Dynamic Delay and moogerfooger Analog Delay.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Delay, left and right</th><td>0 ms to 5 s</td><td>250 ms</td></tr>
@@ -494,12 +495,17 @@
 <tr><th scope="row">Mix, left and right</th><td>0 to 100%</td><td>50%</td></tr>
 <tr><th scope="row">Output, left and right</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Invert, left and right</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Follow tempo</th><td>Off, On. On takes the place of both Delay knobs</td><td>Off</td></tr>
+<tr><th scope="row">Note, left and right</th><td>1/1, 1/2, 1/4, 1/8, 1/16</td><td>1/4</td></tr>
+<tr><th scope="row">Value, left and right</th><td>Straight, Dotted, Triplet</td><td>Straight</td></tr>
+<tr><th scope="row">Groove, left and right</th><td>−100 to 100% of a quarter of the beat, earlier or later</td><td>0%</td></tr>
 </tbody></table>
 </section>
 <section class="plug">
 <h3 id="bro-tape-echo"><a href="#bro-tape-echo">Bro Tape Echo</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-tape-echo-1200.webp" srcset="img/plugin-bro-tape-echo-600.webp 600w, img/plugin-bro-tape-echo-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Tape Echo on the Echo track with a delay of 375 ms and feedback at 3." loading="lazy"></figure>
 <p>An echo that gets softer and drifts a little with every repeat. <strong>Record level</strong> is how hard the sound hits the tape, <strong>Wow and flutter</strong> how much the speed wavers, and <strong>Tone</strong> makes the repeats darker below 5 and brighter above. From about 9 on, <strong>Feedback</strong> no longer fades out.</p>
+<p>With <strong>Follow tempo</strong> the delay is the chosen note at the tempo of the session, and the tape glides to its new length where the tempo changes. A note longer than 2.6 s is halved.</p>
 <p><strong>Try it:</strong> Put it on an auxiliary track with <strong>Mix</strong> at 100%, 375 ms delay, feedback 3 and tone 4. Send only the last word of each line to it.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Input trim</th><td>0 to 4x</td><td>1x</td></tr>
@@ -511,6 +517,9 @@
 <tr><th scope="row">Wow and flutter</th><td>0 to 2%</td><td>0.35%</td></tr>
 <tr><th scope="row">Tone</th><td>0 to 10</td><td>5</td></tr>
 <tr><th scope="row">Tape hiss</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Follow tempo</th><td>Off, On. On takes the place of Delay</td><td>Off</td></tr>
+<tr><th scope="row">Note</th><td>1/1, 1/2, 1/4, 1/8, 1/16, 1/32</td><td>1/4</td></tr>
+<tr><th scope="row">Value</th><td>Straight, Dotted, Triplet</td><td>Straight</td></tr>
 </tbody></table>
 </section>
 <section class="plug">
@@ -899,9 +908,10 @@
 <section class="plug">
 <h3 id="bro-auto-pan"><a href="#bro-auto-pan">Bro Auto Pan</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-auto-pan-1200.webp" srcset="img/plugin-bro-auto-pan-600.webp 600w, img/plugin-bro-auto-pan-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="1087" alt="Bro Auto Pan on the overheads with a width of 50% and a duration of 1 bar." loading="lazy"></figure>
-<p>Moves a sound between left and right, in time with a tempo or with the loudness of the sound. <strong>Width</strong> is how far it goes, around the place set by <strong>Manual</strong>. The tempo is a knob of its own and does not follow the session, and a bar is always four beats. The input is summed to mono.</p>
+<p>Moves a sound between left and right, in time with a tempo or with the loudness of the sound. <strong>Width</strong> is how far it goes, around the place set by <strong>Manual</strong>. The input is summed to mono.</p>
+<p>With <strong>Follow tempo</strong> the movement goes along with the beats and bars of the session, its tempo changes and meters, and is at the same place wherever you start. Without it, <strong>Tempo</strong> counts and a bar is always four beats.</p>
 <p><strong>Key input:</strong> another track can move it, with <strong>Envelope</strong> as the source or with <strong>Envelope trigger</strong>, which starts the movement again.</p>
-<p><strong>Try it:</strong> On a shaker, set <strong>Width</strong> to 50%, <strong>Duration</strong> to 1 bar and <strong>Tempo</strong> to that of your song.</p>
+<p><strong>Try it:</strong> On a shaker, set <strong>Width</strong> to 50%, <strong>Duration</strong> to 1 bar and turn <strong>Follow tempo</strong> on.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Output</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Width</th><td>0 to 100%</td><td>100%</td></tr>
@@ -916,6 +926,7 @@
 <tr><th scope="row">Threshold</th><td>−60 to 0 dB</td><td>−20 dB</td></tr>
 <tr><th scope="row">Attack</th><td>0.1 ms to 1 s</td><td>10 ms</td></tr>
 <tr><th scope="row">Release</th><td>1 ms to 5 s</td><td>20 ms</td></tr>
+<tr><th scope="row">Follow tempo</th><td>Off, On. On takes the place of Tempo</td><td>Off</td></tr>
 </tbody></table>
 </section>
 <section class="plug">

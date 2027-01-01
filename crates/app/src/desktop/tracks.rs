@@ -2,7 +2,7 @@
 use super::*;
 use brotools_engine::{
     AutomationMode, Kind, Pan, Part, Track,
-    plugins::{CATALOG, Insert, spec},
+    plugins::{Insert, spec},
 };
 use skin::*;
 
@@ -696,10 +696,8 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
             egui::ScrollArea::vertical()
                 .max_height(420.)
                 .show(ui, |ui| {
-                    for s in CATALOG {
-                        if ui.button(s.name).clicked() {
-                            ask = Some(Ask::Wire(mix::Wire::Insert(usize::MAX, s.id)));
-                        }
+                    if let Some(id) = plugins::families(ui, None) {
+                        ask = Some(Ask::Wire(mix::Wire::Insert(usize::MAX, id)));
                     }
                     if let Some(new) = hosts::menu(ui) {
                         ask = Some(Ask::Wire(mix::Wire::Found(usize::MAX, Box::new(new))));

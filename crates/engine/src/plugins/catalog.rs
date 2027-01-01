@@ -66,6 +66,13 @@ pub struct Spec {
     pub(super) storage: f64,
     pub(super) make: fn(f64, &[f32]) -> Box<dyn Process>,
 }
+/// Goes by the tempo and the meter of the session. Off in sessions of before.
+const FOLLOW: Param = Param {
+    structural: true,
+    ..switch(super::tempo::SYNC, "Follow tempo", false)
+};
+const NOTES: &[&str] = &["1/1", "1/2", "1/4", "1/8", "1/16"];
+const FEELS: &[&str] = &["Straight", "Dotted", "Triplet"];
 /// The usual answers, for entries to build on.
 pub(super) const PLAIN: Spec = Spec {
     id: "",
@@ -744,6 +751,13 @@ pub static CATALOG: &[Spec] = &[
             knob("r_gain", "Right output", -24., 12., 0., "dB"),
             switch("l_invert", "Left invert", false),
             switch("r_invert", "Right invert", false),
+            FOLLOW,
+            pick("l_note", "Left note", NOTES, 2.),
+            pick("l_feel", "Left value", FEELS, 0.),
+            knob("l_groove", "Left groove", -100., 100., 0., "%"),
+            pick("r_note", "Right note", NOTES, 2.),
+            pick("r_feel", "Right value", FEELS, 0.),
+            knob("r_groove", "Right groove", -100., 100., 0., "%"),
         ],
         replaces: &[("Avid", "mdl3")],
         storage: 10.1,
@@ -805,6 +819,14 @@ pub static CATALOG: &[Spec] = &[
             knob("wow", "Wow and flutter", 0., 2., 0.35, "%"),
             knob("tilt", "Tone", 0., 10., 5., ""),
             switch("hiss", "Tape hiss", false),
+            FOLLOW,
+            pick(
+                "note",
+                "Note",
+                &["1/1", "1/2", "1/4", "1/8", "1/16", "1/32"],
+                2.,
+            ),
+            pick("feel", "Value", FEELS, 0.),
         ],
         replaces: &[("Digi", "EcPl")],
         storage: 5.4,
@@ -1069,6 +1091,7 @@ pub static CATALOG: &[Spec] = &[
             knob("threshold", "Threshold", -60., 0., -20., "dB"),
             sweep("attack", "Attack", 0.1, 1000., 10., "ms"),
             sweep("release", "Release", 1., 5000., 20., "ms"),
+            FOLLOW,
         ],
         replaces: &[("TrLn", "APan")],
         make: |rate, _| Box::new(motion::AutoPan::new(rate)),

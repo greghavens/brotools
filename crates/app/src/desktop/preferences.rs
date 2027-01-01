@@ -11,6 +11,7 @@ use zoom_toggle::{Choices, SIZE};
 const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
 pub(super) const SEND_METERS: &str = "Show Send Assignment Level Meter";
+const DEVICES: &str = "playback_engine";
 const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
@@ -113,6 +114,21 @@ pub(super) struct Preferences {
     pub file: Option<PathBuf>,
 }
 impl Preferences {
+    /// The devices that an earlier run has chosen. Without a file there are none. One
+    /// that cannot be read may have named some.
+    pub fn load_devices(&self, io: &mut audio_io::Setup) {
+        let Some(file) = &self.file else { return };
+        let all = match std::fs::read(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => None,
+            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(&bytes).ok(),
+        };
+        io.read(&match all.as_ref().map(|all| all.get(DEVICES)) {
+            None => false.into(),
+            Some(None) => Value::Null,
+            Some(Some(own)) => serde_json::from_str(own.get()).unwrap_or(false.into()),
+        });
+    }
     /// Reads what an earlier run kept. What cannot be read stays as it is.
     pub fn load(&mut self, zoom: &mut Choices, thru_off: &mut bool, keypad: &mut keypad::Choices) {
         self.file = self.file.take().or_else(|| surfaces::settings(FILE).ok());
@@ -153,6 +169,10 @@ impl Preferences {
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
     /// have saved them. Leaves a file alone that is there and cannot be read.
     fn save(&self, page: &str, name: &str, value: Value) -> Result<()> {
+        self.change(|_| serde_json::json!({ page: { name: value } }))
+    }
+    /// The same for whatever is made of the newest file, in one go.
+    fn change(&self, make: impl FnOnce(&Value) -> Value) -> Result<()> {
         let file: &Path = self.file.as_deref().ok_or("no settings folder")?;
         std::fs::create_dir_all(file.parent().ok_or("no settings folder")?)?;
         // Another one that saves right now comes first.
@@ -163,13 +183,36 @@ impl Preferences {
             read => read.unwrap_or_default(),
         };
         let saved = std::str::from_utf8(&saved).unwrap_or_default();
-        surfaces::write(file, put(saved, &[page, name], &value)?.as_bytes())
+        surfaces::write(file, put(saved, &[], &make(&known(saved, 3)))?.as_bytes())
     }
 }
 impl Studio {
     fn keep_preference(&mut self, page: &str, name: &str, value: Value) {
         if let Err(e) = self.preferences.save(page, name, value) {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
+        }
+    }
+    /// Keeps what the user has changed about the devices, and nothing else.
+    pub(super) fn keep_devices(&mut self) {
+        let Some(mut new) = self.io.changes() else {
+            return;
+        };
+        let chosen = [("input", &self.io.input), ("output", &self.io.output)];
+        let kept = self.preferences.change(|saved| {
+            for (way, id) in chosen {
+                // Channels alone belong to the device that they were chosen for.
+                let same = saved[DEVICES][way]["device"].as_str() == id.as_deref();
+                if let Some(all) = new.as_object_mut()
+                    && !same
+                    && all.get(way).is_some_and(|own| own.get("device").is_none())
+                {
+                    all.remove(way);
+                }
+            }
+            serde_json::json!({ DEVICES: new })
+        });
+        if let Err(e) = kept {
+            self.status = format!("Error · the devices are not saved for the next start: {e}");
         }
     }
     /// Whether the cursor stays where playback stops.

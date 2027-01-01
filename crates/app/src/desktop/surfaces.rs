@@ -1272,7 +1272,7 @@ fn played(pairs: &[Pair], keyboards: &[String]) -> Option<String> {
         .map(|p| &p.input)
         .find(|i| keyboards.contains(i))?;
     Some(format!(
-        "{input} is already used for notes. Switch it off in Setup → MIDI → Input Devices"
+        "{input} is already used for notes. Switch it off in Setup > MIDI > Input Devices"
     ))
 }
 fn port(ui: &mut egui::Ui, label: &str, picked: &mut String, all: &[String]) {

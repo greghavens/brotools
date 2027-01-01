@@ -946,7 +946,7 @@ fn play(player: Player, id: Option<&String>) -> Result<()> {
         .map(|(_, (first, stereo), _)| first.saturating_add(stereo.into()));
     let reach = reach.collect();
     let id = id.map(String::as_str);
-    let mut out = Out::open(id, player.sample_rate(), None, None, &reach)?;
+    let mut out = Out::open(id, None, player.sample_rate(), None, None, &reach)?;
     let playback = out.play(player, None)?;
     let ctrl = &playback.ctrl;
     println!("Commands are pause, play, seek FRAME, stop (rewind), quit");

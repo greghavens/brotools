@@ -67,7 +67,7 @@ impl Ear {
         rate: u32,
         out: &mut Out,
     ) -> Result<Self> {
-        let (device, _) = audio_io::pair(setup)?;
+        let device = audio_io::beside(setup)?;
         let highest = wishes.iter().map(|i| i.highest());
         let config = multitrack::suit(&device, rate, setup.block, None, highest)?;
         let id = device.id()?.to_string();
