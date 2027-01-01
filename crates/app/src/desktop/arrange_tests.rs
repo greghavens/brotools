@@ -134,7 +134,7 @@ impl Bar {
 fn ctrl(bar: &mut Bar) {
     bar.mods = Modifiers::COMMAND;
 }
-const PLAIN: [&str; 7] = [
+const PLAIN: [&str; 10] = [
     "modes",
     "zoom",
     "tools",
@@ -142,6 +142,9 @@ const PLAIN: [&str; 7] = [
     "grid",
     "quantize",
     "transport",
+    "midi",
+    "sync",
+    "meters",
 ];
 /// Where groups begin by default, and the middle of the zoom buttons' group.
 const LEFT: [f32; 8] = [0., 130., 238., 483., 817., 983., 1149., 1475.];
@@ -220,6 +223,9 @@ fn a_group_moves_with_ctrl_and_the_mouse() {
         "grid",
         "quantize",
         "transport",
+        "midi",
+        "sync",
+        "meters",
     ];
     assert_eq!(bar.order(), moved);
     // Behind the last one, also from the empty end of the row.
@@ -232,6 +238,9 @@ fn a_group_moves_with_ctrl_and_the_mouse() {
         "quantize",
         "transport",
         "zoom",
+        "midi",
+        "sync",
+        "meters",
     ];
     assert_eq!(bar.order(), moved);
     // Let go where it was, it stays.
@@ -252,6 +261,9 @@ fn a_group_moves_between_rows() {
         "counters",
         "quantize",
         "transport",
+        "midi",
+        "sync",
+        "meters",
     ];
     assert_eq!(bar.order(), moved);
 }
@@ -416,6 +428,15 @@ fn the_menu_hides_and_shows_groups() {
     let shown = bar.frame(vec![]);
     bar.click(place(&shown, "Transport"));
     assert!(!bar.studio.toolbars.edit.shows(Part::Transport));
+    for (name, part) in [
+        ("MIDI Controls", Part::Midi),
+        ("Synchronization", Part::Sync),
+        ("Output Meters", Part::Meters),
+    ] {
+        let shown = bar.frame(vec![]);
+        bar.click(place(&shown, name));
+        assert!(bar.studio.toolbars.edit.shows(part));
+    }
     bar.click(pos2(1000., 500.));
     // The tools have closed up to the modes.
     bar.click(ZOOMER - vec2(108., 0.));
@@ -437,6 +458,7 @@ fn every_group_fits_beside_the_menu_button() {
             // Each of them once at the end of the first row, just filling it.
             let mut bar = Bar::new(wide);
             let edit = &mut bar.studio.toolbars.edit;
+            edit.shown.fill(true);
             edit.order.retain(|n| *n != last);
             edit.order.insert(0, last);
             let own = toolbar::size(edit.part(last));
@@ -503,13 +525,18 @@ fn a_saved_arrangement_comes_back() {
     bar.click(place(&shown, "Zoom Controls"));
     let back = open();
     assert_eq!(back.edit.order, bar.studio.toolbars.edit.order);
-    assert_eq!(back.edit.order, [1, 2, 0, 3, 4, 5, 6]);
-    assert_eq!(back.edit.shown, [true, false, true, true, true, true, true]);
+    assert_eq!(back.edit.order, [1, 2, 0, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(
+        back.edit.shown,
+        [
+            true, false, true, true, true, true, true, false, false, false
+        ]
+    );
     assert_eq!(back.midi.order, [0, 1, 2, 3, 4, 5, 6, 7]);
     // A file that is no arrangement is as good as none.
     for bad in ["", "{", "[]", "7", "null", r#"{"edit": 3, "midi": []}"#] {
         std::fs::write(&file, bad).unwrap();
-        assert_eq!(open().edit.order, [0, 1, 2, 3, 4, 5, 6], "{bad}");
+        assert_eq!(open().edit.order, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "{bad}");
     }
     // One that cannot be read is not written over.
     #[cfg(unix)]
@@ -534,7 +561,9 @@ fn a_damaged_arrangement_keeps_what_it_can() {
         let ids: Vec<_> = bar.order.iter().map(|n| bar.all[*n].id).collect();
         (ids, bar.shown)
     };
-    let all = vec![true; 7];
+    let all = vec![
+        true, true, true, true, true, true, true, false, false, false,
+    ];
     // Twice the same one, one nobody knows, and no name at all.
     let order = [
         json!("grid"),
@@ -556,6 +585,9 @@ fn a_damaged_arrangement_keeps_what_it_can() {
         "zoom",
         "counters",
         "transport",
+        "midi",
+        "sync",
+        "meters",
     ];
     assert_eq!(read(json!({"order": order})), (known.to_vec(), all.clone()));
     // New ones go behind the one they follow by default, the first in front.
@@ -564,6 +596,9 @@ fn a_damaged_arrangement_keeps_what_it_can() {
         "modes",
         "zoom",
         "transport",
+        "midi",
+        "sync",
+        "meters",
         "counters",
         "grid",
         "quantize",
@@ -607,7 +642,7 @@ fn a_group_added_later_starts_as_by_default() {
     std::fs::write(&file, old.to_string()).unwrap();
     let mut bars = open();
     let ids = |v: Value| v["order"].clone();
-    let new = [&edit[..], &["quantize"]].concat();
+    let new = [&edit[..], &["quantize", "midi", "sync", "meters"]].concat();
     assert_eq!(ids(bars.edit.written()), json!(new));
     midi.insert(1, "quantize");
     assert_eq!(ids(bars.midi.written()), json!(midi));
@@ -701,7 +736,12 @@ fn two_running_programs_keep_what_the_other_saved() {
     b.midi.order.swap(0, 1);
     b.save(Window::Midi).unwrap();
     let both = open();
-    assert_eq!(both.edit.shown, [true, false, true, true, true, true, true]);
+    assert_eq!(
+        both.edit.shown,
+        [
+            true, false, true, true, true, true, true, false, false, false
+        ]
+    );
     assert_eq!(both.midi.order, [1, 0, 2, 3, 4, 5, 6, 7]);
     // What a newer version saved beside them stays there too.
     std::fs::write(&file, r#"{"score": 5}"#).unwrap();
@@ -813,6 +853,9 @@ fn hidden_groups_stay_where_they_are() {
         "quantize",
         "transport",
         "modes",
+        "midi",
+        "sync",
+        "meters",
     ];
     assert_eq!(bar.order(), moved);
 }
