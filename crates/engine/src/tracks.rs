@@ -145,16 +145,29 @@ impl Track {
         self.mute = true;
         Ok(())
     }
+    /// Its channels are those of a layout, and there is frozen audio for all of them.
+    fn check_channels(&self) -> Result<()> {
+        let (wide, pair) = (self.routing.wide, self.routing.pair);
+        let known = pair.is_none_or(|(w, n)| 2 * usize::from(n) < w.speakers().len());
+        let bus = self.routing.auxiliary && !self.is_control();
+        if !known || wide.is_some() && (!bus || pair.is_some()) {
+            return Err(format!("{} has channels that it cannot have", self.name).into());
+        }
+        let pairs = wide.map_or(1, |w| w.speakers().len() / 2);
+        match &self.frozen {
+            Some(f) if f.more.len() + 1 != pairs => {
+                Err(format!("{} is frozen. Unfreeze it to edit it.", self.name).into())
+            }
+            _ => Ok(()),
+        }
+    }
     /// Mute it with its button. Moves that would open it are kept with automation off,
     /// which must not hold a send still that goes on without the track. Nothing goes on
     /// from a take that is not chosen, which is `shut`.
     pub(super) fn set_aside(&mut self, shut: bool) -> Result<()> {
         if self.is_switched() {
-            let moves = |s: &Send| {
-                !(s.gain_points.is_empty() && s.pan_points.is_empty() && s.mute_points.is_empty())
-            };
             let mut sends = self.routing.sends.iter();
-            if !shut && sends.any(|s| s.pre_fader && moves(s)) {
+            if !shut && sends.any(|s| s.pre_fader && s.rides()) {
                 return Err(format!(
                     "{} has mute automation, and a pre-fader send with automation that would stop. Choose something else than Mute for the source tracks.",
                     self.name
@@ -408,6 +421,7 @@ impl Session {
         if let Some(track) = doc.tracks.iter().find(odd) {
             return Err(format!("invalid surround position on {}", track.name).into());
         }
+        doc.tracks.iter().try_for_each(Track::check_channels)?;
         Ok(doc)
     }
     fn heard_tracks(&self) -> Result<Cow<'_, Self>> {
@@ -615,13 +629,7 @@ impl Session {
             {
                 return Err(format!("invalid frozen audio on {}", t.name).into());
             }
-            let pairs = t.routing.wide.map_or(1, |w| w.speakers().len() / 2);
-            if t.frozen.as_ref().is_some_and(|f| f.more.len() + 1 != pairs) {
-                return Err(format!("{} is frozen. Unfreeze it to edit it.", t.name).into());
-            }
-            if (t.routing.pair).is_some_and(|(w, n)| 2 * usize::from(n) >= w.speakers().len()) {
-                return Err(format!("{} has unknown channels", t.name).into());
-            }
+            t.check_channels()?;
             // They count again once the track is active or its automation is on.
             t.inserts.iter().try_for_each(|i| i.check_moves(&t.name))?;
             if let Some(f) = t.props.folder
