@@ -5360,7 +5360,7 @@ impl eframe::App for Studio {
             free = true;
             self.times_window(ctx);
             self.midi_ops_window(ctx);
-            if !self.strip_window(ctx) {
+            if !self.strip_window(ctx) && !self.dock_focused() {
                 self.shortcuts(ctx);
             }
         }
@@ -5401,6 +5401,9 @@ impl eframe::App for Studio {
                     .width_range(81.0..=500.)
                     .show(ctx, |ui| self.clip_list(ui));
             }
+        }
+        if self.view == mix::View::Edit && self.doc.is_some() {
+            self.dock_panel(ctx, free && !self.taken());
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
