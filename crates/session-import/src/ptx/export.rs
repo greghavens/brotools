@@ -4,7 +4,7 @@
 use super::{
     buses::{self, Lead},
     desk::CENTER,
-    fresh, newcomers,
+    fresh, names, newcomers,
     notice::{Notice, Owner, What},
     original::{Original, publish},
     recordings,
@@ -159,19 +159,48 @@ fn silence(channels: u16, bits: u16, rate: u32) -> Vec<u8> {
 
 /// Why an Aux Input cannot go along, if so. Those that do have two channels, as all that
 /// were seen with a bus.
-fn no_bus(t: &Track, all: &[Track]) -> Option<&'static str> {
-    let same = all.iter().filter(|o| o.name == t.name).count();
-    let name = t.name.trim();
+fn no_bus(t: &Track) -> Option<&'static str> {
     if t.routing.wide.is_some() {
         Some("as it is a bus with more than two channels")
-    } else if t.pan.is_some_and(|p| p.right.is_none()) {
-        Some("as it is an Aux Input with one channel")
-    } else if same > 1 || name != t.name || name.is_empty() || name.eq_ignore_ascii_case("master") {
-        Some("as it is an Aux Input whose name a bus cannot have there")
     } else {
-        (t.name.len() > super::names::LONGEST)
-            .then_some("as it is an Aux Input with a longer name than one can have there")
+        let narrow = t.pan.is_some_and(|p| p.right.is_none());
+        narrow.then_some("as it is an Aux Input with one channel")
     }
+}
+/// Gives every Aux Input a name that its strip and its bus can have, with all that leads
+/// there. Returns the ones that changed, by their places.
+fn name_buses(tracks: &mut [Track]) -> Vec<(usize, String)> {
+    let mut taken = BTreeSet::new();
+    let mut new = BTreeMap::new();
+    let mut out = Vec::new();
+    for (n, t) in tracks
+        .iter_mut()
+        .enumerate()
+        .filter(|t| t.1.routing.auxiliary)
+    {
+        // Room for a number, and no blank at the end, which opening takes away.
+        let wanted = t.name.replace(char::is_control, " ");
+        let wanted = &wanted[..wanted.floor_char_boundary(names::LONGEST - 8)];
+        let wanted = match wanted.trim() {
+            // The main output goes by this.
+            name if name.eq_ignore_ascii_case("master") => "Master Bus",
+            name => name,
+        };
+        let name = simple::name(wanted, names::LONGEST, &mut taken);
+        if name != t.name {
+            out.push((n, name.clone()));
+        }
+        new.insert(std::mem::replace(&mut t.name, name.clone()), name);
+    }
+    for t in tracks {
+        let sends = t.routing.sends.iter_mut().map(|s| &mut s.bus);
+        for bus in t.routing.output.iter_mut().chain(sends) {
+            if let Some(name) = new.get(bus) {
+                bus.clone_from(name);
+            }
+        }
+    }
+    out
 }
 /// Takes the clips out whose recordings cannot come along, and names each of those.
 fn part_with(
@@ -333,7 +362,6 @@ pub fn export(
     let mut n = 0;
     // The places that the remaining tracks had.
     let mut rows = Vec::new();
-    let all = now.tracks.clone();
     now.tracks.retain_mut(|t| {
         n += 1;
         let what = match t.kind() {
@@ -345,13 +373,18 @@ pub fn export(
                         missing.push(Notice::detail(n - 1, &t.name, "mute automation"));
                     }
                     t.stand_mute(true);
+                    // Ahead of the fader they would be heard all the same.
+                    for send in t.routing.sends.drain(..) {
+                        let what = format!("send to {}", send.bus);
+                        missing.push(Notice::detail(n - 1, &t.name, what));
+                    }
                 }
                 (t.take, t.origin) = (None, None);
                 (t.props.chosen, t.props.playlist) = (false, None);
                 rows.push(n - 1);
                 return true;
             }
-            Kind::Auxiliary => match no_bus(t, &all) {
+            Kind::Auxiliary => match no_bus(t) {
                 None => {
                     rows.push(n - 1);
                     return true;
@@ -411,6 +444,10 @@ pub fn export(
             Err(e) => missing.push(format!("Tempo map, because {e}").into()),
         }
     }
+    for (n, name) in name_buses(&mut now.tracks) {
+        let what = format!("name, which is {name} there");
+        missing.push(Notice::detail(rows[n], &names[rows[n]], what));
+    }
     let is_bus = |t: &Track| t.routing.auxiliary;
     let names_of = now
         .tracks
@@ -463,9 +500,11 @@ pub fn export(
             if !stays {
                 lost.push(format!("send to {}", send.bus));
             }
+            if stays && send.safe {
+                lost.push(format!("Automation Safe of the send to {}", send.bus));
+            }
             stays
         });
-        leads.push(lead);
         if t.routing.auxiliary {
             t.origin = places.next().copied();
             if t.pan.is_none() {
@@ -485,9 +524,16 @@ pub fn export(
         if t.props.within.take().is_some() {
             lost.push("place in a folder".into());
         }
+        let fader = t.gain;
         if simple::place(t, &home, now.pan_depth.decibels()) {
             lost.push("balance".into());
         }
+        // What the fader does for the pan of the track is not for sends with their own.
+        let more = if fader > 0. { t.gain / fader } else { 1. };
+        let apart = |s: &&mut brotools_engine::Send| !s.pre_fader && s.pan.is_some();
+        let sends = lead.sends.iter_mut().filter(apart);
+        sends.for_each(|s| s.gain /= more);
+        leads.push(lead);
         let lost = lost.into_iter();
         missing.extend(lost.map(|what| Notice::detail(row, &t.name, what)));
     }
@@ -533,9 +579,8 @@ pub fn export(
         match buses::write(&out.bytes, &mut leads, &all_buses, place) {
             Ok((bytes, lost)) => {
                 out.bytes = bytes;
-                missing.extend(lost.into_iter().map(|(n, bus)| {
-                    Notice::detail(*at[n], &names[*at[n]], format!("send to {bus}"))
-                }));
+                let lost = lost.into_iter();
+                missing.extend(lost.map(|(n, what)| Notice::detail(*at[n], &names[*at[n]], what)));
             }
             Err(e) => missing.push(format!("Outputs to buses and sends, because {e}").into()),
         }
