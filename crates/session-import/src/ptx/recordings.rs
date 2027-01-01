@@ -141,7 +141,7 @@ fn mixed(part: u8, contents: &str, name: &str) -> [u8; 8] {
     first.unwrap_or_default().to_be_bytes()
 }
 /// The date as the document has it, in steps of 100 ns.
-fn filed(at: SystemTime) -> Option<[u8; 8]> {
+pub(super) fn filed(at: SystemTime) -> Option<[u8; 8]> {
     let since = at.duration_since(UNIX_EPOCH).ok()?;
     let steps = (since.as_secs() + EPOCH).checked_mul(10_000_000)?;
     Some((steps + u64::from(since.subsec_nanos() / 100)).to_le_bytes())
@@ -487,9 +487,16 @@ fn whole(model: &Node, name: &str, media: usize, side: u32, facts: &Facts) -> Op
     let Some(Part::Bytes(tail)) = row.parts.iter_mut().find(|p| matches!(p, Part::Bytes(_))) else {
         return None;
     };
-    tail.get_mut(..4)?
-        .copy_from_slice(&u32::try_from(media).ok()?.to_le_bytes());
+    let media = u32::try_from(media).ok()?.to_le_bytes();
+    let old: [u8; 4] = std::mem::replace(tail.first_chunk_mut()?, media);
     tail.get_mut(4..8)?.copy_from_slice(&side.to_le_bytes());
+    // Newer sessions say it again eight bytes before the end, behind another block.
+    if let [_, _, .., Part::Bytes(end)] = &mut *row.parts
+        && let Some(again) = end.len().checked_sub(8)
+        && end[again..again + 4] == old
+    {
+        end[again..again + 4].copy_from_slice(&media);
+    }
     Some(row)
 }
 /// Whether a clip has nothing on it that belongs to its own recording. Those the
