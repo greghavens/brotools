@@ -79,6 +79,7 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
         format: Format::Interleaved,
         depth: Depth::Int24,
         stems: false,
+        rate: None,
     };
     let read = |file: &Path| -> Result<Vec<Vec<f32>>> {
         let mut wav = hound::WavReader::open(file)?;
@@ -222,6 +223,7 @@ fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
     let mut bounce = |doc: &Session, source, stems| -> Result<Vec<Vec<f32>>> {
         made += 1;
         let options = Mixdown {
+            rate: None,
             sources: vec![source],
             range: Some(0..48_000),
             name: format!("Mix {made}"),

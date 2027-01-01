@@ -93,6 +93,7 @@ impl Room {
             format: Format::Interleaved,
             depth: Depth::Float,
             stems: false,
+            rate: None,
         };
         let bounce = Bounce {
             tracks: [0].into(),

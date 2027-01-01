@@ -1,7 +1,7 @@
 //! The dialog and the import, from generated Bro Tools and Pro Tools sessions.
 use super::super::{hear::tests::Room, protools::tests::document};
 use super::*;
-use brotools_engine::{Take, Track, midi::MidiTrack};
+use brotools_engine::{Take, Track, inspect_wav, midi::MidiTrack};
 
 fn wav(path: &Path, rate: u32, frames: i16) -> Result<()> {
     let spec = hound::WavSpec {
@@ -245,7 +245,7 @@ fn what_stands_in_the_way_is_told_before_anything_changes() -> Result<()> {
     assert!(b.window().error.contains("no such timecode"));
     b.press(Key::Escape);
     assert!(b.studio.session_data.is_none());
-    // Another sample rate.
+    // Another sample rate is converted, and that is no obstacle.
     let folder = b.at("Slow");
     std::fs::create_dir(&folder)?;
     wav(&folder.join("Slow.wav"), 44_100, 500)?;
@@ -253,7 +253,14 @@ fn what_stands_in_the_way_is_told_before_anything_changes() -> Result<()> {
     Session::stems(&slow, &[folder.join("Slow.wav")])?.save_new(&slow)?;
     b.choose(slow)?;
     b.press(Key::Enter);
-    assert!(b.window().error.contains("44100 Hz"));
+    assert!(b.studio.session_data.is_none(), "{}", b.studio.status);
+    let clip = &b.doc().tracks.last().ok_or("no track")?.clips[0];
+    assert_eq!(clip.frames, 544);
+    assert_eq!(
+        inspect_wav(&b.at("Own").join(&clip.media))?.0.sample_rate,
+        48_000
+    );
+    b.studio.run(Action::Undo(false))?;
     // Recordings that nobody can find.
     let lost = foreign(&b.at("Lost"))?;
     std::fs::rename(b.at("Lost/Audio Files/Tone.wav"), b.at("Tone.wav"))?;

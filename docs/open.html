@@ -105,7 +105,7 @@
   <li><strong>Tempo/Meter Map</strong> replaces the bars of this session. Without it, notes follow the bars that are here. Markers are on the <strong>Marker Rulers</strong> tab. <strong>Window Configurations</strong> get the next free numbers.</li>
 </ol>
 <p>If something will differ from the other session, a list names it before anything changes. A send to a bus that is not here is left out, and a new track whose output or audio files are missing comes in inactive. New tracks go behind the selected one. One Undo takes the whole import back, and copied files stay on the drive.</p>
-<p>Both sessions need the same sample rate. The start time of a Pro Tools session is not read, so its times count from the start of the session.</p>
+<p>If the other session has another sample rate, its clips, automation, markers and bars keep their times, and its audio is converted into copies in the <code>Audio Files</code> folder. Choose the <strong>Conversion Quality</strong> in the window. Commit tracks that Elastic Audio stretches in the other session first. The start time of a Pro Tools session is not read, so its times count from the start of the session.</p>
 <h2 id="aaf-session-text-and-aiff">AAF, session text and AIFF</h2>
 <p>These formats hold audio that has to be unpacked or converted, so Bro Tools creates a new folder next to the file, named after it, and opens the project inside. Import.json in that folder lists anything left out.</p>
 <p>Session text and snapshots without audio hashes always ask for the audio folder, because a file name alone cannot prove it is the right recording.</p>

@@ -84,6 +84,7 @@ mod preflight;
 mod presets;
 mod protools;
 mod quantize_bar;
+mod rates;
 mod recovery;
 mod riding;
 mod roll;
@@ -406,6 +407,7 @@ struct Studio {
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
     workspace: workspace::Workspace,
+    rates: rates::Rates,
     universe: universe::Universe,
     dialog: Option<dialogs::Dialog>,
     session_data: Option<Box<import_data::Window>>,
@@ -1747,67 +1749,10 @@ impl Studio {
                 self.tell_inputs();
             }
             Action::Import(files, spot) => {
-                if files.is_empty() {
-                    return Ok(());
+                if self.other_rate(&files).is_some() {
+                    return self.convert(files, spot, self.preferences.usual.quality);
                 }
-                let path = if self.path.as_os_str().is_empty() {
-                    std::env::current_dir()?.join("Untitled.brotools")
-                } else {
-                    self.path.clone()
-                };
-                if let Some(doc) = &self.doc {
-                    self.pool.retain_referenced(&path, doc, &self.history);
-                }
-                let mut incoming = if spot {
-                    Session::broadcast_stems(&path, &files)?
-                } else {
-                    Session::stems(&path, &files)?
-                };
-                let mut next = self.doc.clone().unwrap_or_else(|| Session {
-                    grouping: Default::default(),
-                    timecode: Default::default(),
-                    pan_depth: Default::default(),
-                    bit_depth: Depth::Int24,
-                    song: None,
-                    split_stereo: false,
-                    bar_offset: 0,
-                    container: Default::default(),
-                    outputs: vec![],
-                    loose: vec![],
-                    video: None,
-                    version: 1,
-                    locations: vec![],
-                    minimum_frames: None,
-                    sample_rate: incoming.sample_rate,
-                    tracks: vec![],
-                });
-                if incoming.sample_rate != next.sample_rate {
-                    return Err("match the session sample rate before import".into());
-                }
-                if spot {
-                    // One clip per file, still at its time of day.
-                    let clips = incoming.tracks.iter_mut().flat_map(|t| &mut t.clips);
-                    for (clip, file) in clips.zip(&files) {
-                        let at = next.timecode.place(clip.start, next.sample_rate);
-                        clip.start = at.map_err(|e| format!("{}: {e}", file.display()))?;
-                    }
-                }
-                incoming.bind_media(&path)?;
-                next.tracks.append(&mut incoming.tracks);
-                let before = self.doc.clone();
-                self.refresh(next, path, self.pool.clone())?;
-                if let Some(previous) = before {
-                    self.history.record(previous);
-                }
-                self.status = format!(
-                    "WAV files imported   {} · {} · Audio only",
-                    files.len(),
-                    if spot {
-                        "BWF time references"
-                    } else {
-                        "Frame zero"
-                    }
-                );
+                self.import_files(&files, spot, &[])?;
             }
             Action::Save(copy) => self.save(copy, captured)?,
             Action::RecoveryCopy => {
@@ -2886,12 +2831,92 @@ impl Studio {
             self.action(Action::Open(p));
         }
     }
+    /// New tracks for these files, where some have a converted copy by now.
+    fn import_files(
+        &mut self,
+        files: &[PathBuf],
+        spot: bool,
+        made: &[Option<brotools_engine::Converted>],
+    ) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let path = if self.path.as_os_str().is_empty() {
+            std::env::current_dir()?.join("Untitled.brotools")
+        } else {
+            self.path.clone()
+        };
+        if let Some(doc) = &self.doc {
+            self.pool.retain_referenced(&path, doc, &self.history);
+        }
+        // Converted copies stand in for their files, under the names of those.
+        let copy = |n: usize| made.get(n)?.as_ref().map(|m| m.file.to_path_buf());
+        let all = files.iter().enumerate();
+        let now = all.map(|(n, f)| copy(n).unwrap_or_else(|| f.clone()));
+        let now = now.collect::<Vec<_>>();
+        let mut incoming = if spot {
+            Session::broadcast_stems(&path, &now)?
+        } else {
+            Session::stems(&path, &now)?
+        };
+        for (track, file) in incoming.tracks.iter_mut().zip(files) {
+            if let Some(name) = file.file_stem().and_then(|n| n.to_str()) {
+                name.clone_into(&mut track.name);
+            }
+        }
+        let mut next = self.doc.clone().unwrap_or_else(|| Session {
+            grouping: Default::default(),
+            timecode: Default::default(),
+            pan_depth: Default::default(),
+            bit_depth: Depth::Int24,
+            song: None,
+            split_stereo: false,
+            bar_offset: 0,
+            container: Default::default(),
+            outputs: vec![],
+            loose: vec![],
+            video: None,
+            version: 1,
+            locations: vec![],
+            minimum_frames: None,
+            sample_rate: incoming.sample_rate,
+            tracks: vec![],
+        });
+        if incoming.sample_rate != next.sample_rate {
+            return Err("match the session sample rate before import".into());
+        }
+        if spot {
+            // One clip per file, still at its time of day.
+            let clips = incoming.tracks.iter_mut().flat_map(|t| &mut t.clips);
+            for (clip, file) in clips.zip(files) {
+                let at = next.timecode.place(clip.start, next.sample_rate);
+                clip.start = at.map_err(|e| format!("{}: {e}", file.display()))?;
+            }
+        }
+        incoming.bind_media(&path)?;
+        next.tracks.append(&mut incoming.tracks);
+        let before = self.doc.clone();
+        self.refresh(next, path, self.pool.clone())?;
+        if let Some(previous) = before {
+            self.history.record(previous);
+        }
+        self.status = format!(
+            "WAV files imported   {} · {} · Audio only",
+            files.len(),
+            if spot {
+                "BWF time references"
+            } else {
+                "Frame zero"
+            }
+        );
+        Ok(())
+    }
     fn import(&mut self, spot: bool) {
         if let Some(files) = FileDialog::new()
             .add_filter("Audio files", &AUDIO)
             .pick_files()
         {
-            self.action(Action::Import(files, spot));
+            self.offer_files(files, spot);
         }
     }
     /// Asks for the exact place of a clip.
@@ -4819,6 +4844,8 @@ impl eframe::App for Studio {
             self.left_out_window(ctx);
         } else if self.preflight.is_some() {
             self.preflight_window(ctx);
+        } else if self.rates.asks() {
+            self.rates_window(ctx);
         } else if self.surfaces.is_open() {
             self.peripherals(ctx);
         } else if self.inputs.is_open() {
@@ -5018,6 +5045,7 @@ impl Studio {
             || self.left_out_open
             || self.unwritten.is_some()
             || self.preflight.is_some()
+            || self.rates.asks()
             || self.surfaces.is_open()
             || self.inputs.is_open()
             || self.dialog.is_some()
