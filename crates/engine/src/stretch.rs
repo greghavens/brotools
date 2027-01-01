@@ -238,13 +238,16 @@ impl Automation {
         if to.is_empty() {
             return Err("select a range first".into());
         }
-        let score = Score::compile(doc)?;
+        self.fitted_at(&Score::compile(doc)?, beats, to)
+    }
+    /// The same for many, with the clock of the session.
+    pub fn fitted_at(&self, score: &Score, beats: &Beats, to: Range<u64>) -> Result<Self> {
         // Only silence is pasted ahead of bar 1, and it keeps its length.
         if to.start < score.start() && to.end - to.start == self.frames {
             return Ok(self.clone());
         }
-        let origin = phrases::first_tick(&score, to.start)?;
-        Fit::new(&score, beats, origin, to)?.apply(self)
+        let origin = phrases::first_tick(score, to.start)?;
+        Fit::new(score, beats, origin, to)?.apply(self)
     }
     /// Refuses more points than one edit may make, before any copy is made.
     pub fn fits<'a>(all: impl IntoIterator<Item = &'a Self>, times: u64) -> Result<()> {
