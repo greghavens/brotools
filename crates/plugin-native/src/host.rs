@@ -42,7 +42,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use std::os::fd::RawFd;
 use std::{
     collections::BTreeSet,
-    ffi::CString,
+    ffi::{CStr, CString},
     io::Write,
     path::Path,
     sync::{
@@ -515,19 +515,54 @@ impl Main {
         }
     }
 }
+pub(super) fn info() -> Result<HostInfo> {
+    let version = env!("CARGO_PKG_VERSION");
+    let site = "https://greghavens.github.io/brotools/";
+    Ok(HostInfo::new("Bro Tools", "Bro Tools", site, version)?)
+}
+
+fn instantiate(
+    entry: &PluginEntry,
+    id: &CStr,
+    host: &HostInfo,
+) -> Result<(PluginInstance<Tools>, Arc<Wishes>)> {
+    let wishes = Arc::new(Wishes::default());
+    let _ = wishes.main.set(thread::current().id());
+    let shared = Shared(wishes.clone());
+    let made = PluginInstance::<Tools>::new(|_| shared, |s| Own(s), entry, id, host);
+    let instance = made.map_err(|e| format!("{}: {e}", id.to_string_lossy()))?;
+    Ok((instance, wishes))
+}
+
+pub(super) fn snapshot(
+    entry: &PluginEntry,
+    id: &CStr,
+    host: &HostInfo,
+    key: Option<&CStr>,
+) -> Option<brotools_hosting::presets::State> {
+    use clack_extensions::preset_discovery::prelude::{Location, PluginPresetLoad};
+    let (mut instance, _) = instantiate(entry, id, host).ok()?;
+    let plugin = instance.plugin_handle();
+    plugin
+        .get_extension::<PluginPresetLoad>()?
+        .load_from_location(&plugin, Location::Plugin, key)
+        .ok()?;
+    let mut all = Limited::default();
+    plugin
+        .get_extension::<PluginState>()?
+        .save(&plugin, &mut all)
+        .ok()?;
+    if all.full || all.all.is_empty() {
+        return None;
+    }
+    Some(brotools_hosting::presets::State(all.all.into()))
+}
 impl One {
     fn open(how: &Whole) -> Result<(Self, Ready, Consumer<Arc<Table>>)> {
         let (id, file) = parts(&how.name).ok_or("this names no plug-in")?;
         let entry = load(Path::new(file))?;
         let id = CString::new(id)?;
-        let version = env!("CARGO_PKG_VERSION");
-        let site = "https://greghavens.github.io/brotools/";
-        let host = HostInfo::new("Bro Tools", "Bro Tools", site, version)?;
-        let wishes = Arc::new(Wishes::default());
-        let _ = wishes.main.set(thread::current().id());
-        let shared = Shared(wishes.clone());
-        let made = PluginInstance::<Tools>::new(|_| shared, |s| Own(s), &entry, &id, &host);
-        let instance = made.map_err(|e| format!("{}: {e}", id.to_string_lossy()))?;
+        let (instance, wishes) = instantiate(&entry, &id, &info()?)?;
         let (maker, tables) = Maker::new(wishes.had.clone());
         let mut own = Self {
             instance,
