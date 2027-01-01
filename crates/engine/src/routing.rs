@@ -899,6 +899,8 @@ impl Graph {
                 // Notes wait as long as the audio beside them.
                 frames += (tracks[i].inserts.len() * late[i]) as f64;
             }
+            // So do the numbers of the frames for what follows the tempo.
+            frames += (plans[i].paced * late[i]) as f64;
             let lanes = node.edges.iter().map(|e| e.path.lane());
             let lanes = lanes
                 .chain([node.path.lane(), node.gate.lane()])
@@ -1139,6 +1141,14 @@ impl Graph {
         for (rack, notes) in self.racks.iter_mut().zip(notes) {
             rack.attach(notes, beats);
         }
+    }
+    /// The tempo and the meter of the session.
+    pub fn attach_tempo(&mut self, map: &Arc<plugins::Map>) {
+        self.racks.iter_mut().for_each(|r| r.attach_tempo(map));
+    }
+    /// See `Rack::pace_from`.
+    pub fn pace_from(&mut self, frame: u64) {
+        self.racks.iter_mut().for_each(|r| r.pace_from(frame));
     }
     /// How each strip was prepared, and whether anything of these tracks gets
     /// there.
