@@ -204,6 +204,11 @@ fn var(out: &mut Vec<u8>, value: u32) {
 
 /// Emit canonical explicit status bytes, retaining same-tick order and all payloads.
 pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
+    if doc.has_midi_properties() {
+        return Err(
+            "Write or clear MIDI Real-Time Properties before exporting a MIDI file.".into(),
+        );
+    }
     Score::compile(doc)?;
     let tracks = doc
         .tracks
