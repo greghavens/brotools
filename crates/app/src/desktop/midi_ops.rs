@@ -980,10 +980,8 @@ fn read_quarters(text: &str) -> Option<u64> {
 const NAMES: [&str; 12] = [
     "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
 ];
-/// Middle C is C3.
 pub(super) fn key_name(key: u8) -> String {
-    let name = NAMES[usize::from(key % 12)];
-    format!("{name}{}", i16::from(key / 12) - 2)
+    brotools_engine::key_name(key, false)
 }
 /// A name, with sharps or flats, or a number.
 fn read_key(text: &str) -> Option<u8> {
@@ -1000,11 +998,10 @@ fn read_key(text: &str) -> Option<u8> {
         (_, Some(rest)) => (-1, rest),
         _ => (0, rest),
     };
-    let octave = octave
-        .parse::<i16>()
-        .ok()
-        .filter(|o| (-2..=8).contains(o))?;
-    let key = (octave + 2) * 12 + step + by;
+    let first = brotools_engine::lowest_octave()?;
+    let octave = octave.parse::<i16>().ok()?.checked_sub(first)?;
+    let octave = Some(octave).filter(|o| (0..=10).contains(o))?;
+    let key = octave * 12 + step + by;
     u8::try_from(key).ok().filter(|k| *k < 128)
 }
 

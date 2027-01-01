@@ -61,11 +61,8 @@ pub(super) fn bar(ui: &mut egui::Ui, insert: &Insert, shown: &mut Shown) -> Opti
     None
 }
 fn name(pattern: u8) -> String {
-    const KEYS: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    let key = KEYS[usize::from(pattern % 12)];
-    format!("{} · {key}{}", pattern + 1, 3 + pattern / 12)
+    let key = brotools_engine::key_name(60 + pattern, false);
+    format!("{} · {key}", pattern + 1)
 }
 /// The steps of the pattern that is shown. Returns the patterns after a click.
 pub(super) fn grid(ui: &mut egui::Ui, insert: &Insert, shown: Shown) -> Option<Sequence> {
