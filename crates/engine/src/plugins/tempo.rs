@@ -281,7 +281,8 @@ impl Insert {
     /// Goes by the tempo and the meter of the session.
     pub(crate) fn follows_tempo(&self) -> bool {
         let sync = |s: &Spec| s.params.iter().any(|p| p.id == SYNC && self.value(p) > 0.5);
-        self.foreign.is_none() && self.spec().is_some_and(sync)
+        self.foreign.is_none()
+            && (self.spec().is_some_and(sync) || self.sequence.as_ref().is_some_and(|s| s.on))
     }
     /// It is played elsewhere, where nobody knows what it goes by. So it is always told.
     pub(crate) fn is_told(&self) -> bool {
