@@ -17,6 +17,27 @@ fn near(a: f64, b: f64) {
     assert!((a / b - 1.).abs() < 0.001, "{a} {b}");
 }
 #[test]
+fn center_playhead_scroll_keeps_the_timeline_range() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.span = Some(tools::Span::over(0..=0, &(2000..12000)));
+    w.studio.turn_dynamic();
+    w.studio.choose_scrolling(scrolling::Mode::Center);
+    assert!(!w.studio.dynamic.on);
+    let selection = w.studio.timeline_range();
+    assert_eq!(selection, Some(2000..12000));
+    let mut at = w.at(0.65, 0, 0.);
+    at.y = 600. - BOTTOM / 2.;
+    w.frame(vec![Event::PointerMoved(at)]);
+    w.button(at, true);
+    w.button(at, false);
+    assert!(w.studio.cursor > 24000, "{}", w.studio.cursor);
+    assert_eq!(w.studio.timeline_range(), selection);
+    w.studio.turn_dynamic();
+    assert!(w.studio.dynamic.on);
+    assert_eq!(w.studio.scrolling.mode, scrolling::Mode::Still);
+    Ok(())
+}
+#[test]
 fn keys_zoom_and_go_back() -> Result<()> {
     let mut w = Window::new()?;
     let (all, alt) = (Modifiers::COMMAND, Modifiers::ALT);
