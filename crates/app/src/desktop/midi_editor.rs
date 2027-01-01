@@ -701,7 +701,7 @@ impl Studio {
             ] {
                 // The same key goes through the shapes.
                 for _ in 0..window::presses(i, key) {
-                    if kit == Kit::Pencil && ed.kit == kit {
+                    if kit == Kit::Pencil && ed.kit == kit && !self.preferences.tool_lock {
                         ed.shape = ed.shape.next();
                     }
                     ed.kit = kit;
