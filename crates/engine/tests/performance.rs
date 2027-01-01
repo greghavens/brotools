@@ -106,6 +106,39 @@ fn four() -> Session {
 
 #[test]
 fn velocities_change_in_every_way() -> Result<()> {
+    let mut doc = session(
+        &[(0, 120, 60, 90), (60, 180, 60, 70), (240, 480, 64, 110)],
+        &[event(30, 0xb0, &[1, 50])],
+    );
+    let before = doc.clone();
+    let first = Notes::from([*all(&doc).first().unwrap()]);
+    let selected = doc.mute_notes(&first, true)?;
+    assert_eq!(notes(&doc), notes(&before));
+    let heard = doc.heard()?;
+    assert_eq!(notes(&heard), [(60, 180, 60, 70), (240, 480, 64, 110)]);
+    assert!(
+        heard.tracks[0]
+            .midi
+            .as_ref()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.status == 0xb0 && e.data == [1, 50])
+    );
+    let data = serde_json::to_vec(&doc)?;
+    let mut doc: Session = serde_json::from_slice(&data)?;
+    doc.mute_notes(&selected, false)?;
+    assert_eq!(doc, before);
+    doc.show_note_clips(0, true)?;
+    doc.settle_note_clips(None)?;
+    let before = doc.clone();
+    let selection = all(&doc);
+    doc.mute_notes(&selection, true)?;
+    doc.settle_note_clips(Some(&before))?;
+    assert!(notes(&doc.heard()?).is_empty());
+    assert_eq!(notes(&doc), notes(&before));
+    assert_eq!(doc.end()?, before.end()?);
+    assert_eq!(doc.tracks[0].clips.len(), before.tracks[0].clips.len());
     let ramp = |from, to| Ramp { from, to, curve: 0 };
     let part = |from, to| Ramp { from, to, curve: 0 };
     for (how, wanted) in [
