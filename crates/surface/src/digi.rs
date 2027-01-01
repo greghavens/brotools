@@ -21,10 +21,9 @@ pub(crate) enum Desk {
 }
 use Desk::{Digi002, Digi003};
 
-/// Number, bank and meaning, on both. The tables also name master faders, the inserts
-/// and sends of one channel, a plug-in window, Default, Utility, Fader Mute and Focus,
-/// which have no counterpart here.
-const COMMON: [(u8, u8, Button); 38] = [
+/// Number, bank and meaning, on both. Default, Utility, Fader Mute and Focus
+/// have no counterpart here.
+const COMMON: [(u8, u8, Button); 42] = [
     (0, 10, AssignPan),
     (1, 10, AssignSend),
     (2, 10, AssignPlugin),
@@ -39,6 +38,8 @@ const COMMON: [(u8, u8, Button); 38] = [
     (11, 10, Command),
     (0, 11, AssignEq),
     (1, 11, AssignDynamics),
+    (2, 11, ChannelInsert),
+    (3, 11, ChannelPanSend),
     // Marked Page.
     (4, 11, Left),
     (5, 11, Right),
@@ -49,10 +50,12 @@ const COMMON: [(u8, u8, Button); 38] = [
     (0, 12, Enter),
     (1, 12, Undo),
     (0, 13, Flip),
+    (1, 13, MasterFaders),
     (5, 13, Left),
     (6, 13, Right),
     (7, 13, Up),
     (8, 13, Down),
+    (0, 14, PluginWindow),
     (1, 14, ShowMix),
     (2, 14, ShowEdit),
     (3, 14, Loop),
