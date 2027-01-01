@@ -573,7 +573,7 @@ impl Studio {
         let Some(wanted) = &self.rack.wanted else {
             return;
         };
-        let holds = self.tape.live.is_some() || self.recording.is_some() || self.rendering();
+        let holds = self.rendering();
         if !wanted.worker.is_finished() || holds {
             ctx.request_repaint_after(Duration::from_millis(20));
             return;
