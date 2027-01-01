@@ -33,6 +33,13 @@ impl MasterPath {
             Self::To(name) => name,
         }
     }
+    /// The output or the bus that it needs.
+    pub(super) fn bus(&self) -> Option<&String> {
+        match self {
+            Self::To(name) => Some(name),
+            _ => None,
+        }
+    }
     pub(super) fn name_mut(&mut self) -> Option<&mut String> {
         match self {
             Self::To(name) => Some(name),
@@ -79,6 +86,13 @@ impl Track {
     }
     pub fn is_master(&self) -> bool {
         self.routing.master.is_some()
+    }
+    /// A Master Fader has no mute. Whatever put one there, be it a group, a folder or a
+    /// VCA master, it goes once all of them are together.
+    pub(super) fn stay_open(&mut self) {
+        if self.is_master() || self.routing.behind {
+            (self.mute, self.mute_points) = (false, Default::default());
+        }
     }
     /// Its place is behind all others of its path, so nothing of it goes on a track.
     pub(super) fn check_not_master(&self, what: &str) -> Result<()> {
@@ -131,6 +145,20 @@ impl Session {
         };
         self.tracks.iter().position(own)
     }
+    /// At the end of an edit: a Master Fader whose path is gone or has other channels has
+    /// none any more, so that it never gets another path that comes by the same name.
+    pub fn end_masters(&mut self) {
+        let all = self.tracks.iter().enumerate();
+        let idle = all.filter_map(|(i, t)| {
+            let path = &t.routing.master.as_ref()?.path;
+            (self.master_of(path) != Some(i)).then_some(i)
+        });
+        for i in idle.collect::<Vec<_>>() {
+            if let Some(master) = &mut self.tracks[i].routing.master {
+                master.path = MasterPath::Nothing;
+            }
+        }
+    }
     /// The stereo master, all outputs and all buses.
     pub fn master_ways(&self) -> Vec<MasterWay> {
         let outputs = self.outputs.iter().map(|o| &o.name);
@@ -149,6 +177,13 @@ impl Session {
     }
     /// Gives a Master Fader its path, or none.
     pub fn set_master_path(&mut self, track: usize, path: MasterPath) -> Result<()> {
+        self.staged(|doc| {
+            doc.lead_path(track, path)?;
+            doc.check_mix()
+        })
+    }
+    /// The same as a part of another edit. Without success nothing changes.
+    pub(super) fn lead_path(&mut self, track: usize, path: MasterPath) -> Result<()> {
         let own = self.tracks.get(track).ok_or("choose a track")?;
         let name = path.name();
         if let Some(has) = self.master_of(&path).filter(|has| *has != track) {
@@ -160,12 +195,9 @@ impl Session {
         if path != MasterPath::Nothing && !fits {
             return Err(format!("{name} has other channels than the Master Fader").into());
         }
-        self.staged(|doc| {
-            let own = doc.tracks.get_mut(track).ok_or("choose a track")?;
-            let own = own.routing.master.as_mut().ok_or("choose a Master Fader")?;
-            own.path = path;
-            doc.check_mix()
-        })
+        let own = &mut self.tracks[track].routing.master;
+        own.as_mut().ok_or("choose a Master Fader")?.path = path;
+        Ok(())
     }
     /// The tracks as they play with each Master Fader ahead of its path. Afterwards they
     /// are strips like those of buses.
@@ -208,8 +240,9 @@ impl Session {
                 }
             }
             let own = &mut doc.tracks[i];
-            (own.name, own.mute) = (name, false);
+            own.name = name;
             (own.routing.auxiliary, own.routing.behind) = (true, true);
+            own.stay_open();
             own.routing.output = to;
         }
         Cow::Owned(doc)
