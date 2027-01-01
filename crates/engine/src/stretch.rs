@@ -827,7 +827,7 @@ impl Track {
         }
         let places = self.routing.sends.iter_mut();
         let places = places.filter(|_| send_pan).map(|s| &mut s.surround);
-        let own = Some(&mut self.props.surround).filter(|_| what.pan());
+        let own = what.pan().then_some(&mut self.props.surround);
         for place in places.chain(own).flatten().filter(|s| s.is_ridden()) {
             for points in place.every_line() {
                 *points = gain(points)?.into();
