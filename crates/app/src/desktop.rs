@@ -71,6 +71,7 @@ mod midi_editor;
 mod midi_heart;
 mod midi_ops;
 mod midi_out;
+mod midi_properties;
 mod midi_track;
 mod mix;
 mod names;
@@ -5373,6 +5374,7 @@ impl eframe::App for Studio {
             free = true;
             self.times_window(ctx);
             self.midi_ops_window(ctx);
+            self.properties_window(ctx);
             if !self.strip_window(ctx) && !self.dock_focused() {
                 self.shortcuts(ctx);
             }
