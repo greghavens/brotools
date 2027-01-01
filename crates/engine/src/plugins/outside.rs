@@ -58,6 +58,9 @@ pub trait Outside: Send {
 }
 /// Prepares them, on any thread but that of the audio.
 pub trait Host: Send + Sync {
+    fn accepts_notes(&self) -> bool {
+        false
+    }
     /// Frames of delay. It never changes, so another one takes another host.
     fn latency(&self) -> usize;
     fn start(&self, rate: u32) -> Box<dyn Outside>;
