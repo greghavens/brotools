@@ -27,6 +27,8 @@ pub(super) struct Racks {
     pub owns: own_windows::Owns,
     /// Where the next change puts things, when that is known.
     pub plan: Option<Trail>,
+    /// Only for a structural edit to an already playing chain.
+    pub editing_chain: bool,
     /// Copied settings of a plug-in of somebody else.
     pub hosted: Option<Foreign>,
     /// One that is asked for its settings.
@@ -565,9 +567,27 @@ impl Studio {
         if let Change::Found(_, new) = &mut change {
             host_presets::begin(self.rack.shelf.root(), new)?;
         }
-        // Another pattern is heard at once.
-        self.editing.carry = matches!(change, Change::Steps(..));
+        let edit = matches!(
+            change,
+            Change::Add(_) | Change::Remove(_) | Change::Replace(..) | Change::Swap(..)
+        );
+        let native =
+            |i: &Insert| i.foreign.is_none() && i.outside.is_none() && i.hardware.is_none();
+        self.rack.editing_chain = edit
+            && !self.paused
+            && !self.aside
+            && self.tape.live.is_none()
+            && self
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.latency == 0 && p.clock().is_none())
+            && self
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.tracks.iter().flat_map(|t| &t.inserts).all(native));
+        self.editing.carry = self.rack.editing_chain || matches!(change, Change::Steps(..));
         let before = self.reshape(track, change);
+        self.rack.editing_chain = false;
         self.editing.carry = false;
         let before = before?;
         let changed = before.is_some();
