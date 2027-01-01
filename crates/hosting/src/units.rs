@@ -54,6 +54,12 @@ pub trait Unit: Send {
     }
     /// `news` tells once it is closed, with this number.
     fn hide(&mut self, _number: u64) {}
+    /// What its key input is called, if it has one. Of several that is the first.
+    fn key(&self) -> Option<String> {
+        None
+    }
+    /// What the key input gets with the next `run`. Nothing is silence.
+    fn hear(&mut self, _: Option<&[Frame; BLOCK]>) {}
     /// Why it cannot go on, whether it plays or not. It is asked again and again.
     fn check(&self) -> Result<()> {
         Ok(())

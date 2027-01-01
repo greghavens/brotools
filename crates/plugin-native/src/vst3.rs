@@ -7,7 +7,7 @@ use super::{
         Info, Look, Loop, OUTPUT, Ours, Point, Processor, Ptr, Sill, Stream,
     },
     frame::Frame as Window,
-    host::{ENDED, Maker, Word},
+    host::{ENDED, Maker, Word, key_name, spread},
     pane::{Line, Opened, Said, Size, TAKES, Talk, View},
 };
 use brotools_hosting::{
@@ -150,6 +150,8 @@ fn knob(info: &Info, value: f64) -> Knob {
 struct Side {
     channels: Vec<usize>,
     main: usize,
+    /// The first that is beside the way of the track, and what it is called.
+    key: Option<(usize, String)>,
 }
 /// What may only change while it is stopped.
 struct Shape {
@@ -176,10 +178,12 @@ struct Core {
     handler: Ours<Handler>,
     _host: Ours<Host>,
     rate: u32,
+    /// Its key input has a source.
+    keyed: bool,
     stage: Mutex<Stage>,
 }
 impl Core {
-    fn open(id: &str, file: &Path, rate: u32) -> Result<Self> {
+    fn open(id: &str, file: &Path, (rate, keyed): (u32, bool)) -> Result<Self> {
         let factory = load(file)?;
         let host = Ours::new(Host);
         factory.greet(&host);
@@ -201,6 +205,7 @@ impl Core {
             handler: Ours::new(Handler::default()),
             _host: host,
             rate,
+            keyed,
             stage: Mutex::default(),
         };
         if own.controller.is_none()
@@ -306,6 +311,8 @@ impl Core {
             // The first of this kind is the one for the track, by the rules of VST3.
             if bus.kind == 0 && main.is_none() {
                 main = Some(n as usize);
+            } else if bus.kind == 1 && side.key.is_none() && channels > 0 {
+                side.key = Some((n as usize, key_name(com::wide(&bus.name).as_bytes())));
             }
             side.channels.push(channels as usize);
         }
@@ -338,13 +345,16 @@ impl Core {
             return Err("it does not play at this rate".into());
         }
         for (way, side) in ways.into_iter().zip(&sides) {
+            let key = side.key.as_ref().filter(|_| self.keyed && way == INPUT);
             for n in 0..side.channels.len() {
+                // One without a source stays shut, as some go by what comes in there.
+                let on = n == side.main || key.is_some_and(|k| k.0 == n);
                 // Nobody can ask how a bus stands, so all has to be as it was wanted.
-                if !self.component.open_bus(way, n as i32, n == side.main) {
+                if !self.component.open_bus(way, n as i32, on) {
                     self.stop();
                     return Err("it does not open and close its buses".into());
                 }
-                if n == side.main {
+                if on {
                     self.stage().open.push((way, n as i32));
                 }
             }
@@ -587,6 +597,8 @@ struct Audio {
     /// The controls that a hand is on, in its window.
     held: Vec<u32>,
     line: Line,
+    /// What the key input gets with the next block.
+    side: Option<[Frame; BLOCK]>,
     /// The last edit of a control, and the last that the plug-in has.
     edit: u64,
     had: Arc<AtomicU64>,
@@ -606,9 +618,10 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let (id, file) = parts_of(VST3, how.name).ok_or("this names no plug-in")?;
     let (id, file) = (id.to_owned(), file.to_owned());
     let (rate, state) = (how.rate, how.state.map(Vec::from));
+    let keyed = how.keyed;
     let values = how.values.to_vec();
     let made = there(&main, move || -> Result<_> {
-        let core = Core::open(&id, Path::new(&file), rate)?;
+        let core = Core::open(&id, Path::new(&file), (rate, keyed))?;
         if let Some(state) = &state {
             core.load(state)?;
         }
@@ -638,6 +651,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         core: Some(core),
         main,
         line,
+        side: None,
         buses: buses(&shape.sides),
         sides: shape.sides,
         latency: shape.latency,
@@ -752,18 +766,9 @@ impl Audio {
         for side in &mut self.buses {
             side.all.iter_mut().flatten().for_each(|c| c.fill(0.));
         }
-        match &mut self.buses[0].all[self.sides[0].main][..] {
-            [one] => {
-                for (x, frame) in one.iter_mut().zip(&*audio) {
-                    *x = (frame[0] + frame[1]) / 2.;
-                }
-            }
-            [left, right, ..] => {
-                for (n, frame) in audio.iter().enumerate() {
-                    (left[n], right[n]) = (frame[0], frame[1]);
-                }
-            }
-            [] => {}
+        spread(&mut self.buses[0].all[self.sides[0].main], audio);
+        if let Some(((n, _), side)) = self.sides[0].key.as_ref().zip(self.side.take()) {
+            spread(&mut self.buses[0].all[*n], &side);
         }
         let core = self.core();
         let mut done = true;
@@ -899,6 +904,12 @@ impl Unit for Audio {
             self.news.push(News::Tail(tail));
         }
         Ok(())
+    }
+    fn key(&self) -> Option<String> {
+        self.sides[0].key.as_ref().map(|k| k.1.clone())
+    }
+    fn hear(&mut self, key: Option<&[Frame; BLOCK]>) {
+        self.side = key.copied();
     }
     fn check(&self) -> Result<()> {
         self.line.check()

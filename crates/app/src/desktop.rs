@@ -2448,8 +2448,7 @@ impl Studio {
             // A 1 of the keypad is no 1 for what follows.
             keypad::claim(ctx);
             self.shuttle_keys(ctx);
-            if self.started_keys(ctx)
-                || self.sync_keys(ctx)
+            if self.sync_keys(ctx)
                 || self.video_keys(ctx)
                 || self.dynamic_keys(ctx)
                 || self.render_keys(ctx)
@@ -2462,6 +2461,11 @@ impl Studio {
             {
                 return;
             }
+            if ctx.input_mut(live::pause_key) {
+                self.window_key(Action::Pause, true);
+                return;
+            }
+            ctx.input_mut(start::drop_rest);
             let plain = |key| {
                 let held = ctx.input(|i| window::struck(i, key));
                 held.is_some_and(|m| m.is_none())
@@ -2552,8 +2556,6 @@ impl Studio {
                 (all, Key::E, self.separation()),
                 (all, Key::Enter, Action::Seek(self.end)),
                 (Modifiers::NONE, Key::Enter, Action::Seek(0)),
-                #[cfg(target_os = "macos")]
-                (Modifiers::CTRL, Key::Space, Action::Pause),
             ] {
                 if pressed(held, key) {
                     return self.action(action);
@@ -2589,14 +2591,6 @@ impl Studio {
                 i.events.iter().find_map(|event| match event {
                     egui::Event::Copy => Some(Action::Copy(false)),
                     egui::Event::Cut => Some(Action::Copy(true)),
-                    // With the guide's Start key it goes into the lane that is
-                    // selected.
-                    egui::Event::Paste(_)
-                        if edit_menus::START.is_some_and(|k| i.modifiers.contains(k)) =>
-                    {
-                        let how = special::Special::ToCurrent;
-                        Some(edits::Command::Special(how).into())
-                    }
                     egui::Event::Paste(_) => Some(Action::Paste),
                     _ => None,
                 })
@@ -2844,6 +2838,8 @@ impl Studio {
         let still = !rolled.is_empty() || self.stopped();
         let follows = self.follows();
         let timed = self.time_range();
+        // Where a clip goes that is clicked with Start.
+        let goal = self.time_range();
         let Some(doc) = &mut self.doc else {
             ui.add_space(ui.available_height() * 0.3);
             ui.vertical_centered(|ui| {
@@ -3575,7 +3571,8 @@ impl Studio {
                 {
                     let hit = find(from);
                     // The Selector is the Scrubber while the Start key is held.
-                    let start = edit_menus::START.is_some_and(|start| now.contains(start));
+                    let start = touch.drag_started_by(egui::PointerButton::Primary)
+                        && start::is_held(start::pressed_with(ui.ctx()));
                     let zone = match self.tool {
                         tools::Tool::Select if start => tools::Zone::Scrub,
                         tool => tools::zone(tool, hit.map(|h| h.1), from),
@@ -3625,6 +3622,21 @@ impl Studio {
                         // Nothing to draw on, and nothing to choose.
                     } else if zone == tools::Zone::Select && zooming::clicked_with(ui.ctx()).alt {
                         self.rolls.point(&rolled, pointer_frame(at.x));
+                    } else if let (tools::Zone::Grab, Some((j, _))) = (zone, hit)
+                        && start::is_held(zooming::clicked_with(ui.ctx()))
+                    {
+                        let held = zooming::clicked_with(ui.ctx());
+                        let goal = goal.clone().unwrap_or(self.cursor..self.cursor);
+                        let to = match (held.command, held.shift) {
+                            (true, _) => brotools_engine::Snap::End(goal.end),
+                            (_, true) => brotools_engine::Snap::Sync(goal.start),
+                            _ => brotools_engine::Snap::Start(goal.start),
+                        };
+                        self.paste_target = Some(i);
+                        self.board.pick(i);
+                        self.editors.edit.let_go();
+                        (self.span, self.selection) = (None, Some((i, j)));
+                        action = Some(edits::Command::Snap(to).into());
                     } else {
                         self.paste_target = Some(i);
                         self.board.pick(i);
@@ -4307,6 +4319,9 @@ pub(crate) fn blank() -> Session {
     }
 }
 impl eframe::App for Studio {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        start::tell(ctx, input);
+    }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_window(frame);
         self.mark_blocked();

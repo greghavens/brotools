@@ -26,6 +26,7 @@ mod save;
 mod seen;
 mod sides;
 mod stale;
+mod start;
 
 thread_local! {
     /// Rows can move in most tests, unlike in a build.
@@ -397,7 +398,11 @@ fn converted(raw: &[u8], prepare: impl FnOnce(&Path)) -> brotools_engine::Result
 #[ignore = "needs sessions that cannot be shared"]
 fn listed_sessions_match_a_separate_reading() {
     let list = std::env::var("BROTOOLS_PTX_LIST").expect("BROTOOLS_PTX_LIST names a file");
-    for line in fs::read_to_string(list).unwrap().lines() {
+    let lines = fs::read_to_string(list).unwrap();
+    let real = lines.lines().map(|l| l.split_once('|').unwrap().0);
+    let real = real.map(|song| fs::read(song).unwrap());
+    start::are_like_real(&super::export::SKELETONS, &real.collect::<Vec<_>>());
+    for line in lines.lines() {
         let (song, audio) = line.split_once('|').expect("session|audio folder");
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("New");

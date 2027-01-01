@@ -724,6 +724,10 @@ impl Studio {
             size,
             least: vec2(size.x, size.y.min(high + 150.)),
         };
+        let hosting = insert.as_ref().and_then(|i| {
+            let plugs = plugs.as_ref()?;
+            plugs.hosting(i.foreign.as_ref()?.instance)
+        });
         let mut look = Look {
             doc,
             rack,
@@ -733,10 +737,8 @@ impl Studio {
             session: session.as_deref(),
             target: self.rack.target,
             copied: self.rack.hosted.is_some(),
-            knobs: insert.as_ref().and_then(|i| {
-                let hosting = plugs.as_ref()?.hosting(i.foreign.as_ref()?.instance);
-                Some(hosting?.knobs())
-            }),
+            knobs: hosting.as_ref().map(|h| h.knobs()),
+            key: hosting.and_then(|h| h.key().map(Into::into)),
         };
         let mut next = insert.clone();
         let (mut wish, mut held, mut alt) = (None, false, false);
@@ -1089,6 +1091,8 @@ struct Look<'a> {
     copied: bool,
     /// Its controls, as it is open now.
     knobs: Option<Arc<Vec<brotools_hosting::wire::Knob>>>,
+    /// What its key input is called there, if it has one.
+    key: Option<String>,
 }
 /// Plug-ins by what they do, as the families come in the catalog.
 pub(super) fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {
@@ -1268,10 +1272,14 @@ impl Look<'_> {
         if press.clicked() {
             wish = Some(Wish::Target);
         }
-        if self.s.is_some_and(|s| s.keyed) {
+        // One of others has the choice of its window there.
+        let own = insert.foreign.is_some();
+        let x = if own { 132. } else { 0. };
+        let keyed = self.s.is_some_and(|s| s.keyed) || self.key.is_some();
+        if keyed || own && insert.key.is_some() {
             text(
                 ui,
-                all.min + vec2(9., 71.),
+                all.min + vec2(9. + x, 71.),
                 Align2::LEFT_CENTER,
                 10.,
                 LABEL,
@@ -1279,7 +1287,11 @@ impl Look<'_> {
             );
             let key = insert.key.as_deref().unwrap_or("no key input");
             let lit = insert.key.is_some();
-            let press = tracks::field(ui, at(63., 35., 17., 95.), "Key Input", key, lit);
+            let press = tracks::field(ui, at(63., 35. + x, 17., 95.), "Key Input", key, lit);
+            let press = match &self.key {
+                Some(name) => press.on_hover_text(name),
+                None => press,
+            };
             window::choices(&press, |ui| {
                 if ui.selectable_label(!lit, "no key input").clicked() {
                     wish = Some(Wish::Chain(Change::Key(slot, None)));

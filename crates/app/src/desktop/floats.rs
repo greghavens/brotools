@@ -532,13 +532,9 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn control_and_space_pause_in_every_window_of_a_mac() {
+    fn start_and_space_pause_in_every_window() {
         use egui::{Key, Modifiers};
-        for (held, mac, wanted) in [
-            (Modifiers::CTRL, true, true),
-            (Modifiers::CTRL, false, false),
-            (Modifiers::NONE, true, false),
-        ] {
+        for (held, wanted) in [(Modifiers::CTRL, true), (Modifiers::NONE, false)] {
             let ctx = egui::Context::default();
             let input = egui::RawInput {
                 modifiers: held,
@@ -552,7 +548,7 @@ mod tests {
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
-                let found = ctx.input_mut(|i| window::tape_keys(i, mac));
+                let found = ctx.input_mut(window::tape_key);
                 assert_eq!(matches!(found, Some(Action::Pause)), wanted);
                 assert_eq!(found.is_some(), wanted);
                 // The windows would take what is left for Play.

@@ -223,14 +223,7 @@ impl Studio {
     }
     /// The point of the keypad and then an arrow.
     pub(super) fn dynamic_keys(&mut self, ctx: &egui::Context) -> bool {
-        use egui::{Key, KeyboardShortcut, Modifiers};
-        if let Some(start) = edit_menus::START {
-            let keys = KeyboardShortcut::new(Modifiers::COMMAND | start, Key::P);
-            if ctx.input_mut(|i| i.consume_shortcut(&keys)) {
-                self.turn_dynamic();
-                return true;
-            }
-        }
+        use egui::{Key, Modifiers};
         if !self.dynamic.on || !self.keypad.pointed(ctx.input(|i| i.time)) {
             return false;
         }

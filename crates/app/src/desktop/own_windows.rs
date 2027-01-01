@@ -290,7 +290,7 @@ pub(super) fn choice(ui: &mut egui::Ui, all: Rect, own: &mut Own) {
         }
     }
     if let Some(why) = &own.why {
-        let place = Rect::from_min_max(all.min + vec2(141., 63.), all.max - vec2(8., 4.));
+        let place = Rect::from_min_max(all.min + vec2(270., 63.), all.max - vec2(8., 4.));
         let mut all = why.chars();
         let first = all.next().into_iter().flat_map(char::to_uppercase);
         let why = first.chain(all).collect::<String>();

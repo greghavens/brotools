@@ -414,6 +414,19 @@ pub(super) fn alike(a: &Track, b: &Track) -> bool {
     let value = |t: &Track, at: u64| at_frame(&t.gain_points, at) * t.gain;
     edges(p.iter().chain(q).map(|p| p.frame)).all(|at| near(value(a, at), value(b, at)))
 }
+/// How much louder one track is than another, or None if that changes.
+pub(super) fn louder(a: &Track, b: &Track) -> Option<f32> {
+    let value = |t: &Track, at: u64| at_frame(&t.gain_points, at) * t.gain;
+    let points = a.gain_points.iter().chain(&*b.gain_points);
+    let all = edges(points.map(|p| p.frame).chain([0]));
+    let all = all
+        .map(|at| (value(a, at), value(b, at)))
+        .collect::<Vec<_>>();
+    let (x, y) = *all.iter().max_by(|p, q| p.1.total_cmp(&q.1))?;
+    let more = if x == y { 1. } else { x / y };
+    let near = |(x, y): &(f32, f32)| (x - y * more).abs() <= 0.012 * x.max(y * more) + 1.5e-4;
+    (more.is_finite() && all.iter().all(near)).then_some(more)
+}
 fn at_frame(points: &[GainPoint], at: u64) -> f32 {
     let after = points.partition_point(|p| p.frame <= at);
     match (after.checked_sub(1).map(|n| points[n]), points.get(after)) {

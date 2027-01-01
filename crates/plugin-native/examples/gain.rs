@@ -476,6 +476,8 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
         });
         let told = first.into_iter().chain(later).collect::<Vec<_>>();
         let lost = self.count > 400 && !self.shared.called.load(Relaxed);
+        let keyed = tells::keyed();
+        let mut side = [[0.; 2]; 128];
         for (n, mut pair) in audio.port_pairs().enumerate() {
             let Some(channels) = pair.channels()?.into_f32() else {
                 return Err(PluginError::Message("no 32 bits"));
@@ -489,7 +491,12 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
                         return Err(PluginError::Message("a port has no input"));
                     };
                     // Nothing comes in beside the main one.
-                    frame[c] = if n == 1 {
+                    if n == 0 {
+                        side[i][c] = input[i];
+                    }
+                    frame[c] = if n == 1 && keyed {
+                        input[i] + side[i][c]
+                    } else if n == 1 {
                         input[i] * level
                     } else {
                         9. * input[i]

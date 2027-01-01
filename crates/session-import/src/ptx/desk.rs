@@ -19,7 +19,7 @@ use std::{
 /// Faders bottom out here and mean silence.
 const SILENT: i32 = -1440;
 /// Center level of the pan law. The session's own setting is not located yet.
-const CENTER: f32 = -3.;
+pub(super) const CENTER: f32 = -3.;
 /// Longest straight piece of a volume ramp, in tenths of a decibel.
 const RAMP: i32 = 10;
 

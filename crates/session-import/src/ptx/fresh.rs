@@ -4,7 +4,7 @@ use super::{
     Clock, PPQ, Place, REDUCE,
     container::{Container, MAX_BLOCKS, MAX_BYTES},
     document::{Document, Position},
-    tree::{self, Node},
+    tree::{self, Node, Part},
 };
 use brotools_engine::{Location, Result, Session, midi::Score, sha256};
 use std::path::Path;
@@ -122,12 +122,22 @@ pub(super) fn write_tempos(raw: &[u8], all: &Tempos, place: (&Path, &Path)) -> R
     }
 }
 
-/// A marker on a musical place, as one real session has 22 of them. `id` is any
-/// number of its own.
-pub(super) fn marker(number: u16, name: &str, at: u64, tracks: usize, id: [u8; 16]) -> Node {
+/// A color of markers: its number in a palette, and what it is.
+pub(super) type Color = (i16, [u8; 7]);
+/// One that several real markers have. Each has some color.
+const COLOR: Color = (-44, [1, 0, 44, 0, 230, 0, 228]);
+/// A marker at a sample, as the newer real sessions have them. `id` is any number of its
+/// own.
+pub(super) fn marker(
+    number: u16,
+    (name, at): (&str, u64),
+    tracks: usize,
+    id: [u8; 16],
+    color: Color,
+) -> Node {
     let count = (tracks as u32).to_le_bytes();
     let mut head = number.to_le_bytes().to_vec();
-    head.extend([1, 9, 0, 0]);
+    head.extend([3, 9, 0, 0]);
     head.extend((name.len() as u32).to_le_bytes());
     head.extend(name.bytes());
     head.extend(at.to_le_bytes());
@@ -135,27 +145,34 @@ pub(super) fn marker(number: u16, name: &str, at: u64, tracks: usize, id: [u8; 1
     // It has no end.
     head.extend((-1f64).to_le_bytes());
     head.extend([0xff; 6]);
-    head.extend([0; 16]);
+    head.extend([(-2f64).next_up().to_le_bytes(); 2].concat());
     head.extend([2f64.to_le_bytes(); 2].concat());
     head.extend([0xff; 4]);
     head.extend(count);
     head.extend(std::iter::repeat_n(0, tracks));
-    head.push(9);
-    head.extend([0; 24]);
+    head.push(1);
+    head.extend([0; 16]);
     for part in [[0xff; 4], [0xff; 4]] {
         head.extend(part);
         head.extend([0; 12]);
     }
-    head.extend((-2i16).to_le_bytes());
+    head.extend(color.0.to_le_bytes());
     head.extend(count);
-    let mut node = Node::new(MARKER, 14, head);
-    let row = || tree::Part::Node(Node::new(ROW, 3, [[0xff; 4], [0; 4]].concat()));
+    let mut node = Node::new(MARKER, 18, head);
+    let part = |kind, version, bytes| Part::Node(Node::new(kind, version, bytes));
+    let row = || part(ROW, 3, [[0xff; 4], [0; 4]].concat());
     node.parts.extend((0..tracks).map(|_| row()));
     let mut tail = vec![0; 21];
     tail.extend([0xff; 2]);
     tail.extend(id);
-    tail.extend([0xff; 8]);
-    node.parts.push(tree::Part::Bytes(tail));
+    tail.extend([0xff; 12]);
+    node.parts.extend([
+        Part::Bytes(tail),
+        part(0x4826, 1, color.1.to_vec()),
+        part(0x4826, 1, vec![0; 7]),
+        part(0x4827, 1, vec![0; 28]),
+        Part::Bytes(vec![0; 8]),
+    ]);
     node
 }
 /// An identifier as the real ones are, which any program may choose at random.
@@ -179,31 +196,39 @@ pub(super) fn write_markers(raw: &[u8], all: &[Location]) -> Result<Vec<u8>> {
         Ok(Some(mixer)) => mixer.strips.len(),
         _ => return Err("the file has no mixer".into()),
     };
-    let [bare, one] = [0, 1].map(|n| marker(1, "", 0, n, [0; 16]).size());
-    let each = strips
-        .checked_mul(one - bare)
-        .and_then(|n| n.checked_add(bare));
-    let all_rows = each.and_then(|n| n.checked_mul(all.len()));
+    let models = [0, 1].map(|n| marker(1, ("", 0), n, [0; 16], COLOR));
+    let rows = |[bare, one]: [usize; 2]| {
+        let each = strips.checked_mul(one - bare)?.checked_add(bare)?;
+        each.checked_mul(all.len())
+    };
+    let all_rows = rows(models.each_ref().map(Node::size));
     let mut names = all.iter().map(|l| l.name.len());
     let bytes = all_rows.and_then(|n| names.try_fold(n, usize::checked_add));
-    let blocks = strips.checked_add(1).and_then(|n| n.checked_mul(all.len()));
+    let blocks = |m: &Node| {
+        1 + m
+            .parts
+            .iter()
+            .filter(|p| matches!(p, Part::Node(_)))
+            .count()
+    };
+    let blocks = rows(models.each_ref().map(blocks));
     fits(raw, bytes, blocks)?;
     let own = sha256(raw);
     let clock = Clock::new(doc.rate, &doc.tempos);
     let mut all = all.iter().collect::<Vec<_>>();
     all.sort_by_key(|l| l.number);
     let rows = all.iter().map(|l| {
-        let at = clock.tick(l.start).map(Position::Ticks);
-        let at = at.and_then(Position::encode).ok_or("no musical place")?;
+        let at = Position::Samples(l.start).encode().ok_or("no place")?;
         let id = identifier(&format!("{own} marker {} {}", l.number, l.name));
-        Ok(marker(u16::try_from(l.number)?, &l.name, at, strips, id))
+        let number = u16::try_from(l.number)?;
+        Ok(marker(number, (&l.name, at), strips, id, COLOR))
     });
     let rows = rows.collect::<Result<Vec<_>>>()?;
     let mut tree = tree::Document::read(raw)?;
-    let mut list = Node::new(MARKERS, 4, 0u32.to_le_bytes().to_vec());
-    list.refill(0, MARKER, rows, true)?;
-    *tree.table(MARKERS)? = list;
+    tree.table(MARKERS)?.refill(0, MARKER, rows, true)?;
     let out = tree.write()?;
+    // Tracks can be added, taken out and moved later only if their rows are found.
+    super::marks::places(&Container::parse(&out)?, strips)?;
     let there = super::locations(&Document::decode(&out)?, &clock, &mut Default::default());
     match there.iter().eq(all) {
         true => Ok(out),

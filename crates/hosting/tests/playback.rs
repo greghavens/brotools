@@ -396,6 +396,7 @@ fn a_helper_ends_with_bro_tools_even_if_it_hangs() -> Result<()> {
                 version: VERSION,
                 rate: RATE,
                 offline: false,
+                keyed: false,
                 id: id.into(),
                 state: None,
                 values: vec![],

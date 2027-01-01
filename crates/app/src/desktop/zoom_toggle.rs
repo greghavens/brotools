@@ -175,7 +175,7 @@ impl Toggle {
 
 impl Studio {
     /// The tracks with the selection or the insertion point that are shown.
-    fn selected_rows(&self) -> BTreeSet<usize> {
+    pub(super) fn selected_rows(&self) -> BTreeSet<usize> {
         let Some(doc) = &self.doc else {
             return BTreeSet::new();
         };

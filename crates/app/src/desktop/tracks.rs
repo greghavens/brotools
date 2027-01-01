@@ -63,6 +63,15 @@ pub(super) const HEIGHTS: [(&str, f32); 7] = [
     ("Extreme", 577.),
 ];
 pub(super) const MEDIUM: f32 = 97.;
+/// The next height of the menu, or the one below.
+pub(super) fn stepped(high: f32, up: bool) -> f32 {
+    let mut all = HEIGHTS.iter().map(|h| h.1);
+    match up {
+        true => all.find(|h| *h > high),
+        false => all.rfind(|h| *h < high),
+    }
+    .unwrap_or(high)
+}
 
 impl Show {
     /// The columns between the name and the I/O, from left to right.
@@ -103,6 +112,12 @@ pub(super) enum Ask {
     /// Mutes these sends, or has them back, here or on every track.
     MuteSends {
         slots: std::ops::Range<usize>,
+        every: bool,
+        on: bool,
+    },
+    /// Bypasses this insert and all below it, or has them back, here or on every track.
+    BypassFrom {
+        slot: usize,
         every: bool,
         on: bool,
     },
@@ -761,7 +776,13 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
     ));
     if press.clicked() {
         let held = window::click_keys(&press);
-        ask = Some(if held.command {
+        ask = Some(if start::is_held(held) && !held.command {
+            Ask::BypassFrom {
+                slot: n,
+                every: held.alt,
+                on: !now.bypass,
+            }
+        } else if held.command {
             let mut next = track.clone();
             next.inserts[n].bypass = !now.bypass;
             Ask::Mix(Box::new(next))
@@ -848,9 +869,7 @@ pub(super) fn send(
             false => fitted(ui, room, 10., ink, &now.bus),
         }
         let held = window::click_keys(&press);
-        // Control-click on a Mac. Elsewhere that is the Windows key, which the
-        // toolkit does not tell of.
-        if press.clicked() && held.ctrl && !held.command {
+        if press.clicked() && start::is_held(held) && !held.command {
             return Some(Ask::MuteSends {
                 slots: n..usize::MAX,
                 every: held.alt,

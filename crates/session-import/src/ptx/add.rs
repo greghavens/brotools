@@ -172,6 +172,15 @@ pub(super) fn identifier(seed: &str) -> Id {
     number.to_be_bytes()
 }
 
+/// Where a row about a track has the identifier of it. Newer sessions repeat it there.
+fn marked<'a>(c: &'a Container, row: &Block, id: &'a Id) -> impl Iterator<Item = usize> + 'a {
+    let (start, mark) = (row.body.start, TAG.to_le_bytes());
+    let all = c.data()[row.body.clone()].windows(mark.len() + id.len());
+    let own = all
+        .enumerate()
+        .filter(move |(_, w)| w.strip_prefix(&mark) == Some(id));
+    own.map(move |(at, _)| start + at + mark.len())
+}
 fn track_list(c: &Container, ids: &[Id], model: usize, out: &mut Pieces) -> Result<()> {
     let list = c.top(0x2519)?.ok_or_else(unknown)?;
     let rows = list.of(0x251a).collect::<Vec<_>>();
@@ -191,7 +200,7 @@ fn track_list(c: &Container, ids: &[Id], model: usize, out: &mut Pieces) -> Resu
     let mut changes = vec![(short[model].at, u16::try_from(own)?.to_le_bytes().to_vec())];
     for half in [model, model + all] {
         let at = order::number_in(c, rows[half], &ids[model], shown[model])?;
-        out.own.push(at - ids[model].len());
+        out.own.extend(marked(c, rows[half], &ids[model]));
         changes.push((at, own.to_le_bytes().to_vec()));
     }
     let (first, second) = rows.split_at(all);
@@ -210,7 +219,7 @@ fn track_list(c: &Container, ids: &[Id], model: usize, out: &mut Pieces) -> Resu
     out.rows(c, list, second, &[model], &changes)
 }
 /// The row of the track and those of its playlists, which nothing else has.
-fn audio(c: &Container, doc: &Document, own: usize, out: &mut Pieces) -> Result<()> {
+fn audio(c: &Container, doc: &Document, own: usize, seed: &str, out: &mut Pieces) -> Result<()> {
     let list = c.top(0x1015)?.ok_or_else(unknown)?;
     let rows = c.list(list, 0x1014)?;
     let (row, track) = (rows[own], &doc.tracks[own]);
@@ -239,11 +248,17 @@ fn audio(c: &Container, doc: &Document, own: usize, out: &mut Pieces) -> Result<
     if r.u32()? != TAG {
         return Err(unknown());
     }
-    out.own.push(row.body.end - r.rest().len());
-    r.skip(8 + 7)?;
+    let id = row.body.end - r.rest().len();
+    let own_id = r.take(size_of::<Id>())? == out.ids[0];
+    r.skip(7)?;
     let again = row.body.end - r.rest().len();
     let twice = !r.rest().is_empty();
     let mut changes = Vec::new();
+    match own_id {
+        true => out.own.push(id),
+        // In real sessions no two of these rows share theirs.
+        false => changes.push((id, identifier(&format!("{seed} playlists")).to_vec())),
+    }
     for (n, &old) in track.channels.iter().enumerate() {
         let new = doc.playlists.len() + n;
         changes.push((first + 2 * n, u16::try_from(new)?.to_le_bytes().to_vec()));
@@ -342,7 +357,7 @@ fn own_marks(
     Ok(out)
 }
 
-/// The document with a copy of this audio track behind all others, or an error if
+/// The document with a copy of this audio track or Aux Input behind all others, or an error if
 /// some list cannot have one more. What the copy has for itself comes from `seed`.
 pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Result<Vec<u8>> {
     let c = Container::parse(raw)?;
@@ -358,9 +373,11 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     let kind = mixer.strips.get(model).map(|s| s.kind);
     // A path with the same identifier could be meant as well.
     let path = mixer.paths.contains_key(&ids[model]);
-    if !plain || !single || path || kind != Some(Kind::Audio) {
+    let kind = kind.filter(|k| matches!(k, Kind::Audio | Kind::Auxiliary));
+    if !plain || !single || path || kind.is_none() {
         return Err(unknown());
     }
+    let sounds = kind == Some(Kind::Audio);
     let ahead = mixer.strips[..model].iter();
     let own = ahead.filter(|s| s.kind == Kind::Audio).count();
     let mut out = Pieces {
@@ -397,7 +414,10 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     r.text()?;
     r.skip(7)?;
     out.identified(&mut r, title.body.end)?;
-    out.own.extend(numbers::listed(c, rows[model])?);
+    out.own.extend(marked(c, title, &ids[model]));
+    if sounds {
+        out.own.extend(numbers::listed(c, rows[model])?);
+    }
     let numbers = Numbers::read(c, doc)?;
     if numbers.several.contains(&model) {
         return Err(unknown());
@@ -412,7 +432,9 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     let mut changes = changes.map(|(at, b)| (at, b.to_vec())).collect::<Vec<_>>();
     changes.extend(own_marks(c, &rows, model, seed)?);
     out.rows(c, strips, &rows, &[model], &changes)?;
-    audio(c, doc, own, &mut out)?;
+    if sounds {
+        audio(c, doc, own, seed, &mut out)?;
+    }
     let mut markers = Vec::new();
     for (list, rows) in order::marks_and_layouts(c, all)? {
         let mut changes = Vec::new();
@@ -555,12 +577,16 @@ pub(super) fn placed(
     let doc = Document::decode(&long)?;
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let strips = &mixer.ok_or_else(unknown)?.strips;
-    let (last, row) = (strips.len() - 1, doc.tracks.last().ok_or_else(unknown)?);
+    let last = strips.len() - 1;
+    // An Aux Input has no playlists.
+    let sounds = strips[last].kind == Kind::Audio;
+    let channels = doc.tracks.last().filter(|_| sounds);
+    let channels = channels.map_or(&[][..], |t| &t.channels);
     let mut tree = tree::Document::read(&long)?;
     unplug(&mut tree, last)?;
     let playlists = tree.table(0x1054)?.nodes().filter(|n| n.kind == 0x1052);
     for (n, list) in playlists.enumerate() {
-        if row.channels.contains(&n) {
+        if channels.contains(&n) {
             let size = u32::from_le_bytes(list.head(4)?[..4].try_into()?);
             list.refill(4 + size as usize, 0x1050, vec![], true)?;
         }
@@ -588,8 +614,7 @@ pub(super) fn placed(
     let made = Document::decode(&bytes)?;
     let mixer = made.mixer.as_ref().ok().and_then(|m| m.as_ref());
     let own = mixer.and_then(|m| m.strips.last()).ok_or_else(unknown)?;
-    let empty = row
-        .channels
+    let empty = channels
         .iter()
         .all(|&n| made.playlists[n].events.is_empty());
     let there = Some(leads(own)) == output;

@@ -1,61 +1,21 @@
 //! A Bro Tools session as a new Pro Tools session.
 use super::super::export::{BLANK, SKELETONS, blanks, export};
 use super::super::lanes;
-use super::add::{grouped_as, sending};
-use super::newcomers::one_sided;
-use super::order::layout_with;
-use super::recordings::{Song, part, record};
+use super::recordings::Song;
+use super::start::start;
 use super::*;
 use brotools_engine::{FadeShape, Fades, MediaPool, Pan, Track};
+use std::sync::Arc;
 
 /// No track of a user is called like this.
-const TRACKS: [&str; 2] = ["Blank \u{2020} mono", "Blank \u{2020} stereo"];
+const TRACKS: [&str; 3] = [
+    "Blank \u{2020} mono",
+    "Blank \u{2020} stereo",
+    "Blank \u{2020} bus",
+];
 /// The document that an export begins with. The files in the source are these.
 fn skeleton(depths: usize) -> Vec<u8> {
-    let own = blanks(depths);
-    let count = own.len() as u32;
-    let mut names = (count + 1).to_le_bytes().to_vec();
-    let mut row = |kind: u8, parent: u32, name: &str, end: &[u8; 4]| {
-        names.push(kind);
-        names.extend(parent.to_le_bytes());
-        names.extend(text(name));
-        names.extend(end);
-    };
-    row(1, u32::MAX, "Audio Files", &[0; 4]);
-    own.iter().for_each(|b| row(2, 0, &b.0, b"EVAW"));
-    let mut media = vec![
-        count.to_le_bytes().to_vec(),
-        block(0x103a, 1, &names),
-        block(0x103a, 1, &[0; 4]),
-    ];
-    let mut clips = vec![];
-    for (n, (name, channels, bits)) in (0..).zip(&own) {
-        let kind = [*channels as u8, *bits as u8];
-        media.push(record(n + 1, kind, BLANK.into(), "Bro Tools", 0, 0));
-        let stem = name.trim_end_matches(".wav");
-        match channels {
-            1 => clips.push(part(stem, 0, BLANK, n, 0)),
-            _ => {
-                clips.push(part(&format!("{stem}.L"), 0, BLANK, n, 0));
-                clips.push(part(&format!("{stem}.R"), 0, BLANK, n, 1));
-            }
-        }
-    }
-    let lists = [TRACKS[0], TRACKS[1], TRACKS[1]].map(|n| playlist(0x1052, 0x1050, n, &[]));
-    let mut blocks = vec![
-        block(0x1004, 2, &media.concat()),
-        list(0x262a, &clips),
-        list(0x2630, &[]),
-        list(0x1054, &lists),
-        list(0x1015, &[track(TRACKS[0], &[0]), track(TRACKS[1], &[1, 2])]),
-        tempo(&[(0, 120.)]),
-        list(0x2030, &[]),
-    ];
-    blocks.extend(mixer::names::two(TRACKS));
-    blocks.push(grouped_as(&[0, 1]));
-    blocks.push(layout_with(&[0, 1]));
-    blocks.push(block(0x210c, 1, &[0; 4]));
-    one_sided(&sending(&document(&blocks, 0xc5), false))
+    start(TRACKS, &blanks(depths), BLANK)
 }
 
 #[test]
@@ -113,12 +73,7 @@ fn a_session_becomes_a_new_pro_tools_session() {
 
     let to = dir.path().join("Song v1.2");
     let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
-    let missing = [
-        ("Quiet", "its output to Verb. It plays into the main output"),
-        ("Verb", "the whole track, as it is an Aux Input"),
-    ];
-    let missing = missing.map(|(track, what)| (track.to_owned(), vec![what.to_owned()]));
-    assert_eq!(made.missing, missing);
+    assert_eq!(made.missing, []);
     assert!(!to.exists());
     let path = made.finish().unwrap();
     assert_eq!(path, to.join("Song v1.2.ptx"));
@@ -126,7 +81,10 @@ fn a_session_becomes_a_new_pro_tools_session() {
     check::indexed(&raw).unwrap();
     let there = open(&path, &Choices::default()).unwrap().session;
     let names = there.tracks.iter().map(|t| t.name.as_str());
-    assert_eq!(names.collect::<Vec<_>>(), ["Voice", "Wide", "Quiet"]);
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        ["Voice", "Wide", "Quiet", "Verb"]
+    );
     let clips = |n: usize| &there.tracks[n].clips[0];
     assert_eq!(
         (clips(0).start, clips(0).offset, clips(0).frames),
@@ -136,6 +94,7 @@ fn a_session_becomes_a_new_pro_tools_session() {
     assert_eq!(clips(1).frames, 30_000);
     assert_eq!(clips(1).media, Path::new("Audio Files/voice-02.wav"));
     let quiet = &there.tracks[2];
+    assert_eq!(quiet.routing.output.as_deref(), Some("Verb"));
     assert!(quiet.mute && (quiet.gain - 0.5011872).abs() < 1e-4);
     assert!((quiet.pan.unwrap().left + 0.5).abs() < 0.006);
     // Without a pan it was three decibels louder than one in the center.
@@ -167,7 +126,7 @@ fn a_session_becomes_a_new_pro_tools_session() {
     let slow = open(&slow.finish().unwrap(), &Choices::default()).unwrap();
     assert_eq!(
         (slow.session.sample_rate, slow.session.tracks.len()),
-        (44_100, 3)
+        (44_100, 4)
     );
 
     // The other way round, a track comes with its playlists and goes back with them.
@@ -313,8 +272,8 @@ pub fn is_laid_out_as_real(raw: &[u8]) {
     let plain = |n: &tree::Node| n.clone().flat().unwrap().clone();
     let mut tree = tree::Document::read(raw).unwrap();
     let mut same = 0;
-    // Others have colors, or are at samples.
-    let known = |b: &[u8]| b[2..4] == [1, 9] && b.ends_with(&[0xff; 8]);
+    // Others are of an older kind, or at musical places.
+    let known = |b: &[u8]| b[2..4] == [3, 9] && b.ends_with(&[0; 36]);
     for row in tree.table(0x2030).unwrap().nodes() {
         let real = plain(row);
         if !known(&real) {
@@ -326,15 +285,182 @@ pub fn is_laid_out_as_real(raw: &[u8]) {
         }));
         let name = std::str::from_utf8(name).unwrap();
         let at = u64::from_le_bytes(rest[..8].try_into().unwrap());
-        let id = real[real.len() - 24..real.len() - 8].try_into().unwrap();
+        let end = real.len();
+        let id = real[end - 105..end - 89].try_into().unwrap();
+        // The number of its color is ahead of the count of the tracks and their blocks.
+        let of = end - 105 - 23 - 17 * strips - 4 - 2;
+        let of = i16::from_le_bytes([real[of], real[of + 1]]);
+        let color = (of, real[end - 68..end - 61].try_into().unwrap());
         let number = u16::from_le_bytes([real[0], real[1]]);
-        assert!(plain(&fresh::marker(number, name, at, strips, id)) == real);
+        assert!(plain(&fresh::marker(number, (name, at), strips, id, color)) == real);
         same += 1;
     }
     println!(
         "{} tempos and {same} markers are laid out as here",
         own.len()
     );
+    let found = strips_as_real(raw);
+    println!("aux inputs, sends, both lists of paths and views: {found:?}");
+    // Other versions have another layout. Where the lists are as here, all of them are.
+    if found[2].0 > 0 {
+        assert!(found[2..4].iter().all(|f| f.0 == f.1) && found[0].0 > 0);
+    }
+}
+
+/// How many Aux Inputs, sends, and rows of paths in both lists of a real session come out
+/// as they are in it, and how many were looked at. What an Aux Input has for the Edit
+/// window is told last.
+fn strips_as_real(raw: &[u8]) -> [(usize, usize); 5] {
+    use super::super::{
+        buses::{self, Bus, Way},
+        mixer::Kind,
+        tree::{self, Node, Part},
+    };
+    let plain = |n: &Node| n.clone().flat().unwrap().clone();
+    let doc = Document::decode(raw).unwrap();
+    let mixer = doc.mixer.as_ref().unwrap().as_ref().unwrap();
+    let mut tree = tree::Document::read(raw).unwrap();
+    let mut out = [(0, 0); 5];
+    let mut count = |n: usize, same: bool| out[n] = (out[n].0 + usize::from(same), out[n].1 + 1);
+    let mut names = Vec::new();
+    for (n, table, kind) in [(2, 0x1022, 0x1021), (3, 0x2603, 0x2602)] {
+        for row in tree
+            .table(table)
+            .unwrap()
+            .nodes()
+            .filter(|r| r.kind == kind)
+        {
+            let b = plain(row);
+            let size = u32::from_le_bytes(b[2..6].try_into().unwrap()) as usize;
+            let name = String::from_utf8(b[6..6 + size].to_vec()).unwrap();
+            let at = 6 + size;
+            let sides = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+            let id = at + 4 + 2 * sides + if n == 2 { 11 } else { 12 };
+            let id: [u8; 8] = b[id..id + 8].try_into().unwrap();
+            if n == 2 {
+                names.push((name.clone(), id));
+            }
+            // A bus with two channels that is no part of another one and has no color.
+            let whole = b[at + 4 + 2 * sides..at + 6 + 2 * sides] == [0xff; 2];
+            let path = mixer.paths.get(&id).filter(|p| !p.hardware);
+            let used = mixer.strips.iter().any(|s| s.input == Some(id));
+            let Some(path) = path.filter(|_| b[..2] == [2, 1] && sides == 2 && whole && used)
+            else {
+                continue;
+            };
+            let first = path.channels[0];
+            let mine = match n {
+                2 => buses::listed(&name, &id, first),
+                _ => buses::path(&name, &id, first),
+            };
+            count(n, plain(&mine) == b);
+        }
+    }
+    let bus = |row: u16| {
+        let (name, id) = names[usize::from(row)].clone();
+        Bus { row, id, name }
+    };
+    let places = tree.table(0x2624).unwrap().nodes().zip(&mixer.strips);
+    for (n, (row, strip)) in (1..).zip(places) {
+        if !matches!(strip.kind, Kind::Audio | Kind::Auxiliary) {
+            continue;
+        }
+        let whole = row.clone();
+        let body = row.child(0x261b).unwrap();
+        let tail = match body.parts.last() {
+            Some(Part::Bytes(b)) => b.clone(),
+            _ => vec![],
+        };
+        let mut feeds = body
+            .nodes()
+            .filter(|n| n.kind == 0x260d)
+            .collect::<Vec<_>>();
+        for feed in feeds.iter_mut().skip(1) {
+            let Ok(to) = feed.child(0x260e) else {
+                continue;
+            };
+            let to = plain(to);
+            let row = u16::from_le_bytes([to[0], to[1]]);
+            let values = plain(feed.child(0x1029).unwrap());
+            // Older sessions number them in another way.
+            if usize::from(row) >= names.len() {
+                continue;
+            }
+            let way = Way {
+                post: values[0] == 1,
+                follows: values[78] == 1,
+                stereo: !strip.mono,
+                musical: plain(feed.child(0x260a).unwrap())[8] == 1,
+            };
+            let mut mine = buses::feed(&bus(row), way);
+            let mut real = (**feed).clone();
+            [&mut mine, &mut real].into_iter().for_each(levels_out);
+            count(1, plain(&mine) == plain(&real));
+        }
+        let kinds = (strip.kind, strip.mono, strip.active, strip.sends.is_empty());
+        let (Some(input), (Kind::Auxiliary, false, true, true)) = (strip.input, kinds) else {
+            continue;
+        };
+        let Some(row) = names.iter().position(|n| n.1 == input) else {
+            continue;
+        };
+        let Ok(main) = feeds[0].child(0x260e).map(|n| plain(n)) else {
+            continue;
+        };
+        let main = u16::from_le_bytes([main[0], main[1]]);
+        if usize::from(main) >= names.len() {
+            continue;
+        }
+        let input = bus(row as u16);
+        let first = u32::from_le_bytes(tail[6..10].try_into().unwrap());
+        let ids = 6 + 40 + 9 + 4 + input.name.len() + 4 + 12 + 7 + 9;
+        let ids =
+            std::array::from_fn(|n| tail[ids + 16 * n..ids + 16 * n + 16].try_into().unwrap());
+        let mut mine = buses::aux(
+            (&strip.name, &strip.id),
+            (n, first),
+            &ids,
+            [&input, &bus(main)],
+        );
+        // Inserts, levels, colors and comments are its own.
+        let mut real = whole;
+        for strip in [&mut mine, &mut real] {
+            let body = strip.child(0x261b).unwrap();
+            body.child(0x2627).unwrap().parts.truncate(1);
+            let feed = body.child(0x260d).unwrap();
+            levels_out(feed);
+            let view = strip.child(0x200d).unwrap().child(0x200a).unwrap();
+            for part in &mut view.child(0x2015).unwrap().parts {
+                if let Part::Bytes(b) = part
+                    && b.len() > 40
+                {
+                    let size = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+                    b.splice(8..12 + size, [0; 4]);
+                    b[23..25].fill(0);
+                }
+            }
+        }
+        for (n, kind) in [(0, 0x261b), (4, 0x200d)] {
+            let own = [&mut mine, &mut real].map(|s| plain(s.child(kind).unwrap()));
+            count(n, own[0] == own[1]);
+        }
+    }
+    out
+}
+/// Takes the levels of a feed out, which are written like those of any strip.
+fn levels_out(feed: &mut super::super::tree::Node) {
+    let rest = |lane: &mut super::super::tree::Node| lane.flat().unwrap().truncate(26);
+    feed.nodes().for_each(|n| match n.kind {
+        0x1029 => {
+            let own = n.head(0).unwrap();
+            for at in [1, 5, 13, 41].into_iter().flat_map(|a| [a, a + 86]) {
+                own[at..at + 4].fill(0);
+            }
+        }
+        0x260a => rest(n),
+        0x260c => n.nodes().for_each(rest),
+        _ => {}
+    });
 }
 
 #[test]
@@ -427,4 +553,113 @@ fn tempos_markers_and_moves_go_along_in_an_export() {
     assert!(!track.gain_points.is_empty() && !track.pan_points.is_empty());
     assert!(there.tracks[1].gain_points.is_empty());
     assert_eq!(lanes::switches(own), lanes::switches(track));
+}
+
+#[test]
+fn aux_inputs_and_sends_go_along_in_an_export() {
+    use brotools_engine::{GainPoint, MutePoint, Send};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("Own");
+    fs::create_dir_all(&home).unwrap();
+    wav(&home.join("Voice.wav"), 1, 60_000);
+    wav(&home.join("Keys.wav"), 2, 60_000);
+    let project = home.join("Own.brotools");
+    let files = ["Voice.wav", "Keys.wav"].map(|f| home.join(f));
+    let mut now = Session::stems(&project, &files).unwrap();
+    let send = |bus: &str, gain| Send {
+        bus: bus.into(),
+        gain,
+        ..Default::default()
+    };
+    let pan = |left, right| Pan {
+        left,
+        right,
+        center: -3.,
+    };
+    let points = |all: [(u64, f32); 2]| {
+        let all = all.map(|(frame, gain)| GainPoint {
+            frame,
+            gain,
+            step: false,
+        });
+        Arc::from(all.to_vec())
+    };
+    let mutes = [(0, false), (30_000, true)].map(|(frame, mute)| MutePoint { frame, mute });
+    let voice = &mut now.tracks[0];
+    voice.routing.output = Some("Group".into());
+    voice.routing.sends = vec![
+        send("Hall", 0.5),
+        Send {
+            pre_fader: true,
+            mute: true,
+            pan: Some(pan(-0.25, None)),
+            ..send("Echo", 0.25)
+        },
+        Send {
+            pre_fader: true,
+            ..send("Echo", 0.25)
+        },
+        send("One side", 1.),
+    ];
+    now.tracks[1].routing.sends = vec![Send {
+        pan: Some(pan(-0.5, Some(0.75))),
+        gain_points: points([(0, 1.), (40_000, 0.1)]),
+        mute_points: mutes.to_vec().into(),
+        ..send("Hall", 0.5)
+    }];
+    let [mut group, mut hall, mut echo, mut one] =
+        ["Group", "Hall", "Echo", "One side"].map(|n| Track::auxiliary(n.into()));
+    (group.gain, group.pan) = (0.7, Some(pan(-0.5, Some(0.5))));
+    group.gain_points = points([(0, 1.), (50_000, 0.2)]);
+    hall.routing.output = Some("Group".into());
+    hall.routing.sends = vec![send("Echo", 0.3)];
+    echo.mute = true;
+    one.pan = Some(pan(0., None));
+    now.tracks.splice(1..1, [group, hall]);
+    now.tracks.extend([echo, one]);
+    now.bind_media(&project).unwrap();
+
+    let to = dir.path().join("Song");
+    let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
+    let missing = [
+        ("Voice", "its send to One side"),
+        (
+            "One side",
+            "the whole track, as it is an Aux Input with one channel",
+        ),
+    ];
+    let missing = missing.map(|(track, what)| (track.to_owned(), vec![what.to_owned()]));
+    assert_eq!(made.missing, missing);
+    let path = made.finish().unwrap();
+    let raw = fs::read(&path).unwrap();
+    check::indexed(&raw).unwrap();
+    // What is written is what real sessions are compared with, but for lanes that move.
+    let found = strips_as_real(&raw);
+    assert_eq!(found, [(1, 2), (4, 5), (6, 6), (3, 3), (2, 2)]);
+    let there = open(&path, &Choices::default()).unwrap().session;
+    let names = there.tracks.iter().map(|t| t.name.as_str());
+    let want = ["Voice", "Group", "Hall", "Keys", "Echo"];
+    assert_eq!(names.collect::<Vec<_>>(), want);
+    let track = |name: &str| there.tracks.iter().find(|t| t.name == name).unwrap();
+    let outputs = want.map(|n| track(n).routing.output.as_deref());
+    assert_eq!(outputs, [Some("Group"), None, Some("Group"), None, None]);
+    let own = now.tracks.iter().find(|t| t.name == "Group").unwrap();
+    assert!(lanes::alike(own, track("Group")) && track("Echo").mute);
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.006, "{a} {b}");
+    near(track("Group").pan.unwrap().left, -0.5);
+    let sends = &track("Voice").routing.sends;
+    let flags = |s: &Send| (s.pre_fader, s.mute, s.pan.map(|p| p.left));
+    let want = [
+        (false, false, None),
+        (true, true, Some(-0.25)),
+        (true, false, Some(0.)),
+    ];
+    assert_eq!(sends.iter().map(flags).collect::<Vec<_>>(), want);
+    near(sends[0].gain, 0.5);
+    // It was on both sides, and a pan in the center makes it quieter.
+    near(sends[2].gain, 0.25 * 1.4125);
+    near(track("Hall").routing.sends[0].gain, 0.3);
+    let send = &track("Keys").routing.sends[0];
+    near(send.pan.unwrap().right.unwrap(), 0.75);
+    assert!(!send.gain_points.is_empty() && send.mute_points.len() == 2);
 }

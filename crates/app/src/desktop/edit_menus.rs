@@ -51,22 +51,21 @@ impl From<fn(&mut Studio)> for Do {
     }
 }
 
-/// The guide's Start key. Only a Mac reports it, as Control.
-pub(super) const START: Option<Modifiers> = match cfg!(target_os = "macos") {
-    true => Some(Modifiers::CTRL),
-    false => None,
-};
-
 /// What the keys of clip gain do with Start and Shift.
-fn gain_keys() -> [(Key, Do); 12] {
-    let gain = |how| Do::from(Command::Gain(how));
+fn gain_keys() -> [(Key, Do); 6] {
     [
         (Key::B, Command::ClearGain.into()),
         (Key::X, Do::Ask(|s| s.copy_gain(true))),
         (Key::C, Do::Ask(|s| s.copy_gain(false))),
         (Key::Minus, Do::Ask(|s| s.clip_show.gain_line ^= true)),
         (Key::Equals, Do::Ask(|s| s.clip_show.gain_info ^= true)),
-        (Key::E, gain(Gain::Point)),
+        (Key::E, Command::Gain(Gain::Point).into()),
+    ]
+}
+/// Those that go on while they are held.
+fn gain_steps() -> [(Key, Do); 6] {
+    let gain = |how| Do::from(Command::Gain(how));
+    [
         (Key::ArrowUp, gain(Gain::Nudge(true))),
         (Key::ArrowDown, gain(Gain::Nudge(false))),
         // The guide has Minus and Plus for these as well, which show and hide.
@@ -77,33 +76,6 @@ fn gain_keys() -> [(Key, Do); 12] {
     ]
 }
 impl Studio {
-    /// The same on Windows and Linux, where `start` marks the keys that came with Start.
-    /// They come ahead of all others, which would take them without it.
-    pub(super) fn started_keys(&mut self, ctx: &egui::Context) -> bool {
-        let mut hits = Vec::new();
-        ctx.input_mut(|i| {
-            i.events.retain(|event| match event {
-                egui::Event::Key {
-                    key,
-                    physical_key: Some(Key::F35),
-                    pressed,
-                    modifiers,
-                    ..
-                } if modifiers.matches_exact(Modifiers::SHIFT) => {
-                    hits.extend(pressed.then_some(*key));
-                    false
-                }
-                _ => true,
-            });
-        });
-        for key in &hits {
-            let what = gain_keys().into_iter().find(|k| k.0 == *key);
-            if let Some((_, what)) = what.filter(|_| self.doc.is_some()) {
-                self.perform(what);
-            }
-        }
-        !hits.is_empty()
-    }
     fn perform(&mut self, what: Do) {
         match what {
             Do::Act(action) => self.action(action),
@@ -113,6 +85,61 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
+        }
+    }
+    /// Copies clips, or all automation where a lane is selected, or cuts them. Clips take
+    /// their automation along while that follows edits.
+    pub(super) fn copy_whole(&mut self, cut: bool) {
+        self.perform(match self.chosen_lane().is_some() {
+            true => Do::Special(Moves::All, cut),
+            false => Do::Act(Action::Copy(cut)),
+        });
+    }
+    fn clear_whole(&mut self) {
+        let all = Command::Special(Special::Clear(Moves::All));
+        self.perform(match self.chosen_lane().is_some() {
+            true => all.into(),
+            false => Do::Act(self.deletion()),
+        });
+    }
+    /// What there is for clips alone, and would change a selected lane by itself.
+    fn on_clips(&mut self, action: Action) {
+        match self.chosen_lane().is_some() {
+            true => self.status = format!("Error · {}", lane_edit::CLIPS),
+            false => self.action(action),
+        }
+    }
+    fn go_to_song_start(&mut self) {
+        let song = self.doc.as_ref().and_then(|d| d.song.as_ref());
+        let at = song.map_or(0, |s| s.start);
+        self.action(Action::Seek(at));
+    }
+    /// The next height of the lane in use, or of the tracks with the cursor or the
+    /// selection.
+    fn step_heights(&mut self, up: bool) {
+        // With notes these keys are for notes.
+        let notes = &self.editors.edit;
+        if !notes.chosen.is_empty() {
+            return;
+        }
+        if let Some((track, lane, _)) = self.chosen_lane()
+            && self.auto_lanes.is_below(track, lane)
+        {
+            return self.do_lanes(track, auto_lanes::Do::Step(lane, up));
+        }
+        for i in self.selected_rows() {
+            let high = self.heights.get(&i).copied().unwrap_or(tracks::MEDIUM);
+            self.heights.insert(i, tracks::stepped(high, up));
+        }
+    }
+    /// The next view of the selected tracks, or of every one.
+    fn step_views(&mut self, later: bool, every: bool) {
+        let rows = match (every, &self.doc) {
+            (true, Some(doc)) => doc.rows().collect(),
+            _ => self.selected_rows(),
+        };
+        for i in rows {
+            self.do_lanes(i, auto_lanes::Do::NextView(later));
         }
     }
     pub(super) fn edit_menu(&mut self, ui: &mut egui::Ui) {
@@ -407,48 +434,86 @@ impl Studio {
                 ask(|s| s.open_midi_ops(Some(midi_ops::Page::Pick))),
             ),
         ];
-        if let Some(start) = START {
-            let far = all | alt | start;
-            let mut mac = vec![
-                (far | shift, Key::Quote, Select::Double.into()),
-                (far | shift, Key::L, Select::Halve.into()),
-                (far | shift, Key::D, Do::Act(Action::Extend)),
-                (far, Key::Quote, Select::Right.into()),
-                (far, Key::L, Select::Left.into()),
-                (far, Key::K, ask(Self::point_rolls)),
-                (alt | start, Key::P, Select::RemoveTop.into()),
-                (alt | start, Key::Semicolon, Select::RemoveBottom.into()),
-                (alt | start, Key::L, Command::TimeLock.into()),
-                (
-                    alt | start,
-                    Key::Comma,
-                    Command::Snap(Snap::Previous).into(),
-                ),
-                (alt | start, Key::Period, Command::Snap(Snap::Next).into()),
-                (
-                    all | start,
-                    Key::R,
-                    Command::Trim(Cut::File(true, false)).into(),
-                ),
-                (
-                    all | start,
-                    Key::Y,
-                    Command::Trim(Cut::File(false, true)).into(),
-                ),
-                (
-                    all | start,
-                    Key::T,
-                    Command::Trim(Cut::File(true, true)).into(),
-                ),
-                (start | shift, Key::P, Select::ExtendUp.into()),
-                (start | shift, Key::Semicolon, Select::ExtendDown.into()),
-                (start, Key::P, Select::Up.into()),
-                (start, Key::Semicolon, Select::Down.into()),
-            ];
-            mac.extend(gain_keys().map(|(key, what)| (start | shift, key, what)));
-            mac.append(&mut keys);
-            keys = mac;
-        }
+        let start = start::START;
+        let far = all | alt | start;
+        // The guide's keys with Start, which is Control on a Mac.
+        keys.extend([
+            (far | shift, Key::Quote, Select::Double.into()),
+            (far | shift, Key::L, Select::Halve.into()),
+            (far | shift, Key::D, Do::Act(Action::Extend)),
+            (far, Key::K, ask(Self::point_rolls)),
+            (alt | start, Key::P, Select::RemoveTop.into()),
+            (alt | start, Key::Semicolon, Select::RemoveBottom.into()),
+            (alt | start, Key::L, Command::TimeLock.into()),
+            (
+                alt | start,
+                Key::Comma,
+                Command::Snap(Snap::Previous).into(),
+            ),
+            (alt | start, Key::Period, Command::Snap(Snap::Next).into()),
+            (
+                all | start,
+                Key::R,
+                Command::Trim(Cut::File(true, false)).into(),
+            ),
+            (
+                all | start,
+                Key::Y,
+                Command::Trim(Cut::File(false, true)).into(),
+            ),
+            (
+                all | start,
+                Key::T,
+                Command::Trim(Cut::File(true, true)).into(),
+            ),
+            (all | start, Key::P, ask(Self::turn_dynamic)),
+            (all | start, Key::S, Do::Act(Action::Save(true))),
+            (all | start, Key::F, Command::Crossfade.into()),
+            (all | start, Key::B, ask(Self::clear_whole)),
+            (all | start, Key::D, ask(|s| s.on_clips(Action::Duplicate))),
+            (
+                all | start | shift,
+                Key::E,
+                ask(|s| s.on_clips(Command::Silence.into())),
+            ),
+            (alt | start, Key::V, Command::ToMain.into()),
+            (all | start, Key::C, ask(|s| s.copy_whole(false))),
+            (all | start, Key::X, ask(|s| s.copy_whole(true))),
+            (
+                all | start,
+                Key::V,
+                Command::Special(Special::ToCurrent).into(),
+            ),
+            (start, Key::Equals, ask(|s| s.turn_midi_editor(false))),
+            (alt | start, Key::Equals, ask(|s| s.turn_midi_editor(true))),
+            (start, Key::Enter, ask(Self::go_to_song_start)),
+        ]);
+        keys.extend(gain_keys().map(|(key, what)| (start | shift, key, what)));
+        // Held down, only the steps and nudges from here on go on.
+        let once = keys.len();
+        keys.extend([
+            (far, Key::Quote, Select::Right.into()),
+            (far, Key::L, Select::Left.into()),
+            (start | shift, Key::P, Select::ExtendUp.into()),
+            (start | shift, Key::Semicolon, Select::ExtendDown.into()),
+            (start, Key::P, Select::Up.into()),
+            (start, Key::Semicolon, Select::Down.into()),
+            (start, Key::ArrowUp, ask(|s| s.step_heights(true))),
+            (start, Key::ArrowDown, ask(|s| s.step_heights(false))),
+            (
+                all | start,
+                Key::ArrowRight,
+                ask(|s| s.step_views(true, false)),
+            ),
+            (
+                all | start,
+                Key::ArrowLeft,
+                ask(|s| s.step_views(false, false)),
+            ),
+            (far, Key::ArrowRight, ask(|s| s.step_views(true, true))),
+            (far, Key::ArrowLeft, ask(|s| s.step_views(false, true))),
+        ]);
+        keys.extend(gain_steps().map(|(key, what)| (start | shift, key, what)));
         // A quick press can be over before the frame is, so what counts is what
         // was held with the key. Exact, or a longer combination matches too.
         let hit = ctx.input_mut(|i| {
@@ -457,26 +522,28 @@ impl Studio {
                 let egui::Event::Key {
                     key,
                     pressed: true,
+                    repeat,
                     modifiers,
                     ..
                 } = event
                 else {
                     return true;
                 };
-                let same = |k: &(Modifiers, Key, Do)| k.1 == *key && modifiers.matches_exact(k.0);
+                let same = |k: &(Modifiers, Key, Do)| k.1 == *key && start::exact(*modifiers, k.0);
                 if hit.is_none() {
-                    hit = keys.iter().position(same);
+                    hit = keys.iter().position(same).map(|n| (n, *repeat && n < once));
                     return hit.is_none();
                 }
                 true
             });
-            hit.map(|n| keys.swap_remove(n))
+            hit.map(|(n, held)| (keys.swap_remove(n).2, held))
         });
-        let Some((_, _, what)) = hit else {
+        let Some((what, held)) = hit else {
             return false;
         };
-        if self.doc.is_some() {
+        if self.doc.is_some() && !held {
             self.perform(what);
+            self.show_copied(ctx);
         }
         true
     }

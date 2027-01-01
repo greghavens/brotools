@@ -43,6 +43,7 @@ const TAIL: u32 = 20;
 const CALLBACK: u32 = 23;
 const HOST: u32 = 27;
 const PRESET: u32 = 36;
+const ELEMENT_NAME: u32 = 30;
 /// What a unit can tell that has changed.
 pub const FIGURES: u32 = 1;
 pub const CONTROLS: u32 = 2;
@@ -452,6 +453,29 @@ struct Input {
     /// The frame it begins with.
     start: f64,
 }
+impl Input {
+    const fn new() -> Self {
+        Self {
+            samples: Samples([[0.; BLOCK]; 2]),
+            start: 0.,
+        }
+    }
+    /// One channel gets both sides.
+    fn of(audio: &[Frame], channels: u32, start: f64) -> Self {
+        let mut own = Self {
+            start,
+            ..Self::new()
+        };
+        let to = &mut own.samples.0;
+        for (n, [left, right]) in audio.iter().take(BLOCK).enumerate() {
+            match channels {
+                1 => to[0][n] = (left + right) / 2.,
+                _ => (to[0][n], to[1][n]) = (*left, *right),
+            }
+        }
+        own
+    }
+}
 /// A control as the unit tells of it.
 pub struct Control {
     pub id: u32,
@@ -616,6 +640,9 @@ pub struct Instance {
     unit: Handle,
     /// Both lie at their places until the unit has ended, which has their addresses.
     input: *mut Input,
+    /// For the key input, and with how many channels that is, or none.
+    side: *mut Input,
+    sides: AtomicU32,
     heard: *mut AtomicU32,
     here: *mut Here,
     /// The next frame. Whoever has it renders.
@@ -644,7 +671,8 @@ unsafe extern "C" fn feed(
     if input.is_null() || list.is_null() {
         return WRONG;
     }
-    if bus != 0 {
+    // Each of the two has an `Input` of its own.
+    if bus > 1 {
         return NO_CONNECTION;
     }
     unsafe {
@@ -705,10 +733,9 @@ impl Instance {
         OPEN.fetch_add(1, Relaxed);
         let own = Self {
             unit,
-            input: Box::into_raw(Box::new(Input {
-                samples: Samples([[0.; BLOCK]; 2]),
-                start: 0.,
-            })),
+            input: Box::into_raw(Box::new(Input::new())),
+            side: Box::into_raw(Box::new(Input::new())),
+            sides: AtomicU32::new(0),
             heard: Box::into_raw(Box::new(AtomicU32::new(0))),
             here: Box::into_raw(Box::new(Here::default())),
             frame: Mutex::new(0.),
@@ -751,6 +778,7 @@ impl Instance {
             }
             AudioComponentInstanceDispose(unit);
             drop(Box::from_raw(self.input));
+            drop(Box::from_raw(self.side));
             drop(Box::from_raw(self.heard));
             drop(Box::from_raw(self.here));
         }
@@ -799,9 +827,33 @@ impl Instance {
     /// `T` is what the property has by the headers.
     #[allow(unsafe_code)]
     unsafe fn put<T>(&self, id: u32, scope: u32, own: &T) -> Status {
+        // SAFETY: the same.
+        unsafe { self.put_at(id, scope, 0, own) }
+    }
+    /// The same for one of several inputs.
+    ///
+    /// # Safety
+    /// `T` is what the property has by the headers.
+    #[allow(unsafe_code)]
+    unsafe fn put_at<T>(&self, id: u32, scope: u32, element: u32, own: &T) -> Status {
         let from = std::ptr::from_ref(own).cast();
         // SAFETY: there is as much as is said, and it is copied.
-        unsafe { AudioUnitSetProperty(self.unit, id, scope, 0, from, size_of::<T>() as u32) }
+        unsafe { AudioUnitSetProperty(self.unit, id, scope, element, from, size_of::<T>() as u32) }
+    }
+    /// What its key input is called, if it has one, which is its second input. It can be
+    /// nothing.
+    pub fn key(&self) -> Option<String> {
+        if self.elements(INPUT) < 2 {
+            return None;
+        }
+        // SAFETY: the unit gives a text, which is ours then, or nothing.
+        #[allow(unsafe_code)]
+        let name = unsafe {
+            let own = self.get::<Ref>(ELEMENT_NAME, INPUT, 1).ok();
+            let own = own.and_then(Held::new);
+            own.and_then(|own| words(own.0, UTF8))
+        };
+        Some(String::from_utf8_lossy(&name.unwrap_or_default()).into())
     }
     /// How many inputs or outputs it has.
     pub fn elements(&self, scope: u32) -> u32 {
@@ -810,8 +862,9 @@ impl Instance {
         unsafe { self.get(ELEMENTS, scope, 0) }.unwrap_or(0)
     }
     /// Starts it with so many channels in and out. It has to be stopped before, and is so
-    /// after an error too. Whether it has them then is what `plays` tells.
-    pub fn begin(&self, rate: u32, channels: [u32; 2]) -> Result<()> {
+    /// after an error too. Whether it has them then is what `plays` tells. `key` is how many
+    /// its key input gets. Without any that is left alone, as some go by what comes in there.
+    pub fn begin(&self, rate: u32, channels: [u32; 2], key: u32) -> Result<()> {
         let ways = [INPUT, OUTPUT].into_iter().zip(channels);
         let ways = ways.map(|(scope, n)| (scope, Format::of(rate, n)));
         let from = Callback {
@@ -829,19 +882,33 @@ impl Instance {
             let status = self.put(MOST_FRAMES, GLOBAL, &(BLOCK as u32));
             good(status, "it does not take blocks of this length")?;
             good(self.put(CALLBACK, INPUT, &from), "it takes no audio")?;
+            if key > 0 {
+                let from = Callback {
+                    feed,
+                    own: self.side.cast(),
+                };
+                let why = "its key input does not play with these channels";
+                let format = Format::of(rate, key);
+                good(self.put_at(FORMAT, INPUT, 1, &format), why)?;
+                good(self.put_at(CALLBACK, INPUT, 1, &from), why)?;
+            }
             good(AudioUnitInitialize(self.unit), "it does not start")?;
         }
         Ok(())
     }
-    /// Whether it plays with so many channels in and out.
-    pub fn plays(&self, rate: u32, channels: [u32; 2]) -> bool {
-        let mut ways = [INPUT, OUTPUT].into_iter().zip(channels);
-        ways.all(|(scope, n)| {
+    /// Whether it plays with so many channels in and out, and into its key input with one or
+    /// two if that is open. Those that it has by then are what it gets.
+    pub fn plays(&self, rate: u32, channels: [u32; 2], keyed: bool) -> bool {
+        let has = |scope, element, n| {
             // SAFETY: a format.
             #[allow(unsafe_code)]
-            let now = unsafe { self.get::<Format>(FORMAT, scope, 0) };
+            let now = unsafe { self.get::<Format>(FORMAT, scope, element) };
             now.is_ok_and(|now| now.is_like(&Format::of(rate, n)))
-        })
+        };
+        let key = [2, 1].into_iter().find(|n| keyed && has(INPUT, 1, *n));
+        self.sides.store(key.unwrap_or(0), Relaxed);
+        let mut ways = [INPUT, OUTPUT].into_iter().zip(channels);
+        ways.all(|(scope, n)| has(scope, 0, n)) && key.is_some() == keyed
     }
     /// Only after `begin`. After an error it may still be started.
     pub fn stop(&self) -> Result<()> {
@@ -999,22 +1066,17 @@ impl Instance {
         unsafe { &*self.here }.set(spot, rate, goes_on);
     }
     /// Plays a block or a part of one, with as many channels in and out as it was started
-    /// with.
-    pub fn render(&self, audio: &mut [Frame], channels: [u32; 2]) -> Result<()> {
+    /// with. What comes into its key input is as long.
+    pub fn render(
+        &self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        channels: [u32; 2],
+    ) -> Result<()> {
         let count = audio.len().min(BLOCK);
         let mut frame = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut samples = Samples([[0.; BLOCK]; 2]);
-        for (n, own) in audio.iter().take(count).enumerate() {
-            let [left, right] = *own;
-            match channels[0] {
-                1 => samples.0[0][n] = (left + right) / 2.,
-                _ => (samples.0[0][n], samples.0[1][n]) = (left, right),
-            }
-        }
-        let input = Input {
-            samples,
-            start: *frame,
-        };
+        let input = Input::of(audio, channels[0], *frame);
+        let side = Input::of(key.unwrap_or_default(), self.sides.load(Relaxed), *frame);
         let time = Time {
             sample: *frame,
             host: 0,
@@ -1045,6 +1107,7 @@ impl Instance {
         #[allow(unsafe_code)]
         unsafe {
             self.input.write(input);
+            self.side.write(side);
             let block = count as u32;
             let status = AudioUnitRender(self.unit, &mut flags, &time, 0, block, &mut list);
             good(status, "it does not play")?;

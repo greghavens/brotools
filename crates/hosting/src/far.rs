@@ -71,6 +71,10 @@ pub struct Far {
     drive: Drive,
     /// The helper that was told where the controls are.
     helper: u64,
+    /// The sound for its key input goes along.
+    pub keyed: bool,
+    /// Its helper is still open as it was before its key input changed.
+    pub old: bool,
 }
 impl Far {
     /// `lead` is in blocks, and `late` all of the delay in frames.
@@ -108,6 +112,8 @@ impl Far {
             rests: false,
             drive: Drive::default(),
             helper: 0,
+            keyed: false,
+            old: false,
         }
     }
     /// Goes on with the helper that another has played, if there are these from that.
@@ -158,19 +164,30 @@ impl Far {
         }
     }
 }
+/// What the key input gets with this sample of the block.
+pub(crate) fn heed(block: &mut Block, at: usize, key: Option<&Frame>) {
+    if let (Some(all), Some(key)) = (&mut block.key, key) {
+        all[at] = key.map(|x| if x.is_finite() { x } else { 0. });
+    }
+}
 impl Outside for Far {
     fn run(&mut self, audio: &mut [Frame]) {
+        self.run_keyed(audio, None);
+    }
+    fn run_keyed(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) {
         if self.rests {
             audio.iter_mut().for_each(|x| *x = self.dry.step(*x));
             return;
         }
-        for frame in audio {
+        for (n, frame) in audio.iter_mut().enumerate() {
             if self.at == 0 {
+                self.fill.key = self.keyed.then_some([[0.; 2]; BLOCK]);
                 self.turn_over();
                 self.drive.begin(&mut self.fill.rides);
             }
             self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;
+            heed(&mut self.fill, self.at, key.and_then(|k| k.get(n)));
             let dry = self.dry.step(*frame);
             *frame = match &self.heard {
                 // Both are there, and one goes over into the other.
@@ -221,7 +238,10 @@ impl Outside for Far {
     }
     fn fault(&self) -> Option<&str> {
         let late = self.status.missed() > 0;
-        late.then_some("a plug-in did not answer in time")
+        match self.old {
+            true => Some("a plug-in is still open as it was before its key input changed"),
+            false => late.then_some("a plug-in did not answer in time"),
+        }
     }
     fn failed(&self) -> Option<String> {
         // It leaves out what is late, which no file may.

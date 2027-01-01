@@ -167,6 +167,22 @@ fn head(data: &[u8], at: usize, limit: usize) -> Option<(u16, Range<usize>)> {
     let end = (at + PREFIX).checked_add(size)?;
     (size >= 2 && end <= limit).then_some((kind, at + PREFIX + 2..end))
 }
+/// How long a marker is ahead of its blocks. Its name and place can look like one.
+fn marker_head(body: &[u8]) -> Result<usize> {
+    let mut r = Cursor::new(body);
+    r.skip(6)?;
+    r.text()?;
+    r.skip(66)?;
+    let tracks = r.u32()?;
+    r.skip(tracks as usize)?;
+    // The first byte tells if there is one more position.
+    let more = if r.u8()? == 9 { 24 } else { 16 };
+    r.skip(more + 34)?;
+    match r.u32()? == tracks {
+        true => Ok(body.len() - r.rest().len()),
+        false => Err("a marker has an unknown layout".into()),
+    }
+}
 fn block(data: &[u8], at: usize, limit: usize, depth: usize, budget: &mut usize) -> Option<Block> {
     let (kind, Range { start, end }) = head(data, at, limit)?;
     *budget = budget.saturating_sub(1);
@@ -176,6 +192,9 @@ fn block(data: &[u8], at: usize, limit: usize, depth: usize, budget: &mut usize)
         cut = (start..end).any(|at| head(data, at, end).is_some());
     } else {
         let mut next = start;
+        if kind == 0x2077 && [14, 18].contains(&data[at + 1]) {
+            next += marker_head(&data[start..end]).unwrap_or(0);
+        }
         while next < end && *budget > 0 {
             match block(data, next, end, depth + 1, budget) {
                 Some(child) => {

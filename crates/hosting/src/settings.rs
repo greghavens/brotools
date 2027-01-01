@@ -113,6 +113,8 @@ pub(crate) struct Base {
     pub version: u64,
     pub edit: u64,
     pub values: Vec<(u32, f64)>,
+    /// Its key input has a source.
+    pub keyed: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Heard {
@@ -211,6 +213,8 @@ struct Parted {
 }
 #[derive(Debug, Default)]
 pub(crate) struct Ledger {
+    /// Its key input has a source. That never changes.
+    pub keyed: bool,
     state: Option<Arc<[u8]>>,
     version: u64,
     /// All that were set, in the order in which that was done last.
@@ -411,6 +415,7 @@ impl Ledger {
             version: self.version,
             edit: self.last_edit(),
             values: self.set.all().to_vec(),
+            keyed: self.keyed,
         }
     }
     /// Whether this is still the truth.
