@@ -278,6 +278,10 @@ fn midi_clips_keep_their_notes_through_edits_and_time() -> Result<()> {
     s.run(Action::Duplicate)?;
     assert_eq!(ticks(&s), [0, 480, 960, 1_440, 1_920, 2_420, 2_900]);
     s.run(Action::Undo(false))?;
+    // Behind this the copies are half as long, and the second one cuts nothing off.
+    let mut next = s.doc.clone().unwrap();
+    next.set_tempo(3_360, Some(500_000))?;
+    s.refresh(next, path.clone(), s.pool.clone())?;
     select(&mut s, 168_000, 264_000);
     s.run(Action::Command(Command::Repeat(2)))?;
     assert_eq!(
