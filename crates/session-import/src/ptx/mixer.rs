@@ -2,6 +2,7 @@
 use super::{
     container::{Block, Container, Cursor},
     document::{Position, musical},
+    looks::{self, Look},
 };
 use brotools_engine::Result;
 use std::collections::BTreeMap;
@@ -100,6 +101,7 @@ pub(super) struct Strip {
     pub inserts: Vec<Slot>,
     pub main: Option<Feed>,
     pub sends: Vec<Feed>,
+    pub look: Look,
 }
 #[derive(Clone, Debug, Default)]
 pub(super) struct Mixer {
@@ -206,6 +208,7 @@ fn strip(c: &Container, block: &Block, name: String, id: Id, budget: &mut usize)
         inserts: vec![],
         main: None,
         sends: vec![],
+        look: looks::read(c, block),
     };
     if matches!(kind, Kind::Folder | Kind::Vca) {
         return Ok(out);

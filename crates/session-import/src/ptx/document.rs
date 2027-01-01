@@ -88,6 +88,8 @@ pub(super) struct Placement {
     pub fade: bool,
     pub muted: bool,
     pub at: Position,
+    /// The number of its color.
+    pub color: i16,
 }
 pub(super) struct Playlist {
     pub name: String,
@@ -110,6 +112,12 @@ pub(super) struct Control {
     pub at: i64,
     pub number: u8,
     pub value: u8,
+}
+/// What an earlier version did not read.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Unread {
+    pub controllers: bool,
+    pub comments: bool,
 }
 /// The moves of a chunk of notes in time, and what is left out: other controllers by their
 /// numbers, and None for anything else.
@@ -206,10 +214,16 @@ impl Document {
         doc.check()?;
         Ok(doc)
     }
-    /// The same as an earlier version read it, which knew no controllers.
-    pub fn without_controls(mut self, earlier: bool) -> Self {
-        if earlier {
+    /// The same as an earlier version read it.
+    pub fn read_before(mut self, unread: Unread) -> Self {
+        if unread.controllers {
             self.controls.fill(Controls::default());
+        }
+        if let Ok(Some(mixer)) = &mut self.mixer
+            && unread.comments
+        {
+            let looks = mixer.strips.iter_mut().map(|s| &mut s.look);
+            looks.for_each(|l| l.comments.clear());
         }
         self
     }
@@ -410,6 +424,8 @@ fn playlist(c: &Container, b: &Block, item: u16) -> Result<Playlist> {
             let index = r.u32()? as usize;
             r.skip(1)?;
             let at = Position::decode(r.u64()?)?;
+            r.skip(1)?;
+            let color = r.u16()?.cast_signed();
             // MIDI rows end with the core record and carry no fade or mute state.
             let (fade, muted) = if item == 0x1050 {
                 let mut flags = c.after(row, core);
@@ -425,6 +441,7 @@ fn playlist(c: &Container, b: &Block, item: u16) -> Result<Playlist> {
                 at,
                 fade,
                 muted,
+                color,
             })
         })
         .collect::<Result<_>>()?;

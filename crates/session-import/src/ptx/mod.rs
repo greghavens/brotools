@@ -13,6 +13,7 @@ mod lanes;
 mod levels;
 mod links;
 mod listed;
+mod looks;
 mod markers;
 mod marks;
 mod mixer;
@@ -610,6 +611,7 @@ fn lane(
             fade,
             muted,
             at,
+            color,
         } = row;
         let start = clock
             .frame(*at)
@@ -662,6 +664,7 @@ fn lane(
             fades: None,
             props: Box::new(ClipProps {
                 line,
+                file_color: Some(*color).filter(|n| *n != looks::NONE),
                 ..Default::default()
             }),
         });
@@ -1084,8 +1087,8 @@ pub(super) struct Earlier<'a> {
     pub repair: bool,
     /// The volumes of these sessions can have mutes that move in them.
     pub folded: bool,
-    /// These sessions are without the controllers that the file has.
-    pub bare: bool,
+    /// These sessions are without this of the file.
+    pub bare: document::Unread,
     /// The number for the next track that the opened file does not have.
     pub next: u64,
     /// The document is made here, and all of it is known.
@@ -1101,7 +1104,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             most: container::MAX_BYTES as usize,
             repair: false,
             folded: false,
-            bare: false,
+            bare: Default::default(),
             next: 0,
             ours: false,
             budget: None,
@@ -1129,7 +1132,7 @@ fn write_edits(
         ours,
         budget,
     } = earlier;
-    let doc = Document::decode(raw)?.without_controls(bare);
+    let doc = Document::decode(raw)?.read_before(bare);
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
     let mut before = shown(&doc)?;
     before.session.bind_media(project)?;
@@ -1147,7 +1150,7 @@ fn write_edits(
     };
     // A file made from this one, with every track known for what it was here.
     let again = |bytes: &[u8]| -> Result<(Session, listed::List)> {
-        let mut written = Document::decode(bytes)?.without_controls(bare);
+        let mut written = Document::decode(bytes)?.read_before(bare);
         let links = links::Links::between(&written, &doc);
         links.conduct(&mut written);
         let Assembled {

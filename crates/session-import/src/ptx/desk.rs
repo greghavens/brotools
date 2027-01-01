@@ -741,6 +741,8 @@ pub(super) fn build(
         };
         let inserts = desk.rack(strip, warnings)?;
         let pans = desk.fill(&mut track, strip, clock, warnings, budget)?;
+        track.props.comments.clone_from(&strip.look.comments);
+        track.props.file_color = strip.look.color;
         let own = track.origin.get_or_insert(origin(Origin::Strip, place));
         homes.push(Home {
             strip: place,
