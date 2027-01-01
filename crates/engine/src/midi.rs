@@ -592,6 +592,69 @@ impl Score {
     }
 }
 
+impl Score {
+    /// The tempo and the meter for plug-ins that follow them. A new meter begins a bar.
+    /// Without one, a bar has four quarters.
+    pub(super) fn tempo_map(&self, doc: &Session) -> super::plugins::Map {
+        let clock = self.timing(doc.sample_rate);
+        let meters = events(doc).filter(|e| e.meta == Some(0x58));
+        let meters = meters.map(|e| (e.tick, (e.data[0].max(1), e.data[1].min(16))));
+        let meters = BTreeMap::from_iter(meters);
+        let mut ticks = clock
+            .segments
+            .iter()
+            .map(|s| s.0)
+            .collect::<std::collections::BTreeSet<_>>();
+        ticks.insert(0);
+        ticks.extend(meters.keys());
+        let (rate, ppq) = (u128::from(clock.rate), f64::from(clock.ppq));
+        let mut all = Vec::<super::plugins::Stretch>::with_capacity(ticks.len());
+        let mut last = 0;
+        for tick in ticks {
+            let i = clock.segments.partition_point(|s| s.0 <= tick) - 1;
+            let (begin, base, tempo) = clock.segments[i];
+            let passed = (base + u128::from(tick - begin) * u128::from(tempo)) * rate;
+            let whole = u128::from(clock.ppq) * 1_000_000;
+            let from = (passed / whole) as f64 + (passed % whole) as f64 / whole as f64;
+            let meter = meters.get(&tick).copied();
+            let (beat, bar) = match (meter, all.last()) {
+                (None, Some(old)) => (old.beat, old.bar),
+                (meter, _) => {
+                    let (count, unit) = meter.unwrap_or((4, 2));
+                    let beat = 4. / f64::from(1u32 << unit);
+                    (beat, beat * f64::from(count))
+                }
+            };
+            let mut new = super::plugins::Stretch {
+                from: clock.start as f64 + from,
+                pace: 1e6 / (f64::from(tempo.max(1)) * f64::from(clock.rate)),
+                beat,
+                bar,
+                quarters: 0.,
+                beats: 0.,
+                bars: 0.,
+                meter: 0,
+            };
+            if let Some(old) = all.last() {
+                let more = (tick - last) as f64 / ppq;
+                let passed = [old.beats + more / old.beat, old.bars + more / old.bar];
+                // What a new meter cuts short counts as a whole one.
+                let passed = passed.map(|n| match meter {
+                    Some(_) => (n - 1e-9).ceil(),
+                    None => n,
+                });
+                [new.beats, new.bars] = passed;
+                (new.quarters, new.meter) = match meter {
+                    Some(_) => (0., old.meter + 1),
+                    None => (old.quarters + more, old.meter),
+                };
+            }
+            all.push(new);
+            last = tick;
+        }
+        super::plugins::Map(all)
+    }
+}
 /// Most beats one session may count, far beyond a day at any playable tempo.
 const MAX_BEATS: usize = 1 << 22;
 impl Score {
@@ -736,7 +799,7 @@ impl MidiTrack {
         (bare.format, bare.patch) = (self.format, self.patch);
         if keys {
             // Something stays in each place, as a file holds no long gaps.
-            let keep = |e: &Event| matches!(e.meta, Some(0x51 | 0x59 | 0x2f));
+            let keep = |e: &Event| matches!(e.meta, Some(0x51 | 0x58 | 0x59 | 0x2f));
             let empty = |e: &Event| Event {
                 tick: e.tick,
                 status: 0xff,
