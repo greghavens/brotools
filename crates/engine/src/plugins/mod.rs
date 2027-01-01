@@ -798,34 +798,14 @@ impl Rack {
             pace.told = true;
         }
     }
-    /// How long it is heard behind its last input at this frame, in seconds, if time then
-    /// goes on by this step. For one plug-in that follows the tempo by itself.
-    pub fn rings_from(&mut self, edge: i64, step: i64, rate: u32) -> f64 {
-        let rate = f64::from(rate);
-        let mut ring = 0f64;
-        for slot in &mut self.slots {
-            let map = slot.pace.as_ref().and_then(|p| p.map.clone());
-            let changes = map.iter().flat_map(|m| m.changes());
-            // Right behind each, the way it goes. What was set shortly before still counts.
-            let glide = (rate / 4.) as i64;
-            let places = changes.map(|f| if step < 0 { f - 1 } else { f });
-            let mut places = places
-                .map(|f| (f - edge) * step)
-                .filter(|n| *n > 0)
-                .chain([-glide, 0])
-                .collect::<Vec<_>>();
-            places.sort_unstable();
-            for past in places {
-                let late = past.max(0) as f64 / rate;
-                if late > ring.min(MAX_TAIL) {
-                    break;
-                }
-                slot.keep_pace(edge + past * step);
-                slot.steer(1.);
-                ring = ring.max(late + slot.process.tail());
-            }
-        }
-        ring.min(MAX_TAIL)
+    /// How long it is heard behind its last input, in seconds, if the next frame is this
+    /// one of the session and time goes on by this step. For one plug-in that nothing
+    /// but the tempo moves.
+    pub fn rings_from(&mut self, next: i64, step: i64, rate: u32) -> f64 {
+        // Counted from far enough ahead for what was set shortly before.
+        let way = (next - i64::from(rate) * step, step);
+        let slots = self.slots.iter_mut();
+        slots.map(|s| s.foresee(rate.into(), 0., rate, way)).sum()
     }
     /// Which plug-ins it is made of, and how they were prepared.
     pub fn kinds(&self) -> Vec<Kind> {
@@ -972,7 +952,7 @@ impl Rack {
                 };
                 continue;
             }
-            slot.rings = slot.foresee(end, more, rate);
+            slot.rings = slot.foresee(end, more, rate, (0, 1));
             more += slot.rings;
         }
         more
@@ -1057,8 +1037,9 @@ impl Slot {
     }
     /// How long it can be heard behind its last input, which comes `more` seconds
     /// after the end. Goes through the settings as playback has them, one moment
-    /// after the other.
-    fn foresee(&mut self, end: u64, more: f64, rate: u32) -> f64 {
+    /// after the other. For the tempo, they begin at this frame of the session and go
+    /// on by this step.
+    fn foresee(&mut self, end: u64, more: f64, rate: u32, (from, step): (i64, i64)) -> f64 {
         let frames = |seconds: f64| (seconds * f64::from(rate)).ceil() as u64;
         let input = end.saturating_add(frames(more));
         let last = input.saturating_add(frames(MAX_TAIL));
@@ -1102,7 +1083,9 @@ impl Slot {
         let mut last_two = [None::<u64>; 2];
         let mut moments = self.lines.moments(first..=last, input);
         if let Some(map) = self.pace.as_ref().and_then(|p| p.map.as_ref()) {
-            let all = map.changes().filter_map(|f| u64::try_from(f).ok());
+            // Backwards, the frame ahead of it is the first that differs.
+            let all = map.changes().map(|f| if step < 0 { f - 1 } else { f });
+            let all = all.filter_map(|f| u64::try_from((f - from) * step).ok());
             let all = all.flat_map(|f| [f.saturating_sub(1), f]);
             moments.extend(all.filter(|f| (first..=last).contains(f)));
             moments.sort_unstable();
@@ -1111,7 +1094,7 @@ impl Slot {
         for frame in moments {
             self.lines.read(frame, self.spec.params, &mut set, &mut on);
             if let Some(pace) = &self.pace {
-                pace.set(frame as i64, self.spec.params, &mut set);
+                pace.set(from + frame as i64 * step, self.spec.params, &mut set);
             }
             let same = known.as_ref().filter(|k| k.0 == set[..]).map(|k| k.2);
             // Whether what is inside rings in another way from here on.
