@@ -138,6 +138,31 @@ impl Clip {
         let (start, end) = (fit(group.begin(self)), fit(group.stop(self)));
         start.min(self.start)..end.max(self.end())
     }
+    /// Where each group begins and ends, where a full pass of a loop does, and where the
+    /// group began that it was cut from.
+    pub(super) fn corners(&self) -> Vec<[i128; 4]> {
+        let groups = self.props.groups.iter().map(|g| {
+            let start = g.begin(self);
+            let pass = g.pass.map_or(0, |p| p.frames.into());
+            [start, g.stop(self), start + pass, g.root(self).1]
+        });
+        groups.collect()
+    }
+    /// Puts the same groups there, wherever the clip is by now.
+    pub(super) fn put_corners(&mut self, to: &[[i128; 4]]) -> Result<()> {
+        let mut groups = std::mem::take(&mut self.props.groups);
+        for (group, &[start, end, pass, root]) in groups.iter_mut().zip(to) {
+            group.place(self, start, end.max(start))?;
+            if let Some(own) = &mut group.pass {
+                own.frames = u64::try_from((pass - start).max(1))?;
+            }
+            if let Some(from) = group.cut_from {
+                group.set_root(self, (from.id, root))?;
+            }
+        }
+        self.props.groups = groups;
+        Ok(())
+    }
     /// Cut the groups around this clip down to a stretch of time.
     pub(super) fn crop_groups(&mut self, to: &Range<u64>) -> Result<()> {
         let mut groups = std::mem::take(&mut self.props.groups);
