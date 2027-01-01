@@ -2,7 +2,7 @@
 use super::{
     Result, Unit,
     clap::{Found, Told},
-    table::Table,
+    table::{Stamp, Table},
     units,
     wire::{Answer, Ask, GREETING, KNOBS, Long, Rides, Saved, VERSION, accepted},
 };
@@ -382,7 +382,7 @@ pub fn serve(
         long: VecDeque::with_capacity(64),
         blocks: 0,
         edit: 0,
-        driven: Driven::new(Arc::new(Table::new(unit.knobs(), 0))),
+        driven: Driven::new(Arc::new(Table::new(unit.knobs(), 0, Stamp::default()))),
         news: Vec::with_capacity(KNOBS),
     };
     let mut played = false;

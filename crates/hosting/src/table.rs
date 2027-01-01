@@ -13,24 +13,37 @@ use std::{
     },
 };
 
+/// When a table was made.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stamp {
+    /// Grows from one table of a plug-in to the next.
+    pub number: u64,
+    /// The last edit that the plug-in had by then. What came later is not in the table.
+    pub seen: u64,
+}
 #[derive(Debug)]
 pub struct Table {
+    pub stamp: Stamp,
     knobs: Vec<Knob>,
     /// Their places by their numbers.
     by: HashMap<u32, usize>,
     /// Where each stands by now.
     now: Box<[AtomicU64]>,
+    /// The edit that put it there.
+    edits: Box<[AtomicU64]>,
     /// How many make no sense.
     pub omitted: u32,
     /// What Bro Tools is told of them.
     pub(crate) body: Option<Arc<[u8]>>,
 }
 impl Table {
-    pub fn new(knobs: Vec<Knob>, omitted: u32) -> Self {
+    pub fn new(knobs: Vec<Knob>, omitted: u32, stamp: Stamp) -> Self {
         let now = knobs.iter().map(|k| AtomicU64::new(k.now.to_bits()));
         Self {
             by: knobs.iter().enumerate().map(|(n, k)| (k.id, n)).collect(),
             now: now.collect(),
+            edits: knobs.iter().map(|_| AtomicU64::new(0)).collect(),
+            stamp,
             body: listed(&knobs),
             knobs,
             omitted,
@@ -54,7 +67,9 @@ impl Table {
     pub fn now(&self, place: usize) -> f64 {
         f64::from_bits(self.now[place].load(Relaxed))
     }
-    pub fn stand(&self, place: usize, value: f64) {
+    /// It stands there from this edit on.
+    pub fn stand(&self, place: usize, value: f64, edit: u64) {
+        self.edits[place].store(edit, Relaxed);
         self.now[place].store(value.to_bits(), Relaxed);
     }
     /// The place of a control that a hand sets, and what it takes of that. See
@@ -75,8 +90,16 @@ impl Table {
             news.push(News::Knobs(self.clone()));
         }
         for (n, knob) in self.knobs.iter().enumerate() {
+            let Some(before) = old.place(knob.id) else {
+                continue;
+            };
+            let edit = old.edits[before].load(Relaxed);
+            if edit > self.stamp.seen {
+                self.stand(n, knob.fits(old.now(before)), edit);
+                continue;
+            }
             let now = self.now(n);
-            if old.place(knob.id).is_some_and(|o| old.now(o) != now) {
+            if old.now(before) != now {
                 news.push(News::Moved(knob.id, now));
             }
         }

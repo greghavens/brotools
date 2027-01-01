@@ -3,7 +3,7 @@
 use super::{
     Frame, Result,
     helper::News,
-    table::Table,
+    table::{Stamp, Table},
     wire::{BLOCK, Kind, Knob, Places, STATE, Saved},
 };
 use std::{
@@ -170,7 +170,7 @@ impl Unit for Test {
                     self.news = vec![
                         News::Moved(LEVEL, self.level),
                         News::Tail(self.tail),
-                        News::Knobs(Arc::new(Table::new(self.knobs(), 0))),
+                        News::Knobs(Arc::new(Table::new(self.knobs(), 0, Stamp::default()))),
                     ];
                 }
             }

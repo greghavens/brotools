@@ -20,6 +20,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering::Release},
         mpsc::{Receiver, Sender, TryRecvError, sync_channel},
     },
 };
@@ -237,6 +238,9 @@ struct Audio {
     table: Arc<Table>,
     /// Later ones, made by the main thread.
     tables: Consumer<Arc<Table>>,
+    /// The last edit of a control, and the last that the unit has.
+    edit: u64,
+    had: Arc<AtomicU64>,
     /// Controls that move later in the next block, by their numbers: where and to what.
     moves: Vec<(u32, usize, f64)>,
     fails: u32,
@@ -275,19 +279,21 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         Ok((Arc::new(core), channels, figures, knobs))
     })?;
     let (core, channels, [latency, tail], (knobs, omitted)) = made?;
-    let (mut maker, tables) = Maker::new();
-    let table = maker.keep(Table::new(knobs, omitted));
+    let had = Arc::<AtomicU64>::default();
+    let (mut maker, tables) = Maker::new(had.clone());
+    let stamp = maker.stamp();
+    let table = maker.keep(Table::new(knobs, omitted, stamp));
     let own = Arc::downgrade(&core);
     // Whenever its controls are others or stand elsewhere, the main thread reads them.
     let look = Box::new(move || {
         let Some(core) = own.upgrade() else {
             return false;
         };
-        let changed = core.unit.heard(CONTROLS) != 0;
+        let (changed, stamp) = (core.unit.heard(CONTROLS) != 0, maker.stamp());
         if changed
             && !maker.give(|| {
                 let (knobs, omitted) = core.knobs();
-                Table::new(knobs, omitted)
+                Table::new(knobs, omitted, stamp)
             })
         {
             core.unit.tell(CONTROLS);
@@ -304,6 +310,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         tail,
         table,
         tables,
+        edit: 0,
+        had,
         // Those that are set again come at the start of a block.
         moves: Vec::with_capacity(KNOBS + MOVES),
         fails: 0,
@@ -346,7 +354,10 @@ impl Unit for Audio {
     fn set(&mut self, id: u32, value: f64) {
         if let Some((place, value)) = self.table.accepts(id, value) {
             match self.core().unit.set(id, value as f32, 0) {
-                Ok(()) => self.table.stand(place, value),
+                Ok(()) => {
+                    self.edit += 1;
+                    self.table.stand(place, value, self.edit);
+                }
                 Err(e) => eprintln!("brotools-plugin-helper: {e}"),
             }
         }
@@ -378,7 +389,8 @@ impl Unit for Audio {
                 if let Some(place) = self.table.place(id) {
                     let at = (at - part.start) as u32;
                     if core.unit.set(id, value as f32, at).is_ok() {
-                        self.table.stand(place, value);
+                        self.edit += 1;
+                        self.table.stand(place, value, self.edit);
                     }
                 }
             }
@@ -389,6 +401,7 @@ impl Unit for Audio {
             done = done.and(core.unit.render(&mut audio[part], self.channels));
         }
         self.moves.clear();
+        self.had.store(self.edit, Release);
         if let Err(e) = done {
             self.fails += 1;
             if self.fails >= FAILS {

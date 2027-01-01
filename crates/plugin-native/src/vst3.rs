@@ -12,7 +12,7 @@ use brotools_hosting::{
     Frame, Result, Unit,
     clap::{Found, LONG, MOST, VST3, parts_of, program},
     helper::{News, Opening},
-    table::Table,
+    table::{Stamp, Table},
     wire::{BLOCK, KNOBS, Kind, Knob, LATEST, Places, STATE, Saved, Spot, accepted},
 };
 use rtrb::{Consumer, RingBuffer};
@@ -418,7 +418,7 @@ struct Kit {
     any: AtomicBool,
 }
 impl Kit {
-    fn new((knobs, omitted): (Vec<Knob>, u32)) -> Self {
+    fn new((knobs, omitted): (Vec<Knob>, u32), stamp: Stamp) -> Self {
         let changes = || Ours::new(Changes::new(knobs.iter().map(|k| k.id)));
         let [changes, part, said] = [(); 3].map(|()| changes());
         let rode = knobs
@@ -430,7 +430,7 @@ impl Kit {
             said,
             rode: rode.collect(),
             any: AtomicBool::new(false),
-            table: Arc::new(Table::new(knobs, omitted)),
+            table: Arc::new(Table::new(knobs, omitted, stamp)),
         }
     }
     fn note(&self, place: usize, value: f64) {
@@ -460,9 +460,11 @@ fn attend(
     core: &Arc<Core>,
     main: &Sender<Word>,
     knobs: (Vec<Knob>, u32),
+    had: Arc<AtomicU64>,
 ) -> Result<(Arc<Kit>, Consumer<Arc<Kit>>, Consumer<(u32, f64)>)> {
-    let (mut maker, kits) = Maker::new();
-    let first = maker.keep(Kit::new(knobs));
+    let (mut maker, kits) = Maker::new(had);
+    let stamp = maker.stamp();
+    let first = maker.keep(Kit::new(knobs, stamp));
     let (mut edit, edits) = RingBuffer::new(EDITS);
     let mut left = VecDeque::new();
     let core = Arc::downgrade(core);
@@ -470,6 +472,8 @@ fn attend(
         let Some(core) = core.upgrade() else {
             return false;
         };
+        // The controller has all edits up to this once it has heard of what moved.
+        let stamp = maker.stamp();
         for kit in &maker.kept {
             kit.pass(&core);
         }
@@ -480,7 +484,8 @@ fn attend(
             let _ = edit.push(one);
         }
         let again = &core.handler.again;
-        if again.fetch_and(!VALUES, Relaxed) & VALUES != 0 && !maker.give(|| Kit::new(core.knobs()))
+        if again.fetch_and(!VALUES, Relaxed) & VALUES != 0
+            && !maker.give(|| Kit::new(core.knobs(), stamp))
         {
             again.fetch_or(VALUES, Relaxed);
         }
@@ -504,6 +509,9 @@ struct Audio {
     kits: Consumer<Arc<Kit>>,
     /// Controls that the controller has moved.
     edits: Consumer<(u32, f64)>,
+    /// The last edit of a control, and the last that the plug-in has.
+    edit: u64,
+    had: Arc<AtomicU64>,
     context: Context,
     places: Places,
     fails: u32,
@@ -544,7 +552,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         Ok((Arc::new(core), shape, knobs, omitted, tail, values))
     })?;
     let (core, shape, knobs, omitted, tail, values) = made?;
-    let (kit, kits, edits) = attend(&core, &main, (knobs, omitted))?;
+    let had = Arc::<AtomicU64>::default();
+    let (kit, kits, edits) = attend(&core, &main, (knobs, omitted), had.clone())?;
     let mut own = Audio {
         core: Some(core),
         main,
@@ -555,6 +564,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         kit,
         kits,
         edits,
+        edit: 0,
+        had,
         context: Context {
             rate: rate.into(),
             ..Context::default()
@@ -643,7 +654,8 @@ impl Audio {
         let steps = if knob.kind.steps { knob.most as i32 } else { 0 };
         let now = shown(steps, value);
         if value.is_finite() && table.now(place) != now {
-            table.stand(place, now);
+            self.edit += 1;
+            table.stand(place, now, self.edit);
             self.news.push(News::Moved(id, now));
         }
     }
@@ -685,6 +697,7 @@ impl Audio {
             self.heard();
         }
         self.kit.changes.clear();
+        self.had.store(self.edit, Release);
         match &self.buses[1].all[self.sides[1].main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
             [left, right, ..] => {
@@ -715,7 +728,8 @@ impl Unit for Audio {
         if let Some((place, value)) = kit.table.accepts(id, value)
             && let Some(knob) = kit.table.get(place)
         {
-            kit.table.stand(place, value);
+            self.edit += 1;
+            kit.table.stand(place, value, self.edit);
             let value = normal(knob, value);
             kit.changes.set(id, value);
             // The controller hears of it a little later and on its own thread.
@@ -725,7 +739,8 @@ impl Unit for Audio {
     fn ride(&mut self, place: usize, at: usize, value: f64) {
         let kit = &self.kit;
         if let Some(knob) = kit.table.get(place) {
-            kit.table.stand(place, value);
+            self.edit += 1;
+            kit.table.stand(place, value, self.edit);
             let value = normal(knob, value);
             kit.changes.add(knob.id, at as i32, value);
             kit.note(place, value);
