@@ -138,6 +138,7 @@ struct Seen {
     bars: (u64, u64),
     song: Option<Arc<brotools_engine::Song>>,
     manual: Option<u32>,
+    links: Vec<[u64; 2]>,
     first: i64,
 }
 impl Seen {
@@ -147,6 +148,7 @@ impl Seen {
             range,
             song: doc.song.clone(),
             manual: doc.manual_tempo(),
+            links: doc.grouping.tempo_links.clone(),
             first: doc.first_bar(),
         }
     }
