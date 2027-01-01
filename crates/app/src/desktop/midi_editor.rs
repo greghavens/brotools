@@ -596,7 +596,8 @@ impl Studio {
             }
             return;
         }
-        let all = ctx.input(|i| i.modifiers.command && i.key_pressed(Key::A));
+        let all = ctx.input(|i| window::struck(i, Key::A));
+        let all = all.is_some_and(|m| m.command && !start::is_held(m));
         let any = !ed.hand.chosen.is_empty() || ed.hand.span.is_some();
         let act = ctx.input(|i| midi_edit::key_command(i, any));
         if let Some(act) = act.or(all.then_some(Do::All)) {
@@ -613,6 +614,15 @@ impl Studio {
         let struck = ctx.input(|i| window::struck(i, Key::Equals));
         if struck.is_some_and(|m| start::exact(m, closes)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        // Save As, as in the main window.
+        let saves = |e: &egui::Event| {
+            matches!(e, egui::Event::Key { key: Key::S, pressed: true, repeat: false, modifiers, .. }
+                if start::exact(*modifiers, egui::Modifiers::COMMAND | start::START))
+        };
+        if ctx.input(|i| i.events.iter().any(saves)) {
+            self.editors.pending = Some(Action::Save(true));
             return;
         }
         ctx.input_mut(start::drop_rest);
@@ -651,13 +661,13 @@ impl Studio {
         }
         let place = window::place_key(ctx);
         let action = ctx.input(|i| {
-            let (command, shift) = (i.modifiers.command, i.modifiers.shift);
+            let with = |key| window::struck(i, key).filter(|m| m.command);
             if i.key_pressed(Key::Space) {
                 Some(Action::Play)
-            } else if command && i.key_pressed(Key::Z) {
-                Some(Action::Undo(shift))
-            } else if command && i.key_pressed(Key::S) {
-                Some(Action::Save(shift))
+            } else if let Some(held) = with(Key::Z) {
+                Some(Action::Undo(held.shift))
+            } else if let Some(held) = with(Key::S) {
+                Some(Action::Save(held.shift))
             } else {
                 place
             }
@@ -668,11 +678,9 @@ impl Studio {
         }
         let smart = tools::smart(ctx);
         ctx.input(|i| {
-            if i.modifiers.command {
-                for (key, by) in [(Key::OpenBracket, 0.5), (Key::CloseBracket, 2.)] {
-                    if i.key_pressed(key) {
-                        ed.wide = (ed.wide * by).clamp(0.5, 20_000.);
-                    }
+            for (key, by) in [(Key::OpenBracket, 0.5), (Key::CloseBracket, 2.)] {
+                if window::struck(i, key).is_some_and(|m| m.command) {
+                    ed.wide = (ed.wide * by).clamp(0.5, 20_000.);
                 }
             }
             for (kit, key) in [
@@ -693,11 +701,8 @@ impl Studio {
             if smart {
                 ed.kit = Kit::Smart;
             }
-            if !i.modifiers.is_none() {
-                return;
-            }
             for (mode, .., key) in Mode::ALL {
-                if i.key_pressed(key) {
+                if window::struck(i, key).is_some_and(|m| m.is_none()) {
                     ed.mode = mode;
                 }
             }
