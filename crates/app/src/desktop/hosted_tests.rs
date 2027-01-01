@@ -65,6 +65,8 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         desk.record()?;
         let since = Instant::now();
         let mut heard = 0;
+        // What became of the one that plays, without repetitions.
+        let mut states = vec![];
         // How much a turn takes depends on the computer, so each case waits for
         // what it needs. A crash is only seen once the system has let go of the
         // process, which can write a dump of it first.
@@ -90,6 +92,8 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
             // cannot come in time on a slow computer either.
             let all = all[0].statuses();
             let none = all.last().is_none_or(|p| p.missed() == 0);
+            states.extend(all.last().map(|p| p.state()));
+            states.dedup();
             let live = desk.studio.tape.live.as_ref();
             if !(slow && none) {
                 thread::sleep(Duration::from_millis(4));
@@ -107,16 +111,25 @@ fn a_take_goes_on_whatever_a_plug_in_does() -> Result<()> {
         let playing = all[0].statuses();
         let playing = playing.last().ok_or("nobody plays it")?;
         // The computer can stand still until the answer is there after all, or for so
-        // long that it counts as a hang. Such a take says nothing, and another is made.
-        if slow && spoilt < 10 && (playing.missed() == 0 || playing.restarts() > 0) {
+        // long that it counts as a hang. Then another take is made behind this one.
+        let hung = states.iter().filter(|s| **s == State::Hung).count();
+        let known = states
+            .iter()
+            .all(|s| [State::Running, State::Hung].contains(s));
+        let spoils = slow
+            && spoilt < 10
+            && known
+            && playing.restarts() as usize == hung
+            && (hung > 0 || playing.missed() == 0);
+        if spoils {
             spoilt += 1;
             cases.push((id, time, again));
-            continue;
+        } else {
+            if id != "test/half" {
+                assert!(playing.missed() > 0 && playing.told().is_some(), "{id}");
+            }
+            assert_eq!(playing.restarts() > 0, again, "{id} {playing:?}");
         }
-        if id != "test/half" {
-            assert!(playing.missed() > 0 && playing.told().is_some(), "{id}");
-        }
-        assert_eq!(playing.restarts() > 0, again, "{id} {playing:?}");
         let given = desk.rig.now as u64;
         desk.studio.run(Action::Stop)?;
         desk.land();
