@@ -573,6 +573,7 @@ impl Studio {
                 Command::Heal | Command::Consolidate | Command::Trim(_) => true,
                 Command::Fade(_) | Command::Crossfade | Command::Snap(_) => true,
                 Command::Shift(_) | Command::Nudge(..) | Command::NudgeEnd(..) => true,
+                Command::Slip(..) => true,
                 Command::Repeat(_) | Command::Silence | Command::Strip(..) => true,
                 Command::Group | Command::Ungroup { .. } | Command::Regroup => true,
                 Command::Loop(..) | Command::Unloop(_) | Command::Rename(_) => true,

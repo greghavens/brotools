@@ -5,7 +5,7 @@ impl Studio {
         let io = &mut self.io;
         egui::Modal::new("audio-setup".into()).show(ctx, |ui| {
             ui.set_width(480.);
-            ui.heading("Audio I/O");
+            ui.heading("Playback Engine");
             io.poll();
             if io.pending.is_some() {
                 ui.ctx().request_repaint_after(Duration::from_millis(60));

@@ -36,6 +36,8 @@ pub struct Frame {
     atoms: Atoms,
     size: Size,
     resizes: bool,
+    /// It was told where it is to be.
+    placed: bool,
 }
 impl Frame {
     pub fn open(show: &Show, size: Size, resizes: bool) -> Result<Self> {
@@ -49,12 +51,14 @@ impl Frame {
             .background_pixel(black)
             .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_NOTIFY);
         let long = |n: u32| n.min(u16::MAX.into()) as u16;
+        let at = show.at.unwrap_or_default();
+        let [x, y] = at.map(|n| n.clamp(i16::MIN.into(), i16::MAX.into()) as i16);
         display.create_window(
             x11rb::COPY_DEPTH_FROM_PARENT,
             own,
             root,
-            0,
-            0,
+            x,
+            y,
             long(size.0),
             long(size.1),
             0,
@@ -92,6 +96,7 @@ impl Frame {
             atoms,
             size,
             resizes,
+            placed: show.at.is_some(),
             display,
         };
         made.hint()?;
@@ -107,6 +112,11 @@ impl Frame {
         if !self.resizes {
             hints[0] = 1 << 4 | 1 << 5;
             (hints[5], hints[6], hints[7], hints[8]) = (wide, high, wide, high);
+        }
+        if self.placed {
+            // As the user wants it, and counted without what the desktop puts around it.
+            hints[0] |= 1 | 1 << 9;
+            hints[17] = 10;
         }
         let (of, kind) = (AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS);
         let replace = PropMode::REPLACE;
@@ -136,6 +146,14 @@ impl Frame {
         let first = self.display.get_geometry(*all.children.first()?).ok()?;
         let first = first.reply().ok()?;
         Some((first.width.into(), first.height.into()))
+    }
+    /// Where it is on the screen.
+    pub fn stands(&self) -> Option<[i32; 2]> {
+        let at = self
+            .display
+            .translate_coordinates(self.own, self.root, 0, 0);
+        let at = at.ok()?.reply().ok()?;
+        Some([at.dst_x.into(), at.dst_y.into()])
     }
     pub fn set_size(&mut self, size: Size) {
         self.size = size;

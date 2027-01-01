@@ -13,7 +13,7 @@ impl Studio {
         let open = self.doc.is_some();
         let mut act = None;
         let mut item = |ui: &mut egui::Ui, on: bool, name: &str, keys: &str, action: Action| {
-            let button = egui::Button::new(name).shortcut_text(keys);
+            let button = key_table::button(ui, name, keys);
             if ui.add_enabled(on, button).clicked() {
                 act = Some(action);
                 ui.close();
@@ -22,14 +22,14 @@ impl Studio {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui
-                    .add_enabled(true, egui::Button::new("New…").shortcut_text("Ctrl+N"))
+                    .add_enabled(true, key_table::button(ui, "New…", "Ctrl+N"))
                     .clicked()
                 {
                     ui.close();
                     self.new_session();
                 }
                 if ui
-                    .add(egui::Button::new("Open Session…").shortcut_text("Ctrl+O"))
+                    .add(key_table::button(ui, "Open Session…", "Ctrl+O"))
                     .clicked()
                 {
                     ui.close();
@@ -58,7 +58,7 @@ impl Studio {
                 item(ui, open, "Bounce Mix…", "Ctrl+Alt+B", Action::Bounce);
                 ui.menu_button("Import", |ui| {
                     if ui
-                        .add(egui::Button::new("Audio…").shortcut_text("Ctrl+Shift+I"))
+                        .add(key_table::button(ui, "Audio…", "Ctrl+Shift+I"))
                         .clicked()
                     {
                         ui.close();
@@ -68,12 +68,12 @@ impl Studio {
                         ui.close();
                         self.import(true);
                     }
-                    let data = egui::Button::new("Session Data…").shortcut_text("Shift+Alt+I");
+                    let data = key_table::button(ui, "Session Data…", "Shift+Alt+I");
                     if ui.add_enabled(open, data).clicked() {
                         ui.close();
                         self.ask_session_data();
                     }
-                    let video = egui::Button::new("Video…").shortcut_text("Ctrl+Alt+Shift+I");
+                    let video = key_table::button(ui, "Video…", "Ctrl+Alt+Shift+I");
                     if ui.add_enabled(open, video).clicked() {
                         ui.close();
                         self.ask_video();
@@ -87,7 +87,7 @@ impl Studio {
                     }
                 });
                 let score = self.editors.open.iter().any(|e| e.score);
-                let print = egui::Button::new("Print Score…").shortcut_text("Ctrl+P");
+                let print = key_table::button(ui, "Print Score…", "Ctrl+P");
                 if ui.add_enabled(score, print).clicked() {
                     ui.close();
                     self.ask_for_print();
@@ -102,10 +102,7 @@ impl Studio {
                 self.midi_menu(ui);
                 self.media_menu(ui);
                 ui.separator();
-                if ui
-                    .add(egui::Button::new("Exit").shortcut_text("Ctrl+Q"))
-                    .clicked()
-                {
+                if ui.add(key_table::button(ui, "Exit", "Ctrl+Q")).clicked() {
                     self.give_up_wait();
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -132,7 +129,10 @@ impl Studio {
                 });
                 ui.menu_button("Expanded Sends", |ui| self.expanded_menu(ui));
                 let narrow = egui::Button::new("Narrow Mix").selected(self.mixer_show.narrow);
-                if ui.add(narrow.shortcut_text("Ctrl+Alt+M")).clicked() {
+                if ui
+                    .add(narrow.shortcut_text(key_table::shown(ui.ctx(), "", "Ctrl+Alt+M")))
+                    .clicked()
+                {
                     ui.close();
                     self.mixer_show.narrow ^= true;
                 }
@@ -149,7 +149,10 @@ impl Studio {
                     ui.checkbox(&mut self.show.tracks, "Track List");
                     ui.checkbox(&mut self.show.clips, "Clip List");
                     let universe = egui::Button::new("Universe").selected(self.universe.open);
-                    if ui.add(universe.shortcut_text("Alt+7")).clicked() {
+                    if ui
+                        .add(universe.shortcut_text(key_table::shown(ui.ctx(), "", "Alt+7")))
+                        .clicked()
+                    {
                         ui.close();
                         self.universe.open ^= true;
                     }
@@ -185,7 +188,7 @@ impl Studio {
                 });
                 ui.menu_button("MIDI Operations", |ui| {
                     let mut item = |ui: &mut egui::Ui, name, keys, page| {
-                        let button = egui::Button::new(name).shortcut_text(keys);
+                        let button = key_table::button(ui, name, keys);
                         if ui.add_enabled(open, button).clicked() {
                             ui.close();
                             self.open_midi_ops(page);
@@ -212,12 +215,12 @@ impl Studio {
                     item(ui, "Input Quantize…", "", Some(midi_ops::Page::Input));
                     item(ui, "Step Input…", "", Some(midi_ops::Page::Step));
                 });
-                let beats = egui::Button::new("Beat Detective").shortcut_text("Ctrl+8");
+                let beats = key_table::button(ui, "Beat Detective", "Ctrl+8");
                 if ui.add_enabled(open, beats).clicked() {
                     ui.close();
                     self.open_detective();
                 }
-                let identify = egui::Button::new("Identify Beat…").shortcut_text("Ctrl+I");
+                let identify = key_table::button(ui, "Identify Beat…", "Ctrl+I");
                 if ui.add_enabled(open, identify).clicked() {
                     ui.close();
                     self.ask_beat();
@@ -265,7 +268,10 @@ impl Studio {
                 }
                 let on = self.rolls.on == [true; 2];
                 let both = egui::Button::new("Pre/Post-Roll").selected(on);
-                if ui.add(both.shortcut_text("Ctrl+K")).clicked() {
+                if ui
+                    .add(both.shortcut_text(key_table::shown(ui.ctx(), "", "Ctrl+K")))
+                    .clicked()
+                {
                     self.rolls.switch();
                 }
                 let mut on = self.dynamic.on;
@@ -316,7 +322,10 @@ impl Studio {
                 }
                 let setup = egui::Button::new("Session").selected(self.setup.open);
                 if ui
-                    .add_enabled(open, setup.shortcut_text("Ctrl+2"))
+                    .add_enabled(
+                        open,
+                        setup.shortcut_text(key_table::shown(ui.ctx(), "", "Ctrl+2")),
+                    )
                     .clicked()
                 {
                     ui.close();
@@ -337,7 +346,16 @@ impl Studio {
                     ui.close();
                     self.surfaces.open(ui.ctx());
                 }
-                if ui.button("Preferences…").clicked() {
+                let keys = format!("{}+Shift+K", key_table::start_name());
+                let keys = key_table::shown_as(ui.ctx(), "Win+Shift+K", keys);
+                let button = egui::Button::new("Keyboard Shortcuts…").shortcut_text(keys);
+                if ui.add(button).clicked() {
+                    ui.close();
+                    self.open_keys();
+                }
+                let keys = key_table::shown(ui.ctx(), "Preferences", "");
+                let button = egui::Button::new("Preferences…").shortcut_text(keys);
+                if ui.add(button).clicked() {
                     ui.close();
                     self.open_preferences();
                 }
@@ -352,7 +370,11 @@ impl Studio {
                 } else {
                     "Win"
                 };
-                let hide = hide.shortcut_text(format!("{held}+{start}+W"));
+                let hide = hide.shortcut_text(key_table::shown_as(
+                    ui.ctx(),
+                    "Ctrl+Alt+Win+W",
+                    format!("{held}+{start}+W"),
+                ));
                 let some = hidden || window::any_floats(ui.ctx());
                 if ui.add_enabled(some, hide).clicked() {
                     ui.close();
@@ -362,14 +384,23 @@ impl Studio {
                 for (view, name) in [(mix::View::Mix, "Mix"), (mix::View::Edit, "Edit")] {
                     let shown = self.view == view;
                     let button = egui::Button::new(name).selected(shown);
-                    if ui.add(button.shortcut_text("Ctrl+=")).clicked() {
+                    if ui
+                        .add(button.shortcut_text(key_table::shown(ui.ctx(), "", "Ctrl+=")))
+                        .clicked()
+                    {
                         ui.close();
                         self.view = view;
                     }
                 }
                 let shown = !self.editors.open.is_empty();
                 let midi = self.midi_track();
-                let button = egui::Button::new("MIDI Editor").selected(shown);
+                let button = egui::Button::new("MIDI Editor")
+                    .shortcut_text(key_table::shown_as(
+                        ui.ctx(),
+                        "Win+=",
+                        format!("{}+=", key_table::start_name()),
+                    ))
+                    .selected(shown);
                 if ui.add_enabled(midi.is_some(), button).clicked() {
                     ui.close();
                     if let Some(track) = midi {
@@ -377,13 +408,19 @@ impl Studio {
                     }
                 }
                 let list = egui::Button::new("MIDI Event List").selected(self.event_list.open);
-                let list = list.shortcut_text("Alt+=");
+                let list = list.shortcut_text(key_table::shown(ui.ctx(), "", "Alt+="));
                 if ui.add_enabled(midi.is_some(), list).clicked() {
                     ui.close();
                     self.turn_event_list();
                 }
                 let shown = self.editors.open.iter().any(|e| e.score);
-                let score = egui::Button::new("Score Editor").selected(shown);
+                let score = egui::Button::new("Score Editor")
+                    .shortcut_text(key_table::shown_as(
+                        ui.ctx(),
+                        "Alt+Win+=",
+                        format!("Alt+{}+=", key_table::start_name()),
+                    ))
+                    .selected(shown);
                 if ui.add_enabled(midi.is_some(), score).clicked() {
                     ui.close();
                     midi.into_iter().for_each(|t| self.open_score_editor(t));
@@ -396,24 +433,27 @@ impl Studio {
                         false => self.open_surround(),
                     }
                 }
-                let transport = egui::Button::new("Transport");
+                let transport = key_table::button(ui, "Transport", "");
                 if ui.add(transport.selected(self.floats.transport)).clicked() {
                     ui.close();
                     self.floats.transport = self.turned(self.floats.transport);
                 }
                 if ui
-                    .add_enabled(open, egui::Button::new("Memory Locations"))
+                    .add_enabled(open, key_table::button(ui, "Memory Locations", ""))
                     .clicked()
                 {
                     ui.close();
                     self.open_locations();
                 }
                 let files = egui::Button::new("Workspace").selected(self.workspace.open);
-                if ui.add(files.shortcut_text("Alt+;")).clicked() {
+                if ui
+                    .add(files.shortcut_text(key_table::shown(ui.ctx(), "", "Alt+;")))
+                    .clicked()
+                {
                     ui.close();
                     self.turn_workspace();
                 }
-                let counter = egui::Button::new("Big Counter");
+                let counter = key_table::button(ui, "Big Counter", "");
                 if ui.add(counter.selected(self.floats.counter)).clicked() {
                     ui.close();
                     self.floats.counter = self.turned(self.floats.counter);
@@ -423,11 +463,14 @@ impl Studio {
                     "{}+Num 4",
                     ui.ctx().format_modifiers(egui::Modifiers::COMMAND)
                 );
-                if ui.add(automation.shortcut_text(keys)).clicked() {
+                if ui
+                    .add(automation.shortcut_text(key_table::shown(ui.ctx(), "Automation", &keys)))
+                    .clicked()
+                {
                     ui.close();
                     self.floats.automation = self.turned(self.floats.automation);
                 }
-                let undo = egui::Button::new("Undo History").selected(self.floats.undo);
+                let undo = key_table::button(ui, "Undo History", "").selected(self.floats.undo);
                 if ui.add(undo).clicked() {
                     ui.close();
                     self.floats.undo = self.turned(self.floats.undo);
@@ -435,18 +478,21 @@ impl Studio {
                 let video = egui::Button::new("Video").selected(self.videos.open);
                 let there = self.has_video();
                 if ui
-                    .add_enabled(there, video.shortcut_text("Ctrl+9"))
+                    .add_enabled(
+                        there,
+                        video.shortcut_text(key_table::shown(ui.ctx(), "", "Ctrl+9")),
+                    )
                     .clicked()
                 {
                     ui.close();
                     self.videos.open = self.turned(self.videos.open);
                 }
-                let usage = egui::Button::new("System Usage").selected(self.usage.open);
+                let usage = key_table::button(ui, "System Usage", "").selected(self.usage.open);
                 if ui.add(usage).clicked() {
                     ui.close();
                     self.usage.open = self.turned(self.usage.open);
                 }
-                let colors = egui::Button::new("Color Palette").selected(self.palette.open);
+                let colors = key_table::button(ui, "Color Palette", "").selected(self.palette.open);
                 if ui.add(colors).clicked() {
                     ui.close();
                     self.palette.open = self.turned(self.palette.open);

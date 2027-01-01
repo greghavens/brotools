@@ -65,6 +65,8 @@ pub(super) enum Command {
     Shift(i64),
     /// Move the clips that are wholly selected by this value, later or not.
     Nudge(nudge::Value, bool),
+    /// Play what the clips have that much later in their recordings, or earlier.
+    Slip(nudge::Value, bool),
     /// Trim their starts by it, or else their ends, or do so with these.
     NudgeEnd(Option<Clips>, bool, nudge::Value, bool),
     Repeat(u32),
@@ -157,6 +159,7 @@ impl Command {
             Self::Gain(_) | Self::GainOf(..) => true,
             // It can only remove clips.
             Self::NudgeEnd(..) => true,
+            Self::Slip(..) => true,
             Self::Trim(_) | Self::Nudge(..) => {
                 let count = |d: &Session| d.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
                 count(old) == count(new)
@@ -837,7 +840,10 @@ impl Studio {
         let (target, chosen) = (self.paste_target, self.chosen());
         let steady = command.steady(&before, &next);
         self.editing.steady = steady;
-        self.editing.carry = matches!(command, Command::Nudge(..) | Command::NudgeEnd(..));
+        self.editing.carry = matches!(
+            command,
+            Command::Nudge(..) | Command::NudgeEnd(..) | Command::Slip(..)
+        );
         // The clips of the first of several trims stay the ones to trim.
         let trimmed = match &command {
             Command::NudgeEnd(clips, ..) => {
@@ -1378,6 +1384,27 @@ impl Studio {
                 if self.ranged() {
                     let to = |at: u64| at.checked_add_signed(by).ok_or("the nudge is too long");
                     done.range = Some(to(area.range.start)?..to(area.range.end)?);
+                }
+                done
+            }
+            &Command::Slip(by, later) => {
+                let area = self.work()?;
+                let clips = area.whole()?;
+                // One step for all of them, from where the first one begins.
+                let starts = clips.iter().map(|&(t, c)| doc.tracks[t].clips[c].start);
+                let at = starts.min().unwrap_or(area.range.start);
+                let to = by.reach(at, later, &rulers::Bars::new(doc, &self.score));
+                let to = to.ok_or("the nudge is too long")?;
+                let by = i64::try_from(to - i128::from(at))?;
+                let (rate, path) = (doc.sample_rate, &self.path);
+                let most = |c: &Clip| {
+                    let known = pool.length(path, rate, c);
+                    known.unwrap_or(c.offset + c.frames)
+                };
+                permit(self.allowed(), doc, |doc| doc.slip_clips(clips, by, most))?;
+                let mut done = Done::from("Nudged what is in the clips");
+                if self.ranged() {
+                    done.range = Some(area.range.clone());
                 }
                 done
             }

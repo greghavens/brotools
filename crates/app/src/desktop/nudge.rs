@@ -52,9 +52,14 @@ impl Value {
     /// Where a place goes, or nothing ahead of the session. What it is off a
     /// line of the scale it stays off.
     pub fn from(self, at: u64, later: bool, bars: &Bars) -> Option<u64> {
-        let move_by = |by: u64| match later {
-            true => at.checked_add(by),
-            false => at.checked_sub(by),
+        u64::try_from(self.reach(at, later, bars)?).ok()
+    }
+    /// The same, and ahead of the session it goes on as its first bar is.
+    pub fn reach(self, at: u64, later: bool, bars: &Bars) -> Option<i128> {
+        let now = i128::from(at);
+        let move_by = |by: u64| {
+            let by = i128::from(by);
+            Some(if later { now + by } else { now - by })
         };
         let rate = u64::from(bars.rate().max(1));
         match self {
@@ -64,7 +69,9 @@ impl Value {
                 let (code, hz) = (bars.code, bars.rate().max(1));
                 if n % 100 == 0 {
                     let by = i64::from(n / 100);
-                    return code.step(at, if later { by } else { -by }, hz);
+                    let to = code.reach(at, if later { by } else { -by }, hz);
+                    // No frame is ahead of midnight, but their length is known.
+                    return to.or_else(|| move_by(code.rate.sample_of(u64::from(n / 100), hz)));
                 }
                 // The length of a second of frames is exact enough for parts.
                 let many = u64::from(code.rate.count());
@@ -73,7 +80,7 @@ impl Value {
             }
             Self::Bars(n) => {
                 let away = bars.bars_away(at, n, later);
-                bars.along(at, away, later)
+                bars.reach(at, away, later)
             }
             Self::Note(part, feel) => {
                 let (times, parts) = match feel {
@@ -82,7 +89,7 @@ impl Value {
                     Feel::Triplet => (2, 3),
                 };
                 let ticks = 4 * bars.ppq() * times;
-                bars.along(at, (ticks, part * parts), later)
+                bars.reach(at, (ticks, part * parts), later)
             }
         }
     }
@@ -186,6 +193,8 @@ pub(super) enum What {
     /// One end of the selection.
     Start,
     End,
+    /// What the clips play. They stay where they are.
+    Inside,
     /// One end of the clips.
     TrimStart,
     TrimEnd,
@@ -205,6 +214,7 @@ impl Studio {
             (all | shift, Some(What::End)),
             (alt, Some(What::TrimStart)),
             (all, Some(What::TrimEnd)),
+            (start::START, Some(What::Inside)),
             // The value itself.
             (all | alt, None),
         ];
@@ -223,7 +233,10 @@ impl Studio {
             // Only the keypad has a Plus of its own.
             let typed = *key == Key::Plus && physical_key.is_some_and(|k| k != Key::Plus);
             let hit = keys.iter().find(|k| start::exact(*modifiers, k.0));
-            hit.filter(|_| !typed).map(|k| (k.1, *key == Key::Plus))
+            // With Start those beside the letters do something else.
+            let other = start::is_held(*modifiers) && *physical_key == Some(Key::Minus);
+            hit.filter(|_| !typed && !other)
+                .map(|k| (k.1, *key == Key::Plus))
         };
         let of_grid = |e: &egui::Event| match e {
             egui::Event::Key {
@@ -283,6 +296,7 @@ impl Studio {
                 let clips = self.area().is_ok_and(|a| !a.clips.is_empty());
                 clips.then_some(Command::Nudge(by, later))
             }
+            What::Inside => Some(Command::Slip(by, later)),
             What::TrimStart | What::TrimEnd => {
                 let start = what == What::TrimStart;
                 Some(Command::NudgeEnd(self.trimmed(), start, by, later))

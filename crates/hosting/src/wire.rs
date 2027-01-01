@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 13;
+pub const VERSION: u16 = 14;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -226,6 +226,9 @@ pub struct Block {
     pub key: Option<[Frame; BLOCK]>,
     pub places: Places,
     pub rides: Rides,
+    /// All places of automated controls have come by this block that were asked for with this
+    /// number. Stays on this side.
+    pub told: u64,
 }
 /// Controls that move within a block, in the order of their samples. Each goes to a place
 /// between the least and the most that it has in the plug-in by then.
@@ -251,6 +254,14 @@ impl Rides {
     }
     pub fn clear(&mut self) {
         self.count = 0;
+    }
+    /// The others, for one that is not to hear of these.
+    pub fn without(&self, ids: &[u32]) -> Self {
+        let mut own = Self::default();
+        for &(id, at, spot) in self.all().iter().filter(|m| !ids.contains(&m.0)) {
+            own.add(id, at.into(), spot);
+        }
+        own
     }
 }
 /// Where the samples of a block lie in the session. Each place counts from its sample up
@@ -302,6 +313,7 @@ impl Default for Block {
             key: None,
             places: Places::default(),
             rides: Rides::default(),
+            told: 0,
         }
     }
 }
@@ -316,6 +328,8 @@ pub struct Show {
     pub above: u64,
     /// How much larger than usual everything is on this screen.
     pub scale: f32,
+    /// Where it is to be, as `Answer::Stands` has told of another one.
+    pub at: Option<[i32; 2]>,
 }
 /// How it stands with that window.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -414,6 +428,8 @@ pub enum Answer {
     Hand(HandMove),
     /// What a file has, see `clap::Told`.
     Told(Arc<[u8]>),
+    /// Its window is there, by the count of the system.
+    Stands([i32; 2]),
     /// The state is said, and the helper ends.
     Done,
 }
@@ -670,6 +686,10 @@ impl Body {
             false => Err("a control has numbers that make no sense".into()),
         }
     }
+    fn place(&self, at: usize) -> Result<[i32; 2]> {
+        let [x, y] = [at, at + 4].map(|n| self.part(n).map(i32::from_le_bytes));
+        Ok([x?, y?])
+    }
     fn latency(&self, at: usize) -> Result<u32> {
         let late = u32::from_le_bytes(self.part(at)?);
         match late <= LATEST {
@@ -754,6 +774,9 @@ impl Ask {
                 all.extend(show.number.to_le_bytes());
                 all.extend(show.above.to_le_bytes());
                 all.extend(show.scale.to_le_bytes());
+                all.push(show.at.is_some().into());
+                let at = show.at.unwrap_or_default();
+                all.extend(at.iter().flat_map(|n| n.to_le_bytes()));
                 all.extend(short(&show.title));
             }),
             Self::Hide(number) => send(to, 7, |all| all.extend(number.to_le_bytes())),
@@ -768,7 +791,7 @@ impl Ask {
             3 => length == EDIT,
             4 => length == 8,
             5 | 8 => length == 0,
-            6 => (20..=20 + TEXT).contains(&length),
+            6 => (29..=29 + TEXT).contains(&length),
             7 => length == 8,
             9 => length == 4,
             _ => false,
@@ -811,7 +834,10 @@ impl Ask {
                     } else {
                         1.
                     },
-                    title: body.text(20)?,
+                    at: (body.part::<1>(20)? != [0])
+                        .then(|| body.place(21))
+                        .transpose()?,
+                    title: body.text(29)?,
                 })
             }
             7 => Self::Hide(u64::from_le_bytes(body.part(0)?)),
@@ -948,6 +974,9 @@ impl Answer {
                 all.push(kind);
                 put_value(all, (id, value));
             }),
+            Self::Stands(at) => send(to, 11, |all| {
+                all.extend(at.iter().flat_map(|n| n.to_le_bytes()));
+            }),
             _ => send(to, 8, |_| {}),
         }
     }
@@ -968,6 +997,7 @@ impl Inbox {
                 8 => length == 0,
                 9 => (9..=9 + TEXT).contains(&length),
                 10 => length == 1 + SET,
+                11 => length == 8,
                 _ => false,
             };
             let (kind, body) = Body::read(from, fits)?;
@@ -992,6 +1022,7 @@ impl Inbox {
                     Answer::Moved(id, value, u64::from_le_bytes(body.part(SET)?))
                 }
                 8 => Answer::Done,
+                11 => Answer::Stands(body.place(0)?),
                 9 => {
                     let pane = match body.part(8)? {
                         [0] => Pane::Closed,
