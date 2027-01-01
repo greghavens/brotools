@@ -73,12 +73,6 @@ pub trait Unit: Send {
     fn saved(&mut self) -> Option<Saved> {
         Some(Saved::Nothing)
     }
-    /// Begins to take back this state while it plays. `laid` tells once it has, and `news` has
-    /// its controls then. What was set ahead of that does not count any more.
-    fn lay(&mut self, _state: Arc<[u8]>) {}
-    fn laid(&mut self) -> Option<Result<()>> {
-        Some(Err("it takes back no state while it plays".into()))
-    }
     /// Adds what it has done by itself since this was asked last.
     fn news(&mut self, _to: &mut Vec<News>) {}
 }
@@ -127,8 +121,6 @@ pub(crate) struct Test {
     since: Option<Instant>,
     /// The block at which a hand came into its window.
     hand: Option<u64>,
-    /// What came of the last state that it was given.
-    laid: Option<Result<()>>,
 }
 /// The only control of a plug-in for tests.
 pub const LEVEL: u32 = 5;
@@ -267,14 +259,6 @@ impl Unit for Test {
         all[..8].copy_from_slice(&self.level.to_le_bytes());
         Some(Saved::State(all.into()))
     }
-    fn lay(&mut self, state: Arc<[u8]>) {
-        self.laid = Some(self.load(&state));
-        let table = Table::new(self.knobs(), 0, Stamp::default());
-        self.news.push(News::Knobs(Arc::new(table)));
-    }
-    fn laid(&mut self) -> Option<Result<()>> {
-        self.laid.take()
-    }
     fn news(&mut self, to: &mut Vec<News>) {
         to.append(&mut self.news);
     }
@@ -359,6 +343,5 @@ pub(crate) fn open(id: &str) -> Result<Box<Test>> {
         }),
         since: None,
         hand: None,
-        laid: None,
     }))
 }
