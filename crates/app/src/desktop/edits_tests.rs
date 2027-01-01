@@ -491,6 +491,31 @@ fn selections_change_size_and_place_and_come_back() -> Result<()> {
     assert_eq!(window.range(), first);
     // None of it is an edit.
     assert_eq!(window.steps(), 0);
+    let doc = window.studio.doc.as_mut().unwrap();
+    let mut hidden = doc.tracks[0].clone();
+    hidden.props.hidden = true;
+    doc.tracks.insert(1, hidden);
+    doc.tracks
+        .insert(1, brotools_engine::Track::auxiliary("Aux".into()));
+    window.studio.mark(tools::Span::over(0..=0, &first))?;
+    let keys = Modifiers {
+        mac_cmd: true,
+        ..Modifiers::COMMAND | Modifiers::ALT | start::START
+    };
+    window.press(keys, Key::Semicolon);
+    assert_eq!(window.studio.span.as_ref().unwrap().tracks(), 3..=3);
+    window.press(keys | Modifiers::SHIFT, Key::P);
+    assert_eq!(window.studio.span.as_ref().unwrap().tracks(), 0..=3);
+    assert_eq!(window.range(), first);
+    assert!(
+        window
+            .studio
+            .reselect(Select::SameKind {
+                down: true,
+                extend: false
+            })
+            .is_err()
+    );
     Ok(())
 }
 #[test]
