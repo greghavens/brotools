@@ -3382,14 +3382,21 @@ impl Studio {
                 );
                 if response.clicked() && pointer_at.is_some_and(|at| mark.contains(at)) {
                     let held = window::click_keys(&response);
-                    let edits = response.double_clicked() || held.command;
-                    let press = match held.alt {
-                        true => memory::Press::Delete,
-                        false if edits => memory::Press::Edit,
-                        false => memory::Press::Recall,
+                    let location = doc.locations.iter().find(|l| Some(l.number) == number);
+                    let plain = location.is_none_or(|l| l.general.is_plain());
+                    let press = if held.alt {
+                        memory::Press::Delete
+                    } else if start::is_held(held)
+                        && !held.shift
+                        && let Some(range) = goal.as_ref().filter(|r| r.contains(&at))
+                        && location.is_some_and(|l| l.end.is_none())
+                    {
+                        memory::Press::Snap(if held.command { range.end } else { range.start })
+                    } else if response.double_clicked() || held.command || start::is_held(held) {
+                        memory::Press::Edit
+                    } else {
+                        memory::Press::Recall
                     };
-                    let plain = doc.locations.iter().find(|l| Some(l.number) == number);
-                    let plain = plain.is_none_or(|l| l.general.is_plain());
                     if let Some(number) = number
                         && !(plain && matches!(press, memory::Press::Recall))
                     {
