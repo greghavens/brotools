@@ -96,7 +96,74 @@ pub(super) fn duration(ui: &mut egui::Ui, p: &mut MidiProperties) {
         );
     });
 }
+pub(super) enum Batch {
+    Apply(MidiProperties),
+    Clear,
+    Write,
+}
+
 impl Studio {
+    fn property_targets(&self, clips: bool) -> Vec<(usize, Option<usize>)> {
+        let Some(doc) = &self.doc else { return vec![] };
+        if clips {
+            let Ok(area) = self.work() else { return vec![] };
+            let Ok(whole) = area.whole() else {
+                return vec![];
+            };
+            whole
+                .iter()
+                .filter(|&&(t, c)| doc.tracks[t].clips[c].holds_notes())
+                .map(|&(t, c)| (t, Some(c)))
+                .collect()
+        } else {
+            self.painted_tracks()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|&t| doc.tracks[t].midi.is_some() && doc.is_shown(t))
+                .map(|t| (t, None))
+                .collect()
+        }
+    }
+
+    pub(super) fn batch_properties(
+        &mut self,
+        clips: bool,
+        action: Batch,
+    ) -> brotools_engine::Result<()> {
+        if self.takes() || self.waiting() {
+            return Err(live::BUSY.into());
+        }
+        let targets = self.property_targets(clips);
+        if targets.is_empty() {
+            return Err("select MIDI tracks or whole note clips".into());
+        }
+        self.editing.carry = true;
+        let result = self.edit_midi(|doc| {
+            let mut written = std::collections::BTreeSet::new();
+            for (t, c) in targets {
+                let track = &mut doc.tracks[t];
+                if track.frozen.is_some() {
+                    return Err("unfreeze the selected MIDI tracks first".into());
+                }
+                match (&action, c) {
+                    (Batch::Write, Some(c)) => {
+                        written.extend(doc.write_midi_clip_properties(t, c)?)
+                    }
+                    (Batch::Write, None) => written.extend(doc.write_midi_properties(t)?),
+                    (Batch::Apply(p), Some(c)) => {
+                        track.clips[c].set_midi_override(Some(p.clone()))?
+                    }
+                    (Batch::Clear, Some(c)) => track.clips[c].set_midi_override(None)?,
+                    (Batch::Apply(p), None) => track.props.midi_properties = p.clone(),
+                    (Batch::Clear, None) => track.props.midi_properties = Default::default(),
+                }
+            }
+            Ok(written)
+        });
+        self.editing.carry = false;
+        result.map(|_| ())
+    }
+
     pub(super) fn set_midi_properties(
         &mut self,
         track: usize,
@@ -167,6 +234,7 @@ impl Studio {
         let mut change = None;
         let mut clip_change = None;
         let mut write_clip = None;
+        let mut batch = None;
         egui::Window::new("MIDI Real-Time Properties")
             .open(&mut open)
             .resizable(false)
@@ -316,6 +384,28 @@ impl Studio {
                         });
                         pitch(ui, &mut controls);
                         ui.label("960 ticks per quarter note");
+                        for (clips, label) in [(true, "whole MIDI clips"), (false, "MIDI tracks")] {
+                            let n = self.property_targets(clips).len();
+                            if n == 0 || (n == 1 && !clips) {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{n} selected {label}"));
+                                if ui.button("Apply shown").clicked() {
+                                    batch = Some((clips, Batch::Apply(controls.clone())));
+                                }
+                                if ui.button("Clear selected").clicked() {
+                                    batch = Some((clips, Batch::Clear));
+                                }
+                                if ui
+                                    .button("Write selected")
+                                    .on_hover_text("Bake each selection’s own settings")
+                                    .clicked()
+                                {
+                                    batch = Some((clips, Batch::Write));
+                                }
+                            });
+                        }
                         ui.horizontal(|ui| {
                             if let Some((index, _)) = selected
                                 && ui
@@ -360,7 +450,11 @@ impl Studio {
             self.status = error;
         }
         self.editors.properties = open.then_some(track);
-        if let Some(index) = write_clip {
+        if let Some((clips, action)) = batch {
+            if let Err(error) = self.batch_properties(clips, action) {
+                self.status = format!("Error · {error}");
+            }
+        } else if let Some(index) = write_clip {
             self.editing.carry = true;
             let result = self.edit_midi(|doc| doc.write_midi_clip_properties(track, index));
             self.editing.carry = false;
