@@ -218,10 +218,14 @@ impl Desk {
         others: &[Desk],
         ctx: &egui::Context,
     ) -> Self {
-        let network = built_in()
-            .iter()
-            .any(|p| p.name == profile && p.protocol == Protocol::Osc);
-        let worker = match clash(&pairs, others, network) {
+        let known = built_in().into_iter().find(|p| p.name == profile);
+        let network = known.as_ref().is_some_and(|p| p.protocol == Protocol::Osc);
+        let named = known.map_or(Ok(pairs.clone()), |p| p.name_ports(&pairs));
+        let (pairs, wrong) = match named {
+            Ok(named) => (named, None),
+            Err(e) => (pairs, Some(e)),
+        };
+        let worker = match wrong.or_else(|| clash(&pairs, others, network)) {
             Some(e) => Err(e),
             None => connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string()),
         };
@@ -247,7 +251,7 @@ fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<
 fn begin(profile: Profile, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
     let (pairs, ctx) = (pairs.to_vec(), ctx.clone());
     if let Some(port) = profile.tcp {
-        return Worker::start(Tcp::new(port), &profile, pairs, ctx);
+        return Worker::start(Tcp::new(port, profile.asks), &profile, pairs, ctx);
     }
     if profile.protocol != Protocol::Osc {
         return Worker::start(Midi::default(), &profile, pairs, ctx);
@@ -1164,8 +1168,17 @@ impl Studio {
                 }
                 let free = network || own;
                 let ready = |p: &Pair| !p.input.is_empty() && (free || !p.output.is_empty());
-                let clash = clash(&panel.pairs, &self.surfaces.desks, network)
-                    .or_else(|| played(&panel.pairs, self.inputs.on()));
+                let empty = |p: &Pair| p.output.is_empty();
+                let profile = panel.profiles.get(panel.picked);
+                let named = match profile.filter(|_| called && !panel.pairs.iter().any(empty)) {
+                    Some(profile) => profile.name_ports(&panel.pairs),
+                    None => Ok(panel.pairs.clone()),
+                };
+                let clash = match named {
+                    Ok(named) => clash(&named, &self.surfaces.desks, network)
+                        .or_else(|| played(&named, self.inputs.on())),
+                    Err(e) => Some(e),
+                };
                 if let Some(e) = &clash {
                     ui.colored_label(C::LIGHT_RED, e);
                 }
