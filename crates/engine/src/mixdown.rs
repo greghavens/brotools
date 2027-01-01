@@ -44,6 +44,20 @@ pub struct Mixdown {
     pub rate: Option<(u32, Quality)>,
 }
 impl Mixdown {
+    fn output_frames(&self, source: u32, length: u64) -> Result<u64> {
+        let rate = self.rate.map_or(source, |r| r.0);
+        if source.min(rate) == 0 || u64::from(source.max(rate)) > 64 * u64::from(source.min(rate)) {
+            return Err("this sample rate cannot be converted".into());
+        }
+        let frames = frames_at(length, source, rate);
+        if self.flac && frames >= 1 << 36 {
+            return Err("too many frames for FLAC".into());
+        }
+        if frames > i64::MAX as u64 / 8 {
+            return Err("the resampled stereo reel is too long".into());
+        }
+        Ok(frames)
+    }
     fn shape<'a>(
         &self,
         rate: u32,
@@ -352,6 +366,9 @@ impl Session {
         let count = jobs.len();
         let froms = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
         let other = options.rate.filter(|r| r.0 != self.sample_rate);
+        if let Some(range) = &options.range {
+            options.output_frames(self.sample_rate, range.end - range.start)?;
+        }
         let range = (options.range.clone(), &*options.folder);
         let (mut reels, range) = doc.reels(project, pool, &froms, range, (watch, start))?;
         let source_frames = range.end - range.start;
@@ -362,13 +379,7 @@ impl Session {
         };
         // Ahead of the last rounding, so that is done once.
         let rate = other.map_or(self.sample_rate, |r| r.0);
-        let frames = frames_at(source_frames, self.sample_rate, rate);
-        if options.flac && frames >= 1 << 36 {
-            return Err("too many frames for FLAC".into());
-        }
-        if frames > i64::MAX as u64 / 8 {
-            return Err("the resampled stereo reel is too long".into());
-        }
+        let frames = options.output_frames(self.sample_rate, source_frames)?;
         if let Some(how) = other {
             for (n, reel) in reels.iter_mut().enumerate() {
                 let done = played + n as f32 / count as f32 * (1. - played) / 2.;
