@@ -48,6 +48,10 @@ pub struct Look {
     pub overlap: bool,
     /// The lowest key on the upper staff.
     pub split: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_split: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub straighten: bool,
 }
 impl Default for Look {
     fn default() -> Self {
@@ -58,12 +62,40 @@ impl Default for Look {
             triplet: false,
             overlap: false,
             split: 60,
+            auto_split: false,
+            straighten: false,
         }
     }
 }
 impl Look {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
+    }
+    /// Prefer a natural pitch gap near middle C. With no clear separation,
+    /// leave the chosen manual split in force.
+    pub fn for_keys(mut self, keys: impl Iterator<Item = u8>) -> Self {
+        if !self.auto_split || self.clef != Clef::Grand {
+            return self;
+        }
+        let mut present = [false; 128];
+        for key in keys.filter(|k| *k < 128) {
+            present[usize::from(key)] = true
+        }
+        let mut previous = None;
+        let mut best = (0, 0);
+        for high in (0..128u8).filter(|k| present[usize::from(*k)]) {
+            if let Some(low) = previous {
+                let middle = high - (high - low) / 2;
+                let gap = high - low;
+                let rank = (gap, 60u8.saturating_sub(middle.abs_diff(60)));
+                if (48..=72).contains(&middle) && gap >= 4 && rank > best {
+                    best = rank;
+                    self.split = middle;
+                }
+            }
+            previous = Some(high);
+        }
+        self
     }
     /// What places and lengths are rounded to: in groups of triplets, and without them.
     fn grids(&self) -> [u32; 2] {
@@ -90,6 +122,16 @@ impl Look {
     }
     /// The nearest place in a bar of this length that can be written.
     pub fn nearest(&self, off: u32, long: u32) -> u32 {
+        // Delayed offbeats of swung eighth pairs return to the halfway point.
+        let off = if self.straighten
+            && !self.triplet
+            && self.part >= 8
+            && (27..=35).contains(&(off % 48))
+        {
+            off / 48 * 48 + 24
+        } else {
+            off
+        };
         let (first, grid) = self.grid(off, long);
         (first + (off - first + grid / 2) / grid * grid).min(long)
     }
@@ -717,6 +759,27 @@ mod tests {
 
     /// A bar of notes gets its values, rests, ties, accidentals and beams, and the next
     /// one goes on with what was tied.
+    #[test]
+    fn notation_options_are_optional_and_preserve_manual_choices() {
+        let plain: Look = serde_json::from_str(r#"{"split":55}"#).unwrap();
+        assert_eq!(plain.nearest(32, 192), 36);
+        let own = Look {
+            straighten: true,
+            auto_split: true,
+            ..plain
+        };
+        for start in [0, 48, 96, 144] {
+            assert_eq!(own.nearest(start + 32, 192), start + 24);
+            assert_eq!(own.nearest(start + 36, 192), start + 36);
+        }
+        assert_eq!(own.for_keys([42, 48, 72, 75].into_iter()).split, 60);
+        assert_eq!(own.for_keys([60, 61, 62].into_iter()).split, 55);
+        assert_eq!(own.split, 55);
+        assert_eq!(
+            serde_json::from_str::<Look>(&serde_json::to_string(&own).unwrap()).unwrap(),
+            own
+        );
+    }
     #[test]
     fn a_short_and_a_long_note_that_begin_together_keep_their_values() {
         let note = |start, end, key, id| Sound {
