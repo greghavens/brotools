@@ -682,6 +682,7 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 15] {
         listen,
         automation,
         elastic,
+        real_time,
         notation,
         surround,
         // Takes and their mutes are told apart from this.
@@ -712,7 +713,10 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 15] {
         ("delay compensation", *delay == b.delay),
         ("MIDI input", *listen == b.listen),
         ("automation mode", *automation == b.automation),
-        ("Elastic Audio", *elastic == b.elastic),
+        (
+            "Elastic Audio",
+            (*elastic, *real_time) == (b.elastic, b.real_time),
+        ),
         ("notation display", *notation == b.notation),
         ("surround position", *surround == b.surround),
     ]
