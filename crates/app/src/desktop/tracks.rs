@@ -683,7 +683,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                     Align2::CENTER_CENTER,
                     label,
                     egui::FontId::proportional(10.),
-                    if active { LABEL } else { DIM },
+                    if active { egui::Color32::WHITE } else { LABEL },
                 );
                 let press = press.on_hover_text("Track MIDI Real-Time Properties");
                 window::choices(&press, |ui| {
