@@ -1,7 +1,7 @@
 //! Notes for equipment outside: where a track sends what it has, and when.
 use super::*;
-use automation::MutePoint;
 use midi::Score;
+use std::collections::{BTreeMap, VecDeque};
 
 /// A MIDI port and one of its channels, counted from zero.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,23 +29,31 @@ impl Program {
 }
 /// Most ports and channels of one track.
 pub const MOST_OUTLETS: usize = 32;
+/// Something that a track does at a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    /// Automation mutes the track, or opens it.
+    Mute(bool),
+    /// A message of the first channel that is no note.
+    Set([u8; 3]),
+    /// A note up to the frame `end`.
+    Note {
+        key: u8,
+        velocity: u8,
+        end: u64,
+        release: u8,
+    },
+}
 /// What a track has for them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spoken {
     pub track: usize,
     pub to: Vec<Outlet>,
     pub program: Option<Program>,
-    /// Every message of a channel and its frame, in order. All are on the first channel.
-    pub events: Arc<[(u64, [u8; 3])]>,
+    /// In order of time.
+    pub events: Arc<[(u64, What)]>,
     /// Frames that it plays later.
     pub later: i64,
-    mutes: Arc<[MutePoint]>,
-}
-impl Spoken {
-    /// Whether its automation mutes it there.
-    pub fn is_mute_at(&self, frame: u64) -> bool {
-        !self.mutes.is_empty() && automation::mute_at(&self.mutes, frame)
-    }
 }
 impl TrackProps {
     pub(super) fn check_outlets(&self) -> Result<()> {
@@ -80,14 +88,54 @@ impl Session {
         let doc = self.hushed()?;
         let score = Score::compile(&doc)?;
         let one = |i: usize| {
-            let (track, mut events) = (&doc.tracks[i], vec![]);
-            for e in track.midi.iter().flat_map(|m| m.events.iter()) {
-                if (0x80..0xf0).contains(&e.status) {
-                    let second = e.data.get(1).copied().unwrap_or(0);
-                    let bytes = [e.status & 0xf0, e.data[0], second];
-                    events.push((score.frame_at_tick(e.tick)?, bytes));
+            let track = &doc.tracks[i];
+            // Its own, and those of folders and masters, as the mixer has them.
+            let mutes = self.joined_mutes(&self.reaching(i));
+            let mut events = vec![];
+            if automation::mute_at(&mutes, 0) {
+                events.push((0, What::Mute(true)));
+            }
+            events.extend(mutes.iter().map(|p| (p.frame, What::Mute(p.mute))));
+            let all = track.midi.iter().flat_map(|m| m.events.iter());
+            // Notes that have no end yet, by channel and key.
+            let mut open = BTreeMap::<(u8, u8), VecDeque<usize>>::new();
+            let mut last = 0;
+            for e in all {
+                let frame = score.frame_at_tick(e.tick)?;
+                last = frame;
+                if !(0x80..0xf0).contains(&e.status) {
+                    continue;
+                }
+                let (first, second) = (e.data[0], e.data.get(1).copied().unwrap_or(0));
+                let key = (e.status & 15, first);
+                match (e.status >> 4, second) {
+                    (9, 1..) => {
+                        open.entry(key).or_default().push_back(events.len());
+                        let note = What::Note {
+                            key: first,
+                            velocity: second,
+                            end: u64::MAX,
+                            release: 64,
+                        };
+                        events.push((frame, note));
+                    }
+                    (kind @ (8 | 9), _) => {
+                        let on = open.get_mut(&key).and_then(VecDeque::pop_front);
+                        if let Some((_, What::Note { end, release, .. })) =
+                            on.and_then(|n| events.get_mut(n))
+                        {
+                            (*end, *release) = (frame, if kind == 8 { second } else { 64 });
+                        }
+                    }
+                    _ => events.push((frame, What::Set([e.status & 0xf0, first, second]))),
                 }
             }
+            for (_, what) in &mut events {
+                if let What::Note { end, .. } = what {
+                    *end = (*end).min(last);
+                }
+            }
+            events.sort_by_key(|e| (e.0, !matches!(e.1, What::Mute(_))));
             let delay = &track.props.delay;
             Ok(Spoken {
                 track: i,
@@ -95,30 +143,8 @@ impl Session {
                 program: track.props.program,
                 events: events.into(),
                 later: if delay.offset_off { 0 } else { delay.offset },
-                mutes: track.mute_points.clone(),
             })
         };
         all.into_iter().map(one).collect()
-    }
-}
-/// 24 pulses in a quarter note, as MIDI Beat Clock counts them from the first bar on.
-#[derive(Clone, Default)]
-pub struct Pulses(Option<(midi::Clock, u32)>);
-impl Pulses {
-    pub fn new(score: &Score, rate: u32) -> Self {
-        Self(Some((score.timing(rate), rate)))
-    }
-    /// The frame of this pulse.
-    pub fn frame(&self, pulse: u64) -> Option<u64> {
-        let clock = &self.0.as_ref()?.0;
-        let place = i128::from(pulse) * i128::from(clock.ppq);
-        clock.frame_at(place, 24).ok()?
-    }
-    /// The first pulse that is not ahead of this frame.
-    pub fn from(&self, frame: u64) -> Option<u64> {
-        let clock = &self.0.as_ref()?.0;
-        let place = clock.place(frame, 24).ok()?.max(0);
-        let near = u64::try_from(place / i128::from(clock.ppq)).ok()?;
-        (near.saturating_sub(1)..near + 3).find(|p| self.frame(*p).is_some_and(|f| f >= frame))
     }
 }
