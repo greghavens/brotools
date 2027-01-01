@@ -1191,7 +1191,17 @@ fn strip(
                 &mut gain,
                 track.props.automation.trim,
             );
-            ask = held.then_some(Ask::Touch(riding::What::Volume)).or(ask);
+            let what = riding::What::Volume;
+            let view = ui
+                .ctx()
+                .read_response(ui.id().with("fader"))
+                .and_then(|r| tracks::reveal_control(&r, track, what));
+            if view.is_some() {
+                gain = track.gain;
+                ask = view;
+            } else if held && !view_keys(ui) {
+                ask = Some(Ask::Touch(what));
+            }
         }
         // That of a Master Fader is always behind it.
         let bars = look.meter.level[usize::from(!look.ahead || master)];
@@ -1209,8 +1219,13 @@ fn strip(
             return;
         }
         let place = Rect::from_min_size(row.min, vec2(35., 17.));
-        ui.put(place, decibel_field(&mut gain))
+        let press = ui
+            .put(place, decibel_field(&mut gain))
             .on_hover_text("Volume");
+        if let Some(view) = tracks::reveal_control(&press, track, riding::What::Volume) {
+            gain = track.gain;
+            ask = Some(view);
+        }
     });
     if !narrow {
         let peak = Rect::from_min_max(pos2(row.left() + 36., row.top()), row.max);
@@ -1235,6 +1250,12 @@ fn strip(
         })));
     }
     (ask, dark)
+}
+fn view_keys(ui: &egui::Ui) -> bool {
+    start::exact(
+        start::pressed_with(ui.ctx()),
+        egui::Modifiers::COMMAND | start::START,
+    )
 }
 /// One knob, or one for each side, with their positions in numbers below.
 fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
@@ -1267,6 +1288,7 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
     let knob = |x: f32| Rect::from_min_size(area.min + vec2(x, top), vec2(size, size));
     let field = Rect::from_min_size(area.min + vec2(2., 47.), vec2(area.width() - 4., 16.));
     let mut held = None;
+    let mut view = None;
     // Their numbers have no room and stand in the hints instead.
     let written = !(narrow && both);
     if written {
@@ -1285,20 +1307,36 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
             &mut sides.left,
         );
         held = on.then_some(PanSide::Left);
+        let mut reveal = |response: egui::Response, side| {
+            view =
+                tracks::reveal_control(&response, track, riding::What::Pan(side)).or(view.take());
+        };
+        if let Some(r) = ui.ctx().read_response(ui.id().with("Pan")) {
+            reveal(r, PanSide::Left);
+        }
         let half = vec2(if both { 34. } else { field.width() }, 16.);
         let place = Rect::from_min_size(field.min, half);
         if written {
-            ui.put(place, tracks::pan_field(&mut sides.left));
+            reveal(
+                ui.put(place, tracks::pan_field(&mut sides.left)),
+                PanSide::Left,
+            );
         }
         if let Some(right) = &mut sides.right {
             let on = dial(ui, knob(if narrow { 22. } else { 37. }), "Right pan", right);
             held = held.or(on.then_some(PanSide::Right));
+            if let Some(r) = ui.ctx().read_response(ui.id().with("Right pan")) {
+                reveal(r, PanSide::Right);
+            }
             let place = place.translate(vec2(35., 0.));
             if written {
-                ui.put(place, tracks::pan_field(right));
+                reveal(ui.put(place, tracks::pan_field(right)), PanSide::Right);
             }
         }
     });
+    if view.is_some() {
+        return view;
+    }
     if pan.is_none() {
         balance = split.left;
     }
@@ -1310,7 +1348,8 @@ fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
         })));
     }
     // Automation gives way to a hand that rests on a knob.
-    held.map(|side| Ask::Touch(riding::What::Pan(side)))
+    held.filter(|_| !view_keys(ui))
+        .map(|side| Ask::Touch(riding::What::Pan(side)))
 }
 /// Returns whether a button is down on it.
 pub(super) fn dial(ui: &mut egui::Ui, at: Rect, name: &str, value: &mut f32) -> bool {
@@ -1705,6 +1744,26 @@ pub(super) mod tests {
         let slot = COLOR + 215. + 17.;
         let gain = |w: &Window| w.studio.doc.as_ref().unwrap().tracks[0].gain;
         let unity = slot + (1. - throw(1.)) * 212.;
+        let before = window.studio.doc.clone();
+        for (pos, what) in [
+            (pos2(13., unity), riding::What::Volume),
+            (pos2(35., COLOR + 201.), riding::What::Mute),
+            (pos2(23., COLOR + 120.), riding::What::Pan(PanSide::Left)),
+            (pos2(14., COLOR + 468.), riding::What::Volume),
+        ] {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND | start::START,
+            };
+            window.frame(vec![egui::Event::PointerMoved(pos)]);
+            window.frame(vec![button(true)]);
+            window.frame(vec![button(false)]);
+            assert_eq!(window.studio.auto_lanes.view(0), Some(what), "{pos:?}");
+            assert_eq!(window.studio.doc, before);
+        }
+        window.studio.choose_track_view(0, None);
         window.drag(pos2(13., unity), pos2(13., unity + 60.));
         assert!(gain(&window) < 0.8, "{}", gain(&window));
         // With the faders away, the same place moves nothing.
