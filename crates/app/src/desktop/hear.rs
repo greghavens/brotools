@@ -934,6 +934,9 @@ impl Studio {
         heard: &BTreeSet<usize>,
         around: multitrack::Around,
     ) -> Result<(Multitrack, Playback)> {
+        if self.hosts.plugs().is_some_and(|p| p.lays_any()) {
+            return Err("a plug-in still gets its settings. Record again in a moment".into());
+        }
         self.open_made(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (want, list) = (self.want(doc.sample_rate), all(doc));

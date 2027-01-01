@@ -1011,15 +1011,18 @@ impl Studio {
         mut pool: MediaPool,
         bound: bool,
     ) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
         doc.mark_clips();
         // Other settings for plug-ins that are open, and nothing else. They play on.
-        let laid = (self.path == path && !self.editing.replaces)
+        // Where that could not be heard or waited for they are opened anew.
+        let goes = !self.takes() && (!self.paused || self.ears.is_quiet());
+        let laid = (goes && self.path == path && !self.editing.replaces)
             .then(|| self.hosts.plugs().zip(self.doc.as_ref()))
             .flatten()
             .and_then(|(plugs, old)| plugs.lays(old, &doc));
-        if self.tape.live.is_some() && laid.is_none() {
-            return Err(live::BUSY.into());
-        }
+        let laid = laid.and_then(|places| Some((self.others_at_rest(&doc, &places)?, places)));
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
@@ -1048,8 +1051,8 @@ impl Studio {
             old.recolored(&doc)
                 && places.filter(|(i, p)| *p == Some(*i)).count() == doc.tracks.len()
         };
-        if let (Some(places), Some(plugs), Some(old)) = (&laid, &plugs, &self.doc) {
-            plugs.lay(old, &doc, places);
+        if let (Some((rests, places)), Some(plugs), Some(old)) = (&laid, &plugs, &self.doc) {
+            plugs.lay(old, &doc, places, rests);
             self.lay_owns(&doc, places);
         }
         if !replaces && (laid.is_some() || self.doc.as_ref().is_some_and(still)) {
@@ -1069,6 +1072,10 @@ impl Studio {
             self.doc = Some(doc);
             self.edits += 1;
             self.recovery.changed();
+            if laid.is_some() {
+                // What rests goes along.
+                self.update_inserts();
+            }
             return Ok(());
         }
         let made = doc.audition(&path, &mut pool).and_then(|plan| {
