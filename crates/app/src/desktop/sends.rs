@@ -564,7 +564,12 @@ impl Controls<'_> {
         let mute = Key::new("Mute send", "Mute").lit(now.mute, ORANGE);
         let button = plate(ui, places.mute, mute, "M");
         show(&button, What::SendMute);
-        if button.clicked() {
+        if button.clicked()
+            && !start::exact(
+                window::click_keys(&button),
+                egui::Modifiers::COMMAND | start::START,
+            )
+        {
             let slots = slot..slot + 1;
             let (every, on) = (false, !now.mute);
             ask = Some(Ask::MuteSends { slots, every, on });
