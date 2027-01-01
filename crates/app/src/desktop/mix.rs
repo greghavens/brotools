@@ -1256,7 +1256,7 @@ fn strip(
     }
     (ask, dark)
 }
-fn view_keys(ui: &egui::Ui) -> bool {
+pub(super) fn view_keys(ui: &egui::Ui) -> bool {
     start::exact(
         start::pressed_with(ui.ctx()),
         egui::Modifiers::COMMAND | start::START,
