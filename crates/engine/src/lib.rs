@@ -28,7 +28,7 @@ pub use disk::hold_recordings;
 mod editor;
 mod elastic;
 mod events;
-pub use elastic::{Elastic, Live, MOST_CENTS, Warp, WarpEdit, WarpMark, WarpMoves};
+pub use elastic::{Elastic, Live, MOST_CENTS, Stretched, Warp, WarpEdit, WarpMark, WarpMoves};
 mod folders;
 mod follow;
 pub use follow::Moved;
@@ -611,7 +611,7 @@ impl Session {
                 let length = right
                     .as_ref()
                     .map_or(audio.len(), |r| r.len().min(audio.len()));
-                let stop = validate_region(t, c, length as u64)?;
+                let stop = validate_played(t, c, length as u64)?;
                 // A group or loop may go on in silence after its last clip.
                 let last = stop.max(c.span().end);
                 end = end.max(last.saturating_sub(t.routing.lead as u64));
@@ -889,7 +889,13 @@ fn moved(note: &midi::Note, later: i64) -> Option<(std::ops::Range<u64>, u64)> {
     (!place.is_empty()).then_some((place, ahead.saturating_sub(note.start)))
 }
 
-fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
+/// Whether a clip fits into what it plays, where the shortest recording behind it has so
+/// many frames.
+fn validate_region(t: &Track, c: &Clip, shortest: u64) -> Result<u64> {
+    validate_played(t, c, c.file_length(shortest)?)
+}
+/// The same for how long that is itself.
+fn validate_played(t: &Track, c: &Clip, len: u64) -> Result<u64> {
     let gain = t.gain * c.gain;
     if !gain.is_finite()
         || c.frames == 0
