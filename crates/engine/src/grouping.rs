@@ -224,6 +224,9 @@ pub struct Grouping {
     /// Window configurations, by number.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub configurations: Vec<Configuration>,
+    /// Free-form notes for this version of the session.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub project_notes: Arc<str>,
 }
 /// What colors a track that was given none by hand.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -275,6 +278,7 @@ impl Default for Grouping {
             coding: Coding::default(),
             hardware: Hardware::default(),
             beat_collection: None,
+            project_notes: Default::default(),
             configurations: vec![],
         }
     }
