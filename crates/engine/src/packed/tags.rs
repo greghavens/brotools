@@ -84,7 +84,52 @@ fn text(raw: &[u8]) -> Option<String> {
         _ => None,
     }
 }
-fn id3(mut data: &[u8], version: u8, tags: &mut Vec<String>) -> Option<()> {
+fn unstuff(data: &[u8]) -> Vec<u8> {
+    let mut clean = Vec::with_capacity(data.len());
+    let mut ff = false;
+    for &b in data {
+        if !(ff && b == 0) {
+            clean.push(b);
+        }
+        ff = b == 0xff;
+    }
+    clean
+}
+
+fn id3(data: &[u8], version: u8, flags: u8, tags: &mut Vec<String>) -> Option<()> {
+    // v2.3 sizes describe the original frames. v2.4 counts stored bytes
+    // for each frame, so first isolate it and only then undo stuffing.
+    let stuffed = flags & 0x80 != 0;
+    let clean;
+    let mut data = if version == 3 && stuffed {
+        clean = unstuff(data);
+        &clean[..]
+    } else {
+        data
+    };
+    if flags & 0x40 != 0 {
+        let raw = bytes(&mut data, 4)?;
+        match version {
+            3 => {
+                let n = u32::from_be_bytes(raw.try_into().ok()?) as usize;
+                if !matches!(n, 6 | 10) {
+                    return None;
+                }
+                let ext = bytes(&mut data, n)?;
+                if (ext[0] & 0x80 != 0) != (n == 10) {
+                    return None;
+                }
+            }
+            4 => {
+                let n = sync(raw)?;
+                if n < 6 || bytes(&mut data, n - 4)?[0] != 1 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
     for _ in 0..1024 {
         let header = bytes(&mut data, 10)?;
         if header[0] == 0 {
@@ -96,7 +141,18 @@ fn id3(mut data: &[u8], version: u8, tags: &mut Vec<String>) -> Option<()> {
             _ => return None,
         };
         let body = bytes(&mut data, size)?;
-        if header[9] != 0 {
+        let format = header[9];
+        if format != 0 && (version != 4 || format & !3 != 0) {
+            continue;
+        }
+        let clean;
+        let mut body = if version == 4 && (stuffed || format & 2 != 0) {
+            clean = unstuff(body);
+            &clean[..]
+        } else {
+            body
+        };
+        if format & 1 != 0 && sync(bytes(&mut body, 4)?)? != body.len() {
             continue;
         }
         let code = std::str::from_utf8(&header[..4]).ok()?;
@@ -115,12 +171,12 @@ pub(super) fn read(path: &Path) -> Option<String> {
     let mut header = [0; 10];
     file.read_exact(&mut header).ok()?;
     if &header[..3] == b"ID3"
-        && header[5] & 0xc0 == 0
+        && matches!(header[3], 3 | 4)
         && let Some(size) = sync(&header[6..]).filter(|&n| n <= MAX)
     {
         let mut data = vec![0; size];
         file.read_exact(&mut data).ok()?;
-        id3(&data, header[3], &mut tags);
+        id3(&data, header[3], header[5], &mut tags);
     }
     skip_tag(&mut file).ok()?;
     let mut head = [0; 4];
@@ -154,10 +210,41 @@ fn text_tags_ignore_short_and_unknown_fields() {
     let data = b"TPE1\0\0\0\x05\0\0\x03BandTIT2\0\0\0\x05\0\0\x01\xff\xfeA\0";
     for version in [3, 4] {
         for end in 0..=data.len() {
-            id3(&data[..end], version, &mut tags);
+            id3(&data[..end], version, 0, &mut tags);
         }
     }
     assert_eq!(tags, ["Artist · Band", "Title · A"]);
+    let next = b"TPE1\0\0\0\x05\0\0\x03Band";
+    for (version, flags, ext, frame) in [
+        (
+            3,
+            0xc0,
+            &b"\0\0\0\x06\0\0\0\0\0\0"[..],
+            &b"TIT2\0\0\0\x03\0\0\0\xff\0\xe1"[..],
+        ),
+        (
+            4,
+            0x40,
+            b"\0\0\0\x06\x01\0",
+            b"TIT2\0\0\0\x08\0\x03\0\0\0\x03\0\xff\0\xe1",
+        ),
+        (4, 0x80, b"", b"TIT2\0\0\0\x04\0\0\0\xff\0\xe1"),
+    ] {
+        let payload = [ext, frame, next].concat();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let data = [
+            &b"ID3"[..],
+            &[version, 0, flags, 0, 0, 0, payload.len() as u8],
+            &payload,
+        ]
+        .concat();
+        std::fs::write(file.path(), &data).unwrap();
+        assert_eq!(read(file.path()).unwrap(), "Title · ÿá\nArtist · Band");
+        assert_eq!(std::fs::read(file.path()).unwrap(), data);
+        for end in 0..payload.len() {
+            id3(&payload[..end], version, flags, &mut vec![]);
+        }
+    }
     assert!(sync(&[0xff; 4]).is_none());
     assert!(comments(&[0xff; 4], &mut tags).is_none());
 }
