@@ -320,7 +320,7 @@ mod tests {
             }),
         )?;
         song.set_harmony(240, true, Some(Harmony::Chord("Dmaj7".into())))?;
-        song.set_harmony(241, true, Some(Harmony::Chord("G7".into())))?;
+        song.set_harmony(241, true, Some(Harmony::Chord("G7<&>".into())))?;
         s.open_score_editor(0);
         s.open_score_editor(1);
         let setup = &mut s.doc.as_mut().ok_or("no session")?.grouping.score;
@@ -342,8 +342,19 @@ mod tests {
             assert_eq!(sheet.pages.bars[0].sharps, 2);
             assert_eq!(
                 sheet.pages.bars[0].chords,
-                [(240, "Dmaj7".to_string()), (241, "G7".to_string())]
+                [(240, "Dmaj7".to_string()), (241, "G7<&>".to_string())]
             );
+            let xml = sheet.pages.music_xml();
+            assert_eq!(xml.matches("<words>Dmaj7</words>").count(), 1);
+            assert_eq!(xml.matches("<words>G7&lt;&amp;&gt;</words>").count(), 1);
+            let offsets = xml
+                .split("<offset>")
+                .skip(1)
+                .map(|x| x.split('<').next().unwrap().parse::<f64>())
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert_eq!(offsets.len(), 2);
+            assert!(offsets[0] > 0. && offsets[0] < offsets[1]);
+            assert!((offsets[0] * 241. - offsets[1] * 240.).abs() < 0.00001);
             picker::ANSWER.set(Some(answer.clone()));
             s.save_score(&ctx, sheet.pages.clone());
             while s.editors.printing.is_some() {
