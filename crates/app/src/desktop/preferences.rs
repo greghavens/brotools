@@ -333,6 +333,21 @@ impl Studio {
         };
         self.end = end;
         self.cycle.resize(end);
+        // Points in a lane can lie behind the end.
+        self.span = self.span.take().and_then(|s| {
+            let own = s.range();
+            if own.end <= end || s.lane().is_some() {
+                return Some(s);
+            }
+            (own.start < end).then(|| tools::Span::over(s.tracks(), &(own.start..end)))
+        });
+        let part = self.part.take().map(|p| p.start..p.end.min(end));
+        self.part = part.filter(|p| !p.is_empty());
+        let past = |p: &Playback| p.ctrl.reached() >= end;
+        if self.playback.as_ref().is_some_and(past) {
+            self.cursor = end;
+            self.end_playback("End of session");
+        }
         self.cursor = self.cursor.min(end);
         self.dynamic.at = self.dynamic.at.min(end);
         self.ears.stale();
