@@ -160,7 +160,6 @@ pub struct NoteRange {
 #[derive(Clone, Copy, Debug)]
 pub struct NotePass {
     tick: u64,
-    end: u64,
     pub at: u64,
     /// How many frames the MIDI clips take there.
     pub notes: u64,
@@ -168,9 +167,6 @@ pub struct NotePass {
     pub next: u64,
 }
 impl NotePass {
-    pub(super) fn ticks(&self) -> Range<u64> {
-        self.tick..self.end
-    }
     /// Where a part of the range is in this copy of it, which began so many frames into it.
     pub fn part(
         &self,
@@ -812,7 +808,6 @@ impl Session {
             let next = at.checked_add(long).ok_or(FAR)?;
             out.push(NotePass {
                 tick,
-                end,
                 at,
                 notes,
                 next,
