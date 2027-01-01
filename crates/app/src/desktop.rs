@@ -1053,6 +1053,7 @@ impl Studio {
     }
     /// Another session, or an earlier state of this one.
     fn reset_session_windows(&mut self) {
+        self.effects.open = false;
         self.track_presets = None;
         self.last_width = None;
         self.give_up_wait();
@@ -5329,8 +5330,6 @@ impl eframe::App for Studio {
             self.routing_window(ctx);
         } else if self.setup_open {
             self.audio_setup(ctx);
-        } else if self.effects.open {
-            self.effects_dialog(ctx);
         } else if self.gain_editor.is_some() {
             self.gain_editor(ctx);
         } else if self.synth.is_some() {
@@ -5443,6 +5442,9 @@ impl eframe::App for Studio {
                 self.edit_panels(ctx, list);
             }
         }
+        if self.doc.is_some() {
+            self.effects_panel(ctx, free && !self.taken());
+        }
         if self.view == mix::View::Edit && self.doc.is_some() {
             self.dock_panel(ctx, free && !self.taken());
         }
@@ -5526,7 +5528,6 @@ impl Studio {
             || self.solo.fader
             || self.routes.is_some()
             || self.setup_open
-            || self.effects.open
             || self.gain_editor.is_some()
             || self.synth.is_some()
             || self.tempo.is_some()

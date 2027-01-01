@@ -850,7 +850,12 @@ impl Studio {
         self.editing.steady = steady;
         self.editing.carry = matches!(
             command,
-            Command::Nudge(..) | Command::NudgeEnd(..) | Command::Slip(..)
+            Command::Nudge(..)
+                | Command::NudgeEnd(..)
+                | Command::Slip(..)
+                | Command::Gain(gain_commands::Gain::Effects(
+                    clip_effects::Edit::Apply | clip_effects::Edit::Bypass
+                ))
         );
         // The clips of the first of several trims stay the ones to trim.
         let trimmed = match &command {
