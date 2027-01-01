@@ -764,7 +764,16 @@ fn a_group_added_later_starts_as_by_default() {
     .concat();
     assert_eq!(ids(bars.edit.written()), json!(new));
     midi.insert(1, "quantize");
+    let mut previous = old.clone();
+    previous["midi"]["order"] = json!(midi);
+    std::fs::write(&file, previous.to_string()).unwrap();
+    let mut upgraded = open();
     midi.push("input");
+    assert_eq!(ids(upgraded.midi.written()), json!(midi));
+    assert!(!upgraded.midi.shows(midi_editor::Part::Input));
+    upgraded.midi.shown[8] = true;
+    upgraded.save(Window::Midi).unwrap();
+    assert!(open().midi.shows(midi_editor::Part::Input));
     assert!(!bars.midi.shows(midi_editor::Part::Input));
     assert_eq!(ids(bars.midi.written()), json!(midi));
     assert!(bars.edit.shows(toolbar::Part::Quantize));
