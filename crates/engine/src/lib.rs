@@ -86,7 +86,7 @@ pub use places::{Configuration, Enabled, General, HEIGHTS, MOST_CONFIGURATIONS, 
 mod printing;
 pub use printing::{Device, Pace, Printing};
 mod performance;
-pub use groove::{COMMENT as GROOVE_COMMENT, Feel, Groove};
+pub use groove::{COMMENT as GROOVE_COMMENT, Feel, Groove, GrooveOptions};
 mod quantize;
 pub use performance::{Duration, Length, Level, Notes, Pitch, Ramp, Velocity};
 pub use quantize::{Lines, Quantize, Shape};
