@@ -315,6 +315,9 @@ pub fn export(
     (project, pool): (&Path, &MediaPool),
     to: &Path,
 ) -> Result<Export> {
+    if session.tracks.iter().any(|t| t.has_clip_properties()) {
+        return Err("Write or clear MIDI clip properties before exporting PTX".into());
+    }
     // A frozen track has the clips of its notes there, and not what it sounds like.
     let mut whole = session.clone();
     whole.tracks.iter_mut().for_each(|t| t.frozen = None);

@@ -387,6 +387,9 @@ impl Original {
         self.write(session, true)
     }
     fn write(&self, session: &Session, repair: bool) -> Result<Rewritten> {
+        if session.tracks.iter().any(|t| t.has_clip_properties()) {
+            return Err("Write or clear MIDI clip properties before saving PTX".into());
+        }
         let picked = self.audio.is_some();
         // The file gets the notes of a track, and nothing of the clips they lie in.
         let session = &session.without_note_clips();
