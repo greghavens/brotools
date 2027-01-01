@@ -1,5 +1,6 @@
 //! Collection works on a document snapshot without holding a UI or audio lock.
 use super::*;
+use brotools_engine::MixSource;
 #[cfg(test)]
 mod candidate_tests {
     use super::*;
@@ -225,7 +226,7 @@ impl Studio {
         Ok(())
     }
 
-    fn deliver(&mut self, stems: bool, selection: bool) -> Result<()> {
+    fn deliver(&mut self, source: Option<MixSource>, selection: bool) -> Result<()> {
         let mut doc = self.doc.clone().ok_or("open a project first")?;
         let capture = self.hosts.capture(&doc);
         let project = self.path.clone();
@@ -240,7 +241,7 @@ impl Studio {
             None
         };
         let dialog = FileDialog::new();
-        let dialog = if stems {
+        let dialog = if source.is_some() {
             dialog
                 .set_title("Choose a new stem folder")
                 .set_file_name("Stems")
@@ -256,8 +257,8 @@ impl Studio {
         self.collection = Some(thread::Builder::new().name("offline-render".into()).spawn(
             move || {
                 capture.insist(&mut doc, None).map_err(|e| e.to_string())?;
-                if stems {
-                    doc.print_stems(&project, &dest, range, &mut pool)
+                if let Some(source) = source {
+                    doc.print_path_stems(&project, &dest, source, range, &mut pool)
                         .map_err(|e| e.to_string())
                 } else {
                     if dest.extension().is_none() {
@@ -419,9 +420,45 @@ impl Studio {
                     .clicked()
                 {
                     ui.close();
-                    if let Err(e) = self.deliver(stems, selection) {
+                    if let Err(e) = self.deliver(stems.then_some(MixSource::Master), selection) {
                         self.status = e.to_string();
                     }
+                }
+            }
+            if let Some(doc) = &self.doc {
+                let paths = doc.mix_sources();
+                if paths.len() > 1 {
+                    ui.add_enabled_ui(available && self.collection.is_none(), |ui| {
+                        ui.menu_button("Print path stems", |ui| {
+                            for (source, name) in paths.into_iter().skip(1) {
+                                let kind = if matches!(source, MixSource::Bus(_)) {
+                                    "Bus"
+                                } else {
+                                    "Output"
+                                };
+                                ui.menu_button(format!("{kind} · {name}"), |ui| {
+                                    for (title, selection) in
+                                        [("Full session…", false), ("Loop range…", true)]
+                                    {
+                                        if ui
+                                            .add_enabled(
+                                                !selection || self.cycle.enabled,
+                                                egui::Button::new(title),
+                                            )
+                                            .clicked()
+                                        {
+                                            ui.close();
+                                            if let Err(e) =
+                                                self.deliver(Some(source.clone()), selection)
+                                            {
+                                                self.status = e.to_string();
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
                 }
             }
             ui.label("Enable Loop to export a sample range.");
