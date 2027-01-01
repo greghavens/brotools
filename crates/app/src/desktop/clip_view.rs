@@ -248,10 +248,11 @@ impl Look<'_> {
             let bounds = bounds.collect::<Vec<_>>();
             for (free, after) in free {
                 let free = Rect::from_x_y_ranges(*free, part.y_range());
-                let seen = icon.map(|icon| icon.intersect(free).intersect(p.clip_rect()));
-                icons.extend(seen.filter(Rect::is_positive));
                 let p = p.with_clip_rect(free.intersect(rect.shrink(1.)).intersect(p.clip_rect()));
+                let seen = icon.map(|icon| icon.intersect(p.clip_rect()));
+                let seen = seen.filter(Rect::is_positive);
                 if !after {
+                    icons.extend(seen);
                     p.extend(shapes.iter().cloned());
                     continue;
                 }
@@ -259,6 +260,7 @@ impl Look<'_> {
                 let cut = bounds.iter().filter(|b| b.left() < free.left() - 0.5);
                 let cut = cut.map(|b| b.expand(1.)).collect::<Vec<_>>();
                 let whole = |b: &Rect| !cut.iter().any(|plate| plate.contains(b.center()));
+                icons.extend(seen.filter(|_| icon.is_some_and(|icon| whole(&icon))));
                 let whole = shapes.iter().zip(&bounds).filter(|(_, b)| whole(b));
                 p.extend(whole.map(|(s, _)| s.clone()));
             }
