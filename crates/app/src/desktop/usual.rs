@@ -463,12 +463,12 @@ impl Usual {
                 ui.put(at(360., 262., 18., 70.), value);
             }
             Page::Editing => {
-                head(ui, 284., "Default Fade Settings");
+                head(ui, 310., "Default Fade Settings");
                 for (n, own) in self.fades.iter_mut().enumerate() {
                     let left = 14. + 180. * n as f32;
-                    let place = at(308., left, 18., 60.).left_center();
+                    let place = at(328., left, 18., 60.).left_center();
                     text(ui, place, Align2::LEFT_CENTER, 10., LABEL, FADES[n]);
-                    let place = at(308., left + 62., 18., 100.);
+                    let place = at(328., left + 62., 18., 100.);
                     let press = tracks::field(ui, place, FADES[n], named(&SHAPES, *own), true);
                     window::choices(&press, |ui| {
                         for (shape, word) in SHAPES {
@@ -476,13 +476,13 @@ impl Usual {
                         }
                     });
                 }
-                name(ui, 336., "QuickPunch/TrackPunch Crossfade Length:");
+                name(ui, 350., "QuickPunch/TrackPunch Crossfade Length:");
                 let value = egui::DragValue::new(&mut self.punch).range(0..=50);
-                ui.put(at(336., 262., 18., 70.), value.suffix(" ms"));
-                name(ui, 362., "Levels of Undo:");
+                ui.put(at(350., 262., 18., 70.), value.suffix(" ms"));
+                name(ui, 371., "Levels of Undo:");
                 let value = egui::DragValue::new(&mut self.undo).range(1..=128);
-                ui.put(at(362., 262., 18., 70.), value);
-                name(ui, 384., "Nudge Clip Gain By:");
+                ui.put(at(371., 262., 18., 70.), value);
+                name(ui, 392., "Nudge Clip Gain By:");
                 let value = egui::DragValue::new(&mut self.gain_step).range(1..=MOST_GAIN);
                 let value = value.custom_formatter(|n, _| format!("{:.1}", n / 10.));
                 let value = value.custom_parser(|text| {
@@ -490,7 +490,7 @@ impl Usual {
                     let text = text.trim_end_matches(|c: char| c.is_alphabetic());
                     Some(text.trim().parse::<f64>().ok()? * 10.)
                 });
-                ui.put(at(384., 262., 18., 70.), value.suffix(" dB"));
+                ui.put(at(392., 262., 18., 70.), value.suffix(" dB"));
             }
             Page::Mixing => {
                 head(ui, 40., "Setup");
