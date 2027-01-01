@@ -788,6 +788,13 @@ impl Studio {
                 self.reveals();
                 self.rack.beside(i, slot);
             }
+            Ask::Panner(path, slot) => {
+                if self.surround.focus(doc, i, path, slot).is_some() {
+                    self.reveals();
+                } else {
+                    self.status = "This panner is unavailable".into();
+                }
+            }
             Ask::SendWindow(slot) => {
                 self.reveals();
                 self.sends.show(i, slot);

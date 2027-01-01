@@ -183,6 +183,7 @@ pub(super) enum Ask {
     Rack(usize),
     /// A plug-in window beside the others.
     Another(usize),
+    Panner(brotools_engine::WideStrips, Option<usize>),
     /// The window of a send, and one beside the others.
     SendWindow(usize),
     AnotherSend(usize),
@@ -1155,6 +1156,13 @@ pub(super) fn send(
             mix::written(now.gain)
         ));
         egui::Popup::context_menu(&press).show(|ui| {
+            if track.has_place()
+                && let Some(&path) = paths.wide.get(&now.bus)
+                && ui.button("Open Panner…").clicked()
+            {
+                ask = Some(Ask::Panner(path, Some(n)));
+                ui.close();
+            }
             if let Some(chosen) = sends::path_menu(ui, track, n, Some(now), paths) {
                 ask = Some(chosen);
             }
@@ -1204,6 +1212,13 @@ pub(super) fn output(
             ui.separator();
         }
         let now = &track.routing.output;
+        if track.has_place()
+            && let Some(&path) = now.as_ref().and_then(|name| paths.wide.get(name))
+            && ui.button("Open Panner…").clicked()
+        {
+            ask = Some(Ask::Panner(path, None));
+            ui.close();
+        }
         let to = paths.menu(ui, track, Some(now.as_deref()), true);
         if let Some(to) = to.filter(|to| to != now) {
             ask = Some(Ask::Wire(mix::Wire::Output(usize::MAX, to)));

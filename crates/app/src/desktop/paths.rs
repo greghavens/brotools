@@ -15,6 +15,7 @@ const GRID: f32 = NAME + FORMAT + 16.;
 pub(super) struct Names {
     outputs: Vec<String>,
     buses: Vec<String>,
+    pub wide: std::collections::BTreeMap<String, brotools_engine::WideStrips>,
     /// What Master Faders can be for, with the channels of each and who has it.
     masters: Vec<brotools_engine::MasterWay>,
 }
@@ -24,6 +25,20 @@ impl Names {
         Self {
             outputs: doc.outputs.iter().map(|o| o.name.clone()).collect(),
             buses: buses.map(|t| t.name.clone()).collect(),
+            wide: doc
+                .outputs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| {
+                    o.wide
+                        .map(|_| (o.name.clone(), brotools_engine::WideStrips::Output(i)))
+                })
+                .chain(doc.tracks.iter().enumerate().filter_map(|(i, t)| {
+                    t.routing
+                        .wide
+                        .map(|_| (t.name.clone(), brotools_engine::WideStrips::Bus(i)))
+                }))
+                .collect(),
             masters: doc.master_ways(),
         }
     }

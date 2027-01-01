@@ -145,6 +145,7 @@ impl Studio {
         let mut open = true;
         let mut change = None;
         let mut clip_change = None;
+        let mut write_clip = None;
         egui::Window::new("MIDI Real-Time Properties")
             .open(&mut open)
             .resizable(false)
@@ -298,6 +299,16 @@ impl Studio {
                         );
                         ui.label("960 ticks per quarter note");
                         ui.horizontal(|ui| {
+                            if let Some((index, _)) = selected
+                                && ui
+                                    .add_enabled(
+                                        !current.is_plain(),
+                                        egui::Button::new("Write to Clip"),
+                                    )
+                                    .clicked()
+                            {
+                                write_clip = Some(index);
+                            }
                             if ui.button("Clear").clicked() {
                                 controls = Default::default();
                             }
@@ -331,7 +342,14 @@ impl Studio {
             self.status = error;
         }
         self.editors.properties = open.then_some(track);
-        if let Some((index, properties)) = clip_change {
+        if let Some(index) = write_clip {
+            self.editing.carry = true;
+            let result = self.edit_midi(|doc| doc.write_midi_clip_properties(track, index));
+            self.editing.carry = false;
+            if let Err(error) = result {
+                self.status = format!("Error · {error}");
+            }
+        } else if let Some((index, properties)) = clip_change {
             if let Err(e) = self.set_clip_properties(track, index, properties) {
                 self.status = format!("Error · {e}");
             }

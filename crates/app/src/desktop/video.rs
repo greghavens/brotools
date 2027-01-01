@@ -249,6 +249,9 @@ enum Hold {
 #[derive(Default)]
 pub(super) struct Videos {
     pub open: bool,
+    pub universe: bool,
+    thumbnail_size: u8,
+    drag: Option<(usize, bool)>,
     /// The picture fills the window, whatever its shape is.
     stretch: bool,
     viewer: Option<Viewer>,
@@ -274,7 +277,7 @@ impl Videos {
     }
     /// An edit was made, after which clips can have other numbers.
     pub fn let_go(&mut self) {
-        (self.chosen, self.hold) = (None, None);
+        (self.chosen, self.hold, self.drag) = (None, None, None);
     }
     /// Nothing is to be seen here.
     fn clear(&mut self) {
@@ -547,12 +550,174 @@ impl Studio {
         (heard.unwrap_or(self.cursor), heard.is_some())
     }
     /// The Video window, and what its thread has to know. Returns a key for the session.
+    fn video_range(&mut self, from: usize, to: usize, whole: bool, zoom: bool, select: bool) {
+        let Some(doc) = &self.doc else { return };
+        let Some(video) = &doc.video else { return };
+        let Some(clips) = video.clips.get(from.min(to)..=from.max(to)) else {
+            return;
+        };
+        let Some(first) = clips.iter().map(|c| c.start).min() else {
+            return;
+        };
+        let last = clips
+            .iter()
+            .map(|c| c.end(doc.sample_rate))
+            .max()
+            .unwrap_or(first);
+        let old = self.sight();
+        if select {
+            self.select_time(first..if whole { last } else { first });
+            self.videos.chosen = Some(from);
+        }
+        if zoom || (first as f64) < old.first() || first as f64 >= old.first() + old.visible() {
+            let visible = if zoom && whole {
+                last.saturating_sub(first).max(1) as f64
+            } else {
+                old.visible().max(1.)
+            };
+            self.show_from(first as f64, visible);
+            self.keep_view(old);
+        }
+    }
+    fn video_universe(&mut self, ctx: &egui::Context) {
+        if !self.videos.universe {
+            return;
+        }
+        let Some(video) = self.doc.as_ref().and_then(|d| d.video.as_ref()) else {
+            self.videos.universe = false;
+            return;
+        };
+        let mut open = true;
+        let mut wanted = Vec::new();
+        let mut action = None;
+        let state = &mut self.videos;
+        egui::Window::new("Video Universe")
+            .open(&mut open)
+            .default_width(540.)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("−").clicked() {
+                        state.thumbnail_size = state.thumbnail_size.saturating_sub(1);
+                    }
+                    if ui.button("+").clicked() {
+                        state.thumbnail_size = (state.thumbnail_size + 1).min(3);
+                    }
+                    ui.label("Top to zoom · Bottom to select · Alt-drag for both");
+                });
+                if video.clips.is_empty() {
+                    ui.weak("No video clips");
+                    return;
+                }
+                let width = 96. + f32::from(state.thumbnail_size) * 48.;
+                let height = width * 0.625;
+                egui::ScrollArea::horizontal()
+                    .scroll_source(egui::scroll_area::ScrollSource {
+                        drag: false,
+                        ..Default::default()
+                    })
+                    .show_viewport(ui, |ui, view| {
+                        let (strip, response) = ui.allocate_exact_size(
+                            vec2(width * video.clips.len() as f32, height),
+                            egui::Sense::click_and_drag(),
+                        );
+                        let first = (view.left() / width) as usize;
+                        let end = ((view.right() / width).ceil() as usize).min(video.clips.len());
+                        let paint = ui.painter_at(strip);
+                        for i in first..end {
+                            let shot = &video.clips[i];
+                            let r = Rect::from_min_size(
+                                strip.min + vec2(width * i as f32, 0.),
+                                vec2(width, height),
+                            )
+                            .shrink(2.);
+                            paint.rect_filled(
+                                r,
+                                2.,
+                                if state.chosen == Some(i) {
+                                    C::from_rgb(130, 178, 224)
+                                } else {
+                                    C::from_gray(48)
+                                },
+                            );
+                            let which = (
+                                movie_file(&shot.media, &self.path),
+                                shot.first + shot.count / 2,
+                            );
+                            match state.small.get(&which) {
+                                Some(Some(texture)) => {
+                                    let size = texture.size_vec2();
+                                    let scale =
+                                        ((r.width() - 4.) / size.x).min((r.height() - 4.) / size.y);
+                                    paint.image(
+                                        texture.id(),
+                                        Rect::from_center_size(r.center(), size * scale),
+                                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                        C::WHITE,
+                                    );
+                                }
+                                None => wanted.push(which),
+                                Some(None) => {}
+                            }
+                            let label = if shot.muted {
+                                format!("{} · muted", i + 1)
+                            } else {
+                                (i + 1).to_string()
+                            };
+                            paint.text(
+                                r.left_top() + vec2(4., 2.),
+                                Align2::LEFT_TOP,
+                                label,
+                                egui::FontId::proportional(12.),
+                                C::WHITE,
+                            );
+                        }
+                        let hit = |p: Pos2| {
+                            (((p.x - strip.left()) / width) as usize).min(video.clips.len() - 1)
+                        };
+                        let top = |p: Pos2| p.y < strip.center().y;
+                        if let Some(p) = response.hover_pos() {
+                            ctx.set_cursor_icon(if top(p) {
+                                egui::CursorIcon::ZoomIn
+                            } else {
+                                egui::CursorIcon::Text
+                            });
+                        }
+                        if response.drag_started_by(egui::PointerButton::Primary) {
+                            state.drag = ui
+                                .input(|i| i.pointer.press_origin())
+                                .map(|p| (hit(p), top(p)));
+                        }
+                        if tools::escaped(ctx) {
+                            state.drag = None;
+                        }
+                        if response.drag_stopped_by(egui::PointerButton::Primary) {
+                            if let (Some((start, upper)), Some(p)) =
+                                (state.drag.take(), response.interact_pointer_pos())
+                            {
+                                let both = ui.input(|i| i.modifiers.alt);
+                                action = Some((start, hit(p), true, upper || both, !upper || both));
+                            }
+                        } else if response.clicked()
+                            && let Some(p) = response.interact_pointer_pos()
+                        {
+                            action =
+                                Some((hit(p), hit(p), response.double_clicked(), top(p), !top(p)));
+                        }
+                    });
+            });
+        state.universe = open;
+        self.ask_small(ctx, wanted);
+        if let Some((a, b, whole, zoom, select)) = action {
+            self.video_range(a, b, whole, zoom, select);
+        }
+    }
     pub(super) fn video_window(&mut self, ctx: &egui::Context) -> Option<Action> {
         if !self.has_video() {
             self.videos.clear();
             self.videos.viewer = None;
             self.videos.small.clear();
         }
+        self.video_universe(ctx);
         if !self.videos.open {
             self.videos.clear();
             return None;
@@ -934,7 +1099,19 @@ impl Studio {
         let mut board = viewer.board();
         let made = std::mem::take(&mut board.made);
         // What has gone out of sight is not needed any more.
-        board.small = wanted.into_iter().take(KEPT / 2).collect();
+        if self.videos.universe {
+            // The timeline and Universe may ask for thumbnails in the same frame.
+            for which in wanted.into_iter().take(KEPT / 2) {
+                if board.small.len() >= KEPT {
+                    break;
+                }
+                if !board.small.contains(&which) {
+                    board.small.push_back(which);
+                }
+            }
+        } else {
+            board.small = wanted.into_iter().take(KEPT / 2).collect();
+        }
         if !board.small.is_empty() {
             viewer.shared.1.notify_all();
         }
