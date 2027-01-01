@@ -240,6 +240,8 @@ pub(super) struct Editor {
     turned: u64,
     /// Where time was taken hold of on the ruler.
     ruled: Option<u64>,
+    /// The Timeline selection as that began.
+    timed: Range<u64>,
     pub hover: Option<(u64, u8)>,
     /// It shows pages with staves, as the Score Editor.
     pub score: bool,
@@ -293,6 +295,7 @@ impl Editor {
             played: false,
             turned: 0,
             ruled: None,
+            timed: 0..0,
             hover: None,
             score: false,
             sheet: None,
@@ -1139,6 +1142,7 @@ impl Studio {
 
         let mut did = Vec::new();
         let mut ruled = None;
+        let mut timed = None;
         self.midi_rulers(
             ui,
             ruler,
@@ -1354,7 +1358,22 @@ impl Studio {
         // The toolkit ends a drag on Escape as if the button had been let go.
         if tools::escaped(ui.ctx()) {
             if ed.ruled.take().is_some() {
-                ed.hand.let_go();
+                match &mut self.split {
+                    Some(split) => split.range = ed.timed.clone(),
+                    None => ed.hand.let_go(),
+                }
+            }
+        } else if let (Some((at, stopped, start)), Some(split)) = (ruled, &mut self.split) {
+            // Apart from the notes this is the Timeline selection.
+            if start {
+                ed.timed = split.range.clone();
+                ed.ruled = Some(at);
+            }
+            let first = ed.ruled.unwrap_or(at);
+            split.range = bars.frame(first.min(at))..bars.frame(first.max(at));
+            if stopped {
+                ed.ruled = None;
+                timed = Some(split.range.clone());
             }
         } else if let Some((at, stopped, start)) = ruled {
             let first = if start { at } else { ed.ruled.unwrap_or(at) };
@@ -1366,6 +1385,9 @@ impl Studio {
                 did.push(Did::Seek(range.start));
             }
             ed.hand.time(Some(range));
+        }
+        if let Some(range) = timed {
+            self.set_time(range, true);
         }
         let back = self.obey(&mut ed.hand, Some(ed.id), did);
         for did in back {
@@ -1539,17 +1561,25 @@ impl Studio {
             }
         }
         let field = area.with_min_x(left);
-        if let Some(span) = &ed.hand.span {
+        // Of the Timeline, which notes have for themselves while it is linked.
+        let (span, now) = match &self.split {
+            Some(split) => {
+                let ticks = bars.tick(split.range.start)..bars.tick(split.range.end);
+                (Some(ticks), bars.tick(self.cursor))
+            }
+            None => (
+                ed.hand.span.clone(),
+                self.editors.insertion(self.shown_place(), bars),
+            ),
+        };
+        if let Some(span) = span {
             let place = Rect::from_x_y_ranges(x(span.start)..=x(span.end), field.y_range());
             ui.painter_at(field)
                 .rect_filled(place, 0., C::from_white_alpha(40));
         }
         let red = C::from_rgb(254, 60, 60);
-        ui.painter_at(field).vline(
-            x(self.editors.insertion(self.shown_place(), bars)),
-            field.y_range(),
-            (1., red),
-        );
+        ui.painter_at(field)
+            .vline(x(now), field.y_range(), (1., red));
         let press = ui.interact(field, ui.id().with("ruler"), egui::Sense::click_and_drag());
         let (origin, now) = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
         let now = now.map(|p| p.x.clamp(field.left(), field.right()));
