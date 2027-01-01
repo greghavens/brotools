@@ -54,8 +54,9 @@ pub(super) enum What {
     SendPan(u8, PanSide),
     Mute,
     SendMute(u8),
-    /// The control at this place of the plug-in in this slot.
-    Plugin(u8, u8),
+    /// The control at this place of the plug-in in this slot, or the one with this id of a
+    /// plug-in of others.
+    Plugin(u8, u32),
 }
 /// Does the same with a track or with its send, whichever has the control.
 macro_rules! owner {

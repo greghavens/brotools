@@ -4,47 +4,105 @@
 use super::*;
 use brotools_engine::{
     PointEdit, edit_spots,
-    plugins::{BYPASS, Insert, Param, Paths, Role, spec},
+    plugins::{BYPASS, Control, Insert, Param, Paths, Role, spec},
 };
 
 /// The place of the bypass, behind all controls.
-pub(in crate::desktop) const BYPASSED: u8 = u8::MAX;
+pub(in crate::desktop) const BYPASSED: u32 = u32::MAX;
 
-/// A control by its slot and by its place among the others.
-fn param(track: &Track, slot: u8, place: u8) -> Option<(&Insert, Option<&'static Param>)> {
-    let insert = track.inserts.get(usize::from(slot))?;
-    // Notes are changed before playback, where nothing can move.
-    let known = spec(&insert.plugin).filter(|s| s.role != Role::Notes)?;
-    match place {
-        BYPASSED => Some((insert, None)),
-        n => {
-            let p = known.params.get(usize::from(n)).filter(|p| p.moves())?;
-            Some((insert, Some(p)))
+#[derive(Clone, Copy)]
+enum Own<'a> {
+    Bypass,
+    Ours(&'static Param),
+    /// One of a plug-in of others that is enabled for automation, with its id.
+    Theirs(u32, &'a Control),
+}
+impl Own<'_> {
+    fn id(self) -> String {
+        match self {
+            Self::Bypass => BYPASS.into(),
+            Self::Ours(p) => p.id.into(),
+            Self::Theirs(id, _) => id.to_string(),
+        }
+    }
+    fn name(&self) -> &str {
+        match self {
+            Self::Bypass => "Bypass",
+            Self::Ours(p) => p.name,
+            Self::Theirs(_, c) => &c.name,
+        }
+    }
+    /// Whether it goes from one of its places to the next, with nothing between.
+    fn is_switch(self) -> bool {
+        match self {
+            Self::Bypass => true,
+            Self::Ours(p) => !p.choices.is_empty(),
+            Self::Theirs(_, c) => c.steps,
         }
     }
 }
-fn id_of(p: Option<&'static Param>) -> &'static str {
-    p.map_or(BYPASS, |p| p.id)
+/// A control by its slot and by its place among the others.
+fn param(track: &Track, slot: u8, place: u32) -> Option<(&Insert, Own<'_>)> {
+    let insert = track.inserts.get(usize::from(slot))?;
+    if let Some(own) = &insert.foreign {
+        return match place {
+            BYPASSED => Some((insert, Own::Bypass)),
+            id => Some((insert, Own::Theirs(id, own.automated.get(&id)?))),
+        };
+    }
+    // Notes are changed before playback, where nothing can move.
+    let known = spec(&insert.plugin).filter(|s| s.role != Role::Notes)?;
+    match place {
+        BYPASSED => Some((insert, Own::Bypass)),
+        n => {
+            let p = known.params.get(n as usize).filter(|p| p.moves())?;
+            Some((insert, Own::Ours(p)))
+        }
+    }
 }
-/// Whether it goes from one of its places to the next, with nothing between.
-fn is_switch(p: Option<&Param>) -> bool {
-    p.is_none_or(|p| !p.choices.is_empty())
+/// What can be automated of a plug-in of others as it is open now.
+pub(in crate::desktop) fn offers(knob: &brotools_hosting::wire::Knob) -> bool {
+    knob.kind.automated && !knob.kind.shows && !knob.kind.hidden
 }
-/// The controls that this plug-in can have written, with their places.
-pub(in crate::desktop) fn choices(track: &Track, slot: usize) -> Vec<(What, &'static str, bool)> {
+/// The same as `choices`, and of a plug-in of others with those that are not enabled yet.
+pub(in crate::desktop) fn all_choices(
+    track: &Track,
+    slot: usize,
+    knobs: Option<&[brotools_hosting::wire::Knob]>,
+) -> Vec<(What, String, bool)> {
+    let mut all = choices(track, slot);
+    let Ok(own) = u8::try_from(slot) else {
+        return all;
+    };
+    let knobs = knobs.into_iter().flatten().filter(|k| offers(k));
+    let knobs = knobs.map(|k| {
+        let what = What::Plugin(own, k.id);
+        let name = match k.group.is_empty() {
+            true => k.name.clone(),
+            false => format!("{} · {}", k.group, k.name),
+        };
+        (what, name, all.iter().any(|c| c.0 == what))
+    });
+    let knobs = knobs.collect::<Vec<_>>();
+    all.retain(|c| !knobs.iter().any(|k| k.0 == c.0));
+    knobs.into_iter().chain(all).collect()
+}
+/// The controls that this plug-in can have written, with their places. Of a plug-in of
+/// others that are those that are enabled.
+pub(in crate::desktop) fn choices(track: &Track, slot: usize) -> Vec<(What, String, bool)> {
     let Ok(slot) = u8::try_from(slot) else {
         return vec![];
     };
-    let all = (0..BYPASSED).chain([BYPASSED]);
     let known = track.inserts.get(usize::from(slot));
-    let count = known
-        .and_then(|i| spec(&i.plugin))
-        .map_or(0, |s| s.params.len());
-    let all = all.filter(|&n| n == BYPASSED || usize::from(n) < count);
+    let ours = known.and_then(|i| spec(&i.plugin));
+    let ours = 0..ours.map_or(0, |s| s.params.len() as u32);
+    let theirs = known.and_then(|i| i.foreign.as_ref());
+    let theirs = theirs.into_iter().flat_map(|f| f.automated.keys().copied());
+    let all = ours.chain(theirs).chain([BYPASSED]);
     let all = all.filter_map(|n| {
         let (insert, p) = param(track, slot, n)?;
-        let on = insert.moves.contains_key(id_of(p));
-        Some((What::Plugin(slot, n), p.map_or("Bypass", |p| p.name), on))
+        let on = insert.moves.contains_key(&p.id());
+        Some((What::Plugin(slot, n), p.name().to_owned(), on))
     });
     all.collect()
 }
@@ -63,7 +121,7 @@ impl What {
     pub fn is_plugin(self) -> bool {
         matches!(self, Self::Plugin(..))
     }
-    fn plug(self, track: &Track) -> Option<(&Insert, Option<&'static Param>)> {
+    fn plug(self, track: &Track) -> Option<(&Insert, Own<'_>)> {
         match self {
             Self::Plugin(slot, place) => param(track, slot, place),
             _ => None,
@@ -81,7 +139,7 @@ impl What {
             return self.after(old, new);
         };
         let (_, to) = trail.insert(i, slot.into())?;
-        let same = old.inserts.get(usize::from(slot))?.plugin == new.inserts.get(to)?.plugin;
+        let same = old.inserts.get(usize::from(slot))?.kind() == new.inserts.get(to)?.kind();
         let own = Self::Plugin(u8::try_from(to).ok()?, place);
         (same && own.plug_line(new).is_some()).then_some(own)
     }
@@ -95,7 +153,7 @@ impl What {
         let Self::Plugin(slot, _) = self else {
             return true;
         };
-        let own = |t: &Track| Some(t.inserts.get(usize::from(slot))?.plugin.clone());
+        let own = |t: &Track| Some(t.inserts.get(usize::from(slot))?.kind());
         own(a).is_some() && own(a) == own(b)
     }
     /// Frozen audio has what its plug-ins did.
@@ -106,48 +164,67 @@ impl What {
         let (Self::Plugin(slot, _), Some((insert, p))) = (self, self.plug(track)) else {
             return String::new();
         };
-        let name = p.map_or("Bypass", |p| p.name);
-        format!("{} {} {name}", tracks::letter(slot.into()), insert.title())
+        let (slot, name) = (tracks::letter(slot.into()), p.name());
+        format!("{slot} {} {name}", insert.title())
     }
     pub(super) fn plug_reads(self, track: &Track, spot: f32) -> String {
         match self.plug(track) {
-            Some((_, Some(p))) => faces::written(p, p.at(spot)),
-            Some((_, None)) if spot > 0.5 => "bypassed".into(),
+            Some((_, Own::Ours(p))) => faces::written(p, p.at(spot)),
+            Some((_, Own::Theirs(_, c))) if c.steps => c.at(spot).to_string(),
+            Some((_, Own::Theirs(_, c))) => format!("{:.2}", c.at(spot)),
+            Some((_, Own::Bypass)) if spot > 0.5 => "bypassed".into(),
             _ => "on".into(),
         }
     }
     pub(super) fn plug_line(self, track: &Track) -> Option<Line> {
         let (insert, p) = self.plug(track)?;
-        let points = insert.moves.get(id_of(p))?.clone();
+        let points = insert.moves.get(&p.id())?.clone();
         Some(Line::Spot(Spots {
             rest: self.plug_rest(track)?,
             points,
-            switch: is_switch(p),
+            switch: p.is_switch(),
         }))
     }
     pub(super) fn plug_rest(self, track: &Track) -> Option<f32> {
         let (insert, p) = self.plug(track)?;
         Some(match p {
-            Some(p) => p.spot(insert.value(p)),
-            None => f32::from(u8::from(insert.bypass)),
+            Own::Ours(p) => p.spot(insert.value(p)),
+            Own::Theirs(id, c) => c.spot(insert.foreign.as_ref()?.values.get(id)?),
+            Own::Bypass => f32::from(u8::from(insert.bypass)),
         })
     }
     pub(super) fn plug_set(self, track: &mut Track, spot: f32) {
         let (Self::Plugin(slot, _), Some((_, p))) = (self, self.plug(track)) else {
             return;
         };
+        // One that is there already does not move by what the points round off.
+        let there = self.plug_rest(track) == Some(spot);
+        let to = match p {
+            Own::Theirs(id, c) => Some((id, c.at(spot))),
+            Own::Ours(_) | Own::Bypass => None,
+        };
+        let ours = match p {
+            Own::Ours(p) => Some(p),
+            _ => None,
+        };
         let insert = &mut track.inserts[usize::from(slot)];
-        match p {
-            Some(p) => insert.set(p, p.at(spot)),
-            None => insert.bypass = spot > 0.5,
+        match (to, ours) {
+            (Some((id, value)), _) => {
+                if let Some(own) = insert.foreign.as_mut().filter(|_| !there) {
+                    own.values.insert(id, value);
+                }
+            }
+            (None, Some(p)) => insert.set(p, p.at(spot)),
+            (None, None) => insert.bypass = spot > 0.5,
         }
     }
     pub(super) fn plug_give(self, track: &mut Track, points: Points) {
         let (Self::Plugin(slot, _), Some((_, p))) = (self, self.plug(track)) else {
             return;
         };
+        let id = p.id();
         let insert = &mut track.inserts[usize::from(slot)];
-        insert.moves.insert(id_of(p).into(), points);
+        insert.moves.insert(id, points);
     }
     /// Whether this control has a point at exactly this frame.
     pub(in crate::desktop) fn has_plug_point(self, track: &Track, frame: u64) -> bool {
@@ -293,7 +370,7 @@ impl Riding {
             let Some((_, p)) = what.plug(track) else {
                 continue;
             };
-            let id = id_of(p);
+            let id = &p.id();
             let Some(Line::Spot(line)) = self.line(doc, i, what) else {
                 continue;
             };
@@ -329,23 +406,65 @@ impl Studio {
         self.commit_pending_mix();
         let mut next = self.doc.clone().ok_or("open a session")?;
         let track = &mut next.tracks[i];
+        let mut left = vec![];
         for what in all {
-            let (What::Plugin(slot, _), Some((insert, p))) = (*what, what.plug(track)) else {
+            let What::Plugin(slot, place) = *what else {
                 continue;
             };
             if what.is_frozen(track) {
                 return Err(lane_edit::FROZEN.into());
             }
-            let (slot, id) = (usize::from(slot), id_of(p));
-            let known = insert.moves.contains_key(id);
-            let moves = &mut track.inserts[slot].moves;
-            if on && !known {
-                moves.insert(id.into(), Default::default());
-            } else if !on {
-                moves.remove(id);
+            let Some(insert) = track.inserts.get_mut(usize::from(slot)) else {
+                continue;
+            };
+            if let Some(own) = insert.foreign.as_mut().filter(|_| place != BYPASSED) {
+                if !on {
+                    let rest = own.values.get(place);
+                    left.extend(rest.map(|value| (own.instance, place, value)));
+                    own.automated.remove(&place);
+                } else if !own.automated.contains_key(&place) {
+                    let plugs = self.hosts.plugs().ok_or("the plug-in is not here")?;
+                    let hosting = plugs.hosting(own.instance);
+                    let knobs = hosting.ok_or("the plug-in is not open")?.knobs();
+                    let knob = knobs.iter().find(|k| k.id == place && offers(k));
+                    let Some(knob) = knob else { continue };
+                    let value = plugs.value(own, place).unwrap_or(knob.start);
+                    own.values.found(place, knob.fits(value));
+                    let [least, most] = knob.range();
+                    let control = Control {
+                        name: knob.name.clone(),
+                        least,
+                        most,
+                        steps: knob.kind.steps,
+                    };
+                    own.automated.insert(place, control);
+                }
+                let id = place.to_string();
+                match on {
+                    true => _ = insert.moves.entry(id).or_default(),
+                    false => _ = insert.moves.remove(&id),
+                }
+                continue;
+            }
+            let Some((_, p)) = what.plug(track) else {
+                continue;
+            };
+            let id = p.id();
+            let moves = &mut track.inserts[usize::from(slot)].moves;
+            match on {
+                true => _ = moves.entry(id).or_default(),
+                false => _ = moves.remove(&id),
             }
         }
-        if self.put_curves(next)? {
+        let changed = self.put_curves(next)?;
+        for (instance, id, value) in left {
+            // Its points may have left it anywhere.
+            let hosting = self.hosts.plugs().and_then(|p| p.hosting(instance));
+            if let Some(hosting) = hosting {
+                hosting.set(id, value).map_err(|e| e.to_string())?;
+            }
+        }
+        if changed {
             let how = if on { "enabled" } else { "disabled" };
             self.status = format!("Plug-in automation {how}");
         }
@@ -369,14 +488,26 @@ impl Studio {
                 continue;
             };
             match p {
-                None => rest.bypass = insert.bypass,
-                Some(p) => match insert.params.get(p.id) {
+                Own::Bypass => rest.bypass = insert.bypass,
+                // Below, all at once.
+                Own::Theirs(..) => {}
+                Own::Ours(p) => match insert.params.get(p.id) {
                     Some(&value) => drop(rest.params.insert(p.id.into(), value)),
                     None => drop(rest.params.remove(p.id)),
                 },
             }
         }
         rest.moves.clone_from(&now.inserts[slot].moves);
+        if let (Some(rest), Some(own)) = (&mut rest.foreign, &now.inserts[slot].foreign) {
+            // In the order in which they were set, which counts for them.
+            let set = std::mem::replace(&mut rest.values, own.values.clone());
+            for &(id, value) in set.all() {
+                let known = own.automated.contains_key(&id);
+                if !known && own.values.get(id) != Some(value) {
+                    rest.values.insert(id, value);
+                }
+            }
+        }
         if rest != now.inserts[slot] {
             self.edit_insert(i, slot, rest);
         }
