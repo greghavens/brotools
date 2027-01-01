@@ -15,14 +15,19 @@ use std::{
 const FORMAT: u32 = 1;
 /// Of posts that say what versions before this one do not know.
 const LATER: u32 = 2;
+const WITH_VIDEO: u32 = 3;
 /// What is not a track and is there once in a session, by the name it has for everybody.
 pub const TEMPO: &str = "00000000000000000000000000000001";
 pub const MARKERS: &str = "00000000000000000000000000000002";
 pub const GROUPS: &str = "00000000000000000000000000000003";
-pub const THINGS: [(&str, &str); 3] = [
+pub const VIDEO: &str = "00000000000000000000000000000004";
+const MOVIES: &str = "Shared Video";
+const MOVIE_TYPES: [&str; 4] = ["mov", "mp4", "m4v", "avi"];
+pub const THINGS: [(&str, &str); 4] = [
     (TEMPO, "Tempo and meter"),
     (MARKERS, "Memory locations"),
     (GROUPS, "Groups"),
+    (VIDEO, "Video"),
 ];
 pub fn is_thing(track: &str) -> bool {
     THINGS.iter().any(|t| t.0 == track)
@@ -163,6 +168,7 @@ pub struct Version {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 enum Thing {
+    Video(Option<Box<Video>>),
     Tempo {
         song: Song,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -356,6 +362,9 @@ impl What {
 impl What {
     /// Versions before this one say of the later format that they do not know it.
     fn format(&self) -> u32 {
+        if self.track() == Some(VIDEO) {
+            return WITH_VIDEO;
+        }
         let new = match self {
             Self::Withdraw { .. } => true,
             Self::Track(v) => {
@@ -402,7 +411,7 @@ impl Post {
             "join", "take", "release", "request", "withdraw", "without", "leave", "track", "say",
         ];
         let post = match serde_json::from_slice::<Self>(own) {
-            Ok(post) if (FORMAT..=LATER).contains(&post.format) => post,
+            Ok(post) if (FORMAT..=WITH_VIDEO).contains(&post.format) => post,
             // It is whole. Who made it and when stays the same in later versions of the
             // program, and so does what it is about. Only those can do what is not known.
             other => {
@@ -411,7 +420,7 @@ impl Post {
                 let what = what.and_then(|o| o.iter().next());
                 let name = what.map(|o| o.0.as_str()).or_else(|| head.what.as_str());
                 let name = name.ok_or("it is damaged")?;
-                if head.format <= LATER && (head.format < FORMAT || KNOWN.contains(&name)) {
+                if head.format <= WITH_VIDEO && (head.format < FORMAT || KNOWN.contains(&name)) {
                     return Err(match other {
                         Err(e) => format!("it is damaged: {e}").into(),
                         Ok(_) => "it was made by another version of Bro Tools".into(),
@@ -447,7 +456,13 @@ impl Post {
         };
         if let Some(thing) = &version.thing {
             let known = THINGS[thing.place()].0 == version.track;
-            let alone = version.tracks.is_empty() && version.media.is_empty();
+            let media = match thing {
+                Thing::Video(video) => {
+                    self.format == WITH_VIDEO && version.movie_files(video.as_deref())
+                }
+                _ => version.media.is_empty(),
+            };
+            let alone = version.tracks.is_empty() && media;
             let within = version.within.is_none() && version.tempos.is_empty();
             return known && alone && within && thing.valid() && version.base.iter().all(id);
         }
@@ -859,6 +874,44 @@ impl Reader {
     }
 }
 impl Version {
+    /// Only names derived from the exact list of content digests are legal.
+    fn movie_files(&self, video: Option<&Video>) -> bool {
+        if self.media.len() > FILES
+            || self.media.iter().any(|m| {
+                !is_hex(&m.sha256, 64) || !MOVIE_TYPES.contains(&m.end.as_str()) || m.bytes == 0
+            })
+        {
+            return false;
+        }
+        let listed = self
+            .media
+            .iter()
+            .map(|m| PathBuf::from(m.file()))
+            .collect::<BTreeSet<_>>();
+        let used = video
+            .into_iter()
+            .flat_map(|v| v.clips.iter().map(|s| s.media.clone()))
+            .collect::<BTreeSet<_>>();
+        listed.len() == self.media.len() && listed == used
+    }
+    /// Local paths for a fetched video track, including its original clip order.
+    pub fn local_video(&self) -> Result<Option<Box<Video>>> {
+        let Some(Thing::Video(video)) = &self.thing else {
+            return Err("choose a video post".into());
+        };
+        if !self.movie_files(video.as_deref()) {
+            return Err("invalid shared movie references".into());
+        }
+        let mut video = video.clone();
+        if let Some(v) = &mut video {
+            v.validate()?;
+            for shot in &mut v.clips {
+                shot.media = Path::new(MOVIES).join(&shot.media);
+            }
+        }
+        Ok(video)
+    }
+
     /// A version before this one has posted it, and nobody can tell from which tempo its
     /// places are.
     pub fn lacks_tempo(&self) -> bool {
@@ -892,6 +945,7 @@ impl Thing {
             Self::Tempo { .. } => 0,
             Self::Markers(_) => 1,
             Self::Groups { .. } => 2,
+            Self::Video(_) => 3,
         }
     }
     /// There is nothing of it yet.
@@ -906,6 +960,7 @@ impl Thing {
                 links.is_empty() && plain && (song.start, *bar_offset) == (0, 0)
             }
             Self::Markers(all) => all.is_empty(),
+            Self::Video(v) => v.is_none(),
             Self::Groups { groups, .. } => groups.is_empty(),
         }
     }
@@ -931,6 +986,9 @@ impl Thing {
                 crate::midi::Score::compile(&check).is_ok()
             }
             Self::Markers(all) => Location::validate(all).is_ok(),
+            Self::Video(v) => v
+                .as_ref()
+                .is_none_or(|v| v.name.len() <= 1000 && v.validate().is_ok()),
             Self::Groups {
                 groups,
                 members,
@@ -1063,6 +1121,7 @@ impl Session {
     }
     fn thing(&self, track: &str) -> Option<Thing> {
         Some(match track {
+            VIDEO => Thing::Video(self.video.clone()),
             TEMPO => {
                 let mut song = self.gathered();
                 song.was.clear();
@@ -1172,6 +1231,65 @@ impl Session {
         member.things.push(stake);
         Ok(())
     }
+    /// Post clips and timing with one verified copy of every referenced movie.
+    /// An absent track is an explicit removal, leaving previous media intact.
+    pub fn post_video(
+        &self,
+        project: &Path,
+        base: Option<PostId>,
+        reader: &mut Reader,
+    ) -> Result<Stake> {
+        let member = self.member().ok_or("this session is not shared")?;
+        let folder = inside(&member.folder, MEDIA)?;
+        let mut video = self.video.clone();
+        let mut media = BTreeMap::new();
+        if let Some(track) = &mut video {
+            track.validate()?;
+            let mut seen = BTreeMap::<PathBuf, String>::new();
+            for shot in &mut track.clips {
+                let file = video::movie_file(&shot.media, project);
+                if let Some(name) = seen.get(&file) {
+                    shot.media = name.into();
+                    continue;
+                }
+                if seen.len() >= FILES {
+                    return Err("too many movies to post".into());
+                }
+                let ext = file
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !MOVIE_TYPES.contains(&ext.as_str()) || size(&file)? == 0 {
+                    return Err("choose a MOV, MP4, M4V or AVI movie".into());
+                }
+                let expected = shot
+                    .media
+                    .strip_prefix(MOVIES)
+                    .ok()
+                    .and_then(Path::file_stem)
+                    .and_then(|s| s.to_str())
+                    .filter(|s| is_hex(s, 64));
+                let one = give_as(&file, expected, &folder, &ext)?;
+                let name = one.file();
+                shot.media = PathBuf::from(&name);
+                seen.insert(file, name.clone());
+                media.insert(name, one);
+            }
+        }
+        let version = Version {
+            track: VIDEO.into(),
+            name: "Video".into(),
+            base,
+            tracks: vec![],
+            media: media.into_values().collect(),
+            within: None,
+            tempos: vec![],
+            thing: Some(Thing::Video(video)),
+        };
+        let id = member.send(reader, What::Track(Box::new(version)))?;
+        self.thing_as(VIDEO, id)
+    }
     /// Posts one of `THINGS`. `set_thing` does the rest on the session itself.
     pub fn post_thing(
         &self,
@@ -1180,6 +1298,9 @@ impl Session {
         reader: &mut Reader,
     ) -> Result<Stake> {
         let member = self.member().ok_or("this session is not shared")?;
+        if track == VIDEO {
+            return Err("use post_video with the session path".into());
+        }
         let name = THINGS.iter().find(|t| t.0 == track);
         let version = Version {
             track: track.into(),
@@ -1318,6 +1439,13 @@ impl Session {
             done.map_err(|e| Refused::Later(e.to_string()))
         };
         if version.thing.is_some() {
+            if version.track == VIDEO {
+                version
+                    .local_video()
+                    .map_err(|e| Refused::Never(e.to_string()))?;
+                self.fetch_shared(project, version)
+                    .map_err(|e| Refused::Later(e.to_string()))?;
+            }
             if version.track == TEMPO {
                 search(self, pool)?;
             }
@@ -1345,8 +1473,13 @@ impl Session {
     }
     fn fetch_shared(&self, project: &Path, version: &Version) -> Result<BTreeMap<PathBuf, String>> {
         let member = self.member().ok_or("this session is not shared")?;
-        let folder = parent(project).join(LOADED);
-        fs::create_dir_all(&folder)?;
+        let name = if version.track == VIDEO {
+            MOVIES
+        } else {
+            LOADED
+        };
+        fs::create_dir_all(parent(project).join(name))?;
+        let folder = inside(parent(project), name)?;
         let mut known = BTreeMap::new();
         for media in &version.media {
             let name = media.file();
@@ -1356,6 +1489,7 @@ impl Session {
                 size(&from)?;
                 put(&folder, &name, |f| copied(&from, media, f))?;
             }
+            size(&to)?;
             copied(&to, media, &mut std::io::sink())?;
             known.insert(PathBuf::from(&name), media.sha256.clone());
         }
@@ -1570,6 +1704,13 @@ impl Session {
                 Ok(())
             }
             // These wait for the tracks that come along.
+            Thing::Video(_) => {
+                self.video = one
+                    .version
+                    .local_video()
+                    .map_err(|e| Refused::Never(e.to_string()))?;
+                Ok(())
+            }
             Thing::Groups { .. } => Ok(()),
         }
     }
@@ -1814,13 +1955,16 @@ fn give(from: &Path, known: Option<&str>, folder: &Path) -> Result<Media> {
         .unwrap_or_default();
     let end = end.to_lowercase();
     let end = ENDS.iter().find(|e| **e == end).unwrap_or(&"wav");
+    give_as(from, known, folder, end)
+}
+fn give_as(from: &Path, known: Option<&str>, folder: &Path, end: &str) -> Result<Media> {
     let sha256 = file_sha256(from)?;
     if known.is_some_and(|k| k != sha256) {
         return Err(format!("{} is not the recording it was", from.display()).into());
     }
     let media = Media {
         sha256,
-        end: (*end).to_owned(),
+        end: end.to_owned(),
         bytes: from.metadata()?.len(),
     };
     if !folder.join(media.file()).exists() {
