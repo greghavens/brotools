@@ -327,7 +327,9 @@ pub fn export(
     (project, pool): (&Path, &MediaPool),
     to: &Path,
 ) -> Result<Export> {
-    let whole = session;
+    // A frozen track has the clips of its notes there, and not what it sounds like.
+    let mut whole = session.clone();
+    whole.tracks.iter_mut().for_each(|t| t.frozen = None);
     let mut session = session.without_note_clips();
     // Each track is known by this, whatever is joined or left out on the way.
     for (n, track) in (0..).zip(&mut session.tracks) {
@@ -428,7 +430,7 @@ pub fn export(
             Kind::Instrument => {
                 let narrow = t.pan.is_some_and(|p| p.right.is_none());
                 let own = t.origin.and_then(|n| usize::try_from(n).ok());
-                let part = |n: usize| notes::part((whole, &plays), &score, &note_clips[n], n);
+                let part = |n: usize| notes::part((&whole, &plays), &score, &note_clips[n], n);
                 let own = own.map(part);
                 match (timed, narrow, own) {
                     (false, ..) => "as the tempo map stays out, which its notes need",
