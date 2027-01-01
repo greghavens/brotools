@@ -291,6 +291,32 @@ fn edits_made_meanwhile_are_not_lost() {
     );
     assert_eq!(rig.spans().len(), 1);
     assert_eq!(rig.files().len(), files.len());
+    for worker_error in [false, true] {
+        let mut rig = Rig::new("trim");
+        rig.studio.selection = Some((0, 0));
+        let mut own = rig.studio.suites.open.remove(0);
+        own.playlist = false;
+        if worker_error {
+            rig.studio.doc.as_mut().unwrap().tracks[0].clips[0].media = "missing.wav".into();
+            rig.studio.pool = MediaPool::default();
+        }
+        let files = rig.files();
+        rig.studio.begin_audiosuite(&own, false).unwrap();
+        rig.studio.suites.open.push(own);
+        if !worker_error {
+            rig.studio.doc.as_mut().unwrap().tracks[0].clips.pop();
+        }
+        let before = rig.studio.doc.clone();
+        rig.wait();
+        assert!(
+            rig.studio.status.starts_with("Error"),
+            "{}",
+            rig.studio.status
+        );
+        assert_eq!(rig.files(), files);
+        assert_eq!(rig.studio.doc, before);
+        assert_eq!(rig.studio.history.done(), 0);
+    }
 }
 #[test]
 fn cancelling_changes_nothing() {
