@@ -84,7 +84,10 @@ impl Studio {
         }
     }
     pub(super) fn go_to_location(&mut self, location: &Location) -> Result<()> {
-        self.picked();
+        // Apart from the Timeline nothing else is chosen.
+        if self.split.is_none() {
+            self.picked();
+        }
         if location.end.is_some()
             || self
                 .cycle
