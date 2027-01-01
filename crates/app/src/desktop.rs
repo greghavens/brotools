@@ -2029,7 +2029,7 @@ impl Studio {
                         None => self.pick_made(&pasted.clips),
                     }
                     self.status = "Pasted range".into();
-                    self.status += follow::left_out(pasted.missing);
+                    self.status += &follow::left_out(pasted.missing);
                     return Ok(());
                 }
                 let (chosen, made, missing) = if matches!(a, Action::Duplicate) {
@@ -2066,7 +2066,7 @@ impl Studio {
                 // The same clips from the side that was asked for.
                 self.selection = self.selection.map(|_| chosen);
                 self.status = "Inserted audio reference · Overlaps sum".into();
-                self.status += follow::left_out(missing);
+                self.status += &follow::left_out(missing);
             }
             edit => {
                 let Some(mut next) = self.doc.clone() else {
