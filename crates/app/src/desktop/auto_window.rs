@@ -119,7 +119,15 @@ impl Studio {
     pub(super) fn set_writing(&mut self, next: Writing) {
         self.advance();
         self.riding.writing = next;
+        let audition = self.riding.memory.previewed() || self.riding.memory.sounds();
+        if audition && let Some(doc) = &self.doc {
+            self.riding.prune_memory(doc);
+        }
         self.hold_back(|riding, doc, i, what| riding.bar(doc, i, what).is_some());
+        if audition {
+            self.mix();
+            self.update_inserts();
+        }
         self.ready_writes();
     }
     /// Keeps a part of a track from being written, or lets it be.
