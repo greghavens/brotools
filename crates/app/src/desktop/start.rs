@@ -2,7 +2,7 @@
 //! key of the keypad can be told from the same one in the number row.
 use super::*;
 use eframe::UserEvent;
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, StartCause, WindowEvent},
@@ -56,15 +56,25 @@ fn place(code: KeyCode) -> PhysicalKey {
     }
 }
 /// The window with the keys of the keypad marked.
-struct Marked<A>(A, ModifiersState);
+/// Each window has told of what is held since it has the focus.
+struct Marked<A>(A, HashMap<WindowId, ModifiersState>);
 impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<A> {
     fn window_event(&mut self, on: &ActiveEventLoop, id: WindowId, mut event: WindowEvent) {
-        if let WindowEvent::ModifiersChanged(held) = &event {
-            self.1 = held.state();
+        match &event {
+            WindowEvent::ModifiersChanged(held) => drop(self.1.insert(id, held.state())),
+            WindowEvent::Focused(_) | WindowEvent::Destroyed => drop(self.1.remove(&id)),
+            _ => {}
         }
-        if let WindowEvent::KeyboardInput { event, .. } = &mut event {
+        if let WindowEvent::KeyboardInput {
+            event,
+            is_synthetic,
+            ..
+        } = &mut event
+        {
             let plain = event.key_without_modifiers();
-            if is_started(self.1, &plain) {
+            // A key that is only told of again was not pressed here.
+            let held = self.1.get(&id).filter(|_| !*is_synthetic);
+            if held.is_some_and(|held| is_started(*held, &plain)) {
                 (event.physical_key, event.logical_key) = (PhysicalKey::Code(START), plain);
             } else if let PhysicalKey::Code(code) = event.physical_key {
                 event.physical_key = place(code);
@@ -88,6 +98,7 @@ impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<
         self.0.about_to_wait(on);
     }
     fn suspended(&mut self, on: &ActiveEventLoop) {
+        self.1.clear();
         self.0.suspended(on);
     }
     fn exiting(&mut self, on: &ActiveEventLoop) {
@@ -138,7 +149,7 @@ pub(super) fn run(options: eframe::NativeOptions, app: eframe::AppCreator<'_>) -
     });
     let window = eframe::create_native("Bro Tools", options, app, &events);
     events
-        .run_app(&mut Marked(window, ModifiersState::empty()))
+        .run_app(&mut Marked(window, HashMap::new()))
         .map_err(told)?;
     let why = REASON.0.lock().ok().and_then(|mut kept| kept.take());
     match why {
