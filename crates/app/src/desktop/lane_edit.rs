@@ -592,6 +592,7 @@ impl Studio {
                     !in_editor() || change.both().is_some_and(|(own, sound, _)| sound && !own)
                 }
                 Command::Special(Special::Merge) => true,
+                Command::Special(Special::Markers) => false,
                 Command::Special(Special::Paste { .. }) => !self.holds_curves(),
                 Command::Special(Special::Clear(_) | Special::Thin | Special::ToCurrent) => false,
                 Command::Color(Paint::Tracks, _) | Command::Move(..) => false,
