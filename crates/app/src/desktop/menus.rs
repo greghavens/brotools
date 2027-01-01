@@ -119,6 +119,13 @@ impl Studio {
                         ui.close();
                         self.ask_video();
                     }
+                    if ui
+                        .add_enabled(open, egui::Button::new("Optimized Movie…"))
+                        .clicked()
+                    {
+                        ui.close();
+                        self.ask_optimized_movie();
+                    }
                 });
                 ui.menu_button("Export", |ui| {
                     let export = egui::Button::new("PTX Session…");
