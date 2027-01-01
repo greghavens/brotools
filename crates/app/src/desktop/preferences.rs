@@ -365,6 +365,7 @@ impl Studio {
             self.end_playback("End of session");
         }
         self.cursor = self.cursor.min(end);
+        self.clamp_split(end);
         self.dynamic.at = self.dynamic.at.min(end);
         self.ears.stale();
         self.prepare_again();
