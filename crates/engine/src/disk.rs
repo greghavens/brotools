@@ -241,6 +241,43 @@ impl Recording {
             kind: Kind::Disk(Arc::new(own)),
         }
     }
+    /// Compute each page once, in order, so seeks and splits preserve filter and detector history.
+    pub fn processed(
+        left: &Media,
+        right: Option<&Media>,
+        channel: Option<u8>,
+        cache: &Arc<Cache>,
+        mut process: impl FnMut(&mut [Frame]) -> Result<()>,
+    ) -> Result<Media> {
+        let frames = right.map_or(left.len(), |r| r.len().min(left.len()));
+        let file = tempfile::tempfile_in(audio_cache_directory()?)?;
+        let mut out = std::io::BufWriter::with_capacity(PAGE * 8, file);
+        let mut summary = sound::Gathering::default();
+        for first in (0..frames).step_by(PAGE) {
+            let range = first..(first + PAGE).min(frames);
+            let mut audio = left.part(range.clone())?.into_owned();
+            if let Some(right) = right {
+                for (frame, other) in audio.iter_mut().zip(right.part(range)?.iter()) {
+                    frame[1] = other[1];
+                }
+            } else if let Some(channel) = channel {
+                for frame in &mut audio {
+                    *frame = [frame[usize::from(channel)]; 2];
+                }
+            }
+            process(&mut audio)?;
+            summary.add(&audio);
+            for sample in audio.iter().flatten() {
+                if !sample.is_finite() {
+                    return Err("non-finite Clip Effects output".into());
+                }
+                out.write_all(&sample.to_le_bytes())?;
+            }
+        }
+        let file = out.into_inner().map_err(|e| e.into_error())?;
+        let from = From::Decoded(Mutex::new(file), Arc::new(summary.finish()));
+        Ok(Self::media(from, frames, cache))
+    }
     /// One of these that are stretched, made as it is needed.
     pub fn warped(sounds: &Arc<Sounds>, own: usize, cache: &Arc<Cache>) -> Media {
         Self::media(From::Warp(sounds.clone(), own), sounds.length, cache)
