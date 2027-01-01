@@ -785,7 +785,7 @@ impl Session {
         };
         let clips = self.tracks.iter().any(muted);
         let notes = self.tracks.iter().any(quiet);
-        if !clips && !notes {
+        if !clips && !notes && !self.has_midi_properties() {
             return Ok(Cow::Borrowed(self));
         }
         let mut doc = self.clone();
@@ -817,6 +817,10 @@ impl Session {
                 let mut omit = omit.into_iter();
                 Arc::make_mut(&mut midi.events).retain(|_| !omit.next().unwrap_or(false));
             }
+        }
+        if doc.has_midi_properties() {
+            doc = doc.without_note_clips();
+            doc.project_midi_properties()?;
         }
         doc.minimum_frames = Some(self.end()?);
         Ok(Cow::Owned(doc))
