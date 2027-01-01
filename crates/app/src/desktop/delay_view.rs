@@ -136,7 +136,13 @@ impl Delays {
     }
 }
 /// Draws it and returns what the hand asks for.
-pub(super) fn show(ui: &mut egui::Ui, area: Rect, view: &View, own: DelayProps) -> Option<Ask> {
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    area: Rect,
+    view: &View,
+    own: DelayProps,
+    monitor: Option<arm::Lamp>,
+) -> Option<Ask> {
     let row = |n: usize| {
         let top = area.min + vec2(0., 15. * n as f32);
         Rect::from_min_size(top, vec2(area.width(), 14.))
@@ -210,7 +216,38 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, view: &View, own: DelayProps) 
     });
     edit.on_hover_text("User offset · later, or earlier below zero");
 
-    let press = number(ui, 2, "cmp", color(false, NUMBER), view.waits.held);
+    let bypass = monitor.is_some_and(|l| (l.input || l.on || l.now || l.punch) && !l.aligned);
+    let frames = if bypass { 0 } else { view.waits.held };
+    let ink = if monitor.is_some_and(|l| l.aligned) {
+        toolbar::BLUE
+    } else {
+        NUMBER
+    };
+    let press = number(ui, 2, "cmp", color(bypass, ink), frames);
+    if let Some(lamp) = monitor {
+        let keys = window::click_keys(&press);
+        let mut toggle = press.clicked() && keys.command && start::is_held(keys);
+        press.context_menu(|ui| {
+            let mut force = lamp.aligned;
+            if ui
+                .checkbox(&mut force, "Force Delay Compensation")
+                .changed()
+            {
+                toggle = true;
+                ui.close();
+            }
+        });
+        if toggle {
+            let reach = if keys.alt {
+                arm::Reach::Every
+            } else if keys.shift {
+                arm::Reach::Picked
+            } else {
+                arm::Reach::One
+            };
+            return Some(Ask::Arm(arm::Press::Timing(reach)));
+        }
+    }
     press.on_hover_text("Delay that keeps the track in time with the others");
     (to != own).then_some(Ask::Delay(to)).or(drawn)
 }
