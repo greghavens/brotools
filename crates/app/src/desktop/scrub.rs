@@ -22,6 +22,7 @@ pub(super) struct Scrub {
     place: f64,
     /// The speed of Shuttle Lock, which goes on without a hand.
     lock: Option<f64>,
+    held: bool,
 }
 impl Scrub {
     pub fn heard(&self) -> u64 {
@@ -69,6 +70,35 @@ pub(super) fn under(
 impl Studio {
     /// Begins at this frame. Only tracks of recordings are heard, and no more than two.
     pub(super) fn begin_scrub(&mut self, tracks: Vec<usize>, x: f32, at: u64) -> Result<()> {
+        self.begin_aim(tracks, x, Aim::new(at), None)
+    }
+    pub(super) fn held_shuttle(&mut self, request: Option<(f64, bool)>) {
+        let held = self.scrub.as_ref().is_some_and(|s| s.held);
+        if held {
+            self.hush_scrub();
+        }
+        let Some((speed, repeat)) = request else {
+            return;
+        };
+        let Some(range) = self.time_range() else {
+            self.status = "Select an Edit range for Shuttle".into();
+            return;
+        };
+        let tracks = self
+            .span
+            .as_ref()
+            .into_iter()
+            .flat_map(|s| s.tracks())
+            .filter(|&i| self.doc.as_ref().is_some_and(|d| board::seen(d, i)))
+            .collect();
+        let done = Aim::selected(range, speed, repeat)
+            .and_then(|aim| self.begin_aim(tracks, 0., aim, Some(speed)));
+        if let Err(e) = done {
+            self.status = format!("Error · {e}");
+        }
+    }
+    fn begin_aim(&mut self, tracks: Vec<usize>, x: f32, aim: Aim, held: Option<f64>) -> Result<()> {
+        let at = aim.heard();
         if self.recording.is_some() || self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
@@ -79,7 +109,7 @@ impl Studio {
         if tracks.is_empty() {
             return Err("only audio tracks can be scrubbed".into());
         }
-        let aim = Arc::new(Aim::new(at));
+        let aim = Arc::new(aim);
         let player = self.sounding(|s| doc.scrub(&s.path, &mut s.pool, &tracks, &aim))?;
         self.quiet_auditions();
         let play = match self.deaf() {
@@ -93,7 +123,8 @@ impl Studio {
             from: x,
             last: x,
             place: at as f64,
-            lock: None,
+            lock: held,
+            held: held.is_some(),
         });
         Ok(())
     }
@@ -196,7 +227,7 @@ impl Studio {
     }
     /// The speed of the lock, if there is one.
     pub(super) fn locked(&self) -> Option<f64> {
-        self.scrub.as_ref()?.lock
+        self.scrub.as_ref().filter(|s| !s.held)?.lock
     }
     fn shuttle(&mut self, speed: f64) {
         if self.locked().is_none() {
