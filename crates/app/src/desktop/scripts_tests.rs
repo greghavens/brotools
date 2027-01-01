@@ -3,6 +3,45 @@ use super::*;
 use std::sync::mpsc::channel;
 
 #[test]
+fn script_exports_use_new_paths_and_exact_ranges() -> Result<()> {
+    let mut w = tools::tests::Window::new()?;
+    let dir = tempfile::tempdir()?;
+    let wav = dir.path().join("Bar.wav");
+    let ask = |s: &mut Studio, line: Value| s.script(line.as_object().unwrap());
+    for bad in [
+        json!({"command":"bounce","file":wav,"start":20}),
+        json!({"command":"bounce","file":wav,"start":30,"end":20}),
+        json!({"command":"bounce","file":wav,"source":"Missing"}),
+    ] {
+        assert!(ask(&mut w.studio, bad).is_err());
+    }
+    let range = json!({"command":"bounce","file":wav,"start":100,"end":2500,"source":"Master"});
+    assert!(matches!(
+        ask(&mut w.studio, range.clone())?,
+        Made::Later(Wait::Bounce)
+    ));
+    let until = Instant::now() + Duration::from_secs(30);
+    while w.studio.rendering() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+        w.frame(vec![]);
+    }
+    assert_eq!(hound::WavReader::open(&wav)?.duration(), 2400);
+    assert!(ask(&mut w.studio, range).is_err());
+    ask(
+        &mut w.studio,
+        json!({"command":"new_track","name":"Keys","kind":"instrument"}),
+    )?;
+    let mid = dir.path().join("Keys.mid");
+    let midi = json!({"command":"export_midi","file":mid});
+    ask(&mut w.studio, midi.clone())?;
+    let original = std::fs::read(&mid)?;
+    assert!(original.starts_with(b"MThd"));
+    assert!(ask(&mut w.studio, midi).is_err());
+    assert_eq!(std::fs::read(&mid)?, original);
+    Ok(())
+}
+#[test]
 fn scripts_pause_and_exchange_only_saved_sessions() -> Result<()> {
     let mut room = hear::tests::Room::new()?;
     let ask = |studio: &mut Studio, line: Value| -> Result<Value> {
@@ -80,6 +119,15 @@ fn a_script_works_on_the_session_as_the_window_does() -> Result<()> {
         let all = heard.try_iter();
         all.map(|a| serde_json::from_str(&a).unwrap()).collect()
     };
+    let original = studio.path.clone();
+    let closed = ask(
+        studio,
+        &[json!({"command":"close"}), json!({"command":"session"})],
+    );
+    assert_eq!(closed.len(), 2, "{closed:?}");
+    assert_eq!(closed[1]["result"]["open"], false);
+    let reopened = ask(studio, &[json!({"command":"open","file":original})]);
+    assert_eq!(reopened[0]["result"]["open"], true, "{reopened:?}");
     let before = studio.doc.clone().unwrap();
     let made = ask(
         studio,
