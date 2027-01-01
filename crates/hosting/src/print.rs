@@ -3,6 +3,7 @@
 use super::{
     Frame, Helper, Result as Done,
     drive::Drive,
+    far::heed,
     keep::{Ear, Line, Ready, seconds, start},
     plugs::Finder,
     settings::{Base, lock},
@@ -59,6 +60,7 @@ impl Print {
             base: Base {
                 state: kept.state.as_ref().map(|s| s.0.clone()),
                 values: kept.values.all().to_vec(),
+                keyed: place.keyed,
                 ..Base::default()
             },
             watch: place.watch.cloned(),
@@ -129,6 +131,7 @@ impl Print {
         let ask = ready.line.stream().map_err(|e| failed(&e))?;
         Guard::watch(&guard).map_err(|e| failed(&e))?;
         Ok(Near {
+            keyed: ready.base.keyed && ready.key.is_some(),
             _ready: ready,
             guard,
             ask,
@@ -206,6 +209,8 @@ struct Near {
     tail: Arc<AtomicU32>,
     known: u32,
     fill: Block,
+    /// The sound for its key input goes along.
+    keyed: bool,
     drive: Drive,
     at: usize,
     tale: Tale,
@@ -256,12 +261,17 @@ impl Near {
 }
 impl Outside for Near {
     fn run(&mut self, audio: &mut [Frame]) {
-        for frame in audio {
+        self.run_keyed(audio, None);
+    }
+    fn run_keyed(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) {
+        for (n, frame) in audio.iter_mut().enumerate() {
             if self.at == 0 {
+                self.fill.key = self.keyed.then_some([[0.; 2]; BLOCK]);
                 self.drive.begin(&mut self.fill.rides);
             }
             self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;
+            heed(&mut self.fill, self.at, key.and_then(|k| k.get(n)));
             *frame = self.made[self.at];
             self.at += 1;
             if self.at < BLOCK {
