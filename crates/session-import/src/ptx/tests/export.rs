@@ -1498,6 +1498,63 @@ fn instrument_tracks_go_along_in_an_export() {
     assert_eq!(score.frame_at_tick(onset.tick).unwrap(), 48_001);
     let pedal = events.iter().find(|e| e.status >> 4 == 11).unwrap();
     assert_eq!(score.frame_at_tick(pedal.tick).unwrap(), 24_001);
+    let too_late = super::super::MAX_FRAME + 2;
+    for (tick, sample, unusual) in [(too_late * 40, too_late, false), (960_040, 24_001, true)] {
+        let mut tree = super::super::tree::Document::read(&raw).unwrap();
+        let mut table = super::super::fresh::tempo_table(&[(tick, 120.)], sample).unwrap();
+        if unusual {
+            let at = table.windows(5).position(|w| w == b"TMS\x01\0").unwrap();
+            table[at + 10] = 2;
+        }
+        *tree.table(0x2028).unwrap().flat().unwrap() = table;
+        let decoded = Document::decode(&tree.write().unwrap()).unwrap();
+        assert_eq!((decoded.first_tempo_sample, decoded.song_start), (0, 0));
+    }
+    let mut changing = now.clone();
+    let tempo = |tick, micros: u32| Event {
+        meta: Some(0x51),
+        ..event(tick, 0xff, &micros.to_be_bytes()[1..])
+    };
+    Arc::make_mut(changing.song.as_mut().unwrap()).events = vec![
+        tempo(0, 500_000),
+        tempo(720, 750_000),
+        tempo(1_440, 400_000),
+    ];
+    let to = dir.path().join("TempoChanges");
+    let made = as_built(|| export(&changing, (&project, &MediaPool::default()), &to)).unwrap();
+    assert!(
+        !made
+            .missing
+            .iter()
+            .any(|(owner, _)| owner == "Session" || owner == "Keys"),
+        "{:?}",
+        made.missing
+    );
+    let back = open(&made.finish().unwrap(), &Choices::default())
+        .unwrap()
+        .session;
+    let timed = |session: &Session| {
+        let score = brotools_engine::midi::Score::compile(session).unwrap();
+        let track = session.tracks.iter().find(|t| t.name == "Keys").unwrap();
+        track
+            .midi
+            .as_ref()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.meta.is_none())
+            .map(|e| {
+                (
+                    score.frame_at_tick(e.tick).unwrap(),
+                    e.status,
+                    e.data.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = timed(&changing);
+    assert_eq!(expected.len(), 8);
+    assert_eq!(timed(&back), expected);
     // A placement before the first bar cannot be represented by unsigned
     // song ticks. Preserve its absolute time, including the opening pedal.
     for (label, tick, sample) in [
