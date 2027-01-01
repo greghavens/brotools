@@ -810,17 +810,18 @@ fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
     desk.locate();
     let windows = |desk: &mut Desk, name: char| {
         let (key, place) = match name {
-            '/' => (Key::Slash, None),
-            '+' => (Key::Plus, None),
-            _ => return desk.frame(vec![egui::Event::Text("*".into())]),
+            '/' => (Key::Slash, Key::F18),
+            '+' => (Key::Plus, Key::Plus),
+            _ => (Key::F17, Key::F17),
         };
-        desk.frame(vec![egui::Event::Key {
+        let key = egui::Event::Key {
             key,
-            physical_key: place,
+            physical_key: Some(place),
             pressed: true,
             repeat: false,
             modifiers: Default::default(),
-        }]);
+        };
+        desk.frame(vec![key, egui::Event::Text(name.into())]);
     };
     let hidden = |desk: &Desk, on| {
         let mut doc = desk.room.studio.doc.clone().unwrap();
@@ -851,7 +852,13 @@ fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
     assert!(desk.room.studio.memory.dialog.is_none());
     let own = desk.room.studio.doc.as_ref().unwrap();
     let own = own.locations.iter().find(|l| l.number == 2).unwrap();
-    assert!(own.general.hidden.as_ref().unwrap().contains(&name));
+    assert!(own.general.hidden.as_ref().unwrap()[&name]);
+    // It knows the track by another name too, and not one that came since.
+    let doc = desk.room.studio.doc.as_mut().unwrap();
+    doc.rename_tracks(&[(0, "Other".to_owned())].into())?;
+    doc.add_folder("New", doc.tracks.len(), false)?;
+    let new = doc.tracks.iter().position(|t| t.name == "New").unwrap();
+    doc.tracks[new].props.hidden = true;
     // All of it is another way now, and comes back by the keys.
     let doc = hidden(&desk, false);
     desk.room.studio.doc = Some(doc);
@@ -865,7 +872,9 @@ fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
     desk.press(".2.");
     desk.frame(vec![]);
     let studio = &desk.room.studio;
-    assert!(studio.doc.as_ref().unwrap().tracks[0].props.hidden);
+    let tracks = &studio.doc.as_ref().unwrap().tracks;
+    let hidden = tracks.iter().filter(|t| t.props.hidden).map(|t| &*t.name);
+    assert!(hidden.eq(["Other", "New"]));
     assert_eq!(studio.rolls.amounts, [500, 700]);
     assert_eq!(studio.heights.get(&0), Some(&193.));
     assert!((studio.density() / stored - 1.).abs() < 0.01);
@@ -878,6 +887,23 @@ fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
     desk.press(".");
     windows(&mut desk, '+');
     assert_eq!(desk.room.studio.memory.current, Some(12));
+    // One without a place stays when the bars move to a later start and back.
+    let mut doc = desk.room.studio.doc.clone().unwrap();
+    doc.locations.push(Location {
+        number: 99,
+        name: "Nowhere".into(),
+        general: Box::new(brotools_engine::General {
+            timeless: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let along = brotools_engine::Along::Bars { samples: true };
+    for to in [24_000, 0] {
+        doc.move_song_start(to, along, None)?;
+        let own = doc.locations.iter().find(|l| l.number == 99);
+        assert_eq!(own.map(|l| l.start), Some(0));
+    }
     // It is all in the file, and a session without any of it has nothing new.
     let doc = desk.room.studio.doc.clone().unwrap();
     let again = serde_json::from_str::<Session>(&serde_json::to_string(&doc)?)?;
