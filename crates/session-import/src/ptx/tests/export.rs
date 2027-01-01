@@ -663,3 +663,91 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
     near(send.pan.unwrap().right.unwrap(), 0.75);
     assert!(!send.gain_points.is_empty() && send.mute_points.len() == 2);
 }
+
+/// Notes at ticks, a clip for each phrase, a fader, a send, and what stays out.
+#[test]
+fn instrument_tracks_go_along_in_an_export() {
+    use brotools_engine::{Send, midi::Event};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("Own");
+    fs::create_dir_all(&home).unwrap();
+    wav(&home.join("Voice.wav"), 1, 60_000);
+    let project = home.join("Own.brotools");
+    let mut now = Session::stems(&project, &[home.join("Voice.wav")]).unwrap();
+    let event = |tick, status, data: &[u8]| Event {
+        tick,
+        status,
+        meta: None,
+        data: data.to_vec(),
+        was: None,
+    };
+    let end = Event {
+        meta: Some(0x2f),
+        ..event(3_840, 0xff, &[])
+    };
+    let events = vec![
+        event(0, 0xb0, &[64, 127]),
+        // Key and velocity look like the start of a block.
+        event(480, 0x90, &[90, 90]),
+        event(600, 0x90, &[64, 100]),
+        event(960, 0x80, &[90, 64]),
+        event(1_441, 0x80, &[64, 0]),
+        event(1_920, 0x90, &[60, 1]),
+        event(2_880, 0x80, &[60, 64]),
+        end,
+    ];
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    keys.midi = Some(brotools_engine::midi::MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: Arc::new(events),
+    });
+    (keys.gain, keys.mute) = (0.5011872, true);
+    keys.routing.output = Some("Hall".into());
+    keys.routing.sends = vec![Send {
+        bus: "Hall".into(),
+        gain: 0.5011872,
+        ..Default::default()
+    }];
+    now.tracks.insert(0, keys);
+    now.tracks.push(Track::auxiliary("Hall".into()));
+    now.bind_media(&project).unwrap();
+
+    let to = dir.path().join("Song");
+    let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
+    let lost = [
+        "its instrument. It is silent there until you insert one",
+        "its controllers, like the sustain pedal",
+    ];
+    assert_eq!(
+        made.missing,
+        [("Keys".to_owned(), lost.map(String::from).to_vec())]
+    );
+    let path = made.finish().unwrap();
+    check::indexed(&fs::read(&path).unwrap()).unwrap();
+    let there = open(&path, &Choices::default()).unwrap().session;
+    let names = there.tracks.iter().map(|t| t.name.as_str());
+    assert_eq!(names.collect::<Vec<_>>(), ["Keys", "Voice", "Hall"]);
+    let keys = &there.tracks[0];
+    assert!(keys.mute && (keys.gain - 0.5011872).abs() < 1e-4);
+    assert_eq!(keys.routing.output.as_deref(), Some("Hall"));
+    assert_eq!(keys.routing.sends.len(), 1);
+    let midi = keys.midi.as_ref().unwrap();
+    let notes = midi.events.iter().filter(|e| e.meta.is_none());
+    // Opening has 32,000 ticks to a quarter note.
+    let notes = notes.map(|e| (e.tick * 480, e.status >> 4, e.data[0], e.data[1]));
+    let q = 32_000;
+    assert_eq!(
+        notes.collect::<Vec<_>>(),
+        [
+            (480 * q, 9, 90, 90),
+            (600 * q, 9, 64, 100),
+            (960 * q, 8, 90, 0),
+            (1_441 * q + 160, 8, 64, 0),
+            (1_920 * q, 9, 60, 1),
+            (2_880 * q, 8, 60, 0),
+        ]
+    );
+}
