@@ -312,6 +312,10 @@ pub enum Kind {
     Vca,
 }
 impl Track {
+    /// It is a folder or a VCA master.
+    pub(super) fn is_around(&self) -> bool {
+        self.props.folder.is_some() || self.props.vca.is_some()
+    }
     pub fn kind(&self) -> Kind {
         match (&self.props.folder, self.routing.auxiliary) {
             _ if self.props.vca.is_some() => Kind::Vca,
@@ -364,7 +368,7 @@ const MAX_COPIES: usize = 256;
 pub(super) fn conducts(e: &midi::Event) -> bool {
     e.status == 0xff && matches!(e.meta, Some(0x51 | 0x58 | 0x59 | 6 | 7))
 }
-fn defaults(e: &midi::Event) -> bool {
+pub(super) fn defaults(e: &midi::Event) -> bool {
     e.tick == 0
         && match e.meta {
             Some(0x51) => e.data == [0x07, 0xa1, 0x20],

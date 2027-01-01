@@ -211,7 +211,35 @@ impl Track {
             _ => &mut self.props.home,
         }
     }
-    fn homeless(&mut self) {
+    /// As it was in the tempo of its home, which another tempo does not change.
+    pub(super) fn at_home(&self, ticks: bool) -> Result<Self> {
+        let mut out = self.clone();
+        for part in [Part::Automation, Part::Clips] {
+            let Some(home) = out.home(part).take() else {
+                continue;
+            };
+            let part = match home.places {
+                Places::Notes { .. } => Part::Notes,
+                _ => part,
+            };
+            if mark(&Places::of(&mut out, part)?)? == home.made {
+                home.places.put(&mut out)?;
+            }
+        }
+        // Clips of notes by ticks say in ticks where they are.
+        for clip in out.clips.iter_mut().filter(|_| ticks) {
+            if let Some(notes) = &mut clip.props.notes {
+                notes.unseen();
+                (clip.start, clip.offset, clip.frames) = (0, 0, 0);
+                clip.props
+                    .groups
+                    .iter_mut()
+                    .for_each(|g| (g.start, g.frames) = (0, 0));
+            }
+        }
+        Ok(out)
+    }
+    pub(super) fn homeless(&mut self) {
         (self.props.home, self.props.clips_home) = (None, None);
     }
 }
@@ -220,6 +248,52 @@ type Homes = BTreeMap<(usize, Part), (Home, Arc<Tempo>)>;
 /// The groups around each clip of each track, and where the clip is.
 type Around = Vec<Vec<(Vec<[i128; 4]>, Range<u64>)>>;
 impl Session {
+    /// The tempo as it is now.
+    pub(super) fn tempo_now(&self) -> Result<Tempo> {
+        Ok(Tempo::of(&Score::compile(self)?, self.sample_rate))
+    }
+    /// Takes tracks that were made in this tempo along to the one here. They remember it.
+    pub(super) fn bring(&mut self, tracks: &mut Vec<Track>, from: &Tempo) -> Result<()> {
+        from.clock()?;
+        if *from == self.tempo_now()? || tracks.iter().any(|t| t.frozen.is_some()) {
+            return Ok(());
+        }
+        let mut old = shared::blank(self.sample_rate);
+        let signs = from.changes.iter();
+        let signs = signs.map(|c| song::sign(c.0, 0x51, c.1.to_be_bytes()[1..].to_vec()));
+        old.tracks = std::mem::take(tracks);
+        for track in &mut old.tracks {
+            track.props.mark = tracks::Mark::fresh();
+        }
+        old.song = Some(Arc::new(Song {
+            start: from.start,
+            ppq: from.ppq,
+            events: signs.collect(),
+            spread: vec![],
+            was: vec![],
+        }));
+        let mut new = old.clone();
+        let mut song = self.gathered();
+        song.ppq = self.ppq().unwrap_or(from.ppq);
+        new.put_song(Song {
+            was: vec![],
+            ..song.clone()
+        })?;
+        new.settle(Some(&old))?;
+        if self.song.is_none() {
+            self.put_song(song)?;
+        }
+        if let Some(own) = &mut self.song {
+            let own = Arc::make_mut(own);
+            for was in new.song.iter().flat_map(|s| &s.was) {
+                if !own.was.contains(was) {
+                    own.was.push(was.clone());
+                }
+            }
+        }
+        *tracks = new.tracks;
+        Ok(())
+    }
     /// The choice is on the main lane. All lanes and sides of a track go by it.
     pub fn timebase(&self, track: usize) -> Timebase {
         let own = &self.tracks[track];
@@ -230,7 +304,7 @@ impl Session {
         let own = first.unwrap_or(own);
         own.props.timebase.unwrap_or(own.usual_timebase())
     }
-    fn by_ticks(&self, track: usize) -> bool {
+    pub(super) fn by_ticks(&self, track: usize) -> bool {
         self.timebase(track) == Timebase::Ticks
     }
     /// Nothing moves by that. It counts for the next change of tempo.

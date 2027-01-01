@@ -13,6 +13,20 @@ use std::{
 };
 
 const FORMAT: u32 = 1;
+/// Of posts that say what versions before this one do not know.
+const LATER: u32 = 2;
+/// What is not a track and is there once in a session, by the name it has for everybody.
+pub const TEMPO: &str = "00000000000000000000000000000001";
+pub const MARKERS: &str = "00000000000000000000000000000002";
+pub const GROUPS: &str = "00000000000000000000000000000003";
+pub const THINGS: [(&str, &str); 3] = [
+    (TEMPO, "Tempo and meter"),
+    (MARKERS, "Memory locations"),
+    (GROUPS, "Groups"),
+];
+pub fn is_thing(track: &str) -> bool {
+    THINGS.iter().any(|t| t.0 == track)
+}
 const ROOT: &str = "Shared Session.json";
 const POSTS: &str = "Posts";
 const MEDIA: &str = "Media";
@@ -44,6 +58,9 @@ pub struct Member {
     pub folder: PathBuf,
     pub id: String,
     pub name: String,
+    /// Of what is shared and is no track.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub things: Vec<Stake>,
 }
 /// Which shared track this is, and the post that it was like last.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -90,6 +107,15 @@ pub enum What {
     Request {
         track: String,
     },
+    /// It is not asked for any more.
+    Withdraw {
+        track: String,
+    },
+    /// Something that only a later version of the program knows. It is never written.
+    #[serde(skip)]
+    Unknown {
+        track: Option<String>,
+    },
     /// The others go on without this post, which is lost. It never counts again.
     Without {
         post: PostId,
@@ -111,6 +137,31 @@ pub struct Version {
     pub base: Option<PostId>,
     tracks: Vec<Track>,
     media: Vec<Media>,
+    /// The folder that the track is in, or an empty name for none. Without it nothing is
+    /// said of that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    within: Option<String>,
+    /// The tempo that its places are from, if the sessions share one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tempo: Option<Tempo>,
+    /// It is one of `THINGS`, and has no tracks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thing: Option<Thing>,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Thing {
+    Tempo {
+        song: Song,
+        bar_offset: i64,
+    },
+    Markers(Vec<Location>),
+    Groups {
+        groups: Vec<Group>,
+        /// The shared tracks in each, and the masters that control one.
+        members: BTreeMap<u8, BTreeSet<String>>,
+        led: BTreeMap<String, u8>,
+    },
 }
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -172,6 +223,9 @@ pub struct Standing {
     pub lost: Vec<PostId>,
     /// Recordings of the latest one that are not here yet.
     pub missing: usize,
+    /// Somebody has posted what this version of the program does not know. Nobody can say
+    /// here what comes after that.
+    pub unknown: bool,
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Board {
@@ -181,6 +235,8 @@ pub struct Board {
     pub said: Vec<(String, u64, String)>,
     /// Takes that came to nothing: who, and of which track.
     pub refused: Vec<(PostId, String)>,
+    /// Posts that this version of the program does not know, and who made them.
+    pub unknown: Vec<(PostId, String)>,
     /// What has not arrived whole, in words.
     pub waits: Vec<String>,
     /// The first post of each author that what comes behind it waits for, and why.
@@ -271,12 +327,28 @@ impl PostId {
 impl What {
     fn track(&self) -> Option<&str> {
         match self {
-            Self::Take { track, .. } | Self::Release { track } | Self::Request { track } => {
-                Some(track)
-            }
+            Self::Take { track, .. }
+            | Self::Release { track }
+            | Self::Request { track }
+            | Self::Withdraw { track } => Some(track),
+            Self::Unknown { track } => track.as_deref(),
             Self::Track(version) => Some(&version.track),
             Self::Join | Self::Say { .. } | Self::Without { .. } | Self::Leave => None,
         }
+    }
+}
+impl What {
+    /// Versions before this one say of the later format that they do not know it.
+    fn format(&self) -> u32 {
+        let new = match self {
+            Self::Withdraw { .. } => true,
+            Self::Track(v) => {
+                let more = v.within.is_some() || v.tempo.is_some() || v.thing.is_some();
+                more || v.tracks.iter().any(Track::is_around)
+            }
+            _ => false,
+        };
+        if new { LATER } else { FORMAT }
     }
 }
 impl Post {
@@ -300,15 +372,36 @@ impl Post {
         #[derive(Deserialize)]
         struct Head {
             format: u32,
+            id: PostId,
+            name: String,
+            clock: u64,
+            time: u64,
+            what: serde_json::Value,
         }
         if own.len() as u64 > LONGEST {
             return Err("it holds too much".into());
         }
-        // Another version of the program can say more, but that it is one stays.
-        if serde_json::from_slice::<Head>(own)?.format != FORMAT {
-            return Err("it was made by another version of Bro Tools".into());
-        }
-        let post: Self = serde_json::from_slice(own)?;
+        let post = serde_json::from_slice::<Self>(own).map_err(|e| e.to_string());
+        let post = match post.ok().filter(|p| (FORMAT..=LATER).contains(&p.format)) {
+            Some(post) => post,
+            // It is whole, so a later version of the program has more to say. Who made it
+            // and when stays the same in all of them, and so does what it is about.
+            None => {
+                let head: Head = serde_json::from_slice(own)?;
+                let own = head.what.as_object().and_then(|o| o.values().next());
+                let track = own.and_then(|o| o.get("track")?.as_str());
+                Self {
+                    format: head.format,
+                    id: head.id,
+                    name: head.name,
+                    clock: head.clock,
+                    time: head.time,
+                    what: What::Unknown {
+                        track: track.map(Into::into),
+                    },
+                }
+            }
+        };
         match post.id == *id && post.clock < LATEST && post.valid() {
             true => Ok(post),
             false => Err("it holds what no post can, as a name that is too long".into()),
@@ -323,9 +416,16 @@ impl Post {
             What::Without { post } => return id(post),
             _ => return track,
         };
+        if let Some(thing) = &version.thing {
+            let known = THINGS[thing.place()].0 == version.track;
+            let alone = version.tracks.is_empty() && version.media.is_empty();
+            let within = version.within.is_none() && version.tempo.is_none();
+            return known && alone && within && thing.valid() && version.base.iter().all(id);
+        }
+        let within = version.within.iter().all(|w| w.is_empty() || is_hex(w, 32));
         let count = (1..=LANES).contains(&version.tracks.len()) && version.media.len() <= FILES;
         let base = version.base.as_ref().is_none_or(id);
-        let kind = |t: &Track| matches!(t.kind(), Kind::Audio | Kind::Instrument | Kind::Auxiliary);
+        let free = |t: &Track| t.props.vca.is_none_or(|v| v.group.is_none());
         let own = |t: &Track| {
             let props = &t.props;
             let bare = props.shared.is_none() && props.within.is_none() && props.groups.is_empty();
@@ -335,14 +435,21 @@ impl Post {
                 .chain(t.frozen.iter().flat_map(|f| f.every()));
             let names = clips.filter_map(|c| c.props.name.as_ref());
             let names = names.chain([&t.name]).all(|n| n.len() <= 1_000);
-            kind(t) && bare && names && t.origin.is_none()
+            free(t) && bare && names && t.origin.is_none()
         };
         let lane = |t: &Track| t.take.map_or((0, 0), |t| (t.lane, t.side));
         let lanes = version.tracks.iter().map(lane).collect::<BTreeSet<_>>();
         // The lanes are of one track, and each is there once.
         let one = lanes.len() == version.tracks.len() && lanes.iter().any(|l| l.0 == 0);
         let media = version.media.iter().all(Media::valid);
-        track && count && base && one && media && version.tracks.iter().all(own)
+        track
+            && !is_thing(&version.track)
+            && within
+            && count
+            && base
+            && one
+            && media
+            && version.tracks.iter().all(own)
     }
 }
 /// A session with nothing in it, for the tracks of a shared one.
@@ -398,7 +505,12 @@ impl Member {
             return Err("type your name first".into());
         }
         let id = fresh_id();
-        Ok(Self { folder, id, name })
+        Ok(Self {
+            folder,
+            id,
+            name,
+            things: vec![],
+        })
     }
     /// Puts a post among the others. The one that was read last says what this one
     /// follows.
@@ -433,7 +545,7 @@ impl Member {
             };
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
             let post = Post {
-                format: FORMAT,
+                format: what.format(),
                 id: id.clone(),
                 name: self.name.clone(),
                 clock: reader.clock(&board.without) + 1,
@@ -666,6 +778,10 @@ impl Reader {
                     own.asked.retain(|a| a != author);
                 }
             }
+            if matches!(post.what, What::Unknown { .. }) {
+                let name = plain(&post.name, NAME);
+                board.unknown.push((id.clone(), name));
+            }
             let Some(track) = post.what.track() else {
                 continue;
             };
@@ -681,6 +797,9 @@ impl Reader {
                 What::Request { .. } if !own.asked.contains(author) => {
                     own.asked.push(author.clone());
                 }
+                What::Withdraw { .. } => own.asked.retain(|a| a != author),
+                What::Unknown { .. } => own.unknown = true,
+                What::Track(_) if own.unknown => {}
                 What::Track(version) => {
                     let lost = |b: &&PostId| board.without.contains_key(b);
                     let base = version.base.as_ref().filter(|b| !all.contains(b));
@@ -720,6 +839,49 @@ impl Board {
     }
 }
 
+impl Thing {
+    fn place(&self) -> usize {
+        match self {
+            Self::Tempo { .. } => 0,
+            Self::Markers(_) => 1,
+            Self::Groups { .. } => 2,
+        }
+    }
+    /// There is nothing of it yet.
+    fn is_plain(&self) -> bool {
+        match self {
+            Self::Tempo { song, bar_offset } => {
+                let plain = song.events.iter().all(tracks::defaults);
+                plain && (song.start, *bar_offset) == (0, 0)
+            }
+            Self::Markers(all) => all.is_empty(),
+            Self::Groups { groups, .. } => groups.is_empty(),
+        }
+    }
+    fn valid(&self) -> bool {
+        match self {
+            Self::Tempo { song, bar_offset } => {
+                song.was.is_empty() && song.validate().is_ok() && bar_offset.abs() < 1 << 32
+            }
+            Self::Markers(all) => Location::validate(all).is_ok(),
+            Self::Groups {
+                groups,
+                members,
+                led,
+            } => {
+                let all = Grouping {
+                    groups: groups.clone(),
+                    ..Default::default()
+                };
+                let known = |id: &u8| *id > 0 && groups.iter().any(|g| g.id == *id);
+                let mut ids = members.values().flatten().chain(led.keys());
+                all.validate().is_ok()
+                    && members.keys().chain(led.values()).all(known)
+                    && ids.all(|t| is_hex(t, 32))
+            }
+        }
+    }
+}
 /// A track as others get it, without what is a matter of one session or one computer.
 fn bare(track: &Track) -> Track {
     let mut out = track.clone();
@@ -729,6 +891,10 @@ fn bare(track: &Track) -> Track {
     }
     let props = &mut out.props;
     (props.within, props.shared, props.hidden) = (None, None, false);
+    if let Some(folder) = &mut props.folder {
+        (folder.id, folder.closed) = (1, false);
+    }
+    props.vca = props.vca.map(|_| Vca::default());
     (props.listen, props.input_only) = Default::default();
     props.groups.clear();
     props.over.clear();
@@ -776,8 +942,128 @@ impl Session {
         out
     }
     fn unit_digest(&self, unit: &[usize]) -> Result<String> {
-        let all = unit.iter().map(|&i| bare(&self.tracks[i]));
-        Ok(sha256(&serde_json::to_vec(&all.collect::<Vec<_>>())?))
+        let follows = self.thing_stake(TEMPO).is_some();
+        let all = unit.iter().map(|&i| match follows {
+            true => Ok(bare(&self.tracks[i].at_home(self.by_ticks(i))?)),
+            false => Ok(bare(&self.tracks[i])),
+        });
+        let mut text = serde_json::to_vec(&all.collect::<Result<Vec<_>>>()?)?;
+        text.extend(self.folder_of(unit).unwrap_or_default().into_bytes());
+        Ok(sha256(&text))
+    }
+    /// The shared folder around these, or an empty name. None if no folder is shared.
+    fn folder_of(&self, unit: &[usize]) -> Option<String> {
+        let shares = |t: &&Track| t.props.folder.is_some() && t.props.shared.is_some();
+        self.tracks.iter().find(shares)?;
+        let up = unit.first().and_then(|&i| self.parent(i));
+        let up = up.and_then(|i| self.tracks[i].props.shared.as_ref());
+        Some(up.map_or_else(String::new, |s| s.track.clone()))
+    }
+    pub fn thing_stake(&self, track: &str) -> Option<&Stake> {
+        self.member()?.things.iter().find(|s| s.track == track)
+    }
+    /// The post that a shared track or thing was like last.
+    pub fn base_of(&self, track: &str, unit: Option<&Vec<usize>>) -> Option<PostId> {
+        let own = unit.and_then(|u| self.stake(u));
+        own.or_else(|| self.thing_stake(track))?.base.clone()
+    }
+    fn thing(&self, track: &str) -> Option<Thing> {
+        Some(match track {
+            TEMPO => {
+                let mut song = self.gathered();
+                song.was.clear();
+                Thing::Tempo {
+                    song,
+                    bar_offset: self.bar_offset,
+                }
+            }
+            MARKERS => Thing::Markers(self.locations.clone()),
+            GROUPS => {
+                let mut groups = self.grouping.groups.clone();
+                // Which of them are on is a matter of each session.
+                for group in &mut groups {
+                    (group.edit_on, group.mix_on) = (false, false);
+                }
+                let (mut members, mut led) = (BTreeMap::<_, BTreeSet<_>>::new(), BTreeMap::new());
+                for t in &self.tracks {
+                    let Some(stake) = &t.props.shared else {
+                        continue;
+                    };
+                    for id in &t.props.groups {
+                        members.entry(*id).or_default().insert(stake.track.clone());
+                    }
+                    if let Some(group) = t.props.vca.and_then(|v| v.group) {
+                        led.insert(stake.track.clone(), group);
+                    }
+                }
+                Thing::Groups {
+                    groups,
+                    members,
+                    led,
+                }
+            }
+            _ => return None,
+        })
+    }
+    fn thing_digest(&self, track: &str) -> Result<String> {
+        Ok(sha256(&serde_json::to_vec(&self.thing(track))?))
+    }
+    /// Whether this is not as it was when it was posted or loaded last. One that there is
+    /// nothing of has no changes.
+    pub fn is_thing_unposted(&self, track: &str) -> bool {
+        let now = self.thing_digest(track).ok();
+        match self.thing_stake(track) {
+            Some(stake) => now.as_ref() != Some(&stake.digest),
+            None => self.thing(track).is_some_and(|t| !t.is_plain()),
+        }
+    }
+    fn set_thing(&mut self, track: &str, base: &PostId, digest: String) -> Result<()> {
+        // With a tempo that is shared, tracks are compared as they are at home.
+        let clean = self.shared_tracks().into_values();
+        let clean = clean.filter(|u| track == TEMPO && !self.is_unposted(u));
+        let clean = clean.collect::<Vec<_>>();
+        let member = self.grouping.shared.as_mut();
+        let member = member.ok_or("this session is not shared")?;
+        member.things.retain(|s| s.track != track);
+        member.things.push(Stake {
+            track: track.into(),
+            base: Some(base.clone()),
+            digest,
+        });
+        for unit in clean {
+            let digest = self.unit_digest(&unit)?;
+            for i in self.main_lanes(&unit) {
+                if let Some(stake) = &mut self.tracks[i].props.shared {
+                    stake.digest.clone_from(&digest);
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Posts one of `THINGS`. `note_thing` does the rest on the session itself.
+    pub fn post_thing(
+        &self,
+        track: &str,
+        base: Option<PostId>,
+        reader: &mut Reader,
+    ) -> Result<PostId> {
+        let member = self.member().ok_or("this session is not shared")?;
+        let name = THINGS.iter().find(|t| t.0 == track);
+        let version = Version {
+            track: track.into(),
+            name: name.map_or("", |t| t.1).into(),
+            base,
+            tracks: vec![],
+            media: vec![],
+            within: None,
+            tempo: None,
+            thing: self.thing(track),
+        };
+        member.send(reader, What::Track(Box::new(version)))
+    }
+    /// It was posted as it was `then`.
+    pub fn note_thing(&mut self, then: &Self, track: &str, id: &PostId) -> Result<()> {
+        self.set_thing(track, id, then.thing_digest(track)?)
     }
     pub fn stake(&self, unit: &[usize]) -> Option<&Stake> {
         let mut all = unit.iter().filter_map(|&i| self.tracks.get(i));
@@ -818,16 +1104,16 @@ impl Session {
         let member = self.member().ok_or("this session is not shared")?;
         let first = unit.first().and_then(|&i| self.tracks.get(i));
         let first = first.ok_or("choose a track")?;
-        if matches!(first.kind(), Kind::Folder | Kind::RoutingFolder | Kind::Vca) {
-            return Err(format!(
-                "{} is a folder or a VCA master and is not shared",
-                first.name
-            )
-            .into());
-        }
+        // Without a tempo of all, the places are those of each session.
+        let ticks = unit.iter().any(|&i| self.by_ticks(i)) || first.midi.is_some();
+        let tempo = self.thing_stake(TEMPO).filter(|_| ticks);
+        let tempo = tempo.map(|_| self.tempo_now()).transpose()?;
         let mut lone = self.clone();
         lone.tracks = unit.iter().map(|&i| bare(&self.tracks[i])).collect();
         lone.loose.clear();
+        if tempo.is_some() {
+            lone.tracks.iter_mut().for_each(Track::homeless);
+        }
         // The others have the recordings under their hashes, so each clip says what it is
         // called here.
         let own = lone.tracks.clone();
@@ -876,6 +1162,9 @@ impl Session {
             base,
             tracks: lone.tracks,
             media: media.into_values().collect(),
+            within: self.folder_of(unit),
+            tempo,
+            thing: None,
         };
         let id = member.send(reader, What::Track(Box::new(version)))?;
         Ok((track, id))
@@ -910,6 +1199,9 @@ impl Session {
         project: &Path,
         version: &Version,
     ) -> std::result::Result<Vec<Track>, Refused> {
+        if version.thing.is_some() {
+            return Ok(vec![]);
+        }
         let mut lone = self.clone();
         lone.loose.clear();
         lone.tracks.clone_from(&version.tracks);
@@ -961,6 +1253,7 @@ impl Session {
                     break;
                 }
             }
+            let wrong = wrong.or_else(|| next.seat(&all));
             let wrong = wrong.or_else(|| next.stranded(self, &all));
             if let Some((n, why)) = wrong {
                 out.push((all.remove(n).id, why));
@@ -985,6 +1278,123 @@ impl Session {
             }
         }
         out
+    }
+    /// Puts tracks into their folders and groups, once all that came is there.
+    fn seat(&mut self, all: &[Arrived]) -> Option<(usize, Refused)> {
+        let here = self.shared_tracks();
+        for (n, one) in all.iter().enumerate().filter(|(_, one)| !one.apart) {
+            let (Some(within), Some(unit)) = (&one.version.within, here.get(&one.version.track))
+            else {
+                continue;
+            };
+            let folder = |i: usize| self.tracks[i].props.folder.map(|f| f.id);
+            let up = here.get(within).and_then(|u| folder(*u.first()?));
+            if up.is_none() && !within.is_empty() {
+                let why = format!("{} is in a folder that is not here yet", one.version.name);
+                return Some((n, Refused::Later(why)));
+            }
+            // A folder that only this session has is no matter of the others.
+            let own = self
+                .parent(unit[0])
+                .filter(|&p| self.tracks[p].props.shared.is_none());
+            let up = up.or_else(|| folder(own?));
+            unit.iter().for_each(|&i| self.tracks[i].props.within = up);
+        }
+        for (n, one) in all.iter().enumerate() {
+            if let Some(Thing::Groups {
+                groups,
+                members,
+                led,
+            }) = &one.version.thing
+            {
+                let named = members.values().flatten().chain(led.keys());
+                if named.into_iter().any(|t| !here.contains_key(t)) {
+                    let why = "a group has a track that is not here yet";
+                    return Some((n, Refused::Later(why.into())));
+                }
+                let known = groups.iter().map(|g| g.id).collect::<BTreeSet<_>>();
+                for t in &mut self.tracks {
+                    t.props.groups.retain(|g| known.contains(g));
+                    if let Some(vca) = &mut t.props.vca {
+                        vca.group = vca.group.filter(|g| known.contains(g));
+                    }
+                }
+                for (track, unit) in &here {
+                    for i in self.main_lanes(unit) {
+                        let own = members.iter().filter(|m| m.1.contains(track));
+                        let props = &mut self.tracks[i].props;
+                        props.groups = own.map(|m| *m.0).collect();
+                        if let Some(vca) = &mut props.vca {
+                            vca.group = led.get(track).copied();
+                        }
+                    }
+                }
+                let old = std::mem::take(&mut self.grouping.groups);
+                self.grouping.groups.clone_from(groups);
+                for group in &mut self.grouping.groups {
+                    let was = old.iter().find(|g| g.id == group.id);
+                    let on = was.map_or((true, true), |g| (g.edit_on, g.mix_on));
+                    (group.edit_on, group.mix_on) = (group.edit && on.0, group.mix && on.1);
+                }
+            }
+        }
+        if all.iter().any(|one| one.version.within.is_some()) {
+            self.arrange();
+        }
+        // Only now they are as they were posted.
+        for (n, one) in all.iter().enumerate() {
+            let track = &one.version.track;
+            let noted = match (one.version.thing.is_some(), self.shared_tracks().get(track)) {
+                (true, _) => {
+                    let digest = self.thing_digest(track);
+                    digest.and_then(|d| self.set_thing(track, &one.id, d))
+                }
+                (_, Some(unit)) if !one.apart => self.set_stake(unit, track, Some(one.id.clone())),
+                _ => Ok(()),
+            };
+            if let Err(e) = noted {
+                return Some((n, Refused::Later(e.to_string())));
+            }
+        }
+        None
+    }
+    /// What is no track, in the place of what was there `before`. With `apart` it is taken
+    /// whatever was changed here.
+    fn replace_thing(
+        &mut self,
+        before: &Self,
+        one: &Arrived,
+        thing: &Thing,
+    ) -> std::result::Result<(), Refused> {
+        let track = &one.version.track;
+        let base = before.base_of(track, None);
+        if !one.apart && (base != one.from || before.is_thing_unposted(track)) {
+            let why = format!(
+                "{} has changed here meanwhile, so it stays",
+                one.version.name
+            );
+            return Err(Refused::Later(why));
+        }
+        match thing {
+            Thing::Tempo { song, bar_offset } => {
+                let odd = |t: &Track| t.midi.as_ref().is_some_and(|m| m.ppq != song.ppq);
+                if self.tracks.iter().any(odd) {
+                    let why = "it counts its ticks in another way than this session";
+                    return Err(Refused::Later(why.into()));
+                }
+                let mut song = song.clone();
+                song.was = self.gathered().was;
+                self.bar_offset = *bar_offset;
+                let put = self.put_song(song);
+                put.map_err(|e| Refused::Never(e.to_string()))
+            }
+            Thing::Markers(all) => {
+                self.locations.clone_from(all);
+                Ok(())
+            }
+            // These wait for the tracks that come along.
+            Thing::Groups { .. } => Ok(()),
+        }
     }
     /// Whether a post is broken in itself, or only does not fit this session as it is
     /// now. The first cannot even stand alone, with a bus for each that it names.
@@ -1065,6 +1475,9 @@ impl Session {
     /// One of them in the place of what was there `before`, without a look at the whole.
     fn replace_unit(&mut self, before: &Self, one: &Arrived) -> std::result::Result<(), Refused> {
         let version = &one.version;
+        if let Some(thing) = &version.thing {
+            return self.replace_thing(before, one, thing);
+        }
         let find = |doc: &Self| doc.shared_tracks().remove(&version.track);
         let old = find(self).filter(|_| !one.apart).unwrap_or_default();
         if let Some(unit) = find(before).filter(|_| !one.apart) {
@@ -1102,6 +1515,9 @@ impl Session {
         let mut stamp = self.free_stamp()?;
         let mut numbers = Numbers::new(self);
         let mut new = one.tracks.clone();
+        if let Some(tempo) = &one.version.tempo {
+            self.bring(&mut new, tempo)?;
+        }
         for t in &mut new {
             let was = had.iter().find(|o| place(o) == place(t));
             let lane = place(t).0;
@@ -1115,6 +1531,16 @@ impl Session {
                 (t.origin, t.input) = (was.origin, was.input);
                 t.props.listen.clone_from(&was.props.listen);
                 t.props.input_only = was.props.input_only;
+            }
+            if let Some(folder) = &mut t.props.folder {
+                let was = main.and_then(|m| m.props.folder);
+                (folder.id, folder.closed) = match was {
+                    Some(was) => (was.id, was.closed),
+                    None => (self.free_folder()?, false),
+                };
+            }
+            if let (Some(vca), Some(main)) = (&mut t.props.vca, main) {
+                vca.group = main.props.vca.and_then(|v| v.group);
             }
             if let Some(main) = main {
                 (t.props.within, t.props.hidden) = (main.props.within, main.props.hidden);
