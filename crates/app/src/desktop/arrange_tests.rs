@@ -495,7 +495,7 @@ fn the_menu_hides_and_shows_groups() {
     for on in [false, true] {
         let shown = bar.frame(vec![]);
         bar.click(place(&shown, "Zoom Controls"));
-        for group in &GROUPS {
+        for group in GROUPS {
             assert_eq!(
                 bar.studio.toolbars.edit.shows(group.part),
                 on || group.choice.is_none(),
