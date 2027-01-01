@@ -2,15 +2,35 @@
 use crate::Button;
 use std::collections::BTreeSet;
 
+/// What a control turns, as the application names it. It comes back with everything that
+/// a hand does there, so nothing of that can reach another control.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Bond(pub [u64; 4]);
+/// What a fader or a knob of a strip is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum On {
+    /// The volume or the pan of its track.
+    #[default]
+    Own,
+    Bond(Bond),
+    Nothing,
+}
+impl On {
+    pub(crate) fn target(self, track: Option<u64>) -> Option<Target> {
+        match self {
+            Self::Own => track.map(Target::Track),
+            Self::Bond(bond) => Some(Target::Bond(bond)),
+            Self::Nothing => None,
+        }
+    }
+}
+
 /// A fader's owner. Tracks carry whatever stable number the application
 /// gives them in [`Track::id`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
     Track(u64),
-    /// What the knob above this track turns otherwise. See [`State::flip`].
-    Pot(u64),
-    /// The same for a knob that belongs to no track. See [`State::knobs`].
-    Knob(usize),
+    Bond(Bond),
     Master,
 }
 
@@ -58,18 +78,18 @@ pub enum Event {
         track: u64,
         at: f32,
     },
-    /// Clicks of a knob from the left that belongs to no track, and where it was
-    /// turned to if it has ends, from 0 to 1. See [`State::knobs`].
-    Knob {
-        knob: usize,
+    /// Clicks of a knob with a bond, where it was turned to if it has ends, from 0 to 1,
+    /// and that it was pressed.
+    Turn {
+        on: Bond,
         ticks: i32,
     },
-    KnobTo {
-        knob: usize,
+    TurnTo {
+        on: Bond,
         at: f32,
     },
-    KnobPress {
-        knob: usize,
+    Push {
+        on: Bond,
     },
     /// A strip button went down.
     Strip {
@@ -97,8 +117,8 @@ pub enum Event {
         wheel: Wheel,
         ticks: i32,
     },
-    /// Clicks of a plug-in parameter knob. HUI has four, and a scroll knob
-    /// numbered 4.
+    /// Clicks of a plug-in parameter knob without a bond. HUI has four, and a
+    /// scroll knob numbered 4.
     Parameter {
         knob: u8,
         ticks: i32,
@@ -143,7 +163,9 @@ pub struct Track {
     pub value: String,
     /// Fader travel from 0 to 1.
     pub fader: f32,
+    pub fader_on: On,
     pub pot: Pot,
+    pub pot_on: On,
     pub mute: bool,
     pub solo: bool,
     pub arm: bool,
@@ -160,7 +182,9 @@ impl Default for Track {
             name: String::new(),
             value: String::new(),
             fader: 0.,
+            fader_on: On::Own,
             pot: Pot::Off,
+            pot_on: On::Own,
             mute: false,
             solo: false,
             arm: false,
@@ -296,6 +320,7 @@ pub struct Knob {
     pub pot: Pot,
     /// The same as travel of a fader, from 0 to 1.
     pub fader: f32,
+    pub on: On,
 }
 /// Everything the units can show. Give all tracks in mixer order: the surface
 /// picks the ones in view.
@@ -305,11 +330,10 @@ pub struct State {
     /// What the knobs turn from the left on, over all units, if that is nothing of the
     /// tracks. Knobs without an entry do nothing then.
     pub knobs: Option<Vec<Knob>>,
-    /// The faders have what the knobs have otherwise, and the knobs what the faders
-    /// have. [`Track::fader`] and [`Track::pot`] show that already.
+    /// The faders have those, and the knobs are for the tracks.
     pub flip: bool,
-    /// Lights around the four parameter knobs of a HUI.
-    pub parameters: [Pot; 4],
+    /// Lights around the four parameter knobs of a HUI, and what they turn.
+    pub parameters: [(Pot, On); 4],
     /// Travel of the master fader, from 0 to 1.
     pub master: f32,
     /// Buttons that are lit. A remapped button lights with its new function.
