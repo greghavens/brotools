@@ -301,6 +301,9 @@ pub(super) struct Properties {
     /// of the first clip, and nothing else until they are changed.
     was: (i32, f64),
     now: (i32, f64),
+    /// Optional target, relative to the original recording.
+    formants: Option<i32>,
+    envelope_changed: bool,
     /// The length was edited.
     long: bool,
     /// The pitch follows the length.
@@ -324,6 +327,29 @@ impl Properties {
             }
             let most = brotools_engine::MOST_CENTS;
             self.now.0 = (whole * 100 + cents).clamp(-most, most);
+            let mut hold = self.formants.is_some();
+            let check = egui::Checkbox::new(&mut hold, "Preserve Formants");
+            if ui.add_enabled(!self.tape, check).changed() {
+                self.formants = hold.then_some(0);
+                self.envelope_changed = true;
+            }
+            let mut shift = f64::from(self.formants.unwrap_or_default()) / 100.;
+            let control = egui::DragValue::new(&mut shift)
+                .range(-24.0..=24.0)
+                .speed(0.01)
+                .max_decimals(2)
+                .suffix(" semitones");
+            if ui
+                .add_enabled(hold && !self.tape, control)
+                .on_hover_text(
+                    "Zero keeps the original vocal resonances. Offset them independently of pitch.",
+                )
+                .changed()
+            {
+                self.formants = Some((shift * 100.).round() as i32);
+                self.envelope_changed = true;
+            }
+            ui.end_row();
             let label = ui.label("TCE Factor");
             let edit = egui::DragValue::new(&mut self.now.1).range(12.5..=800.);
             // One that is there already can be further than what is offered.
@@ -739,6 +765,8 @@ impl Studio {
                 clips,
                 was,
                 now: was,
+                formants: clip.formants(),
+                envelope_changed: false,
                 long: false,
                 tape,
             })
@@ -779,8 +807,14 @@ impl Studio {
                 false => clip.frames,
                 true => (clip.recorded() * own.now.1 / 100.).round().max(1.) as u64,
             };
-            if (cents, frames) != (clip.cents(), clip.frames) {
-                edits.push(((t, c), WarpEdit::Tune(cents, frames)));
+            let formants = if own.envelope_changed {
+                own.formants
+            } else {
+                clip.formants()
+            };
+            let formants = formants.filter(|&target| cents != 0 || target != 0);
+            if (cents, frames, formants) != (clip.cents(), clip.frames, clip.formants()) {
+                edits.push(((t, c), WarpEdit::Envelope(cents, frames, formants)));
             }
         }
         if edits.is_empty() {

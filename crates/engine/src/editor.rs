@@ -440,7 +440,7 @@ struct Warping {
     sides: Vec<usize>,
     marks: Vec<WarpMark>,
     frames: u64,
-    how: (Elastic, i32),
+    how: (Elastic, i32, Option<i32>),
     rate: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -741,7 +741,7 @@ impl MediaPool {
                 .collect(),
             marks: warp.marks.clone(),
             frames: live.frames,
-            how: (warp.how, warp.cents),
+            how: (warp.how, warp.cents, warp.formants),
             rate,
         };
         let turn = self.turn;

@@ -1,6 +1,7 @@
 //! The sound of stretched clips, any part of it on its own. What lies between two warp
 //! markers depends on nothing else, so a marker that moves changes only the parts beside
 //! it, and a file that is written has the same samples as what is made while it plays.
+mod formants;
 use super::{Frame, Result, disk::Media, elastic::*, render::Watch};
 use std::{
     collections::HashMap,
@@ -66,6 +67,7 @@ struct Speed {
 pub(super) struct Sounds {
     cuts: Cuts,
     speed: Option<Speed>,
+    envelope: Option<formants::Envelope>,
     pub length: usize,
 }
 /// How well a sound goes with each of so many places of another one. Eight of them are
@@ -255,7 +257,7 @@ impl Sounds {
         sides: Vec<Media>,
         map: &Map,
         length: usize,
-        (how, cents): (Elastic, i32),
+        (how, cents, formants): (Elastic, i32, Option<i32>),
         rate: u32,
         known: &mut Parts,
     ) -> Self {
@@ -298,14 +300,21 @@ impl Sounds {
                 off,
             },
             speed,
+            envelope: formants
+                .filter(|&target| target != cents)
+                .map(|target| formants::Envelope::new(rate, cents, target)),
             length,
         }
     }
     /// So much of one of them.
     pub fn read(&self, own: usize, range: Range<usize>) -> Result<Vec<Frame>> {
-        match &self.speed {
+        let fetch = |range| match &self.speed {
             None => self.cuts.read(own, range),
             Some(speed) => speed.read(range, |range| self.cuts.read(own, range)),
+        };
+        match &self.envelope {
+            None => fetch(range),
+            Some(envelope) => envelope.read(range, self.length, fetch),
         }
     }
     /// All of each of them.

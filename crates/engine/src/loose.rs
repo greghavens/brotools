@@ -277,7 +277,7 @@ impl Session {
             let clip = &old[at.0].clips[at.1];
             let plan = |c: &Clip| {
                 let warp = c.props.warp.as_ref();
-                warp.map(|w| (w.how, w.cents, w.marks.clone()))
+                warp.map(|w| (w.how, w.cents, w.formants, w.marks.clone()))
             };
             let id = clip.props.mark.id();
             let now = id.and_then(|_| became.get(&id)).into_iter().flatten();
