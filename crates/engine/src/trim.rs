@@ -324,7 +324,7 @@ fn mends(a: &Clip, b: &Clip) -> bool {
         // Notes go by their own clock.
         && (place(a) == place(b) || a.holds_notes())
         && a.files().eq(b.files())
-        && a.live() == b.live()
+        && a.stretched() == b.stretched()
         && note_clips::mends(a, b)
         && (a.gain, a.muted, a.fades) == (b.gain, b.muted, b.fades)
         && a.props.line == b.props.line
