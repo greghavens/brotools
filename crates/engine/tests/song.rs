@@ -224,6 +224,49 @@ fn tempo_curves_replace_only_the_requested_interval() -> Result<()> {
     Ok(())
 }
 #[test]
+fn harmony_changes_keep_notes_and_unknown_text() -> Result<()> {
+    use brotools_engine::midi::Harmony;
+    let mut doc = session(48000);
+    let key = Harmony::Key {
+        sharps: -3,
+        minor: true,
+    };
+    assert_eq!(key.label(), "C minor");
+    assert!(doc.set_harmony(0, false, Some(key.clone())).is_err());
+    let mut track = MidiTrack::empty(480, "Lead");
+    let mut text = track.events[0].clone();
+    text.meta = Some(1);
+    text.data = b"rehearsal".to_vec();
+    let notes = Arc::make_mut(&mut track.events);
+    notes.insert(1, text.clone());
+    let mut note = text.clone();
+    note.meta = None;
+    note.status = 144;
+    note.data = vec![60, 90];
+    notes.insert(2, note.clone());
+    note.status = 128;
+    note.tick = 480;
+    notes.insert(3, note);
+    notes.last_mut().unwrap().tick = 480;
+    doc.tracks[0].midi = Some(track);
+    let before = doc.clone();
+    doc.set_harmony(0, false, Some(key.clone()))?;
+    doc.set_harmony(240, true, Some(Harmony::Chord("Cm7".into())))?;
+    let mut doc: Session = serde_json::from_slice(&serde_json::to_vec(&doc)?)?;
+    assert_eq!(doc.harmony(false)[&0], key);
+    assert_eq!(doc.harmony(true)[&240].label(), "Cm7");
+    let saved = doc.clone();
+    assert!(
+        doc.set_harmony(240, true, Some(Harmony::Chord(" ".into())))
+            .is_err()
+    );
+    assert_eq!(doc, saved);
+    doc.set_harmony(0, false, None)?;
+    doc.set_harmony(240, true, None)?;
+    assert_eq!(doc, before);
+    Ok(())
+}
+#[test]
 fn meters_change_at_bars_only() -> Result<()> {
     let mut doc = session(48_000);
     let three = |n| meter(bar(n), 3, 4);
