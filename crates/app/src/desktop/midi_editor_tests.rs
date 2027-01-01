@@ -148,7 +148,11 @@ impl Rig {
 #[test]
 fn dragging_a_note_moves_it_in_one_step() {
     let mut audition = Rig::new(&[note(60, 480, 480), note(64, 480, 480), note(67, 960, 480)]);
-    audition.ed.hand.chosen.insert((0, 0));
+    let on = audition.studio.score.notes[0][0].on;
+    audition
+        .ed
+        .hand
+        .choose(audition.studio.doc.as_ref().unwrap(), [(0, on)].into());
     let selected = audition.ed.hand.chosen.clone();
     let original = audition.studio.doc.clone();
     let first = audition.at(700, 60);
