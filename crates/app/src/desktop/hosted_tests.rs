@@ -1300,10 +1300,9 @@ fn what_is_moved_in_the_window_of_a_plug_in_is_written() -> Result<()> {
     desk.until("goes on", |s| s.cursor > at + 20_000);
     assert_eq!(hosting.pane(), brotools_hosting::wire::Pane::Open);
     // It goes with ours as well, and what was moved right before that counts.
+    desk.studio.settle_owns();
+    assert_eq!(hosting.pane(), brotools_hosting::wire::Pane::Closed);
     desk.studio.rack.clear();
-    desk.until("is closed", |_| {
-        hosting.pane() == brotools_hosting::wire::Pane::Closed
-    });
     let at = desk.studio.cursor;
     desk.until("goes on", |s| s.cursor > at + 5_000);
     assert_eq!(hosting.statuses().last().unwrap().state(), State::Running);
