@@ -189,7 +189,7 @@ fn marker(number: u16, name: &str, position: u64, kind: u8) -> Vec<u8> {
     body.extend(position.to_le_bytes());
     block(0x2077, 14, &body)
 }
-/// Lists the blocks the way Pro Tools does: every table, the rows of some, and
+/// Lists the blocks in PTX order: every table, the rows of some, and
 /// blocks further down behind the row they belong to.
 fn add_index(raw: &mut Vec<u8>) {
     let level = |kind: u16, around: Option<usize>, list: bool, row: usize| {
