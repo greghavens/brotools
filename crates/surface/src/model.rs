@@ -359,19 +359,33 @@ pub(crate) fn fit(text: &str, width: usize) -> Vec<u8> {
     out
 }
 /// A name that has to go in fewer characters. Drops spaces, then small vowels
-/// from the end, and only then the tail.
+/// from the end, and only then the tail. A number at the end stays, as it may
+/// be all that tells two tracks apart.
 pub(crate) fn shorten(name: &str, width: usize) -> Vec<u8> {
-    let mut c: Vec<char> = name.trim().chars().collect();
-    if c.len() > width {
-        c.retain(|c| *c != ' ');
+    let name = name.trim();
+    if name.chars().count() <= width {
+        return fit(name, width);
     }
-    while c.len() > width {
+    let word = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &name[word.len()..];
+    let (word, number) = if number.len() < width {
+        (word, number)
+    } else {
+        (name, "")
+    };
+    let room = width - number.len();
+    let mut c: Vec<char> = word.chars().filter(|c| *c != ' ').collect();
+    while c.len() > room {
         let Some(at) = c.iter().rposition(|c| "aeiou".contains(*c)) else {
             break;
         };
         c.remove(at);
     }
-    fit(&c.into_iter().collect::<String>(), width)
+    c.truncate(room);
+    fit(
+        &c.into_iter().chain(number.chars()).collect::<String>(),
+        width,
+    )
 }
 
 #[cfg(test)]
