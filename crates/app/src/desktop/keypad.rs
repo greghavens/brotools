@@ -733,8 +733,11 @@ impl Studio {
             (_, Pad::Enter, Some(typed)) if !typed.is_empty() => {}
             (Mode::Transport, Pad::Enter, None) if apart => self.play_key(free),
             (_, Pad::Enter, _) => {
-                if free && !self.keypad.held.asked {
-                    self.drop_marker();
+                if (free || self.tape.live.is_some())
+                    && !self.keypad.held.asked
+                    && !self.dialog_open()
+                {
+                    self.keypad_location();
                 }
             }
         }
