@@ -83,6 +83,10 @@ pub struct Profile {
     /// Accept MIDI Machine Control. Only for `midi`.
     #[serde(default)]
     pub mmc: bool,
+    /// The port on which the device takes MIDI over TCP, if it is on the network. Only
+    /// for `midi`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<Control>,
 }
@@ -127,7 +131,10 @@ impl Profile {
         if (self.mmc || !self.controls.is_empty()) && !midi {
             return Err("controls and mmc need the midi protocol".into());
         }
-        if !self.ports.is_empty() && network {
+        if self.tcp.is_some() && (!midi || self.units != 1) {
+            return Err("tcp needs the midi protocol and a single unit".into());
+        }
+        if !self.ports.is_empty() && (network || self.tcp.is_some()) {
             return Err("port names need a midi connection".into());
         }
         if self.osc.is_some() != network {
@@ -195,6 +202,7 @@ impl Profile {
             remap: BTreeMap::new(),
             osc: None,
             mmc: false,
+            tcp: None,
             controls: vec![],
         }
     }
@@ -250,6 +258,8 @@ const FILES: &[&str] = &[
     include_str!("../profiles/softube-console-1-fader.toml"),
     include_str!("../profiles/behringer-x32.toml"),
     include_str!("../profiles/midas-m32.toml"),
+    include_str!("../profiles/allen-heath-network.toml"),
+    include_str!("../profiles/allen-heath-usb.toml"),
     include_str!("../profiles/allen-heath-sq.toml"),
     include_str!("../profiles/allen-heath-qu.toml"),
     include_str!("../profiles/yamaha-dm3.toml"),
