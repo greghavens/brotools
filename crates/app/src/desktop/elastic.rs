@@ -17,7 +17,7 @@ type Events = (Option<Sight>, BTreeMap<usize, Vec<u64>>);
 /// The edits of the session, and the tracks that show them.
 type Sight = (u64, BTreeSet<usize>);
 /// A line that is being dragged: its clip, from where, and to where.
-type Drag = ((usize, usize), u64, u64);
+type Drag = ((usize, usize), u64, u64, bool);
 /// What it comes to, for a clip.
 pub(super) type Edit = ((usize, usize), WarpEdit);
 /// What to quantize, as it was selected when that was asked for.
@@ -89,7 +89,7 @@ pub(super) struct Warps {
 }
 /// Those of a clip that can be seen, on the timeline.
 fn marks(clip: &brotools_engine::Clip) -> Vec<u64> {
-    let all = clip.props.warp.iter().flat_map(|w| &w.marks);
+    let all = clip.props.warp.iter().flat_map(|w| w.handles());
     let inside = all.filter(|m| (clip.offset..=clip.offset + clip.frames).contains(&m.at));
     inside.map(|m| m.at - clip.offset + clip.start).collect()
 }
@@ -135,7 +135,7 @@ impl Warps {
             return (false, None);
         }
         let touch = hand.touch;
-        if let Some((own, from, _)) = self.drag.filter(|d| d.0.0 == track) {
+        if let Some((own, from, _, only)) = self.drag.filter(|d| d.0.0 == track) {
             let Some(clip) = doc.tracks[track].clips.get(own.1) else {
                 self.drag = None;
                 return (true, None);
@@ -148,11 +148,16 @@ impl Warps {
                 && least + 1 < *most
             {
                 let to = (hand.frame)(at.x).clamp(least + 1, most - 1);
-                self.drag = Some((own, from, to));
+                self.drag = Some((own, from, to, only));
             }
             if touch.drag_stopped() {
                 let done = self.drag.take().filter(|d| d.1 != d.2);
-                return (true, done.map(|d| (d.0, WarpEdit::Move(d.1, d.2))));
+                let edit = if only {
+                    WarpEdit::Relocate
+                } else {
+                    WarpEdit::Move
+                };
+                return (true, done.map(|d| (d.0, edit(d.1, d.2))));
             }
             return (true, None);
         }
@@ -180,8 +185,11 @@ impl Warps {
         let event = near(&mut events.filter(inside));
         if touch.drag_started() {
             // An end of the clip holds still.
-            let from = mark.or(event).filter(inside);
-            self.drag = from.map(|from| ((track, c), from, from));
+            let only = start::exact(start::pressed_with(&touch.ctx), start::START);
+            let from = if only { mark } else { mark.or(event) };
+            self.drag = from
+                .filter(inside)
+                .map(|from| ((track, c), from, from, only));
             return (true, None);
         }
         let held = zooming::clicked_with(&touch.ctx);
@@ -244,7 +252,7 @@ impl Warps {
                 }
             }
         }
-        if let Some((_, _, to)) = held {
+        if let Some((_, _, to, _)) = held {
             line(to, C::WHITE);
         }
     }
@@ -377,7 +385,10 @@ impl Studio {
     }
     pub(super) fn warp(&mut self, edits: Vec<Edit>) -> Result<()> {
         let tracks = edits.iter().map(|e| e.0.0).collect();
-        let now = self.stretch_live(&tracks);
+        let now = edits
+            .iter()
+            .all(|(_, e)| matches!(e, WarpEdit::Relocate(..)))
+            || self.stretch_live(&tracks);
         self.stretch_by(now, move |doc, path, pool, reserved, watch| {
             doc.warp_clips(path, pool, &edits, reserved, watch)
         })
