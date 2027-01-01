@@ -43,6 +43,24 @@ fn bars() -> [(&'static str, Set); 3] {
 }
 
 #[test]
+fn barring_a_control_cancels_audition_and_blocks_recall() -> Result<()> {
+    for (_, bar) in bars() {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, AutomationMode::Latch);
+        let none = egui::Modifiers::NONE;
+        room.studio.recall(Recall::Preview, none);
+        pull(&mut room, 0, 0.5);
+        release(&mut room);
+        room.studio.recall(Recall::Capture, none);
+        bar(&mut room.studio, true);
+        room.studio.recall(Recall::PunchCapture, none);
+        assert!(!room.studio.riding.memory.previewed());
+        bar(&mut room.studio, false);
+        near(shown(&room, 0), 1.);
+    }
+    Ok(())
+}
+#[test]
 fn preview_keeps_the_session_until_punch() -> Result<()> {
     let none = egui::Modifiers::NONE;
     for primed in [false, true] {
