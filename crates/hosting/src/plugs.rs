@@ -608,7 +608,7 @@ impl Hosts for Plugs {
             (Some(hosting), _) if how == Use::Play => Hosted(hosting.clone()),
             (Some(hosting), _) => Hosted(Arc::new(Quiet(hosting.latency(), hosting.tail()))),
             (_, What::Failed(why)) => label(why),
-            _ => label("is still being opened"),
+            _ => Absent::opening(format!("{} on {track} is still being opened", kept.name)),
         }
     }
 }

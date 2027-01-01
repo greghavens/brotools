@@ -119,6 +119,8 @@ pub(crate) struct Faults {
 pub struct Status {
     state: AtomicU8,
     missed: AtomicU64,
+    /// The longest tail in frames that it has told since.
+    pub(crate) tail: AtomicU32,
     faults: Arc<Faults>,
     restarts: AtomicU32,
     /// The block that the callback fills.
@@ -474,8 +476,8 @@ fn hear(
                 settings.with(|l| l.moved(own.generation, id, value, seen));
             }
             Ok(Answer::Knobs(knobs)) => settings.with(|l| l.rescanned(own.generation, knobs)),
-            // Only matters where a file waits for it.
-            Ok(Answer::Tail(_)) => {}
+            // Only matters where it goes into a file.
+            Ok(Answer::Tail(tail)) => _ = own.status.tail.fetch_max(tail, Relaxed),
             Ok(Answer::Refused(why)) => {
                 own.status.fail(why);
                 return from;
@@ -1248,7 +1250,7 @@ impl Host for Hosting {
             ..Status::default()
         });
         lock(&self.all).push(status.clone());
-        let far = Far::new(to, from, status.clone(), LEAD, self.latency());
+        let far = Far::new(to, from, status.clone(), LEAD, self.latency(), rate);
         // One for another rate is of no use here.
         let own = rate == self.rate;
         let keeper = Keeper {

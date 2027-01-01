@@ -62,6 +62,8 @@ pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 pub use outputs::{HardwareOutput, MOST_OUTPUTS};
 mod groove;
 mod pan;
+mod printing;
+pub use printing::{Device, Pace, Printing};
 mod performance;
 pub use groove::{COMMENT as GROOVE_COMMENT, Feel, Groove};
 mod quantize;
@@ -1991,49 +1993,21 @@ impl Player {
     /// The same, with the player for what it has in its outputs. What has to be
     /// played ahead of the range is passed by.
     fn blocks_beside(
-        mut self,
+        self,
         range: std::ops::Range<u64>,
         mut pass: impl FnMut(u64) -> Result<()>,
         mut consume: impl FnMut(u64, &[Frame], &Self) -> Result<()>,
     ) -> Result<()> {
-        (self.monitor, self.keys) = (None, None);
-        self.repeat = None;
-        // A file waits for the disk.
-        self.head = None;
-        if self.processed() {
-            // Tails and envelopes depend on everything before the range, and
-            // the output trails the timeline by the plug-in latency.
-            let late = self.latency() as u64 - self.early;
-            let moved = |at: u64| at.checked_add(late).ok_or("this lies too far out");
-            let (start, end) = (moved(range.start)?, moved(range.end)?);
-            self.seek(0);
-            let mut buf = [[0.; 2]; routing::TILE];
-            let mut at = 0;
-            while at < end {
-                let from = if at < start { start } else { end };
-                let len = (from - at).min(buf.len() as u64) as usize;
-                self.step(&mut buf[..len]);
-                self.sound()?;
-                if at >= start {
-                    consume(at - late, &buf[..len], &self)?;
-                } else {
-                    pass(at.saturating_sub(late))?;
-                }
-                at += len as u64;
-            }
-            return self.rung_out();
-        }
-        self.seek(range.start);
-        self.play();
+        let mut print = printing::Print::new(self, &range)?;
         let mut buf = [[0.; 2]; 1024];
-        while self.pos < range.end {
-            let start = self.pos;
-            let len = (range.end - start).min(buf.len() as u64) as usize;
-            self.render(&mut buf[..len]);
-            self.sound()?;
-            consume(start, &buf[..(self.pos - start) as usize], &self)?;
+        while let Some((at, len, counts)) = print.next(&mut buf) {
+            print.player.sound()?;
+            match counts {
+                true => consume(at, &buf[..len], &print.player)?,
+                false => pass(at)?,
+            }
         }
-        Ok(())
+        print.over()
     }
     /// The whole session, including delay and reverb tails after its end. With plug-ins
     /// of others use `Session::bounce_file`.

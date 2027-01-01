@@ -1,7 +1,7 @@
 //! One open output. Players come and go on it, and the inputs heard beside
 //! them never stop for that.
 use super::*;
-use brotools_engine::Strips;
+use brotools_engine::{Printing, Strips};
 use overdub::{CHUNK, Clock, MonitorIn, MonitorOut};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{
@@ -347,6 +347,10 @@ pub struct Stage {
     leaving: Option<Box<Renderer>>,
     /// Starts once its faders were read together with all others.
     coming: Option<Box<Renderer>>,
+    /// A bounce that is heard. It begins once nothing else plays.
+    passes: Slot<Box<Printing>>,
+    pass: Option<Box<Printing>>,
+    alone: bool,
     curves: Slot<Turning>,
     /// Taken in, but their players are not there yet, or some strips still have
     /// older ones to finish. Each player has at most one.
@@ -393,8 +397,18 @@ impl Stage {
                 self.programs.give_back(old);
             }
         }
+        if let Some(old) = self.pass.take_if(|p| p.is_over()) {
+            self.passes.give_back(old);
+        }
+        let plays = self.now.is_some() || self.leaving.is_some() || self.coming.is_some();
+        if self.pass.is_none() {
+            self.pass = self.passes.next();
+        }
+        self.alone = self.pass.is_some() && !plays;
         let room = self.leaving.as_ref().is_none_or(|p| p.faded());
-        if room && self.coming.is_none() {
+        if self.pass.is_some() {
+            // It has the output to itself, and nothing new comes until it is over.
+        } else if room && self.coming.is_none() {
             self.coming = self.programs.next();
             self.held[0] = 0;
         } else if self.held[0] > 0
@@ -561,6 +575,14 @@ impl Stage {
         }
         whole
     }
+    /// A block that took longer than it lasts was not there in time, whatever the system
+    /// says of it.
+    fn look_late(&mut self, spent: Duration, samples: u64, second: u64) {
+        let late = spent.as_micros() * u128::from(second) > u128::from(samples) * 1_000_000;
+        if let Some(p) = self.pass.as_mut().filter(|_| late && self.alone) {
+            p.be_late();
+        }
+    }
     pub fn render<T: SizedSample + FromSample<f32>>(
         &mut self,
         out: &mut [T],
@@ -573,9 +595,18 @@ impl Stage {
             if let Some(p) = now_playing {
                 p.trouble(kind, count);
             }
+            if let Some(p) = &mut self.pass
+                && self.alone
+                && kind == cpal::ErrorKind::Xrun
+            {
+                p.skip(count);
+            }
         });
         self.block = (out.len() / self.channels) as u64;
         self.turn();
+        if let Some(p) = &mut self.pass {
+            p.begin();
+        }
         if let Some(new) = self.inputs.next()
             && let Some(old) = self.heard.replace(new)
         {
@@ -706,6 +737,13 @@ impl Stage {
                     *x += old;
                 }
             }
+            let mut pass = self.pass.as_mut().filter(|_| self.alone);
+            if let Some(p) = &mut pass {
+                p.fill(count);
+                for (x, own) in frames.iter_mut().flatten().zip(p.master().iter().flatten()) {
+                    *x += own;
+                }
+            }
             let taken = held.iter().zip(fading.iter());
             let both = live.iter().zip(buses.iter()).zip(taken.clone());
             for (x, ((live, bus), (held, fading))) in frames.iter_mut().zip(both) {
@@ -718,8 +756,12 @@ impl Stage {
             let fresh = audio_io::place(chunk, self.channels, self.first, frames);
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
             let plain = players.clone().all(|p| p.placed().next().is_none());
+            let plain = plain && pass.iter().all(|p| p.placed().next().is_none());
             if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
                 encode(chunk);
+                if let Some(p) = pass {
+                    p.keep(frames);
+                }
                 continue;
             }
             let wide = &mut self.wide[..chunk.len()];
@@ -734,9 +776,12 @@ impl Stage {
                 let wide = &mut wide[from * self.channels..];
                 audio_io::add(wide, self.channels, pick(to), own.iter().copied());
             }
+            for (to, own) in pass.iter().flat_map(|p| p.placed()) {
+                audio_io::add(wide, self.channels, pick(to), own.iter().copied());
+            }
             // The players hold the rest, as with the buses, but only of outputs that
             // they have. In a take nothing else may lead to one.
-            for (output, to, own) in voices.flat_map(|v| v.strips.placed()) {
+            for (output, to, own) in voices.clone().flat_map(|v| v.strips.placed()) {
                 let has = [&self.now, &self.leaving].map(|p| p.as_ref().map(|p| p.reaches(output)));
                 let [now, before] = has.map(|has| f32::from(has.unwrap_or(false)));
                 let own = own.iter().zip(taken.clone());
@@ -748,6 +793,13 @@ impl Stage {
             }
             audio_io::send(chunk, wide);
             encode(chunk);
+            if let Some(p) = pass {
+                // The files have the inputs that are heard beside it as well, once each.
+                for (output, _, own) in voices.flat_map(|v| v.strips.placed()) {
+                    p.add(output, own);
+                }
+                p.keep(frames);
+            }
         }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
@@ -766,6 +818,7 @@ pub struct Out {
     pub channels: usize,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
+    passes: Feed<Box<Printing>>,
     curves: Feed<Turning>,
     /// How many of them were sent.
     numbers: u64,
@@ -819,6 +872,7 @@ impl Out {
     pub fn prepare(id: String, channels: usize, first: usize) -> (Self, Stage) {
         let line = Arc::<Line>::default();
         let (programs, next) = slot();
+        let (passes, pass) = slot();
         let (inputs, heard) = slot();
         let (curves, turning) = slot_for(CURVES, PLAYERS);
         let (voices, voice) = slot();
@@ -829,6 +883,9 @@ impl Out {
             now: None,
             leaving: None,
             coming: None,
+            passes: pass,
+            pass: None,
+            alone: false,
             curves: turning,
             turning: Default::default(),
             inputs: heard,
@@ -859,6 +916,7 @@ impl Out {
             channels,
             line,
             programs,
+            passes,
             curves,
             numbers: 0,
             inputs,
@@ -885,6 +943,10 @@ impl Out {
         count: Count,
     ) -> Result<Playback> {
         self.take_on(player, clock, cue, None, count, false)
+    }
+    /// Has a bounce heard at the pace of the device.
+    pub fn bounce(&mut self, pass: Printing) -> Result<()> {
+        self.passes.send(Box::new(pass))
     }
     /// Something to try, which is not on the timeline.
     pub fn audition(&mut self, player: Player) -> Result<Playback> {
@@ -1033,6 +1095,7 @@ impl Out {
     /// Frees players that have ended. Call it now and then.
     pub fn sweep(&mut self) {
         self.programs.sweep();
+        self.passes.sweep();
         self.curves.sweep();
         self.inputs.sweep();
         self.voices.sweep();
@@ -1069,6 +1132,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
             if let Some(load) = gauge.add(begun.elapsed(), out.len(), second) {
                 stage.line.load.fetch_max(load, Relaxed);
             }
+            stage.look_late(begun.elapsed(), out.len() as u64, second);
         },
         move |error| line.report(error.kind()),
         None,

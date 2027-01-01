@@ -614,3 +614,70 @@ fn a_far_row_is_scrolled_to_and_told_from_its_twin() -> Result<()> {
     }
     Ok(())
 }
+/// At the pace of a device the files are the same as offline, and it is heard meanwhile.
+#[test]
+fn a_bounce_in_real_time_is_the_same_to_the_sample() -> Result<()> {
+    use super::hear::tests::Room;
+    let mut room = Room::new()?;
+    let studio = &mut room.studio;
+    let doc = studio.doc.as_mut().unwrap();
+    doc.tracks[0].inserts.push(Insert::new("moddelay"));
+    doc.tracks[1].inserts.push(Insert::new("limiter"));
+    doc.tracks[0].gain = 0.5;
+    let mut bus = Track::auxiliary("Bus".into());
+    bus.gain = 0.5;
+    doc.tracks.push(bus);
+    doc.tracks[0].routing.output = Some("Bus".into());
+    let folder = studio.path.with_file_name("Files");
+    let mut write = |name: &str, offline, stems, range| -> Result<Vec<Vec<u8>>> {
+        room.studio.ask_mix();
+        let freezer = &mut room.studio.freezer;
+        freezer.sources.clone_from(&freezer.offered);
+        (freezer.offline, freezer.mix.stems) = (offline, stems);
+        (freezer.mix.name, freezer.place) = (name.into(), Place::Folder);
+        freezer.folder.clone_from(&folder);
+        room.studio.span = None;
+        if let Some((from, to)) = range {
+            let mut span = tools::Span::new(0, from);
+            span.extend(0, to);
+            room.studio.span = Some(span);
+        }
+        let enter = egui::Event::Key {
+            key: Button::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let (mut loudest, ctx) = (0f32, egui::Context::default());
+        let mut events = vec![enter];
+        while room.studio.freezer.busy() {
+            let input = egui::RawInput {
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| room.studio.freezer_window(ctx));
+            let out = room.step(4);
+            loudest = out.iter().fold(loudest, |a, x| a.max(x.abs()));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(loudest > 0., !offline, "{name}: {}", room.studio.status);
+        let mut all = std::fs::read_dir(&folder)?
+            .map(|f| Ok(f?.path()))
+            .collect::<Result<Vec<_>>>()?;
+        all.retain(|p| p.file_name().unwrap().to_string_lossy().starts_with(name));
+        all.sort();
+        assert!(!all.is_empty(), "{}", room.studio.status);
+        all.iter().map(|p| Ok(std::fs::read(p)?)).collect()
+    };
+    for (n, (stems, range)) in [(false, None), (true, None), (false, Some((10_001, 30_003)))]
+        .into_iter()
+        .enumerate()
+    {
+        let whole = write(&format!("a{n}"), true, stems, range)?;
+        let heard = write(&format!("b{n}"), false, stems, range)?;
+        assert_eq!(whole.len(), heard.len());
+        assert!(whole == heard, "{stems} {range:?}");
+    }
+    Ok(())
+}

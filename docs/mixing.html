@@ -301,6 +301,7 @@
   <li><strong>File Format</strong> is one stereo file, a file for each side, or both sides summed to mono. An output with one channel always gives one mono file.</li>
   <li>With a time range selected, exactly that range is bounced. Otherwise it is the whole session, until its last echo has faded.</li>
   <li>With <strong>Import After Bounce</strong> on, the finished files also appear in the Clip List. Drag one from there onto an audio track. <a href="#freeze-commit-and-bounce">Track Bounce</a> has the same option.</li>
+  <li>Turn <strong>Offline</strong> off to bounce in real time. You hear the mix meanwhile, and instruments and effects that you listen to through an input of your interface are in the files of the master and of outputs, but not in those of buses and stems. Without such inputs the files are the same as offline. If the device misses its time, Bro Tools tells you where. If the disk or a plug-in does, there is no file.</li>
 </ul>
 <p>The files go to <strong>Bounced Files</strong> beside your session unless you choose another place. A file that is already there is never replaced.</p>
 <p>To get a session with the stems of the master in it, use <strong>File → Media → Print master stems</strong>. It writes a stereo float WAV per direct input to Master, including auxiliary returns. The new folder contains Audio, Stems.json with original sample bounds and source track indices, and Stems.brotools with the printed tracks aligned at frame zero.</p>
