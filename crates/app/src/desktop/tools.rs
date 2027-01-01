@@ -511,6 +511,8 @@ pub(super) enum Drag {
     Roll(usize, [u64; 2]),
     /// The Timeline selection while it is not linked, and what it was before.
     Time(linking::Pull, std::ops::Range<u64>),
+    /// The same of the Edit selection, by a bracket in the ruler.
+    Edit(linking::Pull),
 }
 
 #[cfg(test)]

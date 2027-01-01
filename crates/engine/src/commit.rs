@@ -327,7 +327,11 @@ impl Session {
         watch: &Watch,
     ) -> Result<Vec<NewFile>> {
         let base = render::base(&options.name)?;
-        let range = self.audible(options.range.as_ref(), pool.midi_offset)?;
+        // Exactly this time, also past the end, as the mix has it.
+        let range = options.range.clone();
+        if range.as_ref().is_some_and(Range::is_empty) {
+            return Err("select a range first".into());
+        }
         let mut jobs = Vec::new();
         for (n, &i) in options.tracks.iter().enumerate() {
             let track = self.source(i)?;

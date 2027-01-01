@@ -171,6 +171,8 @@ struct Job {
     before: Session,
     /// A script waits for it.
     told: bool,
+    /// What is selected once it has changed the session.
+    fits: Option<tools::Span>,
     /// Only of one at the pace of the device.
     heard: Option<Heard>,
     worker: Option<thread::JoinHandle<Work>>,
@@ -499,10 +501,17 @@ impl Studio {
             watch,
             before,
             told: false,
+            fits: None,
             heard: None,
             worker: Some(worker),
         });
         Ok(())
+    }
+    /// Selects this if the render under way succeeds.
+    pub(super) fn select_after(&mut self, span: tools::Span) {
+        if let Some(job) = &mut self.freezer.job {
+            job.fits = Some(span);
+        }
     }
     /// Take over what a finished render made.
     /// Returns the files it has written, or none if it was cancelled.
@@ -584,7 +593,12 @@ impl Studio {
                     elastic::NAME => format!("Warped{said}"),
                     _ => "Frozen".into(),
                 };
-                self.rendered(job.before.clone(), doc, made.pool, (made.tracks, &done))
+                let fits = job.fits.take();
+                let done = self.rendered(job.before.clone(), doc, made.pool, (made.tracks, &done));
+                if let (Ok(()), Some(span)) = (&done, fits) {
+                    (self.selection, self.span) = (None, Some(span));
+                }
+                done
             }
             false => Err("the session changed during the render".into()),
         };
@@ -794,7 +808,12 @@ impl Studio {
         };
         let mut cancel = ctx.input(|i| i.key_pressed(Button::Escape));
         let mut ok = ctx.input(|i| i.key_pressed(Button::Enter));
-        let range = self.time_range();
+        // What is committed is an edit. Files are of what the Timeline selection plays.
+        let range = match dialog {
+            Dialog::Commit => self.time_range(),
+            _ => self.timeline_range(),
+        };
+        let told = self.range_told(range.as_ref());
         let rate = self.doc.as_ref().map_or(0, |d| d.sample_rate);
         let doc = self.doc.as_ref();
         let aside = doc.is_some_and(|d| d.have_aside(&self.freezer.commit.tracks, false));
@@ -803,8 +822,12 @@ impl Studio {
                 self.freezer
                     .commit_form(ui, (range.is_some(), aside), &mut ok, &mut cancel)
             }
-            Dialog::Bounce => self.freezer.bounce_form(ui, rate, &mut ok, &mut cancel),
-            Dialog::Mix => self.freezer.mix_form(ui, rate, &mut ok, &mut cancel),
+            Dialog::Bounce => self
+                .freezer
+                .bounce_form(ui, (rate, &told), &mut ok, &mut cancel),
+            Dialog::Mix => self
+                .freezer
+                .mix_form(ui, (rate, &told), &mut ok, &mut cancel),
         });
         if cancel {
             self.freezer.open = None;
@@ -903,6 +926,15 @@ impl Studio {
         if let Err(e) = done {
             self.status = format!("Error · {e}");
         }
+    }
+    /// What of the session a bounce will have.
+    fn range_told(&self, range: Option<&std::ops::Range<u64>>) -> String {
+        let (Some(range), Some(doc)) = (range, &self.doc) else {
+            return "All of the session".into();
+        };
+        let bars = rulers::Bars::new(doc, &self.score);
+        let at = |frame| rulers::show(self.units, frame, &bars);
+        format!("{} to {}", at(range.start), at(range.end))
     }
     /// None if the user did not choose one after all.
     fn destination(&self) -> Result<Option<PathBuf>> {
@@ -1086,7 +1118,13 @@ impl Freezer {
         offline(ui);
         finish(ui, "OK", ok, cancel);
     }
-    fn bounce_form(&mut self, ui: &mut egui::Ui, rate: u32, ok: &mut bool, cancel: &mut bool) {
+    fn bounce_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        (rate, told): (u32, &str),
+        ok: &mut bool,
+        cancel: &mut bool,
+    ) {
         let options = &mut self.bounce;
         ui.set_width(400.);
         ui.heading("Track Bounce");
@@ -1100,7 +1138,7 @@ impl Freezer {
                     edit.request_focus();
                 }
                 ui.end_row();
-                file_rows(ui, &mut options.format, &mut options.depth, rate);
+                file_rows(ui, &mut options.format, &mut options.depth, (rate, told));
             });
         group(ui, "Render Automation", |ui| {
             ui.checkbox(&mut options.volume, "Volume");
@@ -1112,7 +1150,13 @@ impl Freezer {
         offline(ui);
         finish(ui, "Bounce", ok, cancel);
     }
-    fn mix_form(&mut self, ui: &mut egui::Ui, rate: u32, ok: &mut bool, cancel: &mut bool) {
+    fn mix_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        (rate, told): (u32, &str),
+        ok: &mut bool,
+        cancel: &mut bool,
+    ) {
         ui.set_width(400.);
         ui.heading("Bounce Mix");
         egui::Grid::new("bounce mix").num_columns(2).show(ui, |ui| {
@@ -1125,7 +1169,7 @@ impl Freezer {
             }
             ui.end_row();
             source_rows(ui, &mut self.sources, &self.offered);
-            file_rows(ui, &mut options.format, &mut options.depth, rate);
+            file_rows(ui, &mut options.format, &mut options.depth, (rate, told));
         });
         self.location(ui);
         ui.add_space(4.);
@@ -1185,7 +1229,7 @@ fn listed(
     })
 }
 /// What bounced files are like.
-fn file_rows(ui: &mut egui::Ui, format: &mut Format, depth: &mut Depth, rate: u32) {
+fn file_rows(ui: &mut egui::Ui, format: &mut Format, depth: &mut Depth, (rate, told): (u32, &str)) {
     ui.label("File Type:");
     choice(ui, "file type", &mut (), &[((), "WAV")]);
     ui.end_row();
@@ -1197,6 +1241,9 @@ fn file_rows(ui: &mut egui::Ui, format: &mut Format, depth: &mut Depth, rate: u3
     ui.end_row();
     ui.label("Sample Rate:");
     ui.label(format!("{} kHz", f64::from(rate) / 1000.));
+    ui.end_row();
+    ui.label("Range:");
+    ui.label(told);
     ui.end_row();
 }
 /// A row for each source, every one with what no other row has.
