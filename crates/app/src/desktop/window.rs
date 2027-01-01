@@ -35,9 +35,19 @@ pub(super) fn show(
                 .show(ctx, |ui| add(ui));
             return (open, None);
         }
+        // Help wraps in a narrow window, and is not cut off at its edge.
+        let style = ctx.style();
+        let room = ctx.content_rect().width() - 24.;
+        let narrow = room < style.spacing.tooltip_width;
+        if narrow {
+            ctx.style_mut(|s| s.spacing.tooltip_width = room.max(60.));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(LIST))
             .show(ctx, |ui| add(ui));
+        if narrow {
+            ctx.set_style(style);
+        }
         keypad::claim(ctx);
         let typing = ctx.wants_keyboard_input();
         ctx.input_mut(|i| {
@@ -158,6 +168,28 @@ pub(super) fn note_modals(ctx: &egui::Context) {
     };
     ctx.on_begin_pass("modals", std::sync::Arc::new(note));
 }
+/// Keeps a list that opens from a dialog above it. A click that goes down and up in
+/// one pass raises both, and then the one that was seen first in the program would
+/// stay below.
+pub(super) fn lists_first(ctx: &egui::Context) {
+    let raise = |ctx: &egui::Context| {
+        ctx.memory_mut(|m| {
+            let Some(dialog) = m.top_modal_layer() else {
+                return;
+            };
+            let areas = m.areas_mut();
+            if !areas.visible_last_frame(&dialog) {
+                return;
+            }
+            let new = |l: &egui::LayerId| l.order == dialog.order && !areas.visible_last_frame(l);
+            let new = areas.visible_layer_ids().into_iter().filter(new);
+            for list in new.collect::<Vec<_>>() {
+                areas.set_sublayer(dialog, list);
+            }
+        });
+    };
+    ctx.on_end_pass("lists first", std::sync::Arc::new(raise));
+}
 /// Whether there was one in any window since this was last asked.
 pub(super) fn modal_shown(ctx: &egui::Context) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(modal_id()))
@@ -245,4 +277,63 @@ pub(super) fn plate(ui: &mut egui::Ui, at: Rect, face: Key<'_>, word: &str) -> e
     let touch = key(ui, at, face);
     text(ui, at.center(), Align2::CENTER_CENTER, 10., ink, word);
     touch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Pos2;
+
+    /// The press and the release of a quick click come in one pass.
+    #[test]
+    fn a_list_opens_above_a_dialog_that_was_closed_before() {
+        let ctx = egui::Context::default();
+        prepare(&ctx);
+        let mut place = Pos2::ZERO;
+        let mut pass = |open: bool, click: Option<Pos2>| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: click.unwrap_or_default(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let moved = click.map(egui::Event::PointerMoved);
+            let click = click.map(|_| [button(true), button(false)]);
+            let events = moved.into_iter().chain(click.into_iter().flatten());
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.))),
+                events: events.collect(),
+                ..Default::default()
+            };
+            _ = ctx.run(input, |ctx| {
+                if open {
+                    egui::Modal::new("dialog".into()).show(ctx, |ui| {
+                        let list = egui::ComboBox::from_id_salt("list").selected_text("One");
+                        let list = list.show_ui(ui, |ui| _ = ui.button("Two"));
+                        place = list.response.rect.center();
+                    });
+                }
+            });
+            place
+        };
+        for _ in 0..2 {
+            pass(true, None);
+            let at = pass(true, None);
+            pass(true, Some(at));
+            pass(true, None);
+            let order = ctx.memory(|m| {
+                let front = |l: &egui::LayerId| l.order == egui::Order::Foreground;
+                let areas = m.areas();
+                let seen = m
+                    .layer_ids()
+                    .filter(|l| front(l) && areas.visible_last_frame(l));
+                seen.map(|l| Some(l) == m.top_modal_layer())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(order, [true, false]);
+            pass(true, Some(pos2(590., 390.)));
+            pass(false, None);
+            pass(false, None);
+        }
+    }
 }

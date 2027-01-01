@@ -151,6 +151,7 @@ fn prepare(ctx: &egui::Context) {
     tools::menus_first(ctx);
     window::space_once(ctx);
     window::note_modals(ctx);
+    window::lists_first(ctx);
     keypad::note_typing(ctx);
 }
 pub fn launch(path: Option<PathBuf>) -> Result<()> {
@@ -3725,9 +3726,16 @@ impl Studio {
                         }
                     }
                 }
+                self.warps.show_events(&p, doc, i, lane, x);
                 // Names and gain stand above the fades. From the top layer down, each clip
                 // shows them where nothing covers it yet.
                 let (mut covered, mut free) = (Vec::new(), Vec::new());
+                // A running take lies above them all.
+                let live = self.tape.live.as_ref();
+                let taken = live.map_or(vec![], |live| live.covers(i, x));
+                for &part in &taken {
+                    clip_view::cover(&mut covered, part, |_| {});
+                }
                 for &j in order.iter().rev() {
                     let whole = place(&shown[j]).intersect(lane);
                     if !whole.is_positive() {
@@ -3738,7 +3746,10 @@ impl Studio {
                     let has_labels = look.has_labels(whole, sides);
                     clip_view::cover(&mut covered, whole.x_range(), |part| {
                         if has_labels {
-                            free.push(part);
+                            // The takes are in order.
+                            let n = taken.partition_point(|t| t.max < part.min - 0.5);
+                            let after = taken.get(n).is_some_and(|t| t.max < part.min + 0.5);
+                            free.push((part, after));
                         }
                     });
                     look.labels(&p, &shown[j], whole, sides, &free);

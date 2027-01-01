@@ -225,24 +225,39 @@ impl Look<'_> {
     pub fn has_labels(&self, rect: Rect, sides: usize) -> bool {
         self.parts(rect, sides).any(Self::has_room)
     }
-    /// Name, times, gain and locks, where the clip is free.
+    /// Name, times, gain and locks, where the clip is free. The end of a label whose
+    /// beginning is under a take that runs is left out: each free part tells whether it
+    /// comes right behind such a take.
     pub fn labels(
         &self,
         p: &egui::Painter,
         clip: &Clip,
         rect: Rect,
         sides: usize,
-        free: &[egui::Rangef],
+        free: &[(egui::Rangef, bool)],
     ) {
         for part in self.parts(rect, sides) {
             if !Self::has_room(part) || free.is_empty() {
                 continue;
             }
             let shapes = self.label(p, clip, part);
-            for free in free {
+            let after = free.iter().any(|f| f.1);
+            let bounds = shapes.iter().filter(|_| after);
+            let bounds = bounds.map(egui::Shape::visual_bounding_rect);
+            let bounds = bounds.collect::<Vec<_>>();
+            for (free, after) in free {
                 let free = Rect::from_x_y_ranges(*free, part.y_range());
                 let p = p.with_clip_rect(free.intersect(rect.shrink(1.)).intersect(p.clip_rect()));
-                p.extend(shapes.iter().cloned());
+                if !after {
+                    p.extend(shapes.iter().cloned());
+                    continue;
+                }
+                // The plate of a label goes, and with it all that stands on it.
+                let cut = bounds.iter().filter(|b| b.left() < free.left() - 0.5);
+                let cut = cut.map(|b| b.expand(1.)).collect::<Vec<_>>();
+                let whole = |b: &Rect| !cut.iter().any(|plate| plate.contains(b.center()));
+                let whole = shapes.iter().zip(&bounds).filter(|(_, b)| whole(b));
+                p.extend(whole.map(|(s, _)| s.clone()));
             }
         }
     }
@@ -551,7 +566,7 @@ mod tests {
                 };
                 let (rect, p) = (look.lane, ctx.debug_painter());
                 look.paint(&p, clip, rect, (C::RED, C::BLUE), sides);
-                look.labels(&p, clip, rect, sides, &[rect.x_range()]);
+                look.labels(&p, clip, rect, sides, &[(rect.x_range(), false)]);
                 let clips = std::slice::from_ref(clip);
                 groups(&p, clips, show.name, rect, |frame| sight.x(frame));
             });

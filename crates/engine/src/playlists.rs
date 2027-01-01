@@ -199,6 +199,9 @@ struct Added {
     left: BTreeSet<usize>,
 }
 
+/// The place of a track, and its name with that of a playlist that is not showing.
+pub type Aside = (usize, [String; 2]);
+
 impl Session {
     /// The clips of a playlist that is not showing, and no track to the user.
     pub fn is_aside(&self, i: usize) -> bool {
@@ -727,8 +730,8 @@ impl Session {
         }
     }
     /// The session with only the playlists that show, and what is missing then: the
-    /// name of each track with that of the playlist.
-    pub fn without_playlists(&self) -> Result<(Cow<'_, Self>, Vec<[String; 2]>)> {
+    /// place of each track, and its name with that of the playlist.
+    pub fn without_playlists(&self) -> Result<(Cow<'_, Self>, Vec<Aside>)> {
         // An export names half a pair among what it cannot take. Only playlists have
         // to be whole here.
         validate(&self.tracks)?;
@@ -742,7 +745,7 @@ impl Session {
             // Both sides of a pair have the same.
             if self.head(i) == i {
                 let own = self.playlists(i).into_iter().filter(|l| l.aside);
-                names.extend(own.map(|l| [self.title(i).to_owned(), l.name]));
+                names.extend(own.map(|l| (i, [self.title(i).to_owned(), l.name])));
             }
         }
         let sides = gone.iter().filter(|&&i| self.head(i) == i).count();
