@@ -47,6 +47,7 @@ mod hosts;
 mod icons;
 mod import_data;
 mod inputs;
+mod key_table;
 mod keylive;
 mod keypad;
 mod keytake;
@@ -389,6 +390,7 @@ struct Studio {
     floats: floats::Floats,
     toolbars: arrange::Toolbars,
     preferences: preferences::Preferences,
+    keys: key_table::Keys,
     keypad: keypad::Keypad,
     /// Where playback first began, through every pause since.
     began: Option<u64>,
@@ -2475,7 +2477,7 @@ impl Studio {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         self.catch_up();
         self.show_copied(ctx);
-        if self.workspace_keys(ctx) {
+        if self.run_keys(ctx) || self.workspace_keys(ctx) {
             return;
         }
         if !ctx.wants_keyboard_input() {
@@ -4494,6 +4496,9 @@ pub(crate) fn blank() -> Session {
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         start::tell(ctx, input);
+        key_table::publish(ctx, &self.preferences.keys);
+        let files = self.workspace.is_front();
+        key_table::translate(ctx, input.viewport_id, &mut input.events, files);
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_window(frame);
