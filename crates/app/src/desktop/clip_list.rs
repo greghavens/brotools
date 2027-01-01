@@ -300,7 +300,10 @@ impl Bin {
                 user: listed.clip.user_stamp(doc.sample_rate),
                 original: both
                     .and_then(|f| f.2)
-                    .filter(|&n| right.is_none_or(|f| f.and_then(|r| r.2) == Some(n)))
+                    .filter(|&n| {
+                        n < 86400 * u64::from(doc.sample_rate)
+                            && right.is_none_or(|f| f.and_then(|r| r.2) == Some(n))
+                    })
                     .and_then(|stamp| stamp.checked_add(row.offset))
                     .map(|n| n % (86400 * u64::from(doc.sample_rate).max(1))),
                 label: row.name.clone(),
