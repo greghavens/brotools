@@ -19,10 +19,22 @@ impl Session {
     /// may come back.
     pub fn fetch_media(
         &self,
+        places: (&Path, &Path),
+        wanted: &BTreeSet<PathBuf>,
+        folder: Option<&Path>,
+        rest: (&Reserved, &Watch),
+    ) -> Result<Fetched> {
+        self.fetch_converted(places, wanted, folder, rest, None)
+    }
+    /// The same, where recordings at another rate get a converted copy in the folder. They
+    /// may all have to be at one certain rate.
+    pub fn fetch_converted(
+        &self,
         (from, to): (&Path, &Path),
         wanted: &BTreeSet<PathBuf>,
         folder: Option<&Path>,
         (reserved, watch): (&Reserved, &Watch),
+        convert: Option<(Option<u32>, Quality)>,
     ) -> Result<Fetched> {
         let root = editor::whole(parent(to));
         let known = assets::listed(self)?;
@@ -35,11 +47,22 @@ impl Session {
         // Two names can lead to one file, which is copied once.
         let mut copied = BTreeMap::<String, PathBuf>::new();
         for (n, media) in wanted.iter().enumerate() {
-            let step = watch.reach(n as f32 / wanted.len().max(1) as f32);
+            let part = |n: usize| n as f32 / wanted.len().max(1) as f32;
+            let step = watch.reach(part(n));
             let fetched = step.and_then(|()| {
                 let full = editor::whole(&parent(from).join(media));
                 let identity = known.get(media).cloned().flatten();
-                let checked = check(&full, identity.as_deref(), self.sample_rate, watch);
+                let form = wav::open(&full).map(|r| r.spec().sample_rate).ok();
+                let other = form.filter(|hz| *hz != self.sample_rate);
+                let fits = |known: Option<u32>| known.is_none_or(|k| form == Some(k));
+                let quality = convert
+                    .filter(|c| other.is_some() && fits(c.0))
+                    .map(|c| c.1);
+                let quality = quality.filter(|_| folder.is_some());
+                let rate = form
+                    .filter(|_| quality.is_some())
+                    .unwrap_or(self.sample_rate);
+                let checked = check(&full, identity.as_deref(), rate, watch);
                 watch.go_on()?;
                 let (path, identity) = match checked {
                     Err(e) => {
@@ -52,6 +75,17 @@ impl Session {
                             None => full,
                             Some(folder) => match copied.get(&hash) {
                                 Some(path) => path.clone(),
+                                None if quality.is_some() => {
+                                    let how = (self.sample_rate, quality.unwrap_or_default());
+                                    let span = (watch, [part(n), part(n + 1)]);
+                                    let made = convert_file(&full, how, folder, reserved, span)?;
+                                    let path = made.file.to_path_buf();
+                                    out.files.push(made.file);
+                                    copied.insert(hash, path.clone());
+                                    let path = portable_path(&path, &root);
+                                    found.insert(media.clone(), (path, Some(made.sha256)));
+                                    return Ok(());
+                                }
                                 None => {
                                     let made = copy(&full, &hash, folder, (reserved, watch))?;
                                     let path = match made {
