@@ -1071,7 +1071,7 @@ impl Out {
             mixer: player.mixer(),
             inserts: player.controls(),
             line: self.line.clone(),
-            stamp: player.stamp(),
+            stamp: player.sources(),
             clock: clock.clone(),
             count: count.player.as_ref().map(|p| (p.mixer(), p.controls())),
             followed: false,
@@ -1219,7 +1219,7 @@ pub struct Playback {
     pub inserts: brotools_engine::plugins::Controls,
     line: Arc<Line>,
     /// See `Player::stamp`.
-    pub stamp: u64,
+    pub stamp: brotools_engine::SourceStamp,
     clock: Option<Arc<Clock>>,
     /// Faders and plug-ins of what is heard in the count-off.
     pub count: Option<(Mixer, brotools_engine::plugins::Controls)>,
