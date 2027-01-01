@@ -81,6 +81,8 @@ pub struct MidiProperties {
     pub minimum_ticks: Option<u32>,
     pub maximum_ticks: Option<u32>,
     pub delay: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i16>,
     #[serde(skip_serializing_if = "MidiDynamics::plain")]
     pub dynamics: MidiDynamics,
     pub velocity: i16,
@@ -104,6 +106,7 @@ impl Default for MidiProperties {
             minimum_ticks: None,
             maximum_ticks: None,
             delay: 0,
+            delay_ms: None,
             dynamics: MidiDynamics::default(),
             velocity: 0,
             transpose: 0,
@@ -139,6 +142,9 @@ impl MidiProperties {
                 .is_some_and(|(a, b)| a > b)
             || (self.length_mode == MidiLength::Set && self.length_ticks == 0)
             || self.delay.unsigned_abs() > 38400
+            || self
+                .delay_ms
+                .is_some_and(|ms| ms.unsigned_abs() > 2000 || self.delay != 0)
             || self.transpose.unsigned_abs() > 127
             || !self.dynamics.valid()
             || self.velocity.unsigned_abs() > 127
@@ -278,6 +284,51 @@ impl Session {
             }
             notes.insert((track, note.on));
         }
+        let by_tick = |tick| {
+            let index = overrides.partition_point(|(r, _)| r.end <= tick);
+            overrides
+                .get(index)
+                .filter(|(r, _)| r.contains(&tick))
+                .map_or(&controls, |(_, p)| p)
+        };
+        let rate = self.sample_rate;
+        let shifted = |tick: u64, ms: i16| -> Result<u64> {
+            if ms == 0 {
+                return Ok(tick);
+            }
+            let frames = (i64::from(rate) * i64::from(ms.unsigned_abs()) + 500) / 1000;
+            let at = score
+                .frame_at_tick(tick)?
+                .checked_add_signed(frames * i64::from(ms.signum()))
+                .ok_or("MIDI millisecond delay goes outside the timeline")?;
+            if at < score.frame_at_tick(0)? {
+                return Err("MIDI millisecond delay precedes the song".into());
+            }
+            score.tick_at_frame(at)
+        };
+        let delay_events = |sheet: &mut super::phrases::Sheet| -> Result<()> {
+            let mut moved = false;
+            for (event, note) in &mut sheet.events {
+                if note.is_none()
+                    && event.meta.is_none()
+                    && let Some(ms) = by_tick(event.tick).delay_ms
+                {
+                    event.tick = shifted(event.tick, ms)?;
+                    moved = true;
+                }
+            }
+            if moved {
+                sheet.events.sort_by_key(|(event, _)| event.tick);
+            }
+            Ok(())
+        };
+        if notes.is_empty()
+            && (controls.delay_ms.is_some() || overrides.iter().any(|(_, p)| p.delay_ms.is_some()))
+        {
+            self.each_sheet(&[track].into_iter().collect(), |_, _, sheet| {
+                delay_events(sheet)
+            })?;
+        }
         if notes.is_empty() || (controls.is_plain() && overrides.is_empty()) {
             return Ok(notes);
         }
@@ -304,11 +355,7 @@ impl Session {
             let mut needs_next = false;
             for &i in selected {
                 let note = &mut sheet.notes[i];
-                let index = overrides.partition_point(|(r, _)| r.end <= note.start);
-                let controls = overrides
-                    .get(index)
-                    .filter(|(r, _)| r.contains(&note.start))
-                    .map_or(&controls, |(_, p)| p);
+                let controls = by_tick(note.start);
                 if controls.is_plain() {
                     continue;
                 }
@@ -336,6 +383,16 @@ impl Session {
                     .map_err(|_| "MIDI delay goes outside the timeline")?;
                 note.stop = u64::try_from(tick + delay + length)
                     .map_err(|_| "MIDI duration exceeds the timeline")?;
+                if let Some(ms) = controls.delay_ms {
+                    note.start = shifted(note.start, ms)?;
+                    note.stop = shifted(note.stop, ms)?;
+                    if length > 0 && note.stop <= note.start {
+                        note.stop = note
+                            .start
+                            .checked_add(1)
+                            .ok_or("MIDI duration exceeds timeline")?;
+                    }
+                }
                 let key = i16::from(note.key.1) + controls.transpose;
                 if !(0..=127).contains(&key) {
                     return Err("transposed MIDI note is out of range".into());
@@ -343,6 +400,7 @@ impl Session {
                 note.key.1 = key as u8;
                 note.velocity = controls.dynamics.apply(note.velocity, controls.velocity);
             }
+            delay_events(sheet)?;
             let next =
                 needs_next.then(|| super::performance::legato(sheet, selected, 0, resolution));
             let own = |ticks: u32| (i128::from(ticks) * ppq + 480) / 960;
