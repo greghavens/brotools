@@ -316,6 +316,17 @@ impl Lesson {
                 (self.found, self.since) = (Some((first, 0, now)), now);
             }
         }
+        // Its other half can come later, and belongs to it. Nothing else does.
+        if let Some((control, ..)) = &mut self.found
+            && matches!(control.does, Action::Fader(_) | Action::Pan(_))
+            && control.kind == Kind::Cc
+            && control.number < 64
+        {
+            let number = control.number ^ 32;
+            if self.learn.moves(&Control { number, ..*control }) > 0 {
+                (control.kind, control.number) = (Kind::Cc14, number & 31);
+            }
+        }
         let over = self.since.elapsed() >= LONGEST;
         match &mut self.found {
             Some((control, moves, last)) => {
