@@ -104,6 +104,7 @@ pub(super) struct Preferences {
     /// The Play Start Marker does not go along with the selection.
     pub stays: bool,
     pub jump: bool,
+    pub filter: input_filter::Filter,
     pub dynamic: bool,
     /// Taking a track out of record enable while stopped ends its Input Only.
     pub disarms: bool,
@@ -157,6 +158,8 @@ impl Preferences {
         let marker = &saved["operation"][MARKER];
         self.stays = !marker.as_bool().unwrap_or(!self.stays);
         let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
+        self.filter =
+            input_filter::Filter::read(&saved["midi"]["input_filter"]).unwrap_or_default();
         self.jump = own(JUMP, self.jump);
         self.dynamic = own(DYNAMIC, self.dynamic);
         self.disarms = own(DISARMS, self.disarms);
@@ -214,6 +217,11 @@ impl Studio {
         if let Err(e) = self.preferences.save(page, name, value) {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
         }
+    }
+    pub(super) fn keep_filter(&mut self, filter: input_filter::Filter) {
+        self.preferences.filter = filter;
+        self.inputs.take.filter = filter;
+        self.keep_preference("midi", "input_filter", filter.write());
     }
     pub(super) fn keep_dynamic(&mut self) {
         if self.preferences.dynamic != self.dynamic.on {
