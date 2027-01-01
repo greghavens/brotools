@@ -120,6 +120,12 @@ impl Surface {
         self.units[unit].up
     }
 
+    /// Goes on where another one was, on the same tracks and with the same wheel.
+    pub(crate) fn follow(&mut self, old: &mut Self) {
+        (self.first, self.wheel, self.master) = (old.first, old.wheel, old.master);
+        self.tracks = std::mem::take(&mut old.tracks);
+        self.view(self.first);
+    }
     /// A unit's port has been opened, for the first time or again.
     pub fn connect(&mut self, unit: usize, now: Duration) {
         self.disconnect(unit);
