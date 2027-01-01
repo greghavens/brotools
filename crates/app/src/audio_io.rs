@@ -4,6 +4,7 @@ use cpal::{
     BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
     SupportedStreamConfigRange,
 };
+use serde_json::{Value, json};
 use std::{collections::BTreeSet, sync::Mutex};
 
 type ScanResult = std::result::Result<Found, String>;
@@ -137,6 +138,60 @@ pub struct Setup {
     pub scans: u64,
     pub status: String,
     pub pending: Option<thread::JoinHandle<ScanResult>>,
+    /// What the input and the output were called when they were chosen.
+    pub expect: [Option<String>; 2],
+    /// Why neither is used until the user chooses it again.
+    doubt: [Option<Doubt>; 2],
+    /// It is from an earlier run, and no scan has found it yet.
+    unsure: [bool; 2],
+    /// The ALSA cards of its name among which it is known to be the right one.
+    cards: [BTreeSet<String>; 2],
+    /// Whether it was there when that was last known.
+    news: [Option<(Instant, bool)>; 2],
+    /// When the last scan began, and when it was over.
+    times: [Option<Instant>; 2],
+    /// What the user has changed since it was last kept: devices, channels, buffer.
+    touched: ([bool; 2], [bool; 2], bool),
+}
+/// Why a chosen device cannot be used. Nothing else takes its place for recording.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Doubt {
+    Absent,
+    Unsure,
+    Damaged,
+    Channels,
+    Other,
+    Alike,
+}
+impl std::fmt::Display for Doubt {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "the chosen device is not there",
+            Self::Unsure => "the chosen device is still looked for",
+            Self::Damaged | Self::Channels => {
+                "what was kept of the choice is damaged. Choose again in Setup > Playback Engine"
+            }
+            Self::Other => "another device has its place. Choose one in Setup > Playback Engine",
+            Self::Alike => "two devices have this name. Choose one in Setup > Playback Engine",
+        })
+    }
+}
+impl std::error::Error for Doubt {}
+impl Doubt {
+    /// What an error of a device says about its being there.
+    pub fn of(e: &(dyn std::error::Error + 'static)) -> Option<Self> {
+        let gone = |e: &cpal::Error| e.kind() == cpal::ErrorKind::DeviceNotAvailable;
+        let own = e.downcast_ref::<Self>().copied();
+        own.or(e.downcast_ref().is_some_and(gone).then_some(Self::Absent))
+    }
+}
+/// The place of a direction in the pairs of `Setup`.
+fn way(input: bool) -> usize {
+    usize::from(!input)
+}
+/// "1 item", and "2 items".
+pub fn counted(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 /// ASIO loads one driver at a time, so an open stream hides the other drivers
@@ -164,12 +219,18 @@ fn is_asio(id: &str) -> bool {
         .is_some_and(|(host, _)| host.eq_ignore_ascii_case("asio"))
 }
 
+/// The card in an ID by ALSA.
+fn card(id: &str) -> Option<&str> {
+    let (_, card) = id.strip_prefix("alsa:")?.split_once("CARD=")?;
+    card.split(',').next()
+}
+fn name_of(d: &cpal::Device, id: &str) -> String {
+    let own = d.description().map(|v| v.name().to_owned());
+    own.unwrap_or_else(|_| id.to_owned())
+}
 fn endpoint(id: String, d: &cpal::Device) -> Endpoint {
     Endpoint {
-        name: d
-            .description()
-            .map(|v| v.name().to_owned())
-            .unwrap_or_else(|_| id.clone()),
+        name: name_of(d, &id),
         id,
         input: d.supports_input(),
         output: d.supports_output(),
@@ -284,18 +345,241 @@ impl Setup {
             }
         }
     }
+    fn id(&self, input: bool) -> Option<&String> {
+        if input { &self.input } else { &self.output }.as_ref()
+    }
     /// What to call the selected device in a message.
     pub fn called(&self, input: bool) -> String {
-        let id = if input { &self.input } else { &self.output };
-        self.label(id.as_deref(), input)
+        match self.doubt[way(input)] {
+            Some(Doubt::Damaged) if input => "the chosen input".into(),
+            Some(Doubt::Damaged) => "the chosen output".into(),
+            _ => self.label(self.id(input).map(String::as_str), input),
+        }
     }
     pub fn label(&self, id: Option<&str>, input: bool) -> String {
         let way = if input { "input" } else { "output" };
         let Some(id) = id else {
             return format!("the default {way}");
         };
-        let known = self.endpoints.iter().find(|e| e.id == id);
-        format!("{way} {}", known.map_or(id, |e| &e.name))
+        format!("{way} {}", self.name(id, input))
+    }
+    /// What a device is called. The chosen one keeps the name that it was chosen by.
+    pub fn name<'a>(&'a self, id: &'a str, input: bool) -> &'a str {
+        let chosen = self.id(input).is_some_and(|own| own == id);
+        let kept = self.expect[way(input)].as_ref().filter(|_| chosen);
+        let known = || self.endpoints.iter().find(|e| e.id == id).map(|e| &e.name);
+        kept.or_else(known).map_or(id, |name| name)
+    }
+    /// The same for a list. Those that are called alike differ by their IDs.
+    pub fn title(&self, e: &Endpoint) -> String {
+        let like = |o: &Endpoint| o.name == e.name && o.id != e.id;
+        match self.endpoints.iter().any(like) {
+            true => format!("{} · {}", e.name, e.id),
+            false => e.name.clone(),
+        }
+    }
+    /// Whether the chosen device was missing when that was last known.
+    pub fn misses(&self, input: bool) -> bool {
+        self.id(input).is_some() && self.news[way(input)].is_some_and(|n| !n.1)
+    }
+    fn tell(&mut self, input: bool, at: Instant, there: bool) {
+        let news = &mut self.news[way(input)];
+        if news.is_none_or(|n| n.0 <= at) {
+            *news = Some((at, there));
+        }
+    }
+    /// Takes what came of opening the chosen device.
+    pub fn learn<T>(&mut self, input: bool, came: &Result<T>) {
+        match came.as_ref().map_err(|e| Doubt::of(&**e)) {
+            Ok(_) => self.tell(input, Instant::now(), true),
+            Err(Some(Doubt::Absent)) => {
+                self.tell(input, Instant::now(), false);
+                self.lose(input);
+            }
+            Err(Some(Doubt::Other)) => self.doubt[way(input)] = Some(Doubt::Other),
+            Err(_) => {}
+        }
+    }
+    /// The same as a sentence of its own.
+    pub fn told(&self, input: bool, doubt: Doubt) -> String {
+        let text = format!("{}: {doubt}", self.called(input));
+        text[..1].to_uppercase() + &text[1..]
+    }
+    /// Why the chosen device is not used now.
+    pub fn doubts(&self, input: bool) -> Option<Doubt> {
+        let absent = || self.misses(input).then_some(Doubt::Absent);
+        let unsure = || self.unsure[way(input)].then_some(Doubt::Unsure);
+        self.doubt[way(input)].or_else(absent).or_else(unsure)
+    }
+    /// The chosen device itself, or why it cannot be had.
+    pub fn open(&self, input: bool) -> Result<cpal::Device> {
+        match self.doubts(input) {
+            Some(doubt) => Err(doubt.into()),
+            None => {
+                let name = self.expect[way(input)].as_deref();
+                find(self.id(input).map(String::as_str), name, input)
+            }
+        }
+    }
+    /// The user has chosen a device, which may be the one that was chosen before.
+    pub fn choose(&mut self, input: bool, id: Option<String>) {
+        let n = way(input);
+        let (own, pick) = match input {
+            true => (&mut self.input, &mut self.input_pick),
+            false => (&mut self.output, &mut self.output_pick),
+        };
+        // Another device has other channels.
+        if *own != id {
+            *pick = None;
+        }
+        let known = self.endpoints.iter().find(|e| Some(&e.id) == id.as_ref());
+        self.expect[n] = known.map(|e| e.name.clone());
+        *own = id;
+        self.cards[n] = self.alike(n);
+        (self.doubt[n], self.unsure[n], self.news[n]) = (None, false, None);
+        self.touched.0[n] = true;
+    }
+    pub fn choose_pick(&mut self, input: bool, pick: Option<Pick>) {
+        let n = way(input);
+        *if input {
+            &mut self.input_pick
+        } else {
+            &mut self.output_pick
+        } = pick;
+        self.doubt[n].take_if(|d| *d == Doubt::Channels);
+        self.touched.1[n] = true;
+    }
+    pub fn choose_block(&mut self, block: Option<u32>) {
+        self.touched.2 |= block != self.block;
+        self.block = block;
+    }
+    /// What the user has changed since this was last asked, for the next start.
+    pub fn changes(&mut self) -> Option<Value> {
+        let (devices, picks, block) = std::mem::take(&mut self.touched);
+        let mut all = serde_json::Map::new();
+        for (n, name) in ["input", "output"].into_iter().enumerate() {
+            let pick = if n == 0 {
+                self.input_pick
+            } else {
+                self.output_pick
+            };
+            let mut own = serde_json::Map::new();
+            if devices[n] {
+                own.insert("device".into(), json!(self.id(n == 0)));
+                own.insert("name".into(), json!(self.expect[n]));
+            }
+            if devices[n] || picks[n] {
+                own.insert("first_channel".into(), json!(pick.map(|p| p.first)));
+                own.insert("stereo".into(), json!(pick.map(|p| p.stereo)));
+            }
+            if !own.is_empty() {
+                all.insert(name.into(), own.into());
+            }
+        }
+        if block {
+            all.insert("buffer".into(), json!(self.block));
+        }
+        (!all.is_empty()).then(|| all.into())
+    }
+    /// Takes what an earlier run kept. What was never chosen is missing there. What
+    /// cannot be read is not used until the user chooses again.
+    pub fn read(&mut self, kept: &Value) {
+        for input in [true, false] {
+            let n = way(input);
+            let own = &kept[if input { "input" } else { "output" }];
+            let whole = kept.is_null() || kept.is_object() && (own.is_null() || own.is_object());
+            let device = match (&own["device"], &own["name"]) {
+                (Value::Null, Value::Null) if whole => Ok(None),
+                (Value::String(id), Value::String(name)) if !id.is_empty() => {
+                    Ok(Some((id.clone(), name.clone())))
+                }
+                _ => Err(Doubt::Damaged),
+            };
+            let pick = match (&own["first_channel"], &own["stereo"]) {
+                (Value::Null, Value::Null) => Ok(None),
+                (first, stereo) => {
+                    let first = first.as_u64().and_then(|n| u16::try_from(n).ok());
+                    let pick = first.zip(stereo.as_bool());
+                    let pick = pick.map(|(first, stereo)| Pick { first, stereo });
+                    let pick = pick.filter(|p| Pick::all(WIDEST, input).any(|own| own == *p));
+                    pick.map(Some).ok_or(Doubt::Channels)
+                }
+            };
+            self.doubt[n] = device.as_ref().err().or(pick.as_ref().err()).copied();
+            let (id, name) = device.ok().flatten().unzip();
+            self.unsure[n] = id.is_some();
+            self.expect[n] = name;
+            let pick = pick.ok().flatten();
+            match input {
+                true => (self.input, self.input_pick) = (id, pick),
+                false => (self.output, self.output_pick) = (id, pick),
+            }
+        }
+        let block = kept["buffer"].as_u64().and_then(|n| u32::try_from(n).ok());
+        self.block = block.filter(|n| n.is_power_of_two() && (16..=4096).contains(n));
+    }
+    /// Whether anything was kept, so that the devices are worth a look.
+    pub fn restored(&self) -> bool {
+        self.unsure != [false; 2] || self.doubt != [None; 2]
+    }
+    /// Takes what a scan has found.
+    pub fn take(&mut self, began: Instant, found: Found) {
+        let (count, skipped) = (found.endpoints.len(), found.skipped);
+        let (count, skipped) = (counted(count, "endpoint"), counted(skipped, "ID"));
+        self.status = format!("{count} · {skipped} unavailable");
+        self.endpoints = found.endpoints;
+        self.defaults = found.defaults;
+        self.usual = found.usual;
+        self.scanned = true;
+        self.scans += 1;
+        self.times[1] = Some(Instant::now());
+        self.recognize(began);
+    }
+    /// The ALSA cards with the name of the chosen device. ALSA numbers those that are
+    /// alike in the order in which they come.
+    fn alike(&self, n: usize) -> BTreeSet<String> {
+        let all = self.endpoints.iter();
+        let all = all.filter(|e| self.expect[n].as_ref() == Some(&e.name));
+        all.filter_map(|e| card(&e.id).map(str::to_owned)).collect()
+    }
+    /// The chosen device is gone. What comes back can be another one that is alike.
+    fn lose(&mut self, input: bool) {
+        let n = way(input);
+        if std::mem::take(&mut self.cards[n]).len() > 1 {
+            self.doubt[n].get_or_insert(Doubt::Alike);
+        }
+    }
+    /// Compares the chosen devices with those that a scan has found.
+    fn recognize(&mut self, began: Instant) {
+        for input in [true, false] {
+            let n = way(input);
+            let Some(id) = self.id(input) else { continue };
+            let Some(e) = self.endpoints.iter().find(|e| e.id == *id) else {
+                self.tell(input, began, false);
+                self.lose(input);
+                continue;
+            };
+            let other = self.expect[n].as_ref().is_some_and(|name| *name != e.name);
+            let cards = self.alike(n);
+            let alike = cards.len() > 1 && cards != self.cards[n];
+            self.tell(input, began, true);
+            match self.doubt[n] {
+                None | Some(Doubt::Other) if other => self.doubt[n] = Some(Doubt::Other),
+                None | Some(Doubt::Other) if alike => self.doubt[n] = Some(Doubt::Alike),
+                None | Some(Doubt::Other) => {
+                    (self.doubt[n], self.unsure[n]) = (None, false);
+                    self.cards[n] = cards;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    /// Looks whether a device is back, unless that was done just now.
+    pub fn look(&mut self) {
+        let just = |t: Instant| t.elapsed() < Duration::from_secs(3);
+        if !self.times[1].is_some_and(just) {
+            self.scan();
+        }
     }
     pub fn scan(&mut self) {
         // Listing devices can open them, which no test may do.
@@ -308,6 +592,7 @@ impl Setup {
         {
             Ok(worker) => {
                 self.pending = Some(worker);
+                self.times[0] = Some(Instant::now());
                 self.status = "Checking devices…".into();
             }
             Err(e) => self.status = e.to_string(),
@@ -319,13 +604,8 @@ impl Setup {
         {
             match worker.join() {
                 Ok(Ok(found)) => {
-                    let (count, skipped) = (found.endpoints.len(), found.skipped);
-                    self.status = format!("{count} endpoints · {skipped} IDs unavailable");
-                    self.endpoints = found.endpoints;
-                    self.defaults = found.defaults;
-                    self.usual = found.usual;
-                    self.scanned = true;
-                    self.scans += 1;
+                    let began = self.times[0].unwrap_or_else(Instant::now);
+                    self.take(began, found);
                 }
                 Ok(Err(e)) => self.status = e,
                 Err(_) => self.status = "Device scan failed".into(),
@@ -341,9 +621,7 @@ pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
             known().remember(id, &device);
             return Ok(device);
         }
-        return known()
-            .recall(id)
-            .ok_or_else(|| format!("Selected device unavailable · {id}").into());
+        return known().recall(id).ok_or_else(|| Doubt::Absent.into());
     }
     let host = cpal::default_host();
     if input {
@@ -355,25 +633,31 @@ pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
     }
 }
 
+/// The same, if it still has the name that it was chosen by.
+pub fn find(id: Option<&str>, name: Option<&str>, input: bool) -> Result<cpal::Device> {
+    let device = resolve(id, input)?;
+    match id.zip(name) {
+        Some((id, name)) if name_of(&device, id) != name => Err(Doubt::Other.into()),
+        _ => Ok(device),
+    }
+}
+
 /// Both directions of one piece of hardware share its converter clock. Other
 /// names, such as ALSA's default, can hide two devices behind one.
 pub fn one_clock(input: &str, output: &str) -> bool {
     input == output && (!input.starts_with("alsa:") || input.contains("hw:"))
 }
 
-/// Input and output for one overdub, both found before either opens.
-pub fn pair(setup: &Setup) -> Result<(cpal::Device, cpal::Device)> {
-    if let (Some(input), Some(output)) = (&setup.input, &setup.output) {
-        if input == output {
-            let device = resolve(Some(input), true)?;
-            return Ok((device.clone(), device));
-        }
-        if is_asio(input) && is_asio(output) {
-            return Err("ASIO runs one driver at a time. Choose the same input and output".into());
-        }
+/// The chosen input, to be opened beside an output that is open already.
+pub fn beside(setup: &Setup) -> Result<cpal::Device> {
+    if let (Some(input), Some(output)) = (&setup.input, &setup.output)
+        && input != output
+        && is_asio(input)
+        && is_asio(output)
+    {
+        return Err("ASIO runs one driver at a time. Choose the same input and output".into());
     }
-    let output = resolve(setup.output.as_deref(), false)?;
-    Ok((resolve(setup.input.as_deref(), true)?, output))
+    setup.open(true)
 }
 
 pub fn precision(format: SampleFormat) -> u8 {
@@ -722,7 +1006,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            pair(&setup)
+            beside(&setup)
                 .err()
                 .unwrap()
                 .to_string()

@@ -38,6 +38,7 @@ impl Studio {
         let (open, key) = window::show(ctx, &shell, |ui| {
             ui.add_enabled_ui(free, |ui| self.hardware_face(ui));
         });
+        self.keep_devices();
         self.hardware.open = open;
         key
     }
@@ -135,13 +136,15 @@ impl Studio {
                 let rate = self.doc.as_ref().map(|d| d.sample_rate);
                 let sizes = (4..=12).map(|power| 1 << power);
                 let sizes = sizes.filter(|n| io.takes(*n, rate)).collect::<Vec<_>>();
+                let mut block = io.block;
                 for size in std::iter::once(None).chain(sizes.into_iter().map(Some)) {
-                    ui.selectable_value(&mut io.block, size, name(size));
+                    ui.selectable_value(&mut block, size, name(size));
                 }
+                io.choose_block(block);
             });
             menu.response.labelled_by(label.id);
             ui.end_row();
         });
-        ui.label("Choose the devices to play and record with in Setup → Playback Engine.");
+        ui.label("Choose the devices to play and record with in Setup > Playback Engine.");
     }
 }

@@ -180,11 +180,15 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio
                 .preferences
                 .load(zoom, &mut studio.inputs.thru_off, keypad);
+            studio.preferences.load_devices(&mut studio.io);
+            if studio.io.restored() {
+                studio.io.scan();
+            }
             studio.follow_scripts(&cc.egui_ctx);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
-                studio.status = "Autosaves available · Media → Recover autosave…".into();
+                studio.status = "Autosaves available · Media > Recover autosave…".into();
             }
             Ok(Box::new(studio))
         }),
@@ -1367,6 +1371,9 @@ impl Studio {
             (self.part, self.began) = (None, self.began.map(|_| 0));
         }
         self.click.records = false;
+        if !halted {
+            self.come_back(false);
+        }
         let mut p = self.player(&doc)?;
         let looped = self.looped(self.cursor);
         p.set_loop(looped.clone())?;
@@ -2155,6 +2162,7 @@ impl Studio {
         };
         self.click.records = false;
         self.riding.start_over();
+        self.come_back(false);
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
         self.roll(player, None, count, None)?;
@@ -2672,7 +2680,8 @@ impl Studio {
         self.make_way();
         self.ears.close();
         self.end_thru();
-        let take = record::Recording::begin(
+        self.come_back(true);
+        let begun = record::Recording::begin(
             path,
             self.doc.as_ref().map(|s| s.sample_rate),
             if passes.is_some() {
@@ -2683,7 +2692,9 @@ impl Studio {
             &self.io,
             passes,
             self.doc.as_ref().map_or(Depth::Float, |s| s.bit_depth),
-        )?;
+        );
+        self.io.learn(true, &begun);
+        let take = begun?;
         if let Some(doc) = &self.doc {
             take.reserve(self.history.reserved(&self.path, doc));
             take.clock(doc.timecode);
@@ -4205,6 +4216,7 @@ impl Studio {
                 ctx.request_repaint_after(brief.saturating_sub(since));
             }
         }
+        lines.extend(self.missing_devices().into_iter().map(|told| (true, told)));
         lines.extend(self.silent_outputs().map(|told| (true, told)));
         if lines.is_empty() {
             return;

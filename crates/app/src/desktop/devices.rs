@@ -22,34 +22,36 @@ impl Studio {
             ui.label("Changes take effect on the next stream.");
             for (label, input) in [("Input", true), ("Output", false)] {
                 let channels = io.channels(input);
-                let (selection, pick) = if input {
-                    (&mut io.input, &mut io.input_pick)
-                } else {
-                    (&mut io.output, &mut io.output_pick)
+                let (id, pick) = match input {
+                    true => (io.input.clone(), io.input_pick),
+                    false => (io.output.clone(), io.output_pick),
                 };
-                let before = selection.clone();
+                let mut text = id
+                    .as_deref()
+                    .map_or("System default", |id| io.name(id, input))
+                    .to_owned();
+                if let Some(doubt) = io.doubts(input) {
+                    ui.colored_label(C::LIGHT_RED, io.told(input, doubt));
+                    if id.is_none() {
+                        text = "Choose…".into();
+                    }
+                }
+                let supported = |d: &&audio_io::Endpoint| if input { d.input } else { d.output };
+                let all = io.endpoints.iter().filter(supported);
+                let all = all.map(|d| (Some(d.id.clone()), io.title(d)));
+                let usual = (None, "System default".to_owned());
+                let all = std::iter::once(usual).chain(all).collect::<Vec<_>>();
                 ui.label(label);
-                let text = selection.as_deref().unwrap_or("System default");
                 egui::ComboBox::from_id_salt(label)
                     .width(400.)
                     .selected_text(text)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(selection, None, "System default");
-                        for d in &io.endpoints {
-                            let supported = if input { d.input } else { d.output };
-                            if supported {
-                                ui.selectable_value(
-                                    selection,
-                                    Some(d.id.clone()),
-                                    format!("{} · {}", d.name, d.id),
-                                );
+                        for (one, name) in all {
+                            if ui.selectable_label(one == id, name).clicked() {
+                                io.choose(input, one);
                             }
                         }
                     });
-                // Another device has other channels.
-                if *selection != before {
-                    *pick = None;
-                }
                 if channels > 1 {
                     let name = |p: &audio_io::Pick| format!("{label} {p}");
                     let text = pick.as_ref().map_or("First channels".into(), name);
@@ -57,9 +59,12 @@ impl Studio {
                         .width(190.)
                         .selected_text(text)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(pick, None, "First channels");
-                            for one in audio_io::Pick::all(channels, input) {
-                                ui.selectable_value(pick, Some(one), name(&one));
+                            let all = audio_io::Pick::all(channels, input).map(Some);
+                            for one in std::iter::once(None).chain(all) {
+                                let text = one.as_ref().map_or("First channels".into(), name);
+                                if ui.selectable_label(one == pick, text).clicked() {
+                                    io.choose_pick(input, one);
+                                }
                             }
                         });
                 }
@@ -72,17 +77,20 @@ impl Studio {
                 .width(190.)
                 .selected_text(block)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut io.block, None, "Driver default");
+                    let mut block = io.block;
+                    ui.selectable_value(&mut block, None, "Driver default");
                     for power in 4..=12 {
                         let n = 1 << power;
-                        ui.selectable_value(&mut io.block, Some(n), n.to_string());
+                        ui.selectable_value(&mut block, Some(n), n.to_string());
                     }
+                    io.choose_block(block);
                 });
             ui.label("Driver may adjust the request. Use Refresh after reconnecting.");
             if ui.button("Done").clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.setup_open = false;
             }
         });
+        self.keep_devices();
     }
 }
 
@@ -121,9 +129,13 @@ mod tests {
         let mut click = |label: &str| {
             frame(vec![]);
             let output = frame(vec![]);
-            let pos = output
-                .shapes
-                .iter()
+            // What is open now lies above all else.
+            let all = output.shapes.iter();
+            let mut all: Box<dyn Iterator<Item = _>> = match label {
+                "Interface" => Box::new(all.rev()),
+                _ => Box::new(all),
+            };
+            let pos = all
                 .find_map(|s| match &s.shape {
                     Shape::Text(t) if t.galley.text() == label => Some(t.pos + vec2(3., 5.)),
                     _ => None,
@@ -141,7 +153,7 @@ mod tests {
         };
         for _ in 0..2 {
             click("System default");
-            click("Interface · test:device");
+            click("Interface");
         }
         for one in ["Input 3–4", "Output 5–6"] {
             click("First channels");

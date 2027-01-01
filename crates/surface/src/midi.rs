@@ -151,7 +151,10 @@ impl Ports for Midi {
     fn expect(&mut self, pairs: &[Pair]) {
         *lock(&self.known) = (
             Identity::new(pairs.iter().map(|p| &*p.input), REUSED),
-            Identity::new(pairs.iter().map(|p| &*p.output), REUSED),
+            Identity::new(
+                pairs.iter().map(|p| &*p.output).filter(|o| !o.is_empty()),
+                REUSED,
+            ),
         );
     }
     fn names(&mut self) -> Result<Names, String> {
@@ -170,21 +173,29 @@ impl Ports for Midi {
             let mut known = lock(&self.known);
             let at = known.0.locate(&pair.input, &sources.listed, &inputs)?;
             let claim = Claim::new(&sources.listed[at], "by a control surface")?;
-            let out = known.1.locate(&pair.output, &sinks.listed, &outputs)?;
             c.0.called.rename(&sources.listed[at], &pair.input);
-            c.1.rename(&sinks.listed[out], &pair.output);
+            // A controller without lights or motors need not be sent anything.
+            let out = match pair.output.is_empty() {
+                true => None,
+                false => {
+                    let out = known.1.locate(&pair.output, &sinks.listed, &outputs)?;
+                    c.1.rename(&sinks.listed[out], &pair.output);
+                    Some(out)
+                }
+            };
             Ok::<_, String>((at, out, claim))
         })?;
         drop(turn);
-        let (source, sink) = (&sources.ports[at], &sinks.ports[out]);
-        let ids = (source.id(), sink.id());
+        let (source, sink) = (&sources.ports[at], out.map(|out| &sinks.ports[out]));
+        let ids = (source.id(), sink.map(MidiOutputPort::id));
         let (sender, received) = sync_channel(WAITING);
         let full = Arc::new(AtomicBool::new(false));
         let gate = (sender, full.clone());
         let input = from
             .connect(source, "in", arrive, gate)
             .map_err(|e| e.to_string())?;
-        let output = to.connect(sink, "out").map_err(|e| e.to_string())?;
+        let output = sink.map(|sink| to.connect(sink, "out").map_err(|e| e.to_string()));
+        let output = output.transpose()?;
         Ok(Box::new(Open {
             _input: input,
             output,
@@ -211,10 +222,10 @@ fn arrive(_: u64, bytes: &[u8], (sender, full): &mut Gate) {
 
 struct Open {
     _input: MidiInputConnection<Gate>,
-    output: MidiOutputConnection,
+    output: Option<MidiOutputConnection>,
     received: Receiver<Vec<u8>>,
     full: Arc<AtomicBool>,
-    ids: (String, String),
+    ids: (String, Option<String>),
     known: Arc<Mutex<(Identity, Identity)>>,
     /// Last, so the port has closed before another can take it.
     _claim: Claim,
@@ -231,8 +242,11 @@ impl Port for Open {
         Ok(())
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let Some(output) = &mut self.output else {
+            return Ok(());
+        };
         for message in messages(bytes) {
-            self.output.send(message).map_err(|e| e.to_string())?;
+            output.send(message).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -248,8 +262,9 @@ impl Port for Open {
         let mut known = lock(&self.known);
         known.0.observe(&sources.listed);
         known.1.observe(&sinks.listed);
+        let sent = self.ids.1.as_ref();
         let gone = !sources.listed.iter().any(|(_, id)| *id == self.ids.0)
-            || !sinks.listed.iter().any(|(_, id)| *id == self.ids.1);
+            || sent.is_some_and(|sent| !sinks.listed.iter().any(|(_, id)| id == sent));
         if gone {
             return Err("the unit was disconnected".into());
         }

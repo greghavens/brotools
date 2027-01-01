@@ -86,6 +86,13 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<Control>,
 }
+/// What is written can be read again.
+fn fits(text: &str) -> Result<(), String> {
+    match text.len() as u64 > LARGEST {
+        true => Err("too large for a profile".into()),
+        false => Ok(()),
+    }
+}
 fn yes() -> bool {
     true
 }
@@ -147,10 +154,19 @@ impl Profile {
             let Some(wanted) = wanted else {
                 return String::new();
             };
-            let mut own = all.iter().filter(|n| *n == wanted).collect::<Vec<_>>();
-            if own.is_empty() {
-                own.extend(all.iter().filter(|n| plain(n) == plain(wanted)));
-            }
+            // ALSA puts the name of the program and a colon ahead of that of the port.
+            let port = |n: &str| n.split_once(':').map_or("", |n| n.1).to_owned();
+            let forms: [&dyn Fn(&str) -> bool; 4] = [
+                &|n| n == wanted,
+                &|n| port(n) == *wanted,
+                &|n| plain(n) == plain(wanted),
+                &|n| plain(&port(n)) == plain(wanted),
+            ];
+            let found = |form: &&dyn Fn(&str) -> bool| {
+                let own = all.iter().filter(|n| form(n)).collect::<Vec<_>>();
+                (!own.is_empty()).then_some(own)
+            };
+            let own = forms.iter().find_map(found).unwrap_or_default();
             match own[..] {
                 [one] => one.clone(),
                 _ => String::new(),
@@ -190,13 +206,16 @@ impl Profile {
     }
     /// Reads a profile. Errors name the line.
     pub fn parse(text: &str) -> Result<Self, String> {
+        fits(text)?;
         let profile: Self = toml::from_str(text).map_err(|e| e.to_string())?;
         profile.check()?;
         Ok(profile)
     }
     pub fn to_toml(&self) -> Result<String, String> {
         self.check()?;
-        toml::to_string(self).map_err(|e| e.to_string())
+        let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        fits(&text)?;
+        Ok(text)
     }
     pub fn load(path: &Path) -> Result<Self, String> {
         let fail = |e: String| format!("{}: {e}", path.display());
@@ -204,9 +223,6 @@ impl Profile {
         let mut text = String::new();
         let read = file.take(LARGEST + 1).read_to_string(&mut text);
         read.map_err(|e| fail(e.to_string()))?;
-        if text.len() as u64 > LARGEST {
-            return Err(fail("too large for a profile".into()));
-        }
         Self::parse(&text).map_err(fail)
     }
 }

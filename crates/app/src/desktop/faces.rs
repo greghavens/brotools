@@ -280,6 +280,8 @@ impl Face {
             for cell in &panel.cells {
                 let at = cell.at.translate(shift);
                 let id = ui.id().with((s.id, cell.param.id));
+                // The tempo of the session has taken its place.
+                let lit = lit && !insert.rests(cell.param);
                 let change = ui
                     .push_id(id, |ui| {
                         control(ui, at, cell, insert, accent(s.family), lit)
@@ -768,8 +770,9 @@ mod tests {
         let mid = eq.iter().find(|g| g.0 == "Low mid").unwrap();
         assert_eq!(mid.1, ["Frequency", "Q", "Gain"]);
         let delay = named("moddelay");
-        assert_eq!((&*delay[0].0, &*delay[1].0), ("Left", "Right"));
-        assert_eq!(delay[0].1.last().unwrap(), "Invert");
+        // What is for both sides comes first.
+        assert_eq!((&*delay[1].0, &*delay[2].0), ("Left", "Right"));
+        assert!(delay[1].1.iter().any(|name| name == "Invert"));
         assert_eq!(named("verb").len(), 1);
     }
     #[test]

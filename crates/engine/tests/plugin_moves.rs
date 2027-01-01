@@ -778,3 +778,114 @@ fn new_inserts_begin_where_old_ones_stay() -> Result<()> {
     assert!(most(&soft) < most(&plain) * 0.6);
     Ok(())
 }
+/// 120 beats a minute, and 60 from the middle of the first beat on.
+#[test]
+fn what_follows_the_tempo_is_where_the_session_is() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let event = |tick, kind, data: &[u8]| brotools_engine::midi::Event {
+        tick,
+        status: 0xff,
+        meta: Some(kind),
+        data: data.into(),
+        was: None,
+    };
+    let with = |plugin: &str, set: &[(&str, f32)]| {
+        let mut insert = Insert::new(plugin);
+        let all = [("sync", 1.)].into_iter().chain(set.iter().copied());
+        insert.params = all.map(|(id, v)| (id.into(), v)).collect();
+        insert
+    };
+    let (path, mut doc) = steady(dir.path(), vec![])?;
+    doc.song = Some(std::sync::Arc::new(brotools_engine::Song {
+        ppq: 480,
+        events: vec![
+            event(0, 0x51, &[0x07, 0xa1, 0x20]),
+            event(240, 0x51, &[0x0f, 0x42, 0x40]),
+        ],
+        start: 0,
+        spread: vec![],
+    }));
+    let place = |x: Frame| x[1].atan2(x[0]) / std::f32::consts::FRAC_PI_2;
+    // A ramp up over each beat, which ends at frame 36,000.
+    let ramp = with("autopan", &[("duration", 2.), ("wave", 2.)]);
+    doc.tracks[0].inserts = vec![ramp.clone()];
+    let whole = play(&doc, &path, 0, LONG, 512)?;
+    for (at, wanted) in [
+        (6_000, 0.25),
+        (12_000, 0.5),
+        (24_000, 0.75),
+        (42_000, 0.125),
+    ] {
+        near(place(whole[at]), wanted, 0.005);
+    }
+    let late = play(&doc, &path, 24_000, 2_000, 300)?;
+    near(place(late[0]), 0.75, 0.001);
+    near(place(late[1_900]), place(whole[25_900]), 0.001);
+    // A loop of 32 frames stays where it is.
+    let mut p = doc.prepare(&path)?;
+    p.set_loop(Some(24_000..24_032))?;
+    p.seek(24_000);
+    p.play();
+    let mut round = vec![[0.; 2]; 20_000];
+    round.chunks_mut(256).for_each(|part| p.render(part));
+    near(place(round[19_999]), 0.75, 0.005);
+    // A trigger that waits until frame 20,000 leaves no trace behind that.
+    let mut held = ramp;
+    held.params.insert("threshold".into(), 0.);
+    held.moves
+        .insert("trigger".into(), line(&[(0, 1.), (20_000, 0.)], true));
+    doc.tracks[0].inserts = vec![held];
+    near(place(play(&doc, &path, 0, LONG, 512)?[24_000]), 0.75, 0.005);
+    // The second beat of a random wave is the same wherever it begins.
+    doc.tracks[0].inserts = vec![with("autopan", &[("duration", 2.), ("wave", 5.)])];
+    let whole = play(&doc, &path, 0, LONG, 512)?;
+    near(
+        place(play(&doc, &path, 40_000, 2_000, 512)?[1_000]),
+        place(whole[41_000]),
+        0.001,
+    );
+    assert!((place(whole[41_000]) - place(whole[30_000])).abs() > 0.01);
+    // The first echo comes a sixteenth later, or as much as its value says.
+    let echo = |feel| {
+        let wet = [("l_mix", 100.), ("r_mix", 100.)];
+        let note = [
+            ("l_note", 4.),
+            ("r_note", 4.),
+            ("l_feel", feel),
+            ("r_feel", feel),
+        ];
+        with("moddelay", &[&wet[..], &note].concat())
+    };
+    let tape = with("tapeecho", &[("mix", 100.), ("wow", 0.), ("note", 4.)]);
+    for (insert, from, wanted) in [
+        (echo(0.), 0, 6_000),
+        (echo(1.), 0, 9_000),
+        (echo(2.), 0, 4_000),
+        (echo(0.), 20_000, 12_000),
+        (tape, 20_000, 12_000),
+    ] {
+        doc.tracks[0].inserts = vec![insert];
+        let out = play(&doc, &path, from, 16_000, 512)?;
+        let first = out.iter().position(|x| x[0].abs() > 0.01);
+        assert!(
+            first.is_some_and(|n| n.abs_diff(wanted) <= 3),
+            "{first:?} {wanted}"
+        );
+    }
+    // A file has the last echo, which comes as late as the tempo has it there.
+    let mut pool = MediaPool::default();
+    let file = dir.path().join("Out.wav");
+    doc.tracks[0].inserts = vec![echo(0.)];
+    doc.bounce_file(&path, &mut pool, &file, None)?;
+    let last = samples(&file)?.iter().rposition(|x| x.abs() > 0.01);
+    assert_eq!(last.map(|n| n / 2), Some(LONG + 12_000 - 1));
+    // What is frozen keeps the meter that it was made with.
+    let (reserved, watch) = Default::default();
+    doc.freeze_tracks(&path, &mut pool, &[(0, None)], &reserved, &watch)?;
+    let mut next = doc.clone();
+    let song = std::sync::Arc::make_mut(next.song.as_mut().unwrap());
+    song.events.insert(0, event(0, 0x58, &[3, 2, 24, 8]));
+    let why = doc.check_frozen(&next).unwrap_err().to_string();
+    assert!(why.starts_with("the meter cannot change"), "{why}");
+    Ok(())
+}

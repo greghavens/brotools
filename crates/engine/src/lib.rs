@@ -622,6 +622,9 @@ impl Session {
         if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
             let beats = self.beats(&score, end)?;
             graph.attach(&parts, &plugins::beats(&beats));
+            if self.follows_tempo() {
+                graph.attach_tempo(&Arc::new(score.tempo_map(self)));
+            }
             for (i, t) in self.tracks.iter().enumerate() {
                 let files = t.inserts.iter().filter(|i| i.convolves());
                 let files = files
@@ -694,6 +697,11 @@ impl Session {
     fn has_clicks(&self) -> bool {
         let beating = |i: &plugins::Insert| i.role() == Some(plugins::Role::Beats);
         self.tracks.iter().flat_map(|t| &t.inserts).any(beating)
+    }
+    /// Whether any plug-in goes by the tempo and the meter.
+    fn follows_tempo(&self) -> bool {
+        let mut all = self.tracks.iter().flat_map(|t| &t.inserts);
+        all.any(plugins::Insert::follows_tempo)
     }
     /// What clicks follow, where there are any.
     fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
@@ -910,6 +918,22 @@ struct Region {
     line: Arc<[GainPoint]>,
     /// Plays this channel of the recording on both sides.
     channel: Option<usize>,
+}
+/// Frames of the session one after the other, which go round in a loop.
+#[derive(Clone, Copy, Debug)]
+pub struct Rolling {
+    at: u64,
+    wraps: Option<(u64, u64)>,
+}
+impl Rolling {
+    /// The frame that is played so many samples later.
+    pub fn frame(&self, later: usize) -> u64 {
+        let at = self.at + later as u64;
+        match self.wraps {
+            Some((from, to)) if self.at < to && at >= to => from + (at - to) % (to - from),
+            _ => at,
+        }
+    }
 }
 pub struct Player {
     /// Frames to render ahead of the session.
@@ -1327,6 +1351,25 @@ impl Player {
             g.see_shut(strip, |n| mixer.send(n)[0] == [0.; 2]);
         }
         graph.map_or(0, |g| (g.tail(counts, shut) * rate).ceil() as u64)
+    }
+    /// Plug-ins that follow the tempo go by that of this session, from this frame on,
+    /// as what is played here is a part of it. Call before it plays.
+    pub fn follow_tempo_of(&mut self, doc: &Session, from: u64) -> Result<()> {
+        if let Some(graph) = &mut self.graph {
+            let map = midi::Score::compile(doc)?.tempo_map(doc);
+            graph.attach_tempo(&Arc::new(map.from(i64::try_from(from)?)));
+        }
+        self.foresee();
+        Ok(())
+    }
+    /// Where the next frames lie in the session, if it plays.
+    pub fn rolls(&self) -> Option<Rolling> {
+        let plays = self.playing && self.reader.is_none();
+        let wraps = self.repeat.as_ref().map(|r| (r.start, r.end));
+        plays.then_some(Rolling {
+            at: self.pos,
+            wraps,
+        })
     }
     /// Work out ahead of playback how long what moves in plug-ins rings on.
     fn foresee(&mut self) {

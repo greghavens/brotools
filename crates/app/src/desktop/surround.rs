@@ -142,7 +142,7 @@ impl Window {
         let chosen = all.iter().find(|o| o.0 == self.output).or(all.first());
         let Some(&(output, layout)) = chosen else {
             self.forget();
-            ui.label("No output is wider than stereo yet. Choose 5.1, 7.1 or 7.1.4 as the format of a path on the Output page of Setup → I/O.");
+            ui.label("No output is wider than stereo yet. Choose 5.1, 7.1 or 7.1.4 as the format of a path on the Output page of Setup > I/O.");
             return (None, false);
         };
         self.output = output;

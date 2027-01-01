@@ -166,6 +166,9 @@ impl Studio {
             _ => 0,
         };
         self.click.records = false;
+        if fresh {
+            self.come_back(false);
+        }
         let mut p = self.player(&doc)?;
         let looped = self.looped(at);
         p.set_loop(looped.clone())?;
