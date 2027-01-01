@@ -1,8 +1,10 @@
 //! New recordings that go into the list of a session.
 use super::super::{
-    Before, Earlier,
+    Before, Clock, Earlier,
     clips::Book,
-    document, local_audio, recordings as writer,
+    document, local_audio,
+    order::Order,
+    recordings as writer, save,
     tree::{self, Node, Part},
 };
 use super::*;
@@ -1438,6 +1440,52 @@ fn a_take_with_a_file_for_each_side_is_kept() {
 /// Each of them makes way for the next one of the same name or file, but not for ever.
 #[test]
 fn many_takes_that_shut_each_other_out_are_given_up() {
+    // One file by a hundred paths, which every disk can have.
+    let mut song = Song::new(&blocks(0));
+    take(&song.file("Vox.wav"), MONO, 48_000, 90);
+    for folder in ["a", "b"] {
+        fs::create_dir(song.file(folder)).unwrap();
+    }
+    for n in 0..100_u8 {
+        let steps = (0..7).map(|bit| ["a/../", "b/../"][usize::from(n >> bit & 1)]);
+        let path = steps.collect::<String>() + "Vox.wav";
+        let start = 900_000 + u64::from(n) * 1_000;
+        song.track("Mono").clips.push(clip(&path, start, 0, 90));
+    }
+    let home = song.dir.path().join("Song");
+    let project = home.join("Song.brotools");
+    let doc = Document::decode(&song.raw).unwrap();
+    let place = super::super::Place::Keep(&project);
+    let mut before = super::super::assemble(&doc, &home, false, place).unwrap();
+    before.session.bind_media(&project).unwrap();
+    let now = song.now.part_sides(&before.session);
+    let budget = writer::Budget::new();
+    let shelf = writer::Shelf {
+        home: &home,
+        local: local_audio(&home).unwrap(),
+        times: Default::default(),
+        most: usize::MAX,
+        held: Default::default(),
+        known: Default::default(),
+        limits: writer::Limits {
+            budget: Some(&budget),
+            ..Default::default()
+        },
+        folded: false,
+    };
+    save::rewrite(
+        &song.raw,
+        &doc,
+        &Clock::new(doc.rate, &doc.tempos),
+        (&before.homes, &before.lanes),
+        &before.session,
+        (&now, &Order::of(&now), &Default::default()),
+        &shelf,
+    )
+    .unwrap();
+    // All 64 attempts of the 128 that a save has are used up, and the save knows it.
+    assert!(shelf.limits.met.get());
+    assert_eq!((0..200).filter(|_| shelf.limits.take()).count(), 64);
     'kind: for linked in [true, false] {
         let mut song = Song::new(&blocks(0));
         let mut other = song.track("Wide").clips[0].clone();
