@@ -796,6 +796,7 @@ impl Studio {
                 }
             }
             Ask::Roll => self.open_midi_editor(i),
+            Ask::Dock => self.dock_midi([i].into()),
             Ask::Score => self.open_score_editor(i),
             Ask::Curve => {
                 let points = &doc.tracks[i].gain_points;
