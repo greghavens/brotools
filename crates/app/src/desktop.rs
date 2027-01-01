@@ -63,6 +63,7 @@ mod media;
 mod menus;
 mod midi_edit;
 mod midi_editor;
+mod midi_heart;
 mod midi_ops;
 mod midi_out;
 mod midi_track;
@@ -1782,7 +1783,7 @@ impl Studio {
                 Some(play) if !self.paused => {
                     self.cursor = play.ctrl.cursor();
                     play.ctrl.command.store(PAUSE, SeqCst);
-                    self.inputs.thru.hush();
+                    self.hush_keys();
                     self.end_pass();
                     self.paused = true;
                     self.settle_point();
@@ -1835,7 +1836,7 @@ impl Studio {
                     self.began = self.began.map(|_| self.cursor);
                 }
                 if halted || self.playback.is_some() {
-                    self.inputs.thru.hush();
+                    self.hush_keys();
                 }
                 self.sync.jumped = true;
                 if let Some(p) = &self.playback {
@@ -2327,7 +2328,7 @@ impl Studio {
         // Keys struck since a take stopped go on.
         let ends = self.playback.as_ref().map(|p| !p.let_go);
         if ends.unwrap_or(self.aside) {
-            self.inputs.thru.hush();
+            self.hush_keys();
         }
         self.paused = false;
         self.aside = false;
