@@ -1940,7 +1940,10 @@ fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
         let frozen = heard(&b)?;
         for (n, (a, b)) in live.iter().zip(&frozen).enumerate() {
             // A plug-in that is live still rings for a few frames after a jump.
-            let rings = noise && (n < 8 || n >= 8_000 && (n - 8_000) % 3_000 < 8);
+            let rings = noise
+                && n.checked_sub(bus_offset as usize).is_some_and(|heard| {
+                    heard < 8 || heard >= 8_000 && (heard - 8_000) % 3_000 < 8
+                });
             assert!(rings || (a[0] - b[0]).abs() < 0.03, "{a:?} {b:?} at {n}");
         }
     }
