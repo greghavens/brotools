@@ -1092,7 +1092,7 @@ impl Studio {
                     .and_then(|d| d.tracks.get(at))
                     .ok_or("Choose a track")?;
                 if enable {
-                    if !track.inserts.get(slot).is_some_and(|i| i.foreign.is_some())
+                    if track.inserts.get(slot).is_none_or(|i| i.foreign.is_none())
                         && !riding::plugs::choices(track, slot)
                             .iter()
                             .any(|p| p.0 == what)
@@ -2242,6 +2242,10 @@ mod tests {
             gesture(&mut desk, pos, false);
             assert_eq!(desk.studio.auto_lanes.view(0), Some(what));
         }
+        let auto = desk.find("Auto");
+        gesture(&mut desk, auto, true);
+        let enabled = riding::plugs::choices(&desk.studio.doc.as_ref().unwrap().tracks[0], 0);
+        assert!(enabled.len() > 2 && enabled.iter().all(|c| c.2));
         let mut desk = Desk::new(&["comp", "trim"])?;
         for accept in [false, true] {
             desk.click("Auto");
