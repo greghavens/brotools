@@ -2,7 +2,10 @@
 //! thread of its own. It only reads, but for copies of files that a session takes in.
 use super::*;
 use crate::desktop::tracks::{list_head, row};
-use brotools_engine::{Clip, History, Mixer, NewFile, Noted, Session, Track, Watch, discard};
+use brotools_engine::{
+    Clip, History, Mixer, NewFile, Noted, Quality, Session, Track, Watch, convert_file, discard,
+    file_sha256, frames_at,
+};
 use egui::{Key, Modifiers};
 use skin::*;
 use std::{
@@ -389,7 +392,8 @@ impl<T> Drop for Job<T> {
 }
 type Outline = Vec<[f32; 2]>;
 /// What plays one file, for how many seconds, and its strip.
-type Loaded = std::result::Result<(Player, f64, Track), String>;
+/// A converted copy lies in the folder, for as long as it is played.
+type Loaded = std::result::Result<(Player, f64, Track, Option<tempfile::TempDir>), String>;
 
 /// How files are played from here.
 struct Preview {
@@ -414,6 +418,7 @@ struct Heard {
     ctrl: Arc<Control>,
     mixer: Mixer,
     strip: Track,
+    _aside: Option<tempfile::TempDir>,
 }
 impl Heard {
     fn fade(&mut self, gain: f32) {
@@ -441,16 +446,24 @@ struct Brought {
 fn bring(
     one: &Session,
     held: &clip_list::Held,
+    (copies, quality): (bool, Quality),
     (path, folder): (&Path, &Path),
     needed: &HashSet<PathBuf>,
     mut pool: MediaPool,
     watch: &Watch,
 ) -> Result<Brought> {
     std::fs::create_dir_all(folder)?;
-    let wanted = one.loose.iter().map(|c| c.media.clone()).collect();
+    let wanted = one.loose.iter().map(|c| c.media.clone());
+    // The others can stay where they are.
+    let other = |media: &PathBuf| {
+        let form = brotools_engine::inspect_wav(&path.with_file_name(media));
+        form.is_ok_and(|f| f.0.sample_rate != one.sample_rate)
+    };
+    let wanted = wanted.filter(|m| copies || other(m)).collect();
     let reserved = History::resolved(needed);
     let to = (&reserved, watch);
-    let made = one.fetch_media((path, path), &wanted, Some(folder), to)?;
+    let convert = Some((None, quality));
+    let made = one.fetch_converted((path, path), &wanted, Some(folder), to, convert)?;
     let mut check = || -> Result<_> {
         if let Some((file, why)) = made.missing.iter().next() {
             return Err(format!("{}: {why}", file.display()).into());
@@ -465,8 +478,12 @@ fn bring(
             if frames != old.frames || new.is_wide(path)? != *wide {
                 return Err(format!("{name} was changed meanwhile").into());
             }
-            let identity = new.sha256.as_deref().ok_or("a copy without identity")?;
-            pool.bring(&file, one.sample_rate, identity)?;
+            let identity = match new.sha256.take() {
+                Some(known) => known,
+                None => file_sha256(&file)?,
+            };
+            pool.bring(&file, one.sample_rate, &identity)?;
+            new.sha256 = Some(identity);
             // Two that are the same inside share one file, and not its name.
             if new.listed_name() != name {
                 new.props.name = Some(name);
@@ -1437,21 +1454,26 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         // Ahead of the first look into them.
         let seen = files.iter().map(|f| Noted::now(f)).collect::<Result<_>>()?;
-        let new = Session::stems(&self.path, files)?;
-        if new.sample_rate != doc.sample_rate {
-            return Err("match the session sample rate before import".into());
+        let (mut clips, mut converts) = (Vec::<Clip>::new(), false);
+        for file in files {
+            let new = Session::stems(&self.path, std::slice::from_ref(file))?;
+            for mut clip in new.tracks.into_iter().flat_map(|t| t.clips) {
+                // As long as its copy will be.
+                converts |= new.sample_rate != doc.sample_rate;
+                clip.frames = frames_at(clip.frames, new.sample_rate, doc.sample_rate);
+                clips.push(clip);
+            }
         }
-        let clips = new.tracks.into_iter().flat_map(|t| t.clips);
-        let mut held = self.grip(clips.collect::<Vec<Clip>>())?;
-        (held.files, held.seen) = (true, seen);
+        let mut held = self.grip(clips)?;
+        (held.files, held.converts, held.seen) = (true, converts, seen);
         Ok(held)
     }
     /// Copies files into the folder of the session. Their clips then go where they were let
     /// go. Files that are there already, and the same, are not copied again.
     pub(super) fn copy_files(&mut self, held: &clip_list::Held, to: Landing) -> Result<()> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let home = self.path.parent().filter(|p| p.is_absolute());
-        let folder = home.ok_or("save the session first")?.join("Audio Files");
+        let folder = self.audio_files()?;
+        let how = (held.copies, self.preferences.usual.quality);
         let one = Session {
             loose: held.clips.iter().map(|c| c.0.clone()).collect(),
             sample_rate: doc.sample_rate,
@@ -1463,7 +1485,7 @@ impl Studio {
         let seen = watch.clone();
         let job = move || {
             let places = (path.as_path(), folder.as_path());
-            bring(&one, &own, places, &needed, pool, &seen).map_err(|e| e.to_string())
+            bring(&one, &own, how, places, &needed, pool, &seen).map_err(|e| e.to_string())
         };
         let worker = thread::Builder::new().name("workspace-copy".into());
         self.workspace.copying = Some(Copying {
@@ -1494,7 +1516,10 @@ impl Studio {
             egui::Modal::new("workspace copy".into()).show(ctx, |ui| {
                 ui.set_width(360.);
                 ui.heading("Import");
-                ui.label("Copying the files into the Audio Files folder of the session");
+                ui.label(match own.held.converts {
+                    true => "Converting the files to the sample rate of the session",
+                    false => "Copying the files into the Audio Files folder of the session",
+                });
                 ui.add(egui::ProgressBar::new(own.watch.share()));
                 let escape = ui.input(|i| i.key_pressed(Key::Escape));
                 if ui.button("Cancel").clicked() || escape {
@@ -1583,9 +1608,25 @@ impl Studio {
             self.workspace.next = Some(path);
             return;
         }
-        let file = path.clone();
+        // A device that does not play the rate of the file gets that of the session.
+        let own = self.doc.as_ref().map(|d| d.sample_rate);
+        let plays = self.io.output_rates();
+        let (own, name) = (own.filter(|_| !plays.is_empty()), path.clone());
         let job = Job::new(move |stop, out| {
             let load = || -> Result<_> {
+                let (spec, frames) = brotools_engine::inspect_wav(&name)?;
+                let other = own.filter(|_| !plays.contains(&spec.sample_rate));
+                let (mut file, mut aside) = (name.clone(), None);
+                if let Some(own) = other.filter(|own| *own != spec.sample_rate)
+                    && frames_at(frames, spec.sample_rate, own) <= LONGEST
+                {
+                    let folder = tempfile::tempdir()?;
+                    let (reserved, watch) = (Default::default(), Watch::default());
+                    let how = (own, Quality::Good);
+                    let made =
+                        convert_file(&file, how, folder.path(), &reserved, (&watch, [0., 1.]))?;
+                    (file, aside) = (made.file.to_path_buf(), Some(folder));
+                }
                 let project = file.with_extension("brotools");
                 let mut one = Session::stems(&project, std::slice::from_ref(&file))?;
                 let mut clip = one.tracks.remove(0).clips.remove(0);
@@ -1597,7 +1638,7 @@ impl Studio {
                 let one = clip_list::alone(&one, &project, &clip)?;
                 let player = one.audition(&project, &mut pool)?;
                 let strip = one.tracks.into_iter().next().ok_or("no audio")?;
-                Ok((player, frames as f64 / f64::from(rate), strip))
+                Ok((player, frames as f64 / f64::from(rate), strip, aside))
             };
             let _ = out.send(load().map_err(|e| e.to_string()));
         });
@@ -1625,21 +1666,22 @@ impl Studio {
             return;
         }
         let done = loaded.map_err(Box::<dyn std::error::Error>::from);
-        let done = done.and_then(|(player, length, strip)| {
+        let done = done.and_then(|(player, length, strip, aside)| {
             let mixer = player.mixer();
             let mut heard = (mixer, strip);
             heard.1.gain = self.workspace.preview.gain;
             heard.0.fade(0, &heard.1);
-            Ok((self.play_alone(player, length)?, heard))
+            Ok((self.play_alone(player, length)?, heard, aside))
         });
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.status = match done {
-            Ok((ctrl, (mixer, strip))) => {
+            Ok((ctrl, (mixer, strip), aside)) => {
                 self.workspace.heard = ctrl.map(|ctrl| Heard {
                     path: path.clone(),
                     ctrl,
                     mixer,
                     strip,
+                    _aside: aside,
                 });
                 format!("Playing {name}")
             }

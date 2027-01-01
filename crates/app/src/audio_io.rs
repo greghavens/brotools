@@ -85,7 +85,7 @@ pub struct Offers {
     input: Vec<SupportedStreamConfigRange>,
     output: Vec<SupportedStreamConfigRange>,
 }
-const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+pub const RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 impl Offers {
     fn of(d: &cpal::Device) -> Self {
         let input = d.supported_input_configs().into_iter().flatten();
@@ -306,6 +306,15 @@ impl Setup {
             }
         };
         width.map(|w| if input { w.input } else { w.output })
+    }
+    /// The usual sample rates that the chosen output plays, or none if that is not known.
+    pub fn output_rates(&self) -> Vec<u32> {
+        let all = self.offers(false).map_or(&[][..], |o| &o.output);
+        let has = |rate: &u32| {
+            let mut all = all.iter();
+            all.any(|c| (c.min_sample_rate()..=c.max_sample_rate()).contains(rate))
+        };
+        RATES.into_iter().filter(has).collect()
     }
     fn offers(&self, input: bool) -> Option<&Offers> {
         match if input { &self.input } else { &self.output } {

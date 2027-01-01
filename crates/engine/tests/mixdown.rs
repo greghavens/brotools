@@ -95,6 +95,7 @@ fn options(dir: &Path, name: &str, sources: Vec<MixSource>) -> Mixdown {
         format: Format::Interleaved,
         depth: Depth::Float,
         stems: false,
+        rate: None,
     }
 }
 fn bounce(doc: &Session, path: &Path, options: &Mixdown) -> Result<Vec<Vec<f32>>> {
