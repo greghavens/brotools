@@ -76,7 +76,7 @@ fn what_is_chosen_comes_back_and_leaves_the_rest_alone() -> Result<()> {
 }
 #[test]
 fn single_choices_are_kept_and_count_at_once() -> Result<()> {
-    use brotools_engine::FadeShape::{EqualPower, Linear};
+    use brotools_engine::FadeShape::{Fast, SCurve, Slow};
     let dir = tempfile::tempdir()?;
     let file = dir.path().join(FILE);
     let mut studio = Studio::default();
@@ -89,7 +89,7 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
         tips: false,
         latch: false,
         undo: 2,
-        fades: [EqualPower, EqualPower, Linear],
+        fades: [Fast, Slow, SCurve],
         punch: 0,
         quiet_sends: false,
         follow_pan: false,
