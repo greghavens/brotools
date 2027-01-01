@@ -1185,13 +1185,18 @@ impl Studio {
                 let (row, own) = (&ALL[n], &self.preferences.keys);
                 let (chord, is_own) = (own.of(n), own.is_own(n));
                 let others = own.clashes(n);
+                let label = self.command_label(row);
+                let other = others
+                    .first()
+                    .map(|o| self.command_label(&ALL[*o]))
+                    .unwrap_or_default();
                 ui.horizontal(|ui| {
                     let [place, command, key, clash] = COLUMNS.map(|c| c.0);
                     cell(ui, place, |ui| ui.label(RichText::new(row.place).weak()));
                     let on = self.keys.picked == Some(n);
                     let label = match own.tag(n) {
-                        "" => self.command_label(row),
-                        tag => format!("{}  ·  {tag}", self.command_label(row)),
+                        "" => label,
+                        tag => format!("{label}  ·  {tag}"),
                     };
                     let name = egui::Button::selectable(on, label).truncate();
                     let name = cell(ui, command, |ui| ui.add(name));
@@ -1218,10 +1223,6 @@ impl Studio {
                     if press.clicked() || name.double_clicked() {
                         gets = Some(n);
                     }
-                    let other = others
-                        .first()
-                        .map(|o| self.command_label(&ALL[*o]))
-                        .unwrap_or_default();
                     let other = RichText::new(other).color(C::LIGHT_RED);
                     cell(ui, clash, |ui| ui.add(egui::Label::new(other).truncate()));
                     if !others.is_empty() && ui.button("Resolve").clicked() {
