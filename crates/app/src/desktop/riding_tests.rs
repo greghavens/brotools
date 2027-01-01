@@ -308,6 +308,66 @@ fn latch_writes_until_the_transport_stops() -> Result<()> {
     Ok(())
 }
 #[test]
+fn auto_join_restarts_only_previously_latched_and_still_writable_controls() -> Result<()> {
+    for manual in [false, true] {
+        let mut room = Room::new()?;
+        room.studio.riding.auto_join = !manual;
+        for i in 0..2 {
+            mode(&mut room, i, AutomationMode::Latch);
+        }
+        room.play()?;
+        room.step(10);
+        pull(&mut room, 0, 0.25);
+        release(&mut room);
+        pull(&mut room, 1, 0.5);
+        release(&mut room);
+        room.step(20);
+        room.studio.run(Action::Stop)?;
+        let marker = room.studio.riding.join.as_ref().unwrap().frame;
+        assert_eq!(
+            room.studio.riding.join_marker(),
+            (!manual).then_some(marker)
+        );
+        room.studio
+            .set_safe(1, brotools_engine::Part::Output, true)?;
+        room.studio.run(Action::Seek(marker + 512))?;
+        room.play()?;
+        room.step(5);
+        assert!(!room.studio.riding.writes_now(|_| true));
+        room.studio.run(Action::Stop)?;
+        room.studio.run(Action::Seek(0))?;
+        let previous = doc(&room).clone();
+        room.play()?;
+        room.step(4);
+        assert!(room.studio.cursor < marker);
+        assert!(!room.studio.riding.writes_now(|_| true));
+        if manual {
+            room.studio.join_pass();
+            room.step(5);
+            assert!(room.studio.cursor < marker);
+        } else {
+            room.step(32);
+            assert!(room.studio.cursor > marker);
+        }
+        assert!(room.studio.riding.is_held(0, What::Volume));
+        assert!(!room.studio.riding.is_held(1, What::Volume));
+        assert_eq!(room.studio.riding.join_marker(), None);
+        near(heard(&mut room, 0), 0.25);
+        room.step(40);
+        room.studio.run(Action::Stop)?;
+        near(doc(&room).tracks[0].level_at(marker + 3_000), 0.25);
+        assert_eq!(doc(&room).tracks[1], previous.tracks[1]);
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(
+            doc(&room).tracks[0].gain_points,
+            previous.tracks[0].gain_points
+        );
+        room.studio.riding.forget();
+        assert!(room.studio.riding.join.is_none() && !room.studio.riding.auto_join);
+    }
+    Ok(())
+}
+#[test]
 fn write_covers_the_whole_pass_and_then_becomes_touch() -> Result<()> {
     let mut room = Room::new()?;
     let old = brotools_engine::GainPoint {

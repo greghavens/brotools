@@ -145,6 +145,13 @@ impl Studio {
         self.status = format!("Automation Safe · {how}");
         Ok(())
     }
+    fn auto_join(&mut self, manual: bool) {
+        if manual {
+            self.join_pass();
+        } else {
+            self.riding.auto_join = !self.riding.auto_join;
+        }
+    }
     pub(super) fn automation_window(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
         if !self.floats.automation {
             return None;
@@ -159,15 +166,20 @@ impl Studio {
         let writes = Type::ALL.map(|(one, ..)| self.riding.writes_now(|w| Type::of(w) == one));
         let free = free && self.doc.is_some();
         let (mut next, mut on_stop, mut far) = (now, self.riding.on_stop, None);
+        let mut join = None;
         let (stays, key) = window::show(ctx, &shell, |ui| {
             let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
             ui.add_enabled_ui(free, |ui| {
                 next = face(ui, all, now, writes);
+                join = join_button(ui, all, self.riding.auto_join);
                 far = reaches(ui, all, writes.contains(&true), &mut on_stop).or(far);
             });
         });
         self.floats.automation = stays;
         self.riding.on_stop = on_stop;
+        if let Some(manual) = join {
+            self.auto_join(manual);
+        }
         if let Some((to, chosen)) = far {
             self.write_to(to, chosen);
         }
@@ -176,6 +188,18 @@ impl Studio {
         }
         key
     }
+}
+/// Command-click joins now without changing automatic recall.
+fn join_button(ui: &mut egui::Ui, all: Rect, on: bool) -> Option<bool> {
+    let place = Rect::from_min_size(all.min + vec2(4., 258.), vec2(94., 17.));
+    let modifier = ui.ctx().format_modifiers(egui::Modifiers::COMMAND);
+    let help =
+        format!("Resume the last Latch pass at its stop point · {modifier}-click to join now");
+    let face = Key::new("AutoJoin", &help)
+        .lit(on, WRITES)
+        .enabled(ui.is_enabled());
+    let press = plate(ui, place, face, "AUTO JOIN");
+    press.clicked().then(|| window::click_keys(&press).command)
 }
 /// Draws the window. Returns what is enabled after a click.
 fn face(ui: &mut egui::Ui, all: Rect, now: Writing, writes: [bool; Type::ALL.len()]) -> Writing {
@@ -229,7 +253,6 @@ fn face(ui: &mut egui::Ui, all: Rect, now: Writing, writes: [bool; Type::ALL.len
         );
     };
     for (y, wide, word, name) in [
-        (258., 94., "AUTO JOIN", "AutoJoin"),
         (278., 94., "AUTO MATCH", "AutoMatch"),
         (299., 65., "PREVIEW", "Preview"),
         (319., 65., "CAPTURE", "Capture"),
