@@ -342,13 +342,11 @@ impl Studio {
                         ui.close();
                         self.inputs.open(ui.ctx());
                     }
-                    for name in ["Output Devices…", "MIDI Beat Clock…"] {
-                        if ui.button(name).clicked() {
-                            ui.close();
-                            self.open_midi_out();
-                        }
+                    if ui.button("Output Devices…").clicked() {
+                        ui.close();
+                        self.open_midi_out();
                     }
-                    later(ui, &["Input Filter…"]);
+                    later(ui, &["Input Filter…", "MIDI Beat Clock…"]);
                 });
                 if ui.button("Click/Countoff…").clicked() {
                     ui.close();
