@@ -183,6 +183,42 @@ fn the_number_row_and_num_lock_leave_the_transport_alone() -> Result<()> {
 }
 #[test]
 fn a_key_that_is_held_counts_once() -> Result<()> {
+    let mut shuttle = Desk::new()?;
+    let studio = &mut shuttle.room.studio;
+    studio.keypad.choices.mode = Mode::Shuttle;
+    studio.mark(tools::Span::over(0..=0, &(4000..12000)))?;
+    let ctx = &shuttle.ctx;
+    let mut send = |events: Vec<egui::Event>| {
+        shuttle.time += 0.1;
+        let input = egui::RawInput {
+            events,
+            time: Some(shuttle.time),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            studio.note_pads(ctx);
+            claim(ctx);
+            studio.run_pads(ctx, true);
+        });
+        assert_eq!(studio.locked(), None);
+        assert_eq!(studio.time_range(), Some(4000..12000));
+        studio.scrub.is_some()
+    };
+    let mut up = key('6');
+    if let egui::Event::Key { pressed, .. } = &mut up {
+        *pressed = false;
+    }
+    assert!(send(vec![key('6')]));
+    assert!(send(vec![]));
+    assert!(!send(vec![up]));
+    assert!(send(vec![key('0')]));
+    assert!(!send(vec![egui::Event::WindowFocused(false)]));
+    for (middle, slow) in [(2, 0.0625), (5, 0.5), (8, 2.)] {
+        let chord = 1u16 << middle;
+        assert_eq!(rate(chord), None);
+        assert_eq!(rate(chord | chord << 1), Some((slow, false)));
+        assert_eq!(rate(chord | chord >> 1), Some((-slow, false)));
+    }
     let mut desk = Desk::new()?;
     desk.room.studio.cursor = 40_000;
     let once = desk.room.studio.nudged(40_000, false);
@@ -204,12 +240,12 @@ fn a_key_that_is_held_counts_once() -> Result<()> {
 }
 #[test]
 fn a_location_is_recalled_by_its_number() -> Result<()> {
-    for mode in [Mode::Transport, Mode::Classic] {
+    for mode in [Mode::Transport, Mode::Classic, Mode::Shuttle] {
         let mut desk = Desk::new()?;
         desk.locate();
         desk.room.studio.keypad.choices.mode = mode;
         let whole = |n: &str| match mode {
-            Mode::Transport => format!(".{n}."),
+            Mode::Transport | Mode::Shuttle => format!(".{n}."),
             Mode::Classic => format!("{n}."),
         };
         desk.press(&whole("1"));
