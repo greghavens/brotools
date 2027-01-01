@@ -221,6 +221,75 @@ impl Session {
         rows.flat_map(|(row, _)| row.all(lanes).collect::<Vec<_>>())
             .collect()
     }
+    /// This source with all of its places at another rate. Its recordings are still to be
+    /// converted. What a tempo had moved is taken as it is now.
+    pub fn at_rate(&self, rate: u32, what: &SessionData) -> Result<Self> {
+        let mut doc = self.without_note_clips();
+        let (from, to) = (i128::from(self.sample_rate.max(1)), i128::from(rate));
+        let turn = |at: i128| (at * to + from / 2).div_euclid(from);
+        let go = |at: u64| Ok(u64::try_from(turn(at.into()))?);
+        doc.sample_rate = rate;
+        doc.video = None;
+        doc.minimum_frames = doc.minimum_frames.map(go).transpose()?;
+        for spot in &mut doc.locations {
+            spot.start = go(spot.start)?;
+            let end = spot.end.map(go).transpose()?;
+            spot.end = end.map(|end| end.max(spot.start + 1));
+        }
+        if let Some(song) = &mut doc.song {
+            let song = Arc::make_mut(song);
+            song.start = go(song.start)?;
+            song.was.clear();
+        }
+        for t in &mut doc.tracks {
+            t.homeless();
+        }
+        for i in self.chosen_tracks(what) {
+            let track = &mut doc.tracks[i];
+            track.frozen = None;
+            track.props.delay.offset = i64::try_from(turn(track.props.delay.offset.into()))?;
+            track.each_line(&mut |line| timebase::shift_line(line, &go))?;
+            for clip in &mut track.clips {
+                if clip.props.warp.is_some() {
+                    return Err(format!(
+                        "{} has clips that are stretched by Elastic Audio, which cannot be converted to another sample rate yet. Commit them in the source session first, or leave the track out.",
+                        track.name
+                    )
+                    .into());
+                }
+                let corners = clip.corners();
+                // Clips of one pass stay together to the frame.
+                let zero = turn(i128::from(clip.start) - i128::from(clip.offset));
+                let end = go(clip.end())?;
+                let last = go(clip.offset + clip.frames)?;
+                clip.start = go(clip.start)?;
+                clip.offset = u64::try_from(i128::from(clip.start) - zero)?;
+                // The recording may end up to a frame sooner.
+                clip.frames = (end - clip.start)
+                    .min(last.saturating_sub(clip.offset))
+                    .max(1);
+                if let Some(f) = &mut clip.fades {
+                    let (rises, falls) = (go(f.first + f.fade_in)?, go(f.end - f.fade_out)?);
+                    (f.first, f.end) = (go(f.first)?, go(f.end)?);
+                    (f.fade_in, f.fade_out) = (rises - f.first, f.end - falls);
+                }
+                let all = corners.iter().map(|c| c.map(turn));
+                clip.put_corners(&all.collect::<Vec<_>>())?;
+                let props = &mut clip.props;
+                props.ungrouped.clear();
+                props.sync = props.sync.map(go).transpose()?;
+                props.moved = i64::try_from(turn(props.moved.into()))?;
+                let kept = props.bypassed.iter_mut().map(|b| &mut b.line);
+                for line in kept.chain([&mut props.line]) {
+                    let places = line.iter().map(|p| p.frame).collect::<Vec<_>>();
+                    let places = timebase::shift_line(&places, &go)?;
+                    let points = line.iter().zip(places);
+                    *line = points.map(|(p, frame)| GainPoint { frame, ..*p }).collect();
+                }
+            }
+        }
+        Ok(doc)
+    }
     /// Take these data of another session in, all of them or none. The paths of
     /// its recordings have to lead there from this session.
     pub fn import_session(&mut self, source: &Self, what: &SessionData) -> Result<Imported> {
@@ -228,7 +297,7 @@ impl Session {
         let source = &source.without_note_clips();
         if source.sample_rate != self.sample_rate {
             return Err(format!(
-                "The source session has {} Hz and this one {} Hz. Its sample rate has to be converted first.",
+                "The source session has {} Hz and this one {} Hz",
                 source.sample_rate, self.sample_rate
             )
             .into());
