@@ -15,7 +15,7 @@ use std::{
 pub(super) const NAME: &str = "Beat Detective";
 const SIZE: egui::Vec2 = vec2(660., 240.);
 const CHANGED: &str =
-    "The selection, its audio or the kind of analysis changed. Click Analyze again.";
+    "The selection, its contents or the kind of analysis changed. Click Analyze again.";
 const MODES: [&str; 5] = [
     "Bar|Beat Marker Generation",
     "Groove Template Extraction",
@@ -83,7 +83,7 @@ impl Source {
             && self.tracks.iter().all(|(id, own)| {
                 let track = |t: &&brotools_engine::Track| t.props.mark.id() == Some(*id);
                 let now = doc.tracks.iter().find(track);
-                now.is_some_and(|t| playing(t, &self.range) == *own)
+                now.is_some_and(|t| self.notes.is_some() || playing(t, &self.range) == *own)
             })
     }
 }
@@ -174,6 +174,7 @@ struct Found {
 }
 pub(super) struct Detective {
     mode: Mode,
+    midi: bool,
     /// The beats that were cut at last. They count for the very clips that this made.
     cut: Option<Cut>,
     /// What Conform and Smooth have to say, each for itself.
@@ -233,6 +234,7 @@ impl Default for Detective {
     fn default() -> Self {
         Self {
             mode: Mode::default(),
+            midi: false,
             cut: None,
             notes: Default::default(),
             collects: false,
@@ -388,7 +390,11 @@ impl Studio {
         let mut all = Vec::new();
         for t in doc.linked(area.tracks) {
             let track = &doc.tracks[t];
-            let own = heard(track, &source.range);
+            let own = if d.midi {
+                vec![]
+            } else {
+                heard(track, &source.range)
+            };
             for ((at, tape), clip) in &own {
                 if track.sounding()[*clip].holds_notes() {
                     continue;
@@ -404,7 +410,7 @@ impl Studio {
                 .insert(id, own.into_iter().map(|h| h.0).collect());
         }
         let mut attacks = Vec::new();
-        if matches!(d.mode, Mode::Mark | Mode::Groove) {
+        if d.midi {
             let notes = source.attacks(doc)?;
             attacks.extend(notes.iter().map(|(&at, &velocity)| Transient {
                 at,
@@ -412,7 +418,7 @@ impl Studio {
             }));
             source.notes = Some(notes);
             if all.is_empty() && attacks.is_empty() {
-                return Err("There is no audio or paired MIDI note in the selection".into());
+                return Err("There is no paired MIDI note in the selection".into());
             }
         } else if all.is_empty() {
             return Err("There is no audio in the selection".into());
@@ -1200,13 +1206,26 @@ impl Detective {
     }
     fn operation(&mut self, ui: &mut egui::Ui) {
         ui.strong("Operation");
-        // MIDI comes with the markers and the grooves.
+        let before = self.midi;
         egui::ComboBox::from_id_salt("operation")
-            .selected_text("Audio")
+            .selected_text(if self.midi { "MIDI" } else { "Audio" })
             .show_ui(ui, |ui| {
-                _ = ui.selectable_label(true, "Audio");
-                menus::later(ui, &["MIDI"]);
+                ui.selectable_value(&mut self.midi, false, "Audio");
+                ui.selectable_value(&mut self.midi, true, "MIDI");
             });
+        if before != self.midi {
+            if self.midi && !matches!(self.mode, Mode::Mark | Mode::Groove) {
+                self.mode = Mode::Groove;
+            }
+            self.job = None;
+            self.found = None;
+            self.drag = None;
+            self.chosen = None;
+            self.made = None;
+            self.message.clear();
+            self.collects = false;
+            self.draw();
+        }
         for mode in MODES {
             let own = match mode {
                 "Bar|Beat Marker Generation" => Some(Mode::Mark),
@@ -1216,6 +1235,7 @@ impl Detective {
                 "Edit Smoothing" => Some(Mode::Smooth),
                 _ => None,
             };
+            let own = own.filter(|m| !self.midi || matches!(m, Mode::Mark | Mode::Groove));
             let on = own == Some(self.mode);
             let press = ui.add_enabled(own.is_some(), skin::Radio::new(on, mode));
             if let Some(own) = own.filter(|_| press.clicked()) {
@@ -1391,18 +1411,22 @@ impl Detective {
             return self.cutting(ui).or(press);
         }
         ui.horizontal(|ui| {
-            let name = EMPHASES
-                .iter()
-                .find(|e| e.0 == self.how)
-                .map_or("", |e| e.1);
-            egui::ComboBox::from_id_salt("analysis")
-                .width(132.)
-                .selected_text(name)
-                .show_ui(ui, |ui| {
-                    for (how, name) in EMPHASES {
-                        ui.selectable_value(&mut self.how, how, name);
-                    }
-                });
+            if self.midi {
+                ui.label("Note velocity");
+            } else {
+                let name = EMPHASES
+                    .iter()
+                    .find(|e| e.0 == self.how)
+                    .map_or("", |e| e.1);
+                egui::ComboBox::from_id_salt("analysis")
+                    .width(132.)
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for (how, name) in EMPHASES {
+                            ui.selectable_value(&mut self.how, how, name);
+                        }
+                    });
+            }
             if ui.button("Analyze").clicked() {
                 press = Some(Press::Analyze);
             }
