@@ -214,6 +214,7 @@ fn plain_props(t: &Track) -> bool {
     let mut props = (*t.props).clone();
     props.comments.clear();
     props.file_color = None;
+    props.within = None;
     props == Default::default()
 }
 fn models(
