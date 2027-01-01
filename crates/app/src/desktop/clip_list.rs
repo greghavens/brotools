@@ -179,7 +179,7 @@ pub(super) enum Dialog {
         named: Vec<(Row, String)>,
     },
     /// How, and whether numbers go by the timeline.
-    Batch(Box<(brotools_engine::BatchRename, bool)>),
+    Batch(Box<(brotools_engine::BatchRename, bool)>, bool),
     Spot {
         held: Held,
         onto: Option<usize>,
@@ -1124,7 +1124,9 @@ impl Studio {
             Do::Batch if rows.is_empty() => {
                 self.status = "Error · select clips in the Clip List first".into();
             }
-            Do::Batch => bin.dialog = Some(Dialog::Batch(Box::new((Default::default(), true)))),
+            Do::Batch => {
+                bin.dialog = Some(Dialog::Batch(Box::new((Default::default(), true)), false))
+            }
             Do::Rename => {
                 let left = rows.into_iter().rev();
                 let left = left.map(|row| (row.clone(), row.name));
@@ -1206,8 +1208,12 @@ impl Studio {
         self.clip_list.chosen = chosen;
         Ok(())
     }
-    /// Files on the disk keep their names.
-    fn batch_listed(&mut self, how: &brotools_engine::BatchRename, timeline: bool) -> Result<()> {
+    fn batch_listed(
+        &mut self,
+        how: &brotools_engine::BatchRename,
+        timeline: bool,
+        files: bool,
+    ) -> Result<()> {
         let rows = self.listed_rows();
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let clip = |&(t, c): &(usize, usize)| doc.tracks.get(t)?.clips.get(c);
@@ -1237,8 +1243,12 @@ impl Studio {
         }
         let names = shown.iter().map(|s| s.row.name.as_str());
         let names = how.run(&names.collect::<Vec<_>>())?;
-        let named = shown.iter().map(|s| s.row.clone()).zip(names).collect();
-        self.rename_listed(named)
+        let named = shown.iter().map(|s| s.row.clone()).zip(names);
+        if files {
+            self.rename_recordings(named.collect())
+        } else {
+            self.rename_listed(named.collect())
+        }
     }
     pub(super) fn clip_list_dialog(&mut self, ctx: &egui::Context) {
         use edit_dialogs::{at, first, label, press, sized};
@@ -1252,7 +1262,7 @@ impl Studio {
             Dialog::Find(_) => "Find Clips",
             Dialog::Clear(_) => "Clear Clips",
             Dialog::Rename { .. } => "Name",
-            Dialog::Batch(_) => "Batch Clip Rename",
+            Dialog::Batch(..) => "Batch Clip Rename",
             Dialog::Stamp { .. } => "Time Stamp",
             Dialog::Spot { .. } => "Spot Dialog",
         };
@@ -1320,10 +1330,11 @@ impl Studio {
                     done |= press(ui, at(ui, 126., 140., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 126., 225., 17., 78.), "OK", true);
                 }),
-                Dialog::Batch(how) => {
+                Dialog::Batch(how, files) => {
                     let inner = egui::Frame::NONE.inner_margin(12);
                     inner.show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
+                        ui.checkbox(files, "Rename audio files using copies · keep originals");
                         let (how, timeline) = &mut **how;
                         names::batch(
                             ui,
@@ -1403,10 +1414,10 @@ impl Studio {
                 Ok(())
             }
             Dialog::Clear(all) => self.clear_listed(all),
-            Dialog::Batch(how) => {
-                let done = self.batch_listed(&how.0, how.1);
+            Dialog::Batch(how, files) => {
+                let done = self.batch_listed(&how.0, how.1, files);
                 if done.is_err() {
-                    self.clip_list.dialog = Some(Dialog::Batch(how));
+                    self.clip_list.dialog = Some(Dialog::Batch(how, files));
                 }
                 done
             }
