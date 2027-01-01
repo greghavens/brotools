@@ -11,6 +11,7 @@ const SHAPES: [(Option<TempoShape>, &str); 5] = [
 
 pub(super) struct Editor {
     tick: u64,
+    harmony: Option<brotools_engine::midi::Harmony>,
     bpm: f64,
     shape: Option<TempoShape>,
     end: u64,
@@ -38,6 +39,7 @@ impl Studio {
             .filter(|&end| end > tick)
             .unwrap_or_else(|| bars.measure(tick).end);
         self.tempo = Some(Editor {
+            harmony: None,
             tick,
             bpm: 60_000_000. / f64::from(self.score.tempo_at_tick(tick)),
             shape: None,
@@ -50,10 +52,175 @@ impl Studio {
         });
     }
 
+    pub(super) fn open_harmony(&mut self, chords: bool) {
+        use brotools_engine::midi::Harmony;
+        self.open_tempo();
+        if let (Some(edit), Some(doc)) = (&mut self.tempo, &self.doc) {
+            let entries = doc.harmony(chords);
+            let item = if chords {
+                entries
+                    .get(&edit.tick)
+                    .cloned()
+                    .unwrap_or_else(|| Harmony::Chord(String::new()))
+            } else {
+                entries
+                    .range(..=edit.tick)
+                    .next_back()
+                    .map(|(_, h)| h.clone())
+                    .unwrap_or(Harmony::Key {
+                        sharps: 0,
+                        minor: false,
+                    })
+            };
+            edit.harmony = Some(item);
+        }
+    }
+    fn edit_harmony(&mut self, ctx: &egui::Context, mut edit: Editor) {
+        use brotools_engine::midi::Harmony;
+        let Some(doc) = self.doc.as_ref() else { return };
+        let Some(value) = edit.harmony.as_mut() else {
+            return;
+        };
+        let chords = matches!(value, Harmony::Chord(_));
+        let entries = doc.harmony(chords);
+        let bars = rulers::Bars::new(doc, &self.score);
+        let show = |units, tick| event_rows::show_place(units, tick, &bars);
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut change = None;
+        egui::Modal::new("harmony events".into()).show(ctx, |ui| {
+            ui.set_width(420.);
+            ui.heading(if chords {
+                "Chord Symbols"
+            } else {
+                "Key Signatures"
+            });
+            ui.horizontal(|ui| {
+                ui.label("Start");
+                let read = |units, text: &str| event_rows::read_place(units, text, &bars).ok();
+                times::place_field(
+                    ui,
+                    &mut edit.tick,
+                    &mut edit.typed,
+                    (self.units, 1.),
+                    show,
+                    read,
+                );
+                if ui.button("Cursor").clicked() {
+                    edit.tick = bars.tick(self.insertion());
+                    edit.typed = None;
+                }
+            });
+            match value {
+                Harmony::Chord(text) => {
+                    ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text("Chord, for example F#m7")
+                            .char_limit(32),
+                    );
+                }
+                Harmony::Key { sharps, minor } => {
+                    ui.horizontal(|ui| {
+                        let label = Harmony::Key {
+                            sharps: *sharps,
+                            minor: *minor,
+                        }
+                        .label();
+                        egui::ComboBox::from_id_salt("tonic")
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                for n in -7..=7 {
+                                    ui.selectable_value(
+                                        sharps,
+                                        n,
+                                        Harmony::Key {
+                                            sharps: n,
+                                            minor: *minor,
+                                        }
+                                        .label(),
+                                    );
+                                }
+                            });
+                        ui.checkbox(minor, "Minor");
+                    });
+                    ui.label("The score shows the key in effect at the start of each bar.");
+                }
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(180.)
+                .show(ui, |ui| {
+                    for (&at, item) in &entries {
+                        if ui
+                            .selectable_label(
+                                at == edit.tick,
+                                format!("{}   {}", show(self.units, at), item.label()),
+                            )
+                            .clicked()
+                        {
+                            edit.tick = at;
+                            edit.typed = None;
+                            *value = item.clone();
+                        }
+                    }
+                });
+            ui.label("New entries go on the first MIDI or instrument track.");
+            ui.horizontal(|ui| {
+                if ui.button("Apply").clicked() {
+                    change = Some(Some(value.clone()));
+                }
+                if ui
+                    .add_enabled(
+                        entries.contains_key(&edit.tick),
+                        egui::Button::new("Remove"),
+                    )
+                    .clicked()
+                {
+                    change = Some(None);
+                }
+                cancel |= ui.button("Cancel").clicked();
+            });
+            if let Some(told) = edit
+                .typed
+                .as_ref()
+                .and_then(times::Typing::told)
+                .or_else(|| Some(edit.error.clone()))
+                .filter(|s| !s.is_empty())
+            {
+                ui.colored_label(C::LIGHT_RED, told);
+            }
+        });
+        if cancel {
+            return;
+        }
+        if let Some(change) = change.filter(|_| edit.typed.is_none()) {
+            let before = doc.clone();
+            let mut next = before.clone();
+            let result = next.set_harmony(edit.tick, chords, change).and_then(|()| {
+                if next != before {
+                    self.refresh(next, self.path.clone(), self.pool.clone())?;
+                    self.history.record(before);
+                }
+                if chords {
+                    self.show.chords = true;
+                } else {
+                    self.show.keys = true;
+                }
+                Ok(())
+            });
+            match result {
+                Ok(()) => return,
+                Err(e) => edit.error = e.to_string(),
+            }
+        }
+        self.tempo = Some(edit);
+    }
     pub(super) fn edit_tempo(&mut self, ctx: &egui::Context) {
         let Some(mut edit) = self.tempo.take() else {
             return;
         };
+        if edit.harmony.is_some() {
+            return self.edit_harmony(ctx, edit);
+        }
         let Some(doc) = self.doc.as_ref() else { return };
         let bars = rulers::Bars::new(doc, &self.score);
         let show = |units, tick| event_rows::show_place(units, tick, &bars);
