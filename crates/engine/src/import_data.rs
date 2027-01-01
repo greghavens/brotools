@@ -856,10 +856,20 @@ impl<'a> Import<'a> {
             }
             song.ppq = ppq;
             self.doc.bar_offset = self.src.bar_offset;
+            self.doc.grouping.tempo_links = self
+                .src
+                .grouping
+                .tempo_links
+                .iter()
+                .map(|&[from, to]| Ok([scaled(from)?, scaled(to)?]))
+                .collect::<Result<Vec<_>>>()?;
             self.doc.put_song(song)?;
             0
         } else {
-            if !leaves && before.tempos() != Score::compile(self.doc)?.tempos() {
+            if !leaves
+                && (before.tempos() != Score::compile(self.doc)?.tempos()
+                    || self.doc.grouping.tempo_links != self.src.grouping.tempo_links)
+            {
                 self.notes.push(
                     "The tempos differ: notes follow the bars of this session, and audio and automation keep their times"
                         .into(),
