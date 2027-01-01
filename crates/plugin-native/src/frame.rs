@@ -1,7 +1,7 @@
 //! A plain window for X11, which plug-ins on Linux put theirs into. Under Wayland it comes
 //! by way of XWayland. It speaks with the display by itself and shares nothing with what
 //! the plug-in does there.
-use super::pane::Size;
+use super::pane::{Event, Size};
 use brotools_hosting::{Result, wire::Show};
 use x11rb::{
     connection::Connection,
@@ -16,10 +16,6 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-pub enum Event {
-    Close,
-    Size(Size),
-}
 x11rb::atom_manager! {
     Atoms: Cookies {
         WM_PROTOCOLS,
@@ -125,6 +121,14 @@ impl Frame {
     pub fn reveal(&self) {
         let _ = self.display.map_subwindows(self.own);
         let _ = self.display.flush();
+    }
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+    /// The plug-in is told what Bro Tools knows, as X11 says nothing of it.
+    #[allow(clippy::unused_self)]
+    pub const fn scale(&self) -> Option<f32> {
+        None
     }
     /// How large the window in it is.
     pub fn inside(&self) -> Option<Size> {
