@@ -4497,8 +4497,7 @@ impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         start::tell(ctx, input);
         key_table::publish(ctx, &self.preferences.keys);
-        let files = self.workspace.is_front();
-        key_table::translate(ctx, input.viewport_id, &mut input.events, files);
+        key_table::translate(ctx, input.viewport_id, &mut input.events);
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_window(frame);
