@@ -1305,7 +1305,9 @@ fn write_edits(
             }
             (lost, undone)
         };
-        let held = save::fall_back(now, last, &lost, &before.homes);
+        let mut held = save::fall_back(now, last, &lost, &before.homes);
+        let table = refused.contains(&save::GROUPS.into());
+        grouped::fall_back(&mut held, last, &parted, table);
         let gone = save::only_saved(now, last, &before.session);
         let (mut wish, after) = (Order::of(last), Order::after(now, last));
         // An order that cannot be written must not undo the one before it. With
@@ -1383,6 +1385,11 @@ fn write_edits(
                  to have the others saved"
                     .into(),
             );
+        }
+        if !grouped::stays(&parted, &held, last) {
+            let why = "The groups that were saved before cannot be written any more. Undo the \
+                       last change of a group";
+            return Err(why.into());
         }
     }
     if ours {
