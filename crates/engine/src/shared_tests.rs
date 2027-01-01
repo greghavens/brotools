@@ -33,9 +33,9 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
         let unit = doc.shared_unit(0);
         let base = doc.stake(&unit).and_then(|s| s.base.clone());
         let then = doc.clone();
-        let (track, id) = doc.post_track(path, &unit, base, reader)?;
-        doc.note_posted(&then, &unit, &track, &id)?;
-        Ok(id)
+        let stake = doc.post_track(path, &unit, base, reader)?;
+        doc.note_posted(&then, &unit, &stake)?;
+        Ok(stake.base.unwrap())
     };
     let first = post(&mut ann, &ann_path, &mut hers)?;
     assert!(!ann.is_unposted(&[0]));
@@ -54,6 +54,7 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
             tracks,
             from,
             apart,
+            over: None,
         };
         match doc.load_tracks(vec![one]).pop() {
             None => Ok(()),
@@ -104,7 +105,8 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     // Ben posts over what Ann has posted since he loaded, which comes to nothing and
     // is told.
     let unit = ben.shared_unit(mine);
-    let (_, late) = ben.post_track(&ben_path, &unit, Some(first), &mut his)?;
+    let late = ben.post_track(&ben_path, &unit, Some(first), &mut his)?;
+    let late = late.base.unwrap();
     let board = his.read(&shared)?;
     assert_eq!(board.tracks[&track].latest, Some(second));
     assert!(board.tracks[&track].lost.iter().eq([&late]));
@@ -152,7 +154,7 @@ fn a_shared_session_goes_on_without_what_is_lost() -> Result<()> {
     let whole = [format!("{}\n", sha256(&text)).into_bytes(), text].concat();
     fs::write(shared.join(POSTS).join(id.file()), whole)?;
     let me = ann.member().unwrap();
-    let (track, _) = ann.post_track(&path, &[0], None, &mut hers)?;
+    let track = ann.post_track(&path, &[0], None, &mut hers)?.track;
     let what = What::Take {
         track: track.clone(),
         seize: false,
@@ -213,16 +215,16 @@ fn a_shared_session_has_one_tempo_and_the_same_folders_and_groups() -> Result<()
     let post = |doc: &mut Session, path: &Path, reader: &mut Reader, track: &str| {
         let then = doc.clone();
         if is_thing(track) {
-            let id = doc.post_thing(track, doc.base_of(track, None), reader)?;
-            doc.note_thing(&then, track, &id)?;
-            return Result::Ok(id);
+            let stake = doc.post_thing(track, doc.base_of(track, None), reader)?;
+            doc.set_thing(stake.clone())?;
+            return Result::Ok(stake.base.unwrap());
         }
         let i = doc.tracks.iter().position(|t| t.name == track).unwrap();
         let unit = doc.shared_unit(i);
         let base = doc.stake(&unit).and_then(|s| s.base.clone());
-        let (track, id) = doc.post_track(path, &unit, base, reader)?;
-        doc.note_posted(&then, &unit, &track, &id)?;
-        Ok(id)
+        let stake = doc.post_track(path, &unit, base, reader)?;
+        doc.note_posted(&then, &unit, &stake)?;
+        Ok(stake.base.unwrap())
     };
     let load = |doc: &mut Session, path: &Path, board: &Board, only: &dyn Fn(&str) -> bool| {
         let mut all = Vec::new();
@@ -237,6 +239,7 @@ fn a_shared_session_has_one_tempo_and_the_same_folders_and_groups() -> Result<()
                     version,
                     from,
                     apart: false,
+                    over: None,
                 });
             }
         }
@@ -254,9 +257,12 @@ fn a_shared_session_has_one_tempo_and_the_same_folders_and_groups() -> Result<()
     let tempo = |track: &str| track == TEMPO;
     let rest = |track: &str| track != TEMPO;
     ann.tracks[0].props.timebase = Some(Timebase::Ticks);
-    ann.tracks[0].clips[0].start = 48_000;
+    ann.tracks[0].clips[0].start = 48_001;
+    // At first nobody shares a tempo, and it has its places from the usual one.
+    post(&mut ann, &ann_path, &mut hers, "Ann")?;
     beat(&mut ann, 600_000)?;
-    assert_eq!(ann.tracks[0].clips[0].start, 57_600);
+    assert_eq!(ann.tracks[0].clips[0].start, 57_601);
+    assert!(!ann.is_unposted(&[0]));
     ann.add_folder("Band", 0, true)?;
     let vca = ann.add_vca("Level", 2)?;
     let one = [1].into();
@@ -286,28 +292,31 @@ fn a_shared_session_has_one_tempo_and_the_same_folders_and_groups() -> Result<()
     assert_eq!(ben.group_members(3), [own].into());
     assert_eq!(ben.tracks[level].props.vca.unwrap().group, Some(3));
     assert_eq!(ben.locations, ann.locations);
-    assert_eq!(ben.tracks[own].clips[0].start, 57_600);
+    assert_eq!(ben.tracks[own].clips[0].start, 57_601);
     let clean = |doc: &Session| {
         let things = THINGS.iter().all(|t| !doc.is_thing_unposted(t.0));
         things && doc.shared_tracks().values().all(|u| !doc.is_unposted(u))
     };
     assert!(clean(&ann) && clean(&ben));
     // A track by ticks goes along with the tempo of the other one, and is no change.
+    ann.tracks[1].gain = 0.5;
+    post(&mut ann, &ann_path, &mut hers, "Ann")?;
     beat(&mut ann, 500_000)?;
     assert!(ann.is_thing_unposted(TEMPO) && !ann.is_unposted(&[1]));
     post(&mut ann, &ann_path, &mut hers, TEMPO)?;
     let board = his.read(&shared)?;
     assert_eq!(load(&mut ben, &ben_path, &board, &tempo), []);
-    assert_eq!(ben.tracks[own].clips[0].start, 48_000);
+    assert_eq!(load(&mut ben, &ben_path, &board, &rest), []);
+    assert_eq!(ben.tracks[own].clips[0].start, 48_001);
     assert!(clean(&ben));
     // One who comes later gets it in the tempo of now, and it still goes along.
     let (cat_path, mut cat) = begin(dir.path(), "Catherine", &shared)?;
     assert_eq!(load(&mut cat, &cat_path, &board, &tempo), []);
     assert_eq!(load(&mut cat, &cat_path, &board, &rest), []);
     let late = at(&cat, "Ann");
-    assert_eq!(cat.tracks[late].clips[0].start, 48_000);
+    assert_eq!(cat.tracks[late].clips[0].start, 48_001);
     beat(&mut cat, 600_000)?;
-    assert_eq!(cat.tracks[late].clips[0].start, 57_600);
+    assert_eq!(cat.tracks[late].clips[0].start, 57_601);
     assert!(!cat.is_unposted(&[late]));
     // Both change the markers. One of them is first, and the other loses nothing.
     ann.locations[0].name = "Intro".into();
