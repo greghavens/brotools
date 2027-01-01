@@ -17,6 +17,8 @@ use toolbar::BLUE;
 #[derive(Default)]
 pub(super) struct KeyTake {
     ears: Ears,
+    pub filter: input_filter::Filter,
+    recording_filter: input_filter::Filter,
     /// MIDI Merge. Without it a take replaces what is there.
     pub merge: bool,
     pub release: Merge,
@@ -88,6 +90,7 @@ impl KeyTake {
     }
     /// A take begins, or the wait for the first note of one.
     pub fn begin(&mut self) {
+        self.recording_filter = self.filter;
         self.ears.begin();
     }
     #[cfg(test)]
@@ -115,7 +118,7 @@ impl KeyTake {
         way: &Way,
         clock: impl Fn(Instant) -> i64,
     ) -> Result<Told> {
-        let (take, full) = match self.ears.finish() {
+        let (mut take, full) = match self.ears.finish() {
             Ok(take) => (take, false),
             Err(take) => (take, true),
         };
@@ -128,6 +131,8 @@ impl KeyTake {
             let mut could = take.iter().filter(|p| p.at >= *from);
             could.find(|p| wait::begins(&p.bytes)).map(|p| p.at)
         });
+        // A filtered event can still be the one that started the transport.
+        take.retain(|p| self.recording_filter.accepts(p.bytes));
         let bar = Score::compile(doc)?.frame_at_tick(0)?;
         let how = Overdub::Merge(way.release);
         for (i, lane) in lanes {
