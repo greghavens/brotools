@@ -204,3 +204,61 @@ fn variable_frames_keep_their_presentation_times() -> Result<()> {
     assert_eq!(video.at(11_520, 48_000), Some((1, 3, 11_520)));
     Ok(())
 }
+
+#[test]
+fn movie_bounce_keeps_partial_frames_and_the_stereo_mix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("shots.mov");
+    let output = dir.path().join("mix.mov");
+    std::fs::write(&source, movie(50))?;
+    let mut w = Window::new()?;
+    w.studio
+        .take_video(Box::new(movie::open(&source)?), Place::Start, false);
+    let doc = w.studio.doc.as_mut().unwrap();
+    let track = doc.video.as_mut().unwrap();
+    let mut mask = track.clips[0].clone();
+    mask.start = 3840;
+    mask.count = 1;
+    mask.muted = true;
+    track.clips.push(mask);
+    let mut run = |watch: &brotools_engine::Watch| {
+        movie::bounce::write(
+            doc,
+            &w.studio.path,
+            &mut w.studio.pool,
+            &Default::default(),
+            watch,
+            &output,
+            960..9600,
+        )
+    };
+    let stop = brotools_engine::Watch::default();
+    stop.cancel();
+    assert!(run(&stop).is_err() && !output.exists());
+    run(&Default::default())?;
+    let original = std::fs::read(&output)?;
+    assert!(run(&Default::default()).is_err());
+    assert_eq!(std::fs::read(&output)?, original);
+    assert_eq!(std::fs::read(&source)?, movie(50));
+    let made = movie::open(&output)?;
+    let timing = made.timing.as_ref().unwrap();
+    assert_eq!(timing.clock, 48000);
+    assert_eq!(timing.boundaries, [0, 960, 2880, 4800, 6720, 8640]);
+    let wav = dir.path().join("sound.wav");
+    made.write_sound(48000, std::fs::File::create(&wav)?, &Arc::default())?;
+    let mut audio = hound::WavReader::open(wav)?;
+    assert_eq!(
+        (
+            audio.spec().channels,
+            audio.spec().bits_per_sample,
+            audio.duration()
+        ),
+        (2, 24, 8640)
+    );
+    assert!(audio.samples::<i32>().nth(1000).unwrap()? > 10000);
+    let mut reader = Reader::new(made, Arc::default())?;
+    assert_eq!(&reader.picture(3)?.pixels[..4], &[3, 10, 20, 255]);
+    assert_eq!(&reader.picture(2)?.pixels[..4], &[0, 0, 0, 255]);
+    assert_eq!(&reader.picture(0)?.pixels[..4], &[0, 10, 20, 255]);
+    Ok(())
+}
