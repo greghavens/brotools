@@ -559,8 +559,22 @@ pub fn music_xml(
     bars: &[Measure],
     engraved: impl Fn(usize, usize) -> Vec<Vec<Piece>>,
 ) -> String {
+    music_xml_with_chords(setup, parts, bars, engraved, |_| Vec::new())
+}
+/// Free-form concert-pitch labels over the first part, offset from the
+/// beginning of each measure in the same divisions as the notes.
+pub fn music_xml_with_chords<'a>(
+    setup: &ScoreSetup,
+    parts: &[Part],
+    bars: &[Measure],
+    engraved: impl Fn(usize, usize) -> Vec<Vec<Piece>>,
+    chords: impl Fn(usize) -> Vec<(f64, &'a str)>,
+) -> String {
     let safe = |text: &str| {
-        let text = text.replace('&', "&amp;").replace('<', "&lt;");
+        let text = text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
         text.replace(|c: char| c.is_control(), " ")
     };
     let mut out = String::from(
@@ -606,6 +620,15 @@ pub fn music_xml(
                 }
                 out += "</attributes>\n";
                 last = Some(bar);
+            }
+            if n == 0 {
+                for (offset, label) in chords(i) {
+                    let _ = writeln!(
+                        out,
+                        r#"<direction placement="above"><direction-type><words>{}</words></direction-type><offset>{offset:.8}</offset></direction>"#,
+                        safe(label)
+                    );
+                }
             }
             let sharps = transposed(bar.2, part.transpose);
             for (voice, pieces) in engraved(n, i).iter().enumerate() {
