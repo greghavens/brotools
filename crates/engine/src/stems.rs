@@ -9,6 +9,112 @@ impl Session {
         let track = &self.tracks[i];
         self.is_active(i) && !track.is_control() && !track.is_master()
     }
+    /// Print a separate session for a single mix path. The master keeps its
+    /// existing direct-strip renderer and manifest.
+    pub fn print_path_stems(
+        &self,
+        project: &Path,
+        destination: &Path,
+        source: MixSource,
+        range: Option<Range<u64>>,
+        pool: &mut MediaPool,
+    ) -> Result<PathBuf> {
+        if source == MixSource::Master {
+            return self.print_stems(project, destination, range, pool);
+        }
+        if destination.try_exists()? {
+            return Err("choose a new stem directory".into());
+        }
+        let (_, title) = self
+            .mix_sources()
+            .into_iter()
+            .find(|(s, _)| *s == source)
+            .ok_or("choose an active output or bus")?;
+        let (kind, wide) = match source {
+            MixSource::Output(i) => ("output", self.outputs[i].wide),
+            MixSource::Bus(i) => ("bus", self.tracks[i].routing.wide),
+            MixSource::Master => unreachable!(),
+        };
+        let mut indices = Vec::new();
+        let mut names = Vec::new();
+        for (i, t) in self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.gives_stem(*i))
+        {
+            if t.routing.output.as_ref() != Some(&title)
+                && !t.routing.sends.iter().any(|s| s.bus == title)
+            {
+                continue;
+            }
+            if let Some(layout) = wide {
+                for speaker in layout.speakers() {
+                    indices.push(i);
+                    names.push(format!("{} · {}", t.name, speaker.name));
+                }
+            } else {
+                indices.push(i);
+                names.push(t.name.clone());
+            }
+        }
+        if indices.is_empty() {
+            return Err("nothing feeds this path".into());
+        }
+        let stage = tempfile::tempdir_in(parent(destination))?;
+        let root = stage.path();
+        let options = Mixdown {
+            sources: vec![source],
+            range: range.clone(),
+            name: "Stem".into(),
+            folder: root.join("Audio"),
+            format: if wide.is_some() {
+                Format::MultipleMono
+            } else {
+                Format::Interleaved
+            },
+            depth: Depth::Float,
+            flac: false,
+            stems: true,
+            rate: None,
+        };
+        let watch = pool.watch.clone().unwrap_or_default();
+        let printed = self.bounce_mix(project, pool, &options, &Reserved::default(), &watch)?;
+        if printed.len() != indices.len() {
+            return Err("unexpected stem count".into());
+        }
+        let files = printed
+            .iter()
+            .map(|p| p.as_ref().to_path_buf())
+            .collect::<Vec<_>>();
+        drop(printed);
+        let path = root.join("Stems.brotools");
+        let mut result = Session::stems(&path, &files)?;
+        let frames = result.tracks[0].clips[0].frames;
+        let bounds = range.unwrap_or(0..frames);
+        for (t, name) in result.tracks.iter_mut().zip(names) {
+            t.name = name;
+            if t.clips[0].frames != bounds.end - bounds.start {
+                return Err("short stem render".into());
+            }
+        }
+        result.bind_media(&path)?;
+        result.save_new(&path)?;
+        let mapping = serde_json::json!({
+            "schema":"brotools.stems/1","start_frame":bounds.start,"end_exclusive":bounds.end,
+            "source_track_indices":indices,"sample_rate":self.sample_rate,"path":title,"kind":kind,
+            "scope":"Contributors to the selected path, in track order. Wide paths split each track into speaker channels."
+        });
+        publish(&root.join("Stems.json"), |f| {
+            serde_json::to_writer_pretty(f, &mapping)?;
+            Ok(())
+        })?;
+        fs::create_dir(destination)?;
+        for name in ["Audio", "Stems.json", "Stems.brotools"] {
+            fs::rename(root.join(name), destination.join(name))?;
+        }
+        Ok(destination.join("Stems.brotools"))
+    }
     /// Offline only. Every WAV has a common origin and length. The caller
     /// chooses a new destination so failed renders cannot replace user media.
     pub fn print_stems(
