@@ -810,6 +810,7 @@ impl Studio {
                     });
                 return open;
             }
+            start::tell_window(ctx);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(BAR))
                 .show(ctx, |ui| {
