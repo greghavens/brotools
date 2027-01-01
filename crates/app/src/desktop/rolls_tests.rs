@@ -112,7 +112,7 @@ fn flags_are_dragged_in_the_ruler_alone_or_together() -> Result<()> {
     let mut song = Window::new()?;
     song.studio.rework("", |doc, _, _| {
         doc.minimum_frames = Some(192000);
-        Ok(())
+        Ok(Default::default())
     })?;
     let before = song.studio.doc.clone().unwrap();
     let from = pos2(song.at(0., 0, 0.).x + 3., tracks::RULER * 2. + 5.);
