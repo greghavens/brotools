@@ -469,6 +469,15 @@ impl Studio {
         let window = self.editing.times.get_or_insert_default();
         window.page = page.unwrap_or(window.page);
     }
+    pub(super) fn meter_at(&mut self, frame: u64) {
+        let Some(doc) = &self.doc else { return };
+        let bar = Bars::new(doc, &self.score).place(frame).0;
+        self.open_times(Some(Page::Meter));
+        if let Some(window) = &mut self.editing.times {
+            window.seen = None;
+            window.next = Some(bar);
+        }
+    }
     pub(super) fn times_window(&mut self, ctx: &egui::Context) {
         let Some(mut window) = self.editing.times.take() else {
             return;
