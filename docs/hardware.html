@@ -216,6 +216,10 @@
 <p>They are in <strong>Setup → Peripherals…</strong>, on <strong>Synchronization</strong> and <strong>Machine Control</strong>. <a href="recording.html#timecode">Follow timecode, and lead others</a> explains them. MIDI Beat Clock is not there yet.</p>
 <figure class="shot"><img src="img/synchronization-1160.webp" srcset="img/synchronization-1000.webp 1000w, img/synchronization-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="632" alt="The Synchronization page with a port to read timecode from, LTC Input and Output, and a freewheel of 8 frames." loading="lazy"></figure>
 <figure class="shot"><img src="img/machine-control-1160.webp" srcset="img/machine-control-1000.webp 1000w, img/machine-control-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="612" alt="The Machine Control page: Bro Tools runs the machine on the chosen port and gives it 60 frames of preroll." loading="lazy"></figure>
+<h2 id="mic-preamps">Read a MOTU AVB input</h2>
+<p>Open <strong>Setup → Peripherals → Mic Preamps</strong>. Enter the interface IP address on a trusted local network. The connection uses HTTP on port 80 unless you specify a port. Bank and channel numbering starts at zero. Choose <strong>Read input</strong> and check the input name before making changes.</p>
+<p>The page shows the controls the input reports. Choose <strong>Apply trim</strong> to set gain within the reported range. Pad and phase changes take effect immediately. Changing 48 V requires a separate confirmation. Check the connected equipment and the selected channel first. The app reads back each change. If verification fails, read the input again before retrying.</p>
+<p>This is experimental and tested with a simulator only. Opening a session does not restore preamp settings.</p>
 <h2 id="not-working">What does not work, and why</h2>
 <ul>
   <li><strong>EUCON.</strong> Bro Tools has no native EUCON driver. On Mac and Windows, S1, S3, Dock and the Artist series can be used all the same, as EuControl translates for them. We know of no EuControl for Linux. S4 and S6 use different software, and we do not know whether they work.</li>
@@ -227,7 +231,7 @@
     <p>On Windows, the manufacturer’s driver for HDX and HD Native is an ASIO driver. Bro Tools as you download it has no ASIO, so it cannot use these cards there. Carbon came out for the Mac only, and we know of no Windows driver for it.</p>
     <p>On Linux, others have made an experimental driver for HD Native. For HDX, HD Accel and Carbon we know of none.</p>
   </li>
-  <li><strong>Preamps, phantom power and the mixer inside an interface.</strong> Bro Tools cannot set them. This is a limit of Bro Tools, as many interfaces let other programs do so. Use the maker's program or the controls on the interface.</li>
+  <li><strong>Other preamps and interface mixers.</strong> Use the manufacturer’s software or the controls on the interface.</li>
   <li><p><strong>Dante, AVB and AES67.</strong> Bro Tools has no network sound of its own. It uses what your system shows as an audio device:</p>
     <p>Dante Virtual Soundcard makes one for Dante. It is for Mac and Windows.</p>
     <p>A Mac takes AVB interfaces without another program. Choose them in Audio MIDI Setup, in the Network Device Browser.</p>
@@ -247,6 +251,7 @@
       <a class="sub" href="#other-controllers">Another controller</a>
       <a href="#keyboards">MIDI keyboards</a>
       <a href="#timecode">Timecode and other machines</a>
+      <a href="#mic-preamps">MOTU AVB inputs</a>
       <a href="#not-working">What does not work</a>
     </nav>
   </div>
