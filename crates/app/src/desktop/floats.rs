@@ -704,6 +704,7 @@ mod tests {
         assert!(studio.editing.dialog.is_none());
         studio.open_harmony(false);
         assert!(studio.tempo.take().is_some());
+        face(&ctx, &mut studio, 0.3, vec![]);
         let field = pos2(325. + 114., 46.);
         face(&ctx, &mut studio, 0.4, press(field, true));
         face(&ctx, &mut studio, 0.5, press(field, false));
