@@ -829,6 +829,7 @@ fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
         doc
     };
     // A configuration with the Mix window and the Transport.
+    desk.room.studio.show.ruler_lines = true;
     desk.room.studio.view = mix::View::Mix;
     (
         desk.room.studio.floats.transport,
@@ -869,6 +870,7 @@ fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
         desk.room.studio.floats.transport,
         desk.room.studio.show.tempo,
     ) = (false, true);
+    desk.room.studio.show.ruler_lines = false;
     desk.press(".2.");
     desk.frame(vec![]);
     let studio = &desk.room.studio;
@@ -878,11 +880,13 @@ fn locations_and_configurations_bring_back_what_they_stored() -> Result<()> {
     assert_eq!(studio.rolls.amounts, [500, 700]);
     assert_eq!(studio.heights.get(&0), Some(&193.));
     assert!((studio.density() / stored - 1.).abs() < 0.01);
+    assert!(studio.show.ruler_lines);
     assert!(studio.view == mix::View::Mix && studio.floats.transport && !studio.show.tempo);
     // Back to how the windows were, and on to the next location.
     desk.press(".0");
     windows(&mut desk, '*');
     desk.frame(vec![]);
+    assert!(!desk.room.studio.show.ruler_lines);
     assert!(desk.room.studio.view == mix::View::Edit && desk.room.studio.show.tempo);
     desk.press(".");
     windows(&mut desk, '+');
