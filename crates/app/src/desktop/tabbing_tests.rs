@@ -489,7 +489,7 @@ fn clips_are_selected_in_turn_renamed_together_and_floats_hide() -> Result<()> {
     let steps = w.studio.history.done();
     w.studio.clip_list_do(clip_list::Do::All);
     w.studio.clip_list_do(clip_list::Do::Batch);
-    let Some(clip_list::Dialog::Batch(how)) = &mut w.studio.clip_list.dialog else {
+    let Some(clip_list::Dialog::Batch(how, false)) = &mut w.studio.clip_list.dialog else {
         return Err("no dialog".into());
     };
     how.0.replace = brotools_engine::Replace {
