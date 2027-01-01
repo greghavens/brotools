@@ -101,6 +101,8 @@ pub struct MidiProperties {
     pub minimum_ticks: Option<u32>,
     pub maximum_ticks: Option<u32>,
     pub delay: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i16>,
     #[serde(skip_serializing_if = "MidiDynamics::plain")]
     pub dynamics: MidiDynamics,
     pub velocity: i16,
@@ -125,6 +127,7 @@ impl Default for MidiProperties {
             minimum_ticks: None,
             maximum_ticks: None,
             delay: 0,
+            delay_ms: None,
             dynamics: MidiDynamics::default(),
             velocity: 0,
             transpose: 0,
@@ -161,6 +164,9 @@ impl MidiProperties {
                 .is_some_and(|(a, b)| a > b)
             || (self.length_mode == MidiLength::Set && self.length_ticks == 0)
             || self.delay.unsigned_abs() > 38400
+            || self
+                .delay_ms
+                .is_some_and(|ms| ms.unsigned_abs() > 2000 || self.delay != 0)
             || self.transpose.unsigned_abs() > 127
             || matches!(self.pitch, MidiPitch::To(128..))
             || (self.pitch != MidiPitch::By && self.transpose != 0)
@@ -229,6 +235,64 @@ impl Session {
             .iter()
             .any(|t| !t.props.midi_properties.is_plain() || t.has_clip_properties())
     }
+    /// Bake only this window. Preserve the track settings for all other clips.
+    pub fn write_midi_clip_properties(&mut self, track: usize, index: usize) -> Result<Notes> {
+        self.staged(|doc| {
+            let t = doc.tracks.get(track).ok_or("unknown track")?;
+            t.thawed()?;
+            let clip = t.clips.get(index).ok_or("choose a MIDI clip")?;
+            let notes = clip.props.notes.as_ref().ok_or("choose a MIDI clip")?;
+            let parts = t
+                .audible_parts()
+                .into_iter()
+                .nth(index)
+                .ok_or("unknown clip")?;
+            if clip.muted || parts.len() != 1 || parts[0] != (clip.start..clip.end()) {
+                return Err("Unmute and reveal the entire MIDI clip before writing".into());
+            }
+            let controls = notes
+                .properties
+                .as_ref()
+                .unwrap_or(&t.props.midi_properties)
+                .clone();
+            let original = doc.clone();
+            let before = doc.heard()?.tracks[track].midi.clone();
+            let range = super::note_clips::heard_ticks(&Score::compile(doc)?, &t.clips)?
+                .into_iter()
+                .find(|(i, _)| *i == index)
+                .ok_or("empty MIDI window")?
+                .1;
+            let neutral = (!t.props.midi_properties.is_plain()).then(MidiProperties::default);
+            doc.tracks[track].clips[index].set_midi_override(neutral)?;
+            let written = doc.apply_midi_properties(
+                track,
+                MidiProperties::default(),
+                &vec![(range, controls)],
+            )?;
+            doc.settle_note_clips(Some(&original))?;
+            let after = doc.heard()?;
+            let same = before
+                .as_ref()
+                .zip(after.tracks[track].midi.as_ref())
+                .is_some_and(|(left, right)| {
+                    left.events.len() == right.events.len()
+                        && left.events.iter().zip(right.events.iter()).all(|(a, b)| {
+                            a.tick == b.tick
+                                && a.status == b.status
+                                && a.data == b.data
+                                && a.meta == b.meta
+                                && a.muted() == b.muted()
+                        })
+                });
+            if !same {
+                return Err(
+                    "Writing just this clip would change playback. Write to Track instead".into(),
+                );
+            }
+            Ok(written)
+        })
+    }
+
     /// Used on a playback copy or by Write to Track. Reset before editing so
     /// validation of the result cannot project the same operation twice.
     pub fn write_midi_properties(&mut self, track: usize) -> Result<Notes> {
@@ -302,6 +366,51 @@ impl Session {
             }
             notes.insert((track, note.on));
         }
+        let by_tick = |tick| {
+            let index = overrides.partition_point(|(r, _)| r.end <= tick);
+            overrides
+                .get(index)
+                .filter(|(r, _)| r.contains(&tick))
+                .map_or(&controls, |(_, p)| p)
+        };
+        let rate = self.sample_rate;
+        let shifted = |tick: u64, ms: i16| -> Result<u64> {
+            if ms == 0 {
+                return Ok(tick);
+            }
+            let frames = (i64::from(rate) * i64::from(ms.unsigned_abs()) + 500) / 1000;
+            let at = score
+                .frame_at_tick(tick)?
+                .checked_add_signed(frames * i64::from(ms.signum()))
+                .ok_or("MIDI millisecond delay goes outside the timeline")?;
+            if at < score.frame_at_tick(0)? {
+                return Err("MIDI millisecond delay precedes the song".into());
+            }
+            score.tick_at_frame(at)
+        };
+        let delay_events = |sheet: &mut super::phrases::Sheet| -> Result<()> {
+            let mut moved = false;
+            for (event, note) in &mut sheet.events {
+                if note.is_none()
+                    && event.meta.is_none()
+                    && let Some(ms) = by_tick(event.tick).delay_ms
+                {
+                    event.tick = shifted(event.tick, ms)?;
+                    moved = true;
+                }
+            }
+            if moved {
+                sheet.events.sort_by_key(|(event, _)| event.tick);
+            }
+            Ok(())
+        };
+        if notes.is_empty()
+            && (controls.delay_ms.is_some() || overrides.iter().any(|(_, p)| p.delay_ms.is_some()))
+        {
+            self.each_sheet(&[track].into_iter().collect(), |_, _, sheet| {
+                delay_events(sheet)
+            })?;
+        }
         if notes.is_empty() || (controls.is_plain() && overrides.is_empty()) {
             return Ok(notes);
         }
@@ -328,11 +437,7 @@ impl Session {
             let mut needs_next = false;
             for &i in selected {
                 let note = &mut sheet.notes[i];
-                let index = overrides.partition_point(|(r, _)| r.end <= note.start);
-                let controls = overrides
-                    .get(index)
-                    .filter(|(r, _)| r.contains(&note.start))
-                    .map_or(&controls, |(_, p)| p);
+                let controls = by_tick(note.start);
                 if controls.is_plain() {
                     continue;
                 }
@@ -361,6 +466,16 @@ impl Session {
                     .map_err(|_| "MIDI delay goes outside the timeline")?;
                 note.stop = u64::try_from(tick + delay + length)
                     .map_err(|_| "MIDI duration exceeds the timeline")?;
+                if let Some(ms) = controls.delay_ms {
+                    note.start = shifted(note.start, ms)?;
+                    note.stop = shifted(note.stop, ms)?;
+                    if length > 0 && note.stop <= note.start {
+                        note.stop = note
+                            .start
+                            .checked_add(1)
+                            .ok_or("MIDI duration exceeds timeline")?;
+                    }
+                }
                 note.key.1 = controls
                     .pitch
                     .apply(
@@ -371,6 +486,7 @@ impl Session {
                     .ok_or("transposed MIDI note is out of range")?;
                 note.velocity = controls.dynamics.apply(note.velocity, controls.velocity);
             }
+            delay_events(sheet)?;
             let next =
                 needs_next.then(|| super::performance::legato(sheet, selected, 0, resolution));
             let own = |ticks: u32| (i128::from(ticks) * ppq + 480) / 960;

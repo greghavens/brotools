@@ -133,12 +133,27 @@ fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
     let mut loaded: Session = serde_json::from_str(&serde_json::to_string(&live)?)?;
     assert_eq!(pitches(loaded.heard()?.as_ref()), [48, 50, 66, 67]);
     assert_eq!(pitches(&loaded), [60, 62, 64, 65]);
+    let mut muted = loaded.clone();
+    muted.tracks[0].clips[0].muted = true;
+    assert!(muted.write_midi_clip_properties(0, 0).is_err());
+    muted.write_midi_clip_properties(0, 1)?;
+    assert_eq!(pitches(&muted), [60, 62, 66, 67]);
+    assert_eq!(pitches(muted.heard()?.as_ref()), [66, 67]);
+    let mut single = loaded.clone();
+    single.write_midi_clip_properties(0, 0)?;
+    assert_eq!(pitches(&single), [48, 50, 64, 65]);
+    assert_eq!(pitches(single.heard()?.as_ref()), [48, 50, 66, 67]);
+    assert_eq!(single.tracks[0].props.midi_properties.transpose, 2);
+    single.write_midi_clip_properties(0, 1)?;
+    assert_eq!(pitches(&single), [48, 50, 66, 67]);
+    assert_eq!(pitches(single.heard()?.as_ref()), [48, 50, 66, 67]);
     let mut hidden = loaded.clone();
     let mut over = hidden.tracks[0].clips[0].clone();
     over.props.layer += 1;
     over.set_midi_override(None)?;
     hidden.tracks[0].clips.push(over);
     let unchanged = hidden.clone();
+    assert!(hidden.write_midi_clip_properties(0, 0).is_err());
     assert!(hidden.write_midi_properties(0).is_err());
     assert_eq!(hidden, unchanged);
     loaded.tracks[0].clips[1].muted = true;
@@ -291,6 +306,37 @@ fn pitch_modes_preserve_the_played_keys_until_write() -> Result<()> {
     doc.tracks[0].props.midi_properties.pitch = MidiPitch::To(36);
     doc.write_midi_properties(0)?;
     assert_eq!(notes(&doc), [(0, 20, 36, 80), (120, 180, 36, 80)]);
+    Ok(())
+}
+#[test]
+fn milliseconds_follow_the_tempo_clock_and_preserve_controller_order() -> Result<()> {
+    let mut doc = session(&[(432, 528, 60, 90)], &[event(444, 0xb0, &[1, 50])]);
+    doc.set_tempo(480, Some(1_000_000))?;
+    doc.tracks[0].props.midi_properties.delay_ms = Some(100);
+    let heard = doc.heard()?;
+    assert_eq!(notes(&heard), [(504, 576, 60, 90)]);
+    let wheel = |d: &Session| {
+        d.tracks[0]
+            .midi
+            .as_ref()
+            .unwrap()
+            .events
+            .iter()
+            .find(|e| e.status == 0xb0)
+            .unwrap()
+            .tick
+    };
+    assert_eq!(wheel(&heard), 510);
+    doc.write_midi_properties(0)?;
+    assert_eq!(notes(&doc), [(504, 576, 60, 90)]);
+    assert_eq!(wheel(&doc), 510);
+    let mut only = session(&[], &[event(120, 0xb0, &[1, 50])]);
+    only.tracks[0].props.midi_properties.delay_ms = Some(-100);
+    assert_eq!(wheel(only.heard()?.as_ref()), 24);
+    only.tracks[0].props.midi_properties.delay_ms = Some(-500);
+    let before = only.clone();
+    assert!(only.write_midi_properties(0).is_err());
+    assert_eq!(only, before);
     Ok(())
 }
 #[test]

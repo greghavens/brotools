@@ -23,6 +23,25 @@ pub(super) fn pitch(ui: &mut egui::Ui, p: &mut MidiProperties) {
         InKey(steps) => ui.add(egui::Slider::new(steps, -74..=74).text("Scale steps")),
     };
 }
+pub(super) fn delay(ui: &mut egui::Ui, p: &mut MidiProperties) {
+    ui.horizontal(|ui| {
+        let mut ms = p.delay_ms.is_some();
+        if ui
+            .checkbox(&mut ms, "Milliseconds")
+            .on_hover_text("Changing units resets Delay")
+            .changed()
+        {
+            p.delay = 0;
+            p.delay_ms = ms.then_some(0);
+        }
+        if let Some(ms) = &mut p.delay_ms {
+            ui.add(egui::Slider::new(ms, -2000..=2000).text("Delay (ms)"));
+        } else {
+            ui.add(egui::Slider::new(&mut p.delay, -38400..=38400).text("Delay (ticks)"));
+        }
+    });
+}
+
 pub(super) fn duration(ui: &mut egui::Ui, p: &mut MidiProperties) {
     use brotools_engine::MidiLength::*;
     egui::ComboBox::from_label("Duration mode")
@@ -147,6 +166,7 @@ impl Studio {
         let mut open = true;
         let mut change = None;
         let mut clip_change = None;
+        let mut write_clip = None;
         egui::Window::new("MIDI Real-Time Properties")
             .open(&mut open)
             .resizable(false)
@@ -276,10 +296,7 @@ impl Studio {
                             });
                         }
                         duration(ui, &mut controls);
-                        ui.add(
-                            egui::Slider::new(&mut controls.delay, -38400..=38400)
-                                .text("Delay (ticks)"),
-                        );
+                        delay(ui, &mut controls);
                         ui.add(
                             egui::Slider::new(&mut controls.velocity, -127..=127).text("Velocity"),
                         );
@@ -300,6 +317,16 @@ impl Studio {
                         pitch(ui, &mut controls);
                         ui.label("960 ticks per quarter note");
                         ui.horizontal(|ui| {
+                            if let Some((index, _)) = selected
+                                && ui
+                                    .add_enabled(
+                                        !current.is_plain(),
+                                        egui::Button::new("Write to Clip"),
+                                    )
+                                    .clicked()
+                            {
+                                write_clip = Some(index);
+                            }
                             if ui.button("Clear").clicked() {
                                 controls = Default::default();
                             }
@@ -333,7 +360,14 @@ impl Studio {
             self.status = error;
         }
         self.editors.properties = open.then_some(track);
-        if let Some((index, properties)) = clip_change {
+        if let Some(index) = write_clip {
+            self.editing.carry = true;
+            let result = self.edit_midi(|doc| doc.write_midi_clip_properties(track, index));
+            self.editing.carry = false;
+            if let Err(error) = result {
+                self.status = format!("Error · {error}");
+            }
+        } else if let Some((index, properties)) = clip_change {
             if let Err(e) = self.set_clip_properties(track, index, properties) {
                 self.status = format!("Error · {e}");
             }
