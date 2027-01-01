@@ -880,7 +880,8 @@ pub(super) fn translate(ctx: &egui::Context, window: egui::ViewportId, events: &
                 None if !*pressed => return true,
                 None => {
                     let chord = Chord::new(*modifiers, *key);
-                    let pad = is_of_keypad(*physical_key);
+                    let pad =
+                        is_of_keypad(*physical_key) || keypad::is_sign(*physical_key, *modifiers);
                     let fate = if listens {
                         s.caught.get_or_insert((chord, pad));
                         Fate::Nothing
