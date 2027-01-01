@@ -400,6 +400,54 @@ fn quantize_moves_notes_with_a_page_or_a_key() -> Result<()> {
         ..options
     });
     assert!(invalid.check().is_err());
+    owner.studio.groove_clipboard(Some(source.groove.clone()));
+    owner.studio.offer_grooves(&ctx);
+    let choose = |settings: &mut Settings, label: &str| {
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| settings.template_menu(ui));
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("template name");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+        draw(vec![button(false)]);
+    };
+    let label = std::path::Path::new("Live").join("Tight.brogroove");
+    let mut settings = Settings::default();
+    choose(&mut settings, &label.to_string_lossy());
+    assert_eq!(
+        settings.groove.as_ref().unwrap().groove.comment,
+        "annotated"
+    );
+    assert_eq!(settings.options(), defaults);
+    settings.recall = true;
+    choose(&mut settings, &label.to_string_lossy());
+    assert_eq!(settings.options(), options);
+    choose(&mut settings, grooves::CLIPBOARD);
+    assert_eq!(settings.groove.as_ref().unwrap().groove.comment, "original");
+    assert_eq!(settings.options(), options);
     let mut w = window()?;
     let before = w.studio.doc.clone();
     mark(&mut w, 0..48_000, (2, 2));
