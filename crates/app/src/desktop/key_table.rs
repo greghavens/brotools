@@ -514,6 +514,7 @@ const TABLE: &[(&str, Names)] = &[
         "View",
         &[
             ("Ruler Lines", "Ctrl+Alt+Win+R"),
+            ("Folder Lines", "Ctrl+Alt+Win+F"),
             ("Zoom In", "Ctrl+]"),
             ("Zoom Out", "Ctrl+["),
             ("Zoom In, second key", "Win+T"),
