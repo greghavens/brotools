@@ -261,6 +261,25 @@ fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
     (list, names)
 }
 
+fn choices(
+    inputs: Result<Vec<String>, String>,
+    outputs: Result<Vec<String>, String>,
+    direct: Vec<String>,
+) -> Result<Names, String> {
+    if direct.is_empty() {
+        return Ok(Names {
+            inputs: inputs?,
+            outputs: outputs?,
+        });
+    }
+    let mut names = Names {
+        inputs: inputs.unwrap_or_default(),
+        outputs: outputs.unwrap_or_default(),
+    };
+    names.inputs.extend(direct.iter().cloned());
+    names.outputs.extend(direct);
+    Ok(names)
+}
 impl Ports for Midi {
     fn carries(&self, protocol: Protocol, pair: &Pair) -> bool {
         #[cfg(target_os = "linux")]
@@ -287,24 +306,18 @@ impl Ports for Midi {
         let _turn = turn();
         #[cfg(target_os = "linux")]
         let direct = crate::usb::names();
-        let mut names = match (input(), output()) {
-            (Ok(from), Ok(to)) => Names {
-                inputs: inputs(&from, Inputs::look).1,
-                outputs: outputs(&to).1,
-            },
-            #[cfg(target_os = "linux")]
-            _ if !direct.is_empty() => Names::default(),
-            (Err(e), _) | (_, Err(e)) => return Err(e),
-        };
+        #[cfg(not(target_os = "linux"))]
+        let direct = Vec::new();
+        let mut names = choices(
+            input().map(|from| inputs(&from, Inputs::look).1),
+            output().map(|to| outputs(&to).1),
+            direct,
+        )?;
         for name in console::names() {
             names.inputs.push(name.clone());
             names.outputs.push(name);
         }
-        #[cfg(target_os = "linux")]
-        for name in direct {
-            names.inputs.push(name.clone());
-            names.outputs.push(name);
-        }
+
         Ok(names)
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
@@ -648,6 +661,22 @@ mod tests {
     }
     #[test]
     fn port_names_do_not_depend_on_the_order_of_plugging_in() {
+        let good = Ok(vec!["MIDI".to_string()]);
+        let bad = Err("unavailable".to_string());
+        let usb = vec!["USB".to_string()];
+        assert_eq!(
+            super::choices(good.clone(), bad.clone(), usb.clone())
+                .unwrap()
+                .inputs,
+            ["MIDI", "USB"]
+        );
+        assert_eq!(
+            super::choices(bad.clone(), good.clone(), usb)
+                .unwrap()
+                .outputs,
+            ["MIDI", "USB"]
+        );
+        assert!(super::choices(good, bad, vec![]).is_err());
         let name = stable("X-Touch:X-Touch MIDI 1 24:0");
         if cfg!(target_os = "linux") {
             assert_eq!(name, "X-Touch:X-Touch MIDI 1");
