@@ -133,7 +133,8 @@
 <pre tabindex="0"><code>python -m pip install --only-binary=:all: --no-deps py-ptsl==602.0.1 grpcio==1.76.0 protobuf==7.37.1 typing-extensions==4.16.0
 python tools/capture_session.py --saved Song.ptx --audio-folder &quot;Audio Files&quot;</code></pre>
 <p>Open the resulting Song.ptbridge. Alternate playlists open as muted take lanes.</p>
-<p>If they cannot be resolved, Bro Tools asks before opening the main playlists alone. With <code>--audio-folder</code> the snapshot also records a SHA-256 for each listed WAV or BWF, and a recording that differs is refused.</p>
+<p>If they cannot be resolved, Bro Tools asks before opening the main playlists alone. With <code>--audio-folder</code> the snapshot also records a SHA-256 for each listed WAV or BWF, and a recording that differs is refused. The PTX hash identifies the saved file. Save before capture and leave the session idle because unsaved edits can still differ from that file.</p>
+<p>If two recordings have the same filename, select the folder containing both originals in separate immediate subfolders, or one directly in that folder and the other in an immediate subfolder. Keep those folder names when transferring the audio. Open the snapshot with the same folder layout. Without verified recordings, ambiguous names are refused.</p>
 <p>Snapshots are private and may contain personal paths, track names and other session data. The capture protocol has offline fixture coverage only.</p>
 <p>For session transfer, pass <code>--saved</code> only after saving the open session and leave it idle until capture finishes.</p>
 <p>The tool compares two reads of the audio timeline. Existing unsaved changes can still differ from the PTX on disk.</p>
