@@ -152,9 +152,44 @@ fn the_mix_is_bounced_from_the_sources_in_the_dialog() -> Result<()> {
         all.map(|s| s.1.clone()).collect::<Vec<_>>()
     };
     assert_eq!(named(&w), ["Master"]);
-    let mut preset = w.studio.freezer.preset();
-    preset.stems = true;
-    w.studio.preferences.bounce[4] = Some(preset);
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("preferences.json");
+    w.studio.preferences.file = Some(file.clone());
+    w.studio.freezer.mix.stems = true;
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let pos = w
+        .shapes(vec![])
+        .iter()
+        .rev()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == "5" => Some(t.pos + vec2(3., 5.)),
+            _ => None,
+        })
+        .ok_or("missing fifth bounce slot")?;
+    let modifiers = Modifiers::COMMAND;
+    for pressed in [true, false] {
+        w.run(
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                },
+            ],
+            modifiers,
+        );
+    }
+    let mut saved = preferences::Preferences {
+        file: Some(file),
+        ..Default::default()
+    };
+    saved.load(&mut Default::default(), &mut false, &mut Default::default());
+    assert!(saved.bounce[4].is_some());
+    w.studio.preferences.bounce = saved.bounce;
+    w.studio.freezer.mix.stems = false;
     w.frame(key(Button::Num5, start::START));
     assert!(w.studio.freezer.mix.stems);
     w.studio.freezer.mix.stems = false;

@@ -24,7 +24,7 @@ pub(in crate::desktop) struct Preset {
     format: String,
     depth: Depth,
     flac: bool,
-    pub(super) stems: bool,
+    stems: bool,
     rate: Option<(u32, Quality)>,
     import: bool,
     offline: bool,
@@ -34,7 +34,7 @@ pub(in crate::desktop) struct Preset {
 }
 
 impl Freezer {
-    pub(super) fn preset(&self) -> Preset {
+    fn preset(&self) -> Preset {
         let mix = &self.mix;
         let format = match mix.format {
             Format::Interleaved => "interleaved",
@@ -151,7 +151,7 @@ mod tests {
         f.place = Place::Folder;
         let dir = tempfile::tempdir()?;
         f.folder = dir.path().into();
-        let p: Preset = serde_json::from_str(&serde_json::to_string(&f.preset())?)?;
+        let mut p: Preset = serde_json::from_str(&serde_json::to_string(&f.preset())?)?;
         f.offered = vec![
             (MixSource::Output(2), "Main".into()),
             (MixSource::Bus(4), "Main".into()),
@@ -162,6 +162,10 @@ mod tests {
         assert_eq!(f.sources, [f.offered[1].clone()]);
         assert_eq!(f.mix.name, "new");
         assert!(f.mix.stems);
+        p.sources.push((Route::Bus, "Missing".into()));
+        f.sources = vec![f.offered[0].clone()];
+        assert!(!f.recall(&p)?);
+        assert_eq!(f.sources, [f.offered[0].clone()]);
         drop(dir);
         f.place = Place::Prompt;
         f.offered.pop();
