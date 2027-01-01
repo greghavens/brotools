@@ -111,6 +111,36 @@ impl Recorded {
             &GO_ON,
         ))
     }
+    /// Where sounds begin in all of it, read in blocks. Once `stop` is set this fails.
+    pub(super) fn begins(&self, rate: u32, stop: &AtomicBool) -> Result<Vec<u64>> {
+        let hop = (rate / STEPS).max(1) as usize;
+        let (long, block) = (self.audio.len(), hop << 14);
+        let starts = || (0..long).step_by(block);
+        // What counts as noise goes by the loudest of all.
+        let mut most = [0_f32; 2];
+        for from in starts() {
+            let part = self.audio.part(from..(from + block).min(long))?;
+            for step in measure(&part, self.side, hop, None, stop) {
+                most = [0, 1].map(|b| most[b].max(step[b]));
+            }
+        }
+        let mut out = Vec::new();
+        for from in starts() {
+            // With enough on both sides to tell a sound that lies at the edge.
+            let first = from.saturating_sub(64 * hop);
+            let part = self
+                .audio
+                .part(first..(from + block + 64 * hop).min(long))?;
+            let found = find_above(&part, self.side, rate, Emphasis::Full, stop, most);
+            let found = found.iter().map(|t| t.at + first as u64);
+            out.extend(found.filter(|at| (from as u64..(from + block) as u64).contains(at)));
+            if stop.load(Relaxed) {
+                return Err(Cancelled.into());
+            }
+        }
+        apart(&mut out, rate, |at| *at);
+        Ok(out)
+    }
     /// The same within a part of it. A sound that began right before the part
     /// counts as beginning with it, if it can still be heard there. Once `stop`
     /// is set the search ends, and what it returns means nothing.
@@ -239,11 +269,22 @@ fn find(
     how: Emphasis,
     stop: &AtomicBool,
 ) -> Vec<Transient> {
+    find_above(audio, side, rate, how, stop, [0.; 2])
+}
+/// `loudest` is that of a recording of which this is a part.
+fn find_above(
+    audio: &[Frame],
+    side: Option<usize>,
+    rate: u32,
+    how: Emphasis,
+    stop: &AtomicBool,
+    loudest: [f32; 2],
+) -> Vec<Transient> {
     let hop = (rate / STEPS).max(1) as usize;
     let filter = Filter::new(how, rate);
     let steps = measure(audio, side, hop, filter, stop);
     let floor = [0, 1].map(|b| {
-        let most = steps.iter().fold(0_f32, |most, s| most.max(s[b]));
+        let most = steps.iter().fold(loudest[b], |most, s| most.max(s[b]));
         (most * FLOOR).max(LEAST)
     });
     let near = u64::from(rate) / APART;
