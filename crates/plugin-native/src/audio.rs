@@ -442,6 +442,9 @@ impl Unit for Clap {
     fn place(&mut self, places: &Places) {
         self.places = *places;
     }
+    fn accepts_notes(&self) -> bool {
+        self.hears.midi || self.hears.clap
+    }
     fn strike(&mut self, own: &Strike) {
         self.notes.push(*own);
     }
