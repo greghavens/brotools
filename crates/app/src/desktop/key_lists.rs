@@ -9,7 +9,7 @@ pub(super) struct Options {
     presets: Vec<PathBuf>,
 }
 impl Own {
-    fn tag(&self, n: usize) -> &str {
+    pub(super) fn tag(&self, n: usize) -> &str {
         self.tags.get(&n).map_or("", String::as_str)
     }
 }
@@ -32,6 +32,40 @@ impl Options {
             found.reverse();
         }
     }
+}
+#[cfg(test)]
+#[test]
+fn named_shortcut_sets_and_reports() -> Result<()> {
+    let mut studio = Studio::default();
+    let dir = tempfile::tempdir()?;
+    studio.preferences.file = Some(dir.path().join("prefs.json"));
+    let tag = "=test, \"vocal\" <&>";
+    studio.change_key(|own| {
+        own.tags.insert(0, tag.into());
+        own.tags.insert(1, "zulu".into());
+    });
+    studio.keys.search = "vocal".into();
+    assert_eq!(studio.keys_found(), [0]);
+    studio.keys.search.clear();
+    studio.keys.lists.sort = 4;
+    studio.keys.lists.descending = true;
+    assert_eq!(&studio.keys_found()[..2], &[1, 0]);
+    let own = &studio.preferences.keys;
+    assert!(list(own, &[0], "csv").contains(r#"'=test, ""vocal"" <&>"#));
+    for format in ["xml", "html"] {
+        let body = list(own, &[0], format);
+        assert!(body.contains("&lt;&amp;&gt;") && !body.contains("zulu"));
+    }
+    studio.keys.lists.name = "../bad".into();
+    assert!(studio.save_keys_as().is_err());
+    studio.keys.lists.name = "Mix 1".into();
+    studio.save_keys_as()?;
+    let path = studio.keys.lists.presets[0].clone();
+    studio.keep_keys(Own::default());
+    assert!(studio.save_keys_as().is_err());
+    studio.import_keys(&path)?;
+    assert_eq!(studio.preferences.keys.tag(0), tag);
+    Ok(())
 }
 fn escaped(value: &str) -> String {
     value
