@@ -25,7 +25,7 @@ pub(crate) use beats::sequenced;
 pub use beats::{CHOICE, PATTERNS, Row, STEPS, Sequence};
 use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
-pub(super) use feed::{Act, Cues, beats, cues};
+pub(super) use feed::{Act, Cues, beats, cues, paces};
 use feed::{Feed, NONE, Times};
 pub use foreign::{Foreign, Settings, State, Values};
 use moves::Lines;
@@ -161,6 +161,42 @@ impl Insert {
             plugin: plugin.into(),
             ..Self::default()
         }
+    }
+    /// The same as a new one begins, which can differ from the defaults.
+    pub fn fresh(plugin: &str) -> Self {
+        let mut own = Self::new(plugin);
+        for p in spec(plugin).map_or(&[][..], |s| s.params) {
+            own.set(p, p.start(plugin));
+        }
+        own
+    }
+    /// Sets a control by hand.
+    pub fn turn(&mut self, p: &Param, value: f32) {
+        self.set(p, value);
+        let own = [
+            "mode",
+            "limit",
+            "limit_low",
+            "limit_high",
+            "randomize",
+            "amount",
+        ];
+        if self.plugin == "velocitycontrol" && own.contains(&p.id) {
+            self.params.insert("alone".into(), 1.);
+        }
+    }
+    /// The highest value of a control that has an effect with the others as they are.
+    pub fn highest(&self, p: &Param) -> f32 {
+        let low = self.plugin == "trim" && p.id == "gain";
+        let low = low && self.params.get("range").is_none_or(|r| *r < 0.5);
+        if low { 6. } else { p.max }
+    }
+    /// Another control takes the place of this one for now.
+    pub fn rests(&self, p: &Param) -> bool {
+        p.id == "tempo" && self.follows_tempo()
+    }
+    pub(crate) fn follows_tempo(&self) -> bool {
+        self.plugin == "autopan" && self.params.get("follow").is_some_and(|f| *f > 0.5)
     }
     /// Resolve a foreign identity. Unknown ones stay in place and pass audio.
     pub fn standing_in(identity: Identity) -> Self {
@@ -619,7 +655,8 @@ impl Rack {
                 turned: false,
                 current: values,
                 key,
-                feed: (spec.role != Role::Audio).then(|| Box::new(Feed::new(late))),
+                feed: (spec.role != Role::Audio || insert.follows_tempo())
+                    .then(|| Box::new(Feed::new(late))),
                 dry: Pad::new(own),
                 held: [[0.; 2]; TILE],
                 blend: if insert.bypass { 0. } else { 1. },
@@ -669,10 +706,11 @@ impl Rack {
         }
     }
     /// Hand over what the session plays.
-    pub fn attach(&mut self, notes: &Cues, beats: &Cues) {
+    pub fn attach(&mut self, notes: &Cues, beats: &Cues, paces: &Cues) {
         for slot in &mut self.slots {
             let cues = match slot.spec.role {
                 Role::Beats => beats,
+                Role::Audio => paces,
                 _ => notes,
             };
             if let Some(feed) = &mut slot.feed {
