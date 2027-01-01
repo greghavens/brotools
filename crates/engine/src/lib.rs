@@ -10,6 +10,7 @@ pub use assets::{file_sha256, publish_folder, sha256};
 mod automation;
 mod backups;
 pub use automation::{Curves, Delays, GainPoint, MutePoint, PanPoint, Points};
+pub use backups::Revision;
 mod carry;
 mod clip_gain;
 pub use clip_gain::{Bypassed, CopiedGain};
