@@ -947,8 +947,38 @@ impl Stream {
 type Tail = ((usize, What), bool, bool, Moves);
 /// Marks that were heard on a strip, with the frame and the turn of each.
 type Heard = Vec<[u64; 3]>;
+/// A control remembered between passes, including the value the stream heard.
+#[derive(Clone, Copy)]
+struct Remembered {
+    track: usize,
+    what: What,
+    value: At,
+}
+impl Remembered {
+    fn matches(self, riding: &Riding, doc: &Session) -> bool {
+        let Some(track) = doc.tracks.get(self.track) else {
+            return false;
+        };
+        fits(track)
+            && doc.is_active(self.track)
+            && self.what.is_there(track)
+            && !riding.is_held(self.track, self.what)
+            && !riding.leaving.contains(&self.track)
+            && riding.may_write(doc, self.track, self.what)
+            && riding.trims(doc, self.track, self.what) == matches!(self.value, At::Trim(_))
+    }
+}
+#[derive(Clone)]
+struct Join {
+    frame: u64,
+    controls: Vec<Remembered>,
+    /// Never join the stream that produced the stop point.
+    ready: bool,
+}
 #[derive(Clone, Default)]
 pub(super) struct Riding {
+    pub auto_join: bool,
+    join: Option<Join>,
     /// The playback that can be written, after those that it goes on from. What
     /// was heard of them counts until it has begun.
     streams: Vec<Stream>,
@@ -1041,6 +1071,9 @@ impl Riding {
     pub fn begin(&mut self, play: &Playback, goes_on: bool) {
         if !goes_on {
             self.streams.clear();
+            if let Some(join) = &mut self.join {
+                join.ready = true;
+            }
         }
         self.streams.push(Stream {
             ctrl: play.ctrl.clone(),
@@ -1069,6 +1102,18 @@ impl Riding {
     /// The session has other tracks. `places` has the new place of each.
     pub fn follow(&mut self, places: &[Option<usize>]) {
         let place = |i: usize| places.get(i).copied().flatten();
+        if let Some(join) = &mut self.join {
+            join.controls.retain_mut(|c| {
+                let Some(n) = place(c.track) else {
+                    return false;
+                };
+                c.track = n;
+                true
+            });
+            if join.controls.is_empty() {
+                self.join = None;
+            }
+        }
         self.holds.retain_mut(|h| {
             let there = place(h.track);
             h.track = there.unwrap_or(h.track);
@@ -1103,6 +1148,21 @@ impl Riding {
         places: &[Option<usize>],
         trail: Option<&plugins::Trail>,
     ) {
+        if let Some(join) = &mut self.join {
+            join.controls.retain_mut(|c| {
+                let Some(n) = places.get(c.track).copied().flatten() else {
+                    return false;
+                };
+                let Some(w) = c
+                    .what
+                    .moved(trail, c.track, &old.tracks[c.track], &new.tracks[n])
+                else {
+                    return false;
+                };
+                c.what = w;
+                true
+            });
+        }
         self.holds.retain_mut(|h| {
             let there = places.get(h.track).copied().flatten();
             let pair = old
@@ -1122,6 +1182,7 @@ impl Riding {
         self.picked.clear();
         self.passed.clear();
         (self.writing, self.on_stop) = Default::default();
+        (self.auto_join, self.join) = Default::default();
         self.bounds.clear();
     }
     /// There are moves that the session does not have yet.
@@ -1193,6 +1254,71 @@ impl Riding {
             true => AutomationMode::Touch,
             false => what.mode(&doc.tracks[i]),
         }
+    }
+    pub fn join_marker(&self) -> Option<u64> {
+        self.join
+            .as_ref()
+            .filter(|_| self.auto_join)
+            .map(|j| j.frame)
+    }
+    fn latches(&self, doc: &Session, i: usize, what: What) -> bool {
+        match self.mode_of(doc, i, what) {
+            AutomationMode::Latch => true,
+            AutomationMode::TouchLatch => what != What::Volume,
+            _ => false,
+        }
+    }
+    fn remember_join(&mut self, doc: &Session, frame: u64) {
+        let writing = self.holds.iter().filter(|h| h.open && !h.fresh);
+        let controls = writing
+            .filter(|h| self.latches(doc, h.track, h.what) && self.may_write(doc, h.track, h.what))
+            .map(|h| Remembered {
+                track: h.track,
+                what: h.what,
+                value: h.heard,
+            })
+            .collect::<Vec<_>>();
+        if !controls.is_empty() {
+            self.join = Some(Join {
+                frame,
+                controls,
+                ready: false,
+            });
+        }
+    }
+    /// Only arm a new hold. As with a hand, no point is written until the
+    /// stream confirms the change. Safe and manually held controls stay put.
+    fn resume_join(&mut self, doc: &Session, at: u64) -> bool {
+        let Some(join) = self.join.as_ref() else {
+            return false;
+        };
+        if self.spent || !join.ready || self.first.is_none_or(|p| p.0 >= join.frame) {
+            return false;
+        }
+        let controls = join.controls.clone();
+        let chosen = doc.chosen();
+        let mut began = false;
+        for control in controls {
+            let Remembered { track, what, value } = control;
+            if !control.matches(self, doc)
+                || !self.latches(doc, track, what)
+                || (what == What::Mute && (!chosen[track] || self.picked.contains(&track)))
+            {
+                continue;
+            }
+            if let At::Trim(by) = value
+                && let Some(Line::Volume(line)) = what.line(&doc.tracks[track])
+                && peak(&line) * by > MOST * MOST
+            {
+                continue;
+            }
+            self.hold(doc, track, what, value, at);
+            began = true;
+        }
+        if began {
+            self.join = None;
+        }
+        began
     }
     /// Begins to hold a control, once that is heard.
     fn hold(&mut self, doc: &Session, track: usize, what: What, level: At, at: u64) {
@@ -2108,6 +2234,20 @@ impl Studio {
             self.mix();
         }
     }
+    pub(super) fn join_pass(&mut self) {
+        self.advance();
+        if self.rides()
+            && !self.asked()
+            && let Some(doc) = &self.doc
+            && let Some((at, _)) = self.riding.place
+            && self.riding.resume_join(doc, at)
+        {
+            self.mix();
+            self.status = "Joined the last Latch pass".into();
+        } else {
+            self.status = "Start playback before the previous Latch stop point to join".into();
+        }
+    }
     /// Notes all that the transport went through since the last time.
     pub(super) fn advance(&mut self) {
         let Some((now, taken, over)) = self.hear_holds() else {
@@ -2127,7 +2267,7 @@ impl Studio {
         if !self.rides() {
             return;
         }
-        let (_, before) = *self.riding.place.get_or_insert((now.began, 0));
+        let (previous, before) = *self.riding.place.get_or_insert((now.began, 0));
         let mut changed = false;
         if now.turns > before {
             // The hands stay on for the turns nobody looked at. Those are alike
@@ -2204,6 +2344,14 @@ impl Studio {
         let open = self.riding.holds.iter_mut().filter(|h| h.open);
         open.for_each(|h| h.note(now.at, near));
         self.riding.place = Some((now.at, now.turns));
+        if let Some(marker) = self.riding.join_marker()
+            && previous < marker
+            && now.at >= marker
+            && before == now.turns
+            && let Some(doc) = &self.doc
+        {
+            changed |= self.riding.resume_join(doc, now.at);
+        }
         changed |= self.begin_writes(now.at);
         changed |= std::mem::take(&mut self.riding.turned);
         if changed {
@@ -2453,6 +2601,9 @@ impl Studio {
         let at = self.riding.place.map_or(self.cursor, |p| p.0);
         let held = !self.riding.holds.is_empty();
         if self.riding.place.is_some() {
+            if let Some(doc) = &self.doc {
+                self.riding.remember_join(doc, at);
+            }
             self.write_on_stop(at);
         }
         (self.riding.place, self.riding.first) = (None, None);
