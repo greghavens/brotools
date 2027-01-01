@@ -491,6 +491,7 @@ impl Heart {
     }
     /// Takes up what has been playing for a while.
     fn join(&mut self, place: Option<(Line, i64)>) -> Sent {
+        self.wrapped = 0;
         let (line, sent) = place.map_or((None, 0), |(line, at)| (Some(line), at));
         (self.line, self.sent) = (line, sent);
         self.aim();
@@ -584,7 +585,23 @@ impl Heart {
         if let Due::Turn { .. } = due {
             cursor.turn += 1;
             if cursor.turn > self.wrapped {
+                // Release even when the next pass also wants sustain down.
+                for channel in self.channels() {
+                    for number in [64, 66, 69] {
+                        if self
+                            .has
+                            .get(&channel)
+                            .and_then(|h| h.sound.values.get(&(0xb0, number)))
+                            .is_some_and(|v| v[1] >= 64)
+                        {
+                            self.set(channel, [0xb0, number, 0])?;
+                        }
+                    }
+                }
                 self.leave(|_| true)?;
+                for channel in self.channels() {
+                    self.bring(channel)?;
+                }
                 self.wrapped = cursor.turn;
             }
             let start = line.turn(cursor.turn).start;
