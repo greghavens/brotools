@@ -3,6 +3,10 @@ use crate::desktop::tools::{Tool, tests::Window};
 
 #[test]
 fn the_scrubber_plays_under_the_hand_both_ways_and_leaves_the_insertion_there() -> Result<()> {
+    for (percent, rate) in [(50, 0.5), (125, 1.25), (800, 8.)] {
+        assert_eq!(speed(9, percent), rate);
+        assert_eq!([0, 1, 5, 8].map(|n| speed(n, percent)), [0., -8., 1., 8.]);
+    }
     let mut w = Window::new()?;
     w.studio.tool = Tool::Scrub;
     let (from, to) = (w.at(0.2, 0, 0.5), w.at(0.6, 0, 0.5));
