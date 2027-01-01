@@ -749,6 +749,11 @@ impl Studio {
         if kept.is_some() && brought.is_none() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        let runs = match kept {
+            Some(own) => hosts::word(plugs.as_ref(), own, doc.is_active(rack.track)),
+            None if s.is_some() => "Native",
+            None => "Offline",
+        };
         let mut look = Look {
             doc,
             rack,
@@ -758,11 +763,7 @@ impl Studio {
             session: session.as_deref(),
             target: self.rack.target,
             copied: self.rack.hosted.is_some(),
-            runs: match kept {
-                Some(own) => hosts::word(plugs.as_ref(), own),
-                None if s.is_some() => "Native",
-                None => "Offline",
-            },
+            runs,
             knobs: hosting.as_ref().map(|h| h.knobs()),
             key: hosting.and_then(|h| h.key().map(Into::into)),
             brought: brought.as_ref(),

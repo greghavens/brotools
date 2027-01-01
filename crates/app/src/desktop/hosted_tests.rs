@@ -238,8 +238,8 @@ fn a_plug_in_that_opens_late_joins_what_plays() -> Result<()> {
     assert!(desk.studio.playback.is_some() && desk.studio.cursor >= at);
     desk.until("goes on", |s| s.cursor > at + 5_000);
     let own = desk.kept(0);
-    assert_eq!(hosts::word(Some(&plugs), own), "Native");
-    assert_eq!(hosts::word(None, own), "Missing");
+    assert_eq!(hosts::word(Some(&plugs), own, true), "Native");
+    assert_eq!(hosts::word(None, own, true), "Missing");
     assert_eq!(hosting.statuses().last().unwrap().state(), State::Running);
     desk.studio.run(Action::Stop)?;
     // An edit prepares the session again, which starts no helper.
@@ -257,6 +257,7 @@ fn a_plug_in_that_opens_late_joins_what_plays() -> Result<()> {
     );
     desk.look();
     assert!(plugs.hosting(kept.instance).is_none());
+    assert_eq!(hosts::word(Some(&plugs), &kept, false), "Offline");
     desk.studio.run(Action::Undo(true))?;
     assert_eq!(desk.kept(0).instance, kept.instance);
     desk.opened(&plugs, 0);

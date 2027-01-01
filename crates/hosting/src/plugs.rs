@@ -446,6 +446,10 @@ impl Plugs {
         let what = all.get(&instance).map(|e| &e.what);
         matches!(what, None | Some(What::Opening(None)))
     }
+    /// Whether anybody has asked for it. Nobody does for an inactive track.
+    pub fn is_asked_for(&self, instance: u64) -> bool {
+        lock(&self.0.all).contains_key(&instance)
+    }
     /// Whether it is there with the settings that it has to have, and not only the one from
     /// before.
     pub fn is_open(&self, instance: u64) -> bool {
