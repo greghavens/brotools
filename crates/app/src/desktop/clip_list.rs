@@ -1005,7 +1005,9 @@ impl Studio {
         let length = clip.frames as f64 / f64::from(one.sample_rate);
         drop(list);
         let player = one.audition(&self.path, &mut self.pool)?;
-        let play = self.play_alone(player, length)?;
+        let play = self.play_alone(player, length).map_err(|e| {
+            format!("Cannot audition this clip. Check the output in Playback Engine. {e}")
+        })?;
         self.clip_list.heard = play.map(|ctrl| (row.clone(), ctrl));
         Ok(())
     }
