@@ -150,7 +150,18 @@ fn how(doc: &Session, clips: &Clips, goal: &Goal, wide: Clips) -> Result<Carry> 
     let place = |t: usize| shown.iter().position(|&s| s == t);
     let (from, to) = place(goal.one.0).zip(place(goal.onto)).ok_or(NONE)?;
     let mut onto = BTreeMap::new();
+    let pair = clips.iter().map(|c| c.0).collect::<BTreeSet<_>>();
+    let join = pair.len() == 2
+        && wide.is_empty()
+        && doc.tracks[goal.onto].pan.is_some_and(|p| p.right.is_some())
+        && pair
+            .iter()
+            .all(|&i| doc.tracks[i].kind() == brotools_engine::Kind::Audio && board::seen(doc, i));
     for &(t, _) in clips {
+        if join {
+            onto.insert(t, goal.onto);
+            continue;
+        }
         let own = place(t).ok_or(edits::HIDDEN)?;
         let there = (own + to).checked_sub(from).and_then(|n| shown.get(n));
         onto.insert(t, *there.ok_or(NONE)?);
@@ -299,6 +310,44 @@ mod tests {
             let starts = |t: &Track| t.clips.iter().map(|c| c.start / 100).collect::<Vec<_>>();
             doc.tracks.iter().map(starts).collect::<Vec<_>>()
         };
+        // An interleaved clip keeps its exact channels through a round trip.
+        let mut session = made()?.studio.doc.clone().unwrap();
+        let original = session.tracks[1].clips[0].clone();
+        session.tracks[4].clips.push(original.clone());
+        let one = Clips::from([(4, 0)]);
+        let goal = Goal {
+            one: (4, 0),
+            onto: 2,
+            by: 100,
+            copy: false,
+            still: false,
+            shuffle: false,
+            follow: true,
+        };
+        let split = how(&session, &one, &goal, one.clone())?;
+        let (both, _) = session.carry_clips(&one, &split)?;
+        assert_eq!(both, Clips::from([(2, 0), (3, 0)]));
+        for t in 2..=3 {
+            assert_eq!(session.tracks[t].clips[0].props.channel, Some((t - 2) as _));
+        }
+        let join = how(
+            &session,
+            &both,
+            &Goal {
+                one: (3, 0),
+                onto: 4,
+                by: -100,
+                ..goal
+            },
+            Clips::new(),
+        )?;
+        let mut different = session.clone();
+        different.tracks[3].clips[0].frames -= 1;
+        let saved = different.clone();
+        assert!(different.carry_clips(&both, &join).is_err());
+        assert_eq!(different, saved);
+        session.carry_clips(&both, &join)?;
+        assert_eq!(session.tracks[4].clips[0], original);
         // Later and two tracks down, with its volume, in one step.
         let mut w = made()?;
         let before = w.studio.doc.clone();
