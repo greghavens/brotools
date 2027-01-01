@@ -1057,6 +1057,26 @@ fn the_end_of_a_range_in_a_lane_goes_on_with_every_nudge() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_manual_width_drag_settles_once() -> Result<()> {
+    use brotools_engine::{Axis, Surround};
+    let mut w = window(&[])?;
+    w.studio.doc.as_mut().unwrap().tracks[0].props.surround = Some(Box::new(Surround::default()));
+    let before = doc(&w).clone();
+    for width in [0.25, 0.75] {
+        w.studio
+            .turn_control(0, What::Room(None, Axis::Width), width)?;
+        w.studio.mix();
+    }
+    w.studio.rest_mix();
+    near(
+        doc(&w).tracks[0].props.surround.as_ref().unwrap().width,
+        0.75,
+    );
+    act(&mut w, Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
 fn curves_of_plug_ins_and_of_surround_places_go_where_they_belong() -> Result<()> {
     use brotools_engine::{Axis, Surround, plugins::Insert};
     let mut w = window(&[])?;
