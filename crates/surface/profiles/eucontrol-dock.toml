@@ -1,0 +1,6 @@
+schema = 1
+name = "Dock"
+status = "unverified"
+note = "Needs EuControl on Mac or Windows, set to present the unit as Mackie Control."
+protocol = "mackie_control"
+units = 1
