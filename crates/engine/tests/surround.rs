@@ -120,6 +120,10 @@ fn mixed_surround_and_stereo_bounces_resample_every_reel() -> Result<()> {
         assert!(all.iter().any(|s| *s != 0));
         assert!(all.into_iter().eq(b.samples::<i32>().map(|s| s.unwrap())));
     }
+    export.range = Some(0..1 << 37);
+    export.name = "Too Long".into();
+    let error = bounce(&export, &watch).unwrap_err();
+    assert_eq!(error.to_string(), "too many frames for FLAC");
     export.range = Some(0..1 << 30);
     export.name = "Cancelled".into();
     let count = || std::fs::read_dir(dir.path().join("out")).unwrap().count();
@@ -200,8 +204,13 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     let mut bounce = |session: &Session, out: &Mixdown| {
         session.bounce_mix(&path, &mut pool, out, &reserved, &watch)
     };
-    assert!(bounce(&surround, &export).is_err());
-    assert!(!export.folder.join("Mix.flac").exists());
+    let err = bounce(&surround, &export).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("FLAC holds up to eight channels. Choose Multiple Mono or WAV for 7.1.4."),
+        "{err}"
+    );
+    assert!(!export.folder.exists());
     export.format = Format::MultipleMono;
     assert_eq!(bounce(&surround, &export)?.len(), 12);
     export.format = Format::Interleaved;
