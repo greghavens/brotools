@@ -1,0 +1,177 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+enum Route {
+    Master,
+    Output,
+    Bus,
+}
+fn route((from, name): &Source) -> (Route, String) {
+    (
+        match from {
+            MixSource::Master => Route::Master,
+            MixSource::Output(_) => Route::Output,
+            MixSource::Bus(_) => Route::Bus,
+        },
+        name.clone(),
+    )
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::desktop) struct Preset {
+    sources: Vec<(Route, String)>,
+    format: String,
+    depth: Depth,
+    flac: bool,
+    stems: bool,
+    rate: Option<(u32, Quality)>,
+    import: bool,
+    offline: bool,
+    place: Place,
+    inside: String,
+    folder: PathBuf,
+}
+
+impl Freezer {
+    fn preset(&self) -> Preset {
+        let mix = &self.mix;
+        let format = match mix.format {
+            Format::Interleaved => "interleaved",
+            Format::MultipleMono => "split",
+            Format::Mono => "mono",
+        };
+        Preset {
+            sources: self.sources.iter().map(route).collect(),
+            format: format.into(),
+            depth: mix.depth,
+            flac: mix.flac,
+            stems: mix.stems,
+            rate: mix.rate,
+            import: self.import,
+            offline: self.offline,
+            place: self.place,
+            inside: self.inside.clone(),
+            folder: if self.place == Place::Folder {
+                self.folder.clone()
+            } else {
+                PathBuf::new()
+            },
+        }
+    }
+    fn recall(&mut self, p: &Preset) -> Result<bool> {
+        let format = match p.format.as_str() {
+            "interleaved" => Format::Interleaved,
+            "split" => Format::MultipleMono,
+            "mono" => Format::Mono,
+            _ => return Err("Unknown bounce format".into()),
+        };
+        if p.flac && p.depth == Depth::Float
+            || p.rate.is_some_and(|(hz, _)| !audio_io::RATES.contains(&hz))
+            || !(1..=MOST_SOURCES).contains(&p.sources.len())
+        {
+            return Err("Invalid bounce preset".into());
+        }
+        let mut sources = vec![];
+        for saved in &p.sources {
+            let mut matches = self.offered.iter().filter(|s| route(s) == *saved);
+            let Some(source) = matches.next() else { break };
+            if matches.next().is_some() || sources.contains(source) {
+                break;
+            }
+            sources.push(source.clone());
+        }
+        let all = sources.len() == p.sources.len();
+        if all {
+            self.sources = sources;
+        }
+        let available = match p.place {
+            Place::Folder => p.folder.is_absolute() && p.folder.is_dir(),
+            Place::Session => std::path::Path::new(p.inside.trim())
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            Place::Prompt => true,
+        };
+        if available {
+            self.place = p.place;
+            match p.place {
+                Place::Folder => self.folder.clone_from(&p.folder),
+                Place::Session => self.inside.clone_from(&p.inside),
+                Place::Prompt => {}
+            }
+        }
+        let m = &mut self.mix;
+        m.format = format;
+        m.depth = p.depth;
+        m.flac = p.flac;
+        m.stems = p.stems;
+        m.rate = p.rate;
+        self.import = p.import && !p.flac && p.rate.is_none();
+        self.offline = p.offline;
+        Ok(all && available)
+    }
+}
+impl Studio {
+    pub(super) fn mix_presets(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui|{
+ui.label("Presets");
+for (i,key) in [Button::Num1,Button::Num2,Button::Num3,Button::Num4,Button::Num5].into_iter().enumerate(){
+let slot=&self.preferences.bounce[i];
+let n=(i+1).to_string();
+let pressed=ui.button(&n).on_hover_text(if slot.is_some(){"Recall · Ctrl-click to replace"}else{"Empty · Ctrl-click to save"}).clicked();
+let shortcut=ui.input_mut(|s|{
+let hit=|e:&egui::Event|matches!(e,egui::Event::Key{key:k,pressed:true,repeat:false,modifiers,..} if *k==key && start::exact(*modifiers,start::START));
+let found=s.events.iter().any(hit);
+s.events.retain(|e|!hit(e));found
+});
+if pressed && ui.input(|s|s.modifiers.command){
+let p=self.freezer.preset();
+match serde_json::to_value(&p){
+Ok(value)=>{self.keep_preference("bounce",&n,value);self.preferences.bounce[i]=Some(p);}
+Err(e)=>self.status=format!("Cannot save bounce preset · {e}"),
+}
+}else if (pressed || shortcut) && let Some(p)=slot{
+self.status=match self.freezer.recall(p){
+Ok(true)=>format!("Bounce preset {n}"),
+Ok(false)=>format!("Bounce preset {n} · unavailable sources or location kept unchanged"),
+Err(e)=>format!("Error · {e}"),
+};
+}
+}
+});
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounce_settings_follow_names_and_leave_missing_choices_alone() -> Result<()> {
+        let mut f = Freezer::default();
+        f.sources.push((MixSource::Bus(1), "Main".into()));
+        f.mix.name = "old".into();
+        f.mix.stems = true;
+        f.place = Place::Folder;
+        let dir = tempfile::tempdir()?;
+        f.folder = dir.path().into();
+        let p: Preset = serde_json::from_str(&serde_json::to_string(&f.preset())?)?;
+        f.offered = vec![
+            (MixSource::Output(2), "Main".into()),
+            (MixSource::Bus(4), "Main".into()),
+        ];
+        f.mix.name = "new".into();
+        f.mix.stems = false;
+        assert!(f.recall(&p)?);
+        assert_eq!(f.sources, [f.offered[1].clone()]);
+        assert_eq!(f.mix.name, "new");
+        assert!(f.mix.stems);
+        drop(dir);
+        f.place = Place::Prompt;
+        f.offered.pop();
+        f.sources = f.offered.clone();
+        assert!(!f.recall(&p)?);
+        assert!(f.place == Place::Prompt);
+        assert_eq!(f.sources, f.offered);
+        Ok(())
+    }
+}
