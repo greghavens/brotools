@@ -469,14 +469,13 @@ fn named<'a>(slider: egui::Slider<'a>, knob: &'a Knob) -> egui::Slider<'a> {
         .custom_formatter(move |value, _| shown(value));
     slider.custom_parser(|text| {
         let text = text.trim();
-        let own = words.names.iter().find(|n| n.1.eq_ignore_ascii_case(text));
         let number = || {
             text.strip_suffix(&*words.unit)
                 .unwrap_or(text)
                 .trim()
                 .parse()
         };
-        own.map(|n| n.0).or_else(|| number().ok())
+        words.value(text).or_else(|| number().ok())
     })
 }
 /// The controls of one as plain sliders. Returns nothing, since the insert itself
