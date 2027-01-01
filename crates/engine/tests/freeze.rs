@@ -1912,8 +1912,23 @@ fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
             out.chunks_mut(500).for_each(|part| p.render(part));
             Ok(out.split_off(late))
         };
+        let start = |b: &Bench| -> Result<Vec<Frame>> {
+            let mut player = b.doc.prepare(&b.project)?;
+            let mut out = vec![[0.; 2]; 1100 + player.latency()];
+            player.play();
+            player.render(&mut out);
+            Ok(out.split_off(player.latency()))
+        };
+        let initial = start(&b)?;
         let live = heard(&b)?;
         b.freeze(&[(1, None)])?;
+        if noise && bus_offset == 500 {
+            let first = start(&b)?;
+            assert!(initial[422..500].iter().any(|f| f[0].abs() > 1e-6));
+            for (n, (a, b)) in initial.iter().zip(first).enumerate() {
+                assert!((a[0] - b[0]).abs() < 1e-5, "start {a:?} {b:?} at {n}");
+            }
+        }
         let frozen = heard(&b)?;
         for (n, (a, b)) in live.iter().zip(&frozen).enumerate() {
             // A plug-in that is live still rings for a few frames after a jump.
