@@ -166,6 +166,7 @@ impl Studio {
             folder,
             format: Format::Interleaved,
             depth: Depth::Int24,
+            flac: false,
             stems: false,
             rate: None,
         };

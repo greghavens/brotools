@@ -92,6 +92,7 @@ impl Room {
             folder: out.clone(),
             format: Format::Interleaved,
             depth: Depth::Float,
+            flac: false,
             stems: false,
             rate: None,
         };
@@ -104,6 +105,7 @@ impl Room {
             folder: out.clone(),
             format: Format::Interleaved,
             depth: Depth::Float,
+            flac: false,
         };
         let commit = Commit {
             tracks: [0].into(),

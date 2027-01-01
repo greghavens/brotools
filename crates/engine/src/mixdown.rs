@@ -32,6 +32,8 @@ pub struct Mixdown {
     pub folder: PathBuf,
     pub format: Format,
     pub depth: Depth,
+    /// As FLAC, in 16 or 24 bits.
+    pub flac: bool,
     /// A file for each track that plays into a source, in place of one for all.
     pub stems: bool,
     /// The sample rate of the files, if that is not the one of the session.
@@ -187,6 +189,7 @@ impl Session {
         if options.range.as_ref().is_some_and(Range::is_empty) {
             return Err("select a range first".into());
         }
+        let taken = (reserved, render::ending(options.flac));
         let known = self.mix_sources();
         let mut doc = self.clone();
         // Where each one plays, the master for none, and the files it becomes.
@@ -211,7 +214,7 @@ impl Session {
             let mut spread = |jobs: &mut Vec<_>, from: usize, layout: Layout, name, paths| {
                 if adm::split(options.format)? {
                     for s in layout.speakers() {
-                        render::claim(&options.folder, &format!("{name}.{}", s.name), reserved)?;
+                        render::claim(&options.folder, &format!("{name}.{}", s.name), taken)?;
                     }
                 }
                 wides.push((jobs.len(), layout, name));
@@ -227,7 +230,7 @@ impl Session {
                     let (path, track) = (render::safe(title), render::safe(&track));
                     stems += 1;
                     let name = render::labeled(base, [&path, &track], stems)?;
-                    let paths = render::claim(&options.folder, &name, reserved)?;
+                    let paths = render::claim(&options.folder, &name, taken)?;
                     match wide {
                         Some(layout) => spread(&mut jobs, from, layout, name, paths)?,
                         None => jobs.push((Some(from), mono, paths)),
@@ -247,7 +250,7 @@ impl Session {
                 1 => base.to_owned(),
                 _ => render::labeled(base, [&render::safe(title), ""], n + 1)?,
             };
-            let paths = render::claim(&options.folder, &name, reserved)?;
+            let paths = render::claim(&options.folder, &name, taken)?;
             if let Some((layout, from)) = wide.zip(from) {
                 spread(&mut jobs, from, layout, name, paths)?;
                 continue;
@@ -256,6 +259,12 @@ impl Session {
         }
         if jobs.is_empty() {
             return Err("no track plays into these sources".into());
+        }
+        if options.flac {
+            let wide = wides.iter().any(|_| options.format == Format::Interleaved);
+            if wide || options.depth == Depth::Float {
+                return Err("FLAC takes mono and stereo in 16 or 24 bits".into());
+            }
         }
         let count = jobs.len();
         let froms = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
@@ -305,7 +314,7 @@ impl Session {
             };
             let mut done = Vec::new();
             for (name, picks, mask) in files {
-                let [path, ..] = render::claim(&options.folder, &name, reserved)?;
+                let [path, ..] = render::claim(&options.folder, &name, taken)?;
                 let file = adm::combine(&options.folder, &own, &picks, &shape(mask), watch)?;
                 done.push((file.into_temp_path(), path, false));
             }
@@ -338,6 +347,9 @@ impl Session {
             }
         }
         watch.reach(1.)?;
+        if options.flac {
+            ready = packed::pack(ready, &options.folder, options.depth, watch)?;
+        }
         render::publish_all(ready, watch)
     }
     /// A strip whose sound is noted under this number, and its name.

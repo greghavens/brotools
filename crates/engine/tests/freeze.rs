@@ -735,6 +735,7 @@ fn tracks_bounce_in_every_format() -> Result<()> {
         folder: folder.clone(),
         format: Format::Interleaved,
         depth: Depth::Int24,
+        flac: false,
     };
     let watch = Watch::default();
     let mut bounce = |o: &Bounce| {
@@ -1075,6 +1076,7 @@ fn plug_ins_that_sound_alone_are_rendered() -> Result<()> {
         folder: b.dir.path().join("Out"),
         format: Format::Interleaved,
         depth: Depth::Float,
+        flac: false,
     };
     let watch = Watch::default();
     let none = Reserved::default();
@@ -1277,6 +1279,7 @@ fn names_that_undo_needs_are_left_alone() -> Result<()> {
         folder,
         format: Format::Interleaved,
         depth: Depth::Int16,
+        flac: false,
     };
     let refused = b
         .doc

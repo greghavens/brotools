@@ -58,6 +58,8 @@ pub struct Bounce {
     pub folder: PathBuf,
     pub format: Format,
     pub depth: Depth,
+    /// As FLAC, in 16 or 24 bits.
+    pub flac: bool,
 }
 
 impl Track {
@@ -343,7 +345,11 @@ impl Session {
                 1 => base.to_owned(),
                 _ => format!("{base}_{}_{}", render::safe(&track.name), n + 1),
             };
-            let paths = render::claim(&options.folder, &name, reserved)?;
+            let paths = render::claim(
+                &options.folder,
+                &name,
+                (reserved, render::ending(options.flac)),
+            )?;
             let job = Job {
                 volume: options.volume,
                 // A mute button does not empty the file, but moves belong to the mix.
@@ -360,6 +366,9 @@ impl Session {
         }
         if jobs.is_empty() {
             return Err("select a track first".into());
+        }
+        if options.flac && options.depth == Depth::Float {
+            return Err("FLAC takes mono and stereo in 16 or 24 bits".into());
         }
         std::fs::create_dir_all(&options.folder)?;
         // Nothing shows in the folder before all of it is there.
@@ -393,6 +402,9 @@ impl Session {
             }
         }
         watch.reach(1.)?;
+        if options.flac {
+            ready = packed::pack(ready, &options.folder, options.depth, watch)?;
+        }
         render::publish_all(ready, watch)
     }
 }

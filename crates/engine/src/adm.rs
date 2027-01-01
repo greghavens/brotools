@@ -385,7 +385,7 @@ impl Session {
         };
         let own = self.outputs.get(output).ok_or("this output is gone")?;
         let layout = own.wide.ok_or("choose a surround output")?;
-        let [path, ..] = render::claim(&options.folder, base, reserved)?;
+        let [path, ..] = render::claim(&options.folder, base, (reserved, "wav"))?;
         let mut doc = self.clone();
         let mut froms = (0..layout.speakers().len() / 2)
             .map(|k| Some(output + (k + 1) * surround::PAIRS))

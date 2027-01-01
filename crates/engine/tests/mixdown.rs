@@ -94,6 +94,7 @@ fn options(dir: &Path, name: &str, sources: Vec<MixSource>) -> Mixdown {
         folder: dir.join("out"),
         format: Format::Interleaved,
         depth: Depth::Float,
+        flac: false,
         stems: false,
         rate: None,
     }

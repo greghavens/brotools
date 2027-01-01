@@ -41,6 +41,8 @@ impl Kind {
         Some(match end.as_str() {
             "wav" | "bwf" => Self::Audio("WAV File"),
             "aif" | "aiff" | "aifc" => Self::Audio("AIFF File"),
+            "flac" => Self::Audio("FLAC File"),
+            "mp3" => Self::Audio("MP3 File"),
             "brotools" => Self::Session("Bro Tools Session"),
             "ptx" => Self::Session("Pro Tools Session"),
             "aaf" => Self::Session("AAF Sequence"),
@@ -141,6 +143,8 @@ impl Entry {
         Some(match field {
             Field::Length => facts.frames as f64 / f64::from(facts.rate.max(1)),
             Field::Rate => facts.rate.into(),
+            // An MP3 is not made of whole numbers.
+            Field::Depth if self.kind == Kind::Audio("MP3 File") => return None,
             Field::Depth => facts.bits.into(),
             Field::Channels => facts.channels.into(),
             Field::Name | Field::Kind | Field::Date => return None,
@@ -315,8 +319,10 @@ fn scan(folder: PathBuf, sought: Option<Search>, stop: &AtomicBool, out: &mpsc::
                 continue;
             }
             if let Kind::Audio(_) = kind {
-                let read = brotools_engine::inspect_wav(&entry.path).ok();
-                entry.facts = read.map(|(spec, frames)| Facts {
+                let stop = || stop.load(Relaxed);
+                let read = brotools_engine::learn(&entry.path, &stop)
+                    .and_then(|()| brotools_engine::inspect_wav(&entry.path));
+                entry.facts = read.ok().map(|(spec, frames)| Facts {
                     frames,
                     rate: spec.sample_rate,
                     bits: spec.bits_per_sample,
@@ -456,8 +462,9 @@ fn bring(
     let wanted = one.loose.iter().map(|c| c.media.clone());
     // The others can stay where they are.
     let other = |media: &PathBuf| {
-        let form = brotools_engine::inspect_wav(&path.with_file_name(media));
-        form.is_ok_and(|f| f.0.sample_rate != one.sample_rate)
+        let file = path.with_file_name(media);
+        let form = brotools_engine::glance(&file);
+        form.is_ok_and(|f| f.0 != one.sample_rate) || rates::is_packed(&file)
     };
     let wanted = wanted.filter(|m| copies || other(m)).collect();
     let reserved = History::resolved(needed);
@@ -1456,10 +1463,14 @@ impl Studio {
         let seen = files.iter().map(|f| Noted::now(f)).collect::<Result<_>>()?;
         let (mut clips, mut converts) = (Vec::<Clip>::new(), false);
         for file in files {
+            if !brotools_engine::is_learned(file) {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                return Err(format!("{name} has changed. Look at its folder again").into());
+            }
             let new = Session::stems(&self.path, std::slice::from_ref(file))?;
             for mut clip in new.tracks.into_iter().flat_map(|t| t.clips) {
                 // As long as its copy will be.
-                converts |= new.sample_rate != doc.sample_rate;
+                converts |= new.sample_rate != doc.sample_rate || rates::is_packed(file);
                 clip.frames = frames_at(clip.frames, new.sample_rate, doc.sample_rate);
                 clips.push(clip);
             }
@@ -1508,7 +1519,11 @@ impl Studio {
             // Nothing is to be known of files that go again.
             laid.inspect_err(|_| self.pool = before)
         });
-        laid.map_err(|e| discard(&made.files, e))
+        laid.map_err(|e| discard(&made.files, e))?;
+        let files = own.held.clips.iter();
+        let files = files.map(|c| self.path.with_file_name(&c.0.media));
+        self.tell_damage(files.collect::<Vec<_>>().iter());
+        Ok(())
     }
     fn copy_window(&mut self, ctx: &egui::Context) {
         if let Some(own) = &self.workspace.copying {
@@ -1517,7 +1532,7 @@ impl Studio {
                 ui.set_width(360.);
                 ui.heading("Import");
                 ui.label(match own.held.converts {
-                    true => "Converting the files to the sample rate of the session",
+                    true => "Converting the files for the session",
                     false => "Copying the files into the Audio Files folder of the session",
                 });
                 ui.add(egui::ProgressBar::new(own.watch.share()));
@@ -1614,6 +1629,7 @@ impl Studio {
         let (own, name) = (own.filter(|_| !plays.is_empty()), path.clone());
         let job = Job::new(move |stop, out| {
             let load = || -> Result<_> {
+                brotools_engine::learn(&name, &|| stop.load(Relaxed))?;
                 let (spec, frames) = brotools_engine::inspect_wav(&name)?;
                 let other = own.filter(|_| !plays.contains(&spec.sample_rate));
                 let (mut file, mut aside) = (name.clone(), None);
