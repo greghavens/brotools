@@ -14,7 +14,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="icon.png?v=4" type="image/png" sizes="256x256">
   <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=54bb325b">
+  <link rel="stylesheet" href="style.css?v=ebf27946">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -31,7 +31,9 @@
       <a href="recording.html" aria-current="page">Recording</a>
       <a href="editing.html">Editing</a>
       <a href="mixing.html">Mixing</a>
+      <a href="plugins.html">Plug-ins</a>
       <a href="midi.html">MIDI</a>
+      <a href="hardware.html">Hardware</a>
       <p>Sessions</p>
       <a href="open.html">Opening sessions</a>
       <a href="projects.html">Projects and backups</a>
@@ -48,7 +50,9 @@
         <a href="recording.html" aria-current="page">Recording</a>
         <a href="editing.html">Editing</a>
         <a href="mixing.html">Mixing</a>
+        <a href="plugins.html">Plug-ins</a>
         <a href="midi.html">MIDI</a>
+        <a href="hardware.html">Hardware</a>
         <a href="open.html">Opening sessions</a>
         <a href="projects.html">Projects and backups</a>
         <a href="collaboration.html">Working together</a>
@@ -96,7 +100,7 @@
 </ul>
 <h2 id="loop-record">Loop record</h2>
 <p>Choose <strong>Options → Loop Record</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>Loop</strong>. Select at least one second, arm your tracks and record. The selection repeats, and every pass is a new take, until you stop.</p>
-<p>The latest take plays on the track. Earlier takes land in muted lanes at the end of the folder the track is in, or at the end of the track list, ready for a comp. If you stop in the first half of a pass, that pass is left out unless it is the only one. One <strong>Undo</strong> removes them all.</p>
+<p>The latest take plays on the track. Earlier takes land in muted lanes at the end of the folder the track is in, or at the end of the track list, ready for a comp. If you stop in the first half of a pass, that pass is a take too, and the one before it stays on the track. If you stop later, the last pass plays on the track as far as it goes. One <strong>Undo</strong> removes them all.</p>
 <figure class="shot"><img src="img/loop-record-1814.webp" srcset="img/loop-record-1000.webp 1000w, img/loop-record-1814.webp 1814w" sizes="(max-width: 860px) 92vw, 720px" width="1814" height="1139" alt="Four passes of a loop recording of two bars: the last one on the vocal track, and the earlier ones in muted lanes below." loading="lazy"></figure>
 <h2 id="quickpunch">QuickPunch</h2>
 <p>Punch in and out while the session plays. Choose <strong>Options → QuickPunch</strong>, or right-click <strong>Record</strong> in the transport and choose <strong>QuickPunch</strong>. A “P” appears on the button.</p>
@@ -199,7 +203,7 @@
   <li><strong>Machine Control</strong> sends play, stop, record and locate to other machines, or takes them from the MTC Reader Port. ID 127 stands for all machines.</li>
 </ul>
 <h2 id="digidesign-desks">Digidesign desks</h2>
-<p>Choose your desk in <strong>Setup → Peripherals…</strong> on <strong>MIDI Controllers</strong>. The text below it says how it is connected and what to set. None of these has been tried with the real desk yet, so tell us how yours does.</p>
+<p>Choose your desk in <strong>Setup → Peripherals…</strong> on <strong>MIDI Controllers</strong>. The text below it says how it is connected and what to set. None of these has been tried with the real desk yet, so tell us how yours does. <a href="hardware.html">Hardware</a> has the list of all boards and what each of them can do.</p>
 <figure class="shot"><img src="img/desks-1280.webp" srcset="img/desks-1000.webp 1000w, img/desks-1280.webp 1280w" sizes="(max-width: 860px) 92vw, 720px" width="1280" height="640" alt="The MIDI Controllers page of Peripherals with a Digidesign D-Command through a bridge." loading="lazy"></figure>
 <ul>
   <li><strong>Command 8</strong> works by itself over USB, or in its stand-alone mode.</li>
@@ -230,6 +234,8 @@
       <a href="#wait-for-note">Wait for Note</a>
       <a href="#record-loop-passes">Record loop passes</a>
       <a href="#midi-keyboards">MIDI keyboards</a>
+      <a href="#midi-thru">Hear what you play</a>
+      <a href="#record-midi">Record MIDI</a>
       <a href="#timecode">Follow timecode</a>
       <a href="#digidesign-desks">Digidesign desks</a>
       <a href="#takes-and-comping">Takes and comping</a>

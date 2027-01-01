@@ -14,7 +14,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="icon.png?v=4" type="image/png" sizes="256x256">
   <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=54bb325b">
+  <link rel="stylesheet" href="style.css?v=ebf27946">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -31,7 +31,9 @@
       <a href="recording.html">Recording</a>
       <a href="editing.html">Editing</a>
       <a href="mixing.html" aria-current="page">Mixing</a>
+      <a href="plugins.html">Plug-ins</a>
       <a href="midi.html">MIDI</a>
+      <a href="hardware.html">Hardware</a>
       <p>Sessions</p>
       <a href="open.html">Opening sessions</a>
       <a href="projects.html">Projects and backups</a>
@@ -48,7 +50,9 @@
         <a href="recording.html">Recording</a>
         <a href="editing.html">Editing</a>
         <a href="mixing.html" aria-current="page">Mixing</a>
+        <a href="plugins.html">Plug-ins</a>
         <a href="midi.html">MIDI</a>
+        <a href="hardware.html">Hardware</a>
         <a href="open.html">Opening sessions</a>
         <a href="projects.html">Projects and backups</a>
         <a href="collaboration.html">Working together</a>
@@ -129,6 +133,7 @@
 </ul>
 <h3 id="send-meters">Send meters</h3>
 <p>The button of each send has a small meter that shows what leaves behind its fader. The name turns red once the send has clipped.</p>
+<figure class="shot"><img src="img/send-meters-800.webp" srcset="img/send-meters-800.webp 800w" sizes="(max-width: 860px) 92vw, 720px" width="800" height="210" alt="The sends of five tracks while the song plays. Each send has a small meter in its button, and the green shows its level." loading="lazy"></figure>
 <ul>
   <li>Right-click the meter of a track and choose <strong>Show Send Assignment Level Meter</strong> to hide or show them, or open the <strong>Metering</strong> page of <strong>Setup → Preferences…</strong></li>
   <li>Click the red light of an open send to put it out. <kbd>Alt</kbd>-click it, or press <kbd>Alt</kbd>+<kbd>C</kbd>, to put out all lights of the session.</li>
@@ -144,6 +149,8 @@
 <p>Source solo preserves the auxiliary path. Solo is monitor-only. Disconnect a bus before removing it.</p>
 <h3 id="solo-modes">Solo on a path of its own</h3>
 <p>Choose an <strong>AFL/PFL Path</strong> on the Output page of <strong>Setup → I/O</strong>. Then <strong>Options → Solo Mode</strong> offers two more modes:</p>
+<figure class="shot"><img src="img/solo-path-1970.webp" srcset="img/solo-path-1000.webp 1000w, img/solo-path-1970.webp 1970w" sizes="(max-width: 860px) 92vw, 720px" width="1970" height="510" alt="The Output page of I/O Setup with the AFL/PFL Path list open and the paths Singer and Solo in it." loading="lazy"></figure>
+<figure class="shot"><img src="img/solo-mode-1100.webp" srcset="img/solo-mode-1100.webp 1100w" sizes="(max-width: 860px) 92vw, 720px" width="1100" height="760" alt="The Solo Mode menu with SIP, AFL and PFL, and Latch and X-OR below them." loading="lazy"></figure>
 <ul>
   <li><strong>AFL</strong> plays soloed tracks as they are behind the fader and pan.</li>
   <li><strong>PFL</strong> plays them as they are before both, also when they are muted. Switching to it clears all solos.</li>
@@ -152,6 +159,7 @@
 <h2 id="delay-compensation">Keep tracks in time</h2>
 <p>Plug-ins that look ahead make a track late. Bro Tools holds the other tracks back by as much, so playback, bounces and frozen tracks stay in time. <strong>Options → Delay Compensation</strong> turns this off and on for the session.</p>
 <p><strong>View → Mix Window Views → Delay Compensation</strong> shows three fields on each strip:</p>
+<figure class="shot"><img src="img/delay-compensation-1100.webp" srcset="img/delay-compensation-1100.webp 1100w" sizes="(max-width: 860px) 92vw, 720px" width="1100" height="300" alt="Delay fields on the strips: the vocal is 78 samples late, and the other tracks are held back by 78." loading="lazy"></figure>
 <ul>
   <li><strong>dly</strong> is the delay of its plug-ins. It is orange on the track with the longest delay, and red if that is more than can be made up for: 16,383 samples up to 48 kHz, 32,767 up to 96 kHz and 65,534 above. Right-click it and choose <strong>Disable Plug-in Delay</strong> to stop making up for this track.</li>
   <li><strong>+/–</strong> plays the track later, or earlier below zero. Drag or type. Right-click it and choose <strong>Bypass User Offset</strong> to hear the track without it.</li>
@@ -163,7 +171,8 @@
 <ol>
   <li>Choose <strong>Setup → I/O</strong>. On the <strong>Output</strong> page, click <strong>New Path</strong> and type a name, such as the singer's.</li>
   <li>Click the grid at the channel its left side goes to. Choose <strong>Mono</strong> for a path with one channel.</li>
-  <li>Click <strong>Apply</strong>. Then choose the path under <strong>output</strong> in a send of each track, and click the send again. Press <strong>Pre</strong> so that your own mix leaves the headphones alone, and raise its fader. A double-click sets it to 0 dB. A new send is silent until you do.</li>
+  <li>Click <strong>Apply</strong>. Then choose the path under <strong>output</strong> in a send of each track, and click the send again. Press <strong>Pre</strong> so that your own mix leaves the headphones alone, and raise its fader. A double-click sets it to 0 dB. A new send is silent until you do.
+<figure class="shot"><img src="img/headphone-mix-1100.webp" srcset="img/headphone-mix-1100.webp 1100w" sizes="(max-width: 860px) 92vw, 720px" width="1100" height="350" alt="Vocal, bass and keys each have a send to the path Singer, and its blue button shows that it leaves ahead of the fader." loading="lazy"></figure></li>
 </ol>
 <p>A track can play into such an output directly too: click its Output and choose the path. <strong>Default</strong> makes a stereo path for every other pair of the interface. <strong>Delete Path</strong> removes the path you touched last. Sends to it go with it, and tracks that played into it go to Master.</p>
 <p>The channels of Master are chosen in <strong>Setup → Playback Engine</strong>.</p>
@@ -191,6 +200,7 @@
 <p>The window stays open for the next selection. Click its red <strong>T</strong> off to open the next plug-in in a window of its own.</p>
 <h2 id="plug-in-settings">Keep plug-in settings</h2>
 <p>The preset field in the header of a plug-in window lists its settings files, and <strong>−</strong> and <strong>+</strong> go through them. The small triangle opens the menu to save, copy, paste and import settings, and to set your own default for new ones. <strong>Compare</strong> switches between the file and your edits. This works for the plug-ins of Bro Tools and for those of other makers. Saving under a name that is taken replaces nothing, and a damaged file is refused by its name.</p>
+<figure class="shot"><img src="img/settings-menu-1700.webp" srcset="img/settings-menu-1000.webp 1000w, img/settings-menu-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="640" alt="The settings menu of Bro EQ 7 with Save Settings, Copy Settings, Import Settings and Set As User Default." loading="lazy"></figure>
 <h2 id="drum-steps">Program drums in steps</h2>
 <p>Open <strong>Bro Drums</strong> and click <strong>Steps</strong>. Each of its sixteen pads has a row of sixteen steps, a sixteenth note each. Click a step to set it, click again to make it softer, and <kbd>Alt</kbd>-click to take it out. Choose one of sixteen patterns above the steps.</p>
 <figure class="shot"><img src="img/drum-steps-920.webp" srcset="img/drum-steps-920.webp 920w" sizes="(max-width: 860px) 92vw, 720px" width="920" height="690" alt="The Steps page of Bro Drums with a pattern for kick, snare and hats." loading="lazy"></figure>
@@ -209,6 +219,7 @@
 <p>A mix group is written together, a VCA master takes its tracks along, and faders and pan knobs on a control surface write too. Each pass is one step to undo, and a loop plays back what you just wrote.</p>
 <h2 id="trim-automation">Trim what is written</h2>
 <p>Choose <strong>trim</strong> in the menu of the automation mode to make moves louder or softer without losing them. The faders of the track and of its sends turn yellow and show only the change, from 0 dB. Play and move them in touch, latch or write: you hear the change over the automation that is there.</p>
+<figure class="shot"><img src="img/trim-mode-1000.webp" srcset="img/trim-mode-1000.webp 1000w" sizes="(max-width: 860px) 92vw, 720px" width="1000" height="850" alt="The vocal strip in trim: its mode button has a yellow frame, and its fader is yellow and reads 0.0." loading="lazy"></figure>
 <p>When the pass ends, the automation takes the change over and the faders are back at 0 dB. So does every turn of a loop. In trim, write covers only the levels, and all other controls are as in touch.</p>
 <h2 id="automation-window">Choose what is written</h2>
 <p>Open <strong>Window &gt; Automation</strong>, or press <kbd>Ctrl/Cmd</kbd>+<kbd>4</kbd> on the numeric keypad. The window stays open beside your mix, and its buttons work while the session plays.</p>
@@ -224,6 +235,7 @@
 <p>Click <strong>Auto</strong> in the window of a plug-in and choose the controls to automate, or <strong>Enable All</strong>. Then choose touch, latch or write for the track, press Play and turn them. Each enabled control has an automation lane of its own, where you can add, move, trim and nudge its points. Disabling a control removes its automation, and undo brings it back. This works with the plug-ins of Bro Tools.</p>
 <h2 id="automation-lanes">See automation in lanes</h2>
 <p>Click the small triangle at the lower left of a track in the Edit window to open its automation lanes. They lie below the track, so clips and curves are in view together. Click it again to close them.</p>
+<figure class="shot"><img src="img/automation-lanes-1830.webp" srcset="img/automation-lanes-1000.webp 1000w, img/automation-lanes-1830.webp 1830w" sizes="(max-width: 860px) 92vw, 720px" width="1830" height="760" alt="Four lanes open below the vocal track with the curves of its volume, its pan and the levels of the sends to Reverb and Echo." loading="lazy"></figure>
 <ul>
   <li>Click the name of a lane to choose what it shows: volume, mute, pan, or the level, mute and pan of a send. The two sides of a stereo pan have a lane each. Names in orange have automation.</li>
   <li>The same menu opens <strong>All Automation Lanes</strong>, only the <strong>Lanes with Automation</strong>, or only those with automation within the selection, and hides them all.</li>
@@ -284,7 +296,8 @@
 <ul>
   <li><strong>Mix Source</strong> is what the file is made of: Master, an output such as a headphone mix, or a bus. Click <strong>+</strong> to bounce up to 16 of them at once, each to files of its own.</li>
   <li>A bus is written as it arrives, ahead of the plug-ins and the fader of its auxiliary track.</li>
-  <li>With <strong>Stems: One File per Track</strong> on, each track that plays or sends into a source gets a file of its own instead, for the master, an output or a bus. The names say the path and the track. Together the files of a path sound like the path itself. Up to 200 are written at once.</li>
+  <li>With <strong>Stems: One File per Track</strong> on, each track that plays or sends into a source gets a file of its own instead, for the master, an output or a bus. The names say the path and the track. Together the files of a path sound like the path itself. Up to 200 are written at once.
+<figure class="shot"><img src="img/bounce-stems-840.webp" srcset="img/bounce-stems-840.webp 840w" sizes="(max-width: 860px) 92vw, 720px" width="840" height="430" alt="The lower part of the Bounce Mix window with Stems: One File per Track on." loading="lazy"></figure></li>
   <li><strong>File Format</strong> is one stereo file, a file for each side, or both sides summed to mono. An output with one channel always gives one mono file.</li>
   <li>With a time range selected, exactly that range is bounced. Otherwise it is the whole session, until its last echo has faded.</li>
   <li>With <strong>Import After Bounce</strong> on, the finished files also appear in the Clip List. Drag one from there onto an audio track. <a href="#freeze-commit-and-bounce">Track Bounce</a> has the same option.</li>
@@ -299,13 +312,15 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
 <p>Printing opens one output file per stem. Allow 8 bytes per stereo frame per stem plus headers. Very large exports can exceed the OS open-file limit.</p>
 <p>Each output must fit a classic RIFF WAV.</p>
 <p>Direct tracks with overlapping clips may differ at floating-point rounding precision when recombined because their clips are summed into a track first.</p>
-<nav class="next" aria-label="More documentation"><a rel="prev" href="editing.html"><span>Previous</span>Editing</a><a rel="next" href="midi.html"><span>Next</span>MIDI</a></nav>
+<nav class="next" aria-label="More documentation"><a rel="prev" href="editing.html"><span>Previous</span>Editing</a><a rel="next" href="plugins.html"><span>Next</span>Plug-ins</a></nav>
     </main>
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
       <a href="#plug-ins">Plug-ins</a>
       <a href="#fit-more-strips">Fit more strips</a>
       <a href="#route-a-mix">Route a mix</a>
+      <a href="#delay-compensation">Keep tracks in time</a>
+      <a href="#headphone-mixes">Give musicians their own headphone mix</a>
       <a href="#freeze-commit-and-bounce">Freeze, commit and bounce</a>
       <a href="#audiosuite">AudioSuite</a>
       <a href="#plug-in-settings">Keep plug-in settings</a>
@@ -316,6 +331,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
       <a href="#plug-in-automation">Write plug-in controls</a>
       <a href="#automation-lanes">See automation in lanes</a>
       <a href="#automation-on-the-track">See automation on the track itself</a>
+      <a href="#edit-automation-in-lanes">Edit automation in lanes</a>
       <a href="#copy-automation-in-lanes">Copy automation in lanes</a>
       <a href="#automation-and-loop-playback">Automation and loop playback</a>
       <a href="#surround">Surround</a>

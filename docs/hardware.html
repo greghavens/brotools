@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hardware · Bro Tools</title>
+  <meta name="description" content="Audio interfaces, control boards, keyboards and timecode.">
+  <meta name="theme-color" content="#0c0f14">
+  <meta property="og:title" content="Hardware · Bro Tools">
+  <meta property="og:description" content="Audio interfaces, control boards, keyboards and timecode.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://greghavens.github.io/brotools/hardware.html">
+  <meta property="og:image" content="https://greghavens.github.io/brotools/img/share.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="icon.png?v=4" type="image/png" sizes="256x256">
+  <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css?v=ebf27946">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="top">
+    <div class="top-in">
+      <a class="brand" href="./"><img src="icon.png?v=4" alt="" width="30" height="30">Bro Tools</a>
+      <nav aria-label="Site"><a href="getting-started.html" aria-current="true">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a></nav>
+    </div>
+  </header>
+  <div class="docs">
+    <nav class="side" aria-label="Documentation">
+      <p>Learn</p>
+      <a href="getting-started.html">Getting started</a>
+      <a href="recording.html">Recording</a>
+      <a href="editing.html">Editing</a>
+      <a href="mixing.html">Mixing</a>
+      <a href="plugins.html">Plug-ins</a>
+      <a href="midi.html">MIDI</a>
+      <a href="hardware.html" aria-current="page">Hardware</a>
+      <p>Sessions</p>
+      <a href="open.html">Opening sessions</a>
+      <a href="projects.html">Projects and backups</a>
+      <a href="collaboration.html">Working together</a>
+      <p>Advanced</p>
+      <a href="command-line.html">Command line</a>
+      <a href="scripting.html">Scripting</a>
+      <a href="build.html">Building from source</a>
+    </nav>
+    <details class="menu">
+      <summary>Hardware</summary>
+      <nav aria-label="Documentation">
+        <a href="getting-started.html">Getting started</a>
+        <a href="recording.html">Recording</a>
+        <a href="editing.html">Editing</a>
+        <a href="mixing.html">Mixing</a>
+        <a href="plugins.html">Plug-ins</a>
+        <a href="midi.html">MIDI</a>
+        <a href="hardware.html" aria-current="page">Hardware</a>
+        <a href="open.html">Opening sessions</a>
+        <a href="projects.html">Projects and backups</a>
+        <a href="collaboration.html">Working together</a>
+        <a href="command-line.html">Command line</a>
+        <a href="scripting.html">Scripting</a>
+        <a href="build.html">Building from source</a>
+      </nav>
+    </details>
+    <script>
+      // Fold the menu once the keyboard moves on, so it never covers the text.
+      const menu = document.querySelector(".menu");
+      menu.addEventListener("focusout", (e) => {
+        if (e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false;
+      });
+    </script>
+    <main class="doc" id="main">
+<h1>Hardware</h1>
+<p class="lead">Audio interfaces, control boards, keyboards and timecode.</p>
+<p>The control boards on this page are built from the makers' published documents and tested with simulated devices. Nobody has confirmed the real units yet, and no audio interface has been measured either. If you have one, please tell us on <a href="https://github.com/greghavens/brotools/issues">GitHub</a> how it works, with its model and your system. Reports of trouble help as much as good news.</p>
+<h2 id="audio-interfaces">Audio interfaces</h2>
+<p>Bro Tools uses every audio device that your system offers. It needs no driver of its own, and no maker or model is left out on purpose. Choose yours in <strong>Setup → Playback Engine…</strong>. <strong>Setup → Hardware…</strong> shows what it can do.</p>
+<table>
+<thead><tr><th scope="col">System</th><th scope="col">Goes through</th><th scope="col">Good to know</th></tr></thead>
+<tbody>
+<tr><th scope="row">Linux</th><td>ALSA</td><td>Interfaces with a driver in the Linux kernel are in the list. PipeWire and JACK are reached through their ALSA devices.</td></tr>
+<tr><th scope="row">Mac</th><td>Core Audio</td><td>To use two interfaces as one, make an aggregate device in Audio MIDI Setup and choose it.</td></tr>
+<tr><th scope="row">Windows</th><td>WASAPI</td><td>In shared mode, so the sample rate and the channels are those set for the device in Windows. ASIO is only in Bro Tools if you <a href="build.html">build it yourself</a> with Steinberg's SDK.</td></tr>
+</tbody>
+</table>
+<ul>
+  <li><strong>Channels.</strong> Tracks record from up to 256 inputs of a device, one by one or in pairs such as 1–2 and 3–4, and all armed tracks record at once. The mix plays on one such pair of up to 256 outputs. For headphones and other paths, <strong>Setup → I/O…</strong> has the first 128 outputs and up to 64 paths.</li>
+  <li><strong>Sample rates.</strong> 44.1, 48, 88.2, 96, 176.4 and 192 kHz, as far as the interface has them. The session and the interface have to run at the same rate.</li>
+  <li><strong>Buffer.</strong> From 16 to 4096 samples, or what the driver takes by itself. A small one lets you hear yourself sooner, and a large one leaves more room for plug-ins. A driver may give another size than you asked for.</li>
+  <li><strong>One device at a time.</strong> You can choose one device for the inputs and another one for the outputs. If they do not share a clock, they drift apart over a long take.</li>
+</ul>
+<h2 id="control-surfaces">Control surfaces</h2>
+<p>Choose your board in <strong>Setup → Peripherals…</strong> on <strong>MIDI Controllers</strong>, pick its ports and click <strong>Connect</strong>. Bro Tools remembers it. Up to eight boards can be connected, and one of them can have up to 16 units side by side, each with eight strips and ports of its own. The <a href="getting-started.html#quickstart-board">Quickstart</a> has two worked examples.</p>
+<p>What a board can do depends on the language it speaks:</p>
+<table>
+<thead><tr><th scope="col">Language</th><th scope="col">Faders</th><th scope="col">Display and meters</th><th scope="col">Transport and more</th></tr></thead>
+<tbody>
+<tr><th scope="row">Mackie Control</th><td>Move by themselves and feel your hand</td><td>Track names, volumes, a meter for each track, the counter</td><td>Play, Stop, Record, Rewind, Fast Forward, Cycle, Marker, Save, Undo, the wheel</td></tr>
+<tr><th scope="row">HUI</th><td>Move by themselves and feel your hand</td><td>Track names with four letters, stereo meters, the counter, the status line</td><td>Play, Stop, Record, Rewind, Fast Forward, Return to Zero, End, Loop, Save, Undo, Cut, Copy, Paste, the windows, the wheel</td></tr>
+<tr><th scope="row">Command 8</th><td>Move by themselves and feel your hand</td><td>Track names, volumes, a meter for each track</td><td>Play, Stop, Record, Rewind, Fast Forward, Return to Zero, Loop, Undo, the Mix and Edit windows</td></tr>
+<tr><th scope="row">MIDI</th><td>Do not move. A fader takes over once it meets the value on the screen</td><td>None</td><td>Play, Stop, Record, Rewind, Fast Forward</td></tr>
+<tr><th scope="row">OSC</th><td>As your layout or your mixer has them</td><td>Names, volumes, meters and the counter, if the layout has them</td><td>The buttons of the layout</td></tr>
+</tbody>
+</table>
+<p>On all of them the knobs turn the pan. <strong>Mute</strong> and <strong>Solo</strong> work on every board, <strong>Record Enable</strong> and <strong>Select</strong> where it has them. Bank and channel buttons go on to other tracks. Hidden tracks and those in closed folders are not on the board. Moves are written as <a href="mixing.html#write-volume-moves">automation</a> in the modes that write.</p>
+<p>These controls do nothing yet: the master fader, the buttons that give the knobs to sends, EQ and plug-ins, <strong>Flip</strong>, the automation buttons and the function keys.</p>
+<h3 id="boards">All boards in the list</h3>
+<table class="boards">
+<thead><tr><th scope="col">Board</th><th scope="col">How it is connected</th><th scope="col">Language</th></tr></thead>
+<tbody>
+<tr><th scope="row">Behringer X-Touch</th><td>USB or MIDI, set to its Mackie Control mode</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Mackie MCU Pro</th><td>USB or MIDI, set to its Mackie Control mode</td><td>Mackie Control</td></tr>
+<tr><th scope="row">iCON controller</th><td>USB or MIDI, set to its Mackie Control mode</td><td>Mackie Control</td></tr>
+<tr><th scope="row">PreSonus FaderPort 8</th><td>USB or MIDI, set to its Mackie Control mode</td><td>Mackie Control</td></tr>
+<tr><th scope="row">PreSonus FaderPort 16</th><td>USB or MIDI, set to its Mackie Control mode. Two units</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Softube Console 1 Fader</th><td>Newer models only, set to Mackie Control</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Mackie Control</th><td>Any other board with a Mackie Control mode</td><td>Mackie Control</td></tr>
+<tr><th scope="row">HUI</th><td>Any other board with a HUI mode</td><td>HUI</td></tr>
+<tr><th scope="row">Behringer X32</th><td>The remote control for a DAW set to Mackie Control on the mixer</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Midas M32</th><td>The remote control for a DAW set to Mackie Control on the mixer</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Yamaha DM3</th><td>The remote control for a DAW set to HUI on the mixer</td><td>HUI</td></tr>
+<tr><th scope="row">Behringer X32 or Midas M32 over the network</th><td>Network, port 10023. Bro Tools follows the faders, pans, mutes and solos of the mixer and does not move them</td><td>OSC</td></tr>
+<tr><th scope="row">SSL UF8</th><td>Mac and Windows, through SSL 360 with a layer set to Mackie Control</td><td>Mackie Control</td></tr>
+<tr><th scope="row">SSL UF1</th><td>Mac and Windows, through SSL 360 with a layer set to Mackie Control</td><td>Mackie Control</td></tr>
+<tr><th scope="row">SSL UC1</th><td>Mac and Windows, through SSL 360 with a layer set to Mackie Control</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Allen &amp; Heath SQ</th><td>Mac and Windows, through the maker's MIDI control app set to Mackie Control</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Allen &amp; Heath Qu</th><td>Mac and Windows, through the maker's MIDI control app set to Mackie Control</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Avid S1</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Avid S3</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Avid Dock</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Avid Artist series</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Digidesign Command 8</th><td>USB. Linux needs a change in its USB driver before the board's MIDI input is there</td><td>Command 8</td></tr>
+<tr><th scope="row">Digidesign Command 8 in stand-alone mode</th><td>MIDI, with its switches set to Momentary</td><td>MIDI</td></tr>
+<tr><th scope="row">Digidesign 003 in MIDI mode</th><td>MIDI, in MIDI mode with preset A1</td><td>MIDI</td></tr>
+<tr><th scope="row">Digidesign 003 through a bridge</th><td>Mac and Windows, through V-Control Pro, with a driver for the 003</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Digidesign ProControl through a bridge</th><td>Mac and Windows, through V-Control Pro</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Digidesign Control 24 through a bridge</th><td>Mac and Windows, through V-Control Pro</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Digidesign C24 through a bridge</th><td>Mac and Windows, through V-Control Pro</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Digidesign D-Command through a bridge</th><td>Mac and Windows, through V-Control Pro</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Digidesign D-Command with a Fader Module through a bridge</th><td>Mac and Windows, through V-Control Pro</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Digidesign surface through V-Control Pro</th><td>Mac and Windows, for the other desks that this program knows</td><td>Mackie Control</td></tr>
+<tr><th scope="row">OSC tablet</th><td>Network, with an app such as TouchOSC</td><td>OSC</td></tr>
+</tbody>
+</table>
+<h3 id="digidesign">Desks by Digidesign</h3>
+<p>ProControl, Control 24, C24 and D-Command have a network protocol of their own. Bro Tools does not speak it. They are meant to be used through V-Control Pro by Neyrinck, a separate program for Mac and Windows. How to set it up is in <a href="recording.html#digidesign-desks">Recording</a>.</p>
+<h3 id="osc-tablet">A tablet as a board</h3>
+<p>With an app such as TouchOSC or Open Stage Control you build a board of your own. Choose <strong>OSC tablet</strong> and type the address and port that Bro Tools listens on, and those of the tablet. It has eight strips, and each control has an address:</p>
+<ul>
+  <li><code>/strip/1/fader</code> to <code>/strip/8/fader</code>, and in the same way <code>touch</code>, <code>pan</code>, <code>select</code>, <code>solo</code>, <code>mute</code> and <code>arm</code>. <code>name</code>, <code>value</code> and <code>meter</code> are sent to the tablet.</li>
+  <li><code>/button/play</code>, and in the same way <code>stop</code>, <code>record</code>, <code>rewind</code>, <code>forward</code>, <code>to_start</code>, <code>to_end</code>, <code>loop</code>, <code>bank_left</code>, <code>bank_right</code>, <code>channel_left</code>, <code>channel_right</code>, <code>undo</code> and <code>save</code>.</li>
+  <li><code>/jog</code> moves the cursor, and <code>/counter</code> gets its place.</li>
+</ul>
+<p>A button sends 1 when it is pressed and 0 when it is let go. Its light comes back at the same address with <code>/light</code> behind it.</p>
+<h3 id="other-controllers">Another controller</h3>
+<p>If yours is not in the list and has a Mackie Control mode, choose <strong>Mackie Control</strong>. If it has a HUI mode, choose <strong>HUI</strong>. A controller with neither cannot be taught yet: there is no window for that.</p>
+<h2 id="keyboards">MIDI keyboards</h2>
+<p>Every keyboard, pad or controller that your system shows as a MIDI input can play <a href="recording.html#record-midi">instrument tracks</a>. Tick it in <strong>Setup → MIDI → Input Devices…</strong>. Up to 32 can be on at once. A port plays notes or belongs to a control board, not both.</p>
+<h2 id="timecode">Timecode and other machines</h2>
+<ul>
+  <li><strong>MIDI Timecode.</strong> Bro Tools follows it, or sends it while the session plays.</li>
+  <li><strong>MIDI Machine Control.</strong> Bro Tools starts, stops and locates other machines, or does as they say.</li>
+</ul>
+<p>Both are in <strong>Setup → Peripherals…</strong>, on <strong>Synchronization</strong> and <strong>Machine Control</strong>. <a href="recording.html#timecode">Follow timecode, and lead others</a> explains them. Timecode as an audio signal (LTC) and MIDI Beat Clock are not there yet.</p>
+<h2 id="not-working">What does not work, and why</h2>
+<ul>
+  <li><strong>EUCON.</strong> The language of the boards by Avid is closed. S1, S3, Dock and the Artist series can be used on Mac and Windows, as Avid's EuControl translates for them. There is no EuControl for Linux.</li>
+  <li><strong>The network of the Digidesign desks.</strong> See <a href="#digidesign">above</a>. A D-Control and a second Fader Module of a D-Command work with Pro Tools only.</li>
+  <li><strong>Digi 002 as a board.</strong> Its guide knows no MIDI mode. Its inputs and outputs work wherever your system has a driver.</li>
+  <li><strong>The signal processors on HDX, HD Accel and Carbon.</strong> Avid does not open them to other programs. The inputs and outputs of such a card can be used where Avid's driver offers them as an audio device. We know of no such driver for Linux.</li>
+  <li><strong>Preamps, phantom power and the mixer inside an interface.</strong> Set them in the program or on the front of the interface.</li>
+  <li><strong>Dante and other sound over the network</strong> work only as an audio device of your system, for example with a virtual sound card by the maker.</li>
+</ul>
+<nav class="next" aria-label="More documentation"><a rel="prev" href="midi.html"><span>Previous</span>MIDI</a><a rel="next" href="open.html"><span>Next</span>Opening sessions</a></nav>
+    </main>
+    <nav class="toc" aria-label="On this page">
+      <p>On this page</p>
+      <a href="#audio-interfaces">Audio interfaces</a>
+      <a href="#control-surfaces">Control surfaces</a>
+      <a class="sub" href="#boards">All boards</a>
+      <a class="sub" href="#digidesign">Digidesign desks</a>
+      <a class="sub" href="#osc-tablet">A tablet as a board</a>
+      <a class="sub" href="#other-controllers">Another controller</a>
+      <a href="#keyboards">MIDI keyboards</a>
+      <a href="#timecode">Timecode and other machines</a>
+      <a href="#not-working">What does not work</a>
+    </nav>
+  </div>
+  <footer class="foot">
+    <div class="wrap">
+      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
+    </div>
+  </footer>
+</body>
+</html>
