@@ -1187,6 +1187,12 @@ impl Session {
         let mut sheet = Sheet::new(self, old, i)?;
         let long = sheet.notes.iter().map(|n| n.start < n.stop);
         let long = long.collect::<Vec<_>>();
+        // Which note each one of a score is, as they can change their order.
+        let begun = |sheet: &Sheet| {
+            let all = sheet.events.iter().filter(|(e, _)| e.on());
+            all.map(|(_, n)| *n).collect::<Vec<_>>()
+        };
+        let first = begun(&sheet);
         for (e, _) in sheet.events.iter_mut().filter(|(e, _)| is_mark(e)) {
             e.tick = place(e.tick)?;
         }
@@ -1199,6 +1205,7 @@ impl Session {
             }
         }
         sheet.renew(&short);
+        let last = begun(&sheet);
         let wanted = sheet.write(self, i)?;
         let name = self.tracks[i].name.clone();
         let after = Score::compile(self)?;
@@ -1207,8 +1214,12 @@ impl Session {
         if made != wanted {
             return Err(format!("a note on {name} would lie inside another of its key").into());
         }
-        let heard = |s: &Score| s.notes[i].iter().filter(|n| n.start < n.stop).count();
-        if heard(&after) < heard(old) {
+        let heard = |s: &Score, ids: &[Option<usize>]| {
+            let all = s.notes[i].iter().zip(ids);
+            let all = all.filter(|(n, _)| n.start < n.stop);
+            all.map(|(_, id)| *id).collect::<BTreeSet<_>>()
+        };
+        if !heard(old, &first).is_subset(&heard(&after, &last)) {
             return Err(format!("a note on {name} would become too short to be heard").into());
         }
         Ok(())
