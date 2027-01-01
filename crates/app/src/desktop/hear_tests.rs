@@ -428,8 +428,11 @@ fn an_input_of_another_device_comes_in_from_silence() -> Result<()> {
 #[test]
 fn an_input_behind_a_long_delay_comes_in_from_silence() -> Result<()> {
     use brotools_engine::plugins::Insert;
-    for beside in [false, true] {
+    for (beside, force) in [(false, true), (true, true), (true, false)] {
         let mut room = Room::new()?;
+        if force {
+            room.press(2, arm::Press::Timing);
+        }
         room.press(2, arm::Press::Record);
         room.step(12);
         let doc = room.studio.doc.as_mut().unwrap();
@@ -446,7 +449,7 @@ fn an_input_behind_a_long_delay_comes_in_from_silence() -> Result<()> {
         let left = out.iter().step_by(2).copied().collect::<Vec<_>>();
         let wanted = if beside { 0.4 } else { 0.1 };
         assert!((left.last().unwrap() - wanted).abs() < 1e-3);
-        assert!(left.iter().any(|x| *x < 0.002));
+        assert_eq!(left.iter().any(|x| *x < 0.002), force);
         let steps = left.windows(2).map(|w| (w[1] - w[0]).abs());
         // Its gate and the change may fade it at the same time.
         assert!(steps.fold(0., f32::max) < 0.004, "{beside}");
