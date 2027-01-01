@@ -188,7 +188,9 @@ impl Trouble {
 #[derive(Default)]
 pub struct Count {
     pub frames: u64,
-    /// Heard meanwhile, from the first of them on.
+    /// So many of them pass before the player begins.
+    pub silence: u64,
+    /// Heard meanwhile.
     pub player: Option<Player>,
     /// When the first frame behind it is to be heard. The callback sets `frames` by that.
     pub due: Option<Instant>,
@@ -198,6 +200,7 @@ impl From<u64> for Count {
     fn from(frames: u64) -> Self {
         Self {
             frames,
+            silence: 0,
             player: None,
             due: None,
         }

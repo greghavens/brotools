@@ -13,7 +13,7 @@ use midir::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
@@ -40,29 +40,119 @@ fn called<T>(ask: impl FnOnce(&mut (Inputs, Called)) -> T) -> T {
     ask(lock(&CALLED).get_or_insert_default())
 }
 
-/// Inputs in use, and what they serve. Some systems let
-/// a port be opened twice, but notes must not move faders, nor faders play.
-static TAKEN: Mutex<BTreeMap<Listed, &str>> = Mutex::new(BTreeMap::new());
-struct Claim(Listed);
+const NOTES: &str = "for notes";
+const CODE: &str = "for timecode";
+/// Inputs in use, and what they serve. Notes must not move faders, nor faders play. Only
+/// a keyboard and timecode go together, as no message is meant for both.
+static TAKEN: Mutex<BTreeMap<Listed, Vec<&str>>> = Mutex::new(BTreeMap::new());
+struct Claim(Listed, &'static str);
 impl Claim {
     fn new(port: &Listed, user: &'static str) -> Result<Self, String> {
         let mut taken = lock(&TAKEN);
-        if let Some(user) = taken.get(port) {
+        let users = taken.entry(port.clone()).or_default();
+        let fits = |other: &&str| [[NOTES, CODE], [CODE, NOTES]].contains(&[user, other]);
+        if let Some(user) = users.iter().find(|u| !fits(u)) {
             return Err(format!("{} is already used {user}", port.0));
         }
-        taken.insert(port.clone(), user);
-        Ok(Self(port.clone()))
+        users.push(user);
+        Ok(Self(port.clone(), user))
     }
 }
 impl Drop for Claim {
     fn drop(&mut self) {
-        lock(&TAKEN).remove(&self.0);
+        let mut taken = lock(&TAKEN);
+        if let Some(users) = taken.get_mut(&self.0) {
+            users.retain(|u| *u != self.1);
+            if users.is_empty() {
+                taken.remove(&self.0);
+            }
+        }
+    }
+}
+
+type Tell = Box<dyn FnMut(u64, Instant, &[u8]) + Send>;
+type Ears = Arc<Mutex<BTreeMap<&'static str, Tell>>>;
+/// A port that is open once for a keyboard and for timecode, as some systems open none
+/// twice. It closes with the last of them.
+#[derive(Default)]
+struct Shared {
+    input: Mutex<Option<MidiInputConnection<Ears>>>,
+    ears: Ears,
+}
+/// One that was away is another port, as its connection is dead.
+type Lasting = (Listed, Option<u64>);
+static SHARED: Mutex<BTreeMap<Lasting, Weak<Shared>>> = Mutex::new(BTreeMap::new());
+/// One of those that hear it.
+struct Ear {
+    port: Arc<Shared>,
+    user: &'static str,
+    /// Last, so the port has closed before another can take it.
+    _claim: Claim,
+}
+impl Ear {
+    fn open(
+        from: MidiInput,
+        port: &MidiInputPort,
+        (listed, since): Lasting,
+        user: &'static str,
+        tell: Tell,
+    ) -> Result<Self, String> {
+        let claim = Claim::new(&listed, user)?;
+        let shared = {
+            let mut all = lock(&SHARED);
+            all.retain(|_, own| own.strong_count() > 0);
+            let own = all.entry((listed, since)).or_default();
+            own.upgrade().unwrap_or_else(|| {
+                let new = Arc::new(Shared::default());
+                *own = Arc::downgrade(&new);
+                new
+            })
+        };
+        // Only who wants this same port waits while it opens.
+        let mut input = lock(&shared.input);
+        if input.is_none() {
+            let arrive = |stamp, bytes: &[u8], ears: &mut Ears| {
+                let now = Instant::now();
+                lock(ears)
+                    .values_mut()
+                    .for_each(|tell| tell(stamp, now, bytes));
+            };
+            let own = from.connect(port, "in", arrive, shared.ears.clone());
+            *input = Some(own.map_err(|e| e.to_string())?);
+        }
+        lock(&shared.ears).insert(user, tell);
+        drop(input);
+        Ok(Self {
+            port: shared,
+            user,
+            _claim: claim,
+        })
+    }
+}
+impl Drop for Ear {
+    fn drop(&mut self) {
+        let mut input = lock(&self.port.input);
+        let last = {
+            let mut ears = lock(&self.port.ears);
+            ears.remove(self.user);
+            ears.is_empty()
+        };
+        if last {
+            // It can wait for a message that is on its way, which needs the ears.
+            *input = None;
+        }
     }
 }
 
 fn input() -> Result<MidiInput, String> {
     let mut input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
     input.ignore(Ignore::TimeAndActiveSense);
+    Ok(input)
+}
+/// One that hears time code too, which others leave out.
+fn coded_input() -> Result<MidiInput, String> {
+    let mut input = input()?;
+    input.ignore(Ignore::ActiveSense);
     Ok(input)
 }
 fn output() -> Result<MidiOutput, String> {
@@ -289,35 +379,23 @@ impl Port for Open {
     }
 }
 
-type Tell = Box<dyn FnMut(Instant, &[u8]) + Send>;
-/// An input that hears time code too, which all others leave out.
-pub(crate) struct Taken {
-    _input: MidiInputConnection<Tell>,
-    /// Last, so the port has closed before another can take it.
-    _claim: Claim,
-}
+/// An input that hears time code.
+pub(crate) struct Taken(#[allow(dead_code)] Ear);
 pub(crate) type Said = MidiOutputConnection;
 pub(crate) fn hear(
     name: &str,
-    tell: impl FnMut(Instant, &[u8]) + Send + 'static,
+    mut tell: impl FnMut(Instant, &[u8]) + Send + 'static,
 ) -> Result<Taken, String> {
     let turn = turn_soon()?;
-    let mut from = input()?;
-    from.ignore(Ignore::ActiveSense);
+    let from = coded_input()?;
     let (all, names) = inputs(&from, Inputs::look);
     drop(turn);
     let at = names.iter().position(|n| n == name);
     let at = at.ok_or_else(|| format!("{name} is not there"))?;
-    let claim = Claim::new(&all.listed[at], "for timecode")?;
-    let tell: Tell = Box::new(tell);
-    let arrive = |_, bytes: &[u8], tell: &mut Tell| {
-        tell(Instant::now(), bytes);
-    };
-    let input = from.connect(&all.ports[at], "in", arrive, tell);
-    Ok(Taken {
-        _input: input.map_err(|e| e.to_string())?,
-        _claim: claim,
-    })
+    let port = all.listed[at].clone();
+    let since = called(|c| c.0.since(&port));
+    let tell: Tell = Box::new(move |_, now, bytes| tell(now, bytes));
+    Ear::open(from, &all.ports[at], (port, since), CODE, tell).map(Taken)
 }
 pub(crate) fn say(name: &str) -> Result<Said, String> {
     let turn = turn_soon()?;
@@ -342,34 +420,30 @@ impl Source for MidiKeys {
     }
     fn open(&self, name: &str, gate: Keys) -> Result<Box<dyn Line>, String> {
         let turn = turn();
-        let from = input()?;
+        let from = coded_input()?;
         let (List { listed, ports }, found) = inputs(&from, |all, listed| {
             let at = all.open(name, listed)?;
             Ok::<_, String>((at, all.since(&listed[at])))
         });
         let (at, since) = found?;
         drop(turn);
-        let claim = Claim::new(&listed[at], "for notes")?;
-        let arrive =
-            |stamp, bytes: &[u8], gate: &mut Keys| gate.arrive(stamp, Instant::now(), bytes);
-        let input = from
-            .connect(&ports[at], "in", arrive, gate)
-            .map_err(|e| e.to_string())?;
+        let port = listed[at].clone();
+        // It takes the messages of channels alone.
+        let tell: Tell = Box::new(move |stamp, now, bytes| gate.arrive(stamp, now, bytes));
+        let ear = Ear::open(from, &ports[at], (port.clone(), since), NOTES, tell)?;
         Ok(Box::new(Played {
-            _input: input,
-            port: listed[at].clone(),
+            _ear: ear,
+            port,
             since,
-            _claim: claim,
         }))
     }
 }
 struct Played {
-    _input: MidiInputConnection<Keys>,
+    _ear: Ear,
     port: Listed,
     /// Since when it has been there. If it comes back, that is another time,
     /// and this connection is dead.
     since: Option<u64>,
-    _claim: Claim,
 }
 impl Line for Played {
     fn watch(&self) -> Watch {

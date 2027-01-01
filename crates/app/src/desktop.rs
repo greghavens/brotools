@@ -55,6 +55,7 @@ mod lane_edit;
 mod lanes;
 mod live;
 mod locations;
+mod machine;
 mod media;
 mod menus;
 mod midi_edit;
@@ -624,6 +625,8 @@ enum Action {
     Save(bool),
     RecoveryCopy,
     Bounce,
+    /// Follow timecode, or no more. True records with it.
+    Online(bool),
     /// Start from the cursor, or stop.
     Play,
     /// Hold playback where it is, or go on from there.
@@ -1065,6 +1068,7 @@ impl Studio {
         self.hosts.install(plugs);
         match replaces {
             true => {
+                self.sync.leave_machine();
                 // What was chosen belongs to the session before, even if this one
                 // is from the same file.
                 self.choices = Default::default();
@@ -1458,6 +1462,9 @@ impl Studio {
     }
     fn carry_out(&mut self, a: Action) -> Result<()> {
         self.catch_up();
+        if self.drives_machine(&a) {
+            return Ok(());
+        }
         self.heed_hand(&a);
         // Nothing moves the cursor under what is done now. A stop while nothing
         // plays still waits for where the last pause or stop was.
@@ -1514,6 +1521,10 @@ impl Studio {
         }
         if matches!(a, Action::Wait) {
             self.turn_wait();
+            return Ok(());
+        }
+        if let Action::Online(records) = a {
+            self.go_online(records);
             return Ok(());
         }
         if self.waiting() && matches!(a, Action::Play | Action::Stop | Action::Record) {
@@ -4600,7 +4611,7 @@ impl eframe::App for Studio {
         // Those that nothing else has asked for, as beside a button.
         keypad::claim(ctx);
         stop |= self.run_pads(ctx, free) && live;
-        if stop {
+        if stop && !self.drives_machine(&Action::Stop) {
             self.sync.hand();
             if let Some(live) = &mut self.tape.live {
                 live.stop();

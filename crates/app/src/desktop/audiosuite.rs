@@ -818,13 +818,14 @@ impl Studio {
             keypad::claim(ctx);
             *act = ctx.input_mut(window::tape_key);
             if act.is_none() && !ctx.wants_keyboard_input() {
+                let place = window::place_key(ctx);
                 *act = ctx.input(|i| {
                     if i.key_pressed(egui::Key::Space) {
                         Some(Action::Play)
                     } else if i.modifiers.command && i.key_pressed(egui::Key::Z) {
                         Some(Action::Undo(i.modifiers.shift))
                     } else {
-                        None
+                        place
                     }
                 });
             }

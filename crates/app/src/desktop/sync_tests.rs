@@ -147,3 +147,152 @@ fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<(
     }
     Ok(())
 }
+
+/// A machine in the place of a real one.
+fn machine(room: &mut Room) -> Arc<Mutex<Board>> {
+    let sync = &mut room.studio.sync;
+    (sync.setup.reader, sync.setup.master_port) = ("Made up".into(), "Made up".into());
+    (sync.setup.master, sync.setup.preroll) = (true, 12);
+    let board = Arc::new(Mutex::new(Board::default()));
+    let mut mail = Mail::new(ALL);
+    mail.open = true;
+    open(&board).mail = mail;
+    sync.worker = Some(Worker {
+        heard: sync_channel(1).1,
+        say: sync_channel(64).0,
+        board: board.clone(),
+        stop: Default::default(),
+        to: "Made up".into(),
+    });
+    board
+}
+/// What it was sent since.
+fn sent(board: &Mutex<Board>) -> Vec<Machine> {
+    let mail = &mut open(board).mail;
+    let next = || {
+        let (run, what, bytes) = mail.next(Instant::now())?;
+        mail.done(run, what);
+        let read = Reader::default().read(&bytes);
+        assert_eq!(read, Some(Heard::Machine(ALL, what)));
+        Some(what)
+    };
+    std::iter::from_fn(next).collect()
+}
+#[test]
+fn a_machine_does_what_the_transport_says_and_no_way_out_leaves_it_recording() -> Result<()> {
+    let mut room = Room::new()?;
+    let ctx = egui::Context::default();
+    let rate = Rate::ALL[1].0;
+    let hour = rate.frame([1, 0, 0, 0]).unwrap();
+    let doc = room.studio.doc.as_mut().unwrap();
+    doc.timecode = Timecode { rate, start: hour };
+    let hz = doc.sample_rate;
+    let at = |frames: u64| Machine::Locate(rate.label(hour + frames));
+    let half = u64::from(rate.count() / 2);
+    let board = machine(&mut room);
+
+    // The session follows the code of a machine that is told to play.
+    let follow = |room: &mut Room| {
+        let since = Instant::now() - Duration::from_millis(200);
+        room.studio.sync.fake = stream(rate, hour, since, 0..18);
+        room.studio.poll_sync(&ctx, true);
+        assert!(room.studio.follows_code(), "{}", room.studio.status);
+    };
+    room.studio.drive_machine(true);
+    room.studio.turn_online();
+    room.studio.action(Action::Seek(u64::from(hz) / 2));
+    room.studio.press_record()?;
+    // Nobody knows where it is, so it does not record.
+    assert!(room.studio.status.contains("offline"));
+    room.studio.action(Action::Play);
+    assert_eq!(sent(&board), [at(half), Machine::Deferred]);
+    assert!(room.studio.playback.is_none());
+    follow(&mut room);
+    room.studio.action(Action::Stop);
+    assert_eq!(sent(&board), [Machine::Stop]);
+    assert!(room.studio.playback.is_some());
+    let lose = |studio: &mut Studio| {
+        let old = Instant::now() - Duration::from_secs(1);
+        studio.sync.chase.as_mut().unwrap().at = old;
+        studio.poll_sync(&ctx, true);
+        assert!(studio.playback.is_none() && studio.sync.online);
+    };
+    lose(&mut room.studio);
+
+    // By itself the session waits for the machine in silence.
+    room.studio.drive_machine(false);
+    room.studio.turn_online();
+    room.studio.action(Action::Seek(u64::from(hz) / 2));
+    room.studio.poll_sync(&ctx, true);
+    assert_eq!(sent(&board), [at(0)]);
+    room.studio.action(Action::Play);
+    room.stall(8);
+    room.studio.poll_sync(&ctx, true);
+    assert_eq!(sent(&board), [at(0), Machine::Deferred]);
+    let ctrl = &room.studio.playback.as_ref().unwrap().ctrl;
+    let heard = ctrl.heard_at(Instant::now(), hz).unwrap() / f64::from(hz);
+    assert!((-0.1..0.1).contains(&heard), "{heard}");
+    room.studio.action(Action::Stop);
+
+    // Every way out ends a recording on the machine.
+    type Way<'a> = (&'a str, &'a dyn Fn(&mut Room));
+    let ways: [Way; 8] = [
+        ("stop", &|r| r.studio.action(Action::Stop)),
+        ("cancel", &|r| r.studio.action(Action::Cancel)),
+        ("back to the session", &|r| r.studio.drive_machine(false)),
+        ("another session", &|r| {
+            let own = &mut r.studio;
+            let (doc, path) = (own.doc.clone().unwrap(), own.path.clone());
+            own.editing.replaces = true;
+            own.take_up(doc, path, own.pool.clone()).unwrap();
+        }),
+        ("lost code", &|r| {
+            r.studio.turn_online();
+            follow(r);
+            lose(&mut r.studio);
+            r.studio.turn_online();
+        }),
+        ("lost port", &|r| {
+            open(&r.studio.sync.worker.as_ref().unwrap().board)
+                .mail
+                .absent();
+            r.studio.poll_sync(&ctx, true);
+            assert!(r.studio.status.contains("by hand"));
+        }),
+        ("another setup", &|r| {
+            r.studio.sync.setup = Setup::default();
+            r.studio.sync.connect(&ctx);
+        }),
+        ("quitting", &|r| drop(std::mem::take(&mut r.studio.sync))),
+    ];
+    for (name, leave) in ways {
+        let board = machine(&mut room);
+        room.studio.drive_machine(true);
+        sent(&board);
+        room.studio.action(Action::Record);
+        assert_eq!(sent(&board), [Machine::Record], "{name}");
+        leave(&mut room);
+        assert_eq!(sent(&board), [Machine::RecordEnd, Machine::Stop], "{name}");
+        assert_eq!(room.studio.sync.deck.state, State::Rests, "{name}");
+    }
+    // One that follows a failure nobody has heard of is ended as well.
+    let board = machine(&mut room);
+    room.studio.drive_machine(true);
+    room.studio.action(Action::Record);
+    sent(&board);
+    open(&board).mail.absent();
+    open(&board).mail.open = true;
+    room.studio.sync.with_deck(Deck::record);
+    room.studio.poll_sync(&ctx, true);
+    let ends = [Machine::RecordEnd, Machine::Stop];
+    assert_eq!(sent(&board), [&ends[..], &[Machine::Record]].concat());
+    room.studio.action(Action::Cancel);
+    assert_eq!(sent(&board), ends);
+    // A Record that comes too late does not go out.
+    let board = machine(&mut room);
+    room.studio.drive_machine(true);
+    room.studio.action(Action::Record);
+    let late = Instant::now() + Duration::from_secs(1);
+    assert!(open(&board).mail.next(late).is_none());
+    Ok(())
+}

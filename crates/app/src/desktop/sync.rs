@@ -4,16 +4,17 @@
 //! What arrives waits in a queue that has an end, and is looked at once in a frame of the
 //! window. What is sent goes out on a thread of its own. Playback keeps the clock of the
 //! audio device, so a code that runs at another speed drifts, which the window tells.
+use super::machine::{Deck, Mail, State};
 use super::*;
 use crate::ltc::{kind, labelled};
 use brotools_engine::timecode::{Rate, Timecode};
 use brotools_surface::{
     Names,
-    timecode::{Code, Heard, Input, Machine, Output, Reader, command, full, quarter},
+    timecode::{Code, Heard, Input, Machine, Output, Reader, full, quarter},
 };
 use serde_json::{Value, json};
 use std::sync::{
-    Mutex, PoisonError,
+    Mutex, PoisonError, Weak,
     atomic::AtomicBool,
     mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
 };
@@ -29,6 +30,8 @@ const LEAST: Duration = Duration::from_millis(150);
 const AGAIN: Duration = Duration::from_secs(6);
 /// All machines.
 const ALL: u8 = 127;
+/// The longest pre-roll for one.
+const MOST: u32 = 900;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Freewheel {
@@ -56,6 +59,8 @@ pub(super) struct Setup {
     master: bool,
     master_port: String,
     master_id: u8,
+    /// Frames that a machine needs until it runs along.
+    preroll: u32,
     remote: bool,
     remote_id: u8,
 }
@@ -74,6 +79,7 @@ impl Default for Setup {
             master: false,
             master_port: String::new(),
             master_id: ALL,
+            preroll: 0,
             remote: false,
             remote_id: ALL,
         }
@@ -101,6 +107,7 @@ impl Setup {
             "mmc_master": self.master,
             "mmc_out": self.master_port,
             "mmc_master_id": self.master_id,
+            "mmc_preroll": self.preroll,
             "mmc_remote": self.remote,
             "mmc_remote_id": self.remote_id,
         })
@@ -138,6 +145,9 @@ impl Setup {
             master: on("mmc_master"),
             master_port: text("mmc_out"),
             master_id: id("mmc_master_id"),
+            preroll: file["mmc_preroll"]
+                .as_u64()
+                .map_or(0, |n| n.min(MOST.into()) as u32),
             remote: on("mmc_remote"),
             remote_id: id("mmc_remote_id"),
         }
@@ -238,46 +248,71 @@ struct Source {
 struct Board {
     source: Option<Source>,
     errors: Vec<String>,
+    /// Why nothing reaches the machines.
+    machine: Option<String>,
     /// A port is there again after something was lost, so all has to be told anew.
     anew: bool,
-}
-enum Say {
-    /// To those that hear the code.
-    Code(Vec<u8>),
-    /// To the machines.
-    Machine(Vec<u8>),
+    /// What goes to the machine.
+    mail: Mail,
 }
 type Message = (Instant, Vec<u8>);
 struct Worker {
     heard: Receiver<Message>,
-    say: SyncSender<Say>,
+    say: SyncSender<Vec<u8>>,
     board: Arc<Mutex<Board>>,
     stop: Arc<AtomicBool>,
+    /// The port of its machine.
+    to: String,
 }
 impl Worker {
-    fn start(setup: Setup, ctx: egui::Context) -> Result<Self> {
+    fn start(setup: Setup, others: Vec<Weak<AtomicBool>>, ctx: egui::Context) -> Result<Self> {
         let (tell, heard) = sync_channel(1024);
         let (say, said) = sync_channel(64);
-        let board = Arc::new(Mutex::new(Board::default()));
+        let board = Arc::new(Mutex::new(Board {
+            mail: Mail::new(setup.master_id),
+            ..Default::default()
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let (theirs, ended) = (board.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("timecode".into());
-        thread.spawn(move || run(&setup, &tell, &said, &theirs, &ended, &ctx))?;
+        let to = setup.master_port.clone();
+        thread.spawn(move || {
+            let mut machines = Machines {
+                port: Port::new(),
+                others,
+            };
+            run(&setup, &tell, &said, &theirs, &ended, &ctx, &mut machines);
+            // Nobody lets go of a machine that may still record.
+            while open(&theirs).mail.owes() {
+                deliver(&setup, &mut machines, &theirs);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })?;
         Ok(Self {
             heard,
             say,
             board,
             stop,
+            to,
         })
     }
     fn board(&self) -> std::sync::MutexGuard<'_, Board> {
-        self.board.lock().unwrap_or_else(PoisonError::into_inner)
+        open(&self.board)
     }
+}
+fn open(board: &Mutex<Board>) -> std::sync::MutexGuard<'_, Board> {
+    board.lock().unwrap_or_else(PoisonError::into_inner)
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
     }
+}
+/// An older thread, which ends once it owes its machine nothing.
+struct Leaving {
+    board: Arc<Mutex<Board>>,
+    thread: Weak<AtomicBool>,
+    to: String,
 }
 /// One port that is opened again and again until it is there.
 struct Port<T> {
@@ -318,17 +353,49 @@ impl Port<Output> {
         self.lost |= self.open.is_none();
     }
 }
+/// The port of a machine, and the older threads that may still have it. Each of those
+/// sends what it owes before it ends, and only then another one takes the port.
+struct Machines {
+    port: Port<Output>,
+    others: Vec<Weak<AtomicBool>>,
+}
+/// Sends the machine all there is for it, one after the other, as an end can come between.
+fn deliver(setup: &Setup, machines: &mut Machines, board: &Mutex<Board>) {
+    let free = machines.others.iter().all(|o| o.strong_count() == 0);
+    let machines = &mut machines.port;
+    machines.look(
+        free && setup.master && !setup.master_port.is_empty(),
+        || Output::open(&setup.master_port),
+    );
+    loop {
+        if machines.open.is_none() {
+            return open(board).mail.absent();
+        }
+        let next = {
+            let mail = &mut open(board).mail;
+            mail.open = true;
+            mail.next(Instant::now())
+        };
+        let Some((run, what, message)) = next else {
+            return;
+        };
+        machines.send(&message);
+        if machines.open.is_some() {
+            open(board).mail.done(run, what);
+        }
+    }
+}
 fn run(
     setup: &Setup,
     tell: &SyncSender<Message>,
-    said: &Receiver<Say>,
+    said: &Receiver<Vec<u8>>,
     board: &Mutex<Board>,
     stop: &AtomicBool,
     ctx: &egui::Context,
+    machines: &mut Machines,
 ) {
     let mut input = Port::<Input>::new();
     let mut code = Port::<Output>::new();
-    let mut machines = Port::<Output>::new();
     let mut clock = Generator::default();
     let spoken = Arc::new(AtomicBool::new(false));
     while !stop.load(Relaxed) {
@@ -349,14 +416,13 @@ fn run(
         code.look(setup.generates && !setup.generator.is_empty(), || {
             Output::open(&setup.generator)
         });
-        machines.look(setup.master && !setup.master_port.is_empty(), || {
-            Output::open(&setup.master_port)
-        });
+        deliver(setup, machines, board);
         let (source, anew) = {
-            let mut board = board.lock().unwrap_or_else(PoisonError::into_inner);
-            let errors = [&input.error, &code.error, &machines.error];
+            let mut board = open(board);
+            let errors = [&input.error, &code.error, &machines.port.error];
             board.errors = errors.into_iter().flatten().cloned().collect();
-            for port in [&mut code, &mut machines] {
+            board.machine = machines.port.error.clone();
+            for port in [&mut code, &mut machines.port] {
                 board.anew |= port.open.is_some() && std::mem::take(&mut port.lost);
             }
             (board.source.clone(), board.anew)
@@ -376,8 +442,7 @@ fn run(
             }
         }
         match said.recv_timeout(rest) {
-            Ok(Say::Code(message)) => code.send(&message),
-            Ok(Say::Machine(message)) => machines.send(&message),
+            Ok(message) => code.send(&message),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -488,9 +553,11 @@ pub(super) struct Sync {
     drift: f64,
     trouble: String,
     told: Told,
-    /// The ends of a recording and of playback that others have yet to hear, whatever has
-    /// begun since.
-    owed: [bool; 2],
+    pub deck: Deck,
+    /// Older threads, which still owe a machine its end.
+    leaving: Vec<Leaving>,
+    /// Where the player of what begins now starts, and how much passes before that.
+    start: Option<(u64, u64)>,
     #[cfg(test)]
     pub fake: Vec<Message>,
 }
@@ -504,9 +571,22 @@ impl Sync {
     }
     /// Uses the ports that are set up now.
     fn connect(&mut self, ctx: &egui::Context) {
-        self.worker = None;
+        self.leave_machine();
+        self.deck.on &= self.setup.master;
+        if let Some(old) = self.worker.take() {
+            self.leaving.push(Leaving {
+                board: old.board.clone(),
+                thread: Arc::downgrade(&old.stop),
+                to: old.to.clone(),
+            });
+        }
+        let same = self
+            .leaving
+            .iter()
+            .filter(|l| l.to == self.setup.master_port);
+        let others = same.map(|l| l.thread.clone()).collect();
         if !self.setup.is_idle() {
-            match Worker::start(self.setup.clone(), ctx.clone()) {
+            match Worker::start(self.setup.clone(), others, ctx.clone()) {
                 Ok(worker) => self.worker = Some(worker),
                 Err(e) => self.trouble = e.to_string(),
             }
@@ -568,11 +648,6 @@ impl Sync {
         let new = [std::mem::take(&mut self.fake), new].concat();
         new
     }
-    /// Returns whether it is on its way.
-    fn say(&self, what: Say) -> bool {
-        let worker = self.worker.as_ref();
-        worker.is_none_or(|w| w.say.try_send(what).is_ok())
-    }
     /// Any hand on the transport takes it offline, also while it waits for the code. What
     /// plays goes on.
     pub fn hand(&mut self) {
@@ -580,6 +655,34 @@ impl Sync {
             self.online = false;
             self.forget();
         }
+    }
+    /// The machine, if the transport drives it.
+    pub fn machine(&self) -> Option<&Deck> {
+        Some(&self.deck).filter(|d| d.on)
+    }
+    /// Does this with the machine, if there is one.
+    fn with_deck(&mut self, act: impl FnOnce(&mut Deck, &mut Mail)) {
+        if let Some(worker) = &self.worker {
+            act(&mut self.deck, &mut worker.board().mail);
+        }
+    }
+    /// Every way out of what the machine does now: another session, another port, an error
+    /// or the end.
+    pub fn leave_machine(&mut self) {
+        self.with_deck(Deck::leave);
+    }
+    /// How many samples a machine needs to get along with what begins at `at`.
+    pub fn machine_lead(&self, code: Timecode, at: u64, hz: u32) -> u64 {
+        if !self.setup.master || self.deck.on {
+            return 0;
+        }
+        let lead = code.rate.sample_of(self.setup.preroll.into(), hz);
+        // No code comes before midnight.
+        lead.min(code.origin(hz).saturating_add(at))
+    }
+    /// Where the player starts, and how much really passes before it.
+    pub fn starts(&mut self, at: u64, passes: u64) {
+        self.start = Some((at, passes));
     }
     /// Nothing that was heard counts any more.
     fn forget(&mut self) {
@@ -603,12 +706,14 @@ impl Sync {
     /// The code has been gone for longer than playback goes on without it.
     fn silent(&self, now: Instant, rate: Rate) -> bool {
         let runs = self.follow == Follow::Runs;
+        // Without end, but not for a machine that was told to stop.
+        let jams = runs && !self.deck.halts && self.setup.freewheel == Freewheel::Jam;
         let Some(chase) = &self.chase else {
-            return !(runs && self.setup.freewheel == Freewheel::Jam);
+            return !jams;
         };
         // A place takes two frames to be told, and one may be missed.
         let frames = match self.setup.freewheel {
-            Freewheel::Jam if runs => return false,
+            Freewheel::Jam if jams => return false,
             Freewheel::Frames(n) if runs => 2. + f64::from(n.max(4)),
             _ => 4.,
         };
@@ -617,7 +722,186 @@ impl Sync {
     }
 }
 
+/// The label of a place of the session, or of one so many samples ahead of it.
+fn label_at(code: Timecode, at: u64, lead: u64, hz: u32) -> [u32; 4] {
+    let place = code.origin(hz).saturating_add(at).saturating_sub(lead);
+    labelled(code.rate, code.rate.frame_at(place, hz))
+}
+impl Drop for Sync {
+    /// The end of all. A machine that is there is told first.
+    fn drop(&mut self) {
+        self.leave_machine();
+        let all = self.worker.iter().map(|w| &w.board);
+        let all = all.chain(self.leaving.iter().map(|l| &l.board));
+        let all = all.cloned().collect::<Vec<_>>();
+        self.worker = None;
+        let until = Instant::now() + Duration::from_millis(500);
+        let owes = |board: &Arc<Mutex<Board>>| {
+            let mail = &open(board).mail;
+            mail.open && mail.owes()
+        };
+        while all.iter().any(owes) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
 impl Studio {
+    /// Whether the transport drives a machine or the session. What either does now ends.
+    fn drive_machine(&mut self, on: bool) {
+        if (self.playback.is_some() || self.aside) && !self.follows_code() {
+            self.action(Action::Stop);
+        }
+        self.sync.leave_machine();
+        (self.sync.deck.on, self.sync.deck.halts) = (on && self.sync.setup.master, false);
+    }
+    /// The choice at the Online button.
+    pub(super) fn transport_choice(&mut self, ui: &mut egui::Ui) {
+        ui.label("Transport");
+        let busy = self.tape.live.is_some() || self.recording.is_some();
+        let (on, can) = (self.sync.deck.on, self.sync.setup.master && !busy);
+        if skin::radio(ui, !on, "Bro Tools").clicked() && on && !busy {
+            self.drive_machine(false);
+            ui.close();
+        }
+        let press = ui.add_enabled(can, skin::Radio::new(on, "MMC"));
+        if press.clicked() && !on {
+            self.drive_machine(true);
+            ui.close();
+        }
+        press.on_disabled_hover_text(
+            "Turn on MIDI Machine Control Master in Setup > Peripherals > Machine Control first",
+        );
+    }
+    /// Why the machine cannot be asked for anything.
+    fn no_machine(&self) -> Option<String> {
+        if self.sync.setup.master_port.is_empty() {
+            let why = "choose a MIDI Out Port in Setup > Peripherals > Machine Control";
+            return Some(why.into());
+        }
+        self.sync.worker.as_ref()?.board().machine.clone()
+    }
+    /// Sends this to the machine if the transport drives that. What the session plays by
+    /// itself still hears it instead. Returns whether it is done.
+    pub(super) fn drives_machine(&mut self, a: &Action) -> bool {
+        let follows = self.follows_code();
+        let session = self.playback.is_some() || self.tape.live.is_some();
+        let free = follows || !session && self.recording.is_none();
+        let deck = &self.sync.deck;
+        let Some(doc) = self
+            .doc
+            .as_ref()
+            .filter(|_| deck.on && free && !self.sync.own)
+        else {
+            return false;
+        };
+        let (code, hz) = (doc.timecode, doc.sample_rate);
+        let runs = deck.state != State::Rests || follows && !deck.halts;
+        let ends = match a {
+            Action::Stop | Action::Home => true,
+            Action::Play | Action::Pause => runs,
+            Action::Cancel => {
+                self.sync.leave_machine();
+                // What the session does goes on to its own end.
+                return false;
+            }
+            Action::Seek(_) | Action::Record => false,
+            _ => return false,
+        };
+        if ends {
+            // Nor does a take of the session begin later.
+            self.tape.ready = false;
+            self.drop_wait();
+            (self.sync.once, self.sync.waits, self.sync.again) = (false, None, false);
+        }
+        if matches!(a, Action::Stop | Action::Home) && follows && self.sync.deck.halts {
+            // It did not do as it was told, so the session ends by itself.
+            return false;
+        }
+        if let Some(e) = self.no_machine().filter(|_| !ends) {
+            self.status = format!("Error · {e}");
+            return true;
+        }
+        let mut to = None;
+        match a {
+            Action::Play | Action::Stop | Action::Home | Action::Pause if ends => {
+                let how = match a {
+                    Action::Pause => Machine::Pause,
+                    _ => Machine::Stop,
+                };
+                self.sync.with_deck(|deck, mail| deck.stop(mail, how));
+                self.sync.deck.halts = follows;
+                to = matches!(a, Action::Home).then_some(0);
+            }
+            Action::Record => self.record_on_machine(),
+            Action::Play if self.sync.deck.ready => self.record_on_machine(),
+            Action::Play => self.sync.with_deck(Deck::play),
+            Action::Seek(at) => to = Some(*at),
+            _ => {}
+        }
+        if let Some(at) = to {
+            let frame = code.rate.sample_of(1_000, hz) as f64 / 1_000.;
+            // The session is later than the code by this.
+            let late = (f64::from(self.sync.setup.offset) * frame) as i64;
+            let place = (code.origin(hz) + at).saturating_add_signed(-late);
+            let label = labelled(code.rate, code.rate.frame_at(place, hz));
+            let goes_on = runs && !ends;
+            self.sync.with_deck(|deck, mail| {
+                deck.locate(mail, label, kind(code.rate).0);
+                if goes_on {
+                    deck.play(mail);
+                }
+            });
+            if !session {
+                self.by_code(|s| s.action(Action::Seek(at)));
+            }
+        }
+        true
+    }
+    /// The only way to a recording on the machine that the transport drives: a hand that
+    /// wants it now, where the machine is. Online the session would follow it, and nobody
+    /// could tell where it is before its code comes.
+    fn record_on_machine(&mut self) {
+        if self.sync.deck.records() {
+            self.sync.with_deck(Deck::end_record);
+        } else if self.sync.online {
+            self.sync.deck.ready = false;
+            self.status = "Error · go offline to record on the machine".into();
+        } else {
+            self.sync.with_deck(Deck::record);
+        }
+    }
+    /// The Record button while the transport drives a machine.
+    pub(super) fn machine_record(&mut self) -> bool {
+        let deck = &mut self.sync.deck;
+        if !deck.on {
+            return false;
+        }
+        if deck.state != State::Rests || self.sync.online {
+            return self.drives_machine(&Action::Record);
+        }
+        deck.ready ^= true;
+        true
+    }
+    /// Tells what did not get through to a machine.
+    fn hear_of_machines(&mut self) {
+        let sync = &mut self.sync;
+        sync.with_deck(Deck::hear);
+        let own = sync.worker.as_ref().and_then(|w| w.board().mail.told());
+        // Their threads let go of them at the end.
+        sync.leaving.retain(|l| l.thread.strong_count() > 0);
+        let old = sync
+            .leaving
+            .iter()
+            .filter_map(|l| open(&l.board).mail.told());
+        let all = old.chain(own).collect::<Vec<_>>();
+        if all.contains(&true) {
+            self.status = "Error · the machine could not be told to stop, and may still record. \
+                 Stop it by hand"
+                .into();
+        } else if !all.is_empty() && sync.deck.on {
+            self.status = "Error · the machine was not reached".into();
+        }
+    }
     /// Online or not. Going offline ends what the code has started.
     pub(super) fn turn_online(&mut self) {
         let was = self.sync.online;
@@ -629,9 +913,10 @@ impl Studio {
         if was && self.sync.follow == Follow::Runs
             || !was && self.tape.live.is_none() && self.playback.is_some()
         {
-            self.action(Action::Stop);
+            self.by_code(|s| s.action(Action::Stop));
         }
         self.sync.forget();
+        self.sync.deck.ready = false;
         self.sync.online = !was;
         self.sync.trouble.clear();
     }
@@ -651,22 +936,21 @@ impl Studio {
         }
     }
     pub(super) fn sync_keys(&mut self, ctx: &egui::Context) -> bool {
-        use egui::{Key, KeyboardShortcut, Modifiers};
-        let pressed =
-            |held, key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(held, key)));
-        if pressed(Modifiers::COMMAND | Modifiers::ALT, Key::Space) {
-            // Online recording: the take begins once the code is there.
-            if !self.sync.online {
-                self.turn_online();
-            }
-            self.tape.ready = self.sync.online;
-            return true;
+        let key = ctx.input_mut(live::online_key);
+        if let Some(records) = key {
+            self.go_online(records);
         }
-        let turns = pressed(Modifiers::COMMAND, Key::J) || pressed(Modifiers::ALT, Key::Space);
-        if turns {
+        key.is_some()
+    }
+    /// The keys for that, in whichever window.
+    pub(super) fn go_online(&mut self, records: bool) {
+        if !records || !self.sync.online {
             self.turn_online();
         }
-        turns
+        if records {
+            // The take begins once the code is there.
+            self.tape.ready = self.sync.online;
+        }
     }
     /// Where a place of the code is on the timeline, which can be ahead of its start.
     fn online_place(&self, place: f64) -> Option<f64> {
@@ -733,10 +1017,12 @@ impl Studio {
                     let ours = id == ALL || [ALL, id].contains(&self.sync.setup.remote_id);
                     // An end always counts, and nothing else while a dialog is open.
                     let ends = matches!(what, Machine::Stop | Machine::RecordEnd);
-                    if self.sync.setup.remote && ours && (free || ends) {
+                    // One that is driven from here has no say.
+                    let remote = self.sync.setup.remote && !self.sync.deck.on;
+                    if remote && ours && (free || ends) {
                         self.do_for_machine(what, code, hz);
                         self.sync.told = self.standing_for_others();
-                        (self.sync.jumped, self.sync.owed) = (false, [false; 2]);
+                        self.sync.jumped = false;
                     }
                 }
             }
@@ -745,9 +1031,16 @@ impl Studio {
             self.chase(now, code.rate, hz, free);
             ctx.request_repaint_after(Duration::from_millis(15));
         }
+        // Once it has stopped, the next one is a new one.
+        self.sync.deck.halts &= self.follows_code();
         self.tell_others(ctx);
+        self.hear_of_machines();
     }
     fn stop_by_code(&mut self) {
+        // The machine stands still, jumps, or its code is gone. No tape goes on with that.
+        if self.sync.machine().is_some_and(Deck::records) {
+            self.sync.leave_machine();
+        }
         self.sync.again = self.sync.waits.is_some();
         self.by_code(|s| s.action(Action::Stop));
         self.sync.follow = Follow::Waits;
@@ -779,11 +1072,20 @@ impl Studio {
             }
         }
         let runs = self.sync.follow == Follow::Runs;
+        // However long the session goes on without code, a tape does not record then.
+        let chase = self.sync.chase.as_ref();
+        let old = chase.is_none_or(|c| now.saturating_duration_since(c.at) > SOON);
+        if runs && old && self.sync.machine().is_some_and(Deck::records) {
+            self.sync.leave_machine();
+        }
         if self.sync.silent(now, rate) {
             // What is left of the old place must not start anything later.
             self.sync.chase = None;
             if runs {
                 self.sync.reader = Reader::default();
+                if self.sync.deck.on {
+                    self.sync.leave_machine();
+                }
                 self.stop_by_code();
             }
         }
@@ -860,6 +1162,7 @@ impl Studio {
         self.quiet_auditions();
         self.set_out_from(at);
         self.settle_point();
+        self.sync.start = None;
         self.sync.follow = Follow::Runs;
         let done = if self.tape.ready {
             (self.sync.takes, self.sync.due) = (true, due);
@@ -929,6 +1232,7 @@ impl Studio {
         let live = self.tape.live.as_ref().map(live::Live::standing);
         Told {
             plays: plays && live.is_none_or(|l| l[1]),
+            // What is counted or waited for ahead of it is no part of a recording.
             records: live.is_some_and(|l| l[0]),
             cursor: self.cursor,
         }
@@ -938,17 +1242,21 @@ impl Studio {
     fn tell_others(&mut self, ctx: &egui::Context) {
         let now = self.standing_for_others();
         let Some((worker, doc)) = self.sync.worker.as_ref().zip(self.doc.as_ref()) else {
-            (self.sync.told, self.sync.jumped, self.sync.owed) = (now, false, [false; 2]);
+            (self.sync.told, self.sync.jumped) = (now, false);
             return;
         };
         let (code, hz) = (doc.timecode, doc.sample_rate);
         let (kind, _) = kind(code.rate);
-        let label = labelled(code.rate, code.at(now.cursor, hz));
+        let lead = self.sync.machine_lead(code, now.cursor, hz);
+        let [label, ahead] = [0, lead].map(|lead| label_at(code, now.cursor, lead, hz));
+        // No code comes before midnight, so the machine waits there for the rest of it.
+        let start = self.sync.start.filter(|_| now.plays);
+        let most = start.map_or(0, |(at, passes)| passes.min(code.origin(hz) + at));
+        let starts = start.map_or(label, |(at, _)| label_at(code, at, most, hz));
+        let left = self.playback.as_ref().filter(|_| start.is_some());
+        let early = left.is_some_and(|p| p.ctrl.waits.load(Relaxed) > most);
         let Setup {
-            generates,
-            master,
-            master_id: id,
-            ..
+            generates, master, ..
         } = self.sync.setup;
         let anew = {
             let mut board = worker.board();
@@ -963,53 +1271,69 @@ impl Studio {
         if anew {
             self.sync.told = Told {
                 plays: !now.plays,
-                records: !now.records,
+                // Nothing records in the middle of a take, from who knows where.
+                records: now.records,
                 cursor: self.sync.told.cursor,
             };
             self.sync.jumped = true;
         }
-        let machine = |what| !master || self.sync.say(Say::Machine(command(id, what, kind)));
+        let leads = master && !self.sync.deck.on;
+        let mail = &mut worker.board.clone();
+        let deck = &mut self.sync.deck;
+        let mut machine = |act: &dyn Fn(&mut Deck, &mut Mail)| {
+            if leads {
+                act(deck, &mut open(mail).mail);
+            }
+        };
         let mut told = self.sync.told;
         let mut jumped = self.sync.jumped;
-        let mut owed = self.sync.owed;
-        owed[0] |= told.records && !now.records;
-        owed[1] |= told.plays && !now.plays;
-        let mut tell = || {
-            if owed[0] {
-                machine(Machine::RecordEnd).then_some(())?;
-                (told.records, owed[0]) = (false, false);
-            }
-            if owed[1] {
-                machine(Machine::Stop).then_some(())?;
-                // The place where it rests is told in any case.
-                (told.plays, owed[1], jumped) = (false, false, true);
-            }
-            if jumped || !told.plays && (now.plays || now.cursor != told.cursor) {
-                // Running code goes there by itself.
-                let still = generates && !now.plays;
-                (!still || self.sync.say(Say::Code(full(label, kind)))).then_some(())?;
-                machine(Machine::Locate(label)).then_some(())?;
-                (told.cursor, jumped) = (now.cursor, false);
-            }
-            if now.plays && !told.plays {
-                machine(Machine::Deferred).then_some(())?;
-                told.plays = true;
-            }
-            if now.records && !told.records {
-                machine(Machine::Record).then_some(())?;
-                told.records = true;
-            }
-            Some(())
-        };
-        if tell().is_none() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        if told.records && !now.records {
+            machine(&Deck::end_record);
+            told.records = false;
         }
-        (self.sync.told, self.sync.jumped, self.sync.owed) = (told, jumped, owed);
+        if told.plays && !now.plays {
+            machine(&|deck, mail| deck.stop(mail, Machine::Stop));
+            // The place where it rests is told in any case.
+            (told.plays, jumped) = (false, true);
+        }
+        // Running code goes there by itself.
+        let goes = jumped || !told.plays && (now.plays || now.cursor != told.cursor);
+        let still = goes && generates && !now.plays;
+        if still && worker.say.try_send(full(label, kind)).is_err() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if goes {
+            let place = match (now.plays, told.plays) {
+                (false, _) => ahead,
+                (_, false) => starts,
+                _ => label,
+            };
+            if !told.plays || jumped {
+                machine(&|deck, mail| deck.locate(mail, place, kind));
+            }
+            (told.cursor, jumped) = (now.cursor, false);
+            // There it stops, whatever it did before.
+            told.plays = false;
+        }
+        if now.plays && !told.plays && !early {
+            machine(&Deck::play);
+            told.plays = true;
+        }
+        if now.records && !told.records {
+            machine(&Deck::record);
+            told.records = true;
+        }
+        if !now.plays || told.plays {
+            self.sync.start = None;
+        }
+        (self.sync.told, self.sync.jumped) = (told, jumped);
     }
     /// What the Online button says.
     pub(super) fn online_words(&self) -> String {
         match (&self.sync.trouble, self.sync.online, self.follows_code()) {
-            (_, false, _) => "Online · follow external timecode · Ctrl+J".into(),
+            (_, false, _) => {
+                "Online · follow external timecode · Ctrl+J · right-click for the Transport Master"
+                    .into()
+            }
             (e, ..) if !e.is_empty() => format!("Online · {e}"),
             (_, _, false) => {
                 let worker = self.sync.worker.as_ref();
@@ -1085,6 +1409,11 @@ impl Studio {
             ui.end_row();
             ui.label("ID");
             ui.add(egui::DragValue::new(&mut own.master_id).range(0..=ALL));
+            ui.end_row();
+            ui.label("Preroll");
+            let value = egui::DragValue::new(&mut own.preroll).range(0..=MOST);
+            ui.add(value.suffix(" frames"))
+                .on_hover_text("The time that the machine needs until it runs along");
         });
         ui.add_space(8.);
         ui.strong("MIDI Machine Control Remote");
