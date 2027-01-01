@@ -725,6 +725,18 @@ pub(super) fn record_key(i: &mut egui::InputState) -> bool {
 pub(super) fn play_key(i: &mut egui::InputState) -> bool {
     went_down(i, egui::Modifiers::NONE, egui::Key::Space)
 }
+/// The keys that go online. True if it also records there. They come ahead of those that
+/// play and record, which would take them.
+pub(super) fn online_key(i: &mut egui::InputState) -> Option<bool> {
+    use egui::{Key, Modifiers};
+    let own = [
+        (Modifiers::COMMAND | Modifiers::ALT, Key::Space, true),
+        (Modifiers::COMMAND, Key::J, false),
+        (Modifiers::ALT, Key::Space, false),
+    ];
+    let mut own = own.into_iter();
+    own.find_map(|(held, key, records)| went_down(i, held, key).then_some(records))
+}
 /// Control and Space, which pauses on a Mac.
 pub(super) fn pause_key(i: &mut egui::InputState) -> bool {
     went_down(i, egui::Modifiers::CTRL, egui::Key::Space)
@@ -751,6 +763,9 @@ fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) ->
 impl Studio {
     /// The Record button of the transport.
     pub(super) fn press_record(&mut self) -> Result<()> {
+        if self.tape.live.is_none() && self.machine_record() {
+            return Ok(());
+        }
         self.sync.hand();
         if self.tape.live.is_some() {
             return self.press_live();
@@ -1203,11 +1218,20 @@ impl Studio {
                 self.status = format!("Error · {e}");
             }
         } else if !typing && ctx.input_mut(play_key) {
-            sync.hand();
-            live.stop();
+            self.stop_take();
         }
         if self.asked() {
             keypad::claim_beside_dialog(ctx);
+        }
+    }
+    /// Ends the running take, by way of the machine if the transport drives that.
+    pub(super) fn stop_take(&mut self) {
+        if self.drives_machine(&Action::Stop) {
+            return;
+        }
+        self.sync.hand();
+        if let Some(live) = &mut self.tape.live {
+            live.stop();
         }
     }
     /// Follows the running take and places it once its files are written.
