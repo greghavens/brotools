@@ -2,9 +2,9 @@
 //! MP3: what Import Audio offers for them, and the work of converting, which the window only watches. The files themselves stay as
 //! they are. What the session gets is a copy in its Audio Files folder.
 use super::*;
-use brotools_engine::{Converted, Packing, Quality, Watch, convert_file, discard, glance, told};
+use brotools_engine::{Converted, Packing, Quality, Watch, convert_tracks, discard, glance, told};
 
-type Made = std::result::Result<Vec<Option<Converted>>, String>;
+type Made = std::result::Result<(Vec<PathBuf>, Vec<Option<Converted>>), String>;
 /// Files that were chosen with Import Audio, some of them at another rate.
 struct Offer {
     /// With the rate of each, and whether it is converted. One that is at another rate and
@@ -85,15 +85,27 @@ impl Studio {
         let (seen, all) = (watch.clone(), files.clone());
         let job = move || -> Made {
             let mut out = vec![];
+            let mut names = vec![];
             for (n, file) in all.iter().enumerate() {
                 if rate_of(file).is_none_or(|hz| hz == rate && !is_packed(file)) {
+                    names.push(file.clone());
                     out.push(None);
                     continue;
                 }
                 let part = |n: usize| n as f32 / all.len() as f32;
                 let span = (&*seen, [part(n), part(n + 1)]);
-                match convert_file(file, (rate, how), &folder, &reserved, span) {
-                    Ok(made) => out.push(Some(made)),
+                match convert_tracks(file, (rate, how), &folder, &reserved, span) {
+                    Ok(made) => {
+                        let split = made.len() > 1;
+                        for part in made {
+                            names.push(if split {
+                                part.file.to_path_buf()
+                            } else {
+                                file.clone()
+                            });
+                            out.push(Some(part));
+                        }
+                    }
                     Err(e) => {
                         let name = file.file_name().unwrap_or_default().to_string_lossy();
                         let e = format!("{name}: {e}").into();
@@ -101,7 +113,7 @@ impl Studio {
                     }
                 }
             }
-            Ok(out)
+            Ok((names, out))
         };
         let worker = thread::Builder::new().name("sample-rate".into());
         self.rates.work = Some(Work {
@@ -121,12 +133,12 @@ impl Studio {
             .job
             .join()
             .unwrap_or(Err("the conversion failed".into()));
-        let done = made.map_err(Into::into).and_then(|made| {
+        let done = made.map_err(Into::into).and_then(|(names, made)| {
             let done = own.watch.go_on().and_then(|()| {
                 if self.revision() != own.from {
                     return Err("the session has changed meanwhile. Import the files again".into());
                 }
-                self.import_files(&own.files, own.spot, &made)
+                self.import_files(&names, own.spot, &made)
             });
             done.map_err(|e| drop_made(&made, e))
         });
