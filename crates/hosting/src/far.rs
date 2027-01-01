@@ -132,7 +132,7 @@ impl Far {
         // Whatever was on its way may be lost.
         self.drive.end(&mut self.fill.rides, false);
         self.drive.forget();
-        self.notes.reset(&mut self.fill.notes);
+        self.notes.reset(&mut self.fill.notes, self.first);
         (self.at, self.heard) = (0, None);
         (self.apart, self.fade) = ([0.; 2], 0.);
     }
@@ -146,6 +146,9 @@ impl Far {
         }
         for _ in 0..ROOM {
             let Ok(back) = self.from.pop() else { break };
+            if back.block.turn == self.fill.turn {
+                self.notes.heard(back.from);
+            }
             self.back[(back.block.number % ROOM as u64) as usize] = back;
         }
         let was = self.heard.is_some();
@@ -161,7 +164,6 @@ impl Far {
         if due.is_some() && self.heard.is_none() {
             self.status.miss();
             self.drive.forget();
-            self.notes.again();
         }
         // The very first follows silence, which it does not have to come out of.
         let follows = due.is_some_and(|n| n > self.first);
@@ -190,7 +192,7 @@ impl Outside for Far {
                 self.fill.key = self.keyed.then_some([[0.; 2]; BLOCK]);
                 self.turn_over();
                 self.drive.begin(&mut self.fill.rides);
-                self.notes.begin(&mut self.fill.notes);
+                self.notes.begin(&mut self.fill.notes, self.fill.number);
                 let through = self.drive.is_through() && self.notes.is_through();
                 self.fill.told = if through { self.helper } else { 0 };
             }

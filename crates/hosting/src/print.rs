@@ -271,7 +271,7 @@ impl Outside for Near {
             if self.at == 0 {
                 self.fill.key = self.keyed.then_some([[0.; 2]; BLOCK]);
                 self.drive.begin(&mut self.fill.rides);
-                self.notes.begin(&mut self.fill.notes);
+                self.notes.begin(&mut self.fill.notes, self.fill.number);
             }
             self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;
@@ -314,7 +314,7 @@ impl Outside for Near {
         self.fill.number += 1;
         self.drive.end(&mut self.fill.rides, false);
         self.drive.forget();
-        self.notes.reset(&mut self.fill.notes);
+        self.notes.reset(&mut self.fill.notes, self.fill.number);
         (self.at, self.made) = (0, [[0.; 2]; BLOCK]);
     }
     fn failed(&self) -> Option<String> {
