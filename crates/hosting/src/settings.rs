@@ -528,6 +528,11 @@ impl Ledger {
         }
         Heard::Owner
     }
+    /// It has played beside the owner, with settings that have just been laid, and owns them.
+    pub fn takes(&mut self, own: u64) {
+        self.plays.insert(own);
+        (self.owner, self.sent) = (Some(own), 0);
+    }
     /// It was reserved, and never plays.
     pub fn abandon(&mut self, own: u64) {
         self.coming.take_if(|c| *c == own);
