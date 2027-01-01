@@ -1,10 +1,11 @@
 //! The Tab key: from edit to edit, or with Tab to Transients from one sound to
 //! the next. Recordings are searched on a thread of their own, once each.
 use super::*;
-use brotools_engine::{Kind, Recorded, Transient};
+use brotools_engine::{Clips, Kind, Recorded, Transient};
 use egui::{Key, Modifiers};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Range,
     sync::Weak,
     thread,
 };
@@ -33,6 +34,8 @@ enum Press {
     Step(Step),
     /// The keys for the button, unless they were only held on.
     Toggle(bool),
+    /// Select the next clip or the one before.
+    Clip(Step),
 }
 /// A recording by its place in memory, and which side of it.
 type Recording = (usize, Option<usize>);
@@ -103,19 +106,44 @@ impl Studio {
                 return Some(Press::Toggle(!repeat));
             }
             let both = [false, true];
-            let mut all = both
+            let all = both
                 .into_iter()
                 .flat_map(|back| both.map(|extend| Step { back, extend }));
-            let step = all.find(|s| {
+            let all = all.collect::<Vec<_>>();
+            let held = |s: &Step| {
                 let back = if s.back { BACK } else { Modifiers::NONE };
                 let shift = if s.extend {
                     Modifiers::SHIFT
                 } else {
                     Modifiers::NONE
                 };
-                start::exact(*modifiers, back | shift)
-            });
-            step.filter(|_| track && *key == Key::Tab).map(Press::Step)
+                back | shift
+            };
+            let with = |more| {
+                all.iter()
+                    .find(|s| start::exact(*modifiers, held(s) | more))
+            };
+            let step = with(Modifiers::NONE).map(|s| Press::Step(*s));
+            let clip = || with(start::START).map(|s| Press::Clip(*s));
+            if *key == Key::Tab {
+                return step.or_else(clip).filter(|_| track);
+            }
+            // The other keys of the list for the same.
+            let shift = modifiers.shift;
+            let plain = Modifiers {
+                shift: false,
+                ..*modifiers
+            };
+            let back = match key {
+                Key::L => true,
+                Key::Quote => false,
+                _ => return None,
+            };
+            let ours = track && start::exact(plain, Modifiers::COMMAND | start::START);
+            ours.then_some(Press::Clip(Step {
+                back,
+                extend: shift,
+            }))
         };
         let all = ctx.input_mut(|i| {
             let all = i.events.iter().filter_map(press).collect::<Vec<_>>();
@@ -131,6 +159,10 @@ impl Studio {
         for press in all {
             match press {
                 Press::Step(step) => steps.push(step),
+                Press::Clip(step) => {
+                    self.tab(&std::mem::take(&mut steps));
+                    self.tab_to_clip(step);
+                }
                 Press::Toggle(first) => {
                     self.tab(&std::mem::take(&mut steps));
                     if first {
@@ -141,6 +173,67 @@ impl Studio {
         }
         self.tab(&steps);
         true
+    }
+    /// Selects the next clip on the tracks of the cursor, or the one before, or takes it
+    /// into the selection as well.
+    pub(super) fn tab_to_clip(&mut self, step: Step) {
+        if let Err(e) = self.select_beside(step) {
+            self.status = format!("Error · {e}");
+        }
+    }
+    fn select_beside(&mut self, step: Step) -> Result<()> {
+        let span = self.chosen_span()?;
+        let now = span.range();
+        let rows = self.tab_rows()?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let mut found: Option<Range<u64>> = None;
+        for &t in &rows {
+            for c in 0..doc.tracks[t].clips.len() {
+                let clip = &doc.tracks[t].clips[c];
+                // A clip group is one clip.
+                let clip = match clip.props.groups.is_empty() {
+                    true => clip.start..clip.start + clip.frames,
+                    false => doc.clip_range(&doc.whole_clips(&Clips::from([(t, c)]))?)?,
+                };
+                let beside = match (now.is_empty(), step.back) {
+                    (true, false) => clip.start >= now.start,
+                    (true, true) => clip.end <= now.start,
+                    (false, false) => clip.start > now.start && clip.end > now.end,
+                    (false, true) => clip.start < now.start && clip.end < now.end,
+                };
+                let nearer = |old: &Range<u64>| match step.back {
+                    true => (clip.end, clip.start) > (old.end, old.start),
+                    false => (clip.start, clip.end) < (old.start, old.end),
+                };
+                if beside && found.as_ref().is_none_or(nearer) {
+                    found = Some(clip);
+                }
+            }
+        }
+        let mut to = found.ok_or(match step.back {
+            true => "there is no clip before this",
+            false => "there is no clip after this",
+        })?;
+        if step.extend {
+            to = now.start.min(to.start)..now.end.max(to.end);
+        }
+        self.mark(tools::Span::over(span.tracks(), &to))?;
+        self.picked();
+        Ok(())
+    }
+    /// The selection goes on to the song start.
+    pub(super) fn extend_to_song_start(&mut self) {
+        let song = self.doc.as_ref().and_then(|d| d.song.as_ref());
+        let at = song.map_or(0, |s| s.start);
+        let lane = self.chosen_lane().map(|l| l.1);
+        let done = self.chosen_span().and_then(|mut span| {
+            span.extend(span.head().0, at);
+            self.mark(span.in_lane(lane))
+        });
+        match done {
+            Ok(()) => self.picked(),
+            Err(e) => self.status = format!("Error · {e}"),
+        }
     }
     pub(super) fn tab_to_transients(&mut self, on: bool) {
         self.tabbing.on = on;
@@ -350,19 +443,23 @@ impl Studio {
             false => Err(missing),
         }
     }
+    /// What is selected, or the cursor.
+    fn chosen_span(&self) -> Result<tools::Span> {
+        Ok(match (&self.span, self.selection) {
+            (Some(span), _) if !span.range().is_empty() => span.clone(),
+            (None, Some(_)) => self.area()?.span(),
+            // While it plays, the cursor is not the insertion point.
+            (Some(span), _) if !self.stands() => span.clone(),
+            _ => tools::Span::over(self.tab_tracks()?, &(self.cursor..self.cursor)),
+        })
+    }
     /// Goes from mark to mark, and puts the cursor or the selection where that
     /// ends.
     pub(super) fn go_to(&mut self, steps: &[Step], mut marks: Vec<u64>) -> Result<()> {
         marks.sort_unstable();
         // On the same track it stays in its lane.
         let lane = self.chosen_lane().map(|l| l.1);
-        let mut span = match (&self.span, self.selection) {
-            (Some(span), _) if !span.range().is_empty() => span.clone(),
-            (None, Some(_)) => self.area()?.span(),
-            // While it plays, the cursor is not the insertion point.
-            (Some(span), _) if !self.stands() => span.clone(),
-            _ => tools::Span::over(self.tab_tracks()?, &(self.cursor..self.cursor)),
-        };
+        let mut span = self.chosen_span()?;
         for step in steps {
             let (track, head) = span.head();
             let range = span.range();
