@@ -78,7 +78,7 @@ struct Schedule {
     schedule: unsafe extern "C" fn(This, u32, *const c_void) -> i32,
 }
 #[repr(C)]
-struct Choice {
+pub struct Choice {
     context: i32,
     subject: u32,
     key: u32,
@@ -106,7 +106,7 @@ pub fn number(name: &CStr) -> u32 {
     });
     place.map_or(0, |n| n as u32 + 1)
 }
-fn number_of(name: &str) -> u32 {
+pub fn number_of(name: &str) -> u32 {
     CString::new(name).map_or(0, |n| number(&n))
 }
 fn name(number: u32) -> Option<String> {
@@ -153,35 +153,7 @@ fn given(rate: u32, block: u32) -> &'static [*const Feature] {
             own: null_mut(),
             unmap,
         });
-        let int = number_of("http://lv2plug.in/ns/ext/atom#Int");
-        let float = number_of("http://lv2plug.in/ns/ext/atom#Float");
-        let choice = |key: &str, kind, value: *const c_void| Choice {
-            context: 0,
-            subject: 0,
-            key: number_of(key),
-            size: 4,
-            kind,
-            value,
-        };
-        let long = keep(block as i32).cast::<c_void>();
-        let sizes = ["minBlockLength", "maxBlockLength", "nominalBlockLength"];
-        let sizes = sizes.map(|s| format!("http://lv2plug.in/ns/ext/buf-size#{s}"));
-        let mut choices = sizes
-            .map(|s| choice(&s, int, long))
-            .into_iter()
-            .collect::<Vec<_>>();
-        let key = "http://lv2plug.in/ns/ext/parameters#sampleRate";
-        choices.push(choice(key, float, keep(rate as f32).cast()));
-        // The last one is all zeros.
-        choices.push(Choice {
-            context: 0,
-            subject: 0,
-            key: 0,
-            size: 0,
-            kind: 0,
-            value: null(),
-        });
-        let choices = keep(choices);
+        let choices = keep(options_of(block, keep(rate as f32)));
         let one = |uri: &str, data: *const c_void| {
             let uri = CString::new(uri).unwrap_or_default();
             let uri = uri.into_raw().cast_const();
@@ -198,10 +170,62 @@ fn given(rate: u32, block: u32) -> &'static [*const Feature] {
     });
     &all.0
 }
-// SAFETY: it was leaked a moment ago, so it is there for good.
+// SAFETY: it was leaked a moment ago, or stays for as long as whoever is given this.
 #[allow(unsafe_code)]
-fn leaked(all: *const Vec<Choice>) -> *const c_void {
+pub fn leaked(all: *const Vec<Choice>) -> *const c_void {
     unsafe { (*all).as_ptr().cast() }
+}
+
+/// What holds for a plug-in and for its window.
+fn options_of(block: u32, rate: *const f32) -> Vec<Choice> {
+    let long = Box::leak(Box::new(block as i32));
+    let long = (&raw const *long).cast::<c_void>();
+    let int = number_of("http://lv2plug.in/ns/ext/atom#Int");
+    let sizes = ["minBlockLength", "maxBlockLength", "nominalBlockLength"];
+    let sizes = sizes.map(|s| number_of(&format!("http://lv2plug.in/ns/ext/buf-size#{s}")));
+    let float = number_of("http://lv2plug.in/ns/ext/atom#Float");
+    let speed = number_of("http://lv2plug.in/ns/ext/parameters#sampleRate");
+    let mut choices = sizes.map(|s| choice(s, int, long)).into_iter().collect();
+    Vec::extend(&mut choices, [choice(speed, float, rate.cast())]);
+    choices.push(END);
+    choices
+}
+const fn choice(key: u32, kind: u32, value: *const c_void) -> Choice {
+    Choice {
+        context: 0,
+        subject: 0,
+        key,
+        size: 4,
+        kind,
+        value,
+    }
+}
+/// The last one is all zeros.
+const END: Choice = Choice {
+    context: 0,
+    subject: 0,
+    key: 0,
+    size: 0,
+    kind: 0,
+    value: null(),
+};
+/// The same for a window, and one number more.
+pub fn options(rate: u32, more: Option<(u32, u32, *const c_void)>) -> Vec<Choice> {
+    let rate = Box::leak(Box::new(rate as f32));
+    let mut all = options_of(brotools_hosting::wire::BLOCK as u32, rate);
+    all.pop();
+    all.extend(more.map(|(key, kind, value)| choice(key, kind, value)));
+    all.push(END);
+    all
+}
+/// What gives numbers to names, and names to numbers.
+pub fn names() -> (*const c_void, *const c_void) {
+    let all = given(0, 0);
+    // SAFETY: both are made in `given`, and stay.
+    #[allow(unsafe_code)]
+    unsafe {
+        ((*all[0]).data, (*all[1]).data)
+    }
 }
 
 /// A plug-in that was found in a library, which is never let go of.
