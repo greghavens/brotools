@@ -460,6 +460,8 @@ fn enlist(table: &mut Node, names: &[&str]) -> Option<()> {
                 }
                 place = Some((row + 1, next));
             }
+            // A newly generated export begins with just its Audio Files folder.
+            1 if first && count == 1 && parent == TOP => place = Some((1, next)),
             0 | 1 => parents.push((at + 1, parent)),
             _ => return None,
         }
@@ -545,6 +547,34 @@ fn ordinary(row: &Node) -> bool {
     rest.is_some_and(|r| r.iter().take(9).all(|b| *b == 0))
 }
 
+/// Only fresh exports use these independently generated models. Existing
+/// sessions still require a matching recording from their own document.
+fn export_model(facts: &Facts) -> Option<(usize, &'static Node, &'static Node)> {
+    static MODELS: std::sync::OnceLock<Option<tree::Document>> = std::sync::OnceLock::new();
+    let models = MODELS
+        .get_or_init(|| tree::Document::read(super::export::SKELETONS[6]).ok())
+        .as_ref()?;
+    let list = |kind| models.tables.iter().find(|t| t.kind == kind);
+    let format = match facts.bits {
+        16 | 24 => SampleFormat::Int,
+        32 => SampleFormat::Float,
+        _ => return None,
+    };
+    if facts.format != format {
+        return None;
+    }
+    let (index, record) = list(LIST)?.of(RECORD).enumerate().find(|(_, row)| {
+        let form = row.of(0x1001).next().and_then(|n| n.parts.first());
+        matches!(form, Some(Part::Bytes(bytes)) if bytes.get(4..6) == Some(&[facts.channels, facts.bits]))
+    })?;
+    let number = u32::try_from(index).ok()?;
+    let clip = list(CLIPS)?.of(CLIP).find(|row| {
+        ordinary(row)
+            && matches!(row.parts.get(1), Some(Part::Bytes(bytes)) if word(bytes,0) == Some(number))
+    })?;
+    Some((index, record, clip))
+}
+
 /// Channels, bits, whether they are floats, and a recording of the session.
 type Kind = (u8, u8, bool, usize);
 /// Which recordings were found to be of which kind. Files are opened for that.
@@ -620,6 +650,13 @@ pub(super) fn add(
         };
         let mut why = ALONE;
         let mut made = || {
+            if shelf.limits.ours {
+                let (n, model, clip) = export_model(facts)?;
+                let mut record = facts.record(model, &Layout::of(model, n)?, number)?;
+                let form = record.child(0x1001).ok()?.head(4).ok()?;
+                form[..4].copy_from_slice(&doc.rate.to_le_bytes());
+                return Some((record, facts.clips(clip, number, &used)?));
+            }
             // The last ones are the closest in time.
             let small = |n: &usize| rows[*n].size() <= LARGEST;
             let all = (0..rows.len()).rev().filter(small).filter(alike);
@@ -674,7 +711,11 @@ fn put(
     let mut list = tree.table(LIST).ok()?.clone();
     let mut cut = tree.table(CLIPS).ok()?.clone();
     enlist(list.child(NAMES).ok()?, names)?;
-    let last = list.parts.iter().rposition(|p| p.is(RECORD))?;
+    let last = list
+        .parts
+        .iter()
+        .rposition(|p| p.is(RECORD))
+        .or_else(|| list.parts.iter().position(|p| p.is(NAMES)))?;
     let count = list.head(4).ok()?;
     let total = word(count, 0)?.checked_add(u32::try_from(records.len()).ok()?)?;
     count[..4].copy_from_slice(&total.to_le_bytes());
