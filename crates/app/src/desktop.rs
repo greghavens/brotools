@@ -2876,7 +2876,13 @@ impl Studio {
         } else {
             Session::stems(&path, &now)?
         };
-        for (track, file) in incoming.tracks.iter_mut().zip(files) {
+        for (n, (track, file)) in incoming.tracks.iter_mut().zip(files).enumerate() {
+            if let Some(Some(copy)) = made.get(n)
+                && !copy.comments.is_empty()
+                && track.props.comments.is_empty()
+            {
+                track.props.comments.clone_from(&copy.comments);
+            }
             if let Some(name) = file.file_stem().and_then(|n| n.to_str()) {
                 name.clone_into(&mut track.name);
             }
