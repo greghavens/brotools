@@ -1,12 +1,17 @@
 //! Settings of plug-ins of other makers, kept as files like those of our own. Each
 //! holds the state that the plug-in gave, and where its controls stand.
+use super::presets::{ENDING, LARGE, usable};
 use super::*;
 use brotools_engine::plugins::{Foreign, Insert, Settings, State, Values};
-use brotools_hosting::wire::{KNOBS, STATE};
+use brotools_hosting::{
+    Plugs,
+    presets::{self, Preset},
+    scan::{List, Placed},
+    wire::{KNOBS, STATE},
+};
 use plugins::{Change, Question, Rack};
-use presets::{ENDING, LARGE, usable};
 use skin::*;
-use std::{fs, io::Read, io::Write as _};
+use std::{fs, io::Read, io::Write as _, sync::OnceLock};
 use window::plate;
 
 const FACTORY: &str = "<factory default>";
@@ -31,6 +36,9 @@ pub(super) struct Hosted {
     /// The file or the default that was taken up last, and what it held.
     name: String,
     path: Option<PathBuf>,
+    /// Or the one of the plug-in's own, by its place among them.
+    own: Option<usize>,
+    locked: bool,
     kept: Option<Sound>,
     /// The edits that Compare has put aside.
     held: Option<Sound>,
@@ -43,11 +51,19 @@ pub(super) enum Ask {
     Copy,
     Paste,
     Import,
+    /// Into this file, or one that is asked for.
+    Export(Option<PathBuf>),
+    /// Has the file refuse to be replaced or deleted, or not any more.
+    Lock(bool),
+    /// The file goes, after a question.
+    Delete,
     SetDefault,
     ClearDefault,
     Compare,
     /// A file, or the settings that the plug-in begins with.
     Take(Option<PathBuf>),
+    /// One that the plug-in brings, and its place among them.
+    Bring(usize, Arc<Told>),
     Step(isize),
     /// Yes to going on with the last known sound.
     GoOn,
@@ -67,12 +83,84 @@ impl Stale {
 }
 /// Asks one plug-in how it sounds now, for what is to be done with that.
 pub(super) struct Wanted {
-    worker: thread::JoinHandle<(Session, bool)>,
+    worker: thread::JoinHandle<(Session, std::result::Result<bool, String>)>,
     /// The window, and the plug-in.
     rack: u64,
     of: u64,
     values: Values,
     ask: Ask,
+}
+/// What one brings along, or why nobody knows that.
+pub(super) type Named = std::result::Result<Vec<Preset>, String>;
+/// What one brings along, with the list and the file that it was asked by.
+#[derive(Debug)]
+pub(super) struct Told {
+    key: String,
+    list: Arc<List>,
+    place: Option<Placed>,
+    named: OnceLock<Named>,
+}
+impl Told {
+    pub fn named(&self) -> Option<&Named> {
+        self.named.get()
+    }
+    /// Whether this plug-in is still found in the same way.
+    fn is_of(&self, list: &Arc<List>, own: &Foreign) -> bool {
+        Arc::ptr_eq(&self.list, list) && self.key == own.key() && self.place == list.place(own)
+    }
+}
+/// What the plug-ins bring along. Each is asked once after a scan, beside the window.
+#[derive(Clone, Default)]
+pub(super) struct Brought(Vec<Arc<Told>>);
+impl Brought {
+    /// None while it is asked for that.
+    pub fn of(&mut self, plugs: &Plugs, own: &Foreign) -> Option<Arc<Told>> {
+        let list = plugs.list();
+        self.0.retain(|t| Arc::ptr_eq(&t.list, &list));
+        if let Some(there) = self.0.iter().find(|t| t.is_of(&list, own)) {
+            return Some(there.clone()).filter(|t| t.named().is_some());
+        }
+        let made = Arc::new(Told {
+            key: own.key(),
+            place: list.place(own),
+            list,
+            named: OnceLock::new(),
+        });
+        self.0.push(made.clone());
+        let (plugs, own) = (plugs.clone(), own.clone());
+        let ask = thread::Builder::new().name("plug-in presets".into());
+        let _ = ask.spawn(move || _ = made.named.set(plugs.presets(&made.list, &own)));
+        None
+    }
+}
+/// The ending of the files that other programs have for this format, if there is one.
+fn ending(own: &Foreign) -> Option<&'static str> {
+    match &*own.format {
+        "vst3" => Some("vstpreset"),
+        "au" => Some("aupreset"),
+        _ => None,
+    }
+}
+/// Settings in a file of ours or of the format. That one stays as it is.
+fn bring_in(path: &Path, own: &Foreign) -> Result<Sound> {
+    let kind = path.extension().and_then(|e| e.to_str());
+    let kind = kind.map(str::to_lowercase).unwrap_or_default();
+    let state = match ending(own) {
+        Some(e) if *e == *kind => {
+            let all = bytes(path)?;
+            let state = match e {
+                "vstpreset" => presets::read_vst(&all, &own.id),
+                _ => presets::read_au(&all, &own.id),
+            };
+            state.map_err(|e| format!("“{}”: {e}", name_of(path)))?
+        }
+        _ => return read(path, own).map(|r| r.0),
+    };
+    let sound = (Values::default(), Some(State(state.into())));
+    match fits(&sound) {
+        true => Ok(sound),
+        false => Err(format!("“{}” is too large", name_of(path)).into()),
+    }
 }
 /// The folder of one kind of plug-in, whatever it is called.
 fn folder(root: &Path, own: &Foreign) -> PathBuf {
@@ -108,7 +196,8 @@ fn bytes(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn read(path: &Path, own: &Foreign) -> Result<Sound> {
+/// What is in a file of ours, and whether it is locked.
+fn read(path: &Path, own: &Foreign) -> Result<(Sound, bool)> {
     let (name, bytes) = (name_of(path), bytes(path)?);
     let damaged = || format!("the settings file “{name}” is damaged");
     let file = serde_json::from_slice::<Settings>(&bytes).map_err(|_| damaged())?;
@@ -120,7 +209,7 @@ fn read(path: &Path, own: &Foreign) -> Result<Sound> {
     }
     let sound = (file.values, file.state);
     match fits(&sound) {
-        true => Ok(sound),
+        true => Ok((sound, file.locked)),
         false => Err(damaged().into()),
     }
 }
@@ -140,14 +229,22 @@ fn default(root: &Path, own: &Foreign) -> Result<PathBuf> {
     }
 }
 fn write(path: &Path, own: &Foreign, replace: bool) -> Result<()> {
+    write_as(path, own, replace, false)
+}
+fn write_as(path: &Path, own: &Foreign, replace: bool, locked: bool) -> Result<()> {
     if !fits(&sound(own)) {
         return Err("these settings are too large for a file".into());
     }
+    let mut file = own.settings();
+    file.locked = locked;
+    put(path, &serde_json::to_vec(&file)?, replace)
+}
+/// All of it or nothing.
+fn put(path: &Path, all: &[u8], replace: bool) -> Result<()> {
     let folder = path.parent().ok_or("no folder for settings")?;
     fs::create_dir_all(folder)?;
-    let file = own.settings();
     let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-    serde_json::to_writer(temp.as_file_mut(), &file)?;
+    temp.as_file_mut().write_all(all)?;
     temp.as_file_mut().flush()?;
     temp.as_file().sync_all()?;
     if replace {
@@ -169,7 +266,7 @@ pub(super) fn begin(root: &Path, insert: &mut Insert) -> Result<()> {
     };
     let path = folder(root, own).join(DEFAULT);
     if path.is_file() {
-        (own.values, own.state) = read(&path, own)?;
+        ((own.values, own.state), _) = read(&path, own)?;
     }
     Ok(())
 }
@@ -180,7 +277,7 @@ pub(super) fn header(
     root: &Path,
     own: &Foreign,
     now: &Hosted,
-    copied: bool,
+    (copied, brought): (bool, Option<&Arc<Told>>),
 ) -> Option<Ask> {
     let at = |top: f32, left: f32, high: f32, wide: f32| {
         Rect::from_min_size(all.min + vec2(left, top), vec2(wide, high))
@@ -201,6 +298,20 @@ pub(super) fn header(
             (true, "Copy Settings", Ask::Copy),
             (copied, "Paste Settings", Ask::Paste),
             (true, "Import Settings…", Ask::Import),
+            (true, "Export Settings…", Ask::Export(None)),
+            (
+                now.path.is_some() && !now.locked,
+                "Delete Current Settings File…",
+                Ask::Delete,
+            ),
+            (
+                now.path.is_some(),
+                match now.locked {
+                    true => "Unlock Settings File",
+                    false => "Lock Settings File",
+                },
+                Ask::Lock(!now.locked),
+            ),
             (true, "Set As User Default", Ask::SetDefault),
             (
                 default,
@@ -226,6 +337,30 @@ pub(super) fn header(
             let on = now.path.as_ref() == Some(&path);
             if ui.selectable_label(on, name_of(&path)).clicked() {
                 ask = Some(Ask::Take(Some(path)));
+            }
+        }
+        match brought.and_then(|b| b.named()) {
+            Some(Ok(all)) if all.is_empty() => {}
+            None => {
+                ui.separator();
+                ui.weak("Asking the plug-in…");
+            }
+            Some(Err(why)) => {
+                ui.separator();
+                ui.weak(why);
+            }
+            Some(Ok(all)) => {
+                ui.separator();
+                ui.weak(format!("From {}", own.name));
+                for (n, preset) in all.iter().enumerate() {
+                    let row = ui.push_id(n, |ui| {
+                        let on = now.own == Some(n) && now.name == preset.name;
+                        ui.selectable_label(on, &preset.name)
+                    });
+                    if row.inner.clicked() {
+                        ask = brought.map(|b| Ask::Bring(n, b.clone()));
+                    }
+                }
             }
         }
     });
@@ -314,18 +449,67 @@ impl Studio {
         let ask = match ask {
             Ask::Save if rack.hosted.path.is_none() => Ask::SaveAs(None),
             Ask::Import => {
-                let dialog = FileDialog::new().add_filter("Bro Tools settings", &[ENDING]);
+                let all = [Some(ENDING), ending(own)].into_iter().flatten();
+                let all = all.collect::<Vec<_>>();
+                let dialog = FileDialog::new().add_filter("Plug-in settings", &all);
                 let Some(file) = dialog.set_title("Import Settings").pick_file() else {
                     return Ok(());
                 };
-                let new = read(&file, own)?;
+                let new = bring_in(&file, own)?;
                 let path = folder(&root, own).join(format!("{}.{ENDING}", name_of(&file)));
-                if !path.is_file() || read(&path, own)? != new {
+                if !path.is_file() || read(&path, own)?.0 != new {
                     let mut own = own.clone();
                     (own.values, own.state) = new;
                     write(&path, &own, false)?;
                 }
                 Ask::Take(Some(path))
+            }
+            Ask::Export(None) => {
+                let kind = ending(own).unwrap_or(ENDING);
+                let name = match &*rack.hosted.name {
+                    "" | FACTORY => &own.name,
+                    name => name,
+                };
+                let dialog = FileDialog::new().add_filter("Plug-in settings", &[kind]);
+                let dialog = dialog.set_file_name(format!("{name}.{kind}"));
+                let Some(file) = dialog.set_title("Export Settings").save_file() else {
+                    return Ok(());
+                };
+                Ask::Export(Some(match file.extension() {
+                    Some(_) => file,
+                    None => file.with_extension(kind),
+                }))
+            }
+            Ask::Lock(_) | Ask::Delete => {
+                let hosted = &rack.hosted;
+                let path = hosted.path.clone().ok_or("load these settings first")?;
+                let name = name_of(&path);
+                // Only as long as it holds what was read from it.
+                let now = read(&path, own)?;
+                if (Some(&now.0), now.1) != (hosted.kept.as_ref(), hosted.locked) {
+                    return Err("this settings file has changed since it was loaded".into());
+                }
+                if let Ask::Lock(locked) = ask {
+                    let mut own = own.clone();
+                    (own.values, own.state) = now.0;
+                    write_as(&path, &own, true, locked)?;
+                    rack.hosted.locked = locked;
+                    self.status = format!("{} {name}", if locked { "Locked" } else { "Unlocked" });
+                    return Ok(());
+                }
+                if now.1 {
+                    return Err("this settings file is locked".into());
+                }
+                if !matches!(rack.question, Some(Question::Erase { .. })) {
+                    let error = String::new();
+                    rack.question = Some(Question::Erase { name, error });
+                    return Ok(());
+                }
+                fs::remove_file(&path)?;
+                // The sound stays, without a file to its name.
+                (rack.question, rack.hosted.path) = (None, None);
+                self.status = format!("Deleted {name}");
+                return Ok(());
             }
             Ask::ClearDefault => {
                 fs::remove_file(default(&root, own)?)?;
@@ -359,11 +543,23 @@ impl Studio {
         }
         part.tracks = vec![only];
         let (capture, of) = (self.hosts.capture(&part), own.instance);
+        let keyed = track.inserts[rack.slot].key.is_some();
+        let exports = matches!(ask, Ask::Export(_)) && ending(own).is_some();
+        let (whole, rate) = (self.hosts.plugs().cloned(), doc.sample_rate);
+        let whole = whole.filter(|_| exports);
         let worker = thread::Builder::new().name("plug-in settings".into());
         self.rack.wanted = Some(Wanted {
             worker: worker.spawn(move || {
                 let known = capture.answers(&mut part);
-                (part, known)
+                let inserts = part.tracks.iter_mut().flat_map(|t| &mut t.inserts);
+                let own = inserts.filter_map(|i| i.foreign.as_mut()).next();
+                let (Some(plugs), Some(own)) = (whole, own) else {
+                    return (part, Ok(known));
+                };
+                // Its file has nothing but the state.
+                let state = plugs.whole(own, rate, keyed);
+                let done = state.map(|state| own.state = Some(state));
+                (part, done.map(|()| known))
             })?,
             rack: rack.id,
             of,
@@ -404,6 +600,7 @@ impl Studio {
     fn finish_hosted(&mut self, rack: &mut Rack, wanted: Wanted) -> Result<()> {
         let done = wanted.worker.join();
         let (part, known) = done.map_err(|_| "the plug-in was not asked")?;
+        let known = known?;
         let now = hosted(Some(&part), wanted.of).ok_or("this plug-in is gone")?;
         let stale = Stale {
             now: now.2.clone(),
@@ -421,6 +618,10 @@ impl Studio {
         let mut now = wanted.now;
         let own = hosted(self.doc.as_ref(), now.instance).ok_or("this plug-in is gone")?;
         if own.2.values != wanted.values {
+            if matches!(wanted.ask, Ask::Export(_)) {
+                // Its state is from before that.
+                return self.answer_hosted(rack, wanted.ask);
+            }
             // It was turned while it was asked.
             now.values.clone_from(&own.2.values);
         }
@@ -429,12 +630,14 @@ impl Studio {
             of,
             name,
             path,
+            own: None,
+            locked: false,
             kept: Some(kept),
             held: None,
         };
         let of = now.instance;
         rack.hosted.follow(&now);
-        let path = match wanted.ask {
+        let pick = match wanted.ask {
             Ask::Save => {
                 let path = rack
                     .hosted
@@ -442,8 +645,12 @@ impl Studio {
                     .clone()
                     .ok_or("save it under a name first")?;
                 // Somebody may have put another one there since.
-                if rack.hosted.kept.as_ref() != Some(&read(&path, &now)?) {
+                let (kept, locked) = read(&path, &now)?;
+                if rack.hosted.kept.as_ref() != Some(&kept) {
                     return Err("this settings file has changed since it was loaded".into());
+                }
+                if locked {
+                    return Err("this settings file is locked".into());
                 }
                 write(&path, &now, true)?;
                 self.status = format!("Saved {}", name_of(&path));
@@ -491,25 +698,82 @@ impl Studio {
                 (rack.hosted.of, rack.hosted.held) = (of, held);
                 return Ok(());
             }
-            Ask::Take(path) => path,
+            Ask::Export(file) => {
+                let file = file.ok_or("choose a file first")?;
+                let kind = file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or_default();
+                let state = now.state.as_ref().map(|s| &*s.0).unwrap_or_default();
+                let all = match kind.to_lowercase().as_str() {
+                    "vstpreset" if now.format == "vst3" => {
+                        presets::write_vst(state, &now.id).map_err(|e| e.to_string())?
+                    }
+                    "aupreset" if now.format == "au" => {
+                        presets::write_au(state, &now.id).map_err(|e| e.to_string())?
+                    }
+                    ENDING => serde_json::to_vec(&now.settings())?,
+                    _ => return Err("this plug-in has no files with this ending".into()),
+                };
+                // It may belong to another program.
+                put(&file, &all, false)?;
+                self.status = format!("Exported {}", name_of(&file));
+                return Ok(());
+            }
+            Ask::Take(path) => (path, None),
+            Ask::Bring(n, told) => (None, Some((n, told))),
             Ask::Step(by) => {
-                // The settings that it begins with come first.
-                let files = list(&root, &now).into_iter().map(Some);
-                let all = std::iter::once(None).chain(files).collect::<Vec<_>>();
-                let old = all.iter().position(|p| *p == rack.hosted.path);
+                // The settings that it begins with come first, and those that it brings last.
+                let files = list(&root, &now).into_iter().map(|p| (Some(p), None));
+                let all = std::iter::once((None, None)).chain(files);
+                let plugs = self.hosts.plugs();
+                let told = plugs.and_then(|p| self.rack.brought.of(p, &now));
+                let brought = told.iter().flat_map(|told| {
+                    let count = told
+                        .named()
+                        .and_then(|n| n.as_ref().ok())
+                        .map_or(0, Vec::len);
+                    (0..count).map(move |n| (None, Some((n, told.clone()))))
+                });
+                let all = all.chain(brought);
+                let all = all.collect::<Vec<_>>();
+                let here = (&rack.hosted.path, rack.hosted.own);
+                let old = all
+                    .iter()
+                    .position(|p| (&p.0, p.1.as_ref().map(|o| o.0)) == here);
                 let next = old.unwrap_or(0) as isize + by;
                 all[next.rem_euclid(all.len() as isize) as usize].clone()
             }
-            Ask::Import | Ask::ClearDefault | Ask::GoOn => return Ok(()),
+            Ask::Import | Ask::Lock(_) | Ask::Delete | Ask::ClearDefault | Ask::GoOn => {
+                return Ok(());
+            }
         };
-        let new = match &path {
-            Some(path) => read(path, &now)?,
-            None => Sound::default(),
+        let (name, new, locked) = match &pick {
+            (Some(path), _) => {
+                let (new, locked) = read(path, &now)?;
+                (name_of(path), new, locked)
+            }
+            (_, Some((n, told))) => {
+                let list = self.hosts.plugs().map(|p| p.list());
+                if !list.is_some_and(|l| told.is_of(&l, &now)) {
+                    let name = &now.name;
+                    let why = format!("{name} was looked for again meanwhile. Choose once more");
+                    return Err(why.into());
+                }
+                let all = told.named().and_then(|a| a.as_ref().ok());
+                let preset = all.and_then(|a| a.get(*n)).ok_or("no such preset")?;
+                let new = (preset.values.clone(), preset.state.clone());
+                (preset.name.clone(), new, false)
+            }
+            _ => (FACTORY.into(), Sound::default(), false),
         };
         let of = self.take_hosted(&now, new.clone())?;
-        let name = path.as_deref().map_or_else(|| FACTORY.into(), name_of);
         self.status = format!("Loaded {name}");
-        rack.hosted = hosted(of, name, path, new);
+        rack.hosted = Hosted {
+            own: pick.1.map(|own| own.0),
+            locked,
+            ..hosted(of, name, pick.0, new)
+        };
         Ok(())
     }
 }

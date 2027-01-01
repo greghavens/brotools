@@ -56,6 +56,11 @@ pub fn asked() -> bool {
 pub fn keyed() -> bool {
     wanted("key")
 }
+/// The VST3 one has programs, each with another level.
+#[allow(dead_code)]
+pub fn programs() -> bool {
+    wanted("programs")
+}
 fn wanted(what: &str) -> bool {
     std::env::var("BROTOOLS_TEST_PLUGIN").is_ok_and(|all| all.split(',').any(|w| w == what))
 }

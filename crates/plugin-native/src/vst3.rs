@@ -10,6 +10,7 @@ use super::{
     host::{ENDED, Maker, Word, key_name, spread},
     pane::{Line, Opened, Said, Size, TAKES, Talk, View},
 };
+use brotools_hosting::presets::{self, Preset, vst_parts, vst_state};
 use brotools_hosting::{
     Frame, Result, Unit,
     clap::{Found, LONG, MOST, VST3, parts_of, program},
@@ -43,6 +44,8 @@ const VALUES: u32 = 4 | 16;
 const AUTOMATED: i32 = 1;
 const SHOWS: i32 = 2;
 const HIDDEN: i32 = 16;
+/// It chooses one of the programs of the plug-in.
+const PROGRAM: i32 = 1 << 15;
 /// Left and right, or one in the middle.
 const STEREO: u64 = 3;
 /// More buses than this, or channels in one, make no sense here.
@@ -50,8 +53,6 @@ const BUSES: i32 = 32;
 const CHANNELS: i32 = 64;
 /// So many blocks that fail one after the other are the end of it.
 const FAILS: u32 = 64;
-/// Ahead of a state, which is that of the component and then that of its controller.
-const HEAD: &[u8; 4] = b"VST3";
 
 /// What of a `Context` counts.
 const PLAYS: u32 = 1 << 1;
@@ -113,6 +114,31 @@ pub(super) fn list(file: &Path) -> Result<Vec<Found>> {
     Ok(all.collect())
 }
 
+/// The programs of one, which a control of its own chooses. What that reads at each step is
+/// the name of the program.
+pub(super) fn presets(id: &str, file: &Path) -> Result<Vec<Preset>> {
+    // At any rate, as it does not play.
+    let core = Core::open(id, file, (48_000, false))?;
+    let Some(own) = &core.controller else {
+        return Ok(vec![]);
+    };
+    let all = (0..own.count().clamp(0, KNOBS as i32)).filter_map(|n| own.info(n));
+    let mut all = all.filter(|i| i.flags & PROGRAM != 0 && i.flags & SHOWS == 0 && i.steps > 0);
+    let Some(chooser) = all.next() else {
+        return Ok(vec![]);
+    };
+    let steps = chooser.steps.min(presets::MOST as i32 - 1);
+    let made = (0..=steps).filter_map(|n| {
+        let name = own.reads(chooser.id, f64::from(n) / f64::from(chooser.steps))?;
+        let name = name.chars().filter(|c| !c.is_control()).take(LONG);
+        Some(Preset {
+            name: name.collect(),
+            values: [(chooser.id, f64::from(n))].into(),
+            state: None,
+        })
+    });
+    Ok(made.collect())
+}
 /// A control goes from 0 to 1 for the plug-in. One with steps has whole numbers here.
 fn shown(steps: i32, value: f64) -> f64 {
     match steps {
@@ -231,12 +257,7 @@ impl Core {
         Ok(own)
     }
     fn load(&self, state: &[u8]) -> Result<()> {
-        let parts = || {
-            let rest = state.strip_prefix(HEAD)?;
-            let (long, rest) = rest.split_first_chunk::<4>()?;
-            rest.split_at_checked(u32::from_le_bytes(*long) as usize)
-        };
-        let (own, more) = parts().ok_or("its state is not one of VST3")?;
+        let (own, more) = vst_parts(state).ok_or("its state is not one of VST3")?;
         let [own, more] = [own, more].map(|s| (!s.is_empty()).then(|| Stream::of(s, STATE)));
         let other = self.controller.as_ref();
         let good = own.is_none_or(|s| {
@@ -266,8 +287,7 @@ impl Core {
             Ok((own, more)) => (own.unwrap_or_default(), more.unwrap_or_default()),
             Err(e) => return Saved::Failed(e.to_string()),
         };
-        let long = own.len() as u32;
-        let all = [&HEAD[..], &long.to_le_bytes(), &own, &more].concat();
+        let all = vst_state(&own, &more);
         match all.len() <= STATE {
             true => Saved::State(all.into()),
             false => Saved::Failed("its state is too large".into()),

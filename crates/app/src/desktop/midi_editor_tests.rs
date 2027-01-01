@@ -1738,7 +1738,9 @@ fn the_same_range_drawn_again_is_the_last_choice() {
 fn a_quick_quantize_key_in_the_window_keeps_its_modifiers() {
     let both = Modifiers {
         alt: true,
-        ctrl: true,
+        // On a Mac the Control key is the Start key, and not held here.
+        ctrl: cfg!(not(target_os = "macos")),
+        mac_cmd: cfg!(target_os = "macos"),
         command: true,
         ..Modifiers::NONE
     };
