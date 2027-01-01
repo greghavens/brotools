@@ -68,10 +68,19 @@ fn a_key_switches_both_and_another_sets_them_from_the_cursor() -> Result<()> {
         studio: std::mem::take(&mut w.studio),
     };
     w.studio.rolls.amounts = [100, 200];
+    // Held, it counts once.
+    let up = Event::Key {
+        key: Key::K,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
     for (before, after) in [([false; 2], [true; 2]), ([true; 2], [false; 2])] {
         w.studio.rolls.on = before;
         w.chord(Modifiers::COMMAND, Key::K);
         assert_eq!(w.studio.rolls.on, after);
+        w.frame(vec![up.clone()]);
     }
     // One alone is joined by the other, and the amounts stay.
     w.studio.rolls.on = [false, true];
