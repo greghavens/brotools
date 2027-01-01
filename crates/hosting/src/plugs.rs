@@ -33,11 +33,15 @@ const WITHIN: Duration = Duration::from_secs(60);
 const TELLS: Duration = Duration::from_secs(20);
 /// How often one is opened again for its key input because it has changed meanwhile.
 const LOOKS: u32 = 2;
+/// How long the settings from before are waited for where others are laid.
+const WAITS: Duration = Duration::from_secs(1);
 
 enum What {
     /// The one from before plays on meanwhile, if there is one.
     Opening(Option<Arc<Hosting>>),
     Open(Arc<Hosting>),
+    /// The same, which plays on with the settings from before until it gets these.
+    Laying(Arc<Hosting>),
     /// It could not be opened, and this is why.
     Failed(String),
 }
@@ -79,7 +83,14 @@ impl Entry {
         match &self.what {
             What::Open(hosting) => Some(hosting),
             What::Opening(old) => old.as_ref(),
-            What::Failed(_) => None,
+            What::Laying(_) | What::Failed(_) => None,
+        }
+    }
+    /// The same, also if it has other settings until now.
+    fn shown(&self) -> Option<&Arc<Hosting>> {
+        match &self.what {
+            What::Laying(hosting) => Some(hosting),
+            _ => self.hosting(),
         }
     }
 }
@@ -413,7 +424,7 @@ impl Plugs {
     /// The one that plays this, if it is open. Whoever wants to know more asks
     /// `trouble`.
     pub fn hosting(&self, instance: u64) -> Option<Arc<Hosting>> {
-        lock(&self.0.all).get(&instance)?.hosting().cloned()
+        lock(&self.0.all).get(&instance)?.shown().cloned()
     }
     /// The same, if it is the plug-in that the session means.
     fn own(&self, kept: &Foreign, rate: u32) -> Option<Arc<Hosting>> {
@@ -429,7 +440,7 @@ impl Plugs {
             What::Open(hosting) if entry.unsaid.is_some() && !hosting.fits(entry.keyed) => {
                 entry.unsaid.clone()
             }
-            What::Open(hosting) => {
+            What::Open(hosting) | What::Laying(hosting) => {
                 let states = hosting.statuses();
                 let bad = states.iter().find(|s| s.state() != Stands::Running);
                 let worst = bad.or_else(|| states.iter().max_by_key(|s| s.missed()));
@@ -527,11 +538,138 @@ impl Plugs {
             self.want(kept, rate);
         }
     }
+    /// The inserts that differ between these two in nothing but the settings of a plug-in
+    /// that is open, if all else sounds the same. Those can be laid.
+    pub fn lays(&self, old: &Session, new: &Session) -> Option<Vec<[usize; 2]>> {
+        let inserts = |t: &Track| t.inserts.len();
+        let same = |(a, b): (&Track, &Track)| inserts(a) == inserts(b);
+        let pairs = || old.tracks.iter().zip(&new.tracks);
+        if old.tracks.len() != new.tracks.len() || !pairs().all(same) {
+            return None;
+        }
+        let mut places = vec![];
+        for (i, (a, b)) in pairs().enumerate() {
+            for (n, (a, b)) in a.inserts.iter().zip(&b.inserts).enumerate() {
+                let both = a.foreign.as_ref().zip(b.foreign.as_ref());
+                if both.is_some_and(|(a, b)| a.instance != b.instance) {
+                    places.push([i, n]);
+                }
+            }
+        }
+        if places.is_empty() {
+            return None;
+        }
+        let all = lock(&self.0.all);
+        for [i, n] in &places {
+            let (track, insert) = (&new.tracks[*i], &new.tracks[*i].inserts[*n]);
+            let before = old.tracks[*i].inserts[*n].foreign.as_ref()?;
+            let entry = all.get(&before.instance)?;
+            let (What::Open(hosting) | What::Laying(hosting)) = &entry.what else {
+                return None;
+            };
+            let fits = entry.is_for(insert.foreign.as_ref()?, new.sample_rate)
+                && hosting.fits(insert.key.is_some());
+            if *n < held(track) || !fits || !hosting.is_well() {
+                return None;
+            }
+        }
+        drop(all);
+        let mut like = new.clone();
+        for (a, b) in old.tracks.iter().zip(&mut like.tracks) {
+            for (a, b) in a.inserts.iter().zip(&mut b.inserts) {
+                if let (Some(a), Some(b)) = (&a.foreign, &mut b.foreign) {
+                    b.state.clone_from(&a.state);
+                    if a.instance != b.instance {
+                        b.instance = a.instance;
+                        b.values.clone_from(&a.values);
+                    }
+                }
+            }
+        }
+        (like == *old || old.recolored(&like)).then_some(places)
+    }
+    /// Has the plug-ins at these places play on with the settings that they have in the new
+    /// session. See `lays`.
+    pub fn lay(&self, old: &Session, new: &Session, places: &[[usize; 2]]) {
+        let mut all = lock(&self.0.all);
+        for [i, n] in places {
+            let before = old.tracks[*i].inserts[*n].foreign.as_ref();
+            let Some(own) = new.tracks[*i].inserts[*n].foreign.as_ref() else {
+                continue;
+            };
+            let entry = before.and_then(|b| all.remove(&b.instance));
+            let Some(mut entry) = entry else { continue };
+            let Some(hosting) = entry.shown().cloned() else {
+                continue;
+            };
+            let turn = self.0.turns.fetch_add(1, Relaxed) + 1;
+            entry.turn = turn;
+            entry.want = own.clone();
+            let (rate, keyed) = (entry.rate, entry.keyed);
+            entry.what = What::Laying(hosting.clone());
+            all.insert(own.instance, entry);
+            let (inner, instance) = (Arc::downgrade(&self.0), own.instance);
+            let (helper, find) = (self.0.helper.clone(), self.finder(&self.list(), own));
+            let want = own.clone();
+            let begun = thread::Builder::new().name("plug-in settings".into());
+            let begun = begun.spawn(move || {
+                // Whoever has asked for the settings from before gets them.
+                let _ = hosting.fetch(WAITS);
+                // One that is opened with these tells whether it takes them, and how late it is
+                // then. It is the next that waits.
+                let base = Base {
+                    state: want.state.as_ref().map(|s| s.0.clone()),
+                    values: want.values.all().to_vec(),
+                    keyed,
+                    ..Base::default()
+                };
+                let made = find(&|| Ok(())).and_then(|name| {
+                    let ready = start(&helper, &name, rate, base, (true, false), &|| Ok(()));
+                    ready.map_err(|e| e.to_string())
+                });
+                let Some(own) = inner.upgrade().map(Self) else {
+                    return;
+                };
+                let mut all = lock(&own.0.all);
+                let entry = all.get_mut(&instance).filter(|e| e.turn == turn);
+                let Some(entry) = entry else { return };
+                let done = made.and_then(|mut ready| {
+                    let state = match (want.state, ready.saved.take()) {
+                        (Some(state), Some(Saved::State(_))) => state.0,
+                        (None, Some(Saved::State(state))) => state,
+                        _ => return Err("it has no state that it could take while it plays".into()),
+                    };
+                    // What was set meanwhile comes last.
+                    match hosting.lay(ready, state, &want.values) {
+                        true if hosting.follow(&entry.want.values) => Ok(()),
+                        true => Err("what was set meanwhile cannot be taken back".into()),
+                        false => Err("it has another delay with them".into()),
+                    }
+                });
+                match done {
+                    Ok(()) => entry.what = What::Open(hosting),
+                    Err(why) => {
+                        let why = format!("The plug-in is opened anew for its settings, as {why}");
+                        entry.notes.push((why, Instant::now()));
+                        let (want, notes) = (entry.want.clone(), std::mem::take(&mut entry.notes));
+                        own.open(&mut all, &want, (rate, keyed));
+                        if let Some(entry) = all.get_mut(&instance) {
+                            entry.notes = notes;
+                        }
+                    }
+                }
+            });
+            if begun.is_err() {
+                self.open(&mut all, own, (rate, keyed));
+            }
+        }
+    }
     /// Where a control of this stands now.
     pub fn value(&self, kept: &Foreign, id: u32) -> Option<f64> {
         let set = kept.values.get(id);
         set.or_else(|| {
-            let hosting = self.hosting(kept.instance)?;
+            // Until it has other settings nobody knows where they have it.
+            let hosting = lock(&self.0.all).get(&kept.instance)?.hosting().cloned()?;
             let knobs = hosting.knobs();
             let knob = knobs.iter().find(|k| k.id == id)?;
             Some(hosting.value(knob))
@@ -606,7 +744,7 @@ impl Plugs {
                     tell("The plug-in is being opened");
                     old.clone()
                 }
-                What::Open(hosting) => Some(hosting.clone()),
+                What::Open(hosting) | What::Laying(hosting) => Some(hosting.clone()),
             };
             let Some(hosting) = hosting else { continue };
             let states = hosting.statuses();
@@ -745,7 +883,13 @@ impl Hosts for Plugs {
         let Some(entry) = all.get(&kept.instance) else {
             return label("cannot be opened");
         };
-        match (entry.hosting(), &entry.what) {
+        if let (What::Laying(hosting), Use::Play) = (&entry.what, how) {
+            return Hosted(Arc::new(Older {
+                hosting: hosting.clone(),
+                opens: true,
+            }));
+        }
+        match (entry.shown(), &entry.what) {
             (Some(hosting), what) if how == Use::Play && !hosting.fits(place.keyed) => {
                 Hosted(Arc::new(Older {
                     hosting: hosting.clone(),
