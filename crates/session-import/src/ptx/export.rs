@@ -372,7 +372,8 @@ pub fn export(
     });
     // Notes are at ticks, which are somewhere else without it.
     let timed = missing.len() == stay;
-    let score = Score::compile(whole)?;
+    let (plays, note_clips) = whole.as_played()?;
+    let score = Score::compile(&plays)?;
     let mut played = BTreeMap::new();
     if fresh::has_meters(&session) {
         missing.push("Meters".to_owned().into());
@@ -427,14 +428,15 @@ pub fn export(
             Kind::Instrument => {
                 let narrow = t.pan.is_some_and(|p| p.right.is_none());
                 let own = t.origin.and_then(|n| usize::try_from(n).ok());
-                let own = own.map(|own| notes::phrases(whole, &score, own));
+                let part = |n: usize| notes::part((whole, &plays), &score, &note_clips[n], n);
+                let own = own.map(part);
                 match (timed, narrow, own) {
                     (false, ..) => "as the tempo map stays out, which its notes need",
                     (_, true, _) => "as it is an Instrument track with one channel",
-                    (_, _, Some(Ok((phrases, lost)))) => {
+                    (_, _, Some(Ok((part, lost)))) => {
                         let lost = lost.into_iter();
                         missing.extend(lost.map(|l| Notice::detail(n - 1, &t.name, l)));
-                        played.insert(n - 1, phrases);
+                        played.insert(n - 1, part);
                         // It is made like an Aux Input without a bus, and becomes what
                         // it is at the end.
                         t.routing.auxiliary = true;
@@ -624,7 +626,7 @@ pub fn export(
                 .into(),
         ),
     }
-    let mut instruments = Vec::new();
+    let (mut instruments, mut places) = (Vec::new(), BTreeMap::new());
     if !all_buses.is_empty() {
         for (at, lead) in leads.iter_mut().enumerate() {
             let number = out.numbers.iter().find(|n| n.0 == at).map(|n| n.1);
@@ -634,8 +636,9 @@ pub fn export(
                 continue;
             };
             lead.strip.clone_from(&file.name);
-            if let Some(phrases) = played.remove(&rows[at]) {
-                instruments.push((file.name.clone(), phrases));
+            if let Some(part) = played.remove(&rows[at]) {
+                places.insert(file.name.clone(), rows[at]);
+                instruments.push((file.name.clone(), part));
             }
             // The fader has a limit, and some of it does what the pan of the track needs.
             let mut own = now.tracks[at].clone();
@@ -674,6 +677,7 @@ pub fn export(
         match notes::write(&out.bytes, &mut instruments) {
             Ok(bytes) => out.bytes = bytes,
             Err(e) => {
+                instruments.clear();
                 let what = "Instrument tracks, which are empty Aux Inputs there";
                 missing.push(format!("{what}, because {e}").into());
             }
@@ -688,6 +692,14 @@ pub fn export(
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
     let opened = crate::open(&path, &Default::default())?;
+    for (name, part) in &instruments {
+        let mut there = opened.session.tracks.iter();
+        let there = there.position(|t| t.midi.is_some() && t.name == *name);
+        let there = there.ok_or("an Instrument track does not open again")?;
+        let row = places[name];
+        let lost = notes::differences(&opened.session, there, part)?.into_iter();
+        missing.extend(lost.map(|what| Notice::detail(row, &names[row], what)));
+    }
     // Nothing goes along that the session does not use.
     let clips = opened.session.tracks.iter().flat_map(|t| &t.clips);
     let used = clips.flat_map(Clip::files).filter_map(|f| f.0.file_name());
