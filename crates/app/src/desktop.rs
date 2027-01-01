@@ -3543,24 +3543,29 @@ impl Studio {
         // Arrows for the Timeline selection and brackets for the Edit selection.
         let row = lane(0);
         let edit = timed.clone().unwrap_or(insertion..insertion);
-        let ends = apart.as_ref().map(|_| {
-            let range = timeline.clone().unwrap_or(self.cursor..self.cursor);
-            [range.start, range.end]
-        });
+        let ends = timeline
+            .as_ref()
+            .map(|range| [range.start, range.end])
+            .or_else(|| apart.as_ref().map(|_| [self.cursor; 2]));
         if let Some(ends) = ends {
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
             let edit = match (&self.drag, pointer_at) {
                 (Some(tools::Drag::Edit(pull)), Some(at)) => pull.to(pointer_frame(at.x)),
                 _ => edit.clone(),
             };
-            for (at, side) in [(edit.start, 1.), (edit.end, -1.)] {
-                let at = x(at);
-                let line = Stroke::new(2_f32, C::BLACK);
-                p.vline(at, row.y_range().shrink(3.), line);
-                for y in [row.top() + 4., row.bottom() - 4.] {
-                    p.line_segment([pos2(at, y), pos2(at + 4. * side, y)], line);
+            let ends = if apart.is_none() {
+                [edit.start, edit.end]
+            } else {
+                for (at, side) in [(edit.start, 1.), (edit.end, -1.)] {
+                    let at = x(at);
+                    let line = Stroke::new(2_f32, C::BLACK);
+                    p.vline(at, row.y_range().shrink(3.), line);
+                    for y in [row.top() + 4., row.bottom() - 4.] {
+                        p.line_segment([pos2(at, y), pos2(at + 4. * side, y)], line);
+                    }
                 }
-            }
+                ends
+            };
             let ink = match armed {
                 true => skin::RED,
                 false => C::from_rgb(82, 150, 255),
@@ -3687,6 +3692,7 @@ impl Studio {
                 && let Some(ends) = ends
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
+                && (apart.is_some() || arrow(from).is_some())
             {
                 let held = start::pressed_with(ui.ctx());
                 let pull = match arrow(from) {
@@ -3694,8 +3700,10 @@ impl Studio {
                     Some(n) => linking::Pull::End(ends[1 - n]),
                     None => linking::Pull::New(pointer_frame(from.x)),
                 };
-                let was = apart.as_ref().map(|s| s.range.clone());
-                self.drag = Some(tools::Drag::Time(pull, was.unwrap_or_default()));
+                self.drag = Some(match &apart {
+                    Some(split) => tools::Drag::Time(pull, split.range.clone()),
+                    None => tools::Drag::Edit(pull),
+                });
             } else if response.drag_started()
                 && let Some(from) = ui.input(|i| i.pointer.press_origin())
                 && from.x >= left
