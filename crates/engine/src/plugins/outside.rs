@@ -8,6 +8,15 @@ use std::{borrow::Cow, fmt, sync::Arc};
 pub trait Outside: Send {
     /// Replaces the audio with what was made of it, as late as `Host::latency`.
     fn run(&mut self, audio: &mut [Frame]);
+    /// Moves a control from the next sample on to this place between its least and its
+    /// most value. Returns false where that has to be said again, as there is no room.
+    fn ride(&mut self, _id: u32, _spot: f32) -> bool {
+        true
+    }
+    /// Whether what was said of controls may have been lost since this was asked last.
+    fn forgot(&mut self) -> bool {
+        false
+    }
     /// Playback jumped, and nothing from before may be heard.
     fn reset(&mut self);
     /// Why what it returned cannot go into a file, if so. Only asked where nobody
@@ -229,6 +238,12 @@ impl Process for Far {
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         self.own.run(audio);
         0.
+    }
+    fn ride(&mut self, id: u32, spot: f32) -> bool {
+        self.own.ride(id, spot)
+    }
+    fn forgot(&mut self) -> bool {
+        self.own.forgot()
     }
     fn reset(&mut self) {
         self.own.reset();
