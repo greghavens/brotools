@@ -623,6 +623,7 @@ impl Studio {
             self.operations(ctx, page);
             return;
         }
+        let place = window::place_key(ctx);
         let action = ctx.input(|i| {
             let (command, shift) = (i.modifiers.command, i.modifiers.shift);
             if i.key_pressed(Key::Space) {
@@ -631,10 +632,8 @@ impl Studio {
                 Some(Action::Undo(shift))
             } else if command && i.key_pressed(Key::S) {
                 Some(Action::Save(shift))
-            } else if i.modifiers.is_none() && i.key_pressed(Key::Enter) {
-                Some(Action::Seek(0))
             } else {
-                None
+                place
             }
         });
         if action.is_some() {

@@ -206,6 +206,10 @@ impl Studio {
         }
         let bars = Bars::new(doc, &self.score);
         let (beats, frames) = self.count.beats(at, self.click.records, &bars);
+        // The machines get along meanwhile, and in the silence ahead of it if they need longer.
+        let lead = self.sync.machine_lead(doc.timecode, at, doc.sample_rate);
+        let silence = lead.saturating_sub(frames);
+        self.sync.starts(at, frames + silence);
         let mut own = counting(doc, &bars, at, frames);
         // It can still be turned on while the bars pass.
         for track in own.iter_mut().flat_map(|own| &mut own.tracks) {
@@ -228,7 +232,8 @@ impl Studio {
             }
         });
         stage::Count {
-            frames,
+            frames: frames + silence,
+            silence,
             player,
             due: None,
         }

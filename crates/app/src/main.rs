@@ -663,7 +663,7 @@ impl Renderer {
         self.due = count.due;
         self.clicks = count.player.map(|player| {
             let late = self.player.latency().saturating_sub(player.latency());
-            Box::new(Clicks::new(player, late as u64))
+            Box::new(Clicks::new(player, late as u64 + count.silence))
         });
     }
     /// All that reads faders for it.

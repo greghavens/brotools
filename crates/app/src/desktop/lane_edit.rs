@@ -559,7 +559,7 @@ impl Studio {
             Action::Open(_) | Action::Import(..) | Action::Save(_) => false,
             Action::RecoveryCopy | Action::Bounce => false,
             Action::Play | Action::Pause | Action::Stop | Action::Home => false,
-            Action::Record | Action::Wait | Action::Cancel => false,
+            Action::Record | Action::Online(_) | Action::Wait | Action::Cancel => false,
             Action::Undo(_) | Action::Recall(_) => false,
             Action::Seek(_) | Action::Place(_) | Action::Select(_) => false,
             Action::Command(command) => match command {
