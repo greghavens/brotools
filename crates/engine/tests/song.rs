@@ -185,6 +185,43 @@ fn notes_follow_the_bars_and_the_map_leaves_the_tracks() -> Result<()> {
     Ok(())
 }
 #[test]
+fn tempo_curves_replace_only_the_requested_interval() -> Result<()> {
+    use brotools_engine::midi::TempoShape::*;
+    for shape in [Linear, SCurve, Exponential, Logarithmic] {
+        let mut doc = session(48000);
+        doc.set_tempo(0, Some(600000))?;
+        doc.set_tempo(123, Some(800000))?;
+        doc.set_tempo(901, Some(900000))?;
+        let before = doc.clone();
+        assert!(doc.tempo_ramp(100, 100, [120., 180.], shape, 32).is_err());
+        assert!(
+            doc.tempo_ramp(100, 900, [120., f64::NAN], shape, 32)
+                .is_err()
+        );
+        assert!(doc.tempo_ramp(100, 900, [120., 180.], shape, 4097).is_err());
+        assert_eq!(doc, before);
+        doc.tempo_ramp(100, 900, [60., 240.], shape, 4)?;
+        let score = Score::compile(&doc)?;
+        let tempo = |tick| score.tempo_at_tick(tick);
+        assert_eq!(
+            [tempo(99), tempo(100), tempo(123), tempo(900), tempo(901)],
+            [600000, 1000000, 1000000, 250000, 900000]
+        );
+        let quarter = match shape {
+            Linear => 105.,
+            SCurve => 88.125,
+            Exponential => 60. * 4f64.powf(0.25),
+            Logarithmic => 60. + 180. * 3.25f64.log10(),
+        };
+        assert_eq!(tempo(300), (60000000. / quarter).round() as u32);
+        let read: Session = serde_json::from_slice(&serde_json::to_vec(&doc)?)?;
+        assert_eq!(read, doc);
+        doc.tempo_ramp(100, 102, [240., 60.], shape, 4096)?;
+        assert_eq!(Score::compile(&doc)?.tempo_at_tick(102), 1000000);
+    }
+    Ok(())
+}
+#[test]
 fn meters_change_at_bars_only() -> Result<()> {
     let mut doc = session(48_000);
     let three = |n| meter(bar(n), 3, 4);
