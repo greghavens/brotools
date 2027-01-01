@@ -208,6 +208,31 @@ fn curved_fade_commands_and_loop_default() -> Result<()> {
     s.preferences.usual.fades[2] = FadeShape::Slow;
     s.ask_loop();
     assert!(matches!(s.editing.dialog.take(),Some(Dialog::Loop(l)) if l.shape==FadeShape::Slow));
+    s.preferences.crossfades[0] = Some((FadeShape::Fast, true));
+    s.ask_crossfade();
+    assert!(matches!(
+        s.editing.dialog,
+        Some(Dialog::Crossfade(FadeShape::Slow, false))
+    ));
+    let before = s.doc.clone();
+    let key = |key, modifiers| {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]
+    };
+    w.frame(key(Key::Num1, start::START));
+    assert!(matches!(
+        w.studio.editing.dialog,
+        Some(Dialog::Crossfade(FadeShape::Fast, true))
+    ));
+    w.frame(key(Key::Escape, egui::Modifiers::NONE));
+    let s = &mut w.studio;
+    assert!(s.editing.dialog.is_none());
+    assert_eq!(before, s.doc);
     for batch in [false, true] {
         s.run(Action::Crossfade {
             batch,
@@ -651,7 +676,12 @@ impl Studio {
         });
         if let Some((i, slot)) = save_crossfade {
             self.preferences.crossfades[i] = Some(slot);
-            self.keep_preference("crossfades", &(i + 1).to_string(), serde_json::json!(slot));
+            if let Err(e) =
+                self.preferences
+                    .save("crossfades", &(i + 1).to_string(), serde_json::json!(slot))
+            {
+                self.status = format!("Error · crossfade preset will not survive restart: {e}");
+            }
         }
         if done {
             return;
