@@ -1,11 +1,13 @@
 //! The tempo map and the markers of a new session. Both are laid out as real sessions
 //! have them, byte for byte, and what was not seen in one is not written.
 use super::{
-    Clock,
+    Clock, PPQ, Place, REDUCE,
+    container::{Container, MAX_BLOCKS, MAX_BYTES},
     document::{Document, Position},
     tree::{self, Node},
 };
 use brotools_engine::{Location, Result, Session, midi::Score, sha256};
+use std::path::Path;
 
 const TEMPOS: u16 = 0x2028;
 const MARKERS: u16 = 0x2030;
@@ -17,8 +19,8 @@ const METER: u8 = 0x58;
 /// something that is the same there.
 const RATE: u32 = 48_000;
 const QUARTER: u64 = 960_000;
-/// What opening counts a quarter note by.
-const COARSE: u64 = 960;
+/// Opening makes events of the tempos, and two of them cannot be further apart.
+const GAP: u64 = 0x0fff_ffff;
 
 /// Ticks of the format, and microseconds in a quarter note.
 pub(super) type Tempos = Vec<(u64, u32)>;
@@ -38,7 +40,7 @@ pub(super) fn tempos(session: &Session) -> std::result::Result<Tempos, &'static 
     }
     let ppq = u64::from(session.ppq().unwrap_or(960));
     let place = |tick: u64| {
-        let fits = tick.checked_mul(COARSE)?.is_multiple_of(ppq);
+        let fits = tick.checked_mul(PPQ.into())?.is_multiple_of(ppq);
         let step = QUARTER.is_multiple_of(ppq).then_some(QUARTER / ppq)?;
         tick.checked_mul(step).filter(|_| fits)
     };
@@ -46,8 +48,13 @@ pub(super) fn tempos(session: &Session) -> std::result::Result<Tempos, &'static 
         let bpm = (5. ..=1000.).contains(&(60e6 / f64::from(micros)));
         place(tick).filter(|_| bpm).map(|tick| (tick, micros))
     });
-    all.collect::<Option<Tempos>>()
-        .ok_or("as it has tempos or places that the format cannot have")
+    let all = all.collect::<Option<Tempos>>();
+    let all = all.ok_or("as it has tempos or places that the format cannot have")?;
+    let near = |w: &[(u64, u32)]| w[1].0 / REDUCE - w[0].0 / REDUCE <= GAP;
+    match all.windows(2).all(near) {
+        true => Ok(all),
+        false => Err("as two of its tempos are too far apart"),
+    }
 }
 /// Whether the session has any meter but four quarters.
 pub(super) fn has_meters(session: &Session) -> bool {
@@ -82,8 +89,21 @@ pub(super) fn tempo_table(all: &[(u64, f64)]) -> Result<Vec<u8>> {
     out.extend(f64::from(RATE).to_le_bytes());
     Ok(out)
 }
-/// Puts the tempos into a document, or fails if they would not open as they are.
-pub(super) fn write_tempos(raw: &[u8], all: &Tempos) -> Result<Vec<u8>> {
+/// Whether the document can take so much more and still be opened. Nothing is made yet.
+fn fits(raw: &[u8], bytes: Option<usize>, blocks: Option<usize>) -> Result<()> {
+    let bytes = bytes.and_then(|n| n.checked_add(raw.len()));
+    let blocks = blocks.and_then(|n| n.checked_add(Container::parse(raw).ok()?.count()));
+    let small =
+        bytes.is_some_and(|n| n as u64 <= MAX_BYTES) && blocks.is_some_and(|n| n < MAX_BLOCKS);
+    small
+        .then_some(())
+        .ok_or_else(|| "the file would get too large".into())
+}
+/// Puts the tempos into a document, or fails if they would not open and play as they are.
+/// `place` is its folder and its project.
+pub(super) fn write_tempos(raw: &[u8], all: &Tempos, place: (&Path, &Path)) -> Result<Vec<u8>> {
+    let row = tempo_table(&[(0, 120.)])?.len();
+    fits(raw, all.len().checked_mul(row), Some(0))?;
     let mut tree = tree::Document::read(raw)?;
     let own = all
         .iter()
@@ -91,9 +111,12 @@ pub(super) fn write_tempos(raw: &[u8], all: &Tempos) -> Result<Vec<u8>> {
     let table = tempo_table(&own.collect::<Vec<_>>())?;
     *tree.table(TEMPOS)? = Node::new(TEMPOS, 3, table);
     let out = tree.write()?;
-    let there = Document::decode(&out)?.tempos.into_iter();
-    let there = there.map(|t| Some((u64::try_from(t.at).ok()?, (60e6 / t.bpm).round() as u32)));
-    match there.collect::<Option<Tempos>>().as_ref() == Some(all) {
+    let doc = Document::decode(&out)?;
+    let there = super::assemble(&doc, place.0, true, Place::Keep(place.1))?;
+    let score = Score::compile(&there.session)?;
+    let there = score.tempo_events().into_iter();
+    let there = there.map(|(tick, _, micros)| (tick * REDUCE, micros));
+    match there.eq(all.iter().copied()) {
         true => Ok(out),
         false => Err("the tempo map does not open as it was written".into()),
     }
@@ -156,13 +179,23 @@ pub(super) fn write_markers(raw: &[u8], all: &[Location]) -> Result<Vec<u8>> {
         Ok(Some(mixer)) => mixer.strips.len(),
         _ => return Err("the file has no mixer".into()),
     };
+    let [bare, one] = [0, 1].map(|n| marker(1, "", 0, n, [0; 16]).size());
+    let each = strips
+        .checked_mul(one - bare)
+        .and_then(|n| n.checked_add(bare));
+    let all_rows = each.and_then(|n| n.checked_mul(all.len()));
+    let mut names = all.iter().map(|l| l.name.len());
+    let bytes = all_rows.and_then(|n| names.try_fold(n, usize::checked_add));
+    let blocks = strips.checked_add(1).and_then(|n| n.checked_mul(all.len()));
+    fits(raw, bytes, blocks)?;
+    let own = sha256(raw);
     let clock = Clock::new(doc.rate, &doc.tempos);
     let mut all = all.iter().collect::<Vec<_>>();
     all.sort_by_key(|l| l.number);
     let rows = all.iter().map(|l| {
         let at = clock.tick(l.start).map(Position::Ticks);
         let at = at.and_then(Position::encode).ok_or("no musical place")?;
-        let id = identifier(&format!("{} marker {} {}", sha256(raw), l.number, l.name));
+        let id = identifier(&format!("{own} marker {} {}", l.number, l.name));
         Ok(marker(u16::try_from(l.number)?, &l.name, at, strips, id))
     });
     let rows = rows.collect::<Result<Vec<_>>>()?;
