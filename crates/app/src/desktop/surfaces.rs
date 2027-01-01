@@ -671,6 +671,27 @@ impl Studio {
             // Even behind a dialog, or a later Play would record.
             self.tape.ready = false;
         }
+        // The master fader of a desk is that of the stereo master, if that has one.
+        let master = self.doc.as_ref();
+        let master = master.and_then(|d| d.master_of(&brotools_engine::MasterPath::Main));
+        let master = master.and_then(|i| self.surfaces.ids.get(i).copied());
+        let event = match (event, master.map(Target::Track)) {
+            (
+                Event::Touch {
+                    on: Target::Master,
+                    held,
+                },
+                Some(on),
+            ) => Event::Touch { on, held },
+            (
+                Event::Fader {
+                    on: Target::Master,
+                    position,
+                },
+                Some(on),
+            ) => Event::Fader { on, position },
+            (event, _) => event,
+        };
         // Holds are followed in every state, or one could last for ever.
         match event {
             Event::Touch { on, held } => {
@@ -867,7 +888,12 @@ impl Studio {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
+        let doc = self.doc.as_ref();
+        let master = doc
+            .and_then(|d| d.tracks.get(i))
+            .is_some_and(Track::is_master);
         match key {
+            StripKey::Mute | StripKey::Solo | StripKey::Arm | StripKey::Pot if master => {}
             StripKey::Mute => self.turn(id, |t| t.mute = !t.mute),
             StripKey::Solo => self.answer(i, tracks::Ask::Solo(solo::Press::Toggle)),
             StripKey::Select => {
@@ -1035,6 +1061,9 @@ impl Studio {
             }
             rulers::Units::Samples => Counter::Samples(self.cursor),
         };
+        if let Some(i) = doc.master_of(&brotools_engine::MasterPath::Main) {
+            state.master = mix::throw(self.riding.fader(doc, i, self.cursor));
+        }
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
         let tracks = doc.tracks.iter().zip(&self.surfaces.ids).enumerate();
         // As in the Mix window, without hidden tracks and closed folders.
