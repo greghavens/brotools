@@ -115,6 +115,10 @@ impl Studio {
             self.status = "Error · open a session".into();
             return;
         };
+        if let Err(e) = doc.require_conductor() {
+            self.status = format!("Error · {e}");
+            return;
+        }
         let clip = || Some(self.area().ok()?.range);
         let range = self.time_range().or_else(clip);
         let range = range.unwrap_or_else(|| self.edited());
