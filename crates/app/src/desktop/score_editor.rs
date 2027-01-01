@@ -1175,7 +1175,7 @@ impl Studio {
             ui.checkbox(&mut sheet.ended, "Double Bar");
             let export = Button::new("Export MusicXML…");
             sheet.export = ui.add_enabled(!ed.shown.is_empty(), export).clicked();
-            let print = Button::new("Print Score…").shortcut_text("Ctrl+P");
+            let print = key_table::button(ui, "Print Score…", "Ctrl+P");
             sheet.asks[1] |= ui.add_enabled(!ed.shown.is_empty(), print).clicked();
             ui.separator();
             for (name, by) in [("−", 0.8), ("+", 1.25)] {
