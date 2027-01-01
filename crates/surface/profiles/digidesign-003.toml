@@ -1,0 +1,6 @@
+schema = 1
+name = "Digidesign 003"
+status = "unverified"
+note = "Linux only. Leave MIDI mode off and choose the port with the name of the console and \"(direct)\", for both directions. Never tried with a real console."
+protocol = "digi003"
+units = 1
