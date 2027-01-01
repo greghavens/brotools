@@ -517,7 +517,7 @@ impl Studio {
             p.item(ui, fits, "Timeline Selection", "Alt+Shift+U", fit);
         });
         ui.menu_button("Automation", |ui| {
-            later(ui, &["Copy to Send…"]);
+            p.item(ui, open, "Copy to Send…", "", Do::Ask(Self::ask_copy_send));
             let lane = self.chosen_lane().is_some();
             let thin = Do::Ask(|s| s.snapshot(Shot::Thin, Which::Current));
             p.item(ui, lane && ranged, "Thin", "", thin);
