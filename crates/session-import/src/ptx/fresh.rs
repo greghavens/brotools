@@ -196,14 +196,22 @@ pub(super) fn write_markers(raw: &[u8], all: &[Location]) -> Result<Vec<u8>> {
         Ok(Some(mixer)) => mixer.strips.len(),
         _ => return Err("the file has no mixer".into()),
     };
-    let [bare, one] = [0, 1].map(|n| marker(1, ("", 0), n, [0; 16], COLOR).size());
-    let each = strips
-        .checked_mul(one - bare)
-        .and_then(|n| n.checked_add(bare));
-    let all_rows = each.and_then(|n| n.checked_mul(all.len()));
+    let models = [0, 1].map(|n| marker(1, ("", 0), n, [0; 16], COLOR));
+    let rows = |[bare, one]: [usize; 2]| {
+        let each = strips.checked_mul(one - bare)?.checked_add(bare)?;
+        each.checked_mul(all.len())
+    };
+    let all_rows = rows(models.each_ref().map(Node::size));
     let mut names = all.iter().map(|l| l.name.len());
     let bytes = all_rows.and_then(|n| names.try_fold(n, usize::checked_add));
-    let blocks = strips.checked_add(1).and_then(|n| n.checked_mul(all.len()));
+    let blocks = |m: &Node| {
+        1 + m
+            .parts
+            .iter()
+            .filter(|p| matches!(p, Part::Node(_)))
+            .count()
+    };
+    let blocks = rows(models.each_ref().map(blocks));
     fits(raw, bytes, blocks)?;
     let own = sha256(raw);
     let clock = Clock::new(doc.rate, &doc.tempos);
