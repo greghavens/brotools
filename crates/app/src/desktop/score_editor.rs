@@ -795,25 +795,34 @@ impl View<'_> {
                     }
                 }
                 if s == 0 {
-                    for (n, (tick, label)) in own.chords.iter().enumerate() {
-                        let x = self.x(*tick);
-                        let next = own.chords.get(n + 1).map_or_else(
-                            || self.spot(self.edges[bar - first + 1], low).x,
-                            |m| self.x(m.0),
-                        );
-                        let width = next - x;
-                        if width < space {
-                            continue;
-                        }
+                    let mut x = self.x(own.ticks.start);
+                    let right = self.spot(self.edges[bar - first + 1], low).x;
+                    let width = |label: &str| {
+                        p.layout_no_wrap(label.to_owned(), FontId::proportional(1.65 * space), INK)
+                            .size()
+                            .x
+                            + space * 0.5
+                    };
+                    let mut left = own
+                        .chords
+                        .iter()
+                        .map(|(_, label)| width(label))
+                        .sum::<f32>();
+                    let scale = ((right - x) / left.max(1.)).clamp(0.01, 1.);
+                    for (tick, label) in &own.chords {
+                        // Stay at the tick whenever the rest of this bar still fits.
+                        x = x.max(self.x(*tick).min(right - left * scale));
                         let at = pos2(x, self.spot(0., low - 6.8 * SPACE).y);
-                        let rect = Rect::from_min_size(at, vec2(width, 2. * space));
-                        p.with_clip_rect(rect.intersect(p.clip_rect())).text(
+                        p.text(
                             at,
                             Align2::LEFT_TOP,
                             label,
-                            FontId::proportional(1.65 * space),
+                            FontId::proportional(1.65 * space * scale),
                             INK,
                         );
+                        let used = width(label);
+                        left -= used;
+                        x += used * scale;
                     }
                 }
                 let voices = pages.engraved(stave, bar);
