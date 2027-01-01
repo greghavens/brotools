@@ -9,8 +9,14 @@ use super::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-const PTX_MAKER: &str = str::from_utf8(&[65, 86, 73, 68]).unwrap();
-const PTX_MAKER_MIXED: &str = str::from_utf8(&[65, 118, 105, 100]).unwrap();
+const PTX_MAKER: &str = match str::from_utf8(&[65, 86, 73, 68]) {
+    Ok(id) => id,
+    Err(_) => panic!("invalid manufacturer code"),
+};
+const PTX_MAKER_MIXED: &str = match str::from_utf8(&[65, 118, 105, 100]) {
+    Ok(id) => id,
+    Err(_) => panic!("invalid manufacturer code"),
+};
 type Id = [u8; 8];
 type Pair = [f64; 2];
 /// Position of the left input and, on a stereo strip, of the right one.
