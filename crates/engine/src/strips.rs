@@ -36,6 +36,9 @@ pub struct Strips {
     scales: Vec<(u64, u16)>,
     /// Where the timeline is, for effects that follow its keys.
     pub now: u64,
+    /// That at the last block, and how far plug-ins that follow the tempo are. They go
+    /// on from there while nothing plays.
+    paced: [u64; 2],
     /// The first set that messages for each track may be from, if that is not
     /// the one of these strips.
     since: Since,
@@ -118,7 +121,12 @@ impl Session {
             let track = self.tracks.get(*i).filter(|t| t.midi.is_some());
             track.is_some_and(|t| t.inserts.iter().any(|i| i.plugin == "pitchcontrol"))
         };
-        let keys = heard.iter().any(tuned);
+        // So do plug-ins that go by the tempo and the meter.
+        let timed = |i: &usize| {
+            let track = self.tracks.get(*i).filter(|t| t.frozen.is_none());
+            track.is_some_and(|t| t.inserts.iter().any(plugins::Insert::follows_tempo))
+        };
+        let keys = heard.iter().any(tuned) || reached.iter().any(timed);
         let strip = |(i, track): (usize, &Track)| {
             let midi = track.midi.as_ref();
             let midi = midi.filter(|_| keys || heard.contains(&i));
@@ -248,6 +256,7 @@ impl Session {
             cuts: self.tracks.iter().map(|_| AtomicU64::new(0)).collect(),
             scales,
             now: 0,
+            paced: [0; 2],
             since: vec![None; self.tracks.len()].into(),
             shapes: shapes.unwrap_or_default().into(),
             names: self.tracks.iter().map(|t| t.name.clone()).collect(),
@@ -443,7 +452,7 @@ impl Strips {
             };
             self.shut[i] = !stays;
         }
-        self.at = old.at;
+        (self.at, self.paced) = (old.at, old.paced);
         self.wait = graph.latency;
     }
     /// See `Player::lead`. That goes for which tracks are open as well, so
@@ -595,6 +604,9 @@ impl Strips {
                 t.retarget(level, glide);
             }
         }
+        if self.paced[0] != self.now {
+            self.paced = [self.now; 2];
+        }
         let tiles = out.chunks_mut(TILE).zip(buses.chunks_mut(TILE));
         for (n, (tile, bus)) in tiles.enumerate() {
             let count = tile.len();
@@ -611,6 +623,8 @@ impl Strips {
                 hand.mix(&mut graph.buffers[hand.track][..count]);
             }
             let next = self.at + count as u64;
+            graph.pace_from(self.paced[1]);
+            self.paced[1] += count as u64;
             graph.sum(
                 (tile, n * TILE),
                 self.at..next,
