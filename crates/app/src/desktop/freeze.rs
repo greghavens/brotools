@@ -1,12 +1,14 @@
 //! Freeze, Commit and Bounce of tracks and of the mix: what the buttons and
 //! menus ask for, the dialogs, and the render that runs beside the window.
 use super::*;
+mod compressed;
 mod presets;
 use brotools_engine::{
     Bounce, Cancelled, Clip, Commit, CommitSource, Committed, Depth, Device, Format, Kind,
     MOST_SOURCES, MixSource, Mixdown, NewFile, Pace, Printing, Quality, Reserved, Track, Watch,
     discard,
 };
+use compressed::CopyFormat;
 use egui::{Key as Button, Modifiers};
 pub(super) use presets::Preset;
 use skin::*;
@@ -67,6 +69,7 @@ pub(super) struct Freezer {
     commit: Commit,
     bounce: Bounce,
     mix: Mixdown,
+    listening: Option<CopyFormat>,
     /// What the mix is made of, and all there is to choose from.
     sources: Vec<Source>,
     offered: Vec<Source>,
@@ -114,6 +117,7 @@ impl Default for Freezer {
                 depth: Depth::Int24,
                 flac: false,
             },
+            listening: None,
             mix: Mixdown {
                 sources: vec![],
                 range: None,
@@ -689,6 +693,7 @@ impl Studio {
             self.freezer.mix.name = name.to_string_lossy().into_owned();
         }
         (self.freezer.sources, self.freezer.offered) = (sources, offered);
+        self.freezer.listening = None;
         self.freezer.open = Some(Dialog::Mix);
     }
     pub(super) fn ask_movie_bounce(&mut self) {
@@ -950,7 +955,8 @@ impl Studio {
                 (options.range, options.folder) = (range, folder);
                 let sources = self.freezer.sources.iter();
                 options.sources = sources.map(|s| s.0.clone()).collect();
-                let import = self.freezer.import;
+                let listening = self.freezer.listening.filter(|_| !options.flac);
+                let import = self.freezer.import && listening.is_none();
                 let (to, from) = std::sync::mpsc::channel();
                 let heard = !self.freezer.offline || self.needs_real_time();
                 let mut channels = 0;
@@ -974,12 +980,15 @@ impl Studio {
                         channels,
                         most: overdub::CHUNK,
                     };
-                    let files = match heard {
+                    let mut files = match heard {
                         true => {
                             doc.bounce_heard(path, pool, &options, reserved, (watch, device))?
                         }
                         false => doc.bounce_mix(path, pool, &options, reserved, watch)?,
                     };
+                    if let Some(codec) = listening {
+                        codec.append(&mut files, reserved, watch)?;
+                    }
                     let clips = listed(doc, path, &files, &options.range, import, watch)?;
                     Ok(Committed {
                         files,
@@ -1271,7 +1280,28 @@ impl Freezer {
         ui.add_space(4.);
         ui.checkbox(&mut self.mix.stems, "Stems: One File per Track")
             .on_hover_text("Writes each track that plays or sends into a source by itself");
-        let fits = self.mix.rate.is_none() && !self.mix.flac;
+        if self.mix.flac {
+            self.listening = None;
+        } else {
+            ui.horizontal(|ui| {
+                ui.label("Listening copy:");
+                choice(
+                    ui,
+                    "listening copy",
+                    &mut self.listening,
+                    &[
+                        (None, "None"),
+                        (Some(CopyFormat::Mp3), "MP3"),
+                        (Some(CopyFormat::Vorbis), "Ogg Vorbis"),
+                        (Some(CopyFormat::Aac), "AAC (M4A)"),
+                    ],
+                );
+            });
+            if self.listening.is_some() {
+                ui.label("Uses local FFmpeg for mono or stereo WAV at 44.1 or 48 kHz. A failed encode cancels the bounce.");
+            }
+        }
+        let fits = self.mix.rate.is_none() && !self.mix.flac && self.listening.is_none();
         import_after(ui, &mut self.import, fits);
         let mut on = self.offline && !self.outside;
         let tick = ui.add_enabled(!self.outside, egui::Checkbox::new(&mut on, "Offline"));
