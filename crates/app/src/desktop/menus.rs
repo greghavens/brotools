@@ -207,7 +207,16 @@ impl Studio {
                         ui.close();
                         self.universe.open ^= true;
                     }
-                    later(ui, &["MIDI Editor", "Clip Effects"]);
+                    let docked = self.dock_open();
+                    let button = egui::Button::new("MIDI Editor").selected(docked);
+                    if ui
+                        .add_enabled(docked || self.midi_track().is_some(), button)
+                        .clicked()
+                    {
+                        self.toggle_dock();
+                        ui.close();
+                    }
+                    later(ui, &["Clip Effects"]);
                 });
                 ui.menu_button("Clip", |ui| self.clip_shows(ui));
                 ui.menu_button("Waveforms", |ui| self.waves_menu(ui));
@@ -492,7 +501,7 @@ impl Studio {
                         self.view = view;
                     }
                 }
-                let shown = !self.editors.open.is_empty();
+                let shown = self.editors.open.iter().any(|ed| ed.target);
                 let midi = self.midi_track();
                 let button = egui::Button::new("MIDI Editor")
                     .shortcut_text(key_table::shown_as(
