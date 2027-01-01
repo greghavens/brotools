@@ -238,17 +238,15 @@ impl Studio {
         if self.board.focus == focus::Focus::Commands {
             keys.push((alt, Key::E, Look::Toggle));
         }
-        // Only a Mac reports the key that these need.
-        if let Some(start) = edit_menus::START {
-            keys.extend([
-                (all | start, closer, Look::Selection),
-                (all | start, wider, Look::Whole(false)),
-                (all | alt | start, wider, Look::Plain),
-                (alt | start, Key::A, Look::Whole(false)),
-                (alt | start, Key::F, Look::Selection),
-                (alt | start, Key::E, Look::Toggle),
-            ]);
-        }
+        let start = start::START;
+        keys.extend([
+            (all | start, closer, Look::Selection),
+            (all | start, wider, Look::Whole(false)),
+            (all | alt | start, wider, Look::Plain),
+            (alt | start, Key::A, Look::Whole(false)),
+            (alt | start, Key::F, Look::Selection),
+            (alt | start, Key::E, Look::Toggle),
+        ]);
         let find = |e: &egui::Event| {
             let egui::Event::Key {
                 key,
@@ -262,7 +260,7 @@ impl Studio {
             };
             let hit = keys
                 .iter()
-                .find(|k| k.1 == *key && modifiers.matches_exact(k.0));
+                .find(|k| k.1 == *key && start::exact(*modifiers, k.0));
             hit.map(|k| (k.2, *repeat))
         };
         let struck = ctx.input_mut(|i| {
