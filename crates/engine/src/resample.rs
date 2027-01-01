@@ -441,11 +441,15 @@ mod notes {
             }
         };
         let found = chunks(from, aiff, watch)?;
+        let mut stamps = found.iter().filter(|c| &c.0 == b"bext");
+        if stamps.next().is_some_and(|c| c.1.len() < 602) || stamps.next().is_some() {
+            return Err("duplicate or incomplete bext".into());
+        }
         // That of an AIFF is at its beginning.
         let time = match aiff {
             true => wav::time_reference(from)?,
             false => found.iter().find(|c| &c.0 == b"bext").and_then(|(_, b)| {
-                let told = b.get(338..346).filter(|_| b.len() >= 602)?;
+                let told = b.get(338..346)?;
                 Some(u64::from_le_bytes(told.try_into().ok()?))
             }),
         };
@@ -537,19 +541,17 @@ mod notes {
             }
         }
         let held = to.seek(SeekFrom::End(0))?;
-        let size = u32::try_from(held + all.len() as u64 - 8);
-        // Better without its notes than a file that is too large.
-        if let Ok(size) = size.or(Err(()))
-            && !all.is_empty()
-        {
-            to.write_all(&all)?;
-            to.seek(SeekFrom::Start(4))?;
-            to.write_all(&if aiff {
-                size.to_be_bytes()
-            } else {
-                size.to_le_bytes()
-            })?;
+        if all.is_empty() {
+            return Ok(());
         }
+        let size = u32::try_from(held + all.len() as u64 - 8)
+            .map_err(|_| "the converted file has no room for its markers and notes")?;
+        to.write_all(&all)?;
+        to.seek(SeekFrom::Start(4))?;
+        to.write_all(&match aiff {
+            true => size.to_be_bytes(),
+            false => size.to_le_bytes(),
+        })?;
         Ok(())
     }
 }
