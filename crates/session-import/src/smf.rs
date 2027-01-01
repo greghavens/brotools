@@ -204,6 +204,11 @@ fn var(out: &mut Vec<u8>, value: u32) {
 
 /// Emit canonical explicit status bytes, retaining same-tick order and all payloads.
 pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
+    if doc.has_midi_properties() {
+        return Err(
+            "Write or clear MIDI Real-Time Properties before exporting a MIDI file.".into(),
+        );
+    }
     Score::compile(doc)?;
     if !doc.grouping.tempo_links.is_empty() {
         return Err("A MIDI file cannot store continuous tempo interpolation. Save the native session or replace the ramps with stepped events first.".into());

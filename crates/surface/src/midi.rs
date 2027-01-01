@@ -480,6 +480,27 @@ pub struct Speaks {
     pub twin: Option<String>,
     pub possible_inputs: Vec<String>,
 }
+impl Speaks {
+    /// Called only by the Event List Send button, outside the audio thread.
+    pub fn send_exclusive(&self, data: &[u8]) -> Result<(), String> {
+        if data.is_empty()
+            || data.len() > 4096
+            || data.iter().any(|&b| b > 127)
+            || (data[0] == 0 && data.len() < 3)
+        {
+            return Err("invalid system exclusive payload".into());
+        }
+        let mut line = say(&self.name, true)?;
+        if line.port != self.port || line.since != self.since {
+            return Err("the selected output changed. Scan outputs again".into());
+        }
+        let mut bytes = Vec::with_capacity(data.len() + 2);
+        bytes.push(0xf0);
+        bytes.extend_from_slice(data);
+        bytes.push(0xf7);
+        line.send(&bytes)
+    }
+}
 /// All outputs, with what belongs to them.
 pub fn speakers() -> Result<Vec<Speaks>, String> {
     let _turn = turn();

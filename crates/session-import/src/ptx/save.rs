@@ -798,7 +798,7 @@ pub(super) const GROUPS: &str = "Groups";
 /// What a track has beside its sound, and whether two tracks agree in it. Every
 /// part has a name of its own, so that the user reads exactly what gets lost.
 /// The mark only lives while the program runs.
-fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 18] {
+fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 19] {
     let TrackProps {
         folder,
         within,
@@ -820,6 +820,7 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 18] {
         elastic,
         real_time,
         notation,
+        midi_properties,
         surround,
         timebase,
         // Its places are as it has them now.
@@ -864,6 +865,10 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 18] {
             (*elastic, *real_time) == (b.elastic, b.real_time),
         ),
         ("notation display", *notation == b.notation),
+        (
+            "MIDI Real-Time Properties",
+            *midi_properties == b.midi_properties,
+        ),
         ("surround position", *surround == b.surround),
         ("timebase", *timebase == b.timebase),
     ]

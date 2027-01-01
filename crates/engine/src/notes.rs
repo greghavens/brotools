@@ -360,6 +360,30 @@ impl Session {
         events.filter(own).cloned().collect()
     }
 
+    /// Replace only the bytes. Continuations and opaque escape packets stay intact.
+    pub fn replace_exclusive(&mut self, track: usize, index: usize, data: Vec<u8>) -> Result<()> {
+        let event = self
+            .tracks
+            .get(track)
+            .and_then(|t| t.midi.as_ref())
+            .and_then(|m| m.events.get(index))
+            .ok_or("missing MIDI event")?;
+        let complete = |bytes: &[u8]| {
+            bytes.strip_suffix(&[0xf7]).is_some_and(|payload| {
+                !payload.is_empty()
+                    && payload.len() <= 4096
+                    && payload.iter().all(|&b| b <= 127)
+                    && (payload[0] != 0 || payload.len() >= 3)
+            })
+        };
+        if event.status != 0xf0 || !complete(&event.data) || !complete(&data) {
+            return Err("expected a complete system exclusive message".into());
+        }
+        if event.data == data {
+            return Ok(());
+        }
+        self.replace_events(track, |_| false, |events| events[index].data = data)
+    }
     /// Insert a single non-note message from the MIDI Event List.
     pub fn insert_message(&mut self, track: usize, event: Event) -> Result<usize> {
         let exclusive = event.status == 0xf0

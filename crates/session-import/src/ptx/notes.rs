@@ -424,8 +424,11 @@ fn chunk(phrase: &Phrase, id: &Id) -> Result<Vec<u8>> {
     framed(b"MdChun", 1, all.concat())
 }
 /// The row of a clip with these notes.
-fn clip(phrase: &Phrase, chunk: usize) -> Result<Node> {
-    let (long, place) = (packed(phrase.end - phrase.at), packed(phrase.at));
+fn clip(phrase: &Phrase, chunk: usize, origin: u64) -> Result<Node> {
+    let at = origin
+        .checked_add(phrase.at)
+        .ok_or("MIDI clip position overflow")?;
+    let (long, place) = (packed(phrase.end - phrase.at), packed(at));
     let mut core = text(&phrase.name);
     let width = place.len() as u8;
     core.extend([1, 0x51, (long.len() as u8) << 4, width << 4 | width, 0]);
@@ -441,7 +444,7 @@ fn clip(phrase: &Phrase, chunk: usize) -> Result<Node> {
     Ok(node(0x2633, 1, parts))
 }
 /// The row of a track with its clips, which count from `first` on.
-fn playlist(name: &str, phrases: &[Phrase], first: usize) -> Result<Node> {
+fn playlist(name: &str, phrases: &[Phrase], first: usize, origin: u64) -> Result<Node> {
     let mut head = text(name);
     head.extend(u32::try_from(phrases.len())?.to_le_bytes());
     let mut parts = vec![bytes(head)];
@@ -449,7 +452,11 @@ fn playlist(name: &str, phrases: &[Phrase], first: usize) -> Result<Node> {
         let mut core = vec![0; 2];
         core.extend(u32::try_from(n)?.to_le_bytes());
         core.push(0);
-        core.extend(musical(TICK_ORIGIN + phrase.at));
+        let at = TICK_ORIGIN
+            .checked_add(origin)
+            .and_then(|t| t.checked_add(phrase.at))
+            .ok_or("MIDI placement overflow")?;
+        core.extend(musical(at));
         core.extend([3, 0xfe, 0xff, 0, 0, 1, 0]);
         core.extend([0xff; 8]);
         core.extend([0; 5]);
@@ -610,6 +617,7 @@ fn listed(tree: &mut tree::Document, id: &Id) -> Result<()> {
 /// their strips, or fails if they do not open as they were written.
 pub(super) fn write(raw: &[u8], tracks: &mut [(String, Part)]) -> Result<Vec<u8>> {
     let doc = Document::decode(raw)?;
+    let origin = u64::try_from(doc.song_tick())?;
     let mixer = doc.mixer?.ok_or("the file has no mixer")?;
     let mut tree = tree::Document::read(raw)?;
     let seed = sha256(raw);
@@ -626,12 +634,12 @@ pub(super) fn write(raw: &[u8], tracks: &mut [(String, Part)]) -> Result<Vec<u8>
         let color = look.color.unwrap_or(looks::NONE);
         looks::put(own, Some(&look.comments), Some(color))?;
         listed(&mut tree, &mixer.strips[n].id)?;
-        lists.push(playlist(name, phrases, clips.len())?);
+        lists.push(playlist(name, phrases, clips.len(), origin)?);
         for phrase in phrases {
             let n = clips.len();
             let id = super::add::identifier(&format!("{seed} notes {n}"));
             chunks.push(chunk(phrase, &id)?);
-            clips.push(clip(phrase, n)?);
+            clips.push(clip(phrase, n, origin)?);
         }
     }
     let list = |kind, rows: Vec<Node>| -> Result<Node> {

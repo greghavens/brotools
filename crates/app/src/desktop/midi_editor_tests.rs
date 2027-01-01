@@ -1013,6 +1013,39 @@ fn a_spot_dialog_keeps_ticks_the_counter_cannot_show() {
 }
 #[test]
 fn undo_from_a_window_keeps_it_on_its_track() {
+    let mut bad = Rig::new(&[note(60, 0, 480), note(126, 480, 480)]);
+    let unchanged = bad.studio.doc.clone();
+    let invalid = brotools_engine::MidiProperties {
+        transpose: 2,
+        ..Default::default()
+    };
+    assert!(bad.studio.set_midi_properties(0, invalid, true).is_err());
+    assert_eq!(bad.studio.doc, unchanged);
+    assert_eq!(bad.steps(), 0);
+    let mut preview = Rig::new(&[note(60, 0, 480)]);
+    let controls = brotools_engine::MidiProperties {
+        transpose: 7,
+        ..Default::default()
+    };
+    preview
+        .studio
+        .set_midi_properties(0, controls, false)
+        .unwrap();
+    assert_eq!(preview.studio.score.notes[0][0].key, 60);
+    let heard = preview.studio.doc.as_ref().unwrap().heard().unwrap();
+    assert_eq!(
+        brotools_engine::midi::Score::compile(&heard).unwrap().notes[0][0].key,
+        67
+    );
+    preview
+        .studio
+        .set_midi_properties(0, controls, true)
+        .unwrap();
+    assert_eq!(preview.studio.score.notes[0][0].key, 67);
+    assert!(!preview.studio.doc.as_ref().unwrap().has_midi_properties());
+    preview.studio.action(Action::Undo(false));
+    assert_eq!(preview.studio.score.notes[0][0].key, 60);
+    assert!(preview.studio.doc.as_ref().unwrap().has_midi_properties());
     let mut rig = Rig::new(&[note(60, 0, 480)]);
     let before = rig.studio.doc.clone().unwrap();
     // B is the second track, and one in front of it moves it along.

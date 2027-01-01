@@ -169,6 +169,10 @@ pub(super) struct Document {
     /// What belongs to the same notes.
     pub controls: Vec<Controls>,
     pub tempos: Vec<Tempo>,
+    /// Original sample of a verified first tempo, even if MIDI starts earlier.
+    pub first_tempo_sample: u64,
+    /// Sample of the first bar when the signed musical positions can be rebased.
+    pub song_start: u64,
     pub markers: Vec<Marker>,
     pub gains: bool,
     /// The list of clip gain, as far as clips name its entries.
@@ -182,6 +186,14 @@ pub(super) struct Document {
 }
 
 impl Document {
+    pub fn song_tick(&self) -> i64 {
+        if self.song_start == 0 {
+            0
+        } else {
+            self.tempos[0].at
+        }
+    }
+
     pub fn decode(raw: &[u8]) -> Result<Self> {
         let c = Container::parse(raw)?;
         let format = c.top(0x1028)?.ok_or("session lacks a format record")?;
@@ -201,6 +213,19 @@ impl Document {
         let playlists = rows(&c, 0x1054, 0x1052, |c, b| playlist(c, b, 0x1050))?;
         let tracks = rows(&c, 0x1015, 0x1014, track)?;
         let (notes, controls) = notes(&c)?;
+        let midi_playlists = rows(&c, 0x1058, 0x1057, |c, b| playlist(c, b, 0x1056))?;
+        let (tempos, first_tempo_sample) = tempos(&c, rate)?;
+        let mut song_start = first_tempo_sample;
+        // Native event ticks cannot be negative. Keep the absolute clock if any
+        // playlist starts before bar one, so a pickup stays audible.
+        if song_start != 0
+            && midi_playlists
+                .iter()
+                .flat_map(|p| &p.events)
+                .any(|e| !matches!(e.at, Position::Ticks(tick) if tick >= tempos[0].at))
+        {
+            song_start = 0;
+        }
         let doc = Self {
             rate,
             media: media(&c)?,
@@ -210,11 +235,13 @@ impl Document {
             midi_clips: rows(&c, 0x2634, 0x2633, midi_clip)?,
             fades: rows(&c, 0x2630, 0x262f, fade)?,
             playlists,
-            midi_playlists: rows(&c, 0x1058, 0x1057, |c, b| playlist(c, b, 0x1056))?,
+            midi_playlists,
             tracks,
             notes,
             controls,
-            tempos: tempos(&c)?,
+            tempos,
+            first_tempo_sample,
+            song_start,
             markers: markers(&c)?,
             plugins,
             mixer,
@@ -611,26 +638,49 @@ fn controls(data: &[u8]) -> Controls {
     out.moves.sort_by_key(|c| c.at);
     out
 }
-fn tempos(c: &Container) -> Result<Vec<Tempo>> {
+fn tempos(c: &Container, rate: u32) -> Result<(Vec<Tempo>, u64)> {
     let Some(block) = c.top(0x2028)? else {
-        return Ok(vec![]);
+        return Ok((vec![], 0));
     };
+    let mut start = 0;
     let data = c.read(block).rest();
     let mut out = Vec::<Tempo>::new();
     let mut at = 0;
     while let Some(found) = data[at..].windows(5).position(|w| w == b"TMS\x01\0") {
         let mut r = Cursor::new(&data[at + found..]);
-        r.skip(19)?;
+        r.skip(5)?;
+        let size = r.u32()?;
+        let mark = r.take(2)?;
+        let sample = r.u64()?;
         let tick = musical(r.uint(8)?)?;
-        r.skip(2)?;
+        let second_mark = r.take(2)?;
         let bpm = f64::from_bits(r.u64()?);
         if !(5. ..=1000.).contains(&bpm) || out.last().is_some_and(|t| t.at >= tick) {
             return Err("unsupported tempo event".into());
         }
+        // Accept only the known constant quarter-note layout when the sample
+        // and tick describe the same instant to the nearest frame.
+        if out.is_empty()
+            && tick > 0
+            && rate == 48_000
+            && size == 20
+            && data[..found].ends_with(b"Const\x01\0\x2e\0\0\0")
+            && mark == [0, 1]
+            && second_mark == mark
+            && data.starts_with(b"Tempo\x02\0")
+            && data.ends_with(&f64::from(rate).to_le_bytes())
+            && r.rest().starts_with(&TICKS_PER_QUARTER.to_le_bytes())
+            && sample <= super::MAX_FRAME
+            && (tick as f64 / TICKS_PER_QUARTER as f64 * (60. / bpm) * f64::from(rate)).round()
+                as u64
+                == sample
+        {
+            start = sample;
+        }
         out.push(Tempo { at: tick, bpm });
         at += found + 5;
     }
-    Ok(out)
+    Ok((out, start))
 }
 fn markers(c: &Container) -> Result<Vec<Marker>> {
     let Some(block) = c.top(0x2030)? else {

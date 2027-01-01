@@ -13,15 +13,13 @@ use super::{
     simple, tree,
 };
 use brotools_engine::{
-    Clip, Kind, MediaPool, Pan, Result, Session, Track, file_sha256, inspect_wav, midi::Score,
-    publish_folder,
+    Clip, Kind, MediaPool, Pan, Result, Session, Track, file_sha256, midi::Score, publish_folder,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::{Duration, UNIX_EPOCH},
 };
 
 /// Made by the generator of the tests, never by another program. Each has recordings of
@@ -36,13 +34,16 @@ pub(super) const SKELETONS: [&[u8]; 7] = [
     include_bytes!("skeleton-6.dat"),
     include_bytes!("skeleton-7.dat"),
 ];
+#[cfg(test)]
 pub(super) const DEPTHS: [u16; 3] = [16, 24, 32];
+#[cfg(test)]
 pub(super) const BLANK: u32 = 480;
 /// When they were last changed, in seconds. The document says it too.
+#[cfg(test)]
 pub(super) const BLANK_DATE: u64 = 1_767_225_600;
-const RATE: u32 = 48_000;
 /// The recordings that a skeleton lists, with their channels and depths. They are as long
 /// as it says, and silent.
+#[cfg(test)]
 pub(super) fn blanks(depths: usize) -> Vec<(String, u16, u16)> {
     let own = DEPTHS.into_iter().enumerate();
     let own = own.filter(|(n, _)| depths & (1 << n) != 0);
@@ -121,17 +122,24 @@ fn taken(to: &Path) -> Box<dyn std::error::Error> {
     format!("{} exists already, choose a new name", to.display()).into()
 }
 
-/// The skeleton at this sample rate.
-fn skeleton(depths: usize, rate: u32) -> Result<Vec<u8>> {
-    if rate == RATE {
-        return Ok(SKELETONS[depths - 1].to_vec());
-    }
-    let mut tree = tree::Document::read(SKELETONS[depths - 1])?;
+/// Discard the generator's models before any real clips are numbered. This
+/// only edits our bundled skeleton. No user file is matched by name or length.
+fn skeleton(rate: u32) -> Result<Vec<u8>> {
+    let mut tree = tree::Document::read(SKELETONS[0])?;
     let format = tree.table(0x1028)?.flat()?;
     format[2..6].copy_from_slice(&rate.to_le_bytes());
-    for record in tree.table(0x1004)?.nodes().filter(|n| n.kind == 0x1003) {
-        record.child(0x1001)?.flat()?[..4].copy_from_slice(&rate.to_le_bytes());
+    let list = tree.table(0x1004)?;
+    list.head(4)?[..4].copy_from_slice(&0u32.to_le_bytes());
+    list.parts.retain(|p| !p.is(0x1003));
+    // Keep just the first name row, the root Audio Files folder.
+    let names = list.child(0x103a)?.flat()?;
+    let root = b"Audio Files";
+    if names.get(13..13 + root.len()) != Some(root) {
+        return Err("missing Audio Files folder in generated session".into());
     }
+    names.truncate(13 + root.len() + 4);
+    names[..4].copy_from_slice(&1u32.to_le_bytes());
+    tree.table(0x262a)?.refill(0, 0x2629, vec![], true)?;
     tree.write()
 }
 /// The document with the name of each track as the title of its strip, which otherwise
@@ -150,25 +158,6 @@ fn titled(raw: &[u8]) -> Result<Vec<u8>> {
     }
     tree.write()
 }
-/// A silent recording.
-fn silence(channels: u16, bits: u16, rate: u32) -> Vec<u8> {
-    let frame = channels * bits / 8;
-    let size = BLANK * u32::from(frame);
-    let mut out = b"RIFF".to_vec();
-    out.extend((36 + size).to_le_bytes());
-    out.extend(b"WAVEfmt \x10\0\0\0");
-    out.extend((if bits == 32 { 3u16 } else { 1 }).to_le_bytes());
-    out.extend(channels.to_le_bytes());
-    out.extend(rate.to_le_bytes());
-    out.extend((rate * u32::from(frame)).to_le_bytes());
-    out.extend(frame.to_le_bytes());
-    out.extend(bits.to_le_bytes());
-    out.extend(b"data");
-    out.extend(size.to_le_bytes());
-    out.resize(44 + size as usize, 0);
-    out
-}
-
 /// Why an Aux Input cannot go along, if so. Those that do have two channels, as all that
 /// were seen with a bus.
 fn no_bus(t: &Track) -> Option<&'static str> {
@@ -272,8 +261,7 @@ fn collect(
     let made = plain.collect_with_pool(project, &folder, None, Some(pool))?;
     let made = Session::load(&made)?;
     let home = project.parent().unwrap_or(Path::new(""));
-    let mut names = blanks(7).into_iter().map(|b| b.0.to_lowercase());
-    let mut names = names.by_ref().collect::<BTreeSet<_>>();
+    let mut names = BTreeSet::new();
     let mut done = BTreeMap::<PathBuf, PathBuf>::new();
     // Equal files are collected once, but each one is a recording of its own.
     let mut staged = BTreeMap::<PathBuf, PathBuf>::new();
@@ -387,7 +375,7 @@ pub fn export(
         // Already listed with the tempo map above.
         now.grouping.tempo_links.clear();
     }
-    let views = super::without_views(&mut now).into_iter();
+    let views = super::without_views(&mut now)?.into_iter();
     missing.extend(views.map(Into::into));
     let mut markers = Vec::new();
     for mut place in std::mem::take(&mut now.locations) {
@@ -484,28 +472,6 @@ pub fn export(
         let why = recordings::refusal(media, &home, rate)?;
         Ok(why.map(|w| w.trim_start_matches("new recording, ").to_owned()))
     })?;
-    let mut depths = 0;
-    for (media, _) in now
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .flat_map(Clip::files)
-    {
-        let (spec, _) = inspect_wav(&home.join(media))?;
-        let n = DEPTHS.iter().position(|b| *b == spec.bits_per_sample);
-        depths |= 1 << n.ok_or("a recording has an unknown depth")?;
-    }
-    let depths = depths.max(1);
-    for (name, channels, bits) in blanks(depths) {
-        let silent = silence(channels, bits, rate);
-        let file = audio.join(name);
-        publish(&file, |f| Ok(f.write_all(&silent)?), || Ok(()))?;
-        let at = UNIX_EPOCH + Duration::from_secs(BLANK_DATE);
-        fs::File::options()
-            .write(true)
-            .open(file)?
-            .set_modified(at)?;
-    }
     // Places of their levels are those of the format from here on.
     if now.pan_depth != Default::default() {
         missing.push("Pan depth".to_owned().into());
@@ -513,10 +479,13 @@ pub fn export(
     }
     let path = home.join(name).with_added_extension("ptx");
     let project = path.with_extension("brotools");
-    let mut raw = skeleton(depths, rate)?;
+    let mut raw = skeleton(rate)?;
     if !tempos.is_empty() {
-        match fresh::write_tempos(&raw, &tempos, (&home, &project)) {
-            Ok(bytes) => raw = bytes,
+        match fresh::write_tempos(&raw, &tempos, score.start(), (&home, &project)) {
+            Ok(bytes) => {
+                raw = bytes;
+                now.song = super::song_origin(score.start());
+            }
             // The notes would be somewhere else.
             Err(e) if !played.is_empty() => return Err(e),
             Err(e) => missing.push(format!("Tempo map, because {e}").into()),
@@ -712,6 +681,9 @@ pub fn export(
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
     let opened = crate::open(&path, &Default::default())?;
+    if now.song.is_some() && Score::compile(&opened.session)?.start() != score.start() {
+        return Err("the song start changed while assembling the session".into());
+    }
     for (name, part) in &instruments {
         let mut there = opened.session.tracks.iter();
         let there = there.position(|t| t.midi.is_some() && t.name == *name);
@@ -724,10 +696,9 @@ pub fn export(
     let clips = opened.session.tracks.iter().flat_map(|t| &t.clips);
     let used = clips.flat_map(Clip::files).filter_map(|f| f.0.file_name());
     let used = used.map(|n| n.to_owned()).collect::<BTreeSet<_>>();
-    let blank = blanks(depths);
     for file in fs::read_dir(&audio)? {
         let name = file?.file_name();
-        if !used.contains(&name) && !blank.iter().any(|b| name == *b.0) {
+        if !used.contains(&name) {
             fs::remove_file(audio.join(name))?;
         }
     }

@@ -106,6 +106,36 @@ fn four() -> Session {
 
 #[test]
 fn velocities_change_in_every_way() -> Result<()> {
+    let mut live = session(&[(119, 219, 65, 110)], &[event(60, 0xb0, &[1, 50])]);
+    let original = live.clone();
+    live.tracks[0].props.midi_properties = brotools_engine::MidiProperties {
+        grid: 16,
+        delay: 48,
+        duration: 150,
+        velocity: 24,
+        transpose: -12,
+    };
+    let json = serde_json::to_string(&live)?;
+    let mut read: Session = serde_json::from_str(&json)?;
+    let heard = read.heard()?;
+    assert_eq!(notes(&heard), [(144, 294, 53, 127)]);
+    assert_eq!(notes(&read), notes(&original));
+    assert_eq!(read.heard_end(0)?, heard.end()?);
+    assert!(!heard.has_midi_properties());
+    let heard = notes(&heard);
+    read.write_midi_properties(0)?;
+    assert!(!read.has_midi_properties());
+    assert_eq!(notes(&read), heard);
+    live.tracks[0].props.midi_properties.delay = -960;
+    let bad = live.clone();
+    assert!(live.heard().is_err());
+    assert!(live.write_midi_properties(0).is_err());
+    assert_eq!(live, bad);
+    let mut chord = session(&[(0, 120, 60, 90), (10, 130, 126, 90)], &[]);
+    chord.tracks[0].props.midi_properties.transpose = 2;
+    let old = chord.clone();
+    assert!(chord.write_midi_properties(0).is_err());
+    assert_eq!(chord, old);
     let mut doc = session(
         &[(0, 120, 60, 90), (60, 180, 60, 70), (240, 480, 64, 110)],
         &[event(30, 0xb0, &[1, 50])],

@@ -806,7 +806,9 @@ pub(super) fn thinned<P: Point>(points: &[P], range: &Range<u64>, share: f64) ->
 impl Track {
     /// Whether it has any automation.
     pub fn rides(&self) -> bool {
-        let own = !(self.gain_points.is_empty() && self.pan_points.is_empty());
+        let own = !(self.gain_points.is_empty()
+            && self.pan_points.is_empty()
+            && self.trim_points().is_empty());
         own || !self.mute_points.is_empty()
             || self.props.surround.as_ref().is_some_and(|s| s.is_ridden())
             || self.inserts.iter().any(plugins::Insert::is_ridden)
@@ -849,6 +851,16 @@ impl Track {
             }
         }
         let [send_gain, send_pan] = what.sends();
+        if what.volume() && !self.trim_points().is_empty() {
+            self.set_trim_points(gain(self.trim_points())?.into());
+        }
+        if send_gain {
+            for send in &mut self.routing.sends {
+                if !send.trim_points.is_empty() {
+                    send.trim_points = gain(&send.trim_points)?.into();
+                }
+            }
+        }
         let sends = self.routing.sends.iter_mut();
         let sends = sends.map(|s| (&mut s.gain_points, &mut s.pan_points, send_gain, send_pan));
         let own = (

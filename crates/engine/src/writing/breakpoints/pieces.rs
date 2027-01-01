@@ -395,6 +395,30 @@ fn check(range: &Range<u64>) -> Result<()> {
     }
 }
 
+/// Extend a Trim delta across a range, or from its start through the end
+/// of the playlist. The main volume remains available for the whole pass.
+pub fn lay_trim(points: &Points, (range, open): (Range<u64>, bool), factor: f32) -> Result<Points> {
+    check(&range)?;
+    if !(0.0..=MAX_GAIN).contains(&factor) || !crate::automation::valid(points, MAX_GAIN) {
+        return Err(WRONG.into());
+    }
+    let source = Own::Level((1., points.clone()));
+    let mut laid = source.laid(range.clone(), vec![((0, [factor; 2]), false)])?;
+    if open && laid.has_any(range.end, u64::MAX) {
+        laid = laid.turned(&Place::Delete(range.end, u64::MAX), Turn::Same)?;
+    }
+    let Own::Level((scale, points)) = laid else {
+        return Err(WRONG.into());
+    };
+    if points.is_empty() && scale != 1. {
+        return Ok(Points::from([GainPoint {
+            frame: 0,
+            gain: scale,
+            step: true,
+        }]));
+    }
+    Ok(points)
+}
 impl Session {
     /// The part of a curve in this range, with its values at both ends. None if
     /// the track does not have it, or if it has no points anywhere.

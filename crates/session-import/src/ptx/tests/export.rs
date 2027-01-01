@@ -80,12 +80,21 @@ fn a_session_becomes_a_new_ptx_session() {
     annotated.grouping.project_notes = "Keep this in the native session".into();
     annotated.grouping.film.offset = -16;
     annotated.tracks[2].props.automation.suspended.volume = true;
+    annotated.tracks[2].set_trim_points(
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 0.75,
+            step: true,
+        }]
+        .into(),
+    );
     let staged = as_built(|| export(&annotated, (&project, &MediaPool::default()), &to)).unwrap();
     assert_eq!(
         staged.missing,
         vec![(
             "Session".into(),
             vec![
+                "Separate Trim automation on Quiet (coalesced)".into(),
                 "Suspended automation lanes on Quiet".into(),
                 "Project Notes".into(),
                 "Feet+Frames rate and offset".into()
@@ -95,6 +104,7 @@ fn a_session_becomes_a_new_ptx_session() {
     drop(staged);
     assert_eq!(annotated.grouping.film.offset, -16);
     assert!(annotated.tracks[2].suspended().volume);
+    assert!(annotated.tracks[2].has_trim());
     assert!(!to.exists());
     assert_eq!(
         &*annotated.grouping.project_notes,
@@ -139,6 +149,14 @@ fn a_session_becomes_a_new_ptx_session() {
     let path = made.finish().unwrap();
     assert_eq!(path, to.join("Song v1.2.ptx"));
     let raw = fs::read(&path).unwrap();
+    let doc = Document::decode(&raw).unwrap();
+    assert_eq!(doc.media.len(), 2);
+    assert!(
+        doc.clips
+            .iter()
+            .all(|c| c.media < 2 && !c.name.starts_with("Blank "))
+    );
+    assert_eq!(fs::read_dir(to.join("Audio Files")).unwrap().count(), 2);
     check::indexed(&raw).unwrap();
     let there = open(&path, &Choices::default()).unwrap().session;
     let names = there.tracks.iter().map(|t| t.name.as_str());
@@ -180,6 +198,78 @@ fn a_session_becomes_a_new_ptx_session() {
     .unwrap();
     let empty = "No audio track goes along, so the new session has an empty one";
     assert_eq!(e.missing, [("Session".to_owned(), vec![empty.to_owned()])]);
+    let empty_path = e.finish().unwrap();
+    let empty_doc = Document::decode(&fs::read(&empty_path).unwrap()).unwrap();
+    assert!(empty_doc.media.is_empty() && empty_doc.clips.is_empty());
+    assert_eq!(
+        fs::read_dir(empty_path.parent().unwrap().join("Audio Files"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // A real recording can have the same name and length as an old template.
+    for (folder, silent) in [("Short", false), ("Silent", true)] {
+        let name = "Blank stereo 24.wav";
+        let file = home.join(name);
+        let mut w = hound::WavWriter::create(
+            &file,
+            hound::WavSpec {
+                bits_per_sample: 24,
+                channels: 2,
+                sample_rate: 96_000,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..480 {
+            w.write_sample(if !silent && i == 7 { 2_097_152i32 } else { 0 })
+                .unwrap();
+            w.write_sample(if !silent && i == 479 {
+                -4_194_304i32
+            } else {
+                0
+            })
+            .unwrap();
+        }
+        w.finalize().unwrap();
+        let mut short = Session::stems(&project, std::slice::from_ref(&file)).unwrap();
+        short.bind_media(&project).unwrap();
+        let target = dir.path().join(folder);
+        let made = as_built(|| export(&short, (&project, &MediaPool::default()), &target)).unwrap();
+        assert_eq!(made.missing, []);
+        let path = made.finish().unwrap();
+        let raw = fs::read(&path).unwrap();
+        check::indexed(&raw).unwrap();
+        let doc = Document::decode(&raw).unwrap();
+        assert_eq!((doc.media.len(), doc.clips.len()), (1, 2));
+        assert_eq!(doc.media[0].name, name);
+        assert_eq!(doc.media[0].rate, 96_000);
+        assert_eq!(fs::read_dir(target.join("Audio Files")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(target.join("Audio Files").join(name)).unwrap(),
+            fs::read(&file).unwrap()
+        );
+        fs::remove_file(file).unwrap();
+        let opened = open(&path, &Choices::default()).unwrap();
+        let clip = &opened.session.tracks[0].clips[0];
+        assert_eq!(clip.media, Path::new("Audio Files").join(name));
+        assert_eq!(
+            (clip.start, clip.offset, clip.frames, clip.muted),
+            (0, 0, 480, false)
+        );
+        let mut player = opened.session.prepare(&opened.project).unwrap();
+        let mut frames = [[1.; 2]; 480];
+        player.play();
+        player.render(&mut frames);
+        let mut expected = [[0.; 2]; 480];
+        if !silent {
+            expected[7] = [0.25, 0.];
+            expected[479] = [0., -0.5];
+        }
+        assert_eq!(frames, expected);
+    }
+
     // Nothing is ever replaced.
     assert!(export(&now, (&project, &MediaPool::default()), &to).is_err());
     now.sample_rate = 44_100;
@@ -331,10 +421,10 @@ pub fn is_laid_out_as_real(raw: &[u8]) {
     let doc = Document::decode(raw).unwrap();
     let own = doc.tempos.iter().map(|t| (t.at as u64, t.bpm));
     let own = own.collect::<Vec<_>>();
-    if own[0].0 == 0 {
-        let table = c.read(c.top(0x2028).unwrap().unwrap()).rest();
-        assert!(table == fresh::tempo_table(&own).unwrap());
-    }
+    let table = c.read(c.top(0x2028).unwrap().unwrap()).rest();
+    let start =
+        (own[0].0 as f64 / 960_000. * (60. / own[0].1) * f64::from(doc.rate)).round() as u64;
+    assert!(table == fresh::tempo_table(&own, start).unwrap());
     let strips = doc.mixer.as_ref().unwrap().as_ref().unwrap().strips.len();
     let plain = |n: &tree::Node| n.clone().flat().unwrap().clone();
     let mut tree = tree::Document::read(raw).unwrap();
@@ -604,7 +694,7 @@ fn tempos_markers_and_moves_go_along_in_an_export() {
         "Memory location Loop, as it has a selection",
     ];
     let missing = missing.map(str::to_owned).to_vec();
-    assert_eq!(made.missing, [("Session".to_owned(), missing)]);
+    assert_eq!(made.missing, [("Session".to_owned(), missing.clone())]);
     let path = made.finish().unwrap();
     let raw = fs::read(&path).unwrap();
     check::indexed(&raw).unwrap();
@@ -621,6 +711,57 @@ fn tempos_markers_and_moves_go_along_in_an_export() {
     assert!(!track.gain_points.is_empty() && !track.pan_points.is_empty());
     assert!(there.tracks[1].gain_points.is_empty());
     assert_eq!(lanes::switches(own), lanes::switches(track));
+
+    // The lead-in is not an integral number of PTX ticks at this tempo.
+    Arc::make_mut(now.song.as_mut().unwrap()).start = 23_456;
+    let to = dir.path().join("Lead-in");
+    let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
+    assert_eq!(made.missing, [("Session".into(), missing.clone())]);
+    let path = made.finish().unwrap();
+    let raw = fs::read(&path).unwrap();
+    check::indexed(&raw).unwrap();
+    is_laid_out_as_real(&raw);
+    let doc = Document::decode(&raw).unwrap();
+    assert_eq!(doc.song_start, 23_456);
+    assert_eq!(
+        doc.tempos.iter().map(|t| t.at).collect::<Vec<_>>(),
+        [781_867, 8_461_867]
+    );
+    let there = open(&path, &Choices::default()).unwrap().session;
+    let score = brotools_engine::midi::Score::compile(&there).unwrap();
+    assert_eq!(score.start(), 23_456);
+    assert_eq!(score.tempos(), [(23_456, 600_000), (253_856, 454_717)]);
+    assert_eq!(there.locations, want);
+    assert_eq!(there.tracks[0].clips[0].start, 0);
+
+    // No independent tempo trailer is known for these rates.
+    now.tracks.iter_mut().for_each(|t| t.clips.clear());
+    for rate in [44_100, 96_000] {
+        now.sample_rate = rate;
+        for start in [0, 23_456] {
+            Arc::make_mut(now.song.as_mut().unwrap()).start = start;
+            let to = dir.path().join(format!("Alternative-{rate}-{start}"));
+            let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
+            let notice = made
+                .missing
+                .iter()
+                .flat_map(|(_, v)| v)
+                .find(|s| s.starts_with("Tempo map"))
+                .unwrap();
+            assert!(notice.contains("48 kHz"));
+            assert_eq!(notice.contains("song start"), start != 0);
+            let there = open(&made.finish().unwrap(), &Choices::default())
+                .unwrap()
+                .session;
+            assert_eq!(there.sample_rate, rate);
+            assert_eq!(
+                brotools_engine::midi::Score::compile(&there)
+                    .unwrap()
+                    .start(),
+                0
+            );
+        }
+    }
 }
 
 #[test]
@@ -829,4 +970,64 @@ fn instrument_tracks_go_along_in_an_export() {
             (1_441 * q + 160, 8, 64, 0),
         ]
     );
+    // At a steady 120 BPM there is no synthetic conductor to carry the anchor.
+    now.tracks[0].clips.clear();
+    now.song = Some(Arc::new(brotools_engine::Song {
+        start: 24_001,
+        ppq: 480,
+        events: vec![],
+        spread: vec![],
+        was: vec![],
+    }));
+    let to = dir.path().join("Offset");
+    let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
+    assert!(!made.missing.iter().any(|(owner, _)| owner == "Session"));
+    let path = made.finish().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let doc = Document::decode(&raw).unwrap();
+    assert_eq!(doc.song_start, 24_001);
+    assert_eq!(doc.song_tick(), 960_040);
+    assert_eq!(
+        doc.midi_playlists[0].events[0].at,
+        super::super::document::Position::Ticks(960_040)
+    );
+    let there = open(&path, &Choices::default()).unwrap().session;
+    let score = brotools_engine::midi::Score::compile(&there).unwrap();
+    assert_eq!(score.start(), 24_001);
+    let events = &there.tracks[0].midi.as_ref().unwrap().events;
+    let onset = events.iter().find(|e| e.status >> 4 == 9).unwrap();
+    assert_eq!(score.frame_at_tick(onset.tick).unwrap(), 48_001);
+    let pedal = events.iter().find(|e| e.status >> 4 == 11).unwrap();
+    assert_eq!(score.frame_at_tick(pedal.tick).unwrap(), 24_001);
+    // A placement before the first bar cannot be represented by unsigned
+    // song ticks. Preserve its absolute time, including the opening pedal.
+    for (label, tick, sample) in [
+        ("Pickup", 2_880_000, 72_000),
+        ("Inconsistent", 960_040, 24_100),
+    ] {
+        let mut tree = super::super::tree::Document::read(&raw).unwrap();
+        let table = super::super::fresh::tempo_table(&[(tick, 120.)], sample).unwrap();
+        *tree.table(0x2028).unwrap().flat().unwrap() = table;
+        let file = path.with_file_name(format!("{label}.ptx"));
+        fs::write(&file, tree.write().unwrap()).unwrap();
+        let metadata = inspect(&file).unwrap();
+        assert_eq!(
+            metadata["first_tempo_sample"],
+            if label == "Pickup" { sample } else { 0 }
+        );
+        assert_eq!(metadata["song_start_sample"], 0);
+        let opened = open(&file, &Choices::default()).unwrap();
+        assert!(
+            opened
+                .left_out
+                .iter()
+                .any(|s| s.contains("Song start left"))
+        );
+        let there = opened.session;
+        let score = brotools_engine::midi::Score::compile(&there).unwrap();
+        assert_eq!(score.start(), 0);
+        let events = &there.tracks[0].midi.as_ref().unwrap().events;
+        let pedal = events.iter().find(|e| e.status >> 4 == 11).unwrap();
+        assert_eq!(score.frame_at_tick(pedal.tick).unwrap(), 24_001);
+    }
 }

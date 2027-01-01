@@ -759,16 +759,12 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             let head = at(120., 14., 16., 262.).left_center();
             let name = "Coalesce Trim Automation";
             text(ui, head, Align2::LEFT_CENTER, 11., HEAD, name);
-            let all = [
-                ("After Every Pass", true),
-                ("On Exiting Trim Mode", false),
-                ("Manually", false),
-            ];
-            for (n, (name, on)) in all.into_iter().enumerate() {
+            for (n, (mode, name)) in usual::Coalesce::ALL.into_iter().enumerate() {
                 let place = at(142. + 22. * n as f32, 14., 20., 262.);
-                ui.add_enabled_ui(on, |ui| {
-                    edit_dialogs::left(ui, place, skin::Radio::new(on, name))
-                });
+                let button = skin::Radio::new(draft.usual.coalesce == mode, name);
+                if edit_dialogs::left(ui, place, button).clicked() {
+                    draft.usual.coalesce = mode;
+                }
             }
             let head = at(220., 14., 16., 262.).left_center();
             let name = "Delay Compensation Time Mode";
