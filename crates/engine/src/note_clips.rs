@@ -777,16 +777,46 @@ impl Session {
             let own = t.midi.is_some() && t.frozen.is_none();
             own && t.clips.iter().any(|c| c.muted && c.holds_notes())
         };
-        if !self.tracks.iter().any(muted) {
+        let quiet = |t: &Track| {
+            t.frozen.is_none()
+                && t.midi
+                    .as_ref()
+                    .is_some_and(|m| m.events.iter().any(Event::muted))
+        };
+        let clips = self.tracks.iter().any(muted);
+        let notes = self.tracks.iter().any(quiet);
+        if !clips && !notes {
             return Ok(Cow::Borrowed(self));
         }
-        let score = Score::compile(self)?;
         let mut doc = self.clone();
-        for t in (0..self.tracks.len()).filter(|&t| muted(&self.tracks[t])) {
-            doc.put_shown(t, project(&score, &self.tracks[t].clips, true)?)?;
-            // They have had their say. The end stays, however little is left.
-            doc.tracks[t].clips.clear();
-            doc.tracks[t].props.notes_end = None;
+        if clips {
+            let score = Score::compile(self)?;
+            for t in (0..self.tracks.len()).filter(|&t| muted(&self.tracks[t])) {
+                doc.put_shown(t, project(&score, &self.tracks[t].clips, true)?)?;
+                doc.tracks[t].clips.clear();
+                doc.tracks[t].props.notes_end = None;
+            }
+        }
+        if notes {
+            // Clip projection may have changed event indices. Pair the projected sheet.
+            let score = Score::compile(&doc)?;
+            for (track, items) in doc.tracks.iter_mut().zip(&score.notes) {
+                if !quiet(track) {
+                    continue;
+                }
+                let Some(midi) = &mut track.midi else {
+                    continue;
+                };
+                let mut omit = vec![false; midi.events.len()];
+                for n in items.iter().filter(|n| midi.events[n.on].muted()) {
+                    omit[n.on] = true;
+                    if let Some(off) = n.off {
+                        omit[off] = true;
+                    }
+                }
+                let mut omit = omit.into_iter();
+                Arc::make_mut(&mut midi.events).retain(|_| !omit.next().unwrap_or(false));
+            }
         }
         doc.minimum_frames = Some(self.end()?);
         Ok(Cow::Owned(doc))
