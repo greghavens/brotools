@@ -345,6 +345,21 @@ fn reclock_matches_picture_without_moving_it_or_the_source() -> Result<()> {
     let before = doc.clone();
     assert!(doc.reclock(2001, &path, &mut pool).is_err());
     assert_eq!(doc, before);
+    // The first track has already been bent in memory when the one-sample
+    // clip on the second track collapses from 250..251 to 250..250.
+    let originals = files.each_ref().map(|file| std::fs::read(file).unwrap());
+    let mut late = before.clone();
+    late.tracks[1].clips[0].start = 250;
+    late.tracks[1].clips[0].frames = 1;
+    let untouched = late.clone();
+    let error = late.reclock(-2000, &path, &mut pool).unwrap_err();
+    assert!(error.to_string().contains("erase a clip"), "{error}");
+    assert_eq!(late, untouched);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    assert_eq!(
+        files.each_ref().map(|file| std::fs::read(file).unwrap()),
+        originals
+    );
     doc.reclock(1000, &path, &mut pool)?;
     doc.settle_in(Some(&before), &path, &mut pool)?;
     assert_eq!(doc.video, before.video);
