@@ -132,6 +132,14 @@ fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
     let mut loaded: Session = serde_json::from_str(&serde_json::to_string(&live)?)?;
     assert_eq!(pitches(loaded.heard()?.as_ref()), [48, 50, 66, 67]);
     assert_eq!(pitches(&loaded), [60, 62, 64, 65]);
+    let mut hidden = loaded.clone();
+    let mut over = hidden.tracks[0].clips[0].clone();
+    over.props.layer += 1;
+    over.set_midi_override(None)?;
+    hidden.tracks[0].clips.push(over);
+    let unchanged = hidden.clone();
+    assert!(hidden.write_midi_properties(0).is_err());
+    assert_eq!(hidden, unchanged);
     loaded.tracks[0].clips[1].muted = true;
     assert_eq!(pitches(loaded.heard()?.as_ref()), [48, 50]);
     loaded.tracks[0].clips[1].muted = false;
