@@ -43,6 +43,7 @@ impl Session {
             let all = all.flatten().flat_map(|found| found.as_ref());
             let all = all.map(|t| clip.found(t.at)).filter(inside).map(place);
             let mut all = all.collect::<Vec<_>>();
+            all.extend(clip.props.events.iter().copied().filter(inside).map(place));
             all.sort_unstable();
             transients::apart(&mut all, self.sample_rate, |at| *at);
             // One that has its marker goes with it.
