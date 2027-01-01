@@ -198,6 +198,7 @@ fn a_key_that_is_held_counts_once() -> Result<()> {
         let _ = ctx.run(input, |ctx| {
             studio.note_pads(ctx);
             claim(ctx);
+            claim(ctx);
             studio.run_pads(ctx, true);
         });
         assert_eq!(studio.locked(), None);
@@ -210,6 +211,7 @@ fn a_key_that_is_held_counts_once() -> Result<()> {
     }
     assert!(send(vec![key('6')]));
     assert!(send(vec![]));
+    assert!(send(vec![up.clone(), key('6')]));
     assert!(!send(vec![up]));
     assert!(send(vec![key('0')]));
     assert!(!send(vec![egui::Event::WindowFocused(false)]));
