@@ -175,7 +175,11 @@ fn arrange(groups: Vec<Group>, width: f32, top: f32) -> (Vec<Panel>, f32) {
         // Rows of equal length, rather than one left over.
         let across = natural - 2. * PAD;
         let rows = (wides.clone().sum::<f32>() / across - 0.01).ceil().max(1.);
-        let most = (group.params.len() as f32 / rows).ceil() * CELL.x;
+        let most = (group.params.len() as f32 / rows).ceil();
+        // The switch that stands for the tempo takes what is left of a row, and none of
+        // its own.
+        let tempo = group.params.len() > 1 && group.params.last().is_some_and(|p| p.0.id == "sync");
+        let most = if tempo { across } else { most * CELL.x };
         // Numbered things stay whole and stand below each other.
         let one = unit(group.params.iter().map(|p| p.0.id));
         let one = one.map(|n| wides.clone().take(n).sum::<f32>());
@@ -216,8 +220,14 @@ impl Face {
         let top = MARGIN + high + GAP;
         let mut widths = WIDTHS.iter().map(|w| (*w, arrange(groups(s), *w, top)));
         let mut best = widths.next().unwrap_or_default();
+        // One control for all groups may have a row above them, beside which they would
+        // no longer stand in line.
+        let lone = groups(s)
+            .first()
+            .is_some_and(|g| g.title.is_empty() && g.params.len() == 1);
+        let most = HIGH + if lone { CELL.y + 2. * PAD + GAP } else { 0. };
         for next in widths {
-            if best.1.1 - top <= HIGH {
+            if best.1.1 - top <= most {
                 break;
             }
             best = next;
