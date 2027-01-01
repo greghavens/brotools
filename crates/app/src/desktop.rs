@@ -2511,7 +2511,7 @@ impl Studio {
                 return self.scroll_to_track();
             }
             if pressed(all, Key::Num2) && self.doc.is_some() {
-                self.setup.open ^= true;
+                self.setup.open = self.turned(self.setup.open);
                 return;
             }
             if pressed(Modifiers::ALT, Key::Num7) {
@@ -4330,7 +4330,8 @@ impl eframe::App for Studio {
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_window(frame);
-        window::begin(ctx);
+        let asked = std::mem::take(&mut self.floats.asked);
+        self.floats.hidden = window::begin(ctx, asked);
         self.mark_blocked();
         // Before anything is polled, which can end what holds the session.
         self.note_pads(ctx);
