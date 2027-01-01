@@ -1,23 +1,27 @@
 //! The audio of one plug-in, on the thread that speaks with Bro Tools.
 use super::host::{ENDED, Ports, Ready, Stopped, Tools, Wishes, Word, turn};
+use super::pane::Line;
 use brotools_hosting::{
     Frame, Result, Unit,
     helper::News,
     table::Table,
-    wire::{BLOCK, KNOBS, Knob, Places, Saved, Spot},
+    wire::{BLOCK, HandMove, KNOBS, Knob, Pane, Places, Saved, Show, Spot},
 };
 use clack_extensions::tail::{PluginTail, TailLength};
 use clack_host::{
     events::{
         EventFlags, EventHeader,
-        event_types::{ParamValueEvent, TransportEvent, TransportFlags},
+        event_types::{
+            ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent, TransportEvent,
+            TransportFlags,
+        },
     },
     prelude::*,
     process::{
         StartedPluginAudioProcessor,
         audio_buffers::{AudioPortBuffer, AudioPortBufferType, AudioPorts, InputChannel},
     },
-    utils::{BeatTime, SecondsTime},
+    utils::{BeatTime, ClapId, SecondsTime},
 };
 use rtrb::Consumer;
 use std::{
@@ -94,6 +98,9 @@ pub(super) struct Clap {
     tables: Consumer<Arc<Table>>,
     /// The last edit of a control. Whatever moves one is one.
     edit: u64,
+    /// So many controls a hand is on, in its window.
+    held: usize,
+    line: Line,
     /// Blocks that have failed, up to the last.
     fails: u32,
     news: Vec<News>,
@@ -127,6 +134,8 @@ impl Clap {
             table: ready.table,
             tables,
             edit: 0,
+            held: 0,
+            line: Line::default(),
             fails: 0,
             news: Vec::with_capacity(KNOBS),
             events: EventBuffer::with_capacity(EVENTS),
@@ -265,6 +274,19 @@ impl Clap {
         self.time += BLOCK as u64;
         // What it says of its controls counts in any case.
         for event in &self.said {
+            let hand = |id: Option<ClapId>, make: fn(u32) -> HandMove| id.map(|id| make(id.get()));
+            let turns = if let Some(e) = event.as_event::<ParamGestureBeginEvent>() {
+                self.held += 1;
+                hand(e.param_id(), HandMove::On)
+            } else if let Some(e) = event.as_event::<ParamGestureEndEvent>() {
+                self.held = self.held.saturating_sub(1);
+                hand(e.param_id(), HandMove::Off)
+            } else {
+                None
+            };
+            if let Some(hand) = turns {
+                self.news.push(News::Hand(hand));
+            }
             let Some(event) = event.as_event::<ParamValueEvent>() else {
                 continue;
             };
@@ -275,7 +297,11 @@ impl Clap {
                 let now = event.value().clamp(knob.least, knob.most);
                 self.edit += 1;
                 self.table.stand(n, now, self.edit);
-                self.news.push(News::Moved(knob.id, now));
+                // With a hand in its window it is an edit, and else its own doing.
+                self.news.push(match self.held > 0 {
+                    true => News::Hand(HandMove::To(knob.id, now)),
+                    false => News::Moved(knob.id, now),
+                });
             }
         }
         self.wishes.had.store(self.edit, Release);
@@ -331,6 +357,7 @@ impl Unit for Clap {
         self.places = *places;
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
+        self.line.check()?;
         if self.wishes.restart.load(Relaxed) {
             self.restart()?;
         }
@@ -351,6 +378,14 @@ impl Unit for Clap {
             self.news.push(News::Tail(tail));
         }
         Ok(())
+    }
+    fn show(&mut self, show: &Show) -> bool {
+        let word = Word::Show(show.clone(), None, self.line.show());
+        let _ = self.main.send(word);
+        true
+    }
+    fn hide(&mut self) {
+        self.line.hide(&self.main);
     }
     fn reset(&mut self) {
         if let Some(audio) = &mut self.audio {
@@ -378,6 +413,14 @@ impl Unit for Clap {
         }
         while let Ok(table) = self.tables.pop() {
             self.renew(table);
+        }
+        while let Some(pane) = self.line.said() {
+            if pane != Pane::Open {
+                // Nobody is on anything in there any more.
+                self.held = 0;
+                self.news.push(News::Hand(HandMove::AllOff));
+            }
+            self.news.push(News::Window(pane));
         }
         to.append(&mut self.news);
     }
