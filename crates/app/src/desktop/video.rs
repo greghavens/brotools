@@ -869,7 +869,11 @@ impl Studio {
             let name = own.media.file_name().unwrap_or_default().to_string_lossy();
             let at = seen.left_top() + vec2(4., 2.);
             let p = p.with_clip_rect(seen);
-            p.text(at, Align2::LEFT_TOP, name, font.clone(), C::WHITE);
+            // On a plate, as the pictures under it can be bright.
+            let name = p.layout_no_wrap(name.into_owned(), font.clone(), C::WHITE);
+            let plate = Rect::from_min_size(at - vec2(3., 1.), name.size() + vec2(6., 2.));
+            p.rect_filled(plate, 1., C::from_black_alpha(170));
+            p.galley(at, name, C::WHITE);
         }
         self.ask_small(ui.ctx(), wanted);
         let mut action = None;
