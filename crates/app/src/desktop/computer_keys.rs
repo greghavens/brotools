@@ -1,4 +1,5 @@
 //! A local MIDI source. Each press keeps its original pitch until released.
+use super::egui;
 use egui::{Align2, Color32 as C, Context, Event, FontId, Key, Modifiers, Rect, Vec2, pos2, vec2};
 pub(super) const PORT: &str = "MIDI Keyboard";
 const KEYS: [Key; 13] = [
