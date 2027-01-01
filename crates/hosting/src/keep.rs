@@ -389,7 +389,7 @@ pub(crate) struct Ready {
     pub(crate) omitted: u32,
     /// What its key input is called, if it has one.
     pub(crate) accepts_notes: bool,
-    key: Option<String>,
+    pub(crate) key: Option<String>,
     pub(crate) knobs: Vec<Knob>,
     /// Its first state, if that was asked for.
     pub(crate) saved: Option<Saved>,
