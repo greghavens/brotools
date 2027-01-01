@@ -20,6 +20,8 @@ pub enum Act {
     },
     Off {
         id: u32,
+        /// How fast the key was let go.
+        release: u8,
     },
     /// Channel, and a place between minus one and one.
     Bend(u8, f32),
@@ -28,6 +30,24 @@ pub enum Act {
     Beat {
         first: bool,
     },
+    /// All the others are only for plug-ins of others. Channel, controller and value. The pedal
+    /// is one, and holds no notes here then.
+    Control(u8, u8, u8),
+    /// Channel, the key if it is not for all of them, and how hard it is pressed.
+    Press(u8, Option<u8>, u8),
+    /// Channel, and the sound.
+    Program(u8, u8),
+}
+impl Act {
+    /// What the next one of the same takes the place of.
+    fn replaces(&self, old: &Self) -> bool {
+        match (self, old) {
+            (Self::Control(a, n, _), Self::Control(b, m, _)) => (a, n) == (b, m),
+            (Self::Press(a, n, _), Self::Press(b, m, _)) => (a, n) == (b, m),
+            (Self::Program(a, _), Self::Program(b, _)) => a == b,
+            _ => false,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Cue {
@@ -40,6 +60,8 @@ pub struct Timeline {
     cues: Vec<Cue>,
     marks: Vec<Held>,
     stride: usize,
+    /// How many of `Held::others` there can be.
+    others: usize,
 }
 pub type Cues = Arc<Timeline>;
 
@@ -52,6 +74,8 @@ struct Held {
     notes: Vec<Act>,
     bend: [f32; 16],
     wheel: [f32; 16],
+    /// The last of all else, each once.
+    others: Vec<Act>,
 }
 impl Held {
     fn take(&mut self, act: Act) {
@@ -62,7 +86,7 @@ impl Held {
                     self.notes.push(act);
                 }
             }
-            Act::Off { id } => {
+            Act::Off { id, .. } => {
                 let same = |n: &Act| matches!(n, Act::On { id: other, .. } if *other == id);
                 if let Some(i) = self.notes.iter().position(same) {
                     self.notes.remove(i);
@@ -71,18 +95,24 @@ impl Held {
             Act::Bend(channel, x) => self.bend[usize::from(channel & 15)] = x,
             Act::Wheel(channel, x) => self.wheel[usize::from(channel & 15)] = x,
             Act::Beat { .. } => {}
+            act => match self.others.iter_mut().find(|old| act.replaces(old)) {
+                Some(old) => *old = act,
+                None => self.others.push(act),
+            },
         }
     }
 }
 
 /// Everything an instrument on this track plays, in order.
-/// It comes so many frames later, or earlier below zero.
+/// It comes so many frames later, or earlier below zero. `whole` has all that is written, and
+/// the pedal as it is, for plug-ins of others.
 pub fn cues(
     doc: &Session,
     track: usize,
     notes: &[Note],
     score: &Score,
     later: i64,
+    whole: bool,
 ) -> Result<Cues> {
     let most = peak(notes);
     if most > TOGETHER {
@@ -101,8 +131,20 @@ pub fn cues(
             key: note.key,
             velocity: note.velocity,
         };
+        let events = doc.tracks[track].midi.as_ref().map(|m| &m.events);
+        let off = note.off.and_then(|n| events?.get(n));
+        let off = off.filter(|e| matches!(e.status >> 4, 8 | 9));
+        // The pedal goes along by itself, so each key ends where it was let go.
+        let stop = match off.filter(|_| whole) {
+            Some(off) => score.frame_at_tick(off.tick)?.clamp(note.start, note.stop),
+            None => note.stop,
+        };
+        let release = match off {
+            Some(off) if off.status >> 4 == 8 => off.data[1],
+            _ => RELEASE,
+        };
         out.push((place(note.start), on));
-        out.push((place(note.stop), Act::Off { id }));
+        out.push((place(stop), Act::Off { id, release }));
     }
     for event in doc.tracks[track].midi.iter().flat_map(|m| m.events.iter()) {
         let channel = event.status & 15;
@@ -112,6 +154,11 @@ pub fn cues(
                 Act::Bend(channel, (at as f32 / 8191.).max(-1.))
             }
             (11, &[1, value]) => Act::Wheel(channel, f32::from(value) / 127.),
+            // Those behind it are no controllers, and end notes.
+            (11, &[number @ ..120, value]) if whole => Act::Control(channel, number, value),
+            (10, &[key, value]) if whole => Act::Press(channel, Some(key), value),
+            (13, &[value]) if whole => Act::Press(channel, None, value),
+            (12, &[program]) if whole => Act::Program(channel, program),
             _ => continue,
         };
         out.push((place(score.frame_at_tick(event.tick)?), act));
@@ -167,11 +214,13 @@ pub fn cues(
         }
         held.take(cue.act);
     }
+    let others = held.others.len();
     marks.push(held);
     Ok(Arc::new(Timeline {
         cues,
         marks,
         stride,
+        others,
     }))
 }
 
@@ -191,9 +240,12 @@ pub fn beats(list: &[(u64, bool)]) -> Cues {
         cues,
         marks: vec![],
         stride: 1,
+        others: 0,
     })
 }
 
+/// How fast a key is let go if nobody says so.
+pub const RELEASE: u8 = 64;
 pub const NONE: u64 = u64::MAX;
 /// The session frame of every sample a plug-in works on. Delayed audio takes
 /// its frame numbers along, through loops too.
@@ -243,7 +295,7 @@ impl Times {
 }
 /// Follows what a plug-in plays.
 pub struct Feed {
-    pub cues: Cues,
+    cues: Cues,
     next: usize,
     last: u64,
     times: Times,
@@ -275,6 +327,11 @@ impl Feed {
             over: false,
         }
     }
+    /// What it plays from now on. Call ahead of playback.
+    pub fn attach(&mut self, cues: &Cues) {
+        self.held.others.reserve(cues.others);
+        self.cues = cues.clone();
+    }
     /// Find what sounds just before this frame. Returns whether there can be
     /// anything.
     fn find(&mut self, time: u64) -> bool {
@@ -286,6 +343,8 @@ impl Feed {
         self.held.notes.clear();
         self.held.notes.extend_from_slice(&mark.notes);
         (self.held.bend, self.held.wheel) = (mark.bend, mark.wheel);
+        self.held.others.clear();
+        self.held.others.extend_from_slice(&mark.others);
         for cue in &line.cues[self.next / line.stride * line.stride..self.next] {
             self.held.take(cue.act);
         }
@@ -303,6 +362,9 @@ impl Feed {
         {
             self.held.take(cue.act);
             self.next += 1;
+        }
+        for act in &self.held.others {
+            to.cue(*act);
         }
         for channel in 0..16u8 {
             let i = usize::from(channel);
@@ -336,7 +398,15 @@ impl Feed {
             } else if !self.over && self.find(self.until) {
                 for note in &self.held.notes {
                     if let Act::On { id, .. } = *note {
-                        to.cue(Act::Off { id });
+                        to.cue(Act::Off {
+                            id,
+                            release: RELEASE,
+                        });
+                    }
+                }
+                for act in &self.held.others {
+                    if let Act::Control(channel, 64, 1..) = *act {
+                        to.cue(Act::Control(channel, 64, 0));
                     }
                 }
             }

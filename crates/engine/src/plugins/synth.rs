@@ -358,7 +358,7 @@ impl Process for Layers {
                     }
                 }
             }
-            Act::Off { id } => {
+            Act::Off { id, .. } => {
                 let voices = &mut self.voices;
                 self.desk.release(Some(id), |i| voices[i].held = false);
             }
@@ -479,7 +479,7 @@ impl Process for Solo {
                 self.count += 1;
                 self.follow(true);
             }
-            Act::Off { id } => {
+            Act::Off { id, .. } => {
                 let held = &mut self.held[..self.count];
                 if let Some(i) = held.iter().position(|h| h.0 == id) {
                     held[i..].rotate_left(1);
@@ -640,7 +640,7 @@ impl Process for Grand {
                 let i = self.desk.take(id);
                 self.strings[i] = self.strike(key, velocity);
             }
-            Act::Off { id } => {
+            Act::Off { id, .. } => {
                 let strings = &mut self.strings;
                 self.desk.release(Some(id), |i| strings[i].held = false);
             }
@@ -967,7 +967,7 @@ impl Process for Organ {
                     *free = Some((id, key));
                 }
             }
-            Act::Off { id } => {
+            Act::Off { id, .. } => {
                 for held in &mut self.held {
                     if held.is_some_and(|h| h.0 == id) {
                         *held = None;
