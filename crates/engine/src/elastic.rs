@@ -69,6 +69,10 @@ pub struct Warp {
     /// have its file, and all of its places are those of the file that is not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<Live>,
+    /// The recordings that were cut at the same places, if it is more than one. All of
+    /// them have a say in where that is, also once a clip plays only one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<Side>,
 }
 /// A file that is made while it plays.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -76,9 +80,6 @@ pub struct Warp {
 pub struct Live {
     /// How long it is.
     pub frames: u64,
-    /// The recordings that are cut at the same places, if it is more than one.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cuts: Vec<Side>,
 }
 /// What makes the sound of a clip that is stretched while it plays, beside its recordings.
 /// Those that differ in this are different sounds, whatever their files are.
@@ -112,7 +113,7 @@ impl Clip {
             marks: warp.marks.clone(),
             cents: warp.cents,
             frames: live.frames,
-            cuts: live.cuts.iter().map(|c| c.media.clone()).collect(),
+            cuts: warp.cuts.iter().map(|c| c.media.clone()).collect(),
         })
     }
     /// How long the file is that it plays, where the shortest recording behind it has so
@@ -171,14 +172,12 @@ impl Warp {
     pub(super) fn files_mut(
         &mut self,
     ) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
-        let cuts = self.live.iter_mut().flat_map(|live| &mut live.cuts);
-        let more = self.right.iter_mut().chain(cuts);
+        let more = self.right.iter_mut().chain(&mut self.cuts);
         let more = more.map(|r| (&mut r.media, &mut r.sha256));
         std::iter::once((&mut self.media, &mut self.sha256)).chain(more)
     }
-}
-impl Live {
-    pub(super) fn files(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
+    /// Those that share its cuts, in their order.
+    pub(super) fn cut_files(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
         let own = self.cuts.iter();
         own.map(|r| (r.media.as_path(), r.sha256.as_deref()))
     }
@@ -486,6 +485,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
             marks: vec![],
             cents,
             live: None,
+            cuts: vec![],
         });
         (warp.how, warp.marks, warp.cents) = (how, marks.clone(), cents);
         (new.start, new.offset, new.frames) = (start, first, last - first);
@@ -510,6 +510,7 @@ fn plan(sides: &[&Clip], change: Change, how: Elastic, length: u64, more: u64) -
             (new.media, new.sha256) = (warp.media.clone(), warp.sha256.clone());
             new.right.clone_from(&warp.right);
             warp.live = None;
+            warp.cuts.clear();
         }
         new.props.warp = (!marks.is_empty()).then(|| Box::new(warp));
         new
@@ -712,9 +713,7 @@ impl Session {
             }
         }
         // Those that are only cut with them, which may have gone to other tracks.
-        let cuts = keeps
-            .and_then(|w| w.live.as_ref())
-            .map_or(&[][..], |l| &l.cuts);
+        let cuts = keeps.map_or(&[][..], |w| &w.cuts);
         for Side { media, sha256 } in cuts {
             let path = root.join(media).canonicalize()?;
             if heard.iter().all(|h| h.path != path) {
@@ -754,17 +753,10 @@ impl Session {
             }
         };
         if let Some(frames) = length.filter(|_| real_time) {
-            let cuts = heard.iter().map(|h| Side {
-                media: h.media.clone(),
-                sha256: h.sha256.clone(),
-            });
-            let live = Live {
-                frames,
-                cuts: cuts.filter(|_| heard.len() > 1).collect(),
-            };
             for clip in &mut clips {
                 let warp = clip.props.warp.as_mut().ok_or("missing warp markers")?;
-                warp.live = Some(live.clone());
+                warp.live = Some(Live { frames });
+                warp.cuts = shared(&heard);
                 clip.media.clone_from(&warp.media);
                 clip.sha256.clone_from(&warp.sha256);
                 clip.right.clone_from(&warp.right);
@@ -792,6 +784,7 @@ impl Session {
                     let (clip, media, sha256) = (&mut clips[*n], media.clone(), sha256.clone());
                     let warp = clip.props.warp.as_mut().ok_or("missing warp markers")?;
                     warp.live = None;
+                    warp.cuts = shared(&heard);
                     match (side, &mut warp.right) {
                         (0, _) => {
                             warp.sha256.clone_from(&h.sha256);
@@ -823,6 +816,15 @@ struct Heard {
     media: PathBuf,
     sha256: Option<String>,
     audio: disk::Media,
+}
+/// Those that share their cuts, if it is more than one.
+fn shared(heard: &[Heard]) -> Vec<Side> {
+    let cuts = heard.iter().filter(|_| heard.len() > 1);
+    let cuts = cuts.map(|h| Side {
+        media: h.media.clone(),
+        sha256: h.sha256.clone(),
+    });
+    cuts.collect()
 }
 /// The new file, beside the recording.
 fn write(
