@@ -84,6 +84,7 @@
 <p>With <strong>Options &rsaquo; Automation Follows Edit</strong> on, volume, pan and send automation goes along when you cut, copy, paste, move, repeat or delete clips and notes. Turn it off to leave automation in place. The button below the tools is blue when it is on and orange when it is off. Trimming and separating never move automation. Automation of a send stays out of a paste when the other track does not have that send, and the status line says so.</p>
 <h2 id="nudge">Nudge</h2>
 <p>Nudging moves clips by an exact amount, also while the session plays. Choose the amount from the <strong>Nudge</strong> menu below the grid: bars and notes, milliseconds, frames of timecode or samples. It uses the main time scale, or one of its own when <strong>Follow Main Time Scale</strong> is off.</p>
+<figure class="shot"><img src="img/nudge-menu-1390.webp" srcset="img/nudge-menu-1000.webp 1000w, img/nudge-menu-1390.webp 1390w" sizes="(max-width: 860px) 92vw, 720px" width="1390" height="960" alt="The Nudge menu under the grid with the values from 8 bars to 1/64 note, 1/4 note chosen and Follow Main Time Scale on." loading="lazy"></figure>
 <p>Select clips and press <kbd>+</kbd> or <kbd>-</kbd> on the number pad to move them later or earlier. With a range selected, the range moves along with the clips that lie wholly inside it. A range you selected in an <a href="mixing.html#edit-automation-in-lanes">automation lane</a> moves its points instead. Hold a key to nudge something else:</p>
 <ul>
 <li><kbd>Shift</kbd>: only the selection</li>
@@ -96,6 +97,7 @@
 <p>On a Mac use <kbd>Option</kbd> for Alt and <kbd>Command</kbd> for Ctrl.</p>
 <h2 id="video">Work to picture</h2>
 <p>Choose <strong>File → Import → Video…</strong> (<kbd>Ctrl+Alt+Shift+I</kbd>, <kbd>Command+Option+Shift+I</kbd> on a Mac) and pick a MOV, MP4 or AVI file. It goes on the video track above all others, at the session start or the insertion, with its sound on a track of its own if you want that. The movie stays where it is and is never changed.</p>
+<figure class="shot"><img src="img/video-window-2000.webp" srcset="img/video-window-1000.webp 1000w, img/video-window-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2140" height="1100" alt="A video track with a picture at every step above the vocal, and the Video window with a red car at night at the insertion." loading="lazy"></figure>
 <ul>
   <li>The <strong>Video</strong> window (<kbd>Ctrl+9</kbd>) shows the picture at the insertion, during playback and while you scrub. It follows the sound. If this computer is too slow, it leaves pictures out.</li>
   <li>Drag a video clip to move it and its ends to trim it. Right-click it to separate, mute or clear it. Right-click the head of the track for <strong>Frames View</strong>, to take it offline or to remove it.</li>
@@ -106,6 +108,7 @@
 </ul>
 <h2 id="scrubber">Scrubber</h2>
 <p>Choose the Scrubber or press <kbd>F9</kbd>, and drag over an audio track to hear it under the mouse, forwards and backwards, up to the speed of the recording. Press near the edge between two tracks to hear both, or inside a selection to hear its first two.</p>
+<figure class="shot"><img src="img/scrubber-1780.webp" srcset="img/scrubber-1000.webp 1000w, img/scrubber-1780.webp 1780w" sizes="(max-width: 860px) 92vw, 720px" width="1780" height="1140" alt="The Scrubber is on, and the red line stands where the mouse is in the vocal." loading="lazy"></figure>
 <ul>
   <li>Hold <kbd>Ctrl</kbd> (<kbd>Command</kbd> on a Mac) to move ten times finer.</li>
   <li>Hold <kbd>Alt</kbd> (<kbd>Option</kbd> on a Mac) to shuttle. The further you drag from where you pressed, the faster it goes, up to eight times.</li>
@@ -115,6 +118,7 @@
 <p>The Smart Tool is on <kbd>F6</kbd> and <kbd>F7</kbd> together, or <kbd>Ctrl+7</kbd> (<kbd>Command+7</kbd> on a Mac).</p>
 <h2 id="smart-tool">Smart Tool</h2>
 <p>The Smart Tool picks the right tool from where you point at a clip.</p>
+<figure class="shot"><img src="img/smart-tool-1780.webp" srcset="img/smart-tool-1000.webp 1000w, img/smart-tool-1780.webp 1780w" sizes="(max-width: 860px) 92vw, 720px" width="1780" height="940" alt="The Trim tool, the Selector and the Grabber are lit together as the Smart Tool, and a fade is being drawn over the start of a vocal clip." loading="lazy"></figure>
 <ul>
   <li><p><strong>Upper half.</strong> Click to place the cursor, or drag to select a range. Drag across tracks to include them, or along the ruler for all of them.</p></li>
   <li><p><strong>Lower half.</strong> Drag to move the clip.</p></li>
@@ -157,6 +161,7 @@
 </ul>
 <h2 id="keyboard-focus">Keyboard Focus</h2>
 <p>The <strong>a–z</strong> buttons decide what the letters on your keyboard do. One of the three can be on at a time. Click its button, or press Ctrl+Alt+1 for the commands of the Edit window, Ctrl+Alt+2 for the Clip List or Ctrl+Alt+3 for the Groups List (Command+Option on a Mac).</p>
+<figure class="shot"><img src="img/keyboard-focus-1400.webp" srcset="img/keyboard-focus-1000.webp 1000w, img/keyboard-focus-1400.webp 1400w" sizes="(max-width: 860px) 92vw, 720px" width="1400" height="320" alt="The a–z button at the end of the ruler is lit. The one of the Clip List beside it is off." loading="lazy"></figure>
 <p>With the commands on, single keys edit:</p>
 <ul>
 <li><kbd>A</kbd>, <kbd>S</kbd>: trim the start or the end of the clip to the cursor</li>
@@ -181,6 +186,7 @@
 <h2 id="tab">Tab and Tab to Transients</h2>
 <p>Click in a track and press <kbd>Tab</kbd>. The cursor goes to the next start, end or sync point of a clip. To go back, press <kbd>Ctrl Tab</kbd>, or <kbd>Option Tab</kbd> on a Mac. Hold <kbd>Shift</kbd> as well to move the end of the selection instead.</p>
 <p>Turn on <strong>Tab to Transients</strong> with its button below the edit tools, or with <kbd>Ctrl Alt T</kbd> (Command+Option+Tab on a Mac). <kbd>Tab</kbd> then stops just ahead of drum hits, plucked strings and other sudden sounds, at both ends of every clip, and where MIDI notes begin and end. With several tracks selected it stops at the sounds of all of them. Hits within a fiftieth of a second count as one.</p>
+<figure class="shot"><img src="img/tab-to-transients-1780.webp" srcset="img/tab-to-transients-1000.webp 1000w, img/tab-to-transients-1780.webp 1780w" sizes="(max-width: 860px) 92vw, 720px" width="1780" height="1140" alt="Tab to Transients is on, and the cursor stands just ahead of a kick drum hit." loading="lazy"></figure>
 <p>The first press on a long recording can take a moment while Bro Tools listens to it. You can go on pressing.</p>
 <p>In dialogs, and until you click in a track, <kbd>Tab</kbd> goes from control to control.</p>
 <h3>Separate clips at transients</h3>
@@ -212,6 +218,7 @@
 <p>To give it to clips, choose <strong>Clip Conform</strong> and then <strong>Groove</strong> and a template. <strong>Timing</strong> says how far they go, up to twice the way. <strong>Pre-Process Using Standard Conform</strong> takes them to the bars and beats first. For notes, see <a href="midi.html">Quantize</a>.</p>
 <h3>Conform the clips</h3>
 <p>After separating, choose <strong>Clip Conform</strong> and click <strong>Conform</strong>. Each selected clip moves to its bar and beat in the session, by its sync point if it has one. <strong>Contains</strong> says which notes count.</p>
+<figure class="shot"><img src="img/clip-conform-1320.webp" srcset="img/clip-conform-1000.webp 1000w, img/clip-conform-1320.webp 1320w" sizes="(max-width: 860px) 92vw, 720px" width="1320" height="420" alt="Beat Detective with Clip Conform chosen, its Strength at 100%, and Exclude Within and Swing off." loading="lazy"></figure>
 <ul>
 <li><strong>Strength</strong> moves the clips only part of the way. At 85 to 88% the playing gets tighter and keeps its feel.</li>
 <li><strong>Exclude Within</strong> leaves clips alone that are already this near to their beat.</li>
@@ -294,9 +301,12 @@
 </ul>
 <p>On a Mac, use Command for Ctrl and Option for Alt.</p>
 <p>Buttons <strong>1</strong> to <strong>5</strong> hold zoom presets. Click one to recall it. Ctrl-click it to save the current zoom there, or hold the button for its menu.</p>
+<figure class="shot"><img src="img/zoom-presets-900.webp" srcset="img/zoom-presets-900.webp 900w" sizes="(max-width: 860px) 92vw, 720px" width="900" height="300" alt="The menu of zoom preset 1 with Recall Zoom Preset and Save Zoom Preset." loading="lazy"></figure>
 <p>Double-click the Zoom tool’s button to show the whole session, or Alt-click it to fill the window with the selection.</p>
 <h2 id="zoom-toggle">Zoom Toggle</h2>
 <p>Select a range or a clip and click the Zoom Toggle button below the Zoom tool. With the commands of <a href="#keyboard-focus">Keyboard Focus</a> on, press <kbd>E</kbd>. The selection fills the window from side to side and its track from top to bottom. Click or press again to go back.</p>
+<figure class="shot"><img src="img/zoom-toggle-before-1780.webp" srcset="img/zoom-toggle-before-1000.webp 1000w, img/zoom-toggle-before-1780.webp 1780w" sizes="(max-width: 860px) 92vw, 720px" width="1780" height="1140" alt="Before: one bar of the vocal is selected, and all tracks are in view." loading="lazy"></figure>
+<figure class="shot"><img src="img/zoom-toggle-after-1780.webp" srcset="img/zoom-toggle-after-1000.webp 1000w, img/zoom-toggle-after-1780.webp 1780w" sizes="(max-width: 860px) 92vw, 720px" width="1780" height="1460" alt="After: the Zoom Toggle button is lit, and the selected bar of the vocal fills the window." loading="lazy"></figure>
 <p>What you change while the button is lit is kept for the next time. Alt-click the button to go back and clear it, or press <kbd>Alt Shift E</kbd> to stay in the new view.</p>
 <p>Choose <strong>Setup &gt; Preferences</strong> and the <strong>Editing</strong> page to set how it zooms. Bro Tools remembers it:</p>
 <ul>
@@ -308,10 +318,12 @@
 </ul>
 <h2 id="clipboard">Clipboard</h2>
 <p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste. With a range selected in an <a href="mixing.html#copy-automation-in-lanes">automation lane</a>, the same keys work on its automation.</p>
+<figure class="shot"><img src="img/edit-menu-1000.webp" srcset="img/edit-menu-1000.webp 1000w" sizes="(max-width: 860px) 92vw, 720px" width="1000" height="760" alt="The Edit menu with Cut, Copy, Paste and Duplicate and their keys." loading="lazy"></figure>
 <p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping clips sum. Split stereo pairs transfer together in left/right order.</p>
 <p>Opening another session or saving to a new location clears the clipboard.</p>
 <h2 id="clip-mute-and-stereo-edits">Clip mute and stereo edits</h2>
 <p>Select an audio clip and press <kbd>Ctrl M</kbd> to toggle mute. <kbd>U</kbd> does the same while all three <a href="#keyboard-focus">Keyboard Focus</a> buttons are off. The inspector also provides a Muted checkbox beside the gain settings. Undo restores the previous value.</p>
+<figure class="shot"><img src="img/clip-mute-1780.webp" srcset="img/clip-mute-1000.webp 1000w, img/clip-mute-1780.webp 1780w" sizes="(max-width: 860px) 92vw, 720px" width="1780" height="620" alt="The second vocal clip is muted and gray, the first one still plays." loading="lazy"></figure>
 <p>On linked split pairs, mute, drag, trim, split, deletion and crossfade actions apply to both members in one history entry. A source trim preserves the offset difference between the left and right recordings.</p>
 <p>Mismatched clip placement blocks linked edits until the session has matching channel rows.</p>
 <h2 id="crossfades">Crossfades</h2>
