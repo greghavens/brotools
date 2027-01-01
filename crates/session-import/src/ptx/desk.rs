@@ -7,7 +7,7 @@ use super::{
     settings, spend,
 };
 use brotools_engine::{
-    Folder, GainPoint, MutePoint, Pan, PanPoint, Result, Send, Track,
+    Folder, GainPoint, MasterPath, MutePoint, Pan, PanPoint, Result, Send, Track,
     plugins::{self, Identity, Insert, Role, spec},
 };
 use serde_json::json;
@@ -251,6 +251,49 @@ fn bypasses(
     });
     Ok((!backwards).then(|| points.collect::<Vec<_>>().into()))
 }
+/// The moves of a control of a plug-in, in the range that ours has for it. They are
+/// straight in the original, and both have the same kind of scale. None if anything of
+/// them has no place in ours.
+fn turns(
+    lane: &Lane,
+    scale: &settings::Scale,
+    clock: &Clock,
+    budget: &mut usize,
+) -> Result<Option<Arc<[GainPoint]>>> {
+    if lane.odd || !lane.long {
+        return Ok(None);
+    }
+    spend(budget, 2 * lane.points.len())?;
+    let mut out = Vec::<(u64, f64)>::new();
+    for &(at, v) in &lane.points {
+        let (at, Some(spot)) = (frame(at, clock)?, scale.spot(v)) else {
+            return Ok(None);
+        };
+        if let Some(&(before, held)) = out.last() {
+            if at < before {
+                return Ok(None);
+            }
+            if at == before {
+                // A jump. Keep the old place up to the sample ahead of it.
+                out.pop();
+                let from = out.last().copied();
+                if at > 0 && from.is_none_or(|p| p.0 < at - 1) {
+                    let place = from.map_or(held, |(a, x)| {
+                        x + (held - x) * ((at - 1 - a) as f64 / (at - a) as f64)
+                    });
+                    out.push((at - 1, place));
+                }
+            }
+        }
+        out.push((at, spot));
+    }
+    let point = |(frame, spot)| GainPoint {
+        frame,
+        gain: spot as f32,
+        step: false,
+    };
+    Ok(Some(out.into_iter().map(point).collect()))
+}
 /// Position of a panner in the engine's range.
 fn spot(at: i32) -> f32 {
     at.clamp(-100, 100) as f32 / 100.
@@ -341,8 +384,8 @@ fn keyed(row: &PluginRef) -> bool {
 }
 
 struct Desk<'a> {
-    /// Bypasses that move: the strip, the slot there, and how.
-    turning: Vec<(usize, usize, &'a Lane)>,
+    /// Controls of plug-ins that move: the strip, the slot there, which one, and how.
+    turning: Vec<(usize, usize, &'a str, &'a Lane)>,
     /// How many controls of plug-ins move on each strip and are not applied.
     moving: BTreeMap<usize, u64>,
     mixer: &'a Mixer,
@@ -526,10 +569,12 @@ impl<'a> Desk<'a> {
             self.settings(slot, &row.name, &mut insert);
             insert.bypass = !slot.active || slot.control(BYPASS).is_some_and(|v| v != 0);
             inactive += u64::from(!slot.active);
-            moving += slot.controls.values().filter(|l| l.moves()).count() as u64;
-            let lane = slot.controls.get(BYPASS);
-            if let Some(lane) = lane.filter(|l| slot.active && l.moves()) {
-                self.turning.push((place, out.len(), lane));
+            let lanes = slot.controls.iter().filter(|l| l.1.moves());
+            for (id, lane) in lanes {
+                moving += 1;
+                if slot.active {
+                    self.turning.push((place, out.len(), id, lane));
+                }
             }
             out.push(insert);
         }
@@ -541,19 +586,28 @@ impl<'a> Desk<'a> {
         }
         Ok(out)
     }
-    /// The moves of bypasses, once all else has its room. One that cannot be used costs
+    /// The moves of plug-ins, once all else has its room. One that cannot be used costs
     /// only itself.
     fn turn(&mut self, homes: &Homes, tracks: &mut [Track], clock: &Clock, budget: &mut usize) {
-        for (place, n, lane) in std::mem::take(&mut self.turning) {
+        for (place, n, id, lane) in std::mem::take(&mut self.turning) {
             let home = homes.iter().find(|h| h.strip == place).map(|h| h.origin);
             let own = [home, Some(origin(Origin::Rack, place))];
             let mut tracks = tracks.iter_mut().filter(|t| own.contains(&t.origin));
             let mut left = *budget;
             if let Some(insert) = tracks.find_map(|t| t.inserts.get_mut(n))
-                && let Ok(Some(points)) = bypasses(lane, insert, clock, &mut left)
+                && let Some((own, points)) = match id {
+                    BYPASS => bypasses(lane, insert, clock, &mut left)
+                        .map(|p| Some((plugins::BYPASS, p?))),
+                    id => settings::scale(insert, |s| s.id == id)
+                        .map(|s| Ok(Some((s.to, turns(lane, &s, clock, &mut left)?))))
+                        .transpose()
+                        .map(|p| p.flatten().and_then(|(to, p)| Some((to, p?)))),
+                }
+                .ok()
+                .flatten()
                 && let Some(moving) = self.moving.get_mut(&place)
             {
-                insert.moves.insert(plugins::BYPASS.into(), points);
+                insert.moves.insert(own.into(), points);
                 *moving -= 1;
                 *budget = left;
             }
@@ -698,6 +752,54 @@ impl<'a> Desk<'a> {
         Ok(carried)
     }
 }
+impl Desk<'_> {
+    /// Strips that are Master Faders here too, and their paths. Ours have one path at most
+    /// and two channels, and there is one place where all outputs meet. So a real one has
+    /// to be alone ahead of outputs that all have its two channels. That is how those of
+    /// real sessions have it, or they have no path. All others become Aux Inputs.
+    fn leads(&self) -> BTreeMap<usize, MasterPath> {
+        let strips = &self.mixer.strips;
+        let of = |s: &'_ Strip| {
+            let sends = s.sends.iter().flat_map(|f| &f.to);
+            let all = s.main.iter().flat_map(|m| &m.to).chain(sends);
+            all.map(|p| p.id).collect::<Vec<_>>()
+        };
+        let plain = |s: &Strip| {
+            let moved = |m: &Feed| {
+                m.mute || m.mutes.moves() || m.mutes.odd || m.left.is_some() || m.right.is_some()
+            };
+            let main = s.main.as_ref().is_some_and(|m| !moved(m));
+            s.kind == Kind::Master && s.active && !s.mono && main && s.sends.is_empty()
+        };
+        let alone = |place: usize, id: &Id| {
+            let own = self.channels(id);
+            let whole = own.len() == 2 && own[0] != own[1] && self.hardware(id);
+            // What plays there, or into another output.
+            let fits = |to: &Id| self.channels(to) == own || !self.hardware(to) && !self.meet(to, id);
+            let mut others = strips.iter().enumerate().filter(|s| s.0 != place);
+            whole
+                && others.all(|(_, s)| {
+                    let to = of(s);
+                    let hears = s.input.is_some_and(|input| self.meet(&input, id));
+                    let leads = s.kind == Kind::Master && to.iter().any(|t| self.meet(t, id));
+                    to.iter().all(fits) && !hears && !leads
+                })
+        };
+        let lead = |(place, strip): (usize, &Strip)| {
+            let path = match of(strip)[..] {
+                [] => MasterPath::Nothing,
+                [id] if alone(place, &id) => MasterPath::Main,
+                _ => return None,
+            };
+            Some((place, path))
+        };
+        if self.mixer.unled {
+            return BTreeMap::new();
+        }
+        let masters = strips.iter().enumerate().filter(|s| plain(s.1));
+        masters.filter_map(lead).collect()
+    }
+}
 /// The mixer rows have to list the same tracks as the edits, in the same order.
 pub(super) fn matches(mixer: &Mixer, doc: &Document) -> bool {
     let named = |kind: Kind| {
@@ -765,6 +867,7 @@ pub(super) fn build(
     // Buses need their names before anything can point at them.
     let mut sources = sources.iter();
     let mut rows = Vec::new();
+    let leads = desk.leads();
     let folder = |n: usize| mixer.folders.iter().any(|f| f.0 == n);
     let number = |n: usize| mixer.numbers[&mixer.strips[n].id];
     for (place, strip) in mixer.strips.iter().enumerate() {
@@ -787,7 +890,7 @@ pub(super) fn build(
             {
                 desk.readers.push((input, name.clone()));
             }
-            if strip.kind == Kind::Master {
+            if strip.kind == Kind::Master && !leads.contains_key(&place) {
                 let paths = strip.main.iter().flat_map(|m| &m.to);
                 desk.masters.extend(paths.map(|p| (p.id, name.clone())));
             }
@@ -811,7 +914,19 @@ pub(super) fn build(
         let mut track = match source {
             Some(Source::Midi(track)) => (**track).clone(),
             Some(Source::Audio(lanes)) if lanes.len() == 1 => lanes[0].clone(),
-            _ => Track::auxiliary(bus.clone().unwrap_or_default()),
+            _ => {
+                let name = bus.clone().unwrap_or_default();
+                match leads.get(&place) {
+                    Some(path) => {
+                        let mut track = Track::master_fader(&name, false, None);
+                        if let Some(master) = &mut track.routing.master {
+                            master.path.clone_from(path);
+                        }
+                        track
+                    }
+                    None => Track::auxiliary(name),
+                }
+            }
         };
         if folder(place) {
             let (id, closed) = (number(place), false);
@@ -827,7 +942,15 @@ pub(super) fn build(
             true => vec![],
             false => desk.rack((place, strip), warnings)?,
         };
-        let pans = !basic && desk.fill(&mut track, strip, clock, warnings, budget)?;
+        let pans = match &strip.main {
+            _ if basic => false,
+            Some(main) if leads.contains_key(&place) => {
+                let (gain, drawn) = gains(main, clock, budget)?;
+                (track.gain, track.gain_points) = (gain, drawn.into());
+                false
+            }
+            _ => desk.fill(&mut track, strip, clock, warnings, budget)?,
+        };
         track.props.comments.clone_from(&strip.look.comments);
         track.props.comments_unread = strip.look.unread.is_some();
         track.props.file_color = strip.look.color;
@@ -839,7 +962,8 @@ pub(super) fn build(
         });
         let drawn = !track.gain_points.is_empty() || !track.mute_points.is_empty();
         let moved = track.gain != 1. || track.mute || drawn;
-        if strip.kind == Kind::Master && !inserts.is_empty() && moved {
+        let master = strip.kind == Kind::Master && !track.is_master();
+        if master && !inserts.is_empty() && moved {
             // Master fader inserts sit behind the fader, ours ahead of it.
             let mut rack = Track::auxiliary(desk.names.claim(&format!("{} inserts", track.name)));
             rack.origin = Some(origin(Origin::Rack, place));
