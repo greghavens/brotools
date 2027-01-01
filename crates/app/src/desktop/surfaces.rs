@@ -287,7 +287,8 @@ fn begin(profile: Profile, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker
 }
 
 /// A list of ports that was asked for. A system can take its time.
-type Asked = Option<Receiver<std::result::Result<Names, String>>>;
+type Scan = std::result::Result<(Names, Option<String>), String>;
+type Asked = Option<Receiver<Scan>>;
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Page {
     Sync,
@@ -325,7 +326,7 @@ impl Panel {
         &mut self,
         asked: &mut Asked,
         ctx: &egui::Context,
-        names: impl FnOnce() -> std::result::Result<Names, String> + Send + 'static,
+        names: impl FnOnce() -> Scan + Send + 'static,
     ) {
         if asked.is_some() {
             return;
@@ -346,7 +347,8 @@ impl Panel {
     fn seen(&mut self, asked: &mut Asked) {
         match asked.as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => return,
-            Some(Ok(Ok(names))) => {
+            Some(Ok(Ok((names, warning)))) => {
+                self.error = warning.unwrap_or_default();
                 self.names = names;
                 self.find();
             }
@@ -431,7 +433,7 @@ impl Surfaces {
         let waits = |a: &Receiver<_>| matches!(a.try_recv(), Err(TryRecvError::Empty));
         self.asked.take_if(|a| !waits(a));
         let mut panel = Panel::new();
-        panel.look(&mut self.asked, ctx, || Midi::default().names());
+        panel.look(&mut self.asked, ctx, Midi::scan);
         self.panel = Some(panel);
     }
     pub fn learn_controller(&mut self, ctx: &egui::Context) {
@@ -1354,8 +1356,7 @@ impl Studio {
                         .add_enabled(ready, egui::Button::new("Connect"))
                         .clicked();
                     if ui.button("Refresh").clicked() {
-                        let names = || Midi::default().names();
-                        panel.look(&mut self.surfaces.asked, ctx, names);
+                        panel.look(&mut self.surfaces.asked, ctx, Midi::scan);
                     }
                 });
             }
@@ -1987,10 +1988,13 @@ mod tests {
         let (go, wait) = std::sync::mpsc::channel::<()>();
         panel.look(&mut asked, &ctx, move || {
             let _ = wait.recv();
-            Ok(Names {
-                inputs: vec!["Desk".into()],
-                outputs: vec![],
-            })
+            Ok((
+                Names {
+                    inputs: vec!["Desk".into()],
+                    outputs: vec![],
+                },
+                Some("Direct USB · unavailable".into()),
+            ))
         });
         panel.seen(&mut asked);
         // Another click does not start another one, nor does another window.
@@ -2005,6 +2009,10 @@ mod tests {
         drop(go);
         until(&mut panel, &mut asked);
         assert_eq!(panel.names.inputs, ["Desk"]);
+        assert_eq!(panel.error, "Direct USB · unavailable");
+        panel.look(&mut asked, &ctx, || Ok((Names::default(), None)));
+        until(&mut panel, &mut asked);
+        assert!(panel.error.is_empty());
         panel.look(&mut asked, &ctx, || Err("no ports".into()));
         until(&mut panel, &mut asked);
         assert_eq!(panel.error, "no ports");
