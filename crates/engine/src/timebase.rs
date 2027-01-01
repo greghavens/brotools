@@ -1101,10 +1101,20 @@ impl Session {
         let (new, last) = (go(start)?, go(end)?);
         let inside = &way.turns[way.turns.partition_point(|t| *t < start)..];
         let inside = &inside[..inside.partition_point(|t| *t < end)];
+        // Warp lines join markers with straight segments. Split only where
+        // the integrated midpoint differs by more than two source samples.
+        let mut curved = Vec::new();
+        if !way.from.links.is_empty() || !way.to.links.is_empty() {
+            let mut previous = start;
+            for edge in inside.iter().copied().chain([end]) {
+                refine(previous, edge, &go, &mut curved)?;
+                previous = edge;
+            }
+        }
         let by = new.wrapping_sub(start);
         let same = |frame: u64, to: u64| to.wrapping_sub(frame) == by;
         let straight = |b: &u64| go(*b).is_ok_and(|to| same(*b, to));
-        let whole = same(end, last) && inside.iter().all(straight);
+        let whole = same(end, last) && inside.iter().chain(&curved).all(straight);
         if whole {
             for (t, c) in &all {
                 self.tracks[*t].clips[*c].start = new;
@@ -1123,17 +1133,40 @@ impl Session {
             };
             to - new as i64 + file
         };
+        let turns = if curved.is_empty() {
+            &way.turns
+        } else {
+            curved.extend_from_slice(&way.turns);
+            curved.sort_unstable();
+            &curved
+        };
         let bend = Bend {
             start: new,
             goes: &goes,
             zero,
-            turns: &way.turns,
+            turns,
             sounds: &[],
         };
         let bent = self.bend_clip(project, pool, own, bend);
         bent.map_err(|e| format!("{named} cannot follow the tempo: {e}"))?;
         Ok(all)
     }
+}
+/// Each split halves a finite interval. This runs only while editing a clip.
+fn refine(a: u64, b: u64, go: &impl Fn(u64) -> Result<u64>, out: &mut Vec<u64>) -> Result<()> {
+    if b - a < 2 {
+        return Ok(());
+    }
+    let mid = a + (b - a) / 2;
+    let first = go(a)?;
+    let last = go(b)?;
+    let ahead = u128::from(last.saturating_sub(first)) * u128::from(mid - a) / u128::from(b - a);
+    if go(mid)?.abs_diff(first + ahead as u64) > 2 {
+        out.push(mid);
+        refine(a, mid, go, out)?;
+        refine(mid, b, go, out)?;
+    }
+    Ok(())
 }
 /// From the clock of a home to that of now, with the frames of the home where either of
 /// them changes its tempo, in order.
