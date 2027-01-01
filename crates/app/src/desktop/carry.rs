@@ -92,6 +92,7 @@ impl Dragged {
         }
         let (clips, how) = self.how(doc, project, goal)?;
         let mut next = doc.clone();
+        append_destinations(&mut next, &clips, &how)?;
         // A lock is asked about once they are let go.
         let (made, _) = next.allow_locked(|doc| doc.carry_clips(&clips, &how))?;
         let notes = |&(t, c): &(usize, usize)| next.tracks[t].clips[c].holds_notes();
@@ -127,6 +128,23 @@ pub(super) fn row_at(rows: &[(usize, Rect)], y: f32) -> Option<usize> {
 /// Each track goes as far down or up the tracks that show as the one under the mouse.
 fn how(doc: &Session, clips: &Clips, goal: &Goal, wide: Clips) -> Result<Carry> {
     const NONE: &str = "there are not enough tracks for these clips";
+    if goal.onto == doc.tracks.len() {
+        let sources = clips.iter().map(|c| c.0).collect::<BTreeSet<_>>();
+        let onto = sources
+            .into_iter()
+            .enumerate()
+            .map(|(n, t)| (t, goal.onto + n))
+            .collect();
+        return Ok(Carry {
+            onto,
+            by: goal.by,
+            copy: goal.copy,
+            still: goal.still,
+            shuffle: goal.shuffle,
+            follow: goal.follow,
+            wide,
+        });
+    }
     let shown = (0..doc.tracks.len()).filter(|&i| board::seen(doc, i));
     let shown = shown.collect::<Vec<_>>();
     let place = |t: usize| shown.iter().position(|&s| s == t);
@@ -147,11 +165,37 @@ fn how(doc: &Session, clips: &Clips, goal: &Goal, wide: Clips) -> Result<Carry> 
         wide,
     })
 }
+/// Prepare the same empty destinations for the ghost and for the edit.
+/// A failed edit discards its private session, including any new tracks.
+fn append_destinations(doc: &mut Session, clips: &Clips, how: &Carry) -> Result<()> {
+    let first = doc.tracks.len();
+    let mut rows = vec![];
+    for (&source, &dest) in &how.onto {
+        if dest < first {
+            continue;
+        }
+        if dest != first + rows.len() {
+            return Err("there is no track there".into());
+        }
+        let track = &doc.tracks[source];
+        let mut held = clips.iter().filter(|c| c.0 == source);
+        if held.clone().any(|c| track.clips[c.1].holds_notes()) {
+            return Err("choose a track showing MIDI clips".into());
+        }
+        let wide = held.any(|c| how.wide.contains(c));
+        rows.push((track.name.clone(), wide));
+    }
+    if !rows.is_empty() {
+        doc.tracks.extend(dialogs::audio_tracks(doc, &rows));
+    }
+    Ok(())
+}
 impl Studio {
     pub(super) fn carry_clips(&mut self, clips: &Clips, how: &Carry) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
+        append_destinations(&mut next, clips, how)?;
         let (made, missing) =
             edits::permit(self.allowed(), &mut next, |doc| doc.carry_clips(clips, how))?;
         if next == before {
@@ -163,12 +207,16 @@ impl Studio {
         let done = self.refresh(next, self.path.clone(), self.pool.clone());
         self.editing.carry = false;
         done?;
+        let before_len = before.tracks.len();
         self.history.record(before);
         self.span = None;
         let tracks = made.iter().map(|c| c.0).collect::<BTreeSet<_>>();
         self.choose_made(tracks.clone());
         self.pick_made(&made);
         self.paste_target = tracks.first().copied();
+        if how.onto.values().any(|n| *n >= before_len) {
+            self.reveal = self.paste_target;
+        }
         if self.selection.is_none()
             && let Some((first, last)) = tracks.first().zip(tracks.last())
         {
@@ -265,6 +313,13 @@ mod tests {
         assert_eq!(w.studio.history.done(), done + 1);
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, before);
+        let below = w.at(0.35, 4, 1.) + egui::vec2(0., 10.);
+        drag(&mut w, from, below, none);
+        assert_eq!(all(&w).len(), 6, "{}", w.studio.status);
+        assert_eq!(all(&w)[5], [120]);
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(w.studio.doc, before);
+        w.frame(vec![]);
         // Both with one of them, and with Alt as copies.
         w.studio.mark(tools::Span::over(0..=1, &(0..12_000)))?;
         w.frame(vec![]);
