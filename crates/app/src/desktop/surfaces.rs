@@ -409,6 +409,8 @@ pub(super) struct Surfaces {
     held: Vec<(usize, Target)>,
     /// Hands on master faders, with the track that each of them took, if there was one.
     mains: Vec<(usize, Option<u64>)>,
+    /// Hands whose tracks are gone, which are still to be let go.
+    lost: Vec<Hand>,
     /// When a knob without a touch sensor last turned.
     turned: Option<Instant>,
     pub(super) wide: std::collections::BTreeMap<u64, Wide>,
@@ -469,6 +471,19 @@ impl Surfaces {
             .into_iter()
             .map(|id| id.unwrap_or_else(&mut fresh))
             .collect();
+        // Until it is lifted, a hand on a track that is gone holds and moves nothing.
+        for (desk, main) in &mut self.mains {
+            if let Some(id) = main.take_if(|id| !self.ids.contains(id)) {
+                self.lost.push(Hand::Main(*desk, id));
+            }
+        }
+        self.held.retain(|&(desk, on)| match on {
+            Target::Track(id) if !self.ids.contains(&id) => {
+                self.lost.push(Hand::Desk(desk, id));
+                false
+            }
+            _ => true,
+        });
     }
     fn track(&self, id: u64) -> Option<usize> {
         self.ids.iter().position(|&n| n == id)
@@ -840,6 +855,13 @@ impl Studio {
                 self.nudge(f64::from(ticks) * click);
             }
             _ => {}
+        }
+    }
+    /// Lets go for hands whose tracks are gone, also on others that they led.
+    pub(super) fn lose_hands(&mut self) {
+        let lost = std::mem::take(&mut self.surfaces.lost);
+        if !lost.is_empty() {
+            self.let_go(|own, _| lost.contains(&own));
         }
     }
     /// The number of the Master Fader of the stereo master.
