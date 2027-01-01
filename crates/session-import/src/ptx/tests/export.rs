@@ -921,6 +921,7 @@ fn instrument_tracks_go_along_in_an_export() {
     now.split(0, 0, 96_000).unwrap();
     let mut upper = now.tracks[0].clips.pop().unwrap();
     (upper.muted, upper.props.layer) = (true, 1);
+    upper.props.name = Some("Muted take".into());
     now.tracks[0].clips = [whole, vec![upper]].concat();
     now.show_note_clips(0, false).unwrap();
 
@@ -928,7 +929,7 @@ fn instrument_tracks_go_along_in_an_export() {
     let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
     let lost = [
         "its instrument. It is silent there until you insert one",
-        "its muted MIDI clips, which are left out (1)",
+        "its muted MIDI clip placements and mute states. These clips are in the Clip List only (1)",
         "its release velocities, which do not come back (1)",
     ];
     assert_eq!(
@@ -938,6 +939,26 @@ fn instrument_tracks_go_along_in_an_export() {
     let path = made.finish().unwrap();
     check::indexed(&fs::read(&path).unwrap()).unwrap();
     let there = open(&path, &Choices::default()).unwrap().session;
+    let doc = Document::decode(&fs::read(&path).unwrap()).unwrap();
+    let index = doc
+        .midi_clips
+        .iter()
+        .position(|c| c.name == "Muted take")
+        .unwrap();
+    let held = &doc.midi_clips[index];
+    assert!(
+        doc.midi_playlists
+            .iter()
+            .flat_map(|p| &p.events)
+            .all(|e| e.index != index)
+    );
+    let saved = &doc.notes[held.chunk];
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        (saved[0].key, saved[0].velocity, saved[0].at, saved[0].ticks),
+        (60, 1, 0, 1_920_000)
+    );
+    assert!(now.tracks[0].clips.last().unwrap().muted);
     let names = there.tracks.iter().map(|t| t.name.as_str());
     assert_eq!(names.collect::<Vec<_>>(), ["Keys", "Voice", "Hall"]);
     let keys = &there.tracks[0];
@@ -1020,4 +1041,16 @@ fn instrument_tracks_go_along_in_an_export() {
         let pedal = events.iter().find(|e| e.status >> 4 == 11).unwrap();
         assert_eq!(score.frame_at_tick(pedal.tick).unwrap(), 24_001);
     }
+    // A tempo map we cannot write would put the notes in the wrong place.
+    now.sample_rate = 44_100;
+    now.tracks[1].clips.clear();
+    let target = dir.path().join("Unsupported");
+    let made = export(&now, (&project, &MediaPool::default()), &target).unwrap();
+    assert!(
+        made.missing
+            .iter()
+            .any(|(track, msg)| track == "Keys" && msg.iter().any(|m| m.contains("tempo map")))
+    );
+    let doc = Document::decode(&fs::read(made.finish().unwrap()).unwrap()).unwrap();
+    assert!(doc.midi_playlists.is_empty() && doc.midi_clips.is_empty());
 }
