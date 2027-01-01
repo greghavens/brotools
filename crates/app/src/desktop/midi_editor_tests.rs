@@ -789,6 +789,35 @@ fn the_window_menu_opens_beside_its_button() {
     let place = find(&shown, "Track List").unwrap();
     rig.click(place);
     assert!(!rig.ed.list);
+    rig.click(find(&shown, "MIDI Input Display").unwrap());
+    assert!(rig.studio.toolbars.midi.shows(Part::Input));
+    rig.key(Key::Escape, Modifiers::NONE);
+    rig.ed.shown = [0].into();
+    let listen = &mut rig.studio.doc.as_mut().unwrap().tracks[0].props.listen;
+    listen.port = Some("Upper".into());
+    listen.channel = Some(0);
+    let play = |rig: &mut Rig, port: &str, bytes: [u8; 3]| {
+        rig.studio.inputs.fake.push(
+            brotools_surface::keys::Message::new(port, std::time::Instant::now(), &bytes).unwrap(),
+        );
+        rig.studio.inputs.hear();
+    };
+    play(&mut rig, "Lower", [0x90, 61, 90]);
+    play(&mut rig, "Upper", [0x91, 62, 90]);
+    for pitch in [60, 64, 67, 71] {
+        play(&mut rig, "Upper", [0x90, pitch, 90]);
+    }
+    let shows = |rig: &mut Rig, name: &str| {
+        let shown = words(rig.frame(vec![]));
+        assert!(find(&shown, name).is_some(), "{name} in {shown:?}");
+    };
+    shows(&mut rig, "Cmaj7 · C3 E3 G3 B3");
+    play(&mut rig, "Upper", [0x90, 71, 0]);
+    shows(&mut rig, "C · C3 E3 G3");
+    play(&mut rig, "Upper", [0x80, 60, 10]);
+    shows(&mut rig, "E3 G3");
+    play(&mut rig, "Upper", [0xb0, 123, 0]);
+    shows(&mut rig, "Waiting…");
 }
 
 /// One frame of the Edit window with its keys.
