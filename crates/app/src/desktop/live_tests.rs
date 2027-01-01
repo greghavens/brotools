@@ -1134,7 +1134,7 @@ fn a_take_counts_as_playback_for_scrolling() -> Result<()> {
     Ok(())
 }
 #[test]
-fn a_pass_that_ends_before_its_middle_is_given_up() -> Result<()> {
+fn a_pass_that_ends_before_its_middle_is_a_take() -> Result<()> {
     let mut desk = Desk::new()?;
     split_pair(&mut desk)?;
     desk.arm(&[1]);
@@ -1142,13 +1142,22 @@ fn a_pass_that_ends_before_its_middle_is_given_up() -> Result<()> {
     looped(&mut desk, 40000..90000, 440)?;
     assert_eq!(desk.studio.status, "Recorded 2 tracks");
     let doc = desk.studio.doc.as_ref().unwrap();
-    // Both sides have one alternate more, and the second pass.
-    assert_eq!(doc.tracks.len(), 6);
+    // Both sides have two alternates more, and the second pass.
+    assert_eq!(doc.tracks.len(), 8);
     let take = |i: usize| doc.tracks[i].take.map(|t| (t.group, t.lane, t.side));
-    assert_eq!([4, 5].map(take), [Some((1, 1, 1)), Some((1, 1, 2))]);
+    let takes = [(1, 1, 1), (1, 1, 2), (1, 2, 1), (1, 2, 2)];
+    assert_eq!([4, 5, 6, 7].map(take), takes.map(Some));
     for i in [1, 2, 4, 5] {
         let [clip] = desk.clips(i) else { panic!() };
         assert_eq!((clip.start, clip.frames), (40000, 50000));
+    }
+    // The third goes on where the second ends in the recording.
+    for (i, main) in [(6, 1), (7, 2)] {
+        let ([clip], [last]) = (desk.clips(i), desk.clips(main)) else {
+            panic!()
+        };
+        assert!(clip.start == 40000 && (1..25000).contains(&clip.frames));
+        assert_eq!(clip.offset, last.offset + 50000);
     }
     // The only pass stays, however short.
     let mut desk = Desk::new()?;
@@ -2477,7 +2486,7 @@ fn recordings_tell_when_they_were_made_wherever_the_clips_go() -> Result<()> {
     let mut passes = doc.tracks.iter().filter(|t| t.name.starts_with("Kick"));
     let pass = |t: &Track| t.clips.iter().find(|c| c.start == 9000).cloned();
     let clips = passes.by_ref().filter_map(pass).collect::<Vec<_>>();
-    assert_eq!(clips.len(), 2);
+    assert_eq!(clips.len(), 3);
     let first = clips.iter().map(|c| c.offset).min().unwrap();
     for clip in &clips {
         assert_eq!(made(&desk, clip), Some(9000 - first));

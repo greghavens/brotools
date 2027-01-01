@@ -515,7 +515,7 @@ pub(super) fn alone(doc: &Session, project: &Path, clip: &Clip) -> Result<Sessio
 }
 /// The most of a label that fits. Its beginning stays, and every word or time that tells
 /// it from another one, or only the letter that does if there is no room for more.
-fn shortened(label: &str, places: &[usize], fits: &dyn Fn(&str) -> bool) -> String {
+pub(super) fn shortened(label: &str, places: &[usize], fits: &dyn Fn(&str) -> bool) -> String {
     if fits(label) {
         return label.into();
     }
@@ -539,9 +539,15 @@ fn shortened(label: &str, places: &[usize], fits: &dyn Fn(&str) -> bool) -> Stri
     let mut stays = vec![false; letters.len()];
     places.iter().for_each(|at| stays[*at] = true);
     // Whole words, the last ones first, as long as some of the name is left.
+    let mut tried = letters.len();
     for &at in places.iter().rev() {
+        if at >= tried {
+            // The same word again.
+            continue;
+        }
         let mut more = stays.clone();
         let before = (0..at).rev().take_while(word);
+        tried = at - if word(&at) { before.clone().count() } else { 0 };
         let behind = (at + 1..letters.len()).take_while(word);
         before.chain(behind).for_each(|n| more[n] = true);
         if fits(&text(&more, 3)) {
