@@ -787,7 +787,7 @@ impl Paced {
     /// Delay times as they are at this frame.
     fn set(&self, frame: i64, params: &[Param], set: &mut [f32]) {
         let Some(map) = &self.map else { return };
-        let on = &map.all[map.stretch(frame)];
+        let on = &map.place(frame, 0).on;
         for echo in &self.echoes {
             let p = &params[echo.time];
             set[echo.time] = p.tidy(echo.time(set, on, p.max));
