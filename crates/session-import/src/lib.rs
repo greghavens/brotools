@@ -118,7 +118,9 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
             original: Some(Original::new(path, raw, picked, &project)),
             project,
             saved: false,
-            note: "plug-in automation is not loaded yet".into(),
+            note:
+                "plug-in automation is limited to supported bypass and mapped continuous controls"
+                    .into(),
             left_out,
         });
     }
