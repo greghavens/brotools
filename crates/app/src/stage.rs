@@ -341,8 +341,9 @@ fn owns(curves: &Turning, ctrl: &Arc<Control>) -> bool {
     Arc::ptr_eq(&curves.0, ctrl)
 }
 
-/// What makes the timecode, if anything does, and the number of this reservation.
-type Coding = Box<(u64, Option<ltc::Coder>)>;
+/// The number of a reservation for timecode, what makes that, if anything does, and
+/// whether it only remembers more than the last one.
+type Coding = Box<(u64, Option<ltc::Coder>, bool)>;
 /// A bounce that is heard, made for the reservation of this number.
 type Pass = Box<(u64, Printing)>;
 /// Everything the output callback owns.
@@ -377,6 +378,8 @@ pub struct Stage {
     codes: Slot<Coding>,
     /// Makes the timecode for one of the channels.
     coder: Option<Coding>,
+    /// Remembers more, for the next player. Until then the last one goes on.
+    longer: Option<Coding>,
     line: Arc<Line>,
     channels: usize,
     /// First of the picked outputs.
@@ -446,7 +449,8 @@ impl Stage {
     /// The last reservation for timecode that it has. Nothing that was made for a later
     /// one is heard yet.
     fn coded(&self) -> u64 {
-        self.coder.as_ref().map_or(0, |c| c.0)
+        let last = self.longer.as_ref().or(self.coder.as_ref());
+        last.map_or(0, |c| c.0)
     }
     /// Whether what plays goes on for now, as plug-ins of the next player cannot be heard
     /// yet. Not for ever, and not once anybody wants something of that one.
@@ -490,6 +494,11 @@ impl Stage {
             && let Some(mut new) = self.coming.take_if(|p| p.coded <= coded)
         {
             self.held[0] = 0;
+            if let Some(longer) = self.longer.take_if(|c| c.0 <= new.coded)
+                && let Some(old) = self.coder.replace(longer)
+            {
+                self.codes.give_back(old);
+            }
             new.catch_up();
             if let Some(old) = self.leaving.take() {
                 old.ctrl.done.store(true, Relaxed);
@@ -628,7 +637,13 @@ impl Stage {
         // All that what came in above can wait for.
         for _ in 0..HELD {
             let Some(new) = self.codes.next() else { break };
-            if let Some(old) = self.coder.replace(new) {
+            // Any other change comes with room for all players so far.
+            let longer = self.longer.take();
+            let old = match new.2 {
+                true => self.longer.replace(new),
+                false => self.coder.replace(new),
+            };
+            for old in [longer, old].into_iter().flatten() {
                 self.codes.give_back(old);
             }
         }
@@ -919,6 +934,7 @@ impl Out {
             hands,
             codes: code,
             coder: None,
+            longer: None,
             line: line.clone(),
             channels,
             first,
@@ -1090,7 +1106,9 @@ impl Out {
         let [late, held] = self.late;
         if self.coded != what || what.is_some() && late > held {
             let coder = what.map(|(channel, code, hz)| ltc::Coder::new(channel, code, hz, late));
-            self.codes.send(Box::new((self.codings + 1, coder)))?;
+            let longer = self.coded == what;
+            self.codes
+                .send(Box::new((self.codings + 1, coder, longer)))?;
             (self.codings, self.coded, self.late[1]) = (self.codings + 1, what, late);
         }
         Ok(())
