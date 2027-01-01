@@ -856,6 +856,19 @@ fn track(name: String, balance: f32, clips: Vec<Clip>) -> Track {
     }
 }
 
+/// The conductor track carries the tempo events. Song holds the first bar.
+fn song_origin(start: u64) -> Option<std::sync::Arc<brotools_engine::Song>> {
+    (start > 0).then(|| {
+        std::sync::Arc::new(brotools_engine::Song {
+            start,
+            ppq: PPQ,
+            events: Vec::new(),
+            spread: Vec::new(),
+            was: Vec::new(),
+        })
+    })
+}
+
 fn midi(
     list: &Playlist,
     doc: &Document,
@@ -881,7 +894,11 @@ fn midi(
     push(0, 0, 0xff, Some(3), list.name.as_bytes().to_vec());
     if conductor {
         for (i, t) in doc.tempos.iter().enumerate() {
-            let tick = if i == 0 { 0 } else { reduce(t.at)? };
+            let tick = if i == 0 {
+                0
+            } else {
+                reduce(t.at - doc.song_tick())?
+            };
             let micros = ((60e6 / t.bpm).round() as u32).min(0xff_ffff);
             push(tick, 1, 0xff, Some(0x51), micros.to_be_bytes()[1..].into());
         }
@@ -898,6 +915,9 @@ fn midi(
         let Position::Ticks(at) = placed.at else {
             return Err(format!("{}: sample-based MIDI tracks are unsupported", list.name).into());
         };
+        let at = at
+            .checked_sub(doc.song_tick())
+            .ok_or("MIDI origin overflow")?;
         let end = clip
             .offset
             .checked_add(i64::try_from(clip.ticks)?)
@@ -1034,7 +1054,7 @@ fn tempo_drift(doc: &Document, session: &Session, exact: &Clock) -> Option<f64> 
         .tempos
         .iter()
         .map(|t| t.at)
-        .chain([i64::try_from(last).ok()?])
+        .chain([i64::try_from(last).ok()?.checked_add(doc.song_tick())?])
         .map(|at| (rounded.exact(at) - exact.exact(at)).abs())
         .fold(0., f64::max);
     (samples >= 1.).then(|| (samples * 10.).round() / 10.)
@@ -1641,7 +1661,7 @@ fn assemble(doc: &Document, folder: &Path, chosen: bool, place: Place) -> Result
         timecode: Default::default(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
-        song: None,
+        song: song_origin(doc.song_start),
         split_stereo: false,
         bar_offset: 0,
         container: Default::default(),
