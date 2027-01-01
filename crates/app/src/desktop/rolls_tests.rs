@@ -154,12 +154,16 @@ fn flags_are_dragged_in_the_ruler_alone_or_together() -> Result<()> {
     w.studio.rolls.amounts = [4800, 9600];
     let ruler = |w: &Window, second: f32| pos2(w.at(second, 0, 0.).x, 5.);
     let mut pull = |from: Pos2, to: Pos2, held: Modifiers| {
+        let tracks = w.studio.span.as_ref().map(tools::Span::tracks);
         w.run(vec![Event::PointerMoved(from)], held);
         w.run(vec![button(from, true, held)], held);
         w.run(vec![Event::PointerMoved(from.lerp(to, 0.5))], held);
         w.run(vec![Event::PointerMoved(to)], held);
         w.run(vec![button(to, false, held)], held);
         w.run(vec![], Modifiers::NONE);
+        if held.alt {
+            assert_eq!(w.studio.span.as_ref().map(tools::Span::tracks), tracks);
+        }
         (w.studio.rolls.amounts, w.studio.rolled(), w.studio.cursor)
     };
     let near = |a: [u64; 2], b: [u64; 2]| a[0].abs_diff(b[0]) < 60 && a[1].abs_diff(b[1]) < 60;
