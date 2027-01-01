@@ -1083,6 +1083,7 @@ fn curves_of_plug_ins_and_of_surround_places_go_where_they_belong() -> Result<()
     }
     let own = doc_now.tracks[0].props.surround.as_mut().unwrap();
     own.set_line(Axis::Depth, curve.clone());
+    own.set_line(Axis::Width, curve.clone());
     let first = doc(&w).clone();
     let at = |doc: &Session, i: usize, slot: usize, frame| {
         brotools_engine::level_at((1., &doc.tracks[i].inserts[slot].moves["mix"]), frame)
@@ -1127,6 +1128,24 @@ fn curves_of_plug_ins_and_of_surround_places_go_where_they_belong() -> Result<()
     act(&mut w, Action::Copy(false));
     on_track(&mut w, 1, 30_000..30_500);
     act(&mut w, Action::Paste);
+    near(depth(doc(&w), 1, 35_000), 0.8);
+    let width = What::Room(None, Axis::Width);
+    w.studio.do_lanes(0, auto_lanes::Do::Only(width));
+    w.frame(vec![]);
+    choose(&mut w, 0, width, 5_000..15_000);
+    act(&mut w, Action::Copy(false));
+    on_track(&mut w, 1, 30_000..30_500);
+    act(&mut w, Action::Paste);
+    near(
+        doc(&w).tracks[1]
+            .props
+            .surround
+            .as_ref()
+            .unwrap()
+            .now(35_000)
+            .width,
+        0.8,
+    );
     near(depth(doc(&w), 1, 35_000), 0.8);
 
     // In a group each has the second copy changed, whatever slot it is in.
