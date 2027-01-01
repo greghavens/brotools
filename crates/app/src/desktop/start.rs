@@ -610,6 +610,48 @@ mod tests {
         assert_eq!(w.studio.zoom, 1.);
         drag(&mut w, from + egui::vec2(0., -30.), true);
         assert_eq!(w.studio.zooming.waveform(0), 1.);
+        let mut elastic = tools::tests::Window::new()?;
+        elastic
+            .studio
+            .choose_elastic(0, Some(brotools_engine::Elastic::Polyphonic))?;
+        elastic.studio.process_elastic(0, true)?;
+        elastic
+            .studio
+            .warp(vec![((0, 0), brotools_engine::WarpEdit::Add(24000))])?;
+        let before = elastic.studio.doc.clone().unwrap();
+        for tool in [tools::Tool::Grab, tools::Tool::Pencil] {
+            elastic.studio.tool = tool;
+            elastic.studio.view_warps(0, true);
+            elastic.frame(vec![Event::PointerMoved(from)]);
+            send(
+                &mut elastic,
+                vec![Event::PointerButton {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: none,
+                }],
+            );
+            let to = elastic.at(0.65, 0, 0.5);
+            elastic.frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+            elastic.frame(vec![Event::PointerMoved(to)]);
+            elastic.frame(vec![Event::PointerButton {
+                pos: to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: none,
+            }]);
+            let clip = &elastic.studio.doc.as_ref().unwrap().tracks[0].clips[0];
+            let warp = clip.props.warp.as_ref().unwrap();
+            assert_eq!(warp.marks[0].at, 24000);
+            assert!(
+                warp.handles()[0].at.abs_diff(31200) < 100,
+                "{}",
+                elastic.studio.status
+            );
+            elastic.studio.run(Action::Undo(false))?;
+            assert_eq!(elastic.studio.doc.as_ref(), Some(&before));
+        }
         let blank = egui::pos2(950., 535.);
         double(&mut w, blank, alt);
         assert_eq!(w.studio.doc.as_ref().unwrap().tracks.len(), 2);
