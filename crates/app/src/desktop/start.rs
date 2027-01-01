@@ -1,13 +1,18 @@
 //! Opens the main window. Its events pass through here first, as only here a
-//! key of the keypad can be told from the same one in the number row.
+//! key of the keypad can be told from the same one in the number row, and only here the
+//! Start key shows, which is Control on a Mac.
 use super::*;
 use eframe::UserEvent;
-use std::{collections::HashMap, sync::Mutex};
+use egui::Modifiers;
+use std::{
+    collections::HashMap,
+    sync::{Mutex, atomic::AtomicBool},
+};
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
-    keyboard::{Key, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey},
+    keyboard::{KeyCode, ModifiersState, NativeKeyCode, PhysicalKey},
     platform::modifier_supplement::KeyEventExtModifierSupplement,
     window::WindowId,
 };
@@ -29,26 +34,98 @@ const PLACES: [(KeyCode, KeyCode); 13] = [
     (KeyCode::NumpadEnter, KeyCode::F31),
     (KeyCode::NumpadSubtract, KeyCode::F32),
 ];
-/// The place of a key that is pressed with the Start key and Shift, as the window is not
-/// told of Start. Only those keys have it that mean something then.
-const START: KeyCode = KeyCode::F35;
-/// The keys of clip gain in the official list, by what they are without Shift.
-const STARTED: [&str; 10] = ["-", "=", "e", "m", ",", ".", "/", "b", "x", "c"];
-/// Whether such a key is one of them. A Mac tells of its own by itself.
-fn is_started(held: ModifiersState, key: &Key) -> bool {
-    let known = match key {
-        Key::Character(text) => STARTED.contains(&text.to_lowercase().as_str()),
-        Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => true,
-        _ => false,
-    };
-    cfg!(not(target_os = "macos")) && known && held == ModifiersState::SUPER | ModifiersState::SHIFT
+/// The places of a key that came with the Start key, and of one on the keypad that did, as
+/// egui has no word for that key. `tell` puts them right.
+const STARTED: [KeyCode; 2] = [KeyCode::F35, KeyCode::F33];
+const TOLD: [egui::Key; 2] = [egui::Key::F35, egui::Key::F33];
+/// The Start key is held in the window that has the focus, and a button of the mouse went
+/// down with it since the last frame.
+static HELD: AtomicBool = AtomicBool::new(false);
+static PRESSED: AtomicBool = AtomicBool::new(false);
+/// What the official list has as Control on a Mac and as the Start key elsewhere. Ask
+/// `exact` and `is_held`, as elsewhere egui calls the Control key that.
+pub(super) const START: Modifiers = Modifiers::CTRL;
+/// As a Mac tells it: `ctrl` is Start, and `command` what most shortcuts have.
+fn told(held: Modifiers) -> Modifiers {
+    let plain = cfg!(not(target_os = "macos")) && held.command && !held.mac_cmd;
+    Modifiers {
+        ctrl: held.ctrl && !plain,
+        ..held
+    }
+}
+/// Whether these are held and no others.
+pub(super) fn exact(held: Modifiers, wanted: Modifiers) -> bool {
+    let keys = |m: Modifiers| (m.alt, m.shift, m.ctrl, m.command);
+    keys(told(held)) == keys(wanted)
+}
+pub(super) fn is_held(held: Modifiers) -> bool {
+    told(held).ctrl
+}
+/// Puts the Start key into what a window is told, which is ahead of all that looks at it.
+fn add(events: &mut [egui::Event], now: &mut Modifiers) {
+    let with = |m: &mut Modifiers| (m.ctrl, m.mac_cmd) = (true, m.command);
+    let button = |e: &egui::Event| matches!(e, egui::Event::PointerButton { .. });
+    let pressed = events.iter().any(button) && PRESSED.swap(false, Relaxed);
+    let held = HELD.load(Relaxed);
+    for event in events {
+        match event {
+            egui::Event::Key {
+                key,
+                physical_key: Some(place),
+                modifiers,
+                ..
+            } if TOLD.contains(place) => {
+                *place = match *place == TOLD[1] {
+                    true => keypad::place(*key).unwrap_or(*key),
+                    false => *key,
+                };
+                with(modifiers);
+            }
+            egui::Event::PointerButton { modifiers, .. } if held || pressed => with(modifiers),
+            egui::Event::MouseWheel { modifiers, .. } if held => with(modifiers),
+            _ => {}
+        }
+    }
+    if held {
+        with(now);
+    }
+}
+/// For the main window.
+pub(super) fn tell(input: &mut egui::RawInput) {
+    add(&mut input.events, &mut input.modifiers);
+}
+/// For a window within its own frame.
+pub(super) fn tell_window(ctx: &egui::Context) {
+    ctx.input_mut(|i| {
+        let mut now = i.modifiers;
+        add(&mut i.events, &mut now);
+        i.modifiers = now;
+    });
+}
+/// Takes keys with Start out of the input that nothing has a use for, before they do what
+/// they do without it.
+pub(super) fn drop_rest(i: &mut egui::InputState) {
+    i.events.retain(|event| match event {
+        egui::Event::Key { modifiers, .. } => !is_held(*modifiers),
+        _ => true,
+    });
+}
+/// The keys of the keypad that are no others.
+const PADS: [KeyCode; 3] = [
+    KeyCode::NumpadAdd,
+    KeyCode::NumpadMultiply,
+    KeyCode::NumpadDivide,
+];
+/// A Mac tells of its own by itself.
+fn is_started(held: ModifiersState) -> bool {
+    cfg!(not(target_os = "macos")) && held.super_key()
 }
 /// Where the window sees a key. Only the place changes, so it types as before.
 fn place(code: KeyCode) -> PhysicalKey {
     if let Some(own) = PLACES.iter().find(|p| p.0 == code) {
         return PhysicalKey::Code(own.1);
     }
-    match code == START || PLACES.iter().any(|p| p.1 == code) {
+    match STARTED.contains(&code) || PLACES.iter().any(|p| p.1 == code) {
         // A keyboard that really has this one, as some have F20 for the
         // microphone. It keeps its name.
         true => PhysicalKey::Unidentified(NativeKeyCode::Unidentified),
@@ -61,8 +138,16 @@ struct Marked<A>(A, HashMap<WindowId, ModifiersState>);
 impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<A> {
     fn window_event(&mut self, on: &ActiveEventLoop, id: WindowId, mut event: WindowEvent) {
         match &event {
-            WindowEvent::ModifiersChanged(held) => drop(self.1.insert(id, held.state())),
-            WindowEvent::Focused(_) | WindowEvent::Destroyed => drop(self.1.remove(&id)),
+            WindowEvent::ModifiersChanged(held) => {
+                self.1.insert(id, held.state());
+                HELD.store(is_started(held.state()), Relaxed);
+            }
+            WindowEvent::Focused(_) | WindowEvent::Destroyed if self.1.remove(&id).is_some() => {
+                HELD.store(false, Relaxed);
+            }
+            WindowEvent::MouseInput { state, .. } if state.is_pressed() => {
+                PRESSED.store(HELD.load(Relaxed), Relaxed);
+            }
             _ => {}
         }
         if let WindowEvent::KeyboardInput {
@@ -70,15 +155,22 @@ impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<
             is_synthetic,
             ..
         } = &mut event
+            && let PhysicalKey::Code(code) = event.physical_key
         {
-            let plain = event.key_without_modifiers();
             // A key that is only told of again was not pressed here.
             let held = self.1.get(&id).filter(|_| !*is_synthetic);
-            if held.is_some_and(|held| is_started(*held, &plain)) {
-                (event.physical_key, event.logical_key) = (PhysicalKey::Code(START), plain);
-            } else if let PhysicalKey::Code(code) = event.physical_key {
-                event.physical_key = place(code);
-            }
+            event.physical_key = match held.is_some_and(|held| is_started(*held)) {
+                true => {
+                    let pad = PADS.contains(&code) || PLACES.iter().any(|p| p.0 == code);
+                    if !pad {
+                        event.logical_key = event.key_without_modifiers();
+                    }
+                    // It writes nothing.
+                    event.text = None;
+                    PhysicalKey::Code(STARTED[usize::from(pad)])
+                }
+                false => place(code),
+            };
         }
         self.0.window_event(on, id, event);
     }
@@ -99,6 +191,7 @@ impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<
     }
     fn suspended(&mut self, on: &ActiveEventLoop) {
         self.1.clear();
+        HELD.store(false, Relaxed);
         self.0.suspended(on);
     }
     fn exiting(&mut self, on: &ActiveEventLoop) {
@@ -206,5 +299,61 @@ mod tests {
         );
         let kept = log.0.lock().unwrap().clone();
         assert_eq!(kept.as_deref(), Some("no such display"));
+    }
+    #[test]
+    fn start_reaches_its_commands_and_nothing_else() -> Result<()> {
+        use egui::{Event, Key, PointerButton};
+        let mut w = tools::tests::Window::new()?;
+        // As it comes from the wrapper, where egui tells only of the other keys.
+        let press = |w: &mut tools::tests::Window, key, held: Modifiers| {
+            let mut input = egui::RawInput {
+                events: vec![Event::Key {
+                    key,
+                    physical_key: Some(TOLD[usize::from(key == Key::Minus)]),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: held,
+                }],
+                ..Default::default()
+            };
+            tell(&mut input);
+            w.frame(input.events);
+        };
+        let (none, all, alt) = (Modifiers::NONE, Modifiers::COMMAND, Modifiers::ALT);
+        w.studio.pick_clip(0, 0);
+        let before = w.studio.doc.clone();
+        // Neither of these has one, and both would delete or leave without it.
+        press(&mut w, Key::Delete, none);
+        press(&mut w, Key::M, all);
+        assert!(w.studio.doc == before);
+        press(&mut w, Key::ArrowUp, none);
+        assert_eq!(w.studio.heights.get(&0), Some(&193.));
+        w.studio.grid = brotools_engine::midi::Grid::Quarter;
+        press(&mut w, Key::Minus, alt);
+        assert!(w.studio.grid == brotools_engine::midi::Grid::Eighth);
+        assert!(w.studio.doc == before);
+        press(&mut w, Key::P, all);
+        assert!(w.studio.dynamic.on);
+        press(&mut w, Key::P, all);
+        press(&mut w, Key::ArrowRight, all);
+        assert!(w.studio.auto_lanes.view(0).is_some());
+        press(&mut w, Key::ArrowLeft, all);
+        assert!(w.studio.auto_lanes.view(0).is_none());
+        // With the Grabber a clip goes to the cursor.
+        w.studio.tool = tools::Tool::Grab;
+        w.studio.cursor = 24_000;
+        let at = w.at(0.5, 0, 0.5);
+        w.frame(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            w.frame(vec![Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: START,
+            }]);
+        }
+        let doc = w.studio.doc.as_ref().ok_or("a session")?;
+        assert_eq!(doc.tracks[0].clips[0].start, 24_000, "{}", w.studio.status);
+        Ok(())
     }
 }
