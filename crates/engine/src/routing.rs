@@ -696,7 +696,7 @@ pub struct Passage {
     /// How late it gets there, ahead of the inserts.
     pub arrive: usize,
     /// How far offsets have it ahead of where it is on the timeline.
-    pub ahead: usize,
+    pub ahead: i64,
     /// How much later offsets have it on the way out. All that a file is made of counts.
     pub pushed: i64,
 }
@@ -758,7 +758,7 @@ pub fn arrivals(tracks: &[Track], rate: u32, off: bool) -> Result<Vec<Passage>> 
             let all = arrive.into_iter().zip(ahead).zip(pushed);
             let all = all.map(|((arrive, ahead), pushed)| Passage {
                 arrive,
-                ahead: ahead.map_or(0, |a| a.max(0) as usize),
+                ahead: ahead.unwrap_or(0),
                 pushed: pushed.unwrap_or(0),
             });
             return Ok(all.collect());
