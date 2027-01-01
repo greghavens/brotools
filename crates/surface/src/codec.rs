@@ -235,6 +235,13 @@ impl Holds {
         }
         before != self.has(end)
     }
+    /// What this control holds.
+    pub fn of(&self, source: usize) -> Option<Input> {
+        self.0.iter().find(|h| h.0 == source).map(|h| h.1)
+    }
+    pub fn sources(&self) -> Vec<usize> {
+        self.0.iter().map(|h| h.0).collect()
+    }
     pub fn has(&self, end: Input) -> bool {
         self.0.iter().any(|h| h.1 == end)
     }
