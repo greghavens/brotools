@@ -390,6 +390,10 @@ impl Session {
     /// and with the faders and mutes of VCA masters and folders applied. Hand
     /// these tracks to the live mixer.
     pub fn heard(&self) -> Result<Cow<'_, Self>> {
+        Ok(Self::with_outputs(self.heard_strips()?))
+    }
+    /// The same without what is laid out behind the tracks.
+    pub(super) fn heard_strips(&self) -> Result<Cow<'_, Self>> {
         // Muted clips of notes first, as what they take away is on the sheet.
         let doc = match self.hushed()? {
             Cow::Borrowed(doc) => doc.heard_tracks()?,
@@ -404,7 +408,7 @@ impl Session {
         if let Some(track) = doc.tracks.iter().find(odd) {
             return Err(format!("invalid surround position on {}", track.name).into());
         }
-        Ok(Self::with_outputs(doc))
+        Ok(doc)
     }
     fn heard_tracks(&self) -> Result<Cow<'_, Self>> {
         let shut = takes::shut(&self.tracks);
@@ -610,6 +614,13 @@ impl Session {
                 && (t.is_control() || frozen.inserts > t.inserts.len())
             {
                 return Err(format!("invalid frozen audio on {}", t.name).into());
+            }
+            let pairs = t.routing.wide.map_or(1, |w| w.speakers().len() / 2);
+            if t.frozen.as_ref().is_some_and(|f| f.more.len() + 1 != pairs) {
+                return Err(format!("{} is frozen. Unfreeze it to edit it.", t.name).into());
+            }
+            if (t.routing.pair).is_some_and(|(w, n)| 2 * usize::from(n) >= w.speakers().len()) {
+                return Err(format!("{} has unknown channels", t.name).into());
             }
             // They count again once the track is active or its automation is on.
             t.inserts.iter().try_for_each(|i| i.check_moves(&t.name))?;
