@@ -246,6 +246,43 @@ fn arrows_go_through_notes_and_change_them() {
     rig.key(Key::ArrowRight, Modifiers::NONE);
     rig.key(Key::ArrowUp, Modifiers::ALT);
     assert_eq!(rig.notes(0)[1..], [(64, 960, 480, 90), (65, 960, 480, 90)]);
+    let mut rig = Rig::new(&[note(60, 480, 120), note(64, 960, 240)]);
+    let grid = places(&rig.studio.toolbars.midi, 1130., rig.ed.expanded)
+        .list
+        .into_iter()
+        .find(|(n, _)| *n == 4)
+        .unwrap()
+        .1
+        .min;
+    rig.click(grid + vec2(11., 18.));
+    assert!(rig.ed.show_nudge);
+    rig.click(pos2(1130. - 12., 18.));
+    let entry = rig
+        .frame(vec![])
+        .shapes
+        .into_iter()
+        .find_map(|s| match s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Expanded Grid/Nudge Display" => Some(t.pos),
+            _ => None,
+        })
+        .unwrap();
+    rig.click(entry + vec2(3., 6.));
+    assert!(rig.ed.both_steps);
+    rig.key(Key::Escape, Modifiers::NONE);
+    rig.studio
+        .nudge
+        .set(nudge::Value::Note(4, nudge::Feel::Straight));
+    rig.key(Key::A, Modifiers::COMMAND);
+    rig.key(Key::Minus, Modifiers::NONE);
+    assert_eq!(rig.notes(0), [(60, 0, 120, 90), (64, 480, 240, 90)]);
+    rig.key(Key::Minus, Modifiers::NONE);
+    assert_eq!(rig.steps(), 1);
+    assert_eq!(rig.ed.hand.chosen.len(), 2);
+    rig.key(Key::Plus, Modifiers::NONE);
+    assert_eq!(rig.notes(0), [(60, 480, 120, 90), (64, 960, 240, 90)]);
+    assert_eq!(rig.steps(), 2);
+    rig.studio.run(Action::Undo(false)).unwrap();
+    assert_eq!(rig.notes(0)[0].1, 0);
 }
 #[test]
 fn time_on_the_ruler_copies_notes_with_controllers() {
