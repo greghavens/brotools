@@ -4,7 +4,7 @@ use super::{
     clap::{Found, Told},
     table::{Stamp, Table},
     units,
-    wire::{Answer, Ask, GREETING, KNOBS, Long, Rides, Saved, VERSION, accepted},
+    wire::{Answer, Ask, GREETING, HandMove, KNOBS, Long, Pane, Rides, Saved, VERSION, accepted},
 };
 use brotools_engine::plugins::value_at;
 use std::{
@@ -39,6 +39,10 @@ pub enum News {
     Moved(u32, f64),
     /// Its controls are others.
     Knobs(Arc<Table>),
+    /// Its own window has come or gone.
+    Window(Pane),
+    /// A hand has moved something in there.
+    Hand(HandMove),
 }
 /// The controls that automation moves, on the side of the plug-in. Each stays where it was
 /// told to last, whatever the plug-in does with it. What it does is no edit.
@@ -62,6 +66,8 @@ fn aimed(knobs: &Table, id: u32, spot: f32) -> Option<(usize, f64)> {
     let moves = knob.kind.automated && !knob.kind.shows;
     moves.then(|| (place, value_at(least, most, knob.kind.steps, spot)))
 }
+/// So much of its way apart counts as the same place for a hand.
+const NEAR: f64 = 1e-4;
 impl Driven {
     fn new(knobs: Arc<Table>) -> Self {
         // None is added in the midst of the audio that would need more room.
@@ -77,6 +83,9 @@ impl Driven {
         for (id, aim) in &mut self.all {
             Self::note(&mut self.again, *id, aim);
         }
+    }
+    fn near(&self, place: usize) -> f64 {
+        self.knobs.get(place).map_or(0., |k| k.most - k.least) * NEAR
     }
     fn note(list: &mut Vec<u32>, id: u32, aim: &mut Aim) {
         aim.again = true;
@@ -105,8 +114,17 @@ impl Driven {
         }
     }
     /// Moves them for the next block.
-    fn ride(&mut self, unit: &mut dyn Unit, rides: &Rides) {
-        for id in self.again.drain(..) {
+    fn ride(&mut self, unit: &mut dyn Unit, rides: &Rides, hands: &mut Hands) {
+        // One that a hand has is set again once that has let go.
+        for at in (0..self.again.len()).rev() {
+            let id = self.again[at];
+            if let Some(aim) = self.all.get_mut(&id)
+                && let Some((place, value)) = aimed(&self.knobs, id, aim.spot)
+                && hands.keeps(id, value, self.near(place))
+            {
+                continue;
+            }
+            self.again.swap_remove(at);
             let Some(aim) = self.all.get_mut(&id) else {
                 continue;
             };
@@ -131,7 +149,11 @@ impl Driven {
             let Some((place, value)) = aimed(&self.knobs, id, spot) else {
                 continue;
             };
-            if within || at == 0 {
+            let way = self.knobs.get(place).map_or(0., |k| k.most - k.least);
+            let near = NEAR * way;
+            if hands.keeps(id, value, near) {
+                Self::note(&mut self.again, id, aim);
+            } else if within || at == 0 {
                 unit.ride(place, at.into(), value);
                 aim.again = false;
             } else {
@@ -179,6 +201,67 @@ pub fn tell(mut to: impl Read + Write, look: impl FnOnce() -> Result<Vec<Found>>
     let told = look().map_or_else(|e| Told::Refused(e.to_string()), Told::Found);
     Answer::Told(serde_json::to_vec(&told)?.into()).write(&mut to)
 }
+/// A control that a hand is on in the window of the plug-in, or was a moment ago. What
+/// comes from Bro Tools for it is older than what the hand does, until it has heard of that.
+struct Held {
+    id: u32,
+    /// Where the hand had it last.
+    to: Option<f64>,
+    off: Option<Instant>,
+}
+/// How long that may take.
+const ECHO: Duration = Duration::from_millis(400);
+#[derive(Default)]
+struct Hands(Vec<Held>);
+impl Hands {
+    fn heed(&mut self, hand: HandMove) {
+        let now = Some(Instant::now());
+        let own = |id: u32, all: &mut Vec<Held>| match all.iter().position(|h| h.id == id) {
+            Some(n) => n,
+            None => {
+                all.push(Held {
+                    id,
+                    to: None,
+                    // One that is only told of where it is has nobody on it.
+                    off: now,
+                });
+                all.len() - 1
+            }
+        };
+        match hand {
+            HandMove::On(id) => {
+                let n = own(id, &mut self.0);
+                self.0[n].off = None;
+            }
+            HandMove::To(id, value) => {
+                let n = own(id, &mut self.0);
+                let held = &mut self.0[n];
+                held.to = Some(value);
+                held.off = held.off.and(now);
+            }
+            HandMove::Off(id) => {
+                let n = own(id, &mut self.0);
+                self.0[n].off = now;
+            }
+            HandMove::AllOff => self.0.iter_mut().for_each(|h| h.off = h.off.or(now)),
+        }
+    }
+    /// Whether this is not to be set there now, as a hand has it somewhere else. `near` is
+    /// how far off still is the same.
+    fn keeps(&mut self, id: u32, value: f64, near: f64) -> bool {
+        let Some(n) = self.0.iter().position(|h| h.id == id) else {
+            return false;
+        };
+        let held = &self.0[n];
+        let Some(off) = held.off else { return true };
+        let heard = held.to.is_none_or(|to| (to - value).abs() <= near);
+        if heard || off.elapsed() > ECHO {
+            self.0.swap_remove(n);
+            return false;
+        }
+        true
+    }
+}
 /// What is on its way to Bro Tools beside the audio, and is never waited for by it.
 struct Desk {
     /// The plug-in was asked for its state, for this number.
@@ -195,6 +278,7 @@ struct Desk {
     edit: u64,
     /// Where automation has its controls.
     driven: Driven,
+    hands: Hands,
     /// Used again for each look.
     news: Vec<News>,
 }
@@ -223,6 +307,12 @@ impl Desk {
             match news {
                 News::State => self.changed = true,
                 News::Tail(tail) => Answer::Tail(tail).write(to)?,
+                News::Window(pane) => Answer::Window(pane).write(to)?,
+                News::Hand(hand) => {
+                    self.changed |= matches!(hand, HandMove::To(..));
+                    self.hands.heed(hand);
+                    Answer::Hand(hand).write(to)?;
+                }
                 // It echoes what it was told, or is brought back to that.
                 News::Moved(id, value) if self.driven.holds(id, value) => {}
                 News::Moved(id, value) => {
@@ -396,6 +486,7 @@ fn play(
         blocks: 0,
         edit: 0,
         driven: Driven::new(Arc::new(Table::new(unit.knobs(), 0, Stamp::default()))),
+        hands: Hands::default(),
         news: Vec::with_capacity(KNOBS),
     };
     let mut played = false;
@@ -428,13 +519,28 @@ fn play(
         let mut block = match next? {
             Ask::Audio(block) => block,
             Ask::Set(id, value, edit) => {
-                unit.set(id, value);
+                let near = desk.driven.knobs.place(id);
+                let near = near.map_or(0., |n| desk.driven.near(n));
+                if !desk.hands.keeps(id, value, near) {
+                    unit.set(id, value);
+                }
                 desk.driven.was_set(id);
                 desk.edit = edit;
                 continue;
             }
             Ask::Save(number) => {
                 desk.ask(&mut *unit, number);
+                continue;
+            }
+            Ask::Show(show) => {
+                if !unit.show(&show) {
+                    let why = "the plug-in has no window of its own here";
+                    Answer::Window(Pane::None(why.into())).write(to)?;
+                }
+                continue;
+            }
+            Ask::Hide => {
+                unit.hide();
                 continue;
             }
             Ask::End => return desk.close(&mut *unit, asks, to),
@@ -446,7 +552,7 @@ fn play(
         if last.replace(next).is_some_and(|l| !follows(l)) {
             unit.reset();
         }
-        desk.driven.ride(&mut *unit, &block.rides);
+        desk.driven.ride(&mut *unit, &block.rides, &mut desk.hands);
         unit.place(&block.places);
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
