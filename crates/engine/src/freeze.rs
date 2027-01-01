@@ -164,8 +164,13 @@ impl Session {
         if kept && midi::Score::compile(self)?.tempos() != midi::Score::compile(next)?.tempos() {
             return Err("the tempo cannot change while tracks are frozen".into());
         }
-        if kept && (self.has_clicks() || next.has_clicks()) && self.accents() != next.accents() {
+        let differs = || self.accents() != next.accents();
+        if kept && (self.has_clicks() || next.has_clicks()) && differs() {
             return Err("the meter cannot change while a click may be frozen".into());
+        }
+        if kept && (self.follows_tempo() || next.follows_tempo()) && differs() {
+            let why = "the meter cannot change while a plug-in that follows it may be frozen";
+            return Err(why.into());
         }
         Ok(())
     }
