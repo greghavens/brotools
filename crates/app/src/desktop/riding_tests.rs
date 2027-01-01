@@ -153,6 +153,36 @@ fn deferred_trim_preserves_the_main_curve_until_exit_or_a_manual_merge() -> Resu
     Ok(())
 }
 #[test]
+fn a_new_trim_pass_replaces_the_previous_factor_and_can_merge_on_release() -> Result<()> {
+    for policy in [usual::Coalesce::Pass, usual::Coalesce::Manual] {
+        let mut room = Room::new()?;
+        room.studio.preferences.usual.coalesce = policy;
+        room.studio.follow_usual();
+        change(&mut room, |doc| {
+            let own = &mut doc.tracks[0];
+            own.gain = 0.8;
+            own.set_trim_points(points(&[(0, 0.5, false)]));
+        })?;
+        mode(&mut room, 0, AutomationMode::Touch);
+        room.studio.set_trim(0, true)?;
+        room.play()?;
+        near(heard(&mut room, 0), 0.4);
+        near(shown(&room, 0), 0.5);
+        let at = room.studio.cursor + 1000;
+        pull(&mut room, 0, 0.75);
+        near(heard(&mut room, 0), 0.6);
+        release(&mut room);
+        room.step(8);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        near(track.level_at(0), 0.4);
+        near(track.level_at(at), 0.6);
+        assert_eq!(track.has_trim(), policy == usual::Coalesce::Manual);
+        near(track.level_at(40_000), 0.4);
+    }
+    Ok(())
+}
+#[test]
 fn trim_exit_coalesces_only_followers_in_one_history_step() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.preferences.usual.coalesce = usual::Coalesce::Exit;
