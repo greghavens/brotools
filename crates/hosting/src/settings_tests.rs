@@ -350,9 +350,9 @@ fn waiting_has_an_end_whoever_has_the_lock() {
     drop(other);
     assert!(since.elapsed() < Duration::from_millis(500));
     drop(held);
-    own.saved(base.generation, 0, Saved::Nothing);
+    own.saved(base.generation, 0, 0, Saved::Nothing);
     assert_eq!(own.with(|l| l.next_for(base.generation)), Some(1));
-    own.saved(base.generation, 1, Saved::Nothing);
+    own.saved(base.generation, 0, 1, Saved::Nothing);
     // An answer that is there is had, however late it is and whoever has the lock.
     let _held = lock(&own.ledger);
     assert!(request.wait(since, &|| Ok(())).is_some());
