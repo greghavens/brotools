@@ -542,7 +542,10 @@ impl Track {
     /// Whether it can stand somewhere among the speakers, and so be an object. A surround
     /// bus has its channels there already.
     pub fn has_place(&self) -> bool {
-        self.routing.wide.is_none() && self.routing.pair.is_none() && !self.is_control()
+        self.routing.wide.is_none()
+            && self.routing.pair.is_none()
+            && !self.is_control()
+            && !self.is_master()
     }
     /// For playback: this pan in place of its own, also where it rests without automation.
     fn lay(&mut self, pan: Option<Pan>, send: Option<usize>) {

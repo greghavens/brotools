@@ -63,6 +63,8 @@ pub struct Port {
     pub latency: bool,
     /// Its events can say where the session is.
     pub place: bool,
+    /// Its events can be notes.
+    pub notes: bool,
     pub least: f64,
     pub most: f64,
     pub start: f64,
@@ -101,7 +103,9 @@ impl Plugin {
     pub fn main(&self, input: bool) -> Vec<usize> {
         let all = self.ports.iter().enumerate();
         let own = all.filter(|(_, p)| p.kind == Kind::Audio && p.input == input && !p.aside);
-        let mut own = own.map(|(n, p)| (p.side, n)).collect::<Vec<_>>();
+        // Of more outputs of an instrument the first two are heard.
+        let most = if self.instrument && !input { 2 } else { PORTS };
+        let mut own = own.take(most).map(|(n, p)| (p.side, n)).collect::<Vec<_>>();
         own.sort_by_key(|p| p.0);
         own.into_iter().map(|p| p.1).collect()
     }
@@ -446,7 +450,10 @@ fn plugin(own: &Bundle, of: &Term, room: &mut Room) -> Option<Plugin> {
     }
     for (input, name) in [(true, "inputs"), (false, "outputs")] {
         let count = made.main(input).len();
-        if made.not.is_none() && !(1..=2).contains(&count) {
+        // An instrument sounds without one.
+        let plays = input && made.ports.iter().any(|p| p.notes);
+        let least = if plays { 0 } else { 1 };
+        if made.not.is_none() && !(least..=2).contains(&count) {
             made.not = Some(format!("it has {count} audio {name}, not one or two"));
         }
     }
@@ -559,11 +566,10 @@ fn ports(facts: &Facts, of: &Term, names: &mut Room) -> Result<Vec<Port>> {
             return Err(format!("two of its ports are called {symbol}").into());
         }
         let optional = is("connectionOptional");
-        let position = named(
-            "http://lv2plug.in/ns/ext/atom#supports",
-            "http://lv2plug.in/ns/ext/time#Position",
-        );
-        let wanted = position && input && room <= EVENTS;
+        let takes = |what: &str| named("http://lv2plug.in/ns/ext/atom#supports", what);
+        let position = takes("http://lv2plug.in/ns/ext/time#Position");
+        let notes = takes("http://lv2plug.in/ns/ext/midi#MidiEvent");
+        let wanted = (position || notes) && input && room <= EVENTS;
         let kind = match kind {
             // It is left alone, wherever it leads.
             None | Some(Kind::Events(_)) if optional && !(wanted && kind.is_some()) => {
@@ -614,6 +620,7 @@ fn ports(facts: &Facts, of: &Term, names: &mut Room) -> Result<Vec<Port>> {
                 (format!("{g:?}"), name)
             }),
             place: position,
+            notes: notes && input,
             latency: is("reportsLatency") || for_host("latency"),
             least,
             most,

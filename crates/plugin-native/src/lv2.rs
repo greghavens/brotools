@@ -13,6 +13,7 @@ use brotools_hosting::{
     clap::{Found, LONG, LV2, parts_of},
     helper::{News, Opening},
     lv2::{self, Kind, Plugin},
+    notes::{ROOM, Strike},
     wire::{self, BLOCK, HandMove, KNOBS, Knob, LATEST, Pane, Places, STATE, Saved, Show, Spot},
 };
 use std::{
@@ -172,6 +173,8 @@ struct Audio {
     saved: Option<Receiver<Saved>>,
     rate: f32,
     places: Places,
+    /// The notes of the next block.
+    notes: Vec<Strike>,
     /// What it was told last, and the sample from which that would count on.
     told: Option<(i64, Spot)>,
     /// It says its state once so much of its work is done, and does not wait longer.
@@ -263,6 +266,10 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let memory = |port: &lv2::Port| match port.kind {
         Kind::Audio | Kind::Voltage => Memory::new(BLOCK * 4),
         Kind::Control => Memory::new(8),
+        // With room for all notes of a block and its places.
+        Kind::Events(room) if port.notes && room > 0 => {
+            Memory::events(room.max(ROOM * 24 + (1 << 16)), true)
+        }
         Kind::Events(room) => Memory::events(room, port.input),
     };
     let line = Line::new(&main);
@@ -288,6 +295,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         saved: None,
         rate: rate as f32,
         places: Places::default(),
+        notes: Vec::with_capacity(ROOM),
         told: None,
         waits: None,
         broken: None,
@@ -365,7 +373,12 @@ impl Audio {
     fn tell(&mut self) {
         // It stays where it is while nothing plays.
         let goes = |s: &Spot, samples: i64| if s.plays { samples } else { 0 };
+        // All of a list comes in the order of its samples.
+        let mut notes = self.notes.drain(..).peekable();
         for (at, spot) in self.places.all() {
+            while let Some(own) = notes.next_if(|s| s.at < *at) {
+                sound(&self.plugin, &mut self.ports, &own);
+            }
             let same = |(next, old): &(i64, Spot)| {
                 let own = |s: &Spot| (s.tempo, s.count, s.unit, s.plays);
                 // A bar can begin anew in the same meter.
@@ -385,6 +398,7 @@ impl Audio {
             }
             self.told = Some((spot.frame - goes(spot, (*at).into()), *spot));
         }
+        notes.for_each(|own| sound(&self.plugin, &mut self.ports, &own));
         if let Some((next, last)) = &mut self.told {
             *next += goes(last, BLOCK as i64);
         }
@@ -398,6 +412,15 @@ impl Audio {
                 Kind::Control => {}
             }
         }
+    }
+}
+/// Puts a note where the plug-in listens for them.
+fn sound(plugin: &Plugin, ports: &mut [Memory], own: &Strike) {
+    let to = plugin.ports.iter().zip(ports);
+    let to = to.filter(|(p, _)| p.notes && matches!(p.kind, Kind::Events(room) if room > 0));
+    if let Some(midi) = own.midi() {
+        to.take(1)
+            .for_each(|(_, memory)| memory.midi(own.at.into(), midi));
     }
 }
 /// Puts the sound of a track into one port or into two.
@@ -441,6 +464,15 @@ impl Unit for Audio {
     }
     fn place(&mut self, places: &Places) {
         self.places = *places;
+    }
+    fn accepts_notes(&self) -> bool {
+        self.plugin
+            .ports
+            .iter()
+            .any(|p| p.input && p.notes && matches!(p.kind,Kind::Events(room) if room>0))
+    }
+    fn strike(&mut self, own: &Strike) {
+        self.notes.push(*own);
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {

@@ -275,7 +275,8 @@ impl Editor {
         let depth = self.draft.pan_depth;
         // Playlists that are not showing have no strip.
         let strips = self.draft.tracks.iter_mut().enumerate();
-        let strips = strips.filter(|(_, t)| !t.props.aside);
+        // Those of Master Faders are in the mixer.
+        let strips = strips.filter(|(_, t)| !t.props.aside && !t.is_master());
         for (number, (i, t)) in (1..).zip(strips) {
             ui.push_id(i, |ui| {
                 let own = t.routing.auxiliary.then(|| t.name.clone());
@@ -417,6 +418,7 @@ impl Editor {
                 self.error = "Disconnect outputs and sends to this bus first".into();
             } else {
                 self.draft.tracks.remove(i);
+                self.draft.end_masters();
                 self.error.clear();
             }
         }

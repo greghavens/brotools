@@ -72,6 +72,7 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     let mut pool = MediaPool::default();
     let (reserved, watch) = (Reserved::default(), Watch::default());
     let mut options = Mixdown {
+        flac: false,
         sources: vec![MixSource::Output(0)],
         range: Some(0..48_000),
         name: "Mix".into(),
@@ -223,6 +224,7 @@ fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
     let mut bounce = |doc: &Session, source, stems| -> Result<Vec<Vec<f32>>> {
         made += 1;
         let options = Mixdown {
+            flac: false,
             rate: None,
             sources: vec![source],
             range: Some(0..48_000),

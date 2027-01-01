@@ -68,7 +68,7 @@ impl Rolls {
 fn written(units: Units, n: usize, at: u64, amount: u64, bars: &Bars) -> String {
     let from = at.checked_sub(amount).filter(|_| n == 0);
     let from = from.unwrap_or(at);
-    rulers::show_length(units, from, from + amount, bars)
+    rulers::show_length(units, from, from.saturating_add(amount), bars)
 }
 /// Reads the same again. Up to a day.
 fn read(units: Units, n: usize, at: u64, text: &str, bars: &Bars) -> Option<u64> {

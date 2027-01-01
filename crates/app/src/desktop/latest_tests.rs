@@ -65,6 +65,7 @@ fn no_edit_goes_beyond_the_latest_time() -> Result<()> {
         start: LATEST + 1,
         end: None,
         comments: String::new(),
+        general: Default::default(),
     };
     assert!(w.studio.commit_locations(vec![place.clone()]).is_err());
     place.start = LATEST;

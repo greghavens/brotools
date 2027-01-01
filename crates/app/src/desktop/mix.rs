@@ -316,6 +316,8 @@ pub(super) enum Wire {
     Insert(usize, &'static str),
     /// A plug-in of others.
     Found(usize, Box<brotools_engine::plugins::Insert>),
+    /// What a Master Fader is for.
+    Path(usize, brotools_engine::MasterPath),
 }
 
 impl Wire {
@@ -329,6 +331,7 @@ impl Wire {
             Self::Unsend(_, n) => Self::Unsend(i, n),
             Self::Insert(_, id) => Self::Insert(i, id),
             Self::Found(_, new) => Self::Found(i, new),
+            Self::Path(_, path) => Self::Path(i, path),
         }
     }
 }
@@ -712,6 +715,7 @@ impl Studio {
             }
             Ask::Arm(how) => self.arm(i, how),
             Ask::Source(choice) => self.choose_source(i, choice),
+            Ask::Outlets(change) => self.change_outlets(i, change),
             Ask::Offset(value, field) => {
                 self.delays.draft = Some(delay_view::Draft {
                     track: doc.tracks[i].props.mark.id(),
@@ -886,6 +890,7 @@ impl Studio {
             }
             Wire::Found(i, new) => next.tracks[i].inserts.push(*new),
             Wire::Output(i, bus) => next.tracks[i].routing.output = bus,
+            Wire::Path(i, path) => next.set_master_path(i, path)?,
             Wire::Send(i, bus) => {
                 let send = usual.send(&next.tracks[i], next.pan_depth, bus);
                 next.tracks[i].routing.sends.push(send);
@@ -998,6 +1003,9 @@ fn strip(
     let kind = track.kind();
     let (folder, vca) = (kind == Kind::Folder, kind == Kind::Vca);
     let sounds = !folder && !vca;
+    // It has no sends, no pan and no buttons.
+    let master = kind == Kind::Master;
+    let plain = sounds && !master;
     let mut y = COLOR;
     let head = |ui: &egui::Ui, top: f32, name: &str| {
         let place = at(top + 3., 3., 13., part);
@@ -1034,7 +1042,7 @@ fn strip(
         ui.painter()
             .rect_filled(at(y + 2., 3., high - 4., part), 2., SHADE);
         head(ui, y, &names("SENDS", bank));
-        if sounds {
+        if plain {
             let (first, bottom) = (at(y + 16., 5., 17., slot), area.top() + y + high);
             ask = look.rack.show(ui, first, slots, bottom, track).or(ask);
         }
@@ -1046,7 +1054,9 @@ fn strip(
         head(ui, y, "I / O");
         if sounds {
             let place = at(y + 17., 5., 17., slot);
-            let choice = arm::source(ui, place, look.doc, look.track, look.arm.width);
+            let source = plain.then_some(place);
+            let choice = source
+                .and_then(|place| arm::source(ui, place, look.doc, look.track, look.arm.width));
             ask = choice.map(Ask::Source).or(ask);
             ask = tracks::output(ui, at(y + 35., 5., 17., slot), track, look.rack.paths).or(ask);
         }
@@ -1083,7 +1093,7 @@ fn strip(
     let group = at(y + 78., 6., 17., wide - 12.);
     let act = groups::indicator(ui, group, look.doc, look.track);
     ask = act.map(Ask::Track).or(ask);
-    if sounds {
+    if plain || sounds && track.routing.wide.is_some() {
         ask = pans(ui, at(y + 98., 3., 65., part), track).or(ask);
     }
     if track.props.folder.is_some() {
@@ -1122,7 +1132,8 @@ fn strip(
             );
             ask = held.then_some(Ask::Touch(riding::What::Volume)).or(ask);
         }
-        let bars = look.meter.level[usize::from(!look.ahead)];
+        // That of a Master Fader is always behind it.
+        let bars = look.meter.level[usize::from(!look.ahead || master)];
         let place = at(y + 218., 3. + cap, 234., meter);
         dark = show_meter(ui, place, bars, [look.meter.clipped; 2]);
         if let Some(press) = ui.ctx().read_response(ui.id().with("meter")) {

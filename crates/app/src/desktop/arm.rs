@@ -374,7 +374,10 @@ pub(super) fn buttons(
     track: &Track,
     lamp: Lamp,
 ) -> Option<Press> {
-    if matches!(track.kind(), Kind::Folder | Kind::RoutingFolder | Kind::Vca) {
+    if matches!(
+        track.kind(),
+        Kind::Folder | Kind::RoutingFolder | Kind::Vca | Kind::Master
+    ) {
         return None;
     }
     let audio = records(track);

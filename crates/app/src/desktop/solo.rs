@@ -41,7 +41,7 @@ impl Solo {
     /// Another track's solo keeps this one quiet.
     pub fn hides(&self, i: usize, track: &Track) -> bool {
         // Folders and masters have no sound that could be kept quiet.
-        let silent = matches!(track.kind(), Kind::Folder | Kind::Vca);
+        let silent = matches!(track.kind(), Kind::Folder | Kind::Vca | Kind::Master);
         self.any()
             && self.mode == SoloMode::Sip
             && !silent
@@ -49,7 +49,7 @@ impl Solo {
             && !self.safe(i, track)
     }
     pub fn press(&mut self, doc: &Session, i: usize, how: Press) {
-        let Some(track) = doc.tracks.get(i) else {
+        let Some(track) = doc.tracks.get(i).filter(|t| !t.is_master()) else {
             return;
         };
         // Both sides of a linked pair are one track to the ear, and mix groups
@@ -85,13 +85,16 @@ impl Solo {
             self.on.clear();
         }
         self.mode = mode;
+        // A Master Fader has no solo, and what it plays is all of its path.
+        let plays = |i: &usize| doc.tracks.get(*i).is_none_or(|t| !t.is_master());
+        self.on.retain(plays);
         self.reach = self.on.iter().flat_map(|&i| doc.solo_reach(i)).collect();
         // Folders and masters stand for their members. A bus has these in it already.
         let own = |&i: &usize| match doc.tracks.get(i).map(Track::kind) {
             Some(Kind::Folder | Kind::Vca) => doc.solo_reach(i),
             _ => BTreeSet::from([i]),
         };
-        self.ear = self.on.iter().flat_map(own).collect();
+        self.ear = self.on.iter().flat_map(own).filter(plays).collect();
     }
     pub fn is_listened(&self, i: usize) -> bool {
         self.ear.contains(&i)

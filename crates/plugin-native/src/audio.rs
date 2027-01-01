@@ -1,9 +1,10 @@
 //! The audio of one plug-in, on the thread that speaks with Bro Tools.
-use super::host::{ENDED, Ports, Ready, Stopped, Tools, Wishes, Word, spread, turn};
+use super::host::{ENDED, Hears, Ports, Ready, Stopped, Tools, Wishes, Word, spread, turn};
 use super::pane::{Line, Said, TAKES};
 use brotools_hosting::{
     Frame, Result, Unit,
     helper::News,
+    notes::{ROOM, Strike, What},
     table::Table,
     wire::{BLOCK, HandMove, KNOBS, Knob, Pane, Places, Saved, Spot},
 };
@@ -11,8 +12,9 @@ use clack_extensions::params::PluginParams;
 use clack_extensions::tail::{PluginTail, TailLength};
 use clack_host::{
     events::{
-        EventFlags, EventHeader,
+        EventFlags, EventHeader, Pckn,
         event_types::{
+            MidiEvent, NoteExpressionEvent, NoteExpressionType, NoteOffEvent, NoteOnEvent,
             ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent, TransportEvent,
             TransportFlags,
         },
@@ -72,6 +74,36 @@ fn transport(at: u8, spot: &Spot, rate: f64) -> TransportEvent {
         time_signature_denominator: spot.unit.min(1 << 15) as u16,
     }
 }
+/// A note as the plug-in takes it. It is to one port.
+fn sound(own: &Strike, hears: Hears, to: &mut EventBuffer) {
+    let (at, channel, key) = (own.at.into(), own.channel.into(), own.key.into());
+    let one = || Pckn::from_raw(0, channel, key, (own.id & i32::MAX as u32) as i32);
+    let value = f64::from(own.part());
+    let midi = own.midi().filter(|_| hears.midi);
+    let express = |kind, pckn, value| NoteExpressionEvent::new(at, pckn, kind, value);
+    let all = Pckn::from_raw(0, channel, -1, -1);
+    match own.what {
+        What::On if hears.clap => to.push(&NoteOnEvent::new(at, one(), value)),
+        What::Off if hears.clap => to.push(&NoteOffEvent::new(at, one(), value)),
+        _ if midi.is_some() => {
+            let bytes = midi.unwrap_or_default().0;
+            to.push(&MidiEvent::new(at, 0, bytes));
+        }
+        _ if !hears.clap => {}
+        // Two semitones up or down, as usual.
+        What::Bend => to.push(&express(
+            NoteExpressionType::Tuning,
+            all,
+            f64::from(own.bend()) * 2.,
+        )),
+        What::Press => to.push(&express(NoteExpressionType::Pressure, all, value)),
+        What::Touch => {
+            let key = Pckn::from_raw(0, channel, key, -1);
+            to.push(&express(NoteExpressionType::Pressure, key, value));
+        }
+        _ => {}
+    }
+}
 /// Every channel of every port.
 struct Buffers {
     all: Vec<Vec<[f32; BLOCK]>>,
@@ -119,6 +151,9 @@ pub(super) struct Clap {
     events: EventBuffer,
     /// What moves later in it, in order.
     moves: Vec<ParamValueEvent>,
+    /// Its notes, in order too, and how it takes them.
+    notes: Vec<Strike>,
+    hears: Hears,
     places: Places,
     rate: f64,
     said: EventBuffer,
@@ -152,8 +187,11 @@ impl Clap {
             side: None,
             fails: 0,
             news: Vec::with_capacity(KNOBS),
-            events: EventBuffer::with_capacity(EVENTS),
+            // All that can be set and told of one block.
+            events: EventBuffer::with_capacity(KNOBS + EVENTS + ROOM),
             moves: Vec::with_capacity(EVENTS),
+            notes: Vec::with_capacity(ROOM),
+            hears: ready.hears,
             places: Places::default(),
             rate: rate.into(),
             said: EventBuffer::with_capacity(EVENTS),
@@ -206,6 +244,7 @@ impl Clap {
         self.input = Buffers::new(&ready.ports[0]);
         self.output = Buffers::new(&ready.ports[1]);
         self.latency = ready.latency;
+        self.hears = ready.hears;
         // A later one is taken up in its turn.
         let number = ready.table.stamp.number;
         while self.tables.peek().is_ok_and(|t| t.stamp.number < number) {
@@ -228,7 +267,9 @@ impl Clap {
             .iter_mut()
             .flatten()
             .for_each(|c| c.fill(0.));
-        spread(&mut self.input.all[self.input.main], audio);
+        if let Some(port) = self.input.all.get_mut(self.input.main) {
+            spread(port, audio);
+        }
         let side = self.side.take();
         // The others say that they never change.
         let key = self.input.key;
@@ -263,14 +304,26 @@ impl Clap {
         let now = now.map(|(at, spot)| transport(*at, spot, self.rate));
         // One after the other in time, and a place ahead of what moves there.
         let mut moves = self.moves.iter().peekable();
-        for (at, spot) in self.places.all().iter().filter(|p| p.0 > 0) {
-            while let Some(event) = moves.next_if(|e| e.time() < u32::from(*at)) {
-                self.events.push(event);
+        let mut notes = self.notes.iter().peekable();
+        let mut until = |events: &mut EventBuffer, end: u32| loop {
+            let (at, note) = (moves.peek().map(|e| e.time()), notes.peek().map(|n| n.at));
+            let (at, note) = (at.unwrap_or(end), note.map_or(end, u32::from));
+            match at.min(note) < end {
+                true if at <= note => moves.next().into_iter().for_each(|e| events.push(e)),
+                true => notes
+                    .next()
+                    .into_iter()
+                    .for_each(|n| sound(n, self.hears, events)),
+                false => return,
             }
+        };
+        for (at, spot) in self.places.all().iter().filter(|p| p.0 > 0) {
+            until(&mut self.events, (*at).into());
             self.events.push(&transport(*at, spot, self.rate));
         }
-        moves.for_each(|event| self.events.push(event));
+        until(&mut self.events, BLOCK as u32);
         self.moves.clear();
+        self.notes.clear();
         let done = plugin.process(
             &input,
             &mut output,
@@ -388,6 +441,15 @@ impl Unit for Clap {
     }
     fn place(&mut self, places: &Places) {
         self.places = *places;
+    }
+    fn accepts_notes(&self) -> bool {
+        self.hears.midi || self.hears.clap
+    }
+    fn strike(&mut self, own: &Strike) {
+        self.notes.push(*own);
+    }
+    fn knows_pedal(&self, _: u8) -> bool {
+        self.hears.midi || !self.hears.clap
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         self.ran = Instant::now();

@@ -1049,7 +1049,11 @@ impl Session {
                     bar_offset: self.bar_offset,
                 }
             }
-            MARKERS => Thing::Markers(self.locations.clone()),
+            MARKERS => {
+                let mut all = self.locations.clone();
+                all.iter_mut().for_each(|l| *l.general = l.general.bare());
+                Thing::Markers(all)
+            }
             GROUPS => {
                 let mut groups = self.grouping.groups.clone();
                 // Which of them are on is a matter of each session.
@@ -1517,7 +1521,21 @@ impl Session {
                 put.map_err(|e| Refused::Never(e.to_string()))
             }
             Thing::Markers(all) => {
-                self.locations.clone_from(all);
+                let mut old = std::mem::replace(&mut self.locations, all.clone());
+                for place in &mut self.locations {
+                    // What it says about this session alone stays here.
+                    let own = old.iter_mut().find(|l| l.number == place.number);
+                    let own = own
+                        .map(|l| std::mem::take(&mut *l.general))
+                        .unwrap_or_default();
+                    let new = place.general.bare();
+                    *place.general = General {
+                        timeless: new.timeless,
+                        zoom: new.zoom,
+                        rolls: new.rolls,
+                        ..own
+                    };
+                }
                 Ok(())
             }
             // These wait for the tracks that come along.
@@ -1537,6 +1555,12 @@ impl Session {
             let mut keys = BTreeSet::new();
             for t in &lone.tracks {
                 buses.extend(t.routing.output.clone());
+                buses.extend(
+                    t.routing
+                        .master
+                        .iter()
+                        .filter_map(|m| m.path.bus().cloned()),
+                );
                 buses.extend(t.routing.sends.iter().map(|s| s.bus.clone()));
                 keys.extend(t.inserts.iter().filter_map(|i| i.key.clone()));
             }
@@ -1567,7 +1591,8 @@ impl Session {
         let own = names(self);
         let needs = |t: &Track| {
             let buses = t.routing.sends.iter().map(|s| &s.bus);
-            let mut buses = buses.chain(&t.routing.output);
+            let path = t.routing.master.iter().filter_map(|m| m.path.bus());
+            let mut buses = buses.chain(&t.routing.output).chain(path);
             let bus = buses.find(|b| !own.contains(*b));
             let keys = t.inserts.iter().filter_map(|i| i.key.as_ref());
             let known = |k: &&String| self.tracks.iter().any(|t| t.answers_to(k));

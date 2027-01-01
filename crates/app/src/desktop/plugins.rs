@@ -949,7 +949,7 @@ impl Studio {
                 let sound = match ask {
                     sounds::Ask::Clear => None,
                     sounds::Ask::Choose => {
-                        let dialog = FileDialog::new().add_filter("Audio files", &AUDIO);
+                        let dialog = FileDialog::new().add_filter("Audio files", &AUDIO[..5]);
                         let Some(file) = dialog.set_title("Sound File").pick_file() else {
                             return Ok(true);
                         };
@@ -1246,7 +1246,7 @@ impl Look<'_> {
                     false => Change::Replace(slot, id),
                 }));
             }
-            if let Some(new) = hosts::menu(ui) {
+            if let Some(new) = hosts::menu(ui, track.kind() == brotools_engine::Kind::Instrument) {
                 let at = (!empty).then_some(slot);
                 wish = Some(Wish::Chain(Change::Found(at, Box::new(new))));
             }
@@ -1349,7 +1349,9 @@ impl Look<'_> {
                     wish = Some(Wish::Chain(Change::Key(slot, None)));
                 }
                 let others = self.doc.rows().map(|n| &self.doc.tracks[n]);
-                for t in others.filter(|t| t.name != track.name) {
+                // Nobody can listen to a Master Fader, only to what it is for.
+                let others = others.filter(|t| t.name != track.name && !t.is_master());
+                for t in others {
                     let now = insert.key.as_ref() == Some(&t.name);
                     if ui.selectable_label(now, &t.name).clicked() {
                         wish = Some(Wish::Chain(Change::Key(slot, Some(t.name.clone()))));

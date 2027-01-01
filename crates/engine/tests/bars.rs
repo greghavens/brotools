@@ -60,6 +60,7 @@ fn session(rate: u32) -> Session {
         start: (bar - 1) * beat * 4,
         end: None,
         comments: String::new(),
+        general: Default::default(),
     };
     Session {
         version: 1,

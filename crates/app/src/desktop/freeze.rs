@@ -45,7 +45,7 @@ impl Kinds {
             Kind::Auxiliary | Kind::RoutingFolder => self.aux,
             Kind::Instrument => self.instrument,
             Kind::Audio => self.audio,
-            Kind::Folder | Kind::Vca => false,
+            Kind::Folder | Kind::Vca | Kind::Master => false,
         }
     }
 }
@@ -110,6 +110,7 @@ impl Default for Freezer {
                 folder: PathBuf::new(),
                 format: Format::Interleaved,
                 depth: Depth::Int24,
+                flac: false,
             },
             mix: Mixdown {
                 sources: vec![],
@@ -118,6 +119,7 @@ impl Default for Freezer {
                 folder: PathBuf::new(),
                 format: Format::Interleaved,
                 depth: Depth::Int24,
+                flac: false,
                 stems: false,
                 rate: None,
             },
@@ -283,6 +285,9 @@ pub(super) fn track_menu(ui: &mut egui::Ui, track: &Track) -> Option<Do> {
         ("Commit…", Press::Commit),
         ("Bounce…", Press::Bounce),
     ] {
+        // What a Master Fader gets can be written to a file, and stays where it is.
+        let bounces = name.starts_with("Bounce") && track.is_master();
+        let on = on || bounces && !track.props.inactive;
         if ui.add_enabled(on, egui::Button::new(name)).clicked() {
             ask = Some(Do::Render(press));
             ui.close();
@@ -693,6 +698,7 @@ impl Studio {
             range: None,
             stems: false,
             rate: None,
+            flac: false,
             ..self.freezer.mix.clone()
         };
         let options = Mixdown {
@@ -1148,7 +1154,7 @@ impl Freezer {
                 file_rows(
                     ui,
                     &mut options.format,
-                    &mut options.depth,
+                    (&mut options.depth, &mut options.flac),
                     None,
                     (rate, told),
                 );
@@ -1159,7 +1165,7 @@ impl Freezer {
         });
         self.location(ui);
         ui.add_space(4.);
-        ui.checkbox(&mut self.import, "Import After Bounce");
+        import_after(ui, &mut self.import, !self.bounce.flac);
         offline(ui);
         finish(ui, "Bounce", ok, cancel);
     }
@@ -1186,7 +1192,7 @@ impl Freezer {
             file_rows(
                 ui,
                 &mut options.format,
-                &mut options.depth,
+                (&mut options.depth, &mut options.flac),
                 to,
                 (rate, told),
             );
@@ -1195,11 +1201,8 @@ impl Freezer {
         ui.add_space(4.);
         ui.checkbox(&mut self.mix.stems, "Stems: One File per Track")
             .on_hover_text("Writes each track that plays or sends into a source by itself");
-        // The session takes only files at its own rate.
-        let fits = self.mix.rate.is_none();
-        self.import &= fits;
-        let import = egui::Checkbox::new(&mut self.import, "Import After Bounce");
-        ui.add_enabled(fits, import);
+        let fits = self.mix.rate.is_none() && !self.mix.flac;
+        import_after(ui, &mut self.import, fits);
         let mut on = self.offline && !self.outside;
         let tick = ui.add_enabled(!self.outside, egui::Checkbox::new(&mut on, "Offline"));
         let tick = tick.on_hover_text("Turn this off to bounce in real time and hear it");
@@ -1236,6 +1239,11 @@ impl Freezer {
         });
     }
 }
+/// The session takes only files at its own rate that are not packed.
+fn import_after(ui: &mut egui::Ui, on: &mut bool, fits: bool) {
+    *on &= fits;
+    ui.add_enabled(fits, egui::Checkbox::new(on, "Import After Bounce"));
+}
 /// Clips of the finished files, if they are wanted.
 fn listed(
     doc: &Session,
@@ -1263,18 +1271,23 @@ fn listed(
 fn file_rows(
     ui: &mut egui::Ui,
     format: &mut Format,
-    depth: &mut Depth,
+    (depth, flac): (&mut Depth, &mut bool),
     to: Option<&mut Option<(u32, Quality)>>,
     (rate, told): (u32, &str),
 ) {
     ui.label("File Type:");
-    choice(ui, "file type", &mut (), &[((), "WAV")]);
+    choice(ui, "file type", flac, &[(false, "WAV"), (true, "FLAC")]);
     ui.end_row();
     ui.label("File Format:");
     choice(ui, "file format", format, &FORMATS);
     ui.end_row();
     ui.label("Bit Depth:");
-    choice(ui, "bit depth", depth, &DEPTHS);
+    // FLAC holds whole numbers alone.
+    let most = if *flac { 2 } else { DEPTHS.len() };
+    if !DEPTHS[..most].iter().any(|d| d.0 == *depth) {
+        *depth = Depth::Int24;
+    }
+    choice(ui, "bit depth", depth, &DEPTHS[..most]);
     ui.end_row();
     ui.label("Sample Rate:");
     let name = |hz: u32| format!("{} kHz", f64::from(hz) / 1000.);

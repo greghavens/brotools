@@ -40,6 +40,8 @@ pub(super) struct Inputs {
     pub take: keytake::KeyTake,
     /// Leads what is played to the tracks that are heard live.
     pub thru: thru::Thru,
+    /// The same for equipment outside.
+    pub mouth: midi_out::Mouth,
     /// MIDI Thru was switched off.
     pub thru_off: bool,
     /// Played on no keyboard at all.
@@ -64,8 +66,11 @@ impl Inputs {
     }
     fn keys(&mut self, ctx: &egui::Context) -> &mut Keyboards {
         let ctx = ctx.clone();
-        let thru = self.thru.clone();
-        let tap = Arc::new(move |port: &Arc<str>, bytes| thru.play(port, bytes));
+        let (thru, mouth) = (self.thru.clone(), self.mouth.clone());
+        let tap = Arc::new(move |port: &Arc<str>, bytes| {
+            thru.play(port, bytes);
+            mouth.play(port, bytes);
+        });
         let new = || Keyboards::tapped(MidiKeys, move || ctx.request_repaint(), tap);
         self.keys.get_or_insert_with(new)
     }

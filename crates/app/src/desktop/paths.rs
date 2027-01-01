@@ -1,7 +1,7 @@
 //! Where tracks and sends can go: the outputs of the session and its buses.
 use super::*;
 use audio_io::Pick;
-use brotools_engine::{HardwareOutput, Layout, MOST_OUTPUTS, Track};
+use brotools_engine::{HardwareOutput, Layout, MOST_OUTPUTS, MasterPath, Track};
 
 /// The grid shows no more than this, also of a wider device.
 pub(super) const COLUMNS: u16 = 128;
@@ -15,6 +15,8 @@ const GRID: f32 = NAME + FORMAT + 16.;
 pub(super) struct Names {
     outputs: Vec<String>,
     buses: Vec<String>,
+    /// What Master Faders can be for, with the channels of each and who has it.
+    masters: Vec<brotools_engine::MasterWay>,
 }
 impl Names {
     pub fn of(doc: &Session) -> Self {
@@ -22,10 +24,36 @@ impl Names {
         Self {
             outputs: doc.outputs.iter().map(|o| o.name.clone()).collect(),
             buses: buses.map(|t| t.name.clone()).collect(),
+            masters: doc.master_ways(),
         }
     }
     pub fn all(&self) -> impl Iterator<Item = &String> {
         self.outputs.iter().chain(&self.buses)
+    }
+    /// Lets the user choose the path of a Master Fader, of those with its channels.
+    pub fn master_menu(
+        &self,
+        ui: &mut egui::Ui,
+        track: &Track,
+        now: &MasterPath,
+    ) -> Option<MasterPath> {
+        let mut chosen = None;
+        let all = self.masters.iter().filter(|w| w.fits(track));
+        let all = all.map(|w| (&w.path, w.led && w.path != *now));
+        egui::ScrollArea::vertical()
+            .max_height(420.)
+            .show(ui, |ui| {
+                for (path, taken) in all.chain([(&MasterPath::Nothing, false)]) {
+                    let line = egui::Button::selectable(path == now, path.name());
+                    let press = ui.add_enabled(!taken, line);
+                    let why = "Another Master Fader is for this path";
+                    if press.on_disabled_hover_text(why).clicked() {
+                        chosen = Some(path.clone());
+                        ui.close();
+                    }
+                }
+            });
+        chosen
     }
     /// Lets the user choose one for this track, where `None` is the master. That is
     /// among them for a track, not for a send. `now` is marked.

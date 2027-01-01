@@ -642,6 +642,7 @@ fn location(number: u32, name: &str, start: u64) -> Location {
         start,
         end: None,
         comments: String::new(),
+        general: Default::default(),
     }
 }
 

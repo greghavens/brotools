@@ -219,6 +219,7 @@ impl Session {
         let mut seen = BTreeSet::new();
         for &(i, up_to) in tracks {
             let track = self.source(i)?;
+            track.check_not_master("frozen")?;
             if !self.is_shown(i) {
                 return Err(format!("{} is hidden. Show it to freeze it.", track.name).into());
             }

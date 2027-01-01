@@ -12,6 +12,7 @@ use brotools_hosting::{
     Frame, Result, Unit,
     clap::{AU, Found, LONG, parts_of},
     helper::{News, Opening},
+    notes::{ROOM, Strike},
     table::Table,
     wire::{BLOCK, KNOBS, Kind, Knob, LATEST, MOVES, Places, STATE, Saved, accepted},
 };
@@ -130,6 +131,8 @@ struct Core {
     rate: u32,
     /// Its key input has a source.
     keyed: bool,
+    /// It sounds its notes, and need have no input.
+    plays: bool,
     begun: Mutex<bool>,
 }
 impl Core {
@@ -157,14 +160,19 @@ impl Core {
     /// Starts it, and returns its channels in and out: two each, if it can.
     fn start(&self) -> Result<[u32; 2]> {
         for (scope, way) in [(INPUT, "input"), (OUTPUT, "output")] {
-            if self.unit.elements(scope) == 0 {
+            if self.unit.elements(scope) == 0 && !(self.plays && scope == INPUT) {
                 return Err(format!("it has no audio {way}").into());
             }
         }
         let mut why = None;
         let keyed = self.keyed && self.unit.elements(INPUT) > 1;
         let keys = if keyed { &[2, 1][..] } else { &[0] };
-        let all = [[2, 2], [1, 2], [1, 1], [2, 1]].into_iter();
+        let alone = self.plays && self.unit.elements(INPUT) == 0;
+        let all = match alone {
+            true => &[[0, 2], [0, 1]][..],
+            false => &[[2, 2], [1, 2], [1, 1], [2, 1]],
+        };
+        let all = all.iter().copied();
         for (channels, key) in all.flat_map(|c| keys.iter().map(move |k| (c, *k))) {
             match self.unit.begin(self.rate, channels, key) {
                 Ok(()) => {
@@ -271,6 +279,9 @@ struct Audio {
     had: Arc<AtomicU64>,
     /// Controls that move later in the next block, by their numbers: where and to what.
     moves: Vec<(u32, usize, f64)>,
+    /// Its notes, and whether it takes any.
+    notes: Vec<Strike>,
+    hears: bool,
     fails: u32,
     places: Places,
     /// The frame that follows the last block.
@@ -292,6 +303,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
             unit: Instance::make(code)?,
             rate,
             keyed,
+            plays: code[0].to_be_bytes() == INSTRUMENT,
             begun: Mutex::new(false),
         };
         if let Some(state) = &state {
@@ -347,6 +359,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         had,
         // Those that are set again come at the start of a block.
         moves: Vec::with_capacity(KNOBS + MOVES),
+        notes: Vec::with_capacity(ROOM),
+        hears: code[0].to_be_bytes() != EFFECT,
         fails: 0,
         places: Places::default(),
         next: None,
@@ -412,6 +426,14 @@ impl Unit for Audio {
     fn place(&mut self, places: &Places) {
         self.places = *places;
     }
+    fn accepts_notes(&self) -> bool {
+        self.hears
+    }
+    fn strike(&mut self, own: &Strike) {
+        if self.hears {
+            self.notes.push(*own);
+        }
+    }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {
             return Err(why.into());
@@ -434,6 +456,12 @@ impl Unit for Audio {
                     }
                 }
             }
+            for own in self.notes.iter().filter(|s| part.contains(&s.at.into())) {
+                if let Some((bytes, _)) = own.midi() {
+                    // What it does not know it leaves alone.
+                    let _ = core.unit.midi(bytes, u32::from(own.at) - part.start as u32);
+                }
+            }
             core.unit
                 .place(spot.as_ref(), core.rate, self.next == frame);
             // It stays where it is while nothing plays.
@@ -445,6 +473,7 @@ impl Unit for Audio {
             ));
         }
         self.moves.clear();
+        self.notes.clear();
         self.had.store(self.edit, Release);
         if let Err(e) = done {
             self.fails += 1;

@@ -234,7 +234,9 @@ impl Look<'_> {
                 let t = &self.doc.tracks[n];
                 let silent = matches!(
                     t.kind(),
-                    brotools_engine::Kind::Folder | brotools_engine::Kind::Vca
+                    brotools_engine::Kind::Folder
+                        | brotools_engine::Kind::Vca
+                        | brotools_engine::Kind::Master
                 );
                 if silent {
                     continue;

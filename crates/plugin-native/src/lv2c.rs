@@ -360,6 +360,7 @@ struct Words {
     count: u32,
     tempo: u32,
     rate: u32,
+    midi: u32,
 }
 fn words() -> &'static Words {
     static WORDS: OnceLock<Words> = OnceLock::new();
@@ -382,6 +383,7 @@ fn words() -> &'static Words {
             count: time("beatsPerBar"),
             tempo: time("beatsPerMinute"),
             rate: time("framesPerSecond"),
+            midi: number_of("http://lv2plug.in/ns/ext/midi#MidiEvent"),
         }
     })
 }
@@ -409,8 +411,27 @@ impl Memory {
             (w.tempo, float(spot.tempo * beats)),
             (w.rate, float(rate.into())),
         ];
-        // Its time, its head, and three places for each property.
+        let said = all
+            .into_iter()
+            .flat_map(|(key, (size, kind, value))| [pair(key, 0), pair(size, kind), value]);
+        // Its kind, and three places for each property.
         let long = 8 + all.len() * 24;
+        self.event(
+            at,
+            w.object,
+            long,
+            [pair(0, w.position)].into_iter().chain(said),
+        );
+    }
+    /// Adds what MIDI says at this sample, in the same way.
+    pub fn midi(&mut self, at: u32, (bytes, count): ([u8; 3], usize)) {
+        let [a, b, c] = bytes;
+        let own = u64::from_ne_bytes([a, b, c, 0, 0, 0, 0, 0]);
+        self.event(at, words().midi, count, [own].into_iter());
+    }
+    /// An event of so many bytes, which lie in these places.
+    fn event(&mut self, at: u32, kind: u32, long: usize, own: impl Iterator<Item = u64>) {
+        let full = long.div_ceil(8);
         let places = self.places();
         let Some(used) = places.first().map(|head| {
             let [a, b, c, d, ..] = head.to_ne_bytes();
@@ -419,19 +440,16 @@ impl Memory {
             return;
         };
         let from = 1 + used.div_ceil(8);
-        let Some(room) = places.get_mut(from..from + 2 + long / 8) else {
+        let Some(room) = places.get_mut(from..from + 2 + full) else {
             return;
         };
-        let said = all
-            .into_iter()
-            .flat_map(|(key, (size, kind, value))| [pair(key, 0), pair(size, kind), value]);
-        let head = [at.into(), pair(long as u32, w.object), pair(0, w.position)];
-        for (to, x) in room.iter_mut().zip(head.into_iter().chain(said)) {
+        let head = [at.into(), pair(long as u32, kind)];
+        for (to, x) in room.iter_mut().zip(head.into_iter().chain(own)) {
             *to = x;
         }
         let kind = (self.2.to_ne_bytes()).split_at(4).1.try_into();
         let kind = kind.map_or(0, u32::from_ne_bytes);
-        self.places()[0] = pair((used + 16 + long) as u32, kind);
+        self.places()[0] = pair((used + 16 + full * 8) as u32, kind);
     }
 }
 

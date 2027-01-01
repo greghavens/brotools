@@ -14,9 +14,9 @@ use winit::{
     window::WindowId,
 };
 
-/// 0 to 9, the point, Enter and Minus of the keypad, each with the place it is given
+/// 0 to 9, the point, Enter, Minus, Star and Slash of the keypad, each with the place it is given
 /// for the window. egui has one name for both keys otherwise.
-const PLACES: [(KeyCode, KeyCode); 13] = [
+const PLACES: [(KeyCode, KeyCode); 15] = [
     (KeyCode::Numpad0, KeyCode::F20),
     (KeyCode::Numpad1, KeyCode::F21),
     (KeyCode::Numpad2, KeyCode::F22),
@@ -30,6 +30,8 @@ const PLACES: [(KeyCode, KeyCode); 13] = [
     (KeyCode::NumpadDecimal, KeyCode::F30),
     (KeyCode::NumpadEnter, KeyCode::F31),
     (KeyCode::NumpadSubtract, KeyCode::F32),
+    (KeyCode::NumpadMultiply, KeyCode::F17),
+    (KeyCode::NumpadDivide, KeyCode::F18),
 ];
 type Clip = (&'static str, KeyCode, egui::Key, egui::Key);
 /// Cut, Copy and Paste with the Start key, each with the place it is given for the window,
@@ -202,6 +204,21 @@ fn place(code: KeyCode) -> PhysicalKey {
         false => PhysicalKey::Code(code),
     }
 }
+/// The screens in pixels, as the main window got the focus or moved last.
+static SCREENS: Mutex<Vec<egui::Rect>> = Mutex::new(Vec::new());
+pub(super) fn screens() -> Vec<egui::Rect> {
+    SCREENS.lock().map_or_else(|_| vec![], |all| all.clone())
+}
+fn note_screens(on: &ActiveEventLoop) {
+    let all = on.available_monitors().map(|m| {
+        let (at, size) = (m.position(), m.size());
+        let at = egui::pos2(at.x as f32, at.y as f32);
+        egui::Rect::from_min_size(at, egui::vec2(size.width as f32, size.height as f32))
+    });
+    if let Ok(mut own) = SCREENS.lock() {
+        *own = all.collect();
+    }
+}
 /// The window with the keys of the keypad marked.
 /// Each window has told of what is held since it has the focus.
 struct Marked<A>(A, HashMap<WindowId, ModifiersState>);
@@ -212,6 +229,14 @@ impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<
             delta: MouseScrollDelta::LineDelta(x, y),
             phase: TouchPhase::Moved,
         };
+        if matches!(
+            event,
+            WindowEvent::Focused(true)
+                | WindowEvent::Moved(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            note_screens(on);
+        }
         // After what it tells of, as what was held before belongs to that.
         let mut turned = None;
         match &event {

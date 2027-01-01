@@ -239,8 +239,11 @@ struct Control {
     prior: Option<std::sync::Weak<Self>>,
     begun: AtomicBool,
     /// When its last block began, by `nanos`, the frame that is heard this much later, and
-    /// how often the loop had come round by then.
-    beat: [AtomicU64; 4],
+    /// how often the loop had come round by then. Then the rest of `Beat`.
+    beat: [AtomicU64; 10],
+    /// The number of the start or the seek that it plays from, which those that go on from
+    /// it keep.
+    run: AtomicU64,
     /// How often that was written, twice each time, so that nobody takes half of it.
     beats: AtomicU64,
     /// The turns that it goes on counting from.
@@ -264,8 +267,23 @@ fn nanos(at: Instant) -> u64 {
     let first = FIRST.get_or_init(Instant::now);
     at.saturating_duration_since(*first).as_nanos() as u64 + 1
 }
+/// What the callback told of its last block.
+#[derive(Clone, Copy, Debug)]
+struct Beat {
+    frame: i64,
+    /// How often the loop had come round by then.
+    turns: u64,
+    /// The first frame since the last command, and the number of that.
+    began: u64,
+    run: u64,
+    /// The loop, empty if there is none, and where all of it ends.
+    round: [u64; 2],
+    end: u64,
+    /// The end was reached, and nothing else has stopped it.
+    over: bool,
+}
 impl Control {
-    fn beats(&self, own: [u64; 4]) {
+    fn beats(&self, own: [u64; 10]) {
         let count = self.beats.load(Relaxed);
         self.beats.store(count + 1, Relaxed);
         std::sync::atomic::fence(Release);
@@ -282,15 +300,45 @@ impl Control {
     /// The same as if there was no loop, with the rounds of it that were over as the block
     /// began.
     fn heard_in(&self, at: Instant, rate: u32) -> Option<(f64, u64)> {
-        let [began, frame, late, turns] = (0..100).find_map(|_| {
+        let (beat, since) = self.beat(at, rate)?;
+        let since = since?;
+        Some((beat.frame as f64 + since, beat.turns))
+    }
+    /// The last block, and how many frames are heard by now since it began. That is none in
+    /// a pause and behind the end.
+    fn beat(&self, at: Instant, rate: u32) -> Option<(Beat, Option<f64>)> {
+        let own = (0..100).find_map(|_| {
             let count = self.beats.load(Acquire);
             let own = self.beat.each_ref().map(|n| n.load(Relaxed));
             std::sync::atomic::fence(Acquire);
             let whole = count.is_multiple_of(2) && self.beats.load(Relaxed) == count;
             whole.then_some(own)
         })?;
+        let [began, frame, late, turns, from, run, start, stop, end, over] = own;
         let since = nanos(at) as f64 - began as f64 - late as f64;
-        (began > 0).then(|| (frame as i64 as f64 + since / 1e9 * f64::from(rate), turns))
+        let beat = Beat {
+            frame: frame as i64,
+            turns,
+            began: from,
+            run,
+            round: [start, stop],
+            end,
+            over: over > 0,
+        };
+        Some((beat, (began > 0).then(|| since / 1e9 * f64::from(rate))))
+    }
+    /// The same for who follows it from one player to the next. None once it was ended.
+    fn beat_on(&self, at: Instant, rate: u32) -> Option<(Beat, Option<f64>)> {
+        if self.retire.load(Relaxed) || self.halt.load(Relaxed) {
+            return None;
+        }
+        // Until its first block the one before it is heard.
+        if self.beats.load(Acquire) == 0
+            && let Some(prior) = self.prior.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            return prior.beat(at, rate);
+        }
+        self.beat(at, rate)
     }
     /// Has everything there that sounds after a jump to this frame. Call it ahead of
     /// that, and never in the callback.
@@ -620,12 +668,18 @@ struct Renderer {
     start: (u64, u64),
     clicks: Option<Box<Clicks>>,
 }
+/// A number that no other start or seek has.
+fn next_run() -> u64 {
+    static RUNS: AtomicU64 = AtomicU64::new(1);
+    RUNS.fetch_add(1, Relaxed)
+}
 impl Renderer {
     fn new(mut player: Player, ctrl: Arc<Control>, clock: Option<Arc<overdub::Clock>>) -> Self {
         player.enable_monitoring();
         let beside = monitor::Beside::new(&mut player, overdub::CHUNK);
         player.play();
         let began = (player.position(), player.turns());
+        ctrl.run.store(next_run(), Relaxed);
         ctrl.publish(
             Moment {
                 began: began.0,
@@ -687,6 +741,7 @@ impl Renderer {
             self.player.go_on(old.reached());
             self.player.play();
             self.begins();
+            self.ctrl.run.store(old.run.load(Relaxed), Relaxed);
             if let Some(pass) = pass {
                 self.began = (pass.began, self.began.1.wrapping_sub(pass.turns));
                 self.ctrl.inherited.store(pass.turns, Relaxed);
@@ -698,6 +753,7 @@ impl Renderer {
         }
     }
     fn begins(&mut self) {
+        self.ctrl.run.store(next_run(), Relaxed);
         self.began = (self.player.position(), self.player.turns());
         self.player.tell_again();
     }
@@ -808,9 +864,22 @@ impl Renderer {
         // What rings on behind the end, or a pause, has no place of its own.
         let runs = self.playing && !self.retiring && self.player.position() < self.player.end();
         let began = if runs { nanos(now) } else { 0 };
-        let turns = self.now().turns;
-        self.ctrl
-            .beats([began, frame as u64, late.as_nanos() as u64, turns]);
+        let now = self.now();
+        let round = self.player.repeats().unwrap_or_default();
+        let end = self.player.end();
+        let over = self.playing && !self.retiring && self.player.position() >= end;
+        self.ctrl.beats([
+            began,
+            frame as u64,
+            late.as_nanos() as u64,
+            now.turns,
+            now.began,
+            self.ctrl.run.load(Relaxed),
+            round.start,
+            round.end,
+            end,
+            over.into(),
+        ]);
         self.start = (self.player.position(), self.player.turns());
         if self.wait > 0 && (self.retiring || !self.playing) {
             self.wait = 0;

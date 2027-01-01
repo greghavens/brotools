@@ -432,19 +432,18 @@ fn fresh(found: &scan::Found, file: &Path) -> Insert {
             name: found.name.clone(),
             vendor: found.vendor.clone(),
             version: found.version.clone(),
+            instrument: found.instrument,
             ..Foreign::default()
         }),
         ..Insert::default()
     }
 }
-/// The found effects by their makers, and the scan. Returns what was chosen.
-pub(super) fn menu(ui: &mut egui::Ui) -> Option<Insert> {
-    let mut chosen = equipment::menu(ui);
-    let Some(offer) = ui.data(|d| d.get_temp::<Arc<Offer>>(offer_id())) else {
-        return chosen;
-    };
+/// The found effects or instruments by their makers. Returns what was chosen.
+fn makers(ui: &mut egui::Ui, offer: &Offer, instruments: bool) -> Option<Insert> {
+    let mut chosen = None;
     let mut makers = std::collections::BTreeMap::<&str, Vec<(&scan::Found, &Path)>>::new();
-    for (found, file) in offer.list.found().filter(|f| !f.0.instrument) {
+    let all = offer.list.found();
+    for (found, file) in all.filter(|f| f.0.instrument == instruments) {
         let maker = match found.vendor.trim() {
             "" => "Other",
             maker => maker,
@@ -455,7 +454,6 @@ pub(super) fn menu(ui: &mut egui::Ui) -> Option<Insert> {
             all.push((found, file));
         }
     }
-    ui.separator();
     for (maker, mut all) in makers {
         all.sort_by_key(|f| f.0.name.to_lowercase());
         ui.menu_button(maker, |ui| {
@@ -483,6 +481,22 @@ pub(super) fn menu(ui: &mut egui::Ui) -> Option<Insert> {
                 });
         });
     }
+    chosen
+}
+/// The found effects by their makers, and the scan. For a track of notes the instruments come
+/// ahead of them. Returns what was chosen.
+pub(super) fn menu(ui: &mut egui::Ui, plays: bool) -> Option<Insert> {
+    let mut chosen = equipment::menu(ui);
+    let Some(offer) = ui.data(|d| d.get_temp::<Arc<Offer>>(offer_id())) else {
+        return chosen;
+    };
+    ui.separator();
+    if plays && offer.list.found().any(|f| f.0.instrument) {
+        ui.menu_button("Instruments by Maker", |ui| {
+            chosen = makers(ui, &offer, true);
+        });
+    }
+    chosen = makers(ui, &offer, false).or(chosen);
     if let Some([n, of]) = offer.scan {
         ui.weak(format!("Looking for plug-ins · {n} of {of}"));
         return chosen;

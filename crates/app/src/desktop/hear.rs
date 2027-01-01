@@ -949,6 +949,7 @@ impl Studio {
         ready.retain(|i| on.contains(i) || taken.contains(i) || self.arm.has(*i));
         ready.extend(self.thru_ready());
         on.extend(self.thru_tracks().iter().map(|k| k.0));
+        on.extend(self.own_keys());
         if !self.hears_all(&want, &list) {
             self.open_ear(&want, &list)?;
         }
@@ -1078,13 +1079,44 @@ impl Studio {
     pub(super) fn thru_tracks(&self) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
         self.keyed(self.follows())
     }
+    /// The same with those that only equipment plays.
+    pub(super) fn played_tracks(&self) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
+        self.played_on(self.follows())
+    }
     /// Those whose strips are there for keyboards. The selected one keeps its own while
     /// Step Input has the keyboard, so that it can have it back at once.
     fn thru_ready(&self) -> BTreeSet<usize> {
         let all = self.keyed(self.selected_keys()).into_iter();
-        all.map(|k| k.0).collect()
+        all.map(|k| k.0).chain(self.own_keys()).collect()
+    }
+    /// Those with an instrument whose own window is open, which can have keys to play.
+    fn own_keys(&self) -> BTreeSet<usize> {
+        let doc = (self.doc.as_ref()).filter(|_| !self.deaf() && self.recording.is_none());
+        let plays = |i: &Insert| {
+            let own = i.foreign.as_ref().filter(|f| f.instrument);
+            own.is_some_and(|f| self.rack.owns.shows(f.instance))
+        };
+        let all = doc.into_iter().flat_map(|d| {
+            let all = d.tracks.iter().enumerate();
+            let all = all.filter(move |(_, t)| t.inserts.iter().any(plays));
+            all.map(|t| t.0).filter(|i| arm::playable(d, *i))
+        });
+        all.collect()
     }
     fn keyed(&self, selected: Option<usize>) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
+        let mut all = self.played_on(selected);
+        let alone = |i: usize| {
+            self.doc
+                .as_ref()
+                .is_some_and(|d| d.tracks[i].speaks_alone())
+        };
+        all.retain(|k| !alone(k.0));
+        all
+    }
+    fn played_on(
+        &self,
+        selected: Option<usize>,
+    ) -> Vec<(usize, brotools_engine::midi_heard::Listen)> {
         let doc = self
             .doc
             .as_ref()
@@ -1133,7 +1165,7 @@ impl Studio {
         };
         let keys = self.thru_tracks().into_iter().map(|k| k.0);
         let inputs = list.iter().map(|l| l.track).filter(hears);
-        inputs.chain(keys).collect()
+        inputs.chain(keys).chain(self.own_keys()).collect()
     }
     /// Opens and closes the inputs of the strips in use at once. Whatever else
     /// has changed waits for the next poll.

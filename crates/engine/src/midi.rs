@@ -505,6 +505,23 @@ impl Score {
                             }
                         }
                     }
+                    // All sound off, the controllers back, and all notes off.
+                    11 if event.data[0] >= 120 && event.data[0] != 122 => {
+                        let mut over = vec![];
+                        if event.data[0] != 121 {
+                            let own = active.range_mut((channel, 0)..=(channel, 127));
+                            over.extend(own.flat_map(|(_, all)| all.drain(..)));
+                        }
+                        if event.data[0] == 121 {
+                            pedal[channel] = false;
+                        }
+                        if event.data[0] >= 123 && pedal[channel] {
+                            held[channel].append(&mut over);
+                        } else if event.data[0] < 123 {
+                            over.append(&mut held[channel]);
+                        }
+                        over.into_iter().for_each(|n| notes[n].stop = frame);
+                    }
                     15 if matches!(event.meta, Some(6 | 7)) => score.cues.push(Cue {
                         frame,
                         tick: event.tick,

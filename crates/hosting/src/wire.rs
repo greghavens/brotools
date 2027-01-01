@@ -5,7 +5,10 @@
 //!
 //! What can be long, as the state of a plug-in, comes in parts. Others may come
 //! between two of them, so that audio never waits for it.
-use super::{Frame, Result};
+use super::{
+    Frame, Result,
+    notes::{STRIKES, Strike, Strikes},
+};
 pub use brotools_engine::plugins::Spot;
 use std::{
     collections::BTreeSet,
@@ -14,7 +17,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 14;
+pub const VERSION: u16 = 16;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -38,6 +41,10 @@ pub const MOVES: usize = 32;
 const MOVE: usize = 9;
 /// All of them, behind the audio.
 const RIDES: usize = 1 + MOVES * MOVE;
+/// The same for notes.
+const NOTES: usize = 1 + STRIKES * Strike::BYTES;
+/// All of a block but what its key input gets.
+const WHOLE: usize = AUDIO + PLACES + RIDES + NOTES;
 /// The most controls a plug-in may have.
 pub const KNOBS: usize = 8192;
 /// The longest name of one, in bytes. Longer ones are only shown shorter.
@@ -226,6 +233,8 @@ pub struct Block {
     pub key: Option<[Frame; BLOCK]>,
     pub places: Places,
     pub rides: Rides,
+    /// Only on the way there.
+    pub notes: Strikes,
     /// All places of automated controls have come by this block that were asked for with this
     /// number. Stays on this side.
     pub told: u64,
@@ -313,6 +322,7 @@ impl Default for Block {
             key: None,
             places: Places::default(),
             rides: Rides::default(),
+            notes: Strikes::default(),
             told: 0,
         }
     }
@@ -406,6 +416,7 @@ pub enum Answer {
         /// Controls that were left out, as they make no sense.
         omitted: u32,
         /// What its key input is called, if it has one.
+        accepts_notes: bool,
         key: Option<String>,
         knobs: Vec<Knob>,
     },
@@ -436,7 +447,7 @@ pub enum Answer {
 
 /// Writes a message at once, through a buffer that is used again.
 fn send(to: &mut impl Write, kind: u8, fill: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
-    let mut all = Vec::with_capacity(5 + (AUDIO + PLACES + RIDES + KEY).max(HEAD + PART));
+    let mut all = Vec::with_capacity(5 + (WHOLE + KEY).max(HEAD + PART));
     all.extend([kind, 0, 0, 0, 0]);
     fill(&mut all);
     let length = u32::try_from(all.len() - 5)?;
@@ -459,6 +470,13 @@ fn put_rides(all: &mut Vec<u8>, rides: &Rides) {
         all.push(*at);
         all.extend(spot.to_le_bytes());
     }
+    all.resize(end, 0);
+}
+/// Always as long, however many there are.
+fn put_notes(all: &mut Vec<u8>, notes: &Strikes) {
+    let end = all.len() + NOTES;
+    all.push(notes.all().len() as u8);
+    notes.all().iter().for_each(|n| n.write(all));
     all.resize(end, 0);
 }
 /// Always as long, whatever of it counts.
@@ -559,6 +577,17 @@ impl Body {
             if !good || own.add(id, place.into(), spot).is_none() {
                 return Err("a move of a control makes no sense".into());
             }
+        }
+        Ok(own)
+    }
+    fn notes(&self, from: usize) -> Result<Strikes> {
+        let [count] = self.part(from)?;
+        let mut own = Strikes::default();
+        let mut last = 0;
+        for n in 0..usize::from(count) {
+            let one = Strike::read(&self.part(from + 1 + n * Strike::BYTES)?);
+            let one = one.filter(|s| s.at >= last && own.add(*s));
+            last = one.ok_or("a note makes no sense")?.at;
         }
         Ok(own)
     }
@@ -761,6 +790,7 @@ impl Ask {
                 put_audio(all, block);
                 put_places(all, &block.places);
                 put_rides(all, &block.rides);
+                put_notes(all, &block.notes);
                 let key = block.key.iter().flatten().flatten();
                 all.extend(key.flat_map(|x| x.to_le_bytes()));
             }),
@@ -787,7 +817,7 @@ impl Ask {
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
             1 => (10..=14 + TEXT + STATE + KNOBS * SET).contains(&length),
-            2 => [0, KEY].contains(&length.wrapping_sub(AUDIO + PLACES + RIDES)),
+            2 => [0, KEY].contains(&length.wrapping_sub(WHOLE)),
             3 => length == EDIT,
             4 => length == 8,
             5 | 8 => length == 0,
@@ -817,7 +847,8 @@ impl Ask {
                 }
             }
             2 => Self::Audio(Block {
-                key: body.key(AUDIO + PLACES + RIDES)?,
+                key: body.key(WHOLE)?,
+                notes: body.notes(AUDIO + PLACES + RIDES)?,
                 places: body.places()?,
                 rides: body.rides(AUDIO + PLACES)?,
                 ..body.audio()?
@@ -930,6 +961,7 @@ impl Answer {
                 latency,
                 tail,
                 omitted,
+                accepts_notes,
                 key,
                 knobs,
             } => {
@@ -941,6 +973,7 @@ impl Answer {
                     for n in [latency, tail, omitted] {
                         all.extend(n.to_le_bytes());
                     }
+                    all.push(u8::from(*accepts_notes));
                     put_name(all, key.as_deref().unwrap_or_default(), TEXT);
                     put_knobs(all, knobs);
                 })
@@ -988,7 +1021,7 @@ impl Inbox {
     pub fn read(&mut self, from: &mut impl Read) -> Result<Answer> {
         loop {
             let fits = |kind, length| match kind {
-                1 => (16..=16 + TEXT + LIST).contains(&length),
+                1 => (17..=17 + TEXT + LIST).contains(&length),
                 2 => length <= TEXT,
                 3 => length == AUDIO,
                 4 | 6 => length == 4,
@@ -1003,12 +1036,17 @@ impl Inbox {
             let (kind, body) = Body::read(from, fits)?;
             return Ok(match kind {
                 1 => {
-                    let (key, end) = body.name(14, TEXT)?;
+                    let (key, end) = body.name(15, TEXT)?;
                     Answer::Ready {
                         version: u16::from_le_bytes(body.part(0)?),
                         latency: body.latency(2)?,
                         tail: u32::from_le_bytes(body.part(6)?),
                         omitted: u32::from_le_bytes(body.part(10)?),
+                        accepts_notes: match body.part::<1>(14)? {
+                            [0] => false,
+                            [1] => true,
+                            _ => return Err("invalid note input flag".into()),
+                        },
                         key: Some(key).filter(|k| !k.is_empty()),
                         knobs: body.knobs(end)?,
                     }
@@ -1128,6 +1166,7 @@ mod tests {
             latency: LATEST,
             tail: u32::MAX,
             omitted: 3,
+            accepts_notes: true,
             key: Some("Side Chain".into()),
             knobs,
         }
@@ -1175,9 +1214,10 @@ mod tests {
         let mut all = vec![];
         ready(vec![knob(1), knob(2)]).write(&mut all).unwrap();
         // Behind the numbers and the name of the key input.
-        let first = 5 + 14 + 2 + "Side Chain".len();
+        let flag = 5 + 14;
+        let first = flag + 1 + 2 + "Side Chain".len();
         let second = first + (all.len() - first) / 2;
-        for (at, byte) in [(second, 1), (first, 255), (first + 4, 16)] {
+        for (at, byte) in [(flag, 2), (second, 1), (first, 255), (first + 4, 16)] {
             let mut all = all.clone();
             all[at] = byte;
             if byte == 255 {

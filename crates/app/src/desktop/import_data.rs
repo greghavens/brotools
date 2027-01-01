@@ -305,7 +305,7 @@ impl Window {
             ui.checkbox(&mut self.what.tempo, "Tempo/Meter Map");
             unchecked(ui, "Key Signature/Chord Map");
             ui.checkbox(&mut self.what.memory, "Memory Locations (Non-Markers)");
-            unchecked(ui, "Window Configurations");
+            ui.checkbox(&mut self.what.windows, "Window Configurations");
             unchecked(ui, "Mic Pre Settings");
             unchecked(ui, "HEAT Master Settings");
         });
@@ -505,6 +505,7 @@ impl Window {
             (Kind::Folder, _) => "Basic Folder",
             (Kind::RoutingFolder, _) => "Routing Folder",
             (Kind::Vca, _) => "VCA Master",
+            (Kind::Master, _) => "Master Fader",
         };
         let indent = "    ".repeat(doc.depth(first));
         let mut text = RichText::new(format!(

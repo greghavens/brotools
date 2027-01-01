@@ -3,8 +3,9 @@
 //! speaks with Bro Tools.
 use super::{
     com::{
-        self, About, Buses, Changes, Component, Context, Controller, Factory, Handler, Host, INPUT,
-        Info, Look, Loop, OUTPUT, Ours, Point, Processor, Ptr, Sill, Stream,
+        self, About, Buses, Changes, Component, Context, Controller, Event, Events, Factory,
+        Handler, Host, INPUT, Info, Look, Loop, Mapping, OUTPUT, Ours, Point, Processor, Ptr, Sill,
+        Stream, Units,
     },
     frame::Frame as Window,
     host::{ENDED, Maker, Word, key_name, spread},
@@ -15,6 +16,7 @@ use brotools_hosting::{
     Frame, Result, Unit,
     clap::{Found, LONG, MOST, VST3, parts_of, program},
     helper::{News, Opening},
+    notes::{ROOM, Strike, What},
     table::{Stamp, Table},
     wire::{
         BLOCK, HandMove, KNOBS, Kind, Knob, LATEST, Pane, Places, STATE, Saved, Show, Spot,
@@ -39,7 +41,7 @@ use std::{
 const RELOAD: u32 = 1;
 const BUS: u32 = 2;
 const LATE: u32 = 8;
-const VALUES: u32 = 4 | 16;
+const VALUES: u32 = 4 | 16 | 32;
 /// Flags of a control.
 const AUTOMATED: i32 = 1;
 const SHOWS: i32 = 2;
@@ -175,6 +177,7 @@ fn knob(info: &Info, value: f64) -> Knob {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Side {
     channels: Vec<usize>,
+    /// There is none for an instrument that only takes notes.
     main: usize,
     /// The first that is beside the way of the track, and what it is called.
     key: Option<(usize, String)>,
@@ -191,6 +194,8 @@ struct Stage {
     processing: bool,
     /// The buses that are open, in the order in which they were opened.
     open: Vec<(i32, i32)>,
+    /// Its input for notes is open.
+    notes: bool,
 }
 /// A plug-in with both its halves, which have begun by then. It ends with this, on the main
 /// thread, and is let go of in the order in which this is written.
@@ -307,15 +312,45 @@ impl Core {
         let omitted = count as u32 - all.len() as u32;
         (all, omitted)
     }
+    fn wheels(&self) -> Wheels {
+        let Some(own) = self.controller.as_ref().filter(|_| self.stage().notes) else {
+            return Wheels::default();
+        };
+        let map = own.query::<Mapping>();
+        let channel = |c: i16| {
+            let one = |n: usize| map.as_ref()?.control(c, n as i16);
+            std::array::from_fn(one)
+        };
+        let all = (0..own.count().clamp(0, KNOBS as i32)).filter_map(|n| own.info(n));
+        let all = all.filter(|i| i.flags & PROGRAM != 0 && i.flags & SHOWS == 0 && i.steps > 0);
+        let all = all.collect::<Vec<_>>();
+        let units = own.query::<Units>();
+        let chooser = |c: usize| {
+            let unit = units.as_ref().and_then(|u| u.of(c as i32));
+            let own = match (unit, &all[..]) {
+                (Some(unit), _) => all.iter().find(|i| i.unit == unit)?,
+                // There is but one for all of them.
+                (None, [one]) => one,
+                _ => return None,
+            };
+            Some((own.id, own.steps.into()))
+        };
+        Wheels {
+            all: (0..16).map(channel).collect(),
+            programs: std::array::from_fn(chooser),
+        }
+    }
     fn set(&self, id: u32, value: f64) {
         if let Some(own) = &self.controller {
             own.set(id, value);
         }
     }
-    fn side(&self, way: i32) -> Result<Side> {
+    fn side(&self, way: i32, plays: bool) -> Result<Side> {
         let name = if way == INPUT { "input" } else { "output" };
         let count = self.component.buses(way);
-        if !(1..=BUSES).contains(&count) {
+        // One that sounds its notes needs no sound.
+        let plays = plays && way == INPUT;
+        if !(i32::from(!plays)..=BUSES).contains(&count) {
             return Err(format!("it has {count} audio {name}s").into());
         }
         let mut side = Side::default();
@@ -335,6 +370,10 @@ impl Core {
                 side.key = Some((n as usize, key_name(com::wide(&bus.name).as_bytes())));
             }
             side.channels.push(channels as usize);
+        }
+        if main.is_none() && plays {
+            side.main = usize::MAX;
+            return Ok(side);
         }
         side.main = main.ok_or(format!("none of its audio {name}s is the main one"))?;
         match side.channels[side.main] {
@@ -360,7 +399,9 @@ impl Core {
             }
         }
         self.processor.arrange(&mut wanted);
-        let sides = [self.side(INPUT)?, self.side(OUTPUT)?];
+        let notes = self.component.notes(true);
+        self.stage().notes = notes;
+        let sides = [self.side(INPUT, notes)?, self.side(OUTPUT, notes)?];
         if !self.processor.setup(self.rate.into(), BLOCK) {
             return Err("it does not play at this rate".into());
         }
@@ -409,6 +450,9 @@ impl Core {
         for (way, n) in was.open.into_iter().rev() {
             self.component.open_bus(way, n, false);
         }
+        if was.notes {
+            self.component.notes(false);
+        }
     }
 }
 impl Drop for Core {
@@ -438,9 +482,34 @@ pub(super) fn there<T: Send + 'static>(
     said.recv().map_err(|_| ENDED.into())
 }
 
+/// Which controls the controllers of all channels move, as only the controller knows that.
+#[derive(Default)]
+struct Wheels {
+    /// Behind those of MIDI come the pressure of the channel and its bend.
+    all: Vec<[Option<u32>; 130]>,
+    /// The one that chooses a program for each channel, and its last step.
+    programs: [Option<(u32, f64)>; 16],
+}
+impl Wheels {
+    fn of(&self, own: &Strike) -> Option<(u32, f64)> {
+        let value = match own.what {
+            What::Program => {
+                let (id, last) = (*self.programs.get(usize::from(own.channel))?)?;
+                let to = f64::from(own.key);
+                return (to <= last).then_some((id, to / last));
+            }
+            What::Bend => (own.bend() + 1.) / 2.,
+            _ => own.part(),
+        };
+        let which = usize::from(own.number()?);
+        let id = (*self.all.get(usize::from(own.channel))?.get(which)?)?;
+        Some((id, value.into()))
+    }
+}
 /// The controls with all that a block needs for them. The main thread makes it.
 struct Kit {
     table: Arc<Table>,
+    wheels: Wheels,
     changes: Ours<Changes>,
     /// Those of one piece of the block.
     part: Ours<Changes>,
@@ -451,13 +520,19 @@ struct Kit {
     any: AtomicBool,
 }
 impl Kit {
-    fn new((knobs, omitted): (Vec<Knob>, u32), stamp: Stamp) -> Self {
-        let changes = || Ours::new(Changes::new(knobs.iter().map(|k| k.id)));
+    fn new((knobs, omitted): (Vec<Knob>, u32), wheels: Wheels, stamp: Stamp) -> Self {
+        // Also for those that are in no list.
+        let notes = wheels.all.iter().flatten().flatten().copied();
+        let notes = notes.chain(wheels.programs.iter().flatten().map(|p| p.0));
+        let all = knobs.iter().map(|k| k.id).chain(notes);
+        let all = all.collect::<BTreeSet<_>>();
+        let changes = || Ours::new(Changes::new(all.iter().copied()));
         let [changes, part, said] = [(); 3].map(|()| changes());
         let rode = knobs
             .iter()
             .map(|_| (AtomicU64::new(0), AtomicBool::new(false)));
         Self {
+            wheels,
             changes,
             part,
             said,
@@ -504,7 +579,9 @@ fn attend(
 ) -> Result<(Arc<Kit>, Consumer<Arc<Kit>>)> {
     let (mut maker, kits) = Maker::new(had);
     let stamp = maker.stamp();
-    let first = maker.keep(Kit::new(knobs, stamp));
+    let wheels = core.clone();
+    let wheels = there(main, move || wheels.wheels())?;
+    let first = maker.keep(Kit::new(knobs, wheels, stamp));
     let core = Arc::downgrade(core);
     let look = Box::new(move || {
         let Some(core) = core.upgrade() else {
@@ -518,7 +595,7 @@ fn attend(
         pass(&core, &talk);
         let again = &core.handler.again;
         if again.fetch_and(!VALUES, Relaxed) & VALUES != 0
-            && !maker.give(|| Kit::new(core.knobs(), stamp))
+            && !maker.give(|| Kit::new(core.knobs(), core.wheels(), stamp))
         {
             again.fetch_or(VALUES, Relaxed);
         }
@@ -619,6 +696,15 @@ struct Audio {
     line: Line,
     /// What the key input gets with the next block.
     side: Option<[Frame; BLOCK]>,
+    /// The notes of the next block, those of one piece of it, and none.
+    notes: Vec<Strike>,
+    /// Those that wait for the one behind it, and the sample of each channel up to which they
+    /// have come. See `strike`.
+    later: Vec<Strike>,
+    clock: [u8; 16],
+    /// Channels with notes since it was started.
+    rings: [bool; 16],
+    events: [Ours<Events>; 2],
     /// The last edit of a control, and the last that the plug-in has.
     edit: u64,
     had: Arc<AtomicU64>,
@@ -629,6 +715,23 @@ struct Audio {
     broken: Option<String>,
     news: Vec<News>,
     saved: Option<Receiver<Saved>>,
+}
+/// A note as VST3 has it, in a piece of a block that begins there.
+fn event(own: &Strike, from: usize) -> Option<Event> {
+    let (note, value) = (Event::of(own.channel, own.key), own.part().to_bits());
+    let id = own.id & i32::MAX as u32;
+    let (kind, body) = match own.what {
+        What::On => (Event::ON, [note, 0, value, 0, id, 0]),
+        What::Off => (Event::OFF, [note, value, id, 0, 0, 0]),
+        What::Touch => (Event::TOUCH, [note, value, u32::MAX, 0, 0, 0]),
+        _ => return None,
+    };
+    Some(Event {
+        at: i32::from(own.at) - from as i32,
+        kind,
+        body,
+        ..Event::default()
+    })
 }
 fn buses(sides: &[Side; 2]) -> [Buses; 2] {
     [0, 1].map(|n| Buses::new(&sides[n].channels, BLOCK))
@@ -672,6 +775,11 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         main,
         line,
         side: None,
+        notes: Vec::with_capacity(ROOM),
+        later: Vec::with_capacity(ROOM),
+        clock: [0; 16],
+        rings: [false; 16],
+        events: [ROOM, 0].map(|n| Ours::new(Events::new(n))),
         buses: buses(&shape.sides),
         sides: shape.sides,
         latency: shape.latency,
@@ -726,7 +834,11 @@ impl Audio {
         let [i, o] = &mut self.buses;
         let all = [&self.kit.changes, &self.kit.said];
         let context = &mut self.context;
-        if core.processor.process((0, 0), [i, o], all, context) {
+        let [_, none] = &self.events;
+        if core
+            .processor
+            .process((0, 0), [i, o], all, [none; 2], context)
+        {
             self.kit.changes.clear();
         }
         self.heard();
@@ -786,7 +898,9 @@ impl Audio {
         for side in &mut self.buses {
             side.all.iter_mut().flatten().for_each(|c| c.fill(0.));
         }
-        spread(&mut self.buses[0].all[self.sides[0].main], audio);
+        if let Some(bus) = self.buses[0].all.get_mut(self.sides[0].main) {
+            spread(bus, audio);
+        }
         if let Some(((n, _), side)) = self.sides[0].key.as_ref().zip(self.side.take()) {
             spread(&mut self.buses[0].all[*n], &side);
         }
@@ -802,15 +916,29 @@ impl Audio {
                 let points = points.filter(|p| part.contains(&(p.0 as usize)));
                 points.for_each(|(at, value)| kit.part.add(id, at - part.start as i32, value));
             });
+            let [events, none] = &self.events;
+            let notes = self.notes.iter();
+            for own in notes.filter(|s| part.contains(&s.at.into())) {
+                if let Some(event) = event(own, part.start) {
+                    events.add(&event);
+                }
+            }
             let changes = [&kit.part, &kit.said];
             let part = (part.start, part.len());
             let context = &mut self.context;
-            done &= core.processor.process(part, [i, o], changes, context);
+            let events = [events, none];
+            done &= (core.processor).process(part, [i, o], changes, events, context);
+            events[0].clear();
             kit.part.clear();
             self.context.running += part.1 as i64;
             self.heard();
         }
+        self.notes.clear();
         self.kit.changes.clear();
+        self.clock = [0; 16];
+        let mut later = std::mem::take(&mut self.later);
+        later.drain(..).for_each(|own| self.strike(&own));
+        self.later = later;
         self.had.store(self.edit, Release);
         match &self.buses[1].all[self.sides[1].main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
@@ -895,6 +1023,44 @@ impl Unit for Audio {
     fn place(&mut self, places: &Places) {
         self.places = *places;
     }
+    fn accepts_notes(&self) -> bool {
+        self.core().stage().notes
+    }
+    fn strike(&mut self, own: &Strike) {
+        let mut own = *own;
+        let channel = usize::from(own.channel & 15);
+        own.at = own.at.max(self.clock[channel]);
+        self.rings[channel] |= own.what == What::On;
+        let to = self.kit.wheels.of(&own);
+        // A control has one place for each sample, and that counts ahead of its notes. So a
+        // pedal that goes down behind one of these goes down a sample later, and all that
+        // follows on its channel with it.
+        if let Some((id, 0.5..)) = to.filter(|_| own.number() == Some(64) && self.rings[channel]) {
+            let same = |s: &Strike| (s.what, s.channel, s.at) == (What::Off, own.channel, own.at);
+            let up = self.kit.changes.at(id, own.at.into());
+            if up.is_some_and(|v| v < 0.5) || self.notes.iter().any(same) {
+                own.at += 1;
+                self.clock[channel] = own.at;
+            }
+        }
+        if usize::from(own.at) == BLOCK {
+            return self.later.push(Strike { at: 0, ..own });
+        }
+        let Some((id, value)) = to else {
+            let place = self.notes.iter().rposition(|s| s.at <= own.at);
+            return self.notes.insert(place.map_or(0, |n| n + 1), own);
+        };
+        let kit = &self.kit;
+        kit.changes.add(id, own.at.into(), value);
+        // Its window shows that too.
+        if let Some(place) = kit.table.place(id) {
+            kit.note(place, value);
+        }
+    }
+    fn knows_pedal(&self, channel: u8) -> bool {
+        let own = self.kit.wheels.all.get(usize::from(channel));
+        own.is_some_and(|c| c[64].is_some())
+    }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {
             return Err(why.into());
@@ -957,6 +1123,12 @@ impl Unit for Audio {
         }))
     }
     fn reset(&mut self) {
+        // The ends of all notes are heard ahead of that, as not every one lets go by itself,
+        // and a pedal could not go up and down at the same sample behind it.
+        while !self.notes.is_empty() || !self.kit.changes.is_empty() {
+            self.process(&mut [[0.; 2]; BLOCK]);
+        }
+        self.rings = [false; 16];
         // The next block tells.
         self.broken = self.restart().err().map(|e| e.to_string());
     }

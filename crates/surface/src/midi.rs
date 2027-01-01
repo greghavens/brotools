@@ -1,7 +1,9 @@
-//! Real MIDI ports through midir. All unsafe calls stay inside that crate.
+//! MIDI ports through midir, with Linux notifications through the ALSA wrapper.
+#[cfg(target_os = "linux")]
+mod announce;
 use crate::{
     Names, Pair, Port, Ports, Protocol, console,
-    identity::{Called, Identity, Port as Listed},
+    identity::{Identity, Port as Listed},
     inputs::Inputs,
     keys::{Found, Gate as Keys, Line, Source, Watch},
     wire::messages,
@@ -35,8 +37,8 @@ pub struct Midi {
 }
 
 /// What the inputs and outputs are called, for surfaces and keyboards alike.
-static CALLED: Mutex<Option<(Inputs, Called)>> = Mutex::new(None);
-fn called<T>(ask: impl FnOnce(&mut (Inputs, Called)) -> T) -> T {
+static CALLED: Mutex<Option<(Inputs, Inputs)>> = Mutex::new(None);
+fn called<T>(ask: impl FnOnce(&mut (Inputs, Inputs)) -> T) -> T {
     ask(lock(&CALLED).get_or_insert_default())
 }
 
@@ -45,8 +47,20 @@ const CODE: &str = "for timecode";
 /// Inputs in use, and what they serve. Notes must not move faders, nor faders play. Only
 /// a keyboard and timecode go together, as no message is meant for both.
 static TAKEN: Mutex<BTreeMap<Listed, Vec<&str>>> = Mutex::new(BTreeMap::new());
-struct Claim(Listed, &'static str);
+/// The same for outputs. One that has notes has nothing else.
+static SPOKEN: Mutex<BTreeMap<Listed, Vec<&str>>> = Mutex::new(BTreeMap::new());
+type Users = &'static Mutex<BTreeMap<Listed, Vec<&'static str>>>;
+struct Claim(Listed, &'static str, Users);
 impl Claim {
+    fn output(port: &Listed, user: &'static str) -> Result<Self, String> {
+        let mut taken = lock(&SPOKEN);
+        let users = taken.entry(port.clone()).or_default();
+        if let Some(other) = users.iter().find(|u| (**u == NOTES) != (user == NOTES)) {
+            return Err(format!("{} is already used {other}", port.0));
+        }
+        users.push(user);
+        Ok(Self(port.clone(), user, &SPOKEN))
+    }
     fn new(port: &Listed, user: &'static str) -> Result<Self, String> {
         let mut taken = lock(&TAKEN);
         let users = taken.entry(port.clone()).or_default();
@@ -55,14 +69,16 @@ impl Claim {
             return Err(format!("{} is already used {user}", port.0));
         }
         users.push(user);
-        Ok(Self(port.clone(), user))
+        Ok(Self(port.clone(), user, &TAKEN))
     }
 }
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut taken = lock(&TAKEN);
+        let mut taken = lock(self.2);
         if let Some(users) = taken.get_mut(&self.0) {
-            users.retain(|u| *u != self.1);
+            if let Some(own) = users.iter().position(|u| *u == self.1) {
+                users.remove(own);
+            }
             if users.is_empty() {
                 taken.remove(&self.0);
             }
@@ -233,8 +249,15 @@ fn inputs<T>(
     (list, seen)
 }
 fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let gone = announce::departures();
+        if !gone.is_empty() {
+            called(|c| c.1.departed(&gone));
+        }
+    }
     let list = list(to, MidiOutputPort::id);
-    let names = called(|c| c.1.names(&list.listed));
+    let names = called(|c| c.1.look(&list.listed));
     (list, names)
 }
 
@@ -286,7 +309,7 @@ impl Ports for Midi {
                 true => None,
                 false => {
                     let out = known.1.locate(&pair.output, &sinks.listed, &outputs)?;
-                    c.1.rename(&sinks.listed[out], &pair.output);
+                    c.1.called.rename(&sinks.listed[out], &pair.output);
                     Some(out)
                 }
             };
@@ -301,6 +324,8 @@ impl Ports for Midi {
         let input = from
             .connect(source, "in", arrive, gate)
             .map_err(|e| e.to_string())?;
+        let said = out.map(|out| Claim::output(&sinks.listed[out], "by a control surface"));
+        let said = said.transpose()?;
         let output = sink.map(|sink| to.connect(sink, "out").map_err(|e| e.to_string()));
         let output = output.transpose()?;
         Ok(Box::new(Open {
@@ -310,7 +335,7 @@ impl Ports for Midi {
             full,
             ids,
             known: self.known.clone(),
-            _claim: claim,
+            _claims: (claim, said),
         }))
     }
 }
@@ -335,7 +360,7 @@ struct Open {
     ids: (String, Option<String>),
     known: Arc<Mutex<(Identity, Identity)>>,
     /// Last, so the port has closed before another can take it.
-    _claim: Claim,
+    _claims: (Claim, Option<Claim>),
 }
 impl Port for Open {
     fn read(&mut self, into: &mut Vec<u8>) -> Result<(), String> {
@@ -381,7 +406,63 @@ impl Port for Open {
 
 /// An input that hears time code.
 pub(crate) struct Taken(#[allow(dead_code)] Ear);
-pub(crate) type Said = MidiOutputConnection;
+/// An output that is open for one user.
+pub(crate) struct Said {
+    to: MidiOutputConnection,
+    pub port: Listed,
+    pub since: Option<u64>,
+    /// Last, so the port has closed before another can take it.
+    _claim: Claim,
+}
+impl Said {
+    pub fn send(&mut self, message: &[u8]) -> Result<(), String> {
+        self.to.send(message).map_err(|e| e.to_string())
+    }
+}
+/// An output of this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Speaks {
+    pub name: String,
+    /// What the system calls it. Another device has another one, as far as the system goes.
+    pub port: (String, String),
+    pub since: Option<u64>,
+    /// The input of the same device, if that is sure.
+    pub twin: Option<String>,
+    pub possible_inputs: Vec<String>,
+}
+/// All outputs, with what belongs to them.
+pub fn speakers() -> Result<Vec<Speaks>, String> {
+    let _turn = turn();
+    let (sources, heard) = inputs(&input()?, Inputs::look);
+    let (sinks, names) = outputs(&output()?);
+    let count = |all: &[Listed], name: &str| all.iter().filter(|p| p.0 == name).count();
+    let all = sinks.listed.iter().zip(names).map(|(port, name)| {
+        let mut known = sources.listed.iter().zip(&heard);
+        // ALSA has one number for both ways. Elsewhere a name that only one device has will do.
+        let twin = known.find(|(own, _)| match cfg!(target_os = "linux") {
+            true => own.0 == port.0 && own.1 == port.1,
+            false => {
+                own.0 == port.0
+                    && count(&sources.listed, &own.0) == 1
+                    && count(&sinks.listed, &own.0) == 1
+            }
+        });
+        Speaks {
+            name,
+            since: called(|c| c.1.since(port)),
+            port: port.clone(),
+            possible_inputs: sources
+                .listed
+                .iter()
+                .zip(&heard)
+                .filter(|(p, _)| p.0 == port.0)
+                .map(|(_, n)| n.clone())
+                .collect(),
+            twin: twin.map(|t| t.1.clone()),
+        }
+    });
+    Ok(all.collect())
+}
 pub(crate) fn hear(
     name: &str,
     mut tell: impl FnMut(Instant, &[u8]) + Send + 'static,
@@ -397,14 +478,32 @@ pub(crate) fn hear(
     let tell: Tell = Box::new(move |_, now, bytes| tell(now, bytes));
     Ear::open(from, &all.ports[at], (port, since), CODE, tell).map(Taken)
 }
-pub(crate) fn say(name: &str) -> Result<Said, String> {
+pub(crate) fn say(name: &str, notes: bool) -> Result<Said, String> {
     let turn = turn_soon()?;
     let to = output()?;
     let (all, names) = outputs(&to);
-    drop(turn);
     let at = names.iter().position(|n| n == name);
     let at = at.ok_or_else(|| format!("{name} is not there"))?;
-    to.connect(&all.ports[at], "out").map_err(|e| e.to_string())
+    let port = all.listed[at].clone();
+    let since = called(|c| c.1.since(&port));
+    drop(turn);
+    let claim = Claim::output(
+        &port,
+        if notes {
+            NOTES
+        } else {
+            "for timecode or machines"
+        },
+    )?;
+    let to = to
+        .connect(&all.ports[at], "out")
+        .map_err(|e| e.to_string())?;
+    Ok(Said {
+        since,
+        to,
+        port,
+        _claim: claim,
+    })
 }
 
 /// The same ports for keyboards. They need no output.
@@ -465,6 +564,26 @@ fn still(port: &Listed, since: Option<u64>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_generation_survives_refresh_but_not_replacement() {
+        let mut register = Inputs::default();
+        let port = ("Synth".to_owned(), "1:0".to_owned());
+        let ports = std::slice::from_ref(&port);
+        register.look(ports);
+        let original = register.since(&port).unwrap();
+        register.look(ports);
+        assert_eq!(register.since(&port), Some(original));
+        register.look(&[]);
+        register.look(ports);
+        assert_ne!(register.since(&port).unwrap(), original);
+        #[cfg(target_os = "linux")]
+        {
+            let before = register.since(&port);
+            register.departed(&[port.1.clone()].into());
+            register.look(ports);
+            assert_ne!(register.since(&port), before);
+        }
+    }
     #[test]
     fn a_port_serves_a_surface_or_a_keyboard() {
         let port = ("Claimed twice".to_owned(), "1:0".to_owned());

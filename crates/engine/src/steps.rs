@@ -70,7 +70,7 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
         None => {}
     }
     type Differs = fn(&Track, &Track) -> bool;
-    let fields: [(&str, Differs); 19] = [
+    let fields: [(&str, Differs); 21] = [
         ("Rename Track", |a, b| a.name != b.name),
         ("Volume", |a, b| a.gain != b.gain),
         ("Pan", |a, b| a.balance != b.balance || a.pan != b.pan),
@@ -113,6 +113,8 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
             a.props.hidden != b.props.hidden
         }),
         ("MIDI Input", |a, b| a.props.listen != b.props.listen),
+        ("MIDI Output", |a, b| a.props.outlets != b.props.outlets),
+        ("MIDI Program", |a, b| a.props.program != b.props.program),
         ("Track Color", |a, b| a.props.color != b.props.color),
         ("Folders", |a, b| {
             (a.props.folder, a.props.within) != (b.props.folder, b.props.within)
