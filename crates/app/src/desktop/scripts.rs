@@ -213,6 +213,7 @@ impl Studio {
                 || self.routes_changed()
                 || self.patch_dirty()
                 || self.tempo.is_some()
+                || self.notes_changed()
                 || self.locations_changed()
                 || self.renaming()
                 || self.unwritten.is_some()
