@@ -289,7 +289,7 @@ fn a_cut_within_a_crossfade_changes_nothing_that_is_heard() -> Result<()> {
     assert_eq!(whole.len(), 1);
     // Two recordings that play together, cut at one place, in any order. Then
     // one that plays twice.
-    let tape = |name: &str| (PathBuf::from(name), None, None, 0);
+    let tape = |name: &str| (PathBuf::from(name), None, None, 0, None);
     let of = |name: &str, start, frames| Clip {
         media: name.into(),
         start,

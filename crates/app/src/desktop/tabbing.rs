@@ -275,6 +275,9 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
+    pub(super) fn is_searching(&self) -> bool {
+        self.tabbing.work.is_some()
+    }
     /// Begins to look through these recordings, if nothing is looked through yet.
     pub(super) fn look_through(&mut self, all: Vec<Recorded>) -> Result<()> {
         if self.tabbing.work.is_none() {

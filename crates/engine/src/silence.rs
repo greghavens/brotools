@@ -66,8 +66,10 @@ impl Silence {
     }
 }
 
+/// So many frames are listened to at once.
+const BLOCK: usize = 1 << 16;
 impl Session {
-    /// Listen to every clip in the range. Changes nothing.
+    /// Listen to every clip in the range. Changes nothing. The watch of the pool ends it.
     pub fn find_silence(
         &self,
         project: &Path,
@@ -99,8 +101,7 @@ impl Session {
                     let to = from.and_then(|f| f.checked_add(end - start));
                     let (from, to) = from.zip(to).ok_or("source range overflow")?;
                     let mut files = Vec::new();
-                    for (media, sha256) in clip.files() {
-                        let audio = self.recording(project, pool, media, sha256)?;
+                    for audio in self.sound_of(project, pool, clip)? {
                         if to > audio.len() as u64 {
                             return Err(format!("{} exceeds its recording", clip.title()).into());
                         }
@@ -110,18 +111,28 @@ impl Session {
                     let right = files.pop().unwrap_or_else(|| left.clone());
                     sides.push((left, right, from as usize, clip.props.channel));
                 }
-                let sound = |n: usize| {
-                    sides.iter().any(|(left, right, from, channel)| {
-                        let [l, r] = channel.map_or([0, 1], |ch| [usize::from(ch); 2]);
-                        let level = left[from + n][l].abs().max(right[from + n][r].abs());
-                        level >= quiet.below
-                    })
-                };
+                // Which frames of the block that was read last are heard.
+                let mut block = Vec::new();
                 let mut spans = Vec::new();
                 let mut since = Some(0);
                 let length = (end - start) as usize;
                 for n in 0..=length {
-                    if n < length && !sound(n) {
+                    if n < length && n.is_multiple_of(BLOCK) {
+                        if let Some(watch) = &pool.watch {
+                            watch.go_on()?;
+                        }
+                        let part = n..(n + BLOCK).min(length);
+                        block = vec![false; part.len()];
+                        for (left, right, from, channel) in &sides {
+                            let part = from + part.start..from + part.end;
+                            let [l, r] = channel.map_or([0, 1], |ch| [usize::from(ch); 2]);
+                            let (left, right) = (left.part(part.clone())?, right.part(part)?);
+                            for (own, (a, b)) in block.iter_mut().zip(left.iter().zip(&*right)) {
+                                *own |= a[l].abs().max(b[r].abs()) >= quiet.below;
+                            }
+                        }
+                    }
+                    if n < length && !block[n % BLOCK] {
                         since = since.or(Some(n));
                         continue;
                     }
@@ -260,6 +271,21 @@ impl Session {
         self.recording(project, pool, media, sha256)?;
         let full = parent(project).join(media).canonicalize()?;
         pool.is_wide(full, self.sample_rate)
+    }
+    /// What a clip plays, for each of its files.
+    pub(super) fn sound_of(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        clip: &Clip,
+    ) -> Result<Vec<disk::Media>> {
+        let rate = self.sample_rate;
+        pool.sound_of(clip, rate, &mut |pool, media, sha256| {
+            let path = parent(project).join(media);
+            let full = path.canonicalize();
+            let full = full.map_err(|e| format!("{}: {e}", path.display()))?;
+            pool.open(full, rate, sha256, true)
+        })
     }
     /// The decoded file behind a clip.
     pub(super) fn recording(

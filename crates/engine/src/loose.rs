@@ -16,6 +16,8 @@ pub struct Row {
     pub frames: u64,
     /// Tells clips of other notes apart, as those have no recording.
     pub notes: Option<u64>,
+    /// Tells those apart that are stretched while they play.
+    pub stretched: Option<Stretched>,
 }
 /// One row of the Clip List.
 pub struct Listed<'a> {
@@ -99,6 +101,7 @@ impl Clip {
             offset: self.offset,
             frames: self.frames,
             notes: self.props.notes.as_ref().map(|n| n.identity()),
+            stretched: self.stretched(),
         }
     }
     /// The clip as the list keeps it, without what it had from its track.
@@ -243,7 +246,14 @@ impl Session {
             // Another recording in its place is another clip.
             let source = |c: &Clip| {
                 let notes = c.props.notes.as_ref().map(|n| n.identity());
-                (c.media.clone(), c.right.clone(), c.props.channel, notes)
+                let right = c.right.clone();
+                (
+                    c.media.clone(),
+                    right,
+                    c.props.channel,
+                    notes,
+                    c.stretched(),
+                )
             };
             all.into_iter().any(|c| {
                 let end = |c: &Clip| c.offset.saturating_add(c.frames);
@@ -384,13 +394,14 @@ impl Session {
         let mut told = BTreeSet::new();
         let mut hashes = BTreeMap::new();
         for clip in &self.loose {
-            for (media, sha256) in clip.files() {
+            for (media, sha256) in clip.needs() {
                 let full = parent(project).join(media);
                 let mut sound = || -> Result<()> {
                     let (spec, frames) = wav::inspect(&full)?;
                     if spec.sample_rate != self.sample_rate {
                         return Err("another sample rate".into());
                     }
+                    let frames = clip.file_length(frames)?;
                     let end = clip.offset.checked_add(clip.frames);
                     if end.is_none_or(|end| end > frames) {
                         return Err("shorter than its clip".into());

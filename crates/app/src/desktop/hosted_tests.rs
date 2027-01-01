@@ -1052,6 +1052,136 @@ fn settings_have_files_and_drums_have_steps() -> Result<()> {
     Ok(())
 }
 
+/// Printed in time and at the level that was set, also backwards. One that does not open,
+/// crashes or hangs leaves the session as it was, and a wait for it can be ended.
+#[test]
+fn audiosuite_prints_plug_ins_of_others_and_lives_through_their_failures() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.studio.hosts.for_tests(Plugs::for_tests(program()?));
+    let samples = |path: &Path| -> Result<Vec<f32>> {
+        let all = hound::WavReader::open(path)?.into_samples::<f32>();
+        Ok(all.collect::<std::result::Result<Vec<_>, _>>()?)
+    };
+    let folder = desk.studio.path.parent().ok_or("no folder")?.to_owned();
+    let count = || Ok::<_, std::io::Error>(std::fs::read_dir(&folder)?.count());
+    let was = samples(&folder.join("Backing.wav"))?;
+    let choose = |desk: &mut Desk, id: &str| -> Result<String> {
+        let insert = Insert {
+            foreign: Some(Foreign {
+                format: "clap".into(),
+                id: id.into(),
+                name: "Other".into(),
+                ..Foreign::default()
+            }),
+            ..Insert::default()
+        };
+        desk.studio
+            .open_audiosuite(audiosuite::Choice::Other(Box::new(insert)));
+        desk.studio.set_first(LEVEL, 0.25);
+        desk.studio.selection = Some((0, 0));
+        let since = Instant::now();
+        loop {
+            desk.studio.poll_audiosuite(&desk.ctx);
+            match desk.studio.render_first(false) {
+                Err(e) if since.elapsed() < LIMIT && e.to_string().contains("open") => {
+                    if e.to_string().contains("no plug-in") {
+                        return Ok(e.to_string());
+                    }
+                }
+                Err(e) => return Ok(e.to_string()),
+                Ok(()) => return Ok(String::new()),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let wait = |desk: &mut Desk| {
+        let since = Instant::now();
+        while desk.studio.suites.busy() {
+            assert!(since.elapsed() < LIMIT);
+            thread::sleep(Duration::from_millis(5));
+            desk.studio.poll_audiosuite(&desk.ctx);
+        }
+        desk.studio.status.clone()
+    };
+    // Later than a block by itself, and heard in its place.
+    assert_eq!(choose(&mut desk, "test/late/300")?, "");
+    assert_eq!(wait(&mut desk), "Rendered 1 new audio file");
+    let clip = desk.clips(0)[0].clone();
+    assert!(
+        clip.media.to_string_lossy().contains("-Other_01"),
+        "{clip:?}"
+    );
+    let now = samples(&folder.join(&clip.media))?;
+    assert_eq!(now.len(), was.len());
+    for (n, (now, was)) in now.iter().zip(&was).enumerate() {
+        assert!((now - was / 4.).abs() < 1e-6, "{n}: {now} {was}");
+    }
+    desk.studio.preview_first(false)?;
+    assert!(desk.studio.suites.previews());
+    desk.studio.quiet_audiosuite();
+    desk.studio.preview_first(true)?;
+    wait(&mut desk);
+    assert!(desk.studio.suites.previews(), "{}", desk.studio.status);
+    desk.studio.quiet_audiosuite();
+
+    // Each clip begins with the settings of the window, which this one leaves after three
+    // blocks. From then on it also rings for longer, into the blank time.
+    let mut doc = desk.studio.doc.clone().unwrap();
+    let mut two = [
+        doc.tracks[0].clips[0].clone(),
+        doc.tracks[0].clips[0].clone(),
+    ];
+    for (clip, at) in two.iter_mut().zip([6_000, 20_000]) {
+        (clip.start, clip.offset, clip.frames) = (at, at, 5_000);
+    }
+    let was = samples(&folder.join(&two[0].media))?;
+    doc.tracks[0].clips = two.into();
+    let (path, pool) = (desk.studio.path.clone(), desk.studio.pool.clone());
+    for reverse in [false, true] {
+        desk.studio
+            .refresh(doc.clone(), path.clone(), pool.clone())?;
+        let mut span = tools::Span::new(0, 0);
+        span.extend(0, 30_000);
+        desk.studio.span = Some(span);
+        desk.studio.turn_first(reverse);
+        assert_eq!(choose(&mut desk, "test/moves/3")?, "");
+        assert_eq!(wait(&mut desk), "Rendered 2 new audio files");
+        for (clip, at) in desk.clips(0).iter().zip([6_000, 20_000]) {
+            assert_eq!(clip.frames, 9_800);
+            assert_eq!(clip.start, if reverse { at - 4_800 } else { at });
+            let now = samples(&folder.join(&clip.media))?;
+            // With the handle at the side where it does not ring.
+            let (now, from) = (now.as_chunks::<2>().0, clip.start - clip.offset);
+            let input = match reverse {
+                true => 4_800..now.len(),
+                false => 0..now.len() - 4_800,
+            };
+            for n in input {
+                let turn = if reverse { now.len() - 1 - n } else { n };
+                let level = if turn < 3 * 128 { 0.25 } else { 0.125 };
+                let was = was[(from as usize + n) * 2] * level;
+                assert!((now[n][0] - was).abs() < 1e-6, "{reverse} {at} {n}");
+            }
+        }
+    }
+    desk.studio.span = None;
+
+    let (doc, files) = (desk.studio.doc.clone(), count()?);
+    let told = choose(&mut desk, "test/nothing")?;
+    assert!(told.contains("there is no plug-in"), "{told}");
+    assert_eq!(choose(&mut desk, "test/crash/3")?, "");
+    let told = wait(&mut desk);
+    assert!(told.contains("Other on AudioSuite crashed"), "{told}");
+    assert_eq!(choose(&mut desk, "test/hang/3")?, "");
+    thread::sleep(Duration::from_millis(300));
+    let since = Instant::now();
+    desk.studio.cancel_suite();
+    let told = wait(&mut desk);
+    assert_eq!(told, "Rendering cancelled · nothing was changed");
+    assert!(since.elapsed() < Duration::from_secs(5));
+    assert!(desk.studio.doc == doc && count()? == files);
+    Ok(())
+}
 #[test]
 fn a_control_of_others_is_written_kept_and_bounced_to_the_sample() -> Result<()> {
     use riding::What;
