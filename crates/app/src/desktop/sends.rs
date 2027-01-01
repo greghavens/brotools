@@ -754,6 +754,8 @@ impl Studio {
             self.sends.spent = true;
         } else if free && !(spent && down) {
             let last = std::mem::replace(&mut self.riding.hand, hand);
+            let old = self.riding.isolated;
+            self.riding.isolated = start::exact(start::pressed_with(ctx), start::START);
             for what in touched {
                 self.touch(view.track, what);
             }
@@ -761,6 +763,7 @@ impl Studio {
                 self.grant_send(view, mark, wish);
             }
             self.riding.hand = last;
+            self.riding.isolated = old;
         }
         if !stays {
             match alt {
