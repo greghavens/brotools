@@ -219,6 +219,8 @@ pub struct Grouping {
     /// Inputs with names, and the paths of hardware inserts.
     #[serde(skip_serializing_if = "Hardware::is_plain")]
     pub hardware: Hardware,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beat_collection: Option<Arc<BeatCollection>>,
     /// Window configurations, by number.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub configurations: Vec<Configuration>,
@@ -272,6 +274,7 @@ impl Default for Grouping {
             score: Default::default(),
             coding: Coding::default(),
             hardware: Hardware::default(),
+            beat_collection: None,
             configurations: vec![],
         }
     }
@@ -289,6 +292,9 @@ impl Grouping {
         }
     }
     pub(super) fn validate(&self) -> Result<()> {
+        if let Some(saved) = &self.beat_collection {
+            saved.validate()?;
+        }
         self.hardware.validate()?;
         Configuration::validate(&self.configurations)?;
         let ordered = self.groups.windows(2).all(|w| w[0].id < w[1].id);
