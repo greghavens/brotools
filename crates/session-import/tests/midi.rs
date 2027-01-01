@@ -63,6 +63,16 @@ fn running_status_pair_edits_and_opaque_payloads() -> Result<()> {
     let original = doc.clone();
     let score = Score::compile(&doc)?;
     assert_eq!(score.end, 2000);
+    let mut muted = original.clone();
+    muted.mute_notes(&[(0, 2)].into(), true)?;
+    let out = root.path().join("muted.mid");
+    assert!(
+        export_midi(&muted, &out)
+            .unwrap_err()
+            .to_string()
+            .contains("muted notes")
+    );
+    assert!(!out.exists());
     assert_eq!(score.notes[0][0].off, Some(5));
     assert_eq!(score.notes[0][1].off, Some(4));
     let mut edit = NoteEdit {
