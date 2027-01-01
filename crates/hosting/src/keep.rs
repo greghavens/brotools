@@ -582,18 +582,19 @@ fn say(
     };
     while stop.load(Relaxed) == PLAYS {
         turns = turns.wrapping_add(1);
-        if turns.is_multiple_of(4)
-            && let Some(number) = settings.with(|l| l.next_for(own.generation))
-            && owed.write(&Ask::Save(number), &mut ask).is_err()
-        {
-            return to;
-        }
         let hosts = own.status.hosts.load(Relaxed);
         if hosts {
             let mut all = own.window.take_asks().into_iter();
             if all.any(|a| owed.write(&a, &mut ask).is_err()) {
                 return to;
             }
+        }
+        // Behind what was refused in the window.
+        if turns.is_multiple_of(4)
+            && let Some(number) = settings.with(|l| l.next_for(own.generation))
+            && owed.write(&Ask::Save(number), &mut ask).is_err()
+        {
+            return to;
         }
         // The window shows what is set, also while nothing plays.
         if hosts && settings.edits() != edit && to.is_empty() {
@@ -1192,6 +1193,14 @@ impl Hosting {
     }
     pub fn pane(&self) -> Pane {
         self.window.pane()
+    }
+    /// Whether it was asked for, and has not ended.
+    pub fn is_shown(&self) -> bool {
+        self.window.is_live()
+    }
+    /// An edit of this control in the window was refused.
+    pub fn refuse(&self, id: u32) {
+        self.window.refuse(id);
     }
     /// What has happened in the window since this was asked last, in order.
     pub fn events(&self) -> Vec<Event> {
