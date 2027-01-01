@@ -172,6 +172,21 @@ mod tests {
     use super::*;
     #[test]
     fn packets_follow_the_usb_midi_table() {
+        use crate::{Midi, Pair, Ports, Protocol};
+        let mut midi = Midi::default();
+        let name = format!("{LABEL}1-1)");
+        let mut pair = Pair {
+            input: name.clone(),
+            output: name,
+        };
+        assert!(midi.carries(Protocol::Command8, &pair));
+        assert!(!midi.carries(Protocol::Hui, &pair));
+        pair.output = "MIDI controller".into();
+        assert!(!midi.carries(Protocol::Command8, &pair));
+        assert!(midi.open(&pair).is_err());
+        pair.input = pair.output.clone();
+        assert!(midi.carries(Protocol::Command8, &pair));
+
         let packed = |message: &[u8]| {
             let mut out = vec![];
             pack(message, &mut out);
