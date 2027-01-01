@@ -64,6 +64,29 @@ fn notes(w: &Shown, track: usize) -> Vec<(u64, u8, u8, u64)> {
 
 #[test]
 fn chords_are_entered_step_by_step() -> Result<()> {
+    let mut virtual_keys = window()?;
+    virtual_keys.studio.inputs.keyboard.open = true;
+    let ctx = egui::Context::default();
+    for pressed in [true, false] {
+        let event = egui::Event::Key {
+            key: Key::T,
+            physical_key: Some(Key::T),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            },
+            |ctx| virtual_keys.studio.inputs.perform(ctx, true),
+        );
+        let played = virtual_keys.studio.inputs.hear();
+        virtual_keys.studio.editing.steps.hear(played);
+        virtual_keys.frame(vec![]);
+    }
+    assert_eq!(notes(&virtual_keys, 2), [(0, 66, 100, 240)]);
     let mut w = window()?;
     play(&mut w, &[&[0x90, 60, 90], &[0x90, 64, 70]]);
     assert!(notes(&w, 2).is_empty(), "they are still held");
