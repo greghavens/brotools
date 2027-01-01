@@ -987,6 +987,8 @@ fn validate_played(t: &Track, c: &Clip, len: u64) -> Result<u64> {
         || c.props.channel.is_some_and(|n| n > 1 || c.right.is_some())
         || c.offset.checked_add(c.frames).is_none_or(|n| n > len)
         || !elastic::is_shift(c.cents())
+        || c.formants()
+            .is_some_and(|target| !elastic::is_shift(target))
     {
         return Err(format!("invalid clip in {}", t.name).into());
     }
