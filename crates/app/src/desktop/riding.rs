@@ -2586,6 +2586,16 @@ impl Studio {
             });
             for (what, now, separate, alike) in all.collect::<Vec<_>>() {
                 if alike {
+                    // A pass completed over a previously deferred playlist can
+                    // have merged both levels while this edit was prepared.
+                    if separate
+                        && wrote
+                        && !what.has_trim(is)
+                        && now.line(track) == what.line(was)
+                        && let Some(line) = what.line(is)
+                    {
+                        now.give(track, line);
+                    }
                     if let Some(line) = what.pass_line(is, separate).filter(|_| wrote) {
                         now.give_pass(track, line, separate);
                     }
@@ -2709,12 +2719,30 @@ impl Studio {
             match hold.over(&now, back) {
                 Ok((base, ride, done)) => {
                     changed |= done != now;
-                    hold.what.give_pass(track, done.clone(), hold.separate);
+                    // A session may already contain separate moves when the
+                    // preference changes back to After Every Pass.
+                    let merge =
+                        hold.separate && !hold.open && usual.coalesce == usual::Coalesce::Pass;
+                    let apply = |track: &mut Track| -> Result<()> {
+                        hold.what.give_pass(track, done.clone(), hold.separate);
+                        if merge
+                            && let Some(result) =
+                                owner!(hold.what,track,get_mut,own=>own.coalesce_level_trim())
+                        {
+                            result?;
+                        }
+                        Ok(())
+                    };
+                    changed |= merge && hold.what.has_trim(track);
+                    if let Err(e) = apply(track) {
+                        self.status = format!("Error · {e}");
+                    }
                     let old = mix.as_mut().and_then(|d| d.tracks.get_mut(hold.track));
                     if let Some(old) =
                         old.filter(|t| hold.what.pass_line(t, hold.separate).as_ref() == Some(&now))
+                        && let Err(e) = apply(old)
                     {
-                        hold.what.give_pass(old, done.clone(), hold.separate);
+                        self.status = format!("Error · {e}");
                     }
                     // What the other side wrote is still there.
                     if let (Line::Pan(_, was), Line::Pan(_, new)) = (&now, &done) {
