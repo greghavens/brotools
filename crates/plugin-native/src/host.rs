@@ -204,6 +204,8 @@ pub(super) enum Word {
     Close(Stopped),
     /// For the other formats, which keep their plug-in themselves.
     Call(Box<dyn FnOnce() + Send>),
+    /// Done again and again, until it returns false.
+    Watch(Box<dyn FnMut() -> bool + Send>),
 }
 /// Where the audio thread asks for plug-ins.
 #[derive(Clone)]
@@ -237,6 +239,7 @@ impl Main {
     /// Serves one plug-in after the other until every door is gone.
     pub fn serve(self) {
         let mut own: Option<One> = None;
+        let mut watched = Vec::<Box<dyn FnMut() -> bool + Send>>::new();
         loop {
             match self.0.recv_timeout(LOOK) {
                 Ok(Word::Open(whole, answer)) => {
@@ -255,6 +258,7 @@ impl Main {
                     }));
                 }
                 Ok(Word::Call(call)) => call(),
+                Ok(Word::Watch(look)) => watched.push(look),
                 Ok(Word::Save(answer)) => {
                     let saved = own.as_mut().map_or(Saved::Nothing, One::save);
                     let _ = answer.send(saved);
@@ -269,6 +273,7 @@ impl Main {
             }
             #[cfg(target_os = "macos")]
             super::auc::turn();
+            watched.retain_mut(|look| look());
             if let Some(one) = &mut own
                 && one.wishes.call.swap(false, Relaxed)
             {
