@@ -119,7 +119,10 @@ impl Facts {
     }
     fn kept(path: &Path) -> Option<Self> {
         let now = Self::stamp(path).ok()?;
-        known().get(path).filter(|k| k.0 == now).map(|k| k.1)
+        known()
+            .get(&path.canonicalize().ok()?)
+            .filter(|k| k.0 == now)
+            .map(|k| k.1)
     }
     fn of(
         mut file: impl Read + Seek,
@@ -157,11 +160,12 @@ impl Facts {
             }
         };
         if let (Some(path), Some(stamp)) = (path, stamp) {
+            let path = path.canonicalize()?;
             let mut all = known();
             if all.len() >= MOST_KNOWN {
                 all.clear();
             }
-            all.insert(path.into(), (stamp, own));
+            all.insert(path, (stamp, own));
         }
         Ok(own)
     }
