@@ -148,7 +148,7 @@ impl Origin {
                 .preset
                 .sequence
                 .as_deref()
-                .is_some_and(|s| Some(s) != steps)
+                .is_some_and(|s| steps.map_or_else(|| s != &Sequence::default(), |now| s != now))
     }
     pub fn comparable(&self, now: &Params, steps: Option<&Sequence>) -> bool {
         self.edited(now, steps) || self.held.is_some()
@@ -656,6 +656,38 @@ pub(super) fn reshapes(s: &Spec, from: &Insert, to: &Params) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn drum_files_keep_patterns_when_locked_imported_and_compared() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let mut shelf = Shelf::at(dir.path());
+        let spec = spec("drums").unwrap();
+        let mut steps = Sequence {
+            on: true,
+            swing: 85,
+            ..Default::default()
+        };
+        steps.set(15, 10, 15, 123);
+        let params = Params::new();
+        let legacy = shelf.save_as(spec, "old", &params, None)?;
+        assert!(legacy.sequence.is_none());
+        let preset = shelf.add(spec, "beat", &params, Some(&steps), false, None)?;
+        let locked = shelf.lock(spec, &preset, true)?;
+        let mut dest = Shelf::at(other.path());
+        let got = dest.import(spec, locked.path.as_deref().unwrap(), None)?;
+        assert!(got.locked);
+        assert_eq!(got.sequence.as_deref(), Some(&steps));
+        let mut origin = Shelf::start(spec.id, got);
+        let (_, loaded) = origin.compare(&params, &None);
+        assert_eq!(loaded.as_deref(), Some(&steps));
+        assert!(origin.compare(&params, &loaded).1.is_none());
+        steps.swing = 101;
+        assert!(
+            dest.add(spec, "bad", &params, Some(&steps), false, None)
+                .is_err()
+        );
+        Ok(())
+    }
     #[test]
     fn files_keep_every_setting_and_never_replace_each_other() -> Result<()> {
         let dir = tempfile::tempdir()?;
