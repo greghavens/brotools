@@ -1073,6 +1073,13 @@ impl Studio {
     }
 
     pub(super) fn track_menu(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add_enabled(self.doc.is_some(), egui::Button::new("Track Presets…"))
+            .clicked()
+        {
+            self.open_track_presets();
+            ui.close();
+        }
         let chosen = self.chosen();
         let any = !chosen.is_empty();
         let first = chosen.first();
