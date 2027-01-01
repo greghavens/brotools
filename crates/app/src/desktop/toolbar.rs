@@ -620,7 +620,8 @@ impl Studio {
         let spot = |left: f32| at(o, top, start + left, high, wide);
         let open = self.doc.is_some();
         let rolling = self.tape.live.is_some();
-        let rolls = self.sync.machine().is_some_and(|m| m.rolls);
+        let machine = self.sync.machine().map(|m| (m.state, m.ready));
+        let rolls = machine.is_some_and(|m| m.0 != machine::State::Rests);
         let playing = rolls || rolling || (self.playback.is_some() && !self.paused);
         let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate.max(1));
         let mut act = None;
@@ -788,14 +789,13 @@ impl Studio {
         let place = spot(257.);
         // Flashes until it records.
         let live = self.tape.live.as_ref();
-        let machine = self.sync.machine().filter(|_| live.is_none());
-        let records =
-            live.is_some_and(live::Live::records_now) || machine.is_some_and(|m| m.records);
+        let records = live.is_some_and(live::Live::records_now)
+            || machine.is_some_and(|m| m.0 == machine::State::Records);
         let track = self.tape.mode == live::Mode::Track;
         let waits = match (live, track) {
             (Some(live), true) => live.button(),
             (Some(_), false) => true,
-            _ => self.tape.ready || machine.is_some_and(sync::Reel::waits),
+            _ => self.tape.ready || machine.is_some_and(|m| m.1),
         };
         let blue = track && !self.arm.punchable().is_empty();
         let color = match (records, waits) {
