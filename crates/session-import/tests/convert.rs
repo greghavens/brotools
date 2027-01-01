@@ -248,6 +248,17 @@ fn distinct_edl_origins_cannot_silently_resolve_to_one_file() -> Result<()> {
         assert!(err.contains("conflicting original WAV references"), "{err}");
         assert!(!dest.exists());
     }
+    fs::copy(dir.path().join("Audio.wav"), dir.path().join("Other.wav"))?;
+    fs::write(
+        &info,
+        TEXT.replace(
+            "Print\tAudio.wav",
+            "Print\tAudio.wav\nTake1\tA/Other.wav\nTake2\tB/Other.wav",
+        ),
+    )?;
+    let session = Session::load(&convert(&info, dir.path(), &dest)?)?;
+    assert_eq!(session.tracks.len(), 2);
+    assert_eq!(fs::read_dir(dest.join("Audio"))?.count(), 1);
     Ok(())
 }
 
