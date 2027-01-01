@@ -619,6 +619,7 @@ pub(super) mod tests {
         pub ctx: egui::Context,
         pub studio: Studio,
         pub time: f64,
+        native_scale: Option<f32>,
         /// Shows the Clip List below the tracks.
         pub list: bool,
         _dir: tempfile::TempDir,
@@ -651,6 +652,7 @@ pub(super) mod tests {
                 ctx: egui::Context::default(),
                 studio,
                 time: 0.,
+                native_scale: None,
                 list: false,
                 _dir: dir,
             };
@@ -688,7 +690,7 @@ pub(super) mod tests {
         ) -> egui::FullOutput {
             self.time += 0.4;
             let focused = !events.contains(&egui::Event::WindowFocused(false));
-            let input = egui::RawInput {
+            let mut input = egui::RawInput {
                 focused,
                 modifiers,
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(Self::WIDTH, 600.))),
@@ -696,6 +698,13 @@ pub(super) mod tests {
                 events,
                 ..Default::default()
             };
+            if let Some(scale) = self.native_scale {
+                input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default()
+                    .native_pixels_per_point = Some(scale);
+            }
             let (studio, list) = (&mut self.studio, self.list);
             self.ctx.run(input, |ctx| {
                 studio.poll_solo(ctx);
@@ -1659,6 +1668,24 @@ pub(super) mod tests {
             window.frame(vec![]);
             assert_eq!(window.clips(0), before);
         }
+        Ok(())
+    }
+    #[test]
+    fn clip_hits_follow_native_display_scale_changes() -> Result<()> {
+        let mut window = Window::new()?;
+        for (scale, track) in [(3., 1), (1., 0), (3., 1)] {
+            window.native_scale = Some(scale);
+            window.frame(vec![]);
+            assert_eq!(window.ctx.pixels_per_point(), scale);
+            let at = window.at(0.3, track, 0.7);
+            window.drag(at, at);
+            assert_eq!(window.studio.selection, Some((track, 0)));
+        }
+        window.studio.mode = Mode::Grid;
+        window.studio.grid = brotools_engine::midi::Grid::Eighth;
+        window.drag(window.at(0.3, 1, 0.7), window.at(0.53, 1, 0.7));
+        assert_eq!(window.clips(1)[0].0, 12_000);
+        assert_eq!(window.clips(0)[0].0, 0);
         Ok(())
     }
     #[test]
