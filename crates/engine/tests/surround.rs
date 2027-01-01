@@ -91,6 +91,50 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
         }
         Ok(all)
     };
+    let mut surround = doc.clone();
+    let mut export = options.clone();
+    export.range = Some(0..8193);
+    export.flac = true;
+    let mut bounce = |session: &Session, out: &Mixdown| {
+        session.bounce_mix(&path, &mut pool, out, &reserved, &watch)
+    };
+    assert!(bounce(&surround, &export).is_err());
+    assert!(!export.folder.join("Mix.flac").exists());
+    export.format = Format::MultipleMono;
+    assert_eq!(bounce(&surround, &export)?.len(), 12);
+    export.format = Format::Interleaved;
+    for (layout, depth, channels, bits) in [
+        (Layout::Five, Depth::Int16, 6, 16),
+        (Layout::Seven, Depth::Int24, 8, 24),
+    ] {
+        surround.outputs[0].wide = Some(layout);
+        export.name = format!("Surround{channels}");
+        export.depth = depth;
+        export.flac = false;
+        let pcm = bounce(&surround, &export)?;
+        export.flac = true;
+        let packed = bounce(&surround, &export)?;
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].extension().unwrap(), "flac");
+        let mut actual = open_audio(&packed[0])?;
+        assert_eq!(actual.spec().channels, channels);
+        assert_eq!(actual.spec().bits_per_sample, bits);
+        assert_eq!(actual.duration(), 8193);
+        let mut expected = open_audio(&pcm[0])?;
+        let decoded = actual
+            .samples::<i32>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(
+            decoded
+                .chunks_exact(usize::from(channels))
+                .any(|frame| frame[4] != 0 && (channels == 6 || frame[6] == 0))
+        );
+        assert!(
+            decoded
+                .into_iter()
+                .eq(expected.samples::<i32>().map(|s| s.unwrap()))
+        );
+    }
     let made = doc.bounce_mix(&path, &mut pool, &options, &reserved, &watch)?;
     let all = read(&made[0])?;
     let bytes = std::fs::read(&made[0])?;
