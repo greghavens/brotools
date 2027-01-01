@@ -11,7 +11,7 @@ use brotools_hosting::{
     clap::{Found, LONG, LV2, parts_of},
     helper::Opening,
     lv2::{self, Kind, Plugin},
-    wire::{self, BLOCK, KNOBS, Knob, LATEST, STATE, Saved, accepted},
+    wire::{self, BLOCK, KNOBS, Knob, LATEST, Places, STATE, Saved, Spot, accepted},
 };
 use std::{
     collections::BTreeSet,
@@ -162,6 +162,10 @@ struct Audio {
     lines: Vec<Option<usize>>,
     omitted: u32,
     saved: Option<Receiver<Saved>>,
+    rate: f32,
+    places: Places,
+    /// What it was told last, and the sample from which that would count on.
+    told: Option<(i64, Spot)>,
     /// It says its state once so much of its work is done, and does not wait longer.
     waits: Option<(u64, Instant)>,
     /// Why it cannot go on.
@@ -254,6 +258,9 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         knobs: all,
         omitted,
         saved: None,
+        rate: rate as f32,
+        places: Places::default(),
+        told: None,
         waits: None,
         broken: None,
     };
@@ -319,6 +326,35 @@ impl Audio {
             false => Err(format!("a delay of {late} frames makes no sense").into()),
         }
     }
+    /// Tells the ports that want it where the session is, wherever that is not where the
+    /// last one leads to.
+    fn tell(&mut self) {
+        // It stays where it is while nothing plays.
+        let goes = |s: &Spot, samples: i64| if s.plays { samples } else { 0 };
+        for (at, spot) in self.places.all() {
+            let same = |(next, old): &(i64, Spot)| {
+                let own = |s: &Spot| (s.tempo, s.count, s.unit, s.plays);
+                // A bar can begin anew in the same meter.
+                let long = 4. * f64::from(old.count) / f64::from(old.unit);
+                let bar = old.bar + (spot.bars - old.bars) as f64 * long;
+                let bars = (bar - spot.bar).abs() < 1e-6;
+                next + goes(old, (*at).into()) == spot.frame && own(old) == own(spot) && bars
+            };
+            if !self.told.as_ref().is_some_and(same) {
+                let ports = self.plugin.ports.iter().zip(&mut self.ports);
+                let own = ports.filter(|(p, _)| p.place && p.input);
+                for (port, memory) in own {
+                    if matches!(port.kind, Kind::Events(room) if room > 0) {
+                        memory.place((*at).into(), spot, self.rate);
+                    }
+                }
+            }
+            self.told = Some((spot.frame - goes(spot, (*at).into()), *spot));
+        }
+        if let Some((next, last)) = &mut self.told {
+            *next += goes(last, BLOCK as i64);
+        }
+    }
     /// Empties all but the controls.
     fn quiet(&mut self) {
         for (port, memory) in self.plugin.ports.iter().zip(&mut self.ports) {
@@ -363,6 +399,9 @@ impl Unit for Audio {
         // A port has one value for all of a block.
         false
     }
+    fn place(&mut self, places: &Places) {
+        self.places = *places;
+    }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {
             return Err(why.into());
@@ -380,6 +419,7 @@ impl Unit for Audio {
                 to.zip(&*audio).for_each(|(x, f)| *x = (f[0] + f[1]) / 2.);
             }
         }
+        self.tell();
         self.core().instance.run(BLOCK)?;
         let sides = match self.ways[1][..] {
             [left, right] => [left, right],
@@ -394,6 +434,7 @@ impl Unit for Audio {
     }
     fn reset(&mut self) {
         // The next block tells.
+        self.told = None;
         self.broken = self.start().err().map(|e| e.to_string());
     }
     fn save(&mut self) {

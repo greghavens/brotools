@@ -11,7 +11,7 @@ use brotools_hosting::{
     Frame, Result, Unit,
     clap::{AU, Found, LONG, parts_of},
     helper::{News, Opening},
-    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved, accepted},
+    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, MOVES, Places, STATE, Saved, accepted},
 };
 use std::{
     collections::BTreeSet,
@@ -233,8 +233,13 @@ struct Audio {
     latency: u32,
     tail: u32,
     knobs: Vec<Knob>,
+    /// Controls that move later in the next block: which, where and to what.
+    moves: Vec<(usize, usize, f64)>,
     omitted: u32,
     fails: u32,
+    places: Places,
+    /// The frame that follows the last block.
+    next: Option<i64>,
     /// Why it cannot go on.
     broken: Option<String>,
     news: Vec<News>,
@@ -274,8 +279,11 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         latency,
         tail,
         knobs,
+        moves: Vec::with_capacity(MOVES),
         omitted,
         fails: 0,
+        places: Places::default(),
+        next: None,
         broken: None,
         news: vec![],
         saved: None,
@@ -342,13 +350,20 @@ impl Unit for Audio {
         }
     }
     fn ride(&mut self, knob: usize, at: usize, value: f64) {
+        if at > 0 {
+            // It counts from the piece that it falls into.
+            return self.moves.push((knob, at, value));
+        }
         let Some(knob) = self.knobs.get_mut(knob) else {
             return;
         };
         let unit = self.core.as_ref().map(|c| &c.unit);
-        if unit.is_some_and(|u| u.set(knob.id, value as f32, at as u32).is_ok()) {
+        if unit.is_some_and(|u| u.set(knob.id, value as f32, 0).is_ok()) {
             knob.now = value;
         }
+    }
+    fn place(&mut self, places: &Places) {
+        self.places = *places;
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {
@@ -362,7 +377,25 @@ impl Unit for Audio {
         if heard & CONTROLS != 0 {
             self.renew()?;
         }
-        if let Err(e) = core.unit.render(audio, self.channels) {
+        let mut done = Ok(());
+        // It can only be told of one place at a time.
+        for (part, spot) in self.places.pieces() {
+            let frame = spot.map(|s| s.frame);
+            for &(place, at, value) in self.moves.iter().filter(|m| part.contains(&m.1)) {
+                if let Some(knob) = self.knobs.get_mut(place) {
+                    let at = (at - part.start) as u32;
+                    done = done.and(core.unit.set(knob.id, value as f32, at));
+                    knob.now = value;
+                }
+            }
+            core.unit
+                .place(spot.as_ref(), core.rate, self.next == frame);
+            // It stays where it is while nothing plays.
+            self.next = spot.map(|s| s.frame + if s.plays { part.len() as i64 } else { 0 });
+            done = done.and(core.unit.render(&mut audio[part], self.channels));
+        }
+        self.moves.clear();
+        if let Err(e) = done {
             self.fails += 1;
             if self.fails >= FAILS {
                 return Err(format!("it fails all the time: {e}").into());
@@ -376,6 +409,7 @@ impl Unit for Audio {
         Ok(())
     }
     fn reset(&mut self) {
+        self.next = None;
         let core = self.core();
         let done = there(&self.main, move || core.unit.reset());
         // The next block tells.

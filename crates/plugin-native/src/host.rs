@@ -221,7 +221,7 @@ impl Door {
         };
         self.0.send(Word::Open(whole, answer)).map_err(|_| ENDED)?;
         let (ready, wishes) = answered.recv().map_err(|_| ENDED)??;
-        Clap::new(ready, wishes, self.0.clone())
+        Clap::new(ready, how.rate, wishes, self.0.clone())
     }
 }
 /// The main thread of the helper.

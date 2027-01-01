@@ -442,6 +442,7 @@ pub fn serve(
             unit.reset();
         }
         desk.driven.ride(&mut *unit, &block.rides);
+        unit.place(&block.places);
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
             return refuse(&mut to, e.to_string());
