@@ -403,6 +403,9 @@ impl Session {
                     return Err("only audio tracks can be Elastic Audio tracks".into());
                 }
                 track.thawed()?;
+                if how.is_some() && track.props.timebase.is_some() {
+                    return Err("give the track the timebase Samples first".into());
+                }
                 track.props.elastic = how;
                 if how.is_none() {
                     track.clips.iter_mut().for_each(|c| c.props.warp = None);
