@@ -38,6 +38,7 @@ fn draft(follows: bool) -> Draft {
         monitor: false,
         send_meters: true,
         points: true,
+        locations: Default::default(),
         insertion: false,
         delay_ms: false,
         zoom: Choices::default(),
@@ -82,6 +83,16 @@ fn what_is_chosen_comes_back_and_leaves_the_rest_alone() -> Result<()> {
     assert_eq!((load().0.follows, load().1), (false, Choices::default()));
     let mut studio = Studio::default();
     studio.preferences.file = Some(file.clone());
+    let mut changed = draft(false);
+    assert_eq!(load().0.locations, changed.locations);
+    changed.locations = LocationOptions {
+        auto: false,
+        marker: false,
+    };
+    studio.take_preferences(draft(false), changed);
+    assert_eq!(load().0.locations, changed.locations);
+    studio.location_options(LocationOptions::default());
+    assert_eq!(load().0.locations, LocationOptions::default());
     studio.follow_playback(true);
     assert!(load().0.follows, "{}", studio.status);
     // A newer version may know more than this one.
