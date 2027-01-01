@@ -365,6 +365,9 @@ pub(super) struct Settings {
     random: (bool, u8),
     /// In place of all grids.
     pub groove: Option<grooves::Chosen>,
+    recall: bool,
+    copy_name: String,
+    copy_comment: String,
     timing: (bool, u16),
     duration: (bool, u16),
     velocity: (bool, u16),
@@ -389,6 +392,9 @@ impl Default for Settings {
             strength: (false, 75),
             random: (false, 5),
             groove: None,
+            recall: false,
+            copy_name: String::new(),
+            copy_comment: String::new(),
             timing: (true, 100),
             duration: (false, 100),
             velocity: (true, 100),
@@ -551,8 +557,17 @@ impl Settings {
                     ui.separator();
                     let was = self.groove.clone();
                     let refused = grooves::menu(ui, &mut self.groove);
-                    if refused.is_some() || self.groove != was {
+                    if refused.is_some() {
                         self.refused = refused;
+                    } else if let Some(now) = &self.groove
+                        && was
+                            .as_ref()
+                            .is_none_or(|old| !Arc::ptr_eq(&old.groove, &now.groove))
+                    {
+                        self.refused = None;
+                        self.copy_name.clear();
+                        self.copy_comment.clone_from(&now.groove.comment);
+                        self.recall_options();
                     }
                 }
             });
@@ -563,9 +578,35 @@ impl Settings {
             ui.end_row();
         }
     }
+    fn recall_options(&mut self) {
+        if self.recall
+            && let Some(options) = self.groove.as_ref().and_then(|g| g.groove.options)
+        {
+            self.timing = options.timing;
+            self.duration = options.duration;
+            self.velocity = options.velocity;
+            self.pre = options.pre;
+        }
+    }
+    fn options(&self) -> brotools_engine::GrooveOptions {
+        brotools_engine::GrooveOptions {
+            timing: self.timing,
+            duration: self.duration,
+            velocity: self.velocity,
+            pre: self.pre,
+        }
+    }
     /// The page while a groove template is chosen.
     fn groove_rows(&mut self, ui: &mut egui::Ui) {
         self.grid_row(ui, true);
+        ui.label("");
+        if ui
+            .checkbox(&mut self.recall, "Recall with Template")
+            .changed()
+        {
+            self.recall_options();
+        }
+        ui.end_row();
         if let Some(chosen) = &self.groove {
             ui.label("");
             ui.label(chosen.groove.about());
@@ -592,6 +633,38 @@ impl Settings {
                 ui.add(slider).changed()
             });
         }
+        ui.label("");
+        ui.collapsing("Save Template As…", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.copy_name)
+                    .hint_text("Folder/Name")
+                    .char_limit(200),
+            );
+            ui.add(
+                egui::TextEdit::multiline(&mut self.copy_comment)
+                    .hint_text("Comments")
+                    .desired_rows(2)
+                    .char_limit(brotools_engine::GROOVE_COMMENT),
+            );
+            if ui.button("Save New Template").clicked()
+                && let Some(chosen) = &self.groove
+            {
+                match chosen.save_copy(
+                    ui.ctx(),
+                    &self.copy_name,
+                    &self.copy_comment,
+                    self.options(),
+                ) {
+                    Ok(saved) => {
+                        self.groove = Some(saved);
+                        self.copy_name.clear();
+                        self.refused = None;
+                    }
+                    Err(e) => self.refused = Some(e.to_string()),
+                }
+            }
+        });
+        ui.end_row();
     }
     /// `clips` tells whether there can be audio clips to move.
     fn rows(&mut self, ui: &mut egui::Ui, clips: bool) {
