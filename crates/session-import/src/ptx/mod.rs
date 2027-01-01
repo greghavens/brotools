@@ -912,7 +912,8 @@ fn midi(
     let mut lengthened = 0u64;
     let mut unread = Vec::new();
     let mut moves = Vec::new();
-    let mut held = Vec::<(u64, u64, u8, u8)>::new();
+    let mut invalid_releases = 0u64;
+    let mut held = Vec::new();
     for placed in &list.events {
         spend(budget, 1)?;
         let clip = &doc.midi_clips[placed.index];
@@ -969,7 +970,16 @@ fn midi(
                 off += 1;
                 lengthened += 1;
             }
-            held.push((on, off, note.key, note.velocity));
+            // A clip edge can stop the note before its recorded release.
+            let lift = if note.ticks as i64 > room {
+                0
+            } else if note.release > 127 {
+                invalid_releases += 1;
+                0
+            } else {
+                note.release
+            };
+            held.push((on, off, note.key, note.velocity, lift));
         }
     }
     // The engine pairs releases first in, first out within a channel and key.
@@ -977,7 +987,7 @@ fn midi(
     held.sort_by_key(|n| (n.0, n.1));
     let mut release = vec![[0u64; 16]; 128];
     let (mut crowded, mut channels) = (0u64, 1);
-    for (on, off, key, velocity) in held {
+    for (on, off, key, velocity, lift) in held {
         let lanes = &mut release[usize::from(key)];
         let channel = lanes
             .iter()
@@ -989,7 +999,7 @@ fn midi(
         lanes[channel] = lanes[channel].max(off);
         channels = channels.max(channel + 1);
         push(on, 4, 0x90 | channel as u8, None, vec![key, velocity]);
-        push(off, 2, 0x80 | channel as u8, None, vec![key, 0]);
+        push(off, 2, 0x80 | channel as u8, None, vec![key, lift]);
     }
     // They are for all notes of the track.
     spend(budget, moves.len().saturating_mul(channels - 1))?;
@@ -1000,6 +1010,10 @@ fn midi(
     }
     if !unread.is_empty() {
         warnings.push(json!({"midi_track":list.name,"omitted_controllers":unread}));
+    }
+    if invalid_releases > 0 {
+        warnings
+            .push(json!({"midi_track":list.name,"invalid_release_velocities":invalid_releases}));
     }
     if crowded > 0 {
         warnings.push(json!({"midi_track":list.name,"approximate_note_lengths":crowded}));

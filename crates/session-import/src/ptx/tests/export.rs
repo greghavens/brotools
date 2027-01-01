@@ -1274,7 +1274,7 @@ fn instrument_tracks_go_along_in_an_export() {
         event(1_200, 0xb0, &[64, 0]),
         event(1_441, 0x80, &[64, 0]),
         event(1_920, 0x90, &[60, 1]),
-        event(2_880, 0x80, &[60, 64]),
+        event(2_880, 0x80, &[60, 127]),
         end,
     ];
     let mut keys = Track::auxiliary("Keys".into());
@@ -1360,6 +1360,13 @@ fn instrument_tracks_go_along_in_an_export() {
         );
         let again = open(&path, &Choices::default()).unwrap().session;
         let midi = again.tracks[0].midi.as_ref().unwrap();
+        let releases = midi
+            .events
+            .iter()
+            .filter(|e| e.status >> 4 == 8)
+            .map(|e| (e.data[0], e.data[1]))
+            .collect::<Vec<_>>();
+        assert_eq!(releases, [(90, 64), (64, 0), (60, 127)]);
         let changes = midi
             .events
             .iter()
@@ -1411,7 +1418,6 @@ fn instrument_tracks_go_along_in_an_export() {
     let lost = [
         "its instrument. It is silent there until you insert one",
         "its muted MIDI clip placements and mute states. These clips are in the Clip List only (1)",
-        "its release velocities, which do not come back (1)",
     ];
     assert_eq!(
         made.missing,
@@ -1435,6 +1441,7 @@ fn instrument_tracks_go_along_in_an_export() {
     );
     let saved = &doc.notes[held.chunk];
     assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].release, 127);
     assert_eq!(
         (saved[0].key, saved[0].velocity, saved[0].at, saved[0].ticks),
         (60, 1, 0, 1_920_000)
@@ -1457,7 +1464,7 @@ fn instrument_tracks_go_along_in_an_export() {
             (0, 11, 64, 127),
             (480 * q, 9, 90, 90),
             (600 * q, 9, 64, 100),
-            (960 * q, 8, 90, 0),
+            (960 * q, 8, 90, 64),
             (1_200 * q, 11, 64, 0),
             (1_441 * q + 160, 8, 64, 0),
         ]

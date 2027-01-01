@@ -105,6 +105,7 @@ pub(super) struct Note {
     pub ticks: u64,
     pub key: u8,
     pub velocity: u8,
+    pub release: u8,
 }
 /// A move of the sustain pedal or the modulation wheel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -534,13 +535,13 @@ fn notes(c: &Container) -> Result<Sheets> {
         if r.take(6)? != b"MdChun" {
             return Err("unrecognized MIDI chunk".into());
         }
-        r.skip(2)?;
+        let chunk_version = r.u16()?;
         let size = r.u32()? as usize;
         let mut chunk = Cursor::new(r.take(size)?);
         if chunk.take(5)? != b"MdNLB" {
             return Err("unrecognized MIDI note list".into());
         }
-        chunk.skip(2)?;
+        let list_version = chunk.u16()?;
         let size = chunk.u32()? as usize;
         let behind = chunk.rest();
         let count = chunk.u32()? as usize;
@@ -572,6 +573,11 @@ fn notes(c: &Container) -> Result<Sheets> {
                 ticks,
                 key,
                 velocity,
+                // Only the layout used by our writer identifies this byte.
+                release: match (chunk_version, list_version) {
+                    (1, 3) => n.u8()?,
+                    _ => 0,
+                },
             });
         }
         // Clips look up their window by attack position.

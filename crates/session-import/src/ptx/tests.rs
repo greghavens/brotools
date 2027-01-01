@@ -164,17 +164,18 @@ fn tempo(events: &[(u64, f64)]) -> Vec<u8> {
     }
     block(0x2028, 3, &body)
 }
-fn notes(chunks: &[&[(u64, u64, u8, u8)]]) -> Vec<u8> {
+type NoteRow = (u64, u64, u8, u8, u8);
+fn notes(chunks: &[&[NoteRow]]) -> Vec<u8> {
     let mut body = (chunks.len() as u32).to_le_bytes().to_vec();
     for chunk in chunks {
         let mut inner = b"MdNLB\x03\0\0\0\0\0".to_vec();
         inner.extend((chunk.len() as u32).to_le_bytes());
-        for (at, ticks, key, velocity) in *chunk {
+        for (at, ticks, key, velocity, release) in *chunk {
             inner.extend((MUSICAL | (ORIGIN + at)).to_le_bytes());
             inner.push(*key);
             inner.extend((MUSICAL | ticks).to_le_bytes());
-            inner.push(*velocity);
-            inner.extend([0; 17]);
+            inner.extend([*velocity, *release]);
+            inner.extend([0; 16]);
         }
         body.extend(b"MdChun\x01\0");
         body.extend((inner.len() as u32).to_le_bytes());
@@ -343,9 +344,9 @@ fn sample() -> Vec<Vec<u8>> {
         list(0x1015, &[track("Mono", &[0]), track("Wide", &[1, 2])]),
         tempo(&[(0, 120.), (4 * BEAT, 60.)]),
         notes(&[&[
-            (0, BEAT, 60, 100),
-            (BEAT, 9 * BEAT, 64, 90),
-            (3 * BEAT, BEAT, 67, 80),
+            (0, BEAT, 60, 100, 0),
+            (BEAT, 9 * BEAT, 64, 90, 0),
+            (3 * BEAT, BEAT, 67, 80, 0),
         ]]),
         list(
             0x2634,
@@ -869,7 +870,7 @@ fn repeated_tables_and_shared_recordings_are_refused() {
 }
 #[test]
 fn dense_repeated_references_stop_early() {
-    let chunk = vec![(0u64, 10u64, 60u8, 100u8); 3000];
+    let chunk = vec![(0u64, 10u64, 60u8, 100u8, 0); 3000];
     let mut parts = sample();
     parts[6] = notes(&[&chunk]);
     let many = (0..1000).map(|n| At(0, MUSICAL | (ORIGIN + n * BEAT), PLAIN));
@@ -895,9 +896,11 @@ fn dense_repeated_references_stop_early() {
 fn nested_and_tiny_notes_keep_their_own_lengths() {
     let mut parts = sample();
     parts[6] = notes(&[&[
-        (0, 100 * 30, 60, 100),
-        (20 * 30, 20 * 30, 60, 40),
-        (2 * BEAT - 10, 10, 72, 90),
+        (0, 100 * 30, 60, 100, 128),
+        (20 * 30, 20 * 30, 60, 40, 37),
+        (BEAT, BEAT + 1, 67, 80, 65),
+        (BEAT, BEAT, 69, 80, 66),
+        (2 * BEAT - 10, 10, 72, 90, 0),
     ]]);
     parts[7] = list(
         0x2634,
@@ -921,10 +924,23 @@ fn nested_and_tiny_notes_keep_their_own_lengths() {
     let keys = events
         .iter()
         .filter(|e| e.status < 0xf0)
-        .map(|e| (e.tick, e.status))
+        .map(|e| (e.tick, e.status, e.data[0], e.data[1]))
         .collect::<Vec<_>>();
     // The final note is shorter than a tick at the clip edge, so it is reported.
-    assert_eq!(keys, [(0, 0x90), (20, 0x91), (40, 0x81), (100, 0x80)]);
+    // The invalid release and the one clipped by a single source tick become zero.
+    assert_eq!(
+        keys,
+        [
+            (0, 0x90, 60, 100),
+            (20, 0x91, 60, 40),
+            (40, 0x81, 60, 37),
+            (100, 0x80, 60, 0),
+            (32000, 0x90, 67, 80),
+            (32000, 0x90, 69, 80),
+            (64000, 0x80, 67, 0),
+            (64000, 0x80, 69, 66)
+        ]
+    );
 }
 #[test]
 fn audio_only_sessions_keep_their_tempo() {
