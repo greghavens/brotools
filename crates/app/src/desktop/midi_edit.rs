@@ -567,7 +567,7 @@ impl Studio {
         if self.editors.silent || self.playback.is_some() && !self.paused {
             return;
         }
-        if let Err(e) = self.try_sound(track, key, velocity) {
+        if let Err(e) = self.try_sound(&[(track, 0, key, velocity)]) {
             self.status = format!("Error · This note cannot be heard: {e}");
         }
     }
@@ -591,49 +591,87 @@ impl Studio {
             self.landing = Some((ctrl, self.cursor));
         }
     }
-    fn try_sound(&mut self, track: usize, key: u8, velocity: u8) -> Result<()> {
+    pub(super) fn scrub_notes(&mut self, ids: &[Id]) {
+        if self.playback.is_some() && !self.paused
+            || self.tape.live.is_some()
+            || self.recording.is_some()
+        {
+            return;
+        }
+        self.editors.hush();
+        if ids.is_empty() || self.editors.silent {
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        let notes = ids
+            .iter()
+            .filter_map(|&id| {
+                let note = roll::read(doc, &self.score, id)?;
+                Some((id.0, note.channel, note.key, note.velocity))
+            })
+            .collect::<Vec<_>>();
+        if !notes.is_empty()
+            && let Err(e) = self.try_sound(&notes)
+        {
+            self.status = format!("Error · MIDI Scrubber · {e}");
+        }
+    }
+    fn try_sound(&mut self, notes: &[(usize, u8, u8, u8)]) -> Result<()> {
         let Some(doc) = &self.doc else { return Ok(()) };
-        let Some(own) = doc.tracks.get(track).filter(|t| t.midi.is_some()) else {
+        let mut grouped = BTreeMap::<usize, Vec<NoteChange>>::new();
+        for &(track, channel, key, velocity) in notes {
+            let Some(midi) = doc.tracks.get(track).and_then(|t| t.midi.as_ref()) else {
+                continue;
+            };
+            let note = NoteEdit {
+                channel,
+                key,
+                velocity,
+                tick: 0,
+                length: (u64::from(midi.ppq) * 3 / 5).max(1),
+            };
+            grouped.entry(track).or_default().push((None, Some(note)));
+        }
+        if grouped.is_empty() {
             return Ok(());
-        };
-        let mut one = brotools_engine::Track {
-            clips: vec![],
-            routing: Default::default(),
-            gain_points: Default::default(),
-            mute_points: Default::default(),
-            pan_points: Default::default(),
-            mute: false,
-            take: None,
-            frozen: None,
-            props: Default::default(),
-            ..own.clone()
-        };
-        // Side chains and buses are not there, and no beats are counted.
-        let beats = Some(brotools_engine::plugins::Role::Beats);
-        one.inserts.retain(|i| i.key.is_none() && i.role() != beats);
-        let old = own.midi.as_ref().ok_or("missing instrument")?;
-        let mut midi = brotools_engine::midi::MidiTrack::empty(old.ppq, &one.name);
-        // The song counts in the same clock.
-        midi.format = old.format;
-        midi.patch = old.patch;
-        one.midi = Some(midi);
+        }
         let mut small = Session {
-            tracks: vec![one],
+            tracks: vec![],
             locations: vec![],
             minimum_frames: None,
             grouping: Default::default(),
             ..doc.clone()
         };
-        let note = NoteEdit {
-            channel: 0,
-            key,
-            velocity,
-            tick: 0,
-            length: (u64::from(old.ppq) * 3 / 5).max(1),
-        };
-        small.edit_note(0, None, Some(note))?;
+        for &track in grouped.keys() {
+            let own = &doc.tracks[track];
+            let mut one = brotools_engine::Track {
+                clips: vec![],
+                routing: Default::default(),
+                gain_points: Default::default(),
+                mute_points: Default::default(),
+                pan_points: Default::default(),
+                mute: false,
+                take: None,
+                frozen: None,
+                props: Default::default(),
+                ..own.clone()
+            };
+            // Side chains and buses are not there, and no beats are counted.
+            let beats = Some(brotools_engine::plugins::Role::Beats);
+            one.inserts.retain(|i| i.key.is_none() && i.role() != beats);
+            let old = own.midi.as_ref().ok_or("missing instrument")?;
+            let mut midi = brotools_engine::midi::MidiTrack::empty(old.ppq, &one.name);
+            // The song counts in the same clock.
+            midi.format = old.format;
+            midi.patch = old.patch;
+            one.midi = Some(midi);
+            small.tracks.push(one);
+        }
+        for (i, changes) in grouped.values().enumerate() {
+            small.edit_notes(i, changes)?;
+        }
         let player = self.sounding(|s| small.audition(&s.path, &mut s.pool))?;
-        self.editors.heard += 1;
+        self.editors.heard += notes.len();
         self.quiet_auditions();
         if self.deaf() {
             return Ok(());
