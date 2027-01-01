@@ -285,16 +285,23 @@ impl Ports for Midi {
     }
     fn names(&mut self) -> Result<Names, String> {
         let _turn = turn();
-        let mut names = Names {
-            inputs: inputs(&input()?, Inputs::look).1,
-            outputs: outputs(&output()?).1,
+        #[cfg(target_os = "linux")]
+        let direct = crate::usb::names();
+        let mut names = match (input(), output()) {
+            (Ok(from), Ok(to)) => Names {
+                inputs: inputs(&from, Inputs::look).1,
+                outputs: outputs(&to).1,
+            },
+            #[cfg(target_os = "linux")]
+            _ if !direct.is_empty() => Names::default(),
+            (Err(e), _) | (_, Err(e)) => return Err(e),
         };
         for name in console::names() {
             names.inputs.push(name.clone());
             names.outputs.push(name);
         }
         #[cfg(target_os = "linux")]
-        for name in crate::usb::names() {
+        for name in direct {
             names.inputs.push(name.clone());
             names.outputs.push(name);
         }
