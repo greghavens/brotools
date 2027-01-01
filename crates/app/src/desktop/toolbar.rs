@@ -281,7 +281,7 @@ impl Studio {
         );
         icons::mark(ui, place, "play-loop", LABEL);
         if press.clicked() {
-            self.cycle.recall(range.filter(|_| !on));
+            self.turn_loop();
         }
         // Lit in either state, in a color of its own.
         let place = at(o, 55., 78., 20., 31.);
@@ -456,6 +456,24 @@ impl Studio {
             }
             press.on_hover_text("Play MIDI notes when editing");
         });
+    }
+    /// Loops the selection, or ends that.
+    fn turn_loop(&mut self) {
+        let range = self.loopable().filter(|_| !self.cycle.enabled);
+        if range.is_some() || self.cycle.enabled {
+            self.cycle.recall(range);
+        }
+    }
+    /// The next larger grid value of the menu, or the next smaller one.
+    pub(super) fn step_grid(&mut self, larger: bool) {
+        let at = GRIDS.iter().position(|g| g.0 == self.grid);
+        let at = match (at, larger) {
+            (Some(at), true) => at.saturating_sub(1),
+            (Some(at), false) => (at + 1).min(GRIDS.len() - 1),
+            // One that is no note has none beside it.
+            (None, _) => return self.status = "Choose a note value for the grid first".into(),
+        };
+        self.grid = GRIDS[at].0;
     }
     fn grids(&mut self, ui: &mut egui::Ui, o: egui::Pos2) {
         well(ui, at(o, 17., 8., 50., 149.));
@@ -778,8 +796,13 @@ impl Studio {
         );
         icons::mark(ui, place, art, if lit { C::WHITE } else { NUMBER });
         // Play also ends a running take.
-        if press.clicked() {
-            let alt = zooming::clicked_with(ui.ctx()).alt && !rolling;
+        let held = zooming::clicked_with(ui.ctx());
+        if press.clicked() && start::is_held(held) {
+            if self.playback.is_none() || self.paused {
+                self.turn_loop();
+            }
+        } else if press.clicked() {
+            let alt = held.alt && !rolling;
             act = match (alt, playing && !rolling) {
                 (true, _) => Some(Action::Pause),
                 (_, true) => act,
@@ -834,7 +857,11 @@ impl Studio {
                 }
             });
         }
-        if press.clicked()
+        if press.clicked() && start::is_held(window::click_keys(&press)) {
+            if !rolling {
+                self.tape.mode = self.tape.mode.next();
+            }
+        } else if press.clicked()
             && let Err(e) = self.press_record()
         {
             self.status = format!("Error · {e}");
