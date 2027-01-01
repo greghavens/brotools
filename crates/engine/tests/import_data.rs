@@ -648,6 +648,38 @@ fn different_tracks_do_not_take_each_other() -> Result<()> {
 }
 
 #[test]
+fn imported_window_configurations_reconnect_marker_recalls() -> Result<()> {
+    let mut pair = two(
+        vec![keys("Here", 480, 0, 480)],
+        vec![keys("There", 960, 0, 960)],
+    )?;
+    let window = |name: &str| brotools_engine::Configuration {
+        number: 1,
+        name: name.into(),
+        ..Default::default()
+    };
+    pair.here.grouping.configurations.push(window("Local"));
+    pair.there.grouping.configurations.push(window("Other"));
+    let mut marker = Location {
+        number: 1,
+        name: "Recall".into(),
+        start: 120,
+        ..Default::default()
+    };
+    marker.general.windows = Some(1);
+    pair.there.locations.push(marker);
+    let mut what = every(&pair.there);
+    what.to.fill(Destination::None);
+    what.windows = true;
+    what.markers = true;
+    pair.import(&what, false)?;
+    assert_eq!(pair.here.grouping.configurations[0], window("Local"));
+    let other = &pair.here.grouping.configurations[1];
+    assert_eq!((other.name.as_str(), other.number), ("Other", 2));
+    assert_eq!(pair.here.locations[0].general.windows, Some(2));
+    Ok(())
+}
+#[test]
 fn importing_harmony_scales_ticks_without_replacing_notes() -> Result<()> {
     use midi::Harmony;
     let mut pair = two(
