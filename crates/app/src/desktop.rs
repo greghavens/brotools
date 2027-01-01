@@ -3570,7 +3570,8 @@ impl Studio {
                 {
                     let hit = find(from);
                     // The Selector is the Scrubber while the Start key is held.
-                    let start = start::is_held(start::pressed_with(ui.ctx()));
+                    let start = touch.drag_started_by(egui::PointerButton::Primary)
+                        && start::is_held(start::pressed_with(ui.ctx()));
                     let zone = match self.tool {
                         tools::Tool::Select if start => tools::Zone::Scrub,
                         tool => tools::zone(tool, hit.map(|h| h.1), from),

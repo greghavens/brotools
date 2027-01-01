@@ -128,6 +128,7 @@ fn add(
             (held.ctrl, held.mac_cmd) = (true, held.command);
         }
         if let Event::PointerButton {
+            button: egui::PointerButton::Primary,
             pressed: true,
             modifiers,
             ..
