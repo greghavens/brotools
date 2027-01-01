@@ -956,6 +956,59 @@ impl Studio {
         self.board.sought = None;
         Ok(())
     }
+    /// The rows that Clear is for.
+    fn rows_to_clear(&mut self, all: bool) -> BTreeSet<Row> {
+        match (all, &self.doc) {
+            (true, Some(doc)) => doc.clip_list().into_keys().collect(),
+            _ => self.listed_rows(),
+        }
+    }
+    /// Deletes files that Elastic Audio has rendered and that nothing uses any more, with
+    /// their rows. No other file goes, and none that was changed since.
+    pub(super) fn delete_renders(&mut self, all: bool) -> Result<()> {
+        self.may_change_list()?;
+        self.may_render()?;
+        let rows = self.rows_to_clear(all);
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let (rows, files) = doc.spare_renders(&rows);
+        // What is on the disk has to do without them too.
+        if self.saved.as_ref().is_some_and(|d| d.plays_any(&files)) {
+            return Err("the saved session still plays these files. Save it first".into());
+        }
+        if files.is_empty() {
+            return Err("no rendered Elastic Audio files here are unused".into());
+        }
+        let root = self
+            .path
+            .parent()
+            .unwrap_or(std::path::Path::new(""))
+            .to_owned();
+        self.arrange("", |doc| {
+            doc.remove_listed(&rows);
+            Ok(())
+        })?;
+        self.clip_list.chosen.clear();
+        self.board.sought = None;
+        // An older state would still have them.
+        self.history.clear();
+        let (mut gone, mut kept) = (0, vec![]);
+        for (file, hash) in files {
+            let full = root.join(&file);
+            let same = brotools_engine::file_sha256(&full).is_ok_and(|now| now == hash);
+            match same && std::fs::remove_file(&full).is_ok() {
+                true => gone += 1,
+                false => kept.push(file.display().to_string()),
+            }
+        }
+        self.status = match gone {
+            1 => "Deleted 1 rendered file".into(),
+            n => format!("Deleted {n} rendered files"),
+        };
+        if !kept.is_empty() {
+            self.status += &format!(" · could not delete {}", kept.join(", "));
+        }
+        Ok(())
+    }
     /// A take that runs holds the session.
     fn may_change_list(&self) -> Result<()> {
         match self.recording.is_some() || self.tape.live.is_some() {
@@ -994,6 +1047,15 @@ impl Studio {
             Dialog::Spot { .. } => "Spot Dialog",
         };
         let (rows, units) = (self.listed_rows().len(), self.units);
+        let spare = match dialog {
+            Dialog::Clear(all) => {
+                let rows = self.rows_to_clear(all);
+                let doc = self.doc.as_ref();
+                doc.map_or(0, |doc| doc.spare_renders(&rows).1.len())
+            }
+            _ => 0,
+        };
+        let mut delete = false;
         let id = egui::Id::new("clip list dialog").with(name);
         let frame = egui::Frame::popup(&ctx.style()).inner_margin(0);
         egui::Modal::new(id).frame(frame).show(ctx, |ui| {
@@ -1030,10 +1092,22 @@ impl Studio {
                     let text = RichText::new("Automatically select all unused clips").size(11.);
                     ui.put(at(ui, 58., 17., 18., 230.), egui::Checkbox::new(all, text));
                     done |= press(ui, at(ui, 90., 116., 17., 79.), "Cancel", false);
-                    let delete = Button::new(RichText::new("Delete").size(11.));
+                    let name = Button::new(RichText::new("Delete").size(11.));
                     ui.scope(|ui| {
-                        ui.disable();
-                        ui.put(at(ui, 90., 202., 17., 79.), delete);
+                        if spare == 0 {
+                            ui.disable();
+                        }
+                        let button = ui.put(at(ui, 90., 202., 17., 79.), name);
+                        let files = match spare {
+                            1 => "the rendered Elastic Audio file that nothing".into(),
+                            n => format!("the {n} rendered Elastic Audio files that nothing"),
+                        };
+                        let help = format!(
+                            "Deletes {files} uses any more from the disk. This cannot be \
+                             undone, and clears the undo history. Older copies of the \
+                             session can still need them"
+                        );
+                        delete = button.on_hover_text(help).clicked();
                     });
                     ok |= press(ui, at(ui, 90., 288., 17., 79.), "Remove", true);
                 }),
@@ -1077,6 +1151,7 @@ impl Studio {
         if done {
             return;
         }
+        ok |= delete;
         if !ok {
             self.clip_list.dialog = Some(dialog);
             return;
@@ -1086,6 +1161,7 @@ impl Studio {
                 self.clip_list.find = find.trim().into();
                 Ok(())
             }
+            Dialog::Clear(all) if delete => self.delete_renders(all),
             Dialog::Clear(all) => self.clear_listed(all),
             Dialog::Rename {
                 mut left,
