@@ -69,6 +69,11 @@ pub struct TrackProps {
     /// The keyboard and channel that a MIDI track records.
     #[serde(skip_serializing_if = "midi_heard::Listen::is_all")]
     pub listen: midi_heard::Listen,
+    /// The equipment that plays its notes, and the sound it is to play them with.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outlets: Vec<speak::Outlet>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<speak::Program>,
     #[serde(skip_serializing_if = "Automated::is_plain")]
     pub automation: Automated,
     #[serde(skip_serializing_if = "InputOnly::is_off")]
@@ -657,6 +662,7 @@ impl Session {
                 return Err(format!("invalid frozen audio on {}", t.name).into());
             }
             t.check_channels()?;
+            t.props.check_outlets()?;
             // They count again once the track is active or its automation is on.
             t.inserts.iter().try_for_each(|i| i.check_moves(&t.name))?;
             if let Some(f) = t.props.folder
