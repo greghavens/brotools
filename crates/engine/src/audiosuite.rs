@@ -1143,7 +1143,7 @@ impl<'a> Work<'a> {
         let spec = plugins::spec(&self.job.insert.plugin).ok_or("choose a plug-in")?;
         let code = spec.name.chars().filter(|c| c.is_alphanumeric());
         let code = code.collect::<String>();
-        let stem = clip.media.file_stem().unwrap_or_default().to_string_lossy();
+        let stem = clip.stem_of(&clip.media);
         let stem = stem.chars().take(100).collect::<String>();
         for n in 1..=MAX_FILES {
             let path = folder.join(format!("{stem}-{code}_{n:02}.wav"));

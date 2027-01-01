@@ -102,6 +102,8 @@ enum Order {
 }
 enum Made {
     Said,
+    /// Or why the others were not told.
+    Left(Option<String>),
     Posted {
         unit: Vec<usize>,
         track: String,
@@ -156,6 +158,8 @@ pub(super) struct Collaboration {
     failed: BTreeMap<PostId, String>,
     loads: bool,
     posts: bool,
+    /// Whether to leave is asked.
+    leaving: bool,
 }
 impl Collaboration {
     /// Another session, or the same one opened again. Nothing that was asked for in the
@@ -206,7 +210,7 @@ impl Studio {
         (self.edits, self.recovery.revision)
     }
     /// An undo or a copy of a track says nothing about what the others have.
-    fn keep_stakes(&mut self) {
+    pub(super) fn keep_stakes(&mut self) {
         let mut now = self.changed_at();
         let shared = &mut self.shared;
         let Some(doc) = &mut self.doc else {
@@ -279,11 +283,12 @@ impl Studio {
             self.look_again();
         }
         let shared = &mut self.shared;
+        let mut read = false;
         let seen = shared.watcher.iter().flat_map(|w| w.seen.try_iter());
         for seen in seen.collect::<Vec<_>>() {
             match seen {
                 Seen::Board(Ok(board)) => {
-                    (shared.board, shared.trouble) = (Some(board), None);
+                    (shared.board, shared.trouble, read) = (Some(board), None, true);
                     // What was missing can have come.
                     for rest in shared.rests.values_mut() {
                         rest.until = rest.until.min(Instant::now() + PAUSE);
@@ -293,6 +298,9 @@ impl Studio {
                 Seen::Board(Err(e)) => shared.trouble = Some(e),
                 Seen::Unposted(at, all) => shared.unposted = Some((at, all)),
             }
+        }
+        if read {
+            self.lose_posts();
         }
     }
     /// Loads and posts what is to go by itself.
@@ -429,7 +437,9 @@ impl Studio {
         let work = move || {
             let mut made = Vec::new();
             if let Some(what) = said {
+                let leaves = matches!(what, What::Leave);
                 made.push(match member.send(&mut reader, what) {
+                    done if leaves => Made::Left(done.err().map(|e| e.to_string())),
                     Ok(_) => Made::Said,
                     Err(e) => Made::Wrong(e.to_string()),
                 });
@@ -493,6 +503,7 @@ impl Studio {
         for made in all {
             match made {
                 Made::Said => {}
+                Made::Left(why) => return self.leave_shared(why),
                 Made::Posted { unit, track, id } => {
                     let Some(doc) = &mut self.doc else { return };
                     self.hosts.note(doc);
@@ -502,6 +513,7 @@ impl Studio {
                     posted += 1;
                     self.recovery.changed();
                     self.note_stakes(&track);
+                    self.lose_posts();
                 }
                 Made::Fetched(own, alone) => self.shared.fetched.push((own, alone)),
                 Made::Refused(id, why) => {
@@ -518,6 +530,48 @@ impl Studio {
             self.status = format!("Posted {posted} track{plural}");
         }
     }
+    /// The session stays as it is, and is one of its own from here on.
+    fn leave_shared(&mut self, untold: Option<String>) {
+        if let Some(doc) = &mut self.doc {
+            doc.leave_shared();
+        }
+        self.shared.renew();
+        // Nothing that comes back from the history shares it again.
+        self.shared.begun = true;
+        self.recovery.changed();
+        self.status = match untold {
+            None => "You have left the shared session".into(),
+            Some(why) => format!("Error · you have left, but the others were not told: {why}"),
+        };
+    }
+    /// Tracks here that were like a post that is lost have to be posted again.
+    fn lose_posts(&mut self) {
+        let shared = &mut self.shared;
+        let Some(board) = &shared.board else { return };
+        let count = shared.stakes.len();
+        let mut lost = 0;
+        shared.stakes.retain(|_, stake| {
+            let base = stake.base.as_ref();
+            if base.is_none_or(|b| !board.without.contains_key(b)) {
+                return true;
+            }
+            stake.lose();
+            lost += 1;
+            // One that nobody has any more can be shared anew.
+            board.tracks.contains_key(&stake.track)
+        });
+        let gone = count - shared.stakes.len();
+        if lost == 0 {
+            return;
+        }
+        shared.looked = None;
+        self.keep_stakes();
+        self.status = match gone {
+            0 => "Error · the others go on without a post that is lost, so post its track again",
+            _ => "Error · the others go on without a post that is lost, so share its track again",
+        }
+        .into();
+    }
     /// All that has come is one step to undo.
     fn put_fetched(&mut self) {
         self.commit_pending_mix();
@@ -527,10 +581,13 @@ impl Studio {
         let count = all.len();
         all.retain(|(one, alone)| {
             let own = board.and_then(|b| b.tracks.get(&one.version.track));
-            one.apart || own.is_some_and(|o| is_settled(o, one.from.as_ref(), *alone))
+            // It can have been given up since.
+            let gone = board.is_some_and(|b| b.without.contains_key(&one.id));
+            let fits = own.is_some_and(|o| is_settled(o, one.from.as_ref(), *alone));
+            !gone && (one.apart || fits)
         });
         if all.len() < count {
-            self.status = "Error · a track waits for a post that is not here yet".into();
+            self.status = "Error · a track waits for a post that is not here".into();
         }
         let mut all = all.into_iter().map(|(one, _)| one).collect::<Vec<_>>();
         let Some(before) = self.doc.clone() else {
@@ -570,6 +627,7 @@ impl Studio {
                         self.shared.failed.remove(&id);
                     }
                     self.shared.looked = None;
+                    self.lose_posts();
                 }
                 Err(e) => {
                     self.shared.stakes = kept;
@@ -817,8 +875,29 @@ impl Studio {
         for why in self.shared.failed.values().take(3) {
             ui.weak(format!("Not loaded: {why}"));
         }
-        let names = board.people.values().map(String::as_str);
-        ui.label(format!("With: {}", names.collect::<Vec<_>>().join(", ")));
+        let names = |gone| {
+            let all = board.people.iter();
+            let all = all.filter(|(id, _)| board.left.contains(*id) == gone);
+            all.map(|p| p.1.as_str()).collect::<Vec<_>>().join(", ")
+        };
+        ui.label(format!("With: {}", names(false)));
+        if !board.left.is_empty() {
+            ui.weak(format!("Left: {}", names(true)));
+        }
+        let (own, others): (Vec<_>, Vec<_>) = board
+            .without
+            .iter()
+            .partition(|(id, _)| id.author == member.id);
+        if !own.is_empty() {
+            let own = own.iter().map(|(id, _)| id.number.to_string());
+            let own = own.collect::<Vec<_>>().join(", ");
+            let told = format!("Posts of yours were lost, and all go on without them: {own}");
+            ui.colored_label(skin::RED, told);
+        }
+        for (id, who) in others.iter().rev().take(3) {
+            let (who, name) = (board.name_of(who), board.name_of(&id.author));
+            ui.weak(format!("{who} goes on without a lost post of {name}"));
+        }
         for (id, track) in board.refused.iter().rev().take(3) {
             let name = board.tracks.get(track).map_or("a track", |t| &t.name);
             let who = board.name_of(&id.author);
@@ -826,6 +905,23 @@ impl Studio {
                 "{who} wanted to take {name}, but another one was first"
             ));
         }
+        let held = egui::ScrollArea::vertical().id_salt("held posts");
+        held.max_height(110.).show(ui, |ui| {
+            for (post, why) in &board.held {
+                ui.horizontal(|ui| {
+                    let told = format!("Waiting · {}: {why}", post.file());
+                    ui.colored_label(skin::ORANGE, told);
+                    let skip = ui.button("Go On Without It").on_hover_text(
+                        "Only for a post that is lost. It never counts again for anybody, and \
+                         its author is told.",
+                    );
+                    if skip.clicked() {
+                        let post = post.clone();
+                        act = Some(Act::Order(Order::Say(What::Without { post })));
+                    }
+                });
+            }
+        });
         for wait in board.waits.iter().take(5) {
             ui.colored_label(skin::ORANGE, format!("Waiting · {wait}"));
         }
@@ -840,6 +936,20 @@ impl Studio {
             if (ui.button("Send").clicked() || enter) && !self.shared.text.trim().is_empty() {
                 let text = std::mem::take(&mut self.shared.text);
                 act = Some(Act::Order(Order::Say(What::Say { text })));
+            }
+        });
+        ui.horizontal(|ui| {
+            if !self.shared.leaving {
+                self.shared.leaving = ui.button("Leave Shared Session…").clicked();
+                return;
+            }
+            ui.label("Your session stays as it is, and its tracks are not shared any more.");
+            if ui.button("Leave").clicked() {
+                self.shared.leaving = false;
+                act = Some(Act::Order(Order::Say(What::Leave)));
+            }
+            if ui.button("Cancel").clicked() {
+                self.shared.leaving = false;
             }
         });
         act

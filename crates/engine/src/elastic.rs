@@ -529,7 +529,8 @@ impl Session {
                 _ => shift(&audio, &map, long, (how, cents), rate, watch)?,
             };
             for (h, audio) in heard.iter().zip(made) {
-                let file = write(h, &audio, rate, (reserved, watch))?;
+                let stem = clips[h.used[0].0].stem_of(&h.path);
+                let file = write(h, &stem, &audio, rate, (reserved, watch))?;
                 let media = portable_path(&file.canonicalize()?, &root);
                 let sha256 = file_sha256(&file);
                 files.push(file);
@@ -571,6 +572,7 @@ struct Heard {
 /// The new file, beside the recording.
 fn write(
     from: &Heard,
+    stem: &str,
     audio: &[Frame],
     rate: u32,
     (reserved, watch): (&Reserved, &Watch),
@@ -585,7 +587,6 @@ fn write(
     }
     out.finalize()?;
     temp.as_file().sync_all()?;
-    let stem = from.path.file_stem().unwrap_or_default().to_string_lossy();
     render::keep(temp, folder, &format!("{stem} Elastic"), (reserved, watch))
 }
 fn owned((media, sha256): (&Path, Option<&str>)) -> (PathBuf, Option<String>) {
