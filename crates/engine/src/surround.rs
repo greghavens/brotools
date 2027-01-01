@@ -83,6 +83,11 @@ impl Layout {
     pub fn name(self) -> &'static str {
         Self::ALL.iter().find(|l| l.0 == self).map_or("", |l| l.1)
     }
+    /// The names of the speakers of a pair.
+    pub fn pair_name(self, pair: usize) -> String {
+        let all = self.speakers().chunks(2).nth(pair).unwrap_or_default();
+        all.iter().map(|s| s.name).collect::<Vec<_>>().join(" ")
+    }
     pub fn speakers(self) -> &'static [Speaker] {
         match self {
             Self::Five => &FIVE,
@@ -184,8 +189,13 @@ pub enum WideStrips {
 pub(super) struct Way {
     of: usize,
     layout: Layout,
-    from: Vec<usize>,
+    /// With the numbers of their pairs.
+    from: Vec<(usize, usize)>,
     to: Option<String>,
+}
+/// The strips of all pairs, each with the number of its pair.
+fn numbered(pairs: &[usize]) -> Vec<(usize, usize)> {
+    pairs.iter().copied().enumerate().collect()
 }
 /// How a pair of channels plays on two.
 fn folded(pair: usize) -> (Pan, f32) {
@@ -345,7 +355,7 @@ impl Track {
     /// Whether it can stand somewhere among the speakers, and so be an object. A surround
     /// bus has its channels there already.
     pub fn has_place(&self) -> bool {
-        self.routing.wide.is_none() && !self.is_control()
+        self.routing.wide.is_none() && self.routing.pair.is_none() && !self.is_control()
     }
     /// For playback: this pan in place of its own, also where it rests without automation.
     fn lay(&mut self, pan: Option<Pan>, send: Option<usize>) {
@@ -461,14 +471,14 @@ impl Session {
         // always there, and where it plays is up to the device.
         let fold = self.behind(&name);
         self.tracks[fold].routing.exit = Some(i);
-        self.fold(&pairs, fold);
+        self.fold(&numbered(&pairs), fold);
         pairs
     }
     /// Has strips of a wide bus play into this one of two channels.
-    fn fold(&mut self, pairs: &[usize], into: usize) {
+    fn fold(&mut self, pairs: &[(usize, usize)], into: usize) {
         let into = self.tracks[into].name.clone();
-        for (k, pair) in pairs.iter().enumerate() {
-            let (pan, gain) = folded(k);
+        for (k, pair) in pairs {
+            let (pan, gain) = folded(*k);
             self.tracks[*pair].routing.sends.push(Send {
                 bus: into.clone(),
                 gain,
@@ -488,7 +498,9 @@ impl Session {
         track.lay(None, None);
         (0..track.routing.sends.len()).for_each(|n| track.lay(None, Some(n)));
         let name = track.name.clone();
-        let noted = track.routing.noted;
+        let (noted, apart) = (track.routing.noted, track.routing.apart);
+        let frozen = track.frozen.as_mut().map(|f| std::mem::take(&mut f.more));
+        let sounds = frozen.unwrap_or_else(|| std::mem::take(&mut track.routing.more));
         let more = (1..count).map(|k| {
             let n = self.behind(&name);
             let mut own = Track {
@@ -498,6 +510,11 @@ impl Session {
             own.props.mark = Default::default();
             (own.routing.led_by, own.routing.wide) = (Some(bus), None);
             own.routing.stand_in = false;
+            let clips = sounds.get(k - 1).cloned().unwrap_or_default();
+            match &mut own.frozen {
+                Some(frozen) => frozen.clips = clips,
+                None => own.clips = clips,
+            }
             let (pan, gain) = folded(k);
             own.routing.fold = pan.spread().map(|side| side.map(|x| x * gain));
             self.tracks[n] = own;
@@ -508,14 +525,57 @@ impl Session {
         for (k, pair) in pairs.iter().enumerate() {
             self.tracks[*pair].routing.noted = noted.map(|n| n + (k + 1) * PAIRS);
         }
-        let routing = &self.tracks[bus].routing;
+        if let Some(number) = apart {
+            for (k, pair) in pairs.iter().enumerate() {
+                self.tracks[*pair].routing.exit = Some(number + (k + 1) * PAIRS);
+            }
+            return (pairs, vec![]);
+        }
+        let ways = self.leave(bus, layout, &numbered(&pairs));
+        (pairs, ways)
+    }
+    /// The ways out of a track that holds two channels of a layout.
+    pub(super) fn leave_pair(&mut self, t: usize, (layout, pair): (Layout, u8)) -> Vec<Way> {
+        let track = &mut self.tracks[t];
+        track.balance = 0.;
+        track.lay(None, None);
+        (0..track.routing.sends.len()).for_each(|n| track.lay(None, Some(n)));
+        self.leave(t, layout, &[(pair.into(), t)])
+    }
+    /// What key inputs hear of a wide bus: all of it ahead of the fader, folded down.
+    pub(super) fn lend_ear(&mut self, bus: usize) {
+        let name = self.tracks[bus].name.clone();
+        let (sink, ear) = (self.behind(&name), self.behind(&name));
+        self.tracks[sink].routing.exit = Some(NOWHERE);
+        let ear_name = self.tracks[ear].name.clone();
+        self.tracks[ear].routing = Routing {
+            output: Some(self.tracks[sink].name.clone()),
+            ear: Some(bus),
+            gate: self.tracks[bus].routing.gate.clone(),
+            ..self.tracks[ear].routing.clone()
+        };
+        for insert in self.tracks.iter_mut().flat_map(|t| &mut t.inserts) {
+            if insert.key.as_ref() == Some(&name) {
+                insert.key = Some(ear_name.clone());
+            }
+        }
+        self.tracks[bus].routing.sends.push(Send {
+            bus: ear_name,
+            gain: 1.,
+            pre_fader: true,
+            ..Default::default()
+        });
+    }
+    fn leave(&mut self, of: usize, layout: Layout, pairs: &[(usize, usize)]) -> Vec<Way> {
+        let name = self.tracks[of].name.clone();
+        let routing = &self.tracks[of].routing;
         let sends = routing.sends.iter().map(|s| Some(s.bus.clone()));
         let all = std::iter::once(routing.output.clone()).chain(sends);
         let all = all.collect::<Vec<_>>();
         let mut ways = Vec::new();
         for (place, to) in all.into_iter().enumerate() {
             let mut from = Vec::new();
-            for pair in &pairs {
+            for (k, pair) in pairs {
                 let hub = self.behind(&name);
                 self.tracks[hub].routing.exit = Some(NOWHERE);
                 let hub_name = self.tracks[hub].name.clone();
@@ -524,16 +584,16 @@ impl Session {
                     None => routing.output = Some(hub_name),
                     Some(n) => routing.sends[n].bus = hub_name,
                 }
-                from.push(hub);
+                from.push((*k, hub));
             }
             ways.push(Way {
-                of: bus,
+                of,
                 layout,
                 from,
                 to,
             });
         }
-        (pairs, ways)
+        ways
     }
     /// Brings what leaves a wide bus to where it goes, which is one of these wide ones or
     /// has two channels.
@@ -545,12 +605,12 @@ impl Session {
             (routing.output, routing.folds) = (way.to, Some(way.of));
             return self.fold(&way.from, fold);
         };
-        for (a, from) in way.from.iter().enumerate() {
+        for (n, (a, from)) in way.from.iter().enumerate() {
             for (b, to) in pairs.iter().enumerate() {
-                let gain = way.layout.share(a, *layout, b);
+                let gain = way.layout.share(*a, *layout, b);
                 // All channels of a bus have to arrive at the same time, also those that
                 // get nothing.
-                if gain > 0. || a == 0 {
+                if gain > 0. || n == 0 {
                     let bus = self.tracks[*to].name.clone();
                     self.tracks[*from].routing.sends.push(Send {
                         bus,
