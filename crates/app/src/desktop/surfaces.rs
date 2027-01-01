@@ -4,7 +4,7 @@ use super::{riding::Hand, *};
 use brotools_engine::{PanSide, Track};
 use brotools_surface::{
     Button, Counter, Driver, Event, Midi, Names, Pair, Ports, Pot, Profile, Protocol, State,
-    StripKey, Target, Udp, Wheel, built_in,
+    StripKey, Target, Tcp, Udp, Wheel, built_in,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -198,9 +198,26 @@ fn run<P: Ports>(
     }
 }
 
+/// How a board is reached. Names of ports only mean the same within one of these.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Midi,
+    Osc,
+    Tcp,
+}
+impl Way {
+    fn of(profile: &Profile) -> Self {
+        match profile.protocol {
+            _ if profile.tcp.is_some() => Self::Tcp,
+            Protocol::Osc => Self::Osc,
+            _ => Self::Midi,
+        }
+    }
+}
 /// A surface the user has set up, kept for the next start.
 struct Desk {
     profile: String,
+    way: Way,
     /// Of one that the user has taught, as in a profile file.
     own: Option<String>,
     /// It speaks the HUI protocol.
@@ -218,10 +235,14 @@ impl Desk {
         others: &[Desk],
         ctx: &egui::Context,
     ) -> Self {
-        let network = built_in()
-            .iter()
-            .any(|p| p.name == profile && p.protocol == Protocol::Osc);
-        let worker = match clash(&pairs, others, network) {
+        let known = built_in().into_iter().find(|p| p.name == profile);
+        let way = known.as_ref().map_or(Way::Midi, Way::of);
+        let named = known.map_or(Ok(pairs.clone()), |p| p.name_ports(&pairs));
+        let (pairs, wrong) = match named {
+            Ok(named) => (named, None),
+            Err(e) => (pairs, Some(e)),
+        };
+        let worker = match wrong.or_else(|| clash(&pairs, others, way)) {
             Some(e) => Err(e),
             None => connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string()),
         };
@@ -229,6 +250,7 @@ impl Desk {
         Self {
             hui: built_in().iter().any(hui),
             profile,
+            way,
             own: None,
             main,
             pairs,
@@ -246,6 +268,9 @@ fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<
 }
 fn begin(profile: Profile, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
     let (pairs, ctx) = (pairs.to_vec(), ctx.clone());
+    if let Some((port, asks)) = profile.tcp.zip(profile.asks) {
+        return Worker::start(Tcp::new(port, asks), &profile, pairs, ctx);
+    }
     if profile.protocol != Protocol::Osc {
         return Worker::start(Midi::default(), &profile, pairs, ctx);
     }
@@ -449,6 +474,7 @@ impl Surfaces {
         };
         self.desks.push(Desk {
             profile: profile.into(),
+            way: Way::Midi,
             own: None,
             hui: false,
             main: 0,
@@ -458,7 +484,7 @@ impl Surfaces {
     }
     /// The surface that listens to an input.
     pub fn user(&self, input: &str) -> Option<&str> {
-        let desk = |d: &&Desk| d.pairs.iter().any(|p| p.input == input);
+        let desk = |d: &&Desk| d.way == Way::Midi && d.pairs.iter().any(|p| p.input == input);
         self.desks.iter().find(desk).map(|d| &*d.profile)
     }
     /// Reconnects what was set up before.
@@ -1109,6 +1135,7 @@ impl Studio {
                 }
                 let profile = panel.profiles.get(panel.picked);
                 let network = profile.is_some_and(|p| p.protocol == Protocol::Osc);
+                let called = profile.is_some_and(|p| p.tcp.is_some());
                 if let Some(note) = profile.map(|p| &p.note).filter(|n| !n.is_empty()) {
                     ui.label(note);
                 }
@@ -1116,7 +1143,7 @@ impl Studio {
                 if own && let Err(e) = teaching::import(ui, &mut panel.profiles) {
                     panel.error = e;
                 }
-                if !network && !own {
+                if !network && !own && !called {
                     ui.horizontal(|ui| {
                         let mut units = panel.pairs.len();
                         let before = units;
@@ -1142,6 +1169,11 @@ impl Studio {
                                 ui.add(edit(&mut pair.input).desired_width(150.));
                                 ui.label("Device address and port");
                                 ui.add(edit(&mut pair.output).desired_width(150.));
+                            } else if called {
+                                ui.label("Address of the mixer");
+                                let text = egui::TextEdit::singleline(&mut pair.output);
+                                ui.add(text.desired_width(150.).hint_text("192.168.1.60"));
+                                pair.input = pair.output.trim().to_owned();
                             } else {
                                 ui.label(format!("Unit {}", n + 1));
                                 port(ui, "Receive from", &mut pair.input, &panel.names.inputs);
@@ -1155,8 +1187,20 @@ impl Studio {
                 }
                 let free = network || own;
                 let ready = |p: &Pair| !p.input.is_empty() && (free || !p.output.is_empty());
-                let clash = clash(&panel.pairs, &self.surfaces.desks, network)
-                    .or_else(|| played(&panel.pairs, self.inputs.on()));
+                let empty = |p: &Pair| p.output.is_empty();
+                let profile = panel.profiles.get(panel.picked);
+                let named = match profile.filter(|_| called && !panel.pairs.iter().any(empty)) {
+                    Some(profile) => profile.name_ports(&panel.pairs),
+                    None => Ok(panel.pairs.clone()),
+                };
+                let way = profile.map_or(Way::Midi, Way::of);
+                let keyboards = self.inputs.on();
+                let keyboards = if way == Way::Midi { keyboards } else { &[] };
+                let clash = match named {
+                    Ok(named) => clash(&named, &self.surfaces.desks, way)
+                        .or_else(|| played(&named, keyboards)),
+                    Err(e) => Some(e),
+                };
                 if let Some(e) = &clash {
                     ui.colored_label(C::LIGHT_RED, e);
                 }
@@ -1239,14 +1283,14 @@ fn place(track: &mut Track, at: f32, apart: f32) {
     }
 }
 /// The first port of a setup that is used twice, by itself or by another desk.
-fn clash(pairs: &[Pair], desks: &[Desk], network: bool) -> Option<String> {
+fn clash(pairs: &[Pair], desks: &[Desk], way: Way) -> Option<String> {
     let all = pairs.iter().enumerate();
     all.clone().find_map(|(n, pair)| {
         let same = |p: &Pair| {
             let one = |a: &String, b: &String| !a.is_empty() && a == b;
             // Port zero asks the system for a free one each time.
             let any = |a: &String| {
-                network && a.parse().is_ok_and(|a: std::net::SocketAddr| a.port() == 0)
+                way == Way::Osc && a.parse().is_ok_and(|a: std::net::SocketAddr| a.port() == 0)
             };
             if one(&p.input, &pair.input) && !any(&p.input) {
                 return Some(&pair.input);
@@ -1257,7 +1301,7 @@ fn clash(pairs: &[Pair], desks: &[Desk], network: bool) -> Option<String> {
         let here = earlier
             .filter_map(|(k, p)| Some((same(p)?, format!("unit {}", k + 1))))
             .next();
-        let mut others = desks.iter().filter_map(|d| {
+        let mut others = desks.iter().filter(|d| d.way == way).filter_map(|d| {
             let port = d.pairs.iter().find_map(same)?;
             Some((port, d.profile.clone()))
         });
@@ -1727,6 +1771,7 @@ mod tests {
         for button in [Primary, Secondary, Middle] {
             let mut studio = studio();
             studio.surfaces.desks.push(Desk {
+                way: Way::Midi,
                 hui: false,
                 profile: "HUI".into(),
                 own: None,
@@ -1756,6 +1801,7 @@ mod tests {
     fn a_knob_at_rest_lets_the_window_sleep() {
         let mut studio = studio();
         let desk = Desk {
+            way: Way::Midi,
             hui: false,
             profile: "HUI".into(),
             own: None,
@@ -1819,22 +1865,34 @@ mod tests {
             output: output.into(),
         };
         let one = [pair("A in", "A out"), pair("B in", "B out")];
-        assert_eq!(clash(&one, &[], false), None);
-        let said = clash(&[pair("A in", "A out"), pair("A in", "B out")], &[], false);
+        assert_eq!(clash(&one, &[], Way::Midi), None);
+        let said = clash(
+            &[pair("A in", "A out"), pair("A in", "B out")],
+            &[],
+            Way::Midi,
+        );
         assert_eq!(said.unwrap(), "A in is already used by unit 1");
-        let said = clash(&[pair("A in", "A out"), pair("B in", "A out")], &[], false);
+        let said = clash(
+            &[pair("A in", "A out"), pair("B in", "A out")],
+            &[],
+            Way::Midi,
+        );
         assert_eq!(said.unwrap(), "A out is already used by unit 1");
         let any = [
             pair("0.0.0.0:0", "10.0.0.2:10023"),
             pair("0.0.0.0:0", "10.0.0.3:10023"),
         ];
-        assert_eq!(clash(&any, &[], true), None);
-        assert!(clash(&any, &[], false).is_some());
+        assert_eq!(clash(&any, &[], Way::Osc), None);
+        assert!(clash(&any, &[], Way::Midi).is_some());
         let fixed = [pair("0.0.0.0:9000", ""), pair("0.0.0.0:9000", "")];
-        assert!(clash(&fixed, &[], true).is_some());
+        assert!(clash(&fixed, &[], Way::Osc).is_some());
         // Ports not chosen yet are no clash.
-        assert_eq!(clash(&[Pair::default(), Pair::default()], &[], false), None);
+        assert_eq!(
+            clash(&[Pair::default(), Pair::default()], &[], Way::Midi),
+            None
+        );
         let desk = Desk {
+            way: Way::Midi,
             hui: false,
             profile: "HUI".into(),
             own: None,
@@ -1842,7 +1900,7 @@ mod tests {
             pairs: one.to_vec(),
             worker: Err("not started".into()),
         };
-        let said = clash(&[pair("C in", "B out")], &[desk], false);
+        let said = clash(&[pair("C in", "B out")], &[desk], Way::Midi);
         assert_eq!(said.unwrap(), "B out is already used by HUI");
         // Nor does it serve a keyboard at the same time.
         let keyboards = ["B in".to_owned()];
@@ -1858,6 +1916,7 @@ mod tests {
         }];
         let mut surfaces = Surfaces::default();
         surfaces.desks.push(Desk {
+            way: Way::Midi,
             hui: false,
             profile: "HUI".into(),
             own: None,
