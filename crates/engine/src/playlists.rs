@@ -78,7 +78,7 @@ impl Track {
     /// would neither be heard nor come along when it is shown.
     pub(super) fn is_clips_only(&self) -> bool {
         let Self {
-            // The row that a Pro Tools file has for the lane, whatever is in it.
+            // The row that a PTX file has for the lane, whatever is in it.
             origin: _,
             take: _,
             routing,
