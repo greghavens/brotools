@@ -565,6 +565,37 @@ mod tests {
                 );
             }
         };
+        w.studio.tool = tools::Tool::Zoom;
+        let from = w.at(0.5, 0, 0.5);
+        let drag = |w: &mut tools::tests::Window, to| {
+            w.frame(vec![Event::PointerMoved(from)]);
+            send(
+                w,
+                vec![Event::PointerButton {
+                    pos: from,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: none,
+                }],
+            );
+            w.frame(vec![Event::PointerMoved(to)]);
+            w.frame(vec![Event::PointerButton {
+                pos: to,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: none,
+            }]);
+        };
+        drag(&mut w, from + egui::vec2(0., -30.));
+        assert_eq!(w.studio.zooming.waveform(0), 2.);
+        assert_eq!(w.studio.zooming.waveform(1), 1.);
+        assert_eq!(w.studio.zoom, 1.);
+        w.studio.look(zooming::Look::Back);
+        assert_eq!(w.studio.zooming.waveform(0), 1.);
+        drag(&mut w, from + egui::vec2(30., 0.));
+        assert_eq!(w.studio.zoom, 2.);
+        w.studio.look(zooming::Look::Back);
+        assert_eq!(w.studio.zoom, 1.);
         let blank = egui::pos2(950., 535.);
         double(&mut w, blank, alt);
         assert_eq!(w.studio.doc.as_ref().unwrap().tracks.len(), 2);
