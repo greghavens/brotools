@@ -25,6 +25,7 @@ pub(super) struct Show {
     pub chords: bool,
     pub meter: bool,
     pub markers: bool,
+    pub ruler_lines: bool,
     pub tracks: bool,
     pub clips: bool,
 }
@@ -47,6 +48,7 @@ impl Default for Show {
             chords: false,
             meter: true,
             markers: true,
+            ruler_lines: false,
             tracks: true,
             clips: true,
         }
