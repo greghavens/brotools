@@ -32,14 +32,26 @@ crate-type=["cdylib"]
 [dependencies]
 brotools-hosting={path="../hosting"}
 clack-host="0.2"
-clack-extensions={version="0.2",features=["clack-host","audio-ports","latency","log","params","state","tail","thread-check"]}
+clack-extensions={version="0.2",features=["clack-host","audio-ports","gui","latency","log","params","posix-fd","state","tail","thread-check","timer"]}
 # VST3, see src/com.rs. The wrapper of CLAP brings it as well.
 libloading="0.8"
 # The way between the audio and the work of an LV2 plug-in.
 rtrb="0.4.1"
 
 [target.'cfg(unix)'.dependencies]
-rustix={version="1",features=["stdio"]}
+rustix={version="1",features=["event","stdio"]}
+
+# The windows that plug-ins put theirs into.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+x11rb="0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys={version="0.61",features=["Win32_Foundation","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_UI_HiDpi","Win32_UI_WindowsAndMessaging"]}
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2="0.6"
+objc2-app-kit={version="0.3",default-features=false,features=["std","objc2-core-foundation","NSApplication","NSEvent","NSGraphics","NSResponder","NSRunningApplication","NSView","NSWindow"]}
+objc2-foundation={version="0.3",default-features=false,features=["std","objc2-core-foundation","NSArray","NSDate","NSGeometry","NSObjCRuntime","NSRunLoop","NSString"]}
 
 [dev-dependencies]
 serde_json="1"
