@@ -188,10 +188,84 @@ impl Studio {
                 None => Made::Now(self.script_transport()),
             });
         }
+        if matches!(command, "open" | "close") {
+            if runs
+                || self.aside
+                || self.collection.is_some()
+                || self.hosts.is_asking()
+                || self.suites.busy()
+                || self.fetching()
+                || self.is_exporting()
+                || self.editors.printing.is_some()
+                || self.scripts.waits.is_some()
+            {
+                return Err(
+                    "stop playback and wait for pending work before changing sessions".into(),
+                );
+            }
+            self.commit_pending_mix();
+            self.follow_ride();
+            self.settle_owns();
+            if self.dirty()
+                || self.unsaved
+                || self.clip_draft_changed()
+                || self.gain_draft_changed()
+                || self.routes_changed()
+                || self.patch_dirty()
+                || self.tempo.is_some()
+                || self.locations_changed()
+                || self.renaming()
+                || self.unwritten.is_some()
+            {
+                return Err("save pending changes before changing sessions".into());
+            }
+            if command == "open" {
+                let p = file(words(line, "file")?)?;
+                let extension = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !matches!(extension.as_str(), "brotools" | "json" | "ptx")
+                    || recovery::is_snapshot(&p)
+                    || templates::is_template(&p)
+                    || !p.is_file()
+                {
+                    return Err("choose an existing session file".into());
+                }
+                self.scripts.quiet = true;
+                let opened = self.run(Action::Open(p));
+                self.scripts.quiet = false;
+                opened?;
+            } else if self.doc.is_some() {
+                self.editing.replaces = true;
+                self.take_up(blank(), PathBuf::new(), MediaPool::default())?;
+                self.reset_session_windows();
+                self.doc = None;
+                self.saved = None;
+                self.disk = None;
+                self.original = None;
+                self.left_out.clear();
+                self.recovery.clean();
+                self.end = 0;
+                self.span = None;
+                self.status = "Session closed".into();
+            }
+            return Ok(Made::Now(self.script_session()));
+        }
         self.opened()?;
         // What was moved by hand until now is a step of its own.
         self.commit_pending_mix();
         let made = match command {
+            "pause" => {
+                if self.tape.live.is_some() || self.waiting() {
+                    return Err("cannot pause a recording or wait".into());
+                }
+                if !self.paused && self.playback.is_some() {
+                    self.run(Action::Pause)?;
+                }
+                self.script_transport()
+            }
             "play" => {
                 if self.playback.is_none() || self.paused {
                     self.run(Action::Play)?;
