@@ -1143,12 +1143,14 @@ mod tests {
         // A helper that does not keep to it is not listened to either.
         let mut all = vec![];
         ready(vec![knob(1), knob(2)]).write(&mut all).unwrap();
-        let second = 5 + 14 + (all.len() - 19) / 2;
-        for (at, byte) in [(second, 1), (19, 255), (23, 16)] {
+        // Behind the numbers and the name of the key input.
+        let first = 5 + 14 + 2 + "Side Chain".len();
+        let second = first + (all.len() - first) / 2;
+        for (at, byte) in [(second, 1), (first, 255), (first + 4, 16)] {
             let mut all = all.clone();
             all[at] = byte;
             if byte == 255 {
-                all[19..23].fill(255);
+                all[first..first + 4].fill(255);
             }
             assert!(Inbox::default().read(&mut &all[..]).is_err(), "{at}");
         }
