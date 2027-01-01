@@ -134,6 +134,7 @@ impl Studio {
             return Err(live::BUSY.into());
         }
         let targets = self.property_targets(clips);
+        let selected = (self.span.clone(), self.selection);
         if targets.is_empty() {
             return Err("select MIDI tracks or whole note clips".into());
         }
@@ -161,6 +162,9 @@ impl Studio {
             Ok(written)
         });
         self.editing.carry = false;
+        if result.is_ok() {
+            (self.span, self.selection) = selected;
+        }
         result.map(|_| ())
     }
 
