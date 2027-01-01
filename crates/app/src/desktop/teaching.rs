@@ -96,7 +96,14 @@ impl Desk {
         ctx: &egui::Context,
     ) -> Self {
         let profile = Profile::parse(&own).and_then(teachable);
-        let worker = match (clash(&pairs, others, false), profile) {
+        let named = profile.as_ref().map(|p| p.name_ports(&pairs));
+        let (pairs, wrong) = match named {
+            Ok(Ok(named)) => (named, None),
+            Ok(Err(e)) => (pairs, Some(e)),
+            Err(_) => (pairs, None),
+        };
+        let wrong = wrong.or_else(|| clash(&pairs, others, false));
+        let worker = match (wrong, profile) {
             (Some(e), _) => Err(e),
             (None, Err(e)) => {
                 let first = e.lines().next().unwrap_or_default();
