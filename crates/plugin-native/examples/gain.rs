@@ -5,6 +5,7 @@ use clack_extensions::{
     tail::*, thread_check::*,
 };
 use clack_plugin::{
+    entry::{EntryFactories, EntryLoadError},
     events::event_types::{
         MidiEvent, NoteOffEvent, NoteOnEvent, ParamGestureBeginEvent, ParamGestureEndEvent,
         ParamValueEvent, TransportEvent, TransportFlags,
