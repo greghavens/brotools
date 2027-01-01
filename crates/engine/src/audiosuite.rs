@@ -476,6 +476,14 @@ fn louder(bus: &mut Track, gain: f32, points: Arc<[GainPoint]>) -> Vec<Track> {
     out
 }
 
+/// The tempo and the meter, if the plug-in goes by them.
+fn tempo_of(doc: &Session, insert: &Insert) -> Result<Option<Arc<plugins::Map>>> {
+    if !insert.follows_tempo() {
+        return Ok(None);
+    }
+    let map = super::midi::Score::compile(doc)?.tempo_map(doc);
+    Ok(Some(Arc::new(map)))
+}
 /// A plain audio track.
 fn lone(name: String) -> Track {
     let mut track = Track::auxiliary(name);
@@ -533,8 +541,16 @@ impl<'a> Work<'a> {
         if rings(spec) {
             let mut lone = job.insert.clone();
             lone.bypass = false;
-            let (rack, _) = Rack::build(&[lone], doc.sample_rate, &mut 0, 0);
-            ring = (rack.tail() * f64::from(doc.sample_rate)).ceil() as u64;
+            let map = tempo_of(doc, &lone)?;
+            let (mut rack, _) = Rack::build(&[lone], doc.sample_rate, &mut 0, 0);
+            let tail = match &map {
+                Some(map) => {
+                    rack.attach_tempo(map);
+                    rack.foresee(range.end, 0., doc.sample_rate)
+                }
+                None => rack.tail(),
+            };
+            ring = (tail * f64::from(doc.sample_rate)).ceil() as u64;
         }
         Ok(Self {
             job,
@@ -1024,17 +1040,18 @@ impl<'a> Work<'a> {
             }
         }
         let stereo = matches!(lane, Lane::Whole(_)) && wide;
+        let from = u64::try_from(origin.max(0))?;
         if stereo && !self.job.multi {
             let mut right = audio.clone();
             right.iter_mut().for_each(|x| x[0] = x[1]);
             audio.iter_mut().for_each(|x| x[1] = x[0]);
-            self.process(&mut audio, key.as_deref(), &share.part(0, 2))?;
-            self.process(&mut right, key.as_deref(), &share.part(1, 2))?;
+            self.process(&mut audio, key.as_deref(), from, &share.part(0, 2))?;
+            self.process(&mut right, key.as_deref(), from, &share.part(1, 2))?;
             for (x, right) in audio.iter_mut().zip(right) {
                 x[1] = right[0];
             }
         } else {
-            self.process(&mut audio, key.as_deref(), share)?;
+            self.process(&mut audio, key.as_deref(), from, share)?;
         }
         if self.job.reverse {
             audio.reverse();
@@ -1072,13 +1089,24 @@ impl<'a> Work<'a> {
         })?;
         Ok(out)
     }
-    fn process(&self, audio: &mut [Frame], key: Option<&[Frame]>, share: &Share<'_>) -> Result<()> {
+    /// `from` is where it begins in the session, for what follows the tempo.
+    fn process(
+        &self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        from: u64,
+        share: &Share<'_>,
+    ) -> Result<()> {
         let mut insert = self.job.insert.clone();
         insert.bypass = false;
         let rate = self.doc.sample_rate;
         let late = Plan::new(std::slice::from_ref(&insert), "AudioSuite", rate, &mut 0)?.latency;
+        let map = tempo_of(self.doc, &insert)?;
         let (mut rack, _) = Rack::build(&[insert], rate, &mut 0, 0);
-        rack.reset(0);
+        if let Some(map) = &map {
+            rack.attach_tempo(map);
+        }
+        rack.reset(from);
         let mut tile = [[0.; 2]; TILE];
         let mut keys = [[[0.; 2]; TILE]];
         let last = audio.len() + late;
@@ -1092,7 +1120,7 @@ impl<'a> Work<'a> {
                 tile[n] = audio.get(at + n).copied().unwrap_or_default();
                 keys[0][n] = key.and_then(|k| k.get(at + n)).copied().unwrap_or_default();
             }
-            rack.run(&mut tile[..count], &keys, &[], (at as u64, None));
+            rack.run(&mut tile[..count], &keys, &[], (from + at as u64, None));
             // The output trails what was read, so nothing is overwritten early.
             for (n, x) in tile[..count].iter().enumerate() {
                 if let Some(to) = (at + n).checked_sub(late) {
