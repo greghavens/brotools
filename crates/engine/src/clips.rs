@@ -140,6 +140,32 @@ impl Clip {
         let into = self.props.sync?.checked_sub(self.offset)?;
         (into < self.frames).then(|| self.start + into)
     }
+    /// These fades without what the clip does not show of them.
+    pub(super) fn seen_fades(&self, f: Fades) -> Option<Fades> {
+        let (start, stop) = (self.offset, self.offset + self.frames);
+        let rising = f.fade_in > 0 && start < f.first + f.fade_in;
+        let falling = f.fade_out > 0 && stop > f.end - f.fade_out;
+        // The ramp of one end can go on behind the other end of the clip.
+        let first = start.min(f.end - f.fade_out);
+        let end = stop.max(f.first + f.fade_in);
+        let (first, fade_in) = if rising {
+            (f.first, f.fade_in)
+        } else {
+            (first, 0)
+        };
+        let (end, fade_out) = if falling {
+            (f.end, f.fade_out)
+        } else {
+            (end, 0)
+        };
+        (rising || falling).then_some(Fades {
+            first,
+            end,
+            fade_in,
+            fade_out,
+            ..f
+        })
+    }
     /// One of the two hands over to the other in a crossfade.
     pub fn crossfades(&self, other: &Self) -> bool {
         joined(self, other)
