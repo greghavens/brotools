@@ -39,7 +39,7 @@ pub(super) fn available() -> bool {
 struct Snapshot {
     path: PathBuf,
     digest: String,
-    /// What a Pro Tools session needs to find back to its file.
+    /// What a PTX session needs to find back to its file.
     beside: Vec<(PathBuf, String)>,
 }
 impl Snapshot {
