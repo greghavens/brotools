@@ -34,6 +34,9 @@ pub struct Event {
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Played {
+    /// A playback switch that follows this note through edits and copies.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
     /// Ticks from where the note begins to where it was played.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<i64>,
@@ -64,6 +67,18 @@ pub(super) fn first<T: PartialEq>(was: Option<T>, old: T, new: &T) -> Option<T> 
 }
 
 impl Event {
+    pub fn muted(&self) -> bool {
+        self.was.as_ref().is_some_and(|p| p.muted)
+    }
+    pub fn has_performance(&self) -> bool {
+        self.was.as_deref().is_some_and(|p| {
+            p.start.is_some()
+                || p.length.is_some()
+                || p.velocity.is_some()
+                || p.release.is_some()
+                || p.key.is_some()
+        })
+    }
     pub fn valid(&self) -> bool {
         let played = |was: &Played| was.valid() && self.on();
         self.formed() && self.was.as_deref().is_none_or(played)
