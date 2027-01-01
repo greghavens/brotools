@@ -30,10 +30,13 @@ pub trait Unit: Send {
     }
     /// Sets one of them, from the next block on. Called just ahead of one.
     fn set(&mut self, _id: u32, _value: f64) {}
-    /// The same from this sample of the next block on, in the order of those. Who has no
-    /// places within a block is set to the last one for all of it.
-    fn ride(&mut self, id: u32, _at: usize, value: f64) {
-        self.set(id, value);
+    /// Automation sets the control at this place among `knobs` from this sample of the next
+    /// block on, in the order of those. The value is one that it can have. Called in the
+    /// midst of the audio.
+    fn ride(&mut self, _knob: usize, _at: usize, _value: f64) {}
+    /// Whether it takes them within a block. If not it only gets those for the first sample.
+    fn rides_within(&self) -> bool {
+        true
     }
     /// An error is the end of it. If only this block has failed, it is no number.
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()>;
@@ -43,10 +46,8 @@ pub trait Unit: Send {
     fn saved(&mut self) -> Option<Saved> {
         Some(Saved::Nothing)
     }
-    /// What it has done by itself since this was asked last.
-    fn news(&mut self) -> Vec<News> {
-        vec![]
-    }
+    /// Adds what it has done by itself since this was asked last.
+    fn news(&mut self, _to: &mut Vec<News>) {}
 }
 /// What happens at a block, counted from zero.
 enum At {
@@ -113,10 +114,8 @@ impl Unit for Test {
             self.level = value;
         }
     }
-    fn ride(&mut self, id: u32, at: usize, value: f64) {
-        if id == LEVEL {
-            self.rides.push_back((at, value));
-        }
+    fn ride(&mut self, _: usize, at: usize, value: f64) {
+        self.rides.push_back((at, value));
     }
     fn latency(&self) -> u32 {
         self.latency
@@ -200,8 +199,8 @@ impl Unit for Test {
         all[..8].copy_from_slice(&self.level.to_le_bytes());
         Some(Saved::State(all.into()))
     }
-    fn news(&mut self) -> Vec<News> {
-        std::mem::take(&mut self.news)
+    fn news(&mut self, to: &mut Vec<News>) {
+        to.append(&mut self.news);
     }
 }
 impl Test {
