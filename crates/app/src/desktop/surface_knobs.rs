@@ -3,10 +3,15 @@
 use super::*;
 use brotools_engine::{
     AutomationMode,
-    plugins::{Insert, Role, spec},
+    plugins::{Insert, Param, Role, spec},
 };
-use brotools_surface::Knob;
+use brotools_hosting::wire;
+use brotools_surface::{Bond, Knob, On};
 use riding::What;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 /// Controls of a plug-in on one page, and of a HUI, which has knobs for those.
 const PAGE: usize = 8;
@@ -35,40 +40,100 @@ pub(super) struct Reach {
     /// A HUI shows the controls that its parameter knobs turn.
     edits: bool,
 }
-/// A control of a plug-in, from 0 to 1.
-struct Dial {
-    name: String,
-    value: String,
-    at: f32,
-    /// Places of a switch, or none.
-    places: Option<usize>,
-    /// Where it stands at first. Only its plug-in knows that of one from elsewhere.
-    rest: Option<f32>,
+/// The controls of an insert that a surface can turn. It is another list, with a number
+/// of its own, once anything of that changes.
+struct Listed {
+    /// The track, by the number that stays with it.
+    id: u64,
+    slot: usize,
+    chain: Vec<(String, u64)>,
+    /// Of a plug-in of somebody else.
+    knobs: Option<Arc<Vec<wire::Knob>>>,
+    /// Their places among all.
+    all: Vec<usize>,
+    number: u64,
 }
-impl Dial {
-    /// So many clicks on.
-    fn on(&self, ticks: i32) -> f32 {
-        let step = match self.places {
-            Some(n) => 1. / n.saturating_sub(1).max(1) as f32,
-            None => CLICK,
-        };
-        (self.at + ticks as f32 * step).clamp(0., 1.)
+#[derive(Default)]
+pub(super) struct Lists {
+    kept: RefCell<Vec<Rc<Listed>>>,
+    next: Cell<u64>,
+}
+/// As many as are kept, which is more than all surfaces show.
+const LISTS: usize = 32;
+
+const VOLUME: u64 = 1;
+const PAN: u64 = 2;
+const SEND: u64 = 3;
+const PLUGIN: u64 = 4;
+/// What a bond stands for, as long as that is there.
+enum Bound {
+    Volume,
+    Pan,
+    Send(u8),
+    /// A control of an insert by its place among all.
+    Plugin(Rc<Listed>, usize),
+}
+#[derive(Clone, Copy)]
+enum Move {
+    Clicks(i32),
+    To(f32),
+    Push,
+}
+fn click(at: f32, ticks: i32) -> f32 {
+    (at + ticks as f32 * CLICK).clamp(0., 1.)
+}
+impl Move {
+    /// A level goes back to where the sound goes through as it is.
+    fn level(self, gain: f32) -> f32 {
+        match self {
+            Self::Clicks(ticks) => mix::gain_at(click(mix::throw(gain), ticks)),
+            Self::To(at) => mix::gain_at(at),
+            Self::Push => 1.,
+        }
     }
     /// A switch goes to its next place, and all else back to where it began.
-    fn pressed(&self) -> Option<f32> {
-        match self.places {
-            Some(_) if self.at >= 1. => Some(0.),
-            Some(_) => Some(self.on(1)),
-            None => self.rest,
+    fn param(self, p: &Param, value: f32) -> f32 {
+        match self {
+            Self::To(at) => p.at(at),
+            Self::Clicks(ticks) if p.choices.is_empty() => p.at(click(p.spot(value), ticks)),
+            Self::Clicks(ticks) => (value + ticks as f32).clamp(p.min, p.max),
+            Self::Push if p.choices.is_empty() => p.default,
+            Self::Push if value >= p.max => p.min,
+            Self::Push => value + 1.,
         }
     }
-    fn knob(&self) -> Knob {
-        Knob {
-            name: self.name.clone(),
-            value: self.value.clone(),
-            pot: Pot::Level(self.at),
-            fader: self.at,
-        }
+    fn hosted(self, k: &wire::Knob, value: f64) -> f64 {
+        let [least, most] = k.range();
+        let to = |at: f64| least * (1. - at) + most * at;
+        k.fits(match self {
+            Self::To(at) => to(at.into()),
+            Self::Clicks(ticks) if k.kind.steps => {
+                // A wide one goes on by more than one.
+                let by = ((most / 100. - least / 100.).round()).max(1.);
+                value + f64::from(ticks) * by
+            }
+            Self::Clicks(ticks) => to(click(part(k, value), ticks).into()),
+            Self::Push if k.kind.steps && value >= most => least,
+            Self::Push if k.kind.steps => value + 1.,
+            Self::Push => k.start,
+        })
+    }
+}
+/// Where a value lies on the way from the least to the most. Both halves can be taken
+/// from each other, however large they are.
+fn part(k: &wire::Knob, value: f64) -> f32 {
+    let [least, most] = k.range().map(|v| v / 2.);
+    match most > least {
+        true => ((value / 2. - least) / (most - least)).clamp(0., 1.) as f32,
+        false => 0.,
+    }
+}
+/// With the bounds and the beginning that it has in this insert, as in its window.
+fn bounded(insert: &Insert, p: &Param) -> Param {
+    Param {
+        max: insert.highest(p),
+        default: p.start(&insert.plugin),
+        ..*p
     }
 }
 fn family(insert: &Insert) -> &'static str {
@@ -88,248 +153,266 @@ impl Studio {
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
         picked.filter(|i| *i < doc.tracks.len())
     }
-    /// The insert that the knobs of this surface are for, as it shows.
-    fn reached(&self, desk: usize) -> Option<(usize, usize, Insert)> {
-        let (doc, i) = (self.doc.as_ref()?, self.picked_strip()?);
-        let last = doc.tracks[i].inserts.len().checked_sub(1)?;
-        let slot = self.reach(desk).slot.min(last);
-        let insert = self.riding.insert_shown(doc, i, slot, self.cursor)?;
-        Some((i, slot, insert))
+    /// The insert that the knobs of this surface are for.
+    fn reached(&self, desk: usize) -> Option<(usize, usize)> {
+        let i = self.picked_strip()?;
+        let last = self.doc.as_ref()?.tracks[i].inserts.len().checked_sub(1)?;
+        Some((i, self.reach(desk).slot.min(last)))
     }
-    fn dials(&self, insert: &Insert) -> Vec<Dial> {
-        if let Some(kept) = &insert.foreign {
-            let plugs = self.hosts.plugs();
-            let Some(hosting) = plugs.and_then(|p| p.hosting(kept.instance)) else {
-                return vec![];
-            };
-            let knobs = hosting.knobs();
-            let knobs = knobs.iter().filter(|k| !k.kind.hidden && !k.kind.shows);
-            let dial = |k: &brotools_hosting::wire::Knob| {
-                let value = kept.values.get(k.id);
-                let value = value.unwrap_or_else(|| hosting.value(k));
-                let wide = k.most - k.least;
-                Dial {
-                    name: k.name.clone(),
-                    value: format!("{value:.2}"),
-                    at: if wide > 0. {
-                        ((value - k.least) / wide) as f32
-                    } else {
-                        0.
-                    },
-                    places: k.kind.steps.then_some(wide as usize + 1),
-                    rest: None,
-                }
-            };
-            return knobs.map(dial).collect();
+    /// As it shows, with what moves it.
+    fn insert_now(&self, i: usize, slot: usize) -> Option<Insert> {
+        let doc = self.doc.as_ref()?;
+        let insert = doc.tracks.get(i)?.inserts.get(slot)?;
+        match insert.moves.is_empty() {
+            true => Some(insert.clone()),
+            false => self.riding.insert_shown(doc, i, slot, self.cursor),
         }
-        let params = spec(&insert.plugin).map_or(&[][..], |s| s.params);
-        let params = params.iter().filter(|p| p.moves());
-        let dial = |p: &brotools_engine::plugins::Param| {
-            let value = insert.params.get(p.id).copied().unwrap_or(p.default);
-            Dial {
-                name: p.name.into(),
-                value: faces::written(p, value),
-                at: p.spot(value),
-                places: (!p.choices.is_empty()).then_some((p.max - p.min) as usize + 1),
-                rest: Some(p.spot(p.default)),
+    }
+    fn hosting(&self, insert: &Insert) -> Option<Arc<brotools_hosting::Hosting>> {
+        self.hosts
+            .plugs()?
+            .hosting(insert.foreign.as_ref()?.instance)
+    }
+    fn listed(&self, i: usize, slot: usize) -> Option<Rc<Listed>> {
+        let track = self.doc.as_ref()?.tracks.get(i)?;
+        let (id, insert) = (*self.surfaces.ids.get(i)?, track.inserts.get(slot)?);
+        let own = |i: &Insert| {
+            (
+                i.plugin.clone(),
+                i.foreign.as_ref().map_or(0, |f| f.instance),
+            )
+        };
+        let knobs = self.hosting(insert).map(|h| h.knobs());
+        let mut kept = self.surfaces.lists.kept.borrow_mut();
+        let there = kept.iter().position(|l| (l.id, l.slot) == (id, slot));
+        if let Some(old) = there.map(|n| &kept[n]) {
+            let chain = old.chain.iter().cloned().eq(track.inserts.iter().map(own));
+            let same = match (&old.knobs, &knobs) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if chain && same {
+                return Some(old.clone());
+            }
+        }
+        let all = match (&knobs, &insert.foreign) {
+            (Some(knobs), _) => {
+                let all = knobs.iter().enumerate();
+                let all = all.filter(|(_, k)| !k.kind.hidden && !k.kind.shows);
+                all.map(|(n, _)| n).collect()
+            }
+            (None, Some(_)) => vec![],
+            (None, None) => {
+                let params = spec(&insert.plugin).map_or(&[][..], |s| s.params);
+                let all = params.iter().enumerate().filter(|(_, p)| p.moves());
+                all.map(|(n, _)| n).collect()
             }
         };
-        params.map(dial).collect()
+        let number = self.surfaces.lists.next.get() + 1;
+        self.surfaces.lists.next.set(number);
+        let new = Rc::new(Listed {
+            id,
+            slot,
+            chain: track.inserts.iter().map(own).collect(),
+            knobs,
+            all,
+            number,
+        });
+        match there {
+            Some(n) => kept[n] = new.clone(),
+            None => {
+                if kept.len() == LISTS {
+                    kept.remove(0);
+                }
+                kept.push(new.clone());
+            }
+        }
+        Some(new)
+    }
+    /// What this is and on which track, or nothing once it has gone or is another one.
+    fn resolve(&self, bond: Bond) -> Option<(usize, Bound)> {
+        let Bond([id, kind, which, place]) = bond;
+        let i = self.surfaces.track(id)?;
+        let track = self.doc.as_ref()?.tracks.get(i)?;
+        let bound = match kind {
+            VOLUME => Bound::Volume,
+            PAN => Bound::Pan,
+            SEND => {
+                let mut all = track.routing.sends.iter();
+                let n = all.position(|s| s.mark.id() == Some(which))?;
+                Bound::Send(u8::try_from(n).ok()?)
+            }
+            _ => {
+                let kept = self.surfaces.lists.kept.borrow();
+                let slot = kept.iter().find(|l| l.number == which)?.slot;
+                drop(kept);
+                let now = self.listed(i, slot).filter(|l| l.number == which)?;
+                Bound::Plugin(now, usize::try_from(place).ok()?)
+            }
+        };
+        Some((i, bound))
+    }
+    /// The controls from this one on, of an insert as it shows.
+    fn dials(&self, desk: usize, wide: usize, count: usize) -> Vec<Knob> {
+        let Some((i, slot)) = self.reached(desk) else {
+            return vec![];
+        };
+        let Some((list, insert)) = self.listed(i, slot).zip(self.insert_now(i, slot)) else {
+            return vec![];
+        };
+        let hosting = self.hosting(&insert);
+        let first = self.first(desk, list.all.len(), wide);
+        let all = list.all.iter().skip(first).take(count);
+        let all = all.filter_map(|&n| {
+            let (name, value, at) = match &list.knobs {
+                Some(knobs) => {
+                    let k = knobs.get(n)?;
+                    let value = hosted_now(&insert, hosting.as_deref()?, k);
+                    (k.name.clone(), format!("{value:.2}"), part(k, value))
+                }
+                None => {
+                    let p = bounded(&insert, spec(&insert.plugin)?.params.get(n)?);
+                    let value = insert.value(&p);
+                    (p.name.to_owned(), faces::written(&p, value), p.spot(value))
+                }
+            };
+            Some(Knob {
+                name,
+                value,
+                pot: Pot::Level(at),
+                fader: at,
+                on: On::Bond(Bond([list.id, PLUGIN, list.number, n as u64])),
+            })
+        });
+        all.collect()
     }
     /// The first control on the page, for this many of them.
     fn first(&self, desk: usize, count: usize, wide: usize) -> usize {
         self.reach(desk).page.min(count.saturating_sub(1) / wide) * wide
     }
-    /// Sets a control of the insert as a hand on its window does.
-    fn dial(&mut self, desk: usize, n: usize, to: impl FnOnce(&Dial) -> Option<f32>) {
-        let Some((i, slot, mut next)) = self.reached(desk) else {
-            return;
-        };
-        let dials = self.dials(&next);
-        let Some(at) = dials.get(n).and_then(to) else {
-            return;
-        };
-        if let Some(kept) = &mut next.foreign {
-            let plugs = self.hosts.plugs();
-            let Some(hosting) = plugs.and_then(|p| p.hosting(kept.instance)) else {
-                return;
-            };
-            let knobs = hosting.knobs();
-            let mut knobs = knobs.iter().filter(|k| !k.kind.hidden && !k.kind.shows);
-            let Some(k) = knobs.nth(n) else { return };
-            let value = k.least + (k.most - k.least) * f64::from(at);
-            kept.values.insert(k.id, k.fits(value));
-        } else {
-            let params = spec(&next.plugin).map_or(&[][..], |s| s.params);
-            let Some(p) = params.iter().filter(|p| p.moves()).nth(n) else {
-                return;
-            };
-            next.params.insert(p.id.into(), p.at(at));
-        }
-        self.turn_plugs(i, slot, &next);
-    }
-    /// The control of the insert behind a knob or a flipped fader of a strip.
-    fn nth(&self, desk: usize, knob: usize) -> Option<usize> {
-        let (.., insert) = self.reached(desk)?;
-        Some(self.first(desk, self.dials(&insert).len(), PAGE) + knob)
-    }
-    /// The same for the knobs a HUI has for it.
-    fn nth_parameter(&self, desk: usize, knob: usize) -> Option<usize> {
-        let (.., insert) = self.reached(desk)?;
-        Some(self.first(desk, self.dials(&insert).len(), PARAMETERS) + knob)
-    }
-    fn turn_send_of(&mut self, id: u64, n: u8, to: impl FnOnce(f32) -> f32) {
-        let slot = usize::from(n);
-        let Some((i, doc)) = self.surfaces.track(id).zip(self.doc.as_ref()) else {
-            return;
-        };
-        if i >= doc.tracks.len() {
-            return;
-        }
-        let shown = self.riding.shown(doc, i, self.cursor);
-        let Some(mut send) = shown.routing.sends.get(slot).cloned() else {
-            return;
-        };
-        let gain = to(send.gain);
-        if gain != send.gain {
-            send.gain = gain;
-            self.answer(i, tracks::Ask::Send(slot, send));
-        } else {
-            self.touch(i, What::Send(n));
-        }
+    fn count(&self, desk: usize) -> usize {
+        let list = self
+            .reached(desk)
+            .and_then(|(i, slot)| self.listed(i, slot));
+        list.map_or(0, |l| l.all.len())
     }
 
-    /// This control of the insert, if its automation is on.
-    fn written(&self, desk: usize, n: usize) -> Option<(usize, What)> {
-        let (i, slot, insert) = self.reached(desk)?;
-        let params = spec(&insert.plugin)?.params.iter().enumerate();
-        let place = params.filter(|p| p.1.moves()).nth(n)?.0;
-        let what = What::Plugin(u8::try_from(slot).ok()?, u8::try_from(place).ok()?);
-        let all = riding::plugs::choices(&self.doc.as_ref()?.tracks[i], slot);
-        all.iter().any(|c| c.0 == what && c.2).then_some((i, what))
-    }
-    /// A hand took this fader.
-    pub(super) fn take_fader(&mut self, desk: usize, on: Target, free: bool) {
-        let (hand, all) = match on {
-            Target::Track(id) => (Hand::Desk(desk, id), vec![What::Volume]),
-            Target::Pot(id) => {
-                let all = match self.reach(desk).turns {
-                    Turns::Pan => vec![What::Pan(PanSide::Left), What::Pan(PanSide::Right)],
-                    Turns::Send(n) => vec![What::Send(n)],
-                    Turns::Plugin => vec![],
-                };
-                (Hand::Desk(desk, id), all)
+    /// A hand took the fader that has this.
+    pub(super) fn take_bond(&mut self, desk: usize, bond: Bond) {
+        let Some((i, bound)) = self.resolve(bond) else {
+            return;
+        };
+        let all = match bound {
+            Bound::Volume => vec![What::Volume],
+            Bound::Pan => vec![What::Pan(PanSide::Left), What::Pan(PanSide::Right)],
+            Bound::Send(n) => vec![What::Send(n)],
+            Bound::Plugin(list, n) => {
+                let Some(doc) = &self.doc else { return };
+                // Only what is enabled for automation is written.
+                let all = riding::plugs::choices(&doc.tracks[i], list.slot);
+                let own = |w: &What| matches!(w, What::Plugin(_, p) if usize::from(*p) == n);
+                all.iter()
+                    .filter(|c| c.2 && own(&c.0))
+                    .map(|c| c.0)
+                    .collect()
             }
-            Target::Knob(n) => {
-                let what = self
-                    .nth(desk, n)
-                    .and_then(|n| Some((n, self.written(desk, n)?)));
-                if let Some((n, (i, what))) = what.filter(|_| free) {
-                    self.by(Hand::Dial(desk, n), |studio| studio.touch(i, what));
+        };
+        self.by(Hand::Fader(desk, bond), |studio| {
+            all.into_iter().for_each(|what| studio.touch(i, what));
+        });
+    }
+    /// Does this to what the control has, unless that has gone.
+    fn move_bond(&mut self, hand: Hand, bond: Bond, how: Move) {
+        let Some((i, bound)) = self.resolve(bond) else {
+            return;
+        };
+        let id = bond.0[0];
+        self.by(hand, |studio| match bound {
+            Bound::Volume => studio.turn(id, |t| t.gain = how.level(t.gain)),
+            Bound::Pan => match how {
+                Move::To(at) => studio.pan_to(id, at * 2. - 1.),
+                Move::Clicks(ticks) => {
+                    studio.turn_knob(id, true, |t| shift(t, ticks as f32 * 0.02));
                 }
-                return;
-            }
-            Target::Master => return,
-        };
-        let (Hand::Desk(_, id), true) = (hand, free) else {
-            return;
-        };
-        let Some(i) = self.surfaces.track(id) else {
-            return;
-        };
-        for what in all {
-            self.by(hand, |studio| studio.touch(i, what));
-        }
+                Move::Push => studio.turn_knob(id, true, |t| place(t, 0., 1.)),
+            },
+            Bound::Send(n) => studio.turn_send_of(i, n, how),
+            Bound::Plugin(list, n) => studio.turn_insert(i, &list, n, how),
+        });
     }
-    /// Takes an event of a knob, or of a fader that has what a knob has otherwise.
-    /// Returns whether that was all.
+    fn turn_send_of(&mut self, i: usize, n: u8, how: Move) {
+        let Some(doc) = &self.doc else { return };
+        let shown = self.riding.shown(doc, i, self.cursor);
+        let Some(send) = shown.routing.sends.get(usize::from(n)) else {
+            return;
+        };
+        let gain = how.level(send.gain);
+        if gain == send.gain {
+            return self.touch(i, What::Send(n));
+        }
+        let send = brotools_engine::Send {
+            gain,
+            ..send.clone()
+        };
+        self.answer(i, tracks::Ask::Send(n.into(), send));
+    }
+    /// As a hand on its window does.
+    fn turn_insert(&mut self, i: usize, list: &Listed, n: usize, how: Move) {
+        let Some(mut next) = self.insert_now(i, list.slot) else {
+            return;
+        };
+        match &list.knobs {
+            Some(knobs) => {
+                let Some((k, hosting)) = knobs.get(n).zip(self.hosting(&next)) else {
+                    return;
+                };
+                let value = how.hosted(k, hosted_now(&next, &hosting, k));
+                if let Some(kept) = &mut next.foreign {
+                    kept.values.insert(k.id, value);
+                }
+            }
+            None => {
+                let Some(own) = spec(&next.plugin).and_then(|s| s.params.get(n)) else {
+                    return;
+                };
+                let p = bounded(&next, own);
+                let value = how.param(&p, next.value(&p));
+                next.turn(own, value);
+            }
+        }
+        self.turn_plugs(i, list.slot, &next);
+    }
+    /// Takes an event of a knob or a fader that has a bond. Returns whether it was one.
     pub(super) fn heed_knobs(&mut self, desk: usize, event: Event) -> bool {
-        let reach = self.reach(desk);
-        let click = |at: f32, ticks: i32| (at + ticks as f32 * CLICK).clamp(0., 1.);
-        let louder = |gain: f32, ticks| mix::gain_at(click(mix::throw(gain), ticks));
-        match event {
+        let (on, how) = match event {
             Event::Fader {
-                on: Target::Pot(id),
+                on: Target::Bond(on),
                 position,
             } => {
-                self.by(Hand::Desk(desk, id), |studio| match reach.turns {
-                    Turns::Pan => studio.pan_to(id, position * 2. - 1.),
-                    Turns::Send(n) => studio.turn_send_of(id, n, |_| mix::gain_at(position)),
-                    Turns::Plugin => {}
-                });
+                self.move_bond(Hand::Fader(desk, on), on, Move::To(position));
                 return true;
             }
-            Event::Fader {
-                on: Target::Knob(n),
-                position,
-            } => {
-                if let Some(n) = self.nth(desk, n) {
-                    self.by(Hand::Dial(desk, n), |studio| {
-                        studio.dial(desk, n, |_| Some(position));
-                    });
-                }
-                return true;
-            }
-            _ => {}
-        }
-        let own = reach.flip || reach.turns != Turns::Pan;
-        let hand = |id| Hand::Knob(desk, id);
-        match event {
-            Event::Pan { track, ticks } if own => {
-                self.by(hand(track), |studio| match reach.turns {
-                    _ if reach.flip => studio.turn(track, |t| t.gain = louder(t.gain, ticks)),
-                    Turns::Send(n) => studio.turn_send_of(track, n, |gain| louder(gain, ticks)),
-                    _ => {}
-                })
-            }
-            Event::PanTo { track, at } if own => self.by(hand(track), |studio| {
-                let to = mix::gain_at((at + 1.) / 2.);
-                match reach.turns {
-                    _ if reach.flip => studio.turn(track, |t| t.gain = to),
-                    Turns::Send(n) => studio.turn_send_of(track, n, |_| to),
-                    _ => {}
-                }
-            }),
-            // Back to where the sound goes through as it is.
-            Event::Strip {
-                track,
-                key: StripKey::Pot,
-            } if own => self.by(hand(track), |studio| match reach.turns {
-                _ if reach.flip => studio.turn(track, |t| t.gain = 1.),
-                Turns::Send(n) => studio.turn_send_of(track, n, |_| 1.),
-                _ => {}
-            }),
-            Event::Knob { knob, .. } | Event::KnobTo { knob, .. } | Event::KnobPress { knob } => {
-                let Some(n) = self.nth(desk, knob) else {
-                    return true;
-                };
-                self.by(Hand::Dial(desk, n), |studio| {
-                    studio.dial(desk, n, |d| match event {
-                        Event::Knob { ticks, .. } => Some(d.on(ticks)),
-                        Event::KnobTo { at, .. } => Some(at),
-                        _ => d.pressed(),
-                    });
-                });
-            }
+            Event::Turn { on, ticks } => (on, Move::Clicks(ticks)),
+            Event::TurnTo { on, at } => (on, Move::To(at)),
+            Event::Push { on } => (on, Move::Push),
             Event::Parameter { knob: 4, ticks } => {
                 self.turn_page(desk, ticks.signum(), PARAMETERS);
                 return true;
             }
-            Event::Parameter { knob, ticks } => {
+            // The first click has them shown.
+            Event::Parameter { .. } => {
                 self.surfaces.reach.entry(desk).or_default().edits = true;
-                if let Some(n) = self.nth_parameter(desk, knob.into()) {
-                    self.by(Hand::Dial(desk, n), |studio| {
-                        studio.dial(desk, n, |d| Some(d.on(ticks)));
-                    });
-                }
+                return true;
             }
             _ => return false,
-        }
+        };
         self.surfaces.turned = Some(Instant::now());
+        self.move_bond(Hand::Turn(desk, on), on, how);
         true
     }
     fn turn_page(&mut self, desk: usize, by: i32, wide: usize) {
-        let count = self.reached(desk).map_or(0, |r| self.dials(&r.2).len());
+        let count = self.count(desk);
         let now = self.first(desk, count, wide) / wide;
         let last = count.saturating_sub(1) / wide;
         let reach = self.surfaces.reach.entry(desk).or_default();
@@ -407,41 +490,26 @@ impl Studio {
                 };
                 reach.page = 0;
             }
-            Button::Parameter1
-            | Button::Parameter2
-            | Button::Parameter3
-            | Button::Parameter4
-            | Button::ParameterBypass => {
-                self.press_parameter(desk, button);
+            Button::Parameter1 | Button::Parameter2 | Button::Parameter3 | Button::Parameter4 => {
+                reach.edits = true
+            }
+            Button::ParameterBypass => {
+                if let Some((i, slot)) = self.reached(desk)
+                    && let Some(mut next) = self.insert_now(i, slot)
+                {
+                    next.bypass ^= true;
+                    let bond = Bond([i as u64, PLUGIN, slot as u64, u64::MAX]);
+                    self.surfaces.turned = Some(Instant::now());
+                    self.by(Hand::Turn(desk, bond), |studio| {
+                        studio.turn_plugs(i, slot, &next);
+                    });
+                }
                 return true;
             }
             _ => return self.heed_modes(desk, button),
         }
         self.surfaces.reach.insert(desk, reach);
         true
-    }
-    fn press_parameter(&mut self, desk: usize, button: Button) {
-        self.surfaces.turned = Some(Instant::now());
-        let knob = match button {
-            Button::Parameter1 => 0,
-            Button::Parameter2 => 1,
-            Button::Parameter3 => 2,
-            Button::Parameter4 => 3,
-            _ => {
-                if let Some((i, slot, mut next)) = self.reached(desk) {
-                    next.bypass ^= true;
-                    self.by(Hand::Dial(desk, usize::MAX), |studio| {
-                        studio.turn_plugs(i, slot, &next);
-                    });
-                }
-                return;
-            }
-        };
-        if let Some(n) = self.nth_parameter(desk, knob) {
-            self.by(Hand::Dial(desk, n), |studio| {
-                studio.dial(desk, n, Dial::pressed);
-            });
-        }
     }
     fn heed_modes(&mut self, desk: usize, button: Button) -> bool {
         let keys = [
@@ -515,7 +583,7 @@ impl Studio {
         lit.extend(reach.flip.then_some(Button::Flip));
         lit.extend(reach.names.then_some(Button::NameValue));
         let insert = self.reached(desk);
-        let dials = insert.as_ref().map_or(vec![], |r| self.dials(&r.2));
+        let insert = insert.and_then(|(i, n)| Some((n, doc.tracks[i].inserts.get(n)?)));
         match reach.turns {
             Turns::Pan => lit.push(Button::AssignPan),
             Turns::Send(n) => {
@@ -531,74 +599,87 @@ impl Studio {
                 lit.extend([Button::AssignSend, all[usize::from(n) % 5]]);
             }
             Turns::Plugin => {
-                let slot = insert.as_ref().map_or(0, |r| r.1);
+                let slot = insert.map_or(0, |i| i.0);
                 let letter = tracks::letter(slot).to_string().to_uppercase();
                 state.assignment = format!("P{letter}");
-                lit.push(match insert.as_ref().map_or("", |r| family(&r.2)) {
+                lit.push(match insert.map_or("", |i| family(i.1)) {
                     "eq" => Button::AssignEq,
                     _ => Button::AssignPlugin,
                 });
-                let first = self.first(desk, dials.len(), PAGE);
-                state.knobs = Some(dials.iter().skip(first).map(Dial::knob).collect());
+                let units = self.surfaces.desks.get(desk).map_or(1, |d| d.pairs.len());
+                state.knobs = Some(self.dials(desk, PAGE, units.max(1) * PAGE));
             }
         }
-        for shown in &mut state.tracks {
-            let Some(track) = self.surfaces.track(shown.id).and_then(|i| {
-                let track = self.riding.shown(doc, i, self.cursor);
-                (i < doc.tracks.len()).then_some(track)
-            }) else {
-                continue;
-            };
-            let level = shown.fader;
-            let (at, pot, value) = match reach.turns {
-                Turns::Pan => {
-                    let at = match shown.pot {
-                        Pot::Pan(at) => at,
-                        _ => 0.,
-                    };
-                    let value = match reach.flip {
-                        true => tracks::pan_text(at),
-                        false => shown.value.clone(),
-                    };
-                    ((at + 1.) / 2., shown.pot, value)
-                }
-                Turns::Send(n) => match track.routing.sends.get(usize::from(n)) {
-                    Some(send) => {
-                        let at = mix::throw(send.gain);
-                        let value = match reach.names {
-                            true => send.bus.clone(),
-                            false => mix::written(send.gain),
-                        };
-                        (at, Pot::Level(at), value)
-                    }
-                    None => (0., Pot::Off, String::new()),
-                },
-                Turns::Plugin => (0., shown.pot, shown.value.clone()),
-            };
-            (shown.pot, shown.value) = (pot, value);
-            if reach.flip {
-                (shown.fader, shown.pot) = (at, Pot::Level(level));
+        if reach.flip || reach.turns != Turns::Pan {
+            for shown in &mut state.tracks {
+                self.show_strip(doc, reach, shown);
             }
         }
         if self.is_hui(desk) {
-            let first = self.first(desk, dials.len(), PARAMETERS);
-            for (pot, dial) in state.parameters.iter_mut().zip(dials.iter().skip(first)) {
-                *pot = Pot::Level(dial.at);
-            }
-            if insert.as_ref().is_some_and(|r| r.2.bypass) {
+            if insert.is_some_and(|i| i.1.bypass) {
                 lit.push(Button::ParameterBypass);
             }
             if reach.edits {
                 lit.push(Button::Parameter);
-                let all = || dials.iter().skip(first).take(PARAMETERS);
+                let dials = self.dials(desk, PARAMETERS, PARAMETERS);
+                state.parameters = [(Pot::Off, On::Nothing); PARAMETERS];
+                for (own, dial) in state.parameters.iter_mut().zip(&dials) {
+                    *own = (dial.pot, dial.on);
+                }
                 // Each has a quarter of the line.
                 let cell = |text: &str| format!("{text:<9.9} ");
                 state.message = [
-                    all().map(|d| cell(&d.name)).collect(),
-                    all().map(|d| cell(&d.value)).collect(),
+                    dials.iter().map(|d| cell(&d.name)).collect(),
+                    dials.iter().map(|d| cell(&d.value)).collect(),
                 ];
             }
         }
         state.lights.extend(lit);
     }
+    fn show_strip(&self, doc: &Session, reach: Reach, shown: &mut brotools_surface::Track) {
+        let bond = |kind, which| On::Bond(Bond([shown.id, kind, which, 0]));
+        let level = shown.fader;
+        let (at, pot, on, value) = match reach.turns {
+            Turns::Pan => {
+                let at = match shown.pot {
+                    Pot::Pan(at) => at,
+                    _ => 0.,
+                };
+                let value = tracks::pan_text(at);
+                ((at + 1.) / 2., shown.pot, bond(PAN, 0), value)
+            }
+            Turns::Send(n) => {
+                let Some(i) = self.surfaces.track(shown.id) else {
+                    return;
+                };
+                let track = self.riding.shown(doc, i, self.cursor);
+                let send = track.routing.sends.get(usize::from(n));
+                match send.and_then(|s| Some((s, s.mark.id()?))) {
+                    Some((send, mark)) => {
+                        let at = mix::throw(send.gain);
+                        let value = match reach.names {
+                            true => send.bus.clone(),
+                            false => mix::written(send.gain),
+                        };
+                        (at, Pot::Level(at), bond(SEND, mark), value)
+                    }
+                    None => (0., Pot::Off, On::Nothing, String::new()),
+                }
+            }
+            // Those lie over the strips.
+            Turns::Plugin => (0., shown.pot, On::Nothing, shown.value.clone()),
+        };
+        shown.value = value;
+        if reach.flip {
+            shown.pot_on = bond(VOLUME, 0);
+            (shown.fader, shown.fader_on, shown.pot) = (at, on, Pot::Level(level));
+        } else {
+            (shown.pot, shown.pot_on) = (pot, on);
+        }
+    }
+}
+/// What a control of a plug-in of somebody else is set to, as far as it can be now.
+fn hosted_now(insert: &Insert, hosting: &brotools_hosting::Hosting, k: &wire::Knob) -> f64 {
+    let kept = insert.foreign.as_ref().and_then(|f| f.values.get(k.id));
+    k.fits(kept.unwrap_or_else(|| hosting.value(k)))
 }
