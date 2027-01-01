@@ -32,6 +32,7 @@ struct Own {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Do {
+    Suspend(What, egui::Modifiers),
     /// Opens the lanes, or closes them.
     Toggle,
     /// Closes those of every track.
@@ -252,6 +253,7 @@ impl Lanes {
         };
         let can = What::lanes(track);
         match act {
+            Do::Suspend(..) => return Err("Suspend the control in the session"),
             Do::Toggle => {
                 let own = self.own.entry(i).or_default();
                 own.open = !own.open;
@@ -472,6 +474,9 @@ impl Lanes {
 /// The name in a menu, orange if the control has automation.
 fn named(what: What, track: &brotools_engine::Track, sums: &riding::Sums) -> egui::RichText {
     let name = egui::RichText::new(what.name(track));
+    if what.suspended(track) {
+        return name.italics();
+    }
     match what.is_automated(track, None, sums) {
         true => name.color(ORANGE),
         false => name,
@@ -522,17 +527,40 @@ fn controls(
         false => C::WHITE,
     };
     let room = Rect::from_min_max(place.min, place.max - vec2(12., 0.));
-    tracks::fitted(ui, room.shrink2(vec2(4., 0.)), 10., ink, &name);
+    tracks::fitted_label(
+        ui,
+        room.shrink2(vec2(4., 0.)),
+        10.,
+        ink,
+        &name,
+        lane.what.suspended(track),
+    );
     let arrow = Rect::from_min_max(pos2(room.right(), place.top()), place.max);
     icons::mark(ui, arrow, "dropdown-small", LABEL);
-    press.clone().on_hover_text(&name);
+    let keys = window::click_keys(&press);
+    if press.clicked() && keys.command {
+        return Some(Do::Suspend(lane.what, keys));
+    }
+    let how = if lane.what.suspended(track) {
+        "resume"
+    } else {
+        "suspend"
+    };
+    let key = if cfg!(target_os = "macos") {
+        "Command"
+    } else {
+        "Ctrl"
+    };
+    press
+        .clone()
+        .on_hover_text(format!("{name} · {key}-click to {how} automation"));
     window::choices(&press, |ui| {
         for what in What::lanes(track) {
             let own = what == lane.what;
             // On the colour of what is chosen, orange cannot be read.
             let name = match own {
-                true => what.name(track).into(),
-                false => named(what, track, sums),
+                true if !what.suspended(track) => what.name(track).into(),
+                _ => named(what, track, sums),
             };
             if ui.selectable_label(own, name).clicked() {
                 act = Some(Do::Turn(lane.id, what));
@@ -640,7 +668,8 @@ fn paint(
                 p.text(at, align, word, FontId::proportional(9.), DIM);
             }
         }
-        let still = sight.doc.tracks[i].is_automation_off() || !sight.doc.is_active(i);
+        let still =
+            trace.suspended() || sight.doc.tracks[i].is_automation_off() || !sight.doc.is_active(i);
         let ink = match still {
             true if over => C::from_gray(170),
             true => C::from_gray(110),
@@ -793,7 +822,72 @@ impl Studio {
             self.do_lanes(row, Do::View(what));
         }
     }
+    fn suspend_lane(&mut self, i: usize, what: What, keys: egui::Modifiers) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let lead = doc.tracks.get(i).ok_or("choose a track")?;
+        if !what.has_lane(lead) {
+            return Err("choose an automation lane".into());
+        }
+        if what.is_frozen(lead) {
+            return Err("Unfreeze the track first".into());
+        }
+        let on = !what.suspended(lead);
+        let rows = if keys.alt {
+            (0..doc.tracks.len()).collect()
+        } else if start::is_held(keys) {
+            [i].into()
+        } else {
+            doc.edit_tracks(&[i].into())
+        };
+        let mut changes = std::collections::BTreeSet::new();
+        for row in rows {
+            let track = &doc.tracks[row];
+            let targets = if keys.shift {
+                What::lanes(track)
+            } else {
+                let target = if row == i {
+                    Some(what)
+                } else {
+                    what.on(lead, track)
+                };
+                target.filter(|w| w.has_lane(track)).into_iter().collect()
+            };
+            for w in targets {
+                if !w.is_frozen(track) && w.suspended(track) != on {
+                    changes.insert((row, w));
+                }
+            }
+        }
+        // End only the affected writes before rebuilding playback. Edits of the
+        // underlying curves and other controls in the pass stay independent.
+        self.hold_back(|_, _, row, w| changes.contains(&(row, w)));
+        self.commit_pending_mix();
+        let mut next = self.doc.clone().ok_or("open a session")?;
+        for (row, w) in changes {
+            w.set_suspended(&mut next.tracks[row], on);
+        }
+        if self.put_curves(next)? {
+            self.riding.let_barred_go(self.doc.as_ref());
+            self.ready_writes();
+            self.status = if on {
+                "Automation suspended"
+            } else {
+                "Automation resumed"
+            }
+            .into();
+        }
+        Ok(())
+    }
     pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
+        if let Do::Suspend(what, keys) = act {
+            if let Err(e) = self.suspend_lane(i, what, keys) {
+                self.status = format!("Error · {e}");
+            }
+            return;
+        }
         let drawn = self.span.as_ref().map(tools::Span::range);
         let drawn = drawn.filter(|r| !r.is_empty());
         let within = match act {
