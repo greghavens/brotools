@@ -3,7 +3,7 @@
 //! with Bro Tools, which waits for the main one wherever both may not go on at once.
 use super::{
     host::{ENDED, Word},
-    lv2c::{Instance, Memory, Property, check, find},
+    lv2c::{Instance, Memory, Property, WAITS, check, find},
     vst3::there,
 };
 use brotools_hosting::{
@@ -20,6 +20,7 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         mpsc::{Receiver, Sender, TryRecvError, sync_channel},
     },
+    time::Instant,
 };
 
 /// Ahead of a state, with its version. Then come the length of the rest and its number,
@@ -138,6 +139,7 @@ impl Core {
 }
 impl Drop for Core {
     fn drop(&mut self) {
+        self.instance.retire();
         self.stop();
         self.instance.end();
     }
@@ -158,6 +160,8 @@ struct Audio {
     knobs: Vec<Knob>,
     omitted: u32,
     saved: Option<Receiver<Saved>>,
+    /// It says its state once so much of its work is done, and does not wait longer.
+    waits: Option<(u64, Instant)>,
     /// Why it cannot go on.
     broken: Option<String>,
 }
@@ -184,6 +188,9 @@ fn knobs(plugin: &Plugin, rate: u32) -> (Vec<Knob>, u32) {
             },
             words: port.words.clone(),
         };
+        knob.words.names.iter_mut().for_each(|n| n.0 *= rate);
+        let there = knob.least..=knob.most;
+        knob.words.names.retain(|n| there.contains(&n.0));
         if knob.least <= knob.most {
             knob.start = knob.start.clamp(knob.least, knob.most);
             knob.now = knob.start;
@@ -203,7 +210,6 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         Some(state) => read(state).ok_or("its state is damaged or not one of LV2")?,
     };
     let (rate, offline, (controls, own)) = (how.rate, how.offline, state);
-    let way = main.clone();
     let made = there(&main, move || -> Result<_> {
         let bundle = Path::new(&file);
         let all = lv2::read(bundle)?;
@@ -214,19 +220,13 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         }
         let found = find(&plugin.library, &id)?;
         let core = Core {
-            instance: Instance::make(
-                found,
-                (rate, BLOCK),
-                bundle,
-                // If it has ended, nothing more is done.
-                Box::new(move |work| _ = way.send(Word::Call(work))),
-                offline,
-            )?,
+            instance: Instance::make(found, (rate, BLOCK), bundle, offline)?,
             active: Mutex::new(false),
         };
         if !own.is_empty() {
             core.instance.restore(&own)?;
         }
+        core.instance.employ()?;
         Ok((Arc::new(core), plugin))
     })?;
     let (core, plugin) = made?;
@@ -247,6 +247,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         knobs: all,
         omitted,
         saved: None,
+        waits: None,
         broken: None,
     };
     unit.begin(&controls, how.values)?;
@@ -286,7 +287,7 @@ impl Audio {
         // It says how late it is once it has run, which it always does for a whole block.
         if self.plugin.ports.iter().any(|p| p.latency && !p.input) {
             self.quiet();
-            self.core().instance.run(BLOCK);
+            self.core().instance.run(BLOCK)?;
             self.latency = self.late()?;
             self.start()?;
         }
@@ -294,6 +295,10 @@ impl Audio {
     }
     fn start(&self) -> Result<()> {
         let core = self.core();
+        // What it was still at belongs to what was before.
+        if *core.active() {
+            core.instance.settle()?;
+        }
         there(&self.main, move || core.start())
     }
     fn late(&mut self) -> Result<u32> {
@@ -358,7 +363,7 @@ impl Unit for Audio {
                 to.zip(&*audio).for_each(|(x, f)| *x = (f[0] + f[1]) / 2.);
             }
         }
-        self.core().instance.run(BLOCK);
+        self.core().instance.run(BLOCK)?;
         let sides = match self.ways[1][..] {
             [left, right] => [left, right],
             _ => [self.ways[1][0]; 2],
@@ -375,6 +380,30 @@ impl Unit for Audio {
         self.broken = self.start().err().map(|e| e.to_string());
     }
     fn save(&mut self) {
+        self.waits = Some((self.core().instance.asked(), Instant::now() + WAITS));
+    }
+    fn saved(&mut self) -> Option<Saved> {
+        if let Some((asked, until)) = self.waits {
+            if self.core().instance.is_done(asked) {
+                self.waits = None;
+                self.say();
+            } else if Instant::now() >= until {
+                self.waits = None;
+                return Some(Saved::Failed("its work does not end in time".into()));
+            }
+        }
+        let saved = match self.saved.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Saved::Failed(ENDED.into()),
+            Ok(saved) => saved,
+        };
+        self.saved = None;
+        Some(saved)
+    }
+}
+impl Audio {
+    /// Has the main thread ask it for its state.
+    fn say(&mut self) {
         let (answer, answered) = sync_channel(1);
         let core = self.core();
         let own = self.knobs.iter().filter_map(|k| {
@@ -394,15 +423,6 @@ impl Unit for Audio {
         // If it has ended, `saved` tells.
         let _ = self.main.send(Word::Call(call));
         self.saved = Some(answered);
-    }
-    fn saved(&mut self) -> Option<Saved> {
-        let saved = match self.saved.as_ref()?.try_recv() {
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Saved::Failed(ENDED.into()),
-            Ok(saved) => saved,
-        };
-        self.saved = None;
-        Some(saved)
     }
 }
 impl Drop for Audio {
