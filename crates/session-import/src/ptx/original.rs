@@ -207,6 +207,12 @@ struct Note {
     /// And for the moves of a bypass.
     #[serde(default)]
     bypasses: bool,
+    /// For those of other controls of plug-ins.
+    #[serde(default)]
+    moves: bool,
+    /// And for Master Faders.
+    #[serde(default)]
+    masters: bool,
     #[serde(default)]
     next: u64,
 }
@@ -626,6 +632,8 @@ impl Original {
             colors: !self.bare.colors,
             groups: !self.bare.groups,
             bypasses: !self.bare.bypasses,
+            moves: !self.bare.moves,
+            masters: !self.bare.masters,
             next: self.next,
         };
         publish(
@@ -668,6 +676,8 @@ impl Original {
                 colors: !about.colors,
                 groups: !about.groups,
                 bypasses: !about.bypasses,
+                moves: !about.moves,
+                masters: !about.masters,
             },
             next: about.next,
             ours: false,
