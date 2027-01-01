@@ -3,7 +3,7 @@
 //!
 //! Written from the tables of messages that two projects took from the hardware:
 //! Digi002-Bridge, which states no licence, and the 003 notes of
-//! Avid-Digi003-console-drivers, which is under Apache-2.0. Their facts are used
+//! the Digi003 console driver project (Apache-2.0). Their facts are used
 //! and their code is not.
 use crate::{
     Button::{self, *},
@@ -499,7 +499,7 @@ impl Digi {
         let line = |cell: u8, text| [vec![0x40, cell | n, 0x7f, 0], text].concat();
         show(Slot::Name(i), &line(0x10, shorten(&strip.name, 7)));
         show(Slot::Value(i), &line(0, fit(&strip.value, 7)));
-        // Two layers of the same five lamps, as Pro Tools draws a level.
+        // Two layers of the same five lamps, for one level meter.
         let steps = [-42., -12., -6., -3.];
         let rows = steps.iter().filter(|s| peak >= **s).count();
         let lit = ((1u8 << rows) - 1) | if strip.clip { 0x10 } else { 0 };
