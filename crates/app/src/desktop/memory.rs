@@ -98,6 +98,7 @@ impl Draft {
 /// What a click on a marker in the ruler asks for.
 #[derive(Clone, Copy)]
 pub(super) enum Press {
+    Snap(u64),
     Recall,
     Edit,
     Delete,
@@ -281,6 +282,15 @@ impl Studio {
         let own = doc.locations.iter().find(|l| l.number == number).cloned();
         match (press, own) {
             (Press::Recall, Some(own)) => self.recall(&own),
+            (Press::Snap(at), Some(l)) if Has::Marker.of(&l) => {
+                let mut all = doc.locations.clone();
+                if let Some(marker) = all.iter_mut().find(|m| m.number == number) {
+                    marker.start = at;
+                    if let Err(e) = self.commit_locations(all) {
+                        self.status = format!("Error · {e}");
+                    }
+                }
+            }
             (Press::Edit, Some(_)) => self.edit_location(number),
             (Press::Delete, Some(_)) => self.drop_locations(|l| l.number != number),
             _ => {}
