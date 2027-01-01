@@ -1131,10 +1131,11 @@ impl Studio {
         let mut p = Picked(None);
         p.item(ui, true, "Show All Tracks", "", Do::ShowAll);
         p.item(ui, any, "Show Only Selected Tracks", "", Do::ShowOnly);
-        const KINDS: [(Kind, &str); 6] = [
+        const KINDS: [(Kind, &str); 7] = [
             (Kind::Audio, "Audio"),
             (Kind::Auxiliary, "Aux Input"),
             (Kind::Instrument, "Instrument"),
+            (Kind::Master, "Master Fader"),
             (Kind::Vca, "VCA Master"),
             (Kind::RoutingFolder, "Routing Folder"),
             (Kind::Folder, "Basic Folder"),
