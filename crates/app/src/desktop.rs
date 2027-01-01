@@ -1803,10 +1803,12 @@ impl Studio {
             }
             Action::Undo(redo) => {
                 self.step(redo)?;
+                self.keep_stakes();
             }
             Action::Recall(done) => {
                 self.break_rides();
                 self.travel(done)?;
+                self.keep_stakes();
             }
             Action::Command(command) => {
                 let bar = match command {
