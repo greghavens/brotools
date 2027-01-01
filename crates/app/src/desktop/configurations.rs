@@ -12,6 +12,7 @@ const PARTS: [(&str, &str); 4] = [
     ("mix", "Mix Window Display Settings"),
     ("transport", "Transport Window Display Settings"),
 ];
+type Parts = BTreeMap<String, Value>;
 type Shown = fn(&mut Studio) -> &mut bool;
 /// The windows that a layout has, by the names of their shells.
 const WINDOWS: [(&str, Shown); 8] = [
@@ -43,15 +44,19 @@ pub(super) struct Draft {
     name: String,
     comments: String,
     parts: [bool; 4],
+    /// Said to be replaced in the last picture.
+    warned: Option<u8>,
     error: String,
 }
 #[derive(Default)]
 pub(super) struct Configurations {
     pub open: bool,
     pub dialog: Option<Draft>,
-    /// The one whose layout was recalled or stored last.
-    active: Option<u8>,
-    before: Option<BTreeMap<String, Value>>,
+    /// The one whose layout was recalled or stored last, with its name, as another one can
+    /// come by its number.
+    active: Option<(u8, String)>,
+    /// What the last recall changed, as it was before, and which one was active then.
+    before: Option<(Parts, Option<(u8, String)>)>,
     /// They wait for the next picture, which knows where the windows are.
     asked: Vec<Ask>,
     chosen: Option<u8>,
@@ -74,6 +79,18 @@ fn set(all: Switches, from: &Value) {
     for (name, on) in all {
         *on = from[name].as_bool().unwrap_or(*on);
     }
+}
+/// To be stored: windows that are hidden do not show.
+fn seen(mut parts: Parts) -> Parts {
+    if let Some(layout) = parts.get_mut("layout") {
+        if layout["hidden"] == true {
+            layout["open"] = json!({});
+        }
+        if let Some(own) = layout.as_object_mut() {
+            own.remove("hidden");
+        }
+    }
+    parts
 }
 fn width(ctx: &egui::Context, list: &str) -> Option<f32> {
     let own = egui::containers::panel::PanelState::load(ctx, egui::Id::new(list));
@@ -122,12 +139,13 @@ impl Studio {
         ]
     }
     /// What the windows are like now.
-    fn windows_now(&mut self, ctx: &egui::Context) -> BTreeMap<String, Value> {
+    fn windows_now(&mut self, ctx: &egui::Context) -> Parts {
         let mut open = serde_json::Map::new();
         for (name, shown) in WINDOWS {
             if *shown(self) {
                 let place = window::place_of(ctx, egui::Id::new(name));
-                let place = place.map(|(at, size)| json!([at.x, at.y, size.x, size.y]));
+                let place =
+                    place.map(|(own, at, size)| json!([at.x, at.y, size.x, size.y, own.x, own.y]));
                 open.insert(name.into(), place.unwrap_or(Value::Null));
             }
         }
@@ -141,12 +159,13 @@ impl Studio {
                 edit[list] = json!(wide);
             }
         }
-        let layout = json!({"mix":mix,"main":main,"open":open});
+        let hides = window::hides(ctx);
+        let layout = json!({"mix":mix,"main":main,"open":open,"hidden":hides});
         let transport = written(self.floats.parts.switches());
         let all = [layout, edit, written(self.mix_switches()), transport];
         PARTS.iter().map(|p| p.0.into()).zip(all).collect()
     }
-    fn show_windows(&mut self, ctx: &egui::Context, parts: &BTreeMap<String, Value>) {
+    fn show_windows(&mut self, ctx: &egui::Context, parts: &Parts) {
         // A file can say anything, so only sound places count.
         let place = |v: &Value| {
             let n = |i: usize| v[i].as_f64().map(|n| n as f32).filter(|n| n.abs() < 1e5);
@@ -159,15 +178,28 @@ impl Studio {
                 Some(false) => mix::View::Edit,
                 None => self.view,
             };
-            if let Some((at, size)) = place(&layout["main"]) {
-                window::put_at(ctx, egui::ViewportId::ROOT, (at, size));
+            if let Some(own) = place(&layout["main"]) {
+                window::put_main(ctx, own);
             }
             for (name, shown) in WINDOWS {
                 let own = layout["open"].get(name);
                 *shown(self) = own.is_some();
-                if let Some(own) = own.and_then(place) {
-                    window::put(ctx, egui::Id::new(name), own);
+                if let Some(own) = own
+                    && let Some((at, size)) = place(own)
+                {
+                    // The size that the window asks for, which it had then.
+                    let asked = |n: usize| own[n].as_f64().map(|n| n as f32);
+                    let asked = asked(4).zip(asked(5)).map_or(size, |(x, y)| vec2(x, y));
+                    window::put(ctx, egui::Id::new(name), (asked, at, size));
                 }
+            }
+            // They show, unless this is how it was while they were hidden.
+            match layout["hidden"] == true {
+                true => {
+                    let open = WINDOWS.iter().filter(|w| layout["open"].get(w.0).is_some());
+                    window::conceal(ctx, open.map(|w| egui::Id::new(w.0)).collect());
+                }
+                false => self.floats.asked = true,
             }
         }
         if let Some(edit) = parts.get("edit") {
@@ -192,28 +224,42 @@ impl Studio {
         }
         ctx.request_repaint();
     }
-    fn stored(&self, number: u8) -> Option<&Configuration> {
+    pub(super) fn stored(&self, number: u8) -> Option<&Configuration> {
         let all = &self.doc.as_ref()?.grouping.configurations;
         all.iter().find(|c| c.number == number)
     }
     fn put_configuration(&mut self, done: &str, new: Configuration, old: Option<u8>) -> Result<()> {
-        let (number, layout) = (new.number, new.parts.contains_key("layout"));
-        self.arrange(done, |d| {
-            let all = &mut d.grouping.configurations;
-            all.retain(|c| c.number != new.number && Some(c.number) != old);
-            all.push(new);
-            all.sort_by_key(|c| c.number);
-            Ok(())
-        })?;
-        self.configurations.chosen = Some(number);
-        if layout {
-            self.configurations.active = Some(number);
+        let own = (new.number, new.name.clone());
+        let layout = new.parts.contains_key("layout");
+        let active = self.active_configuration();
+        self.arrange(done, |d| d.put_configuration(new, old))?;
+        let state = &mut self.configurations;
+        state.chosen = Some(own.0);
+        // What was stored before under another number is still the active one.
+        let is = match old {
+            Some(old) => active == Some(old),
+            None => true,
+        };
+        if layout && is {
+            state.active = Some(own);
+        } else if active == old || active == Some(own.0) {
+            state.active = None;
         }
         Ok(())
     }
-    fn drop_configurations(&mut self, keep: impl Fn(&Configuration) -> bool) {
+    /// The number of the one that the windows are like, if it is still there.
+    fn active_configuration(&self) -> Option<u8> {
+        let (number, name) = self.configurations.active.as_ref()?;
+        let own = self.stored(*number)?;
+        (own.name == *name).then_some(*number)
+    }
+    fn drop_configurations(&mut self, keep: impl Fn(u8) -> bool) {
+        let active = self.active_configuration();
+        if active.is_some_and(|n| !keep(n)) {
+            self.configurations.active = None;
+        }
         let done = self.arrange("Cleared window configurations", |d| {
-            d.grouping.configurations.retain(keep);
+            d.keep_configurations(keep);
             Ok(())
         });
         if let Err(e) = done {
@@ -232,7 +278,7 @@ impl Studio {
         if self.doc.is_none() {
             return Ok(());
         }
-        let now = self.windows_now(ctx);
+        let mut now = self.windows_now(ctx);
         let known = |s: &Self, n: u8| {
             let own = s.stored(n).cloned();
             own.ok_or_else(|| format!("there is no window configuration {n}"))
@@ -242,18 +288,23 @@ impl Studio {
                 let own = known(self, n)?;
                 self.show_windows(ctx, &own.parts);
                 let state = &mut self.configurations;
-                (state.before, state.chosen) = (Some(now), Some(n));
+                now.retain(|name, _| own.parts.contains_key(name));
+                (state.before, state.chosen) = (Some((now, state.active.clone())), Some(n));
                 if own.parts.contains_key("layout") {
-                    state.active = Some(n);
+                    state.active = Some((n, own.name.clone()));
                 }
                 self.status = format!("Window configuration {n}: {}", own.name);
             }
             Ask::Undo => {
-                let before = self.configurations.before.replace(now);
-                let Some(before) = before else {
-                    self.configurations.before = None;
+                let state = &mut self.configurations;
+                let Some((before, active)) = state.before.take() else {
                     return Err("no window configuration was recalled yet".into());
                 };
+                now.retain(|name, _| before.contains_key(name));
+                state.before = Some((now, state.active.clone()));
+                if before.contains_key("layout") {
+                    state.active = active;
+                }
                 self.show_windows(ctx, &before);
             }
             Ask::Store(n) => {
@@ -264,12 +315,13 @@ impl Studio {
                     number: n,
                     name: format!("Window Configuration {n}"),
                     comments: String::new(),
-                    parts: now,
+                    parts: seen(now),
                 };
                 self.put_configuration("Stored a window configuration", new, None)?;
             }
             Ask::Update(n) => {
                 let mut own = known(self, n)?;
+                let now = seen(now);
                 for (name, part) in &mut own.parts {
                     if let Some(now) = now.get(name) {
                         part.clone_from(now);
@@ -291,6 +343,7 @@ impl Studio {
             name: format!("Window Configuration {number}"),
             comments: String::new(),
             parts: [true; 4],
+            warned: None,
             error: String::new(),
         });
     }
@@ -304,6 +357,7 @@ impl Studio {
             name: own.name.clone(),
             comments: own.comments.clone(),
             parts: PARTS.map(|p| own.parts.contains_key(p.0)),
+            warned: None,
             error: String::new(),
         };
         self.configurations.dialog = Some(draft);
@@ -312,8 +366,10 @@ impl Studio {
         let Some(mut draft) = self.configurations.dialog.take() else {
             return;
         };
-        let other = self.stored(draft.number).map(|c| c.name.clone());
-        let other = other.filter(|_| draft.old != Some(draft.number));
+        let other = |draft: &Draft| {
+            let other = self.stored(draft.number).map(|c| c.name.clone());
+            other.filter(|_| draft.old != Some(draft.number))
+        };
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut done = ctx.input(|i| i.key_pressed(egui::Key::Enter));
         egui::Modal::new("window configuration".into()).show(ctx, |ui| {
@@ -331,7 +387,7 @@ impl Studio {
                 let edit = ui.add(edit);
                 edit_dialogs::first(ui, &edit);
             });
-            if let Some(other) = other {
+            if let Some(other) = other(&draft) {
                 let text = format!("It takes the place of {other}");
                 ui.colored_label(skin::YELLOW, text);
             }
@@ -354,7 +410,13 @@ impl Studio {
         if cancel {
             return;
         }
-        if done {
+        // Nothing goes that was not named before OK.
+        let gone = other(&draft).map(|_| draft.number);
+        let named = gone == draft.warned || gone.is_none();
+        draft.warned = gone;
+        if done && !named {
+            draft.error = "Press OK again to replace it".into();
+        } else if done {
             match self.finish_configuration(ctx, &draft) {
                 Ok(()) => return,
                 Err(e) => draft.error = e.to_string(),
@@ -368,7 +430,7 @@ impl Studio {
         }
         let was = draft.old.and_then(|n| self.stored(n));
         let was = was.map(|c| c.parts.clone()).unwrap_or_default();
-        let mut parts = self.windows_now(ctx);
+        let mut parts = seen(self.windows_now(ctx));
         // What was stored already stays as it was, until it is updated.
         parts.extend(was);
         let on = |name: &str| {
@@ -394,6 +456,7 @@ impl Studio {
         };
         let all = doc.grouping.configurations.iter();
         let all = all.map(|c| (c.number, c.name.clone())).collect::<Vec<_>>();
+        let active = self.active_configuration();
         ui.menu_button("Configurations", |ui| {
             let list = key_table::button(ui, "Window Configuration List", "Ctrl+Alt+J");
             if ui.add(list.selected(self.configurations.open)).clicked() {
@@ -404,8 +467,6 @@ impl Studio {
                 ui.close();
                 self.new_configuration();
             }
-            let active = self.configurations.active;
-            let active = active.filter(|n| all.iter().any(|c| c.0 == *n));
             let update = egui::Button::new("Update Active Configuration");
             if ui.add_enabled(active.is_some(), update).clicked() {
                 ui.close();
@@ -445,6 +506,7 @@ impl Studio {
         key
     }
     fn configuration_rows(&mut self, ui: &mut egui::Ui) {
+        let active = self.active_configuration();
         let Some(doc) = &self.doc else { return };
         let own = &mut self.configurations;
         let all = doc.grouping.configurations.clone();
@@ -474,7 +536,7 @@ impl Studio {
             .auto_shrink(false)
             .show(ui, |ui| {
                 for one in &all {
-                    let mark = if own.active == Some(one.number) {
+                    let mark = if active == Some(one.number) {
                         "◆"
                     } else {
                         "  "
@@ -502,7 +564,7 @@ impl Studio {
             self.edit_configuration(n);
         }
         if let Some(which) = clear {
-            self.drop_configurations(|c| which.is_some_and(|n| c.number != n));
+            self.drop_configurations(|own| which.is_some_and(|n| own != n));
         }
     }
 }
