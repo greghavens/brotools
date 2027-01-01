@@ -120,6 +120,9 @@ impl Cuts {
     }
     /// Where a grain comes from.
     fn place(&self, part: &Part, n: i64, go_on: &dyn Fn() -> Result<()>) -> Result<i64> {
+        if !(0..=part.count).contains(&n) {
+            return Err("a grain that is not there".into());
+        }
         let at = part.centre(n);
         if n == 0 {
             return Ok(part.source.0);
@@ -309,7 +312,9 @@ impl Sounds {
     pub fn whole(&self, watch: &Watch) -> Result<Vec<Vec<Frame>>> {
         let parts = self.cuts.map.0.windows(2).zip(&self.cuts.parts);
         let parts = parts.filter(|(m, _)| self.cuts.off.is_some() && !Map::straight(m));
-        let parts = parts.map(|(_, part)| part).collect::<Vec<_>>();
+        // Where there are fewer grains, none is searched for.
+        let parts = parts.map(|(_, part)| part).filter(|p| p.count > 3);
+        let parts = parts.collect::<Vec<_>>();
         let all = parts.iter().map(|p| p.count).sum::<i64>().max(1);
         let mut done = 0;
         for part in parts {
