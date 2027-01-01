@@ -22,8 +22,9 @@ const VISITS: usize = 1_000_000;
 const DEPTH: usize = 32;
 /// A waveform in the list has so many columns.
 const COLUMNS: usize = 80;
-/// The longest file that is played, which takes a gigabyte of memory.
-const LONGEST: u64 = 1 << 27;
+/// Source length representable by the audio reader. Disk pages keep
+/// preview memory independent of the length of the decoded samples.
+const LONGEST: u64 = u32::MAX as u64;
 const PLACES: f32 = 130.;
 const ROW: f32 = 16.;
 /// A search has so many rows at most.
@@ -1741,6 +1742,7 @@ impl Studio {
         let own = self.doc.as_ref().map(|d| d.sample_rate);
         let plays = self.io.output_rates();
         let (own, name) = (own.filter(|_| !plays.is_empty()), path.clone());
+        let limit = self.pool.limit;
         let job = Job::new(move |stop, out| {
             let load = || -> Result<_> {
                 brotools_engine::learn(&name, &|| stop.load(Relaxed))?;
@@ -1750,7 +1752,7 @@ impl Studio {
                 if let Some(own) = other.filter(|own| *own != spec.sample_rate)
                     && frames_at(frames, spec.sample_rate, own) <= LONGEST
                 {
-                    let folder = tempfile::tempdir()?;
+                    let folder = tempfile::tempdir_in(brotools_engine::audio_cache_directory()?)?;
                     let (reserved, watch) = (Default::default(), Watch::default());
                     let how = (own, Quality::Good);
                     let made =
@@ -1761,6 +1763,7 @@ impl Studio {
                 let mut one = Session::stems(&project, std::slice::from_ref(&file))?;
                 let mut clip = one.tracks.remove(0).clips.remove(0);
                 let mut pool = MediaPool::default();
+                pool.limit = limit;
                 let read = pool.read(&file, LONGEST, &|| stop.load(Relaxed))?;
                 let (rate, frames, digest) = read;
                 one.sample_rate = rate;

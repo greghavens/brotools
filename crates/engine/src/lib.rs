@@ -30,7 +30,7 @@ pub use crossfade::FadeShape;
 mod delays;
 pub use delays::{DelayProps, Timing, Waits, delay_limit};
 mod disk;
-pub use disk::hold_recordings;
+pub use disk::{audio_cache_directory, hold_recordings};
 /// Components are compared independently, including on simultaneous changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceStamp {
@@ -1016,15 +1016,28 @@ fn mismatch(path: &Path) -> String {
     )
 }
 fn samples<R: std::io::Read>(
-    mut r: hound::WavReader<R>,
+    r: hound::WavReader<R>,
     hz: u32,
     stop: &dyn Fn() -> bool,
 ) -> Result<(Vec<Frame>, bool)> {
+    let mut frames = Vec::new();
+    let wide = sample_frames(r, hz, stop, |frame| {
+        frames.push(frame);
+        Ok(())
+    })?;
+    Ok((frames, wide))
+}
+fn sample_frames<R: std::io::Read>(
+    mut r: hound::WavReader<R>,
+    hz: u32,
+    stop: &dyn Fn() -> bool,
+    mut output: impl FnMut(Frame) -> Result<()>,
+) -> Result<bool> {
     let s = r.spec();
     if s.sample_rate != hz || !(1..=2).contains(&s.channels) {
         return Err("expected mono or stereo audio at the rate of the session".into());
     }
-    let mut frames = Vec::new();
+    let mut left = None;
     let mut push = |i: usize, x: f32| -> Result<()> {
         if i.is_multiple_of(1 << 16) && stop() {
             return Err("no longer wanted".into());
@@ -1032,10 +1045,12 @@ fn samples<R: std::io::Read>(
         if !x.is_finite() {
             return Err("non-finite WAV sample".into());
         }
-        if s.channels == 1 || i.is_multiple_of(2) {
-            frames.push([x, x])
+        if s.channels == 1 {
+            output([x, x])?;
+        } else if let Some(first) = left.take() {
+            output([first, x])?;
         } else {
-            frames[i / 2][1] = x
+            left = Some(x);
         }
         Ok(())
     };
@@ -1052,7 +1067,10 @@ fn samples<R: std::io::Read>(
             }
         }
     }
-    Ok((frames, s.channels == 2))
+    if left.is_some() {
+        return Err("incomplete stereo frame".into());
+    }
+    Ok(s.channels == 2)
 }
 
 enum Source {

@@ -409,12 +409,13 @@ fn load(
     [left, most]: [u64; 2],
     cache: &Arc<disk::Cache>,
 ) -> Result<(Media, bool)> {
-    // What is wrong with a file is told by whoever decodes it.
-    let layout = wav::layout(File::open(path)?).ok().flatten();
-    if layout.is_some_and(|l| disk::size(l.frames) > left.min(most))
-        && let Some(own) = disk::Recording::open(path, hz, expected, cache)?
-    {
-        return Ok(own);
+    let frames = wav::open(path)?.duration() as usize;
+    if disk::size(frames) > left.min(most) {
+        let (hash, file) = assets::Verified::new(File::open(path)?, path, &|| false)?;
+        if expected.is_some_and(|e| *e != hash) {
+            return Err(super::mismatch(path).into());
+        }
+        return disk::Recording::verified(path, hz, file, cache, u64::MAX, &|| false);
     }
     let (audio, wide) = decode(path, hz, expected)?;
     Ok((Media::held(Arc::new(audio)), wide))
@@ -497,7 +498,7 @@ impl MediaPool {
         self.warped.clear();
     }
 
-    /// Takes in one file ahead of a player for it, which then reads it no more. It can
+    /// Verifies one file ahead of a player. Long files use disk pages. It can
     /// have so many frames, and `stop` ends this. Tells its rate, its frames and its
     /// identity.
     pub fn read(
@@ -512,19 +513,31 @@ impl MediaPool {
             true => Ok(()),
             false => Err("this file is too long to be played here"),
         };
-        short(wav::open(&path)?.duration())?;
+        let header = wav::open(&path)?;
+        short(header.duration())?;
+        let rate = header.spec().sample_rate;
+        let [left, single] = self.left();
+        let large = disk::size(header.duration() as usize) > left.min(single);
+        drop(header);
         let (digest, file) = assets::Verified::new(File::open(&path)?, &path, stop)?;
-        let reader = wav::stream(file)?;
-        short(reader.duration())?;
-        let rate = reader.spec().sample_rate;
-        let (audio, wide) = samples(reader, rate, stop)?;
+        let (audio, wide) = if large {
+            disk::Recording::verified(&path, rate, file, &self.cache, most, stop)?
+        } else {
+            let reader = wav::stream(file)?;
+            short(reader.duration())?;
+            if disk::size(reader.duration() as usize) > left.min(single) {
+                return Err("recording grew while preparing preview".into());
+            }
+            let (audio, wide) = samples(reader, rate, stop)?;
+            (Media::held(Arc::new(audio)), wide)
+        };
         let frames = audio.len() as u64;
         let new = Cached {
             digest: Some(digest.clone()),
             tiles: HashMap::new(),
             stamp,
             wide,
-            audio: Media::held(Arc::new(audio)),
+            audio,
             summary: Default::default(),
         };
         self.files.insert((path, rate), new);
