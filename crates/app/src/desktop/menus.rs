@@ -45,6 +45,13 @@ impl Studio {
         };
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
+                if ui.button("Dashboard…").clicked() {
+                    self.dashboard.open = open;
+                    if !open {
+                        self.view = mix::View::Edit;
+                    }
+                    ui.close();
+                }
                 if ui
                     .add_enabled(true, key_table::button(ui, "New…", "Ctrl+N"))
                     .clicked()
