@@ -1,7 +1,7 @@
-//! File > Export > Pro Tools Session. The new session is written into a hidden folder
+//! File > Export > PTX Session. The new session is written into a hidden folder
 //! first, and gets its name once the user has seen what it will not have.
 use super::*;
-use brotools_session_import::{Export, export_pro_tools};
+use brotools_session_import::{Export, export_ptx};
 
 type Compacted = std::result::Result<(Session, Vec<brotools_engine::NewFile>), String>;
 pub(super) enum Exporting {
@@ -76,7 +76,7 @@ impl Studio {
         let dialog = FileDialog::new()
             .set_title("Choose a name for the new session folder")
             .set_directory(self.path.parent().unwrap_or(Path::new(".")))
-            .set_file_name(format!("{name} - Pro Tools"));
+            .set_file_name(format!("{name} - PTX"));
         if let Some(to) = dialog.save_file()
             && let Err(e) = self.export_to(to)
         {
@@ -87,8 +87,8 @@ impl Studio {
         self.commit_pending_mix();
         let doc = self.doc.clone().ok_or("open a session")?;
         let (project, pool) = (self.path.clone(), self.pool.clone());
-        let job = move || export_pro_tools(&doc, (&project, &pool), &to).map_err(|e| e.to_string());
-        let worker = thread::Builder::new().name("pro-tools-export".into());
+        let job = move || export_ptx(&doc, (&project, &pool), &to).map_err(|e| e.to_string());
+        let worker = thread::Builder::new().name("ptx-export".into());
         self.exporting = Some(Exporting::Writing(worker.spawn(job)?));
         Ok(())
     }
@@ -153,7 +153,7 @@ impl Studio {
             Some(Exporting::Writing(job)) if !job.is_finished() => {
                 ctx.request_repaint_after(Duration::from_millis(50));
                 egui::Modal::new("export".into()).show(ctx, |ui| {
-                    ui.heading("Export Pro Tools Session");
+                    ui.heading("Export PTX Session");
                     ui.label("Copying the audio files and writing the session");
                 });
                 self.exporting = Some(Exporting::Writing(job));
@@ -177,8 +177,8 @@ impl Studio {
         let mut save = false;
         egui::Modal::new("export".into()).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 100.).clamp(420., 720.));
-            ui.heading("Export Pro Tools Session");
-            ui.label("Such a file has not been opened in Pro Tools itself yet. Keep this session.");
+            ui.heading("Export PTX Session");
+            ui.label("PTX exports have not been verified in the original application. Keep this session.");
             if made.missing.is_empty() {
                 ui.label("Everything in this session goes along.");
             } else {
