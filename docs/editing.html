@@ -473,6 +473,7 @@
 <li><strong>Zoom Toggle Follows Edit Selection</strong>: when you select on another track, that track becomes the high one. Several tracks that share the window stay as they are.</li>
 </ul>
 <h2 id="clipboard">Clipboard</h2>
+<p>Copy a time selection containing markers. Place the insertion or select a destination range and choose <strong>Edit → Paste Special → Merge Markers</strong>. The copied point markers keep their names, comments and relative positions. Each receives a new number. Existing markers and audio stay in place. Saved ranges, timeless locations and markers at the end boundary are excluded.</p>
 <p>Select a clip or a range. Use <kbd>Ctrl</kbd> or <kbd>Command</kbd> together with <kbd>C</kbd> to copy, <kbd>X</kbd> to cut, <kbd>V</kbd> to paste at the cursor, or <kbd>D</kbd> to duplicate immediately after the event. Click an empty part of another audio lane to redirect a paste. With a range selected in an <a href="mixing.html#copy-automation-in-lanes">automation lane</a>, the same keys work on its automation.</p>
 <figure class="shot"><img src="img/edit-menu-1000.webp" srcset="img/edit-menu-1000.webp 1000w" sizes="(max-width: 860px) 92vw, 720px" width="1000" height="760" alt="The Edit menu with Cut, Copy, Paste and Duplicate and their keys." loading="lazy"></figure>
 <p>The clipboard holds a project-local reference to the source with trims, fades, mute and gain. Overlapping clips sum. Split stereo pairs transfer together in left/right order.</p>
