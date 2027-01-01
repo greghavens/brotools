@@ -2,6 +2,43 @@
 use super::{Notes, Result, Session, midi::Score};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MidiDynamics {
+    pub percent: u16,
+    pub minimum: u8,
+    pub maximum: u8,
+}
+impl Default for MidiDynamics {
+    fn default() -> Self {
+        Self {
+            percent: 100,
+            minimum: 1,
+            maximum: 127,
+        }
+    }
+}
+impl MidiDynamics {
+    pub fn plain(&self) -> bool {
+        *self == Self::default()
+    }
+    fn valid(&self) -> bool {
+        self.percent <= 200
+            && self.minimum > 0
+            && self.minimum <= self.maximum
+            && self.maximum <= 127
+    }
+    /// For note-ons only. The live monitor uses the same bounded arithmetic.
+    pub fn apply(self, value: u8, offset: i16) -> u8 {
+        if value == 0 || !self.valid() {
+            return value;
+        }
+        let delta = (i32::from(value) - 64) * i32::from(self.percent);
+        let scaled = (delta + delta.signum() * 50) / 100;
+        (64 + scaled + i32::from(offset)).clamp(self.minimum.into(), self.maximum.into()) as u8
+    }
+}
+
 /// Grid is a note denominator (zero disables it). Delay uses 960 ticks per quarter.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,6 +54,8 @@ pub struct MidiProperties {
     pub random: u8,
     pub duration: u16,
     pub delay: i32,
+    #[serde(skip_serializing_if = "MidiDynamics::plain")]
+    pub dynamics: MidiDynamics,
     pub velocity: i16,
     pub transpose: i16,
 }
@@ -34,6 +73,7 @@ impl Default for MidiProperties {
             random: 0,
             duration: 100,
             delay: 0,
+            dynamics: MidiDynamics::default(),
             velocity: 0,
             transpose: 0,
         }
@@ -62,7 +102,8 @@ impl MidiProperties {
             || !(1..=400).contains(&self.duration)
             || self.delay.unsigned_abs() > 38400
             || self.transpose.unsigned_abs() > 127
-            || self.velocity.unsigned_abs() > 126
+            || !self.dynamics.valid()
+            || self.velocity.unsigned_abs() > 127
         {
             return Err("invalid MIDI Real-Time Properties".into());
         }
@@ -259,7 +300,7 @@ impl Session {
                     return Err("transposed MIDI note is out of range".into());
                 }
                 note.key.1 = key as u8;
-                note.velocity = (i16::from(note.velocity) + controls.velocity).clamp(1, 127) as u8;
+                note.velocity = controls.dynamics.apply(note.velocity, controls.velocity);
             }
             Ok(())
         })
