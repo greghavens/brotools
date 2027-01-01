@@ -175,7 +175,7 @@ impl Preferences {
             Some("samples") => self.delay_ms = false,
             _ => {}
         }
-        if let Ok(keys) = key_table::Own::read(saved["editing"][KEYS].clone()) {
+        if let Ok((keys, _)) = key_table::Own::read(saved["editing"][KEYS].clone()) {
             self.keys = Arc::new(keys);
         }
         self.usual.read(&saved);
