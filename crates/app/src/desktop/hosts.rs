@@ -507,6 +507,7 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
         let mut group = "";
         let values = ui.id().with(("widest value", kept.instance));
         let mut widest = ui.data(|d| d.get_temp(values)).unwrap_or(0_f32);
+        let mut names = Vec::new();
         let knobs = hosting.knobs();
         for knob in knobs.iter().filter(|k| !k.kind.hidden) {
             if knob.group != group {
@@ -546,10 +547,16 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
                 };
                 ui.add(slider)
             });
-            // The names stand in one column, behind the widest value.
             widest = widest.max(set.response.rect.right() - place.left());
-            let name = place.left() + widest + 8.;
-            let name = place.with_min_x(name.min(place.right()));
+            names.push((place, knob, set.inner));
+            if value != before {
+                kept.values.insert(knob.id, knob.fits(value));
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(values, widest));
+        // They stand in one column, behind the widest value.
+        for (place, knob, set) in names {
+            let at = place.left() + widest + 8.;
             let ink = match knob.kind.shows {
                 true => DIM,
                 false => ui.visuals().text_color(),
@@ -559,16 +566,11 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
             let mut part = ui.new_child(
                 egui::UiBuilder::new()
                     .id_salt(("name", knob.id))
-                    .max_rect(name)
+                    .max_rect(place.with_min_x(at.min(place.right())))
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            let text = part.add(text);
-            set.inner.labelled_by(text.id);
-            if value != before {
-                kept.values.insert(knob.id, knob.fits(value));
-            }
+            set.labelled_by(part.add(text).id);
         }
-        ui.data_mut(|d| d.insert_temp(values, widest));
     });
 }
 
