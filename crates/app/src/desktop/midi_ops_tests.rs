@@ -356,6 +356,50 @@ fn times(w: &Shown) -> Vec<(u64, u64)> {
 }
 #[test]
 fn quantize_moves_notes_with_a_page_or_a_key() -> Result<()> {
+    use brotools_engine::{Groove, GrooveOptions};
+    let mut owner = window()?;
+    let dir = tempfile::tempdir()?;
+    owner.studio.rack.shelf = presets::Shelf::at(dir.path());
+    let ctx = egui::Context::default();
+    owner.studio.offer_grooves(&ctx);
+    let original: Groove = serde_json::from_str(
+        r#"{"version":1,"bars":1,"beats":4,"unit":4,"step":3840,"comment":"original","hits":[{"offset":1,"velocity":90}]}"#,
+    )?;
+    let source = grooves::Chosen {
+        name: grooves::CLIPBOARD.into(),
+        path: None,
+        groove: Arc::new(original),
+    };
+    let options = GrooveOptions {
+        timing: (true, 200),
+        duration: (true, 33),
+        velocity: (false, 65),
+        pre: true,
+    };
+    let mut saved = source.save_copy(&ctx, "Live/Tight", "annotated", options)?;
+    assert_eq!(source.groove.comment, "original");
+    assert_eq!(source.groove.options, None);
+    saved.groove = Arc::new(grooves::read(saved.path.as_ref().unwrap())?);
+    assert_eq!(saved.groove.comment, "annotated");
+    let mut settings = Settings {
+        groove: Some(saved),
+        ..Default::default()
+    };
+    let defaults = settings.options();
+    settings.recall_options();
+    assert_eq!(settings.options(), defaults);
+    settings.recall = true;
+    settings.recall_options();
+    assert_eq!(settings.options(), options);
+    settings.groove = Some(source.clone());
+    settings.recall_options();
+    assert_eq!(settings.options(), options);
+    let mut invalid = (*source.groove).clone();
+    invalid.options = Some(GrooveOptions {
+        velocity: (false, 201),
+        ..options
+    });
+    assert!(invalid.check().is_err());
     let mut w = window()?;
     let before = w.studio.doc.clone();
     mark(&mut w, 0..48_000, (2, 2));
