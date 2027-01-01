@@ -169,6 +169,12 @@
 <p>A 44.1 kHz file plays at the right speed and pitch in a 48 kHz session, and so does any other. Choose it with <strong>File → Import → Audio</strong>, drop it on the window or drag it in from the Workspace. Bro Tools converts it into a copy in the <code>Audio Files</code> folder of the session and leaves your file as it is. Save the session first, so that it has such a folder.</p>
 <p><strong>Import → Audio</strong> lists the files with their rates and ticks <strong>Convert</strong> for those that need it. Take a tick away to leave that file out. <strong>Conversion Quality</strong> goes from <strong>Low</strong>, the fastest, to <strong>Tweak Head</strong>, the slowest. For files that you drag in, choose it under <strong>Setup → Preferences → Processing</strong>. <strong>Better</strong> is set already. It changes nothing you can hear up to 20 kHz, and whatever does not belong to the sound stays more than 120 dB below it. <strong>Low</strong> and <strong>Good</strong> take some of the highest treble away.</p>
 <p>The copy lasts as long as the original, to the sample. Its time stamp, markers and loops stay at their times, so <strong>Import → Audio at Original Time</strong> puts it where it was recorded. It has 24 bits, or 32-bit float if the original has or if a peak would not fit otherwise. What plays goes on while it converts, and you can cancel at any time.</p>
+<h2 id="flac-and-mp3">FLAC and MP3 files</h2>
+<p>FLAC and MP3 files come in the same ways: with <strong>File → Import → Audio</strong>, dropped on the window, or from the Workspace, which shows and plays them too. What they hold goes into a WAV file in the <code>Audio Files</code> folder, at the sample rate of the session, and your file stays as it is. Save the session first.</p>
+<ul>
+  <li><strong>FLAC</strong>, mono or stereo with up to 24 bits, comes in without any loss. With 32 bits it becomes 32-bit float. Bro Tools checks the audio against the checksum in the file and refuses one that is damaged.</li>
+  <li><strong>MP3</strong> comes in at any bit rate, constant or variable. If the program that made the file noted the silence it added at both ends, that is taken off again. Parts of a damaged file that cannot be read are silent.</li>
+</ul>
 <h2 id="clip-list">Clip List</h2>
 <p>The Clip List on the right names every recording in the session. Whole files are in bold, and those that cannot be found are dimmed and slanted. A clip stays in the list when you delete it from its track. Parts of one recording that share a name show which part they are.</p>
 <p>Click a name to go to its first clip. Hold <kbd>Shift</kbd> to select everything up to another name, or Ctrl to add and take away single ones (Command on a Mac). Alt-click a name to hear the clip by itself while playback is stopped, and again to end that.</p>
@@ -485,6 +491,7 @@
       <a href="#toolbar">Toolbar</a>
       <a href="#workspace">Workspace</a>
       <a href="#sample-rates">Other sample rates</a>
+      <a href="#flac-and-mp3">FLAC and MP3 files</a>
       <a href="#clip-list">Clip List</a>
       <a href="#timeline-selection">Timeline selection</a>
       <a href="#keyboard-focus">Keyboard Focus</a>
