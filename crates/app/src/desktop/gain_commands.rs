@@ -58,12 +58,17 @@ pub(super) fn menu(
     }
     asked
 }
-/// These clips with all that belongs to them. Each has to show, and to have audio.
-fn members(doc: &Session, clips: &Clips) -> Result<Clips> {
+/// These clips with all that belongs to them. Each has to show.
+fn shown(doc: &Session, clips: &Clips) -> Result<Clips> {
     let all = doc.whole_clips(clips)?;
-    if edits::hidden(doc, &all)? {
-        return Err(edits::HIDDEN.into());
+    match edits::hidden(doc, &all)? {
+        true => Err(edits::HIDDEN.into()),
+        false => Ok(all),
     }
+}
+/// The same where each has to have audio too.
+fn members(doc: &Session, clips: &Clips) -> Result<Clips> {
+    let all = shown(doc, clips)?;
     match all
         .iter()
         .any(|&(t, c)| doc.tracks[t].clips[c].holds_notes())
@@ -173,7 +178,7 @@ impl Studio {
             if clips.is_empty() {
                 return Err("place the cursor in a clip".into());
             }
-            return match doc.add_clip_gain_points(&members(doc, &clips)?, at)? {
+            return match doc.add_clip_gain_points(&shown(doc, &clips)?, at)? {
                 true => Ok(("Added a clip gain point".into(), vec![])),
                 false => Err("there is a clip gain point already".into()),
             };
