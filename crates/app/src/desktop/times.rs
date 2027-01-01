@@ -126,6 +126,7 @@ pub(super) struct Window {
     filled: Option<(Units, u64, i64)>,
     seen: Option<Seen>,
     film: brotools_engine::timecode::Film,
+    clock: (brotools_engine::timecode::Timecode, u32),
     /// The next bar to get a meter, though the cursor may not go that far.
     next: Option<u64>,
     /// What the number of new bars was worked out for, and what came out.
@@ -181,6 +182,7 @@ impl Default for Window {
             filled: None,
             seen: None,
             film: Default::default(),
+            clock: Default::default(),
             next: None,
             fitted: None,
         }
@@ -197,7 +199,13 @@ impl Window {
         }
         let film_changed = self.film != bars.film;
         self.film = bars.film;
-        if moved || self.units != units || (film_changed && units == Units::Feet) {
+        let clock = (bars.code, doc.sample_rate);
+        let clock_changed = self.clock != clock;
+        self.clock = clock;
+        let changed = |scale| {
+            (film_changed && scale == Units::Feet) || (clock_changed && scale == Units::Timecode)
+        };
+        if moved || self.units != units || changed(units) {
             self.units = units;
             let (from, mut to) = (seen.range.start, seen.range.end);
             if from == to {
@@ -213,7 +221,7 @@ impl Window {
         let scale = *self.scale.get_or_insert(units);
         let start = doc.song.as_ref().map_or(0, |s| s.start);
         let now = (scale, start, bars.number(1));
-        if self.filled != Some(now) || (film_changed && scale == Units::Feet) {
+        if self.filled != Some(now) || changed(scale) {
             self.start = rulers::show(scale, start, bars);
             self.filled = Some(now);
         }
@@ -872,6 +880,27 @@ mod tests {
             assert_eq!(window.frames, Some(0..24_000));
         }
         Ok(())
+    }
+    #[test]
+    fn timecode_refreshes_without_moving_the_selection() {
+        use brotools_engine::timecode::Rate;
+        let mut win = Window::default();
+        let mut doc = blank();
+        let score = Default::default();
+        for (index, start) in [(0, 0), (0, 100), (4, 100)] {
+            doc.timecode.rate = Rate::ALL[index].0;
+            doc.timecode.start = start;
+            let bars = Bars::new(&doc, &score);
+            win.follow(&doc, &bars, 1..32001, Units::Timecode);
+            assert_eq!(win.from, rulers::show(Units::Timecode, 1, &bars));
+            assert_eq!(win.until, rulers::show(Units::Timecode, 32001, &bars));
+            assert_eq!(win.start, rulers::show(Units::Timecode, 0, &bars));
+            assert_eq!(
+                win.length,
+                rulers::show_length(Units::Timecode, 1, 32001, &bars)
+            );
+            assert_eq!(win.frames, Some(1..32001));
+        }
     }
     #[test]
     fn redefining_film_refreshes_an_open_time_window() {
