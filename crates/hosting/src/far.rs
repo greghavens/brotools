@@ -8,7 +8,7 @@ use super::{
     wire::{BLOCK, Block},
 };
 use brotools_engine::plugins::{Now, Outside};
-use rtrb::{Consumer, Producer};
+use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 /// Blocks that can be on their way at once.
@@ -109,6 +109,11 @@ impl Far {
             drive: Drive::default(),
             helper: 0,
         }
+    }
+    /// Goes on with the helper that another has played, if there are these from that.
+    pub fn go_on(&mut self, turn: u32, number: u64) {
+        (self.fill.turn, self.fill.number) = (turn, number);
+        self.begin();
     }
     /// What was begun is not sent, and what is on its way not heard.
     fn begin(&mut self) {
@@ -229,14 +234,17 @@ impl Outside for Far {
 }
 impl Drop for Far {
     fn drop(&mut self) {
-        self.status.gone.store(true, Relaxed);
+        // For the next to play, if the helper stays for its window.
+        let to = std::mem::replace(&mut self.to, RingBuffer::new(1).0);
+        let from = std::mem::replace(&mut self.from, RingBuffer::new(1).1);
+        self.status
+            .put_down(to, from, (self.fill.turn, self.fill.number));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtrb::RingBuffer;
 
     const LEAD: usize = 2;
     struct Desk {
