@@ -750,7 +750,9 @@ pub(super) fn insert(ui: &mut egui::Ui, place: Rect, track: &Track, n: usize) ->
                     if let Some(id) = plugins::families(ui, None) {
                         ask = Some(Ask::Wire(mix::Wire::Insert(usize::MAX, id)));
                     }
-                    if let Some(new) = hosts::menu(ui) {
+                    if let Some(new) =
+                        hosts::menu(ui, track.kind() == brotools_engine::Kind::Instrument)
+                    {
                         ask = Some(Ask::Wire(mix::Wire::Found(usize::MAX, Box::new(new))));
                     }
                 });

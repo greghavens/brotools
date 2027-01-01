@@ -1240,7 +1240,7 @@ impl Look<'_> {
                     false => Change::Replace(slot, id),
                 }));
             }
-            if let Some(new) = hosts::menu(ui) {
+            if let Some(new) = hosts::menu(ui, track.kind() == brotools_engine::Kind::Instrument) {
                 let at = (!empty).then_some(slot);
                 wish = Some(Wish::Chain(Change::Found(at, Box::new(new))));
             }

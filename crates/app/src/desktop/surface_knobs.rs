@@ -471,9 +471,7 @@ impl Studio {
                 let (what, fits): (_, fn(&Insert) -> bool) = match button {
                     Button::AssignEq => ("EQ", |i| family(i) == "eq"),
                     Button::AssignDynamics => ("dynamics", |i| family(i) == "dynamics"),
-                    _ => ("instrument", |i| {
-                        spec(&i.plugin).is_some_and(|s| s.role == Role::Instrument)
-                    }),
+                    _ => ("instrument", |i| i.role() == Some(Role::Instrument)),
                 };
                 let doc = self.doc.as_ref();
                 let track = doc.zip(track).and_then(|(d, i)| d.tracks.get(i));
