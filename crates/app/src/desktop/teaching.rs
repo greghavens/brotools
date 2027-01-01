@@ -13,6 +13,7 @@ const MOVES: usize = 3;
 const MOST_STRIPS: u8 = 16;
 
 type Part = (&'static str, fn(u8) -> Action);
+const LOST: &str = "The port was lost or sent too much. Move it again.";
 /// What a strip can have.
 const PARTS: [Part; 6] = [
     ("Fader", Action::Fader),
@@ -134,6 +135,24 @@ fn called(does: Action) -> String {
         _ => "another control".into(),
     }
 }
+/// What a button does, also one that cannot be taught here.
+fn named(button: Button) -> String {
+    let known = OTHERS.iter().find(|o| o.1 == Action::Button(button));
+    match (button, known) {
+        (Button::Nothing, _) => "switched off".into(),
+        (_, Some((name, _))) => (*name).into(),
+        _ => {
+            let mut words = String::new();
+            for c in format!("{button:?}").chars() {
+                if c.is_uppercase() && !words.is_empty() {
+                    words.push(' ');
+                }
+                words.push(c);
+            }
+            words
+        }
+    }
+}
 /// The ways a control like this can be read.
 fn ways(c: &Control) -> &'static [(Mode, &'static str)] {
     const KNOB: [(Mode, &str); 4] = [
@@ -237,6 +256,11 @@ impl Lesson {
         let mut board = open(&self.board);
         (board.gesture, board.bytes) = (NEXT.fetch_add(1, Relaxed), Some(vec![]));
     }
+    /// Whether the port listens for this gesture by now.
+    fn is_ready(&self) -> bool {
+        let board = open(&self.board);
+        board.taken == board.gesture
+    }
     fn stop(&mut self) {
         (self.waits, self.warned) = (false, false);
         (self.found, self.asks, self.learn) = (None, None, Learn::default());
@@ -279,15 +303,16 @@ impl Lesson {
         };
         let Some(bytes) = bytes else {
             self.begin();
-            self.said = "The port was lost or sent too much. Move it again.".into();
+            self.said = LOST.into();
             return;
         };
-        self.learn.feed(&bytes);
         let now = Instant::now();
-        if self.found.is_none() {
-            self.found = self.moving().map(|c| (c, 0, now));
-            if self.found.is_some() {
-                self.since = now;
+        for b in bytes {
+            self.learn.feed(&[b]);
+            if self.found.is_none()
+                && let Some(first) = self.moving()
+            {
+                (self.found, self.since) = (Some((first, 0, now)), now);
             }
         }
         let over = self.since.elapsed() >= LONGEST;
@@ -309,6 +334,12 @@ impl Lesson {
         let Some((control, ..)) = self.found else {
             return;
         };
+        // It can have broken off since it was heard last.
+        if open(&self.board).bytes.take().is_none() {
+            self.begin();
+            self.said = LOST.into();
+            return;
+        }
         let mode = match control.does {
             Action::Pan(_) => self.learn.guess(&control),
             Action::Jog => self.learn.guess(&control).filter(|m| *m != Mode::Absolute),
@@ -343,6 +374,7 @@ impl Lesson {
     fn cell(&mut self, ui: &mut egui::Ui, does: Action) {
         let chosen = self.chosen == Some(does);
         let words = match self.at(does) {
+            _ if chosen && self.waits && !self.is_ready() => "Wait…".into(),
             _ if chosen && self.waits => "Move it…".into(),
             _ if chosen && self.asks.is_some() => "Choose how…".into(),
             Some(c) => told(c),
@@ -390,6 +422,7 @@ impl Lesson {
             ui.strong(called(does));
             if self.waits {
                 ui.label(match does {
+                    _ if !self.is_ready() => "Wait for the port.",
                     Action::Pan(_) | Action::Jog => "Turn it to the right and back, then let go.",
                     Action::Fader(_) => "Move it up and down, then let go.",
                     _ => "Press it once.",
@@ -431,9 +464,9 @@ impl Lesson {
         if let Action::Button(button) = does
             && let Some(other) = self.draft.remap.get(&button).filter(|b| **b != button)
         {
-            let other = called(Action::Button(*other));
+            let other = named(*other);
             ui.weak(format!(
-                "The file it came from makes this {other}. Clear All ends that."
+                "By the file it came from, this is {other}. Clear All ends that."
             ));
         }
     }

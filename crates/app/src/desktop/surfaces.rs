@@ -38,6 +38,8 @@ struct Board {
     turn: u64,
     /// The gesture that is waited for, or zero. What the unit sends is for that alone.
     gesture: u64,
+    /// The last one that the thread has begun with.
+    taken: u64,
     /// None if that is not whole.
     bytes: Option<Vec<u8>>,
     /// What it was taught, to go on with.
@@ -118,6 +120,8 @@ fn run<P: Ports>(
         if std::mem::replace(&mut last, is) != is {
             // What waits belongs to what was before. Only what was held ends.
             events = driver.listen(now).1;
+            open(board).taken = is.1;
+            ctx.request_repaint();
         }
         if let Some(Err(e)) = fresh.map(|p| driver.take_up(&p, now)) {
             eprintln!("Control surface: {e}");
@@ -135,7 +139,13 @@ fn run<P: Ports>(
                 ctx.request_repaint();
             }
         } else {
-            events.extend(driver.poll(now));
+            // Teaching can begin while the port is read.
+            events.extend(driver.poll_through(now, &|heed| {
+                let board = open(board);
+                if board.turn == is.0 {
+                    heed();
+                }
+            }));
         }
         if !events.is_empty() {
             sent += 1;
