@@ -118,6 +118,23 @@ fn flags_are_dragged_in_the_ruler_alone_or_together() -> Result<()> {
     let from = pos2(song.at(0., 0, 0.).x + 3., tracks::RULER * 2. + 5.);
     let to = pos2(song.at(0.56, 0, 0.).x, from.y);
     let keys = start::START | Modifiers::SHIFT;
+    select(&mut song, 2000..8000);
+    song.run(vec![Event::PointerMoved(from)], keys);
+    song.run(vec![button(from, true, keys)], keys);
+    song.run(vec![Event::PointerMoved(to)], keys);
+    song.run(
+        vec![Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: keys,
+        }],
+        keys,
+    );
+    song.run(vec![button(to, false, keys)], keys);
+    assert_eq!(song.studio.doc.as_ref(), Some(&before));
+    assert_eq!(song.studio.time_range(), Some(2000..8000));
     song.run(vec![Event::PointerMoved(from)], keys);
     song.run(vec![button(from, true, keys)], keys);
     song.run(vec![Event::PointerMoved(to)], keys);
@@ -130,6 +147,7 @@ fn flags_are_dragged_in_the_ruler_alone_or_together() -> Result<()> {
         song.studio.status
     );
     assert_eq!(moved.tracks, before.tracks);
+    assert_eq!(song.studio.time_range(), Some(2000..8000));
     song.studio.run(Action::Undo(false))?;
     assert_eq!(song.studio.doc, Some(before));
     select(&mut w, 19_200..28_800);
