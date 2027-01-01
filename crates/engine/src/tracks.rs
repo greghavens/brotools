@@ -496,10 +496,7 @@ impl Session {
                 false => self.joined_mutes(&self.reaching(i)),
             };
             let keyed = keys.contains(track.name.as_str());
-            if track.is_master() {
-                // There is no button that could open it again.
-                (track.mute, track.mute_points) = (false, Default::default());
-            }
+            track.stay_open();
             track.fold_mutes(self.sample_rate, keyed, &mut made)?;
         }
         Ok(Cow::Owned(out))
@@ -558,8 +555,8 @@ impl Session {
         out.gain = self.fader(i);
         // What plays into its key inputs has been through this already.
         out.routing.gate = Default::default();
-        let silent = self.reaching(i).iter().any(|&n| self.tracks[n].mute);
-        out.mute |= silent && !self.tracks[i].is_master();
+        out.mute |= self.reaching(i).iter().any(|&n| self.tracks[n].mute);
+        out.stay_open();
         for (to, own) in out
             .routing
             .sends
