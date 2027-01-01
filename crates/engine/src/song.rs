@@ -345,7 +345,9 @@ impl Session {
             doc.identify(first.0..last.0, ends.0, ends.1, between)?;
             if stay {
                 let new = Score::compile(doc)?;
-                doc.slide_ticks(0..0, held(&old, &new)?, true, false)?;
+                let all = 0..doc.tracks.len();
+                doc.slide_ticks(0..0, held(&old, &new)?, &all.clone().collect(), false)?;
+                doc.set_placed(all);
             }
             doc.sounds(&heard)
         })
@@ -486,7 +488,7 @@ impl Session {
 /// Where ticks of the old bars go in the new ones to be heard at the same time.
 /// Halfway between two ticks it is the later one, unless a note that begins
 /// there would then have no length.
-fn held<'a>(old: &'a Score, new: &'a Score) -> Result<impl Fn(u64) -> Result<u64> + 'a> {
+pub(super) fn held<'a>(old: &'a Score, new: &'a Score) -> Result<impl Fn(u64) -> Result<u64> + 'a> {
     let start = new.frame_at_tick(0)?;
     let near = move |frame: u64| match frame <= start {
         true => Ok(0),
