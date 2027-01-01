@@ -1702,6 +1702,58 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn digi_channel_controls_follow_the_selected_strip_and_window() -> Result<()> {
+        use brotools_engine::plugins::Insert;
+        use brotools_surface::On;
+        let mut studio = studio();
+        let mut doc = studio.doc.clone().unwrap();
+        doc.tracks[1].routing.sends = (0..10)
+            .map(|_| brotools_engine::Send {
+                bus: "Verb".into(),
+                gain: 0.25,
+                ..Default::default()
+            })
+            .collect();
+        doc.tracks[1].inserts = vec![Insert::new("trim"), Insert::new("eq7")];
+        doc.tracks.push(Track::master_fader("Main", false, None));
+        studio.refresh(doc, studio.path.clone(), MediaPool::default())?;
+        studio.paste_target = Some(1);
+        let press = |studio: &mut Studio, button| {
+            studio.heed(0, Event::Button { button, down: true }, true)
+        };
+        press(&mut studio, Button::ChannelPanSend);
+        let knobs = studio.shown().knobs.unwrap();
+        assert_eq!(knobs.len(), 8);
+        assert!(knobs[1].name.starts_with("A "));
+        press(&mut studio, Button::Right);
+        let knobs = studio.shown().knobs.unwrap();
+        assert_eq!(knobs.len(), 4);
+        assert!(knobs[3].name.starts_with("J "));
+        let On::Bond(on) = knobs[3].on else {
+            panic!("missing send")
+        };
+        studio.heed(0, Event::Turn { on, ticks: 4 }, true);
+        assert!(vox(&studio).routing.sends[9].gain > 0.25);
+        assert_eq!(vox(&studio).routing.sends[0].gain, 0.25);
+        press(&mut studio, Button::ChannelInsert);
+        press(&mut studio, Button::ChannelInsert);
+        assert_eq!(studio.shown().assignment, "PB");
+        press(&mut studio, Button::PluginWindow);
+        assert!(
+            studio.rack_at(1, 1).is_some() && studio.shown().lights.contains(&Button::PluginWindow)
+        );
+        press(&mut studio, Button::PluginWindow);
+        assert!(studio.rack_at(1, 1).is_none());
+        press(&mut studio, Button::MasterFaders);
+        let view = studio.shown();
+        assert_eq!(view.tracks.len(), 1);
+        assert_eq!(view.tracks[0].name, "Main");
+        assert_eq!(studio.shown_on(1).tracks.len(), 4);
+        press(&mut studio, Button::MasterFaders);
+        assert_eq!(studio.shown().tracks.len(), 4);
+        Ok(())
+    }
+    #[test]
     fn strips_keep_their_numbers_when_tracks_move() {
         let mut studio = studio();
         let (vox_id, verb_id) = (studio.surfaces.ids[1], studio.surfaces.ids[2]);
