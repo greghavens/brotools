@@ -157,7 +157,7 @@ struct Work<'a> {
 impl AudioSuite {
     pub fn new(plugin: &str) -> Self {
         Self {
-            insert: Insert::new(plugin),
+            insert: Insert::fresh(plugin),
             files: Files::Individual,
             pass: Pass::ClipByClip,
             handles: Handles::Frames(0),

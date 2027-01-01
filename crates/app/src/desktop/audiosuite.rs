@@ -125,7 +125,7 @@ impl Suite {
         }
     }
     fn load(&mut self, plugin: &str) {
-        self.job.insert = Insert::new(plugin);
+        self.job.insert = Insert::fresh(plugin);
         self.job.reverse &= spec(plugin).is_some_and(rings);
         self.aside = None;
     }
@@ -877,12 +877,13 @@ impl Studio {
             ui.separator();
             ui.add_enabled(false, egui::Button::new("Import Settings…"));
         });
-        let changed = !own.job.insert.params.is_empty();
+        let factory = Insert::fresh(&own.job.insert.plugin).params;
+        let changed = own.job.insert.params != factory;
         let place = at(o, 20., 304., 17., 121.);
         let press = plate(ui, place, "preset", "<factory default>", changed);
         egui::Popup::menu(&press).show(|ui| {
             if ui.selectable_label(!changed, "<factory default>").clicked() {
-                own.job.insert.params.clear();
+                own.job.insert.params.clone_from(&factory);
                 own.aside = None;
             }
         });
@@ -903,7 +904,7 @@ impl Studio {
         if word(ui, at(o, 38., 344., 17., 81.), look.enabled(ready)).clicked() {
             match own.aside.take() {
                 Some(params) => own.job.insert.params = params,
-                None => own.aside = Some(std::mem::take(&mut own.job.insert.params)),
+                None => own.aside = Some(std::mem::replace(&mut own.job.insert.params, factory)),
             }
         }
     }

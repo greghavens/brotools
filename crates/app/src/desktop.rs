@@ -4190,6 +4190,7 @@ impl Studio {
                 ctx.request_repaint_after(brief.saturating_sub(since));
             }
         }
+        lines.extend(self.silent_outputs().map(|told| (true, told)));
         if lines.is_empty() {
             return;
         }
@@ -4495,7 +4496,6 @@ impl eframe::App for Studio {
             }
         }
         self.zoom = self.zoom.max(1.);
-        self.tell_silent_outputs();
         self.window_title(ctx);
         let flat = egui::Frame::new().fill(PANEL);
         egui::TopBottomPanel::top("menus")

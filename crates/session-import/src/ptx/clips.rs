@@ -1142,14 +1142,20 @@ mod tests {
             now: &now,
         };
         let all = (0..now.len()).collect::<Vec<_>>();
-        let mut left = LOOKS;
-        let clock = std::time::Instant::now();
-        let out = lane.parents(&all, &mut left);
-        println!("{:?}", clock.elapsed());
-        // Comparing all of them takes 400 million steps. Without the rest of a save this
-        // is far from the limit on a busy machine as well.
-        assert!(clock.elapsed().as_secs() < 5, "{:?}", clock.elapsed());
-        (out, LOOKS - left)
+        // Comparing all of them takes 400 million steps, and more than a second if nobody
+        // counts them. A busy machine can hold up one try, and not all three.
+        let mut took = vec![];
+        while took.len() < 3 {
+            let mut left = LOOKS;
+            let clock = std::time::Instant::now();
+            let out = lane.parents(&all, &mut left);
+            took.push(clock.elapsed());
+            println!("{took:?}");
+            if took.last().unwrap().as_secs() < 1 {
+                return (out, LOOKS - left);
+            }
+        }
+        panic!("{took:?}");
     }
     #[test]
     fn many_parts_find_what_they_were_cut_from_quickly() {
