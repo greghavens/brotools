@@ -41,6 +41,7 @@ pub(super) enum Part {
     Sync,
     Meters,
     Input,
+    Learn,
 }
 const fn group(
     part: Part,
@@ -69,6 +70,7 @@ pub(super) const GROUPS: &[arrange::Group<Part>] = &[
         "midi-input",
         Some(("MIDI Input Display", false)),
     ),
+    group(Part::Learn, "learn", Some(("Learn", false))),
 ];
 /// The button of the toolbar's own menu, in its upper right corner.
 const CORNER: f32 = 13.;
@@ -86,6 +88,7 @@ pub(super) fn size(part: Part) -> (f32, f32) {
         Part::Sync => (116., CORNER),
         Part::Meters => (48., CORNER),
         Part::Input => (176., CORNER),
+        Part::Learn => (72., CORNER),
     }
 }
 
@@ -135,6 +138,21 @@ impl Studio {
                     self.midi_controls(ui, o + vec2(0., 34.), false);
                 }
                 Part::Meters => self.output_meter(ui, o + vec2(0., 17.), false),
+                Part::Learn => {
+                    let place = at(o, 29., 7., 26., 56.);
+                    let press = key(ui, place, Key::new("Learn", "Teach a MIDI controller"));
+                    text(
+                        ui,
+                        place.center(),
+                        Align2::CENTER_CENTER,
+                        11.,
+                        LABEL,
+                        "Learn",
+                    );
+                    if press.clicked() {
+                        self.surfaces.learn_controller(ui.ctx());
+                    }
+                }
                 Part::Input => {
                     let place = at(o, 14., 7., 54., 160.);
                     well(ui, place);
@@ -219,10 +237,16 @@ impl Studio {
         let mut changed = bar.choice(ui, Part::Zoom);
         changed |= bar.choice(ui, Part::Quantize);
         changed |= bar.choice(ui, Part::Transport);
-        for part in [Part::Midi, Part::Sync, Part::Meters, Part::Input] {
+        for part in [
+            Part::Midi,
+            Part::Sync,
+            Part::Meters,
+            Part::Input,
+            Part::Learn,
+        ] {
             changed |= bar.choice(ui, part);
         }
-        menus::later(ui, &["Ableton Link", "Learn", "EUCON", "Renderer"]);
+        menus::later(ui, &["Ableton Link", "EUCON", "Renderer"]);
         let mut expanded = !self.preferences.compact_transport;
         if ui
             .add_enabled(
