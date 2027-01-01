@@ -1371,6 +1371,39 @@ fn a_bus_with_an_output_of_its_own_is_metered_during_a_preview() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn momentary_solo_begins_on_press_without_a_release_click() {
+    use super::super::super::{arm, solo};
+    let track = Track::auxiliary("Verb".into());
+    let ctx = egui::Context::default();
+    let at = pos2(20., 20.);
+    let mut asked = vec![];
+    for events in [
+        vec![Event::PointerMoved(at)],
+        vec![button(at, true, Modifiers::NONE)],
+        vec![],
+        vec![button(at, false, Modifiers::NONE)],
+    ] {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut places = [Rect::NOTHING; 4];
+                places[2] = Rect::from_center_size(at, vec2(20., 20.));
+                asked.extend(tracks::switches(
+                    ui,
+                    places,
+                    &track,
+                    (false, false, true),
+                    arm::Lamp::default(),
+                ));
+            });
+        });
+    }
+    assert!(matches!(&asked[..], [Ask::Solo(solo::Press::Hold(false))]));
+}
 /// The mouse let go of something else in the same frame, with other keys.
 #[test]
 fn a_click_by_the_keyboard_goes_by_the_keys_of_the_frame() {
