@@ -264,10 +264,12 @@ impl Shared {
         self.limit.load(Acquire) & !SHUT
     }
     fn rolls(&self) -> [u64; 2] {
-        self.clock.as_ref().map_or([0; 2], |c| c.rolls)
+        self.clock
+            .as_ref()
+            .map_or([0; 2], |c| [c.before(), c.rolls[1]])
     }
     fn counted(&self) -> u64 {
-        self.clock.as_ref().map_or(0, |c| c.counted)
+        self.clock.as_ref().map_or(0, |c| c.held())
     }
     /// All that is planned to play, with what comes before and after.
     fn total(&self) -> u64 {
