@@ -1288,6 +1288,7 @@ impl Studio {
             self.end_playback("Stopped");
         }
         self.settle_point();
+        self.lose_hands();
         Ok(())
     }
     /// A player for the edited session that ends where the current one does.
