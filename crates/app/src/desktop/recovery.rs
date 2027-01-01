@@ -209,6 +209,7 @@ impl Recovery {
 }
 impl Studio {
     pub(super) fn recover(&mut self) -> Result<()> {
+        self.settle_owns();
         if self.dirty() {
             return Err("save edits before recovering another session".into());
         }

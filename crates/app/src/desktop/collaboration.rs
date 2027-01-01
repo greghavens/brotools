@@ -687,6 +687,7 @@ impl Studio {
     /// Begins a session here that gets the tracks of a shared one.
     fn open_shared(&mut self) -> Result<()> {
         let member = Member::new(PathBuf::new(), &self.shared.name)?;
+        self.settle_owns();
         if self.dirty() {
             return Err("save changes to the open session first".into());
         }

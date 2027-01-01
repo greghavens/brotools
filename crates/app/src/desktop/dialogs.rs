@@ -292,6 +292,7 @@ impl Studio {
             Some(Dialog::Session(fresh)) => fresh,
             other => return self.dialog = other,
         };
+        self.settle_owns();
         let now = (fresh.from.clone(), self.revision());
         let may = fresh.discard.take().is_some_and(|yes| yes == now);
         if fresh.asks && !may && self.dirty() {
@@ -354,6 +355,7 @@ impl Studio {
     }
     pub(super) fn revert(&mut self) -> Result<()> {
         self.give_up_wait();
+        self.settle_owns();
         self.commit_pending_mix();
         let in_lane = self.in_lane() || self.lost_lane();
         let known = if self.original.is_some() {

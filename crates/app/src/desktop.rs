@@ -1606,6 +1606,7 @@ impl Studio {
                 }
                 // What the window has not seen yet counts too.
                 self.follow_ride();
+                self.settle_owns();
                 if self.dirty() && !self.workspace.discard {
                     return Err("save changes before opening another project".into());
                 }
@@ -4687,6 +4688,7 @@ impl Studio {
         if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
+        self.settle_owns();
         let changed = self.dirty()
             || self.clip_draft_changed()
             || self.gain_draft_changed()
