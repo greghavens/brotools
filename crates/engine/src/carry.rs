@@ -25,23 +25,38 @@ pub struct Carry {
     pub wide: Clips,
 }
 
+#[derive(Clone, Copy)]
+enum Width {
+    Same,
+    Split(usize),
+    Join,
+}
 impl Session {
     /// Does that with whole clips, all of it or nothing. Returns the clips at their new
     /// places, and what there was no place for of their automation.
     pub fn carry_clips(&mut self, clips: &Clips, how: &Carry) -> Result<(Clips, Missing)> {
         let whole = self.whole_clips(clips)?;
-        self.check_carry(&whole, how)?;
+        let width = self.check_carry(&whole, how)?;
         let mut out = Default::default();
         self.staged(|doc| {
-            out = doc.carry_whole(&whole, how)?;
+            out = doc.carry_whole(&whole, how, width)?;
             Ok(())
         })?;
         Ok(out)
     }
     /// Whether every track can take what it gets.
-    fn check_carry(&self, whole: &Clips, how: &Carry) -> Result<()> {
+    fn check_carry(&self, whole: &Clips, how: &Carry) -> Result<Width> {
         let from = whole.iter().map(|c| c.0).collect::<BTreeSet<_>>();
         let mut targets = BTreeSet::new();
+        let mut width = Width::Same;
+        let plain = |t: &Track| t.take.is_none_or(|take| take.side == 0) && t.kind() == Kind::Audio;
+        let convertible = !how.shuffle
+            && whole.iter().all(|&(t, c)| {
+                let track = &self.tracks[t];
+                plain(track)
+                    && !track.clips[c].holds_notes()
+                    && track.clips[c].props.groups.is_empty()
+            });
         for &t in &from {
             let to = *how.onto.get(&t).ok_or("there is no track there")?;
             let (old, new) = (&self.tracks[t], self.tracks.get(to));
@@ -72,23 +87,51 @@ impl Session {
                     .iter()
                     .any(|c| c.0 == t && how.wide.contains(c) != wide)
             {
-                let (clip, track) = if wide {
-                    ("mono", "stereo")
+                if convertible && from.len() == 1 && whole.is_subset(&how.wide) && !wide {
+                    let other = (to + 1..self.tracks.len())
+                        .find(|&i| self.is_shown(i) && !self.is_folded(i))
+                        .ok_or("a stereo clip needs two mono tracks")?;
+                    let right = &self.tracks[other];
+                    right.thawed()?;
+                    if !plain(right)
+                        || right.pan.is_none_or(|p| p.right.is_some())
+                        || from.contains(&other)
+                    {
+                        return Err("a stereo clip needs two mono tracks".into());
+                    }
+                    targets.insert(other);
+                    width = Width::Split(other);
+                } else if convertible
+                    && wide
+                    && from.len() == 2
+                    && whole.is_disjoint(&how.wide)
+                    && from.iter().all(|t| how.onto.get(t) == Some(&to))
+                {
+                    width = Width::Join;
                 } else {
-                    ("stereo", "mono")
-                };
-                return Err(format!("this clip is {clip} and {name} is a {track} track").into());
+                    let (clip, track) = if wide {
+                        ("mono", "stereo")
+                    } else {
+                        ("stereo", "mono")
+                    };
+                    return Err(format!("this clip is {clip} and {name} is a {track} track").into());
+                }
             }
-            if !targets.insert(to) {
+            if !targets.insert(to) && !matches!(width, Width::Join) {
                 return Err("two tracks cannot go to one".into());
             }
         }
         if self.linked(targets.iter().copied()) != targets {
             return Err("the two sides do not fit the tracks there".into());
         }
-        Ok(())
+        Ok(width)
     }
-    fn carry_whole(&mut self, whole: &Clips, how: &Carry) -> Result<(Clips, Missing)> {
+    fn carry_whole(
+        &mut self,
+        whole: &Clips,
+        how: &Carry,
+        width: Width,
+    ) -> Result<(Clips, Missing)> {
         let was = self.clone();
         let from = whole.iter().map(|c| c.0).collect::<BTreeSet<_>>();
         let own = |t: usize| whole.iter().filter(move |c| c.0 == t).copied();
@@ -161,7 +204,25 @@ impl Session {
                 pieces.push((how.onto[&t], to, new));
             }
         }
-        let targets = from.iter().map(|t| how.onto[t]).collect::<BTreeSet<_>>();
+        let mut targets = from.iter().map(|t| how.onto[t]).collect::<BTreeSet<_>>();
+        match width {
+            Width::Same => (),
+            Width::Split(right) => {
+                targets.insert(right);
+                pieces.extend_from_within(..);
+                let half = pieces.len() / 2;
+                for piece in &mut pieces[half..] {
+                    piece.0 = right;
+                }
+            }
+            Width::Join => {
+                let half = pieces.len() / 2;
+                if pieces[..half] != pieces[half..] {
+                    return Err("the two sides have different automation. Turn off Automation Follows Edit first".into());
+                }
+                pieces.truncate(half);
+            }
+        }
         if how.shuffle
             && let Some((&t, &to)) = from.first().zip(targets.first())
         {
@@ -193,9 +254,42 @@ impl Session {
                 }
             }
         }
+        let mut destinations = from.iter().map(|t| how.onto[t]).collect::<Vec<_>>();
+        match width {
+            Width::Same => (),
+            Width::Split(right) => {
+                let mut others = Vec::new();
+                for clip in &mut rows[0] {
+                    let [mut l, mut r] = clip.halves();
+                    if clip.right.is_none() {
+                        l.props.channel = Some(0);
+                        r.props.channel = Some(1);
+                    }
+                    *clip = l;
+                    others.push(r);
+                }
+                rows.push(others);
+                destinations.push(right);
+            }
+            Width::Join => {
+                let right = rows.pop().unwrap();
+                const WHY: &str = "choose matching left and right clips for a stereo track";
+                if rows[0].len() != right.len() {
+                    return Err(WHY.into());
+                }
+                for (l, r) in rows[0].iter_mut().zip(right) {
+                    let joined = l.with_side(&r).ok_or(WHY)?;
+                    if joined.right.is_none() && l.props.channel != Some(0) {
+                        return Err(WHY.into());
+                    }
+                    *l = joined;
+                }
+                destinations.pop();
+            }
+        }
         let mut made = Clips::new();
-        for (t, row) in from.iter().zip(rows) {
-            let (to, clips) = (how.onto[t], &mut self.tracks[how.onto[t]].clips);
+        for (to, row) in destinations.into_iter().zip(rows) {
+            let clips = &mut self.tracks[to].clips;
             made.extend((clips.len()..clips.len() + row.len()).map(|c| (to, c)));
             clips.extend(row);
         }

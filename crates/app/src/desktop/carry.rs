@@ -22,6 +22,8 @@ type Outline = std::result::Result<Vec<(usize, Clip)>, String>;
 pub(super) struct Dragged {
     /// All that are selected, if the one that was taken is among them.
     many: Option<Clips>,
+    pub cut: Option<tools::Span>,
+    pub insertion: u64,
     /// Those of them that are stereo, once their recordings were asked.
     wide: Option<std::result::Result<Clips, String>>,
     /// What came of the last place of the mouse, as the tracks were then.
@@ -33,6 +35,25 @@ impl Dragged {
             many,
             ..Self::default()
         }
+    }
+    fn separated(&self, doc: &mut Session, goal: &Goal) -> Result<Clips> {
+        let Some(span) = &self.cut else {
+            return self.clips(doc, goal);
+        };
+        let tracks = board::reach(doc, span.tracks());
+        if tracks
+            .iter()
+            .any(|&i| doc.tracks[i].kind() != brotools_engine::Kind::Audio)
+        {
+            return Err("select audio tracks for the Separation Grabber".into());
+        }
+        let range = span.range();
+        doc.allow_locked(|d| d.separate_range(&tracks, range.clone()))?;
+        let clips = doc.clips_in(&tracks, &range);
+        if !clips.iter().any(|c| c.0 == goal.one.0) {
+            return Err("select audio to separate".into());
+        }
+        Ok(clips)
     }
     fn clips(&self, doc: &Session, goal: &Goal) -> Result<Clips> {
         match &self.many {
@@ -46,8 +67,10 @@ impl Dragged {
         doc: &Session,
         project: &std::path::Path,
         goal: &Goal,
-    ) -> Result<(Clips, Carry)> {
-        let clips = self.clips(doc, goal)?;
+    ) -> Result<(Session, Clips, Carry)> {
+        let mut next = doc.clone();
+        let clips = self.separated(&mut next, goal)?;
+        let doc = &next;
         let wide = self.wide.get_or_insert_with(|| {
             let mut out = Clips::new();
             for &(t, c) in &clips {
@@ -62,11 +85,15 @@ impl Dragged {
         });
         let wide = wide.clone()?;
         let how = how(doc, &clips, goal, wide)?;
-        Ok((clips, how))
+        Ok((next, clips, how))
     }
     /// It only goes along its track, as one clip or group.
     fn stays(&self, goal: &Goal) -> bool {
-        goal.onto == goal.one.0 && !goal.copy && !goal.shuffle && self.many.is_none()
+        goal.onto == goal.one.0
+            && !goal.copy
+            && !goal.shuffle
+            && self.many.is_none()
+            && self.cut.is_none()
     }
     /// Their places there, or why they cannot go. Worked out once for each place.
     pub fn plan(&mut self, doc: &Session, project: &std::path::Path, goal: Goal) -> Outline {
@@ -90,8 +117,8 @@ impl Dragged {
             });
             return moved.collect();
         }
-        let (clips, how) = self.how(doc, project, goal)?;
-        let mut next = doc.clone();
+        let (mut next, clips, how) = self.how(doc, project, goal)?;
+        append_destinations(&mut next, &clips, &how)?;
         // A lock is asked about once they are let go.
         let (made, _) = next.allow_locked(|doc| doc.carry_clips(&clips, &how))?;
         let notes = |&(t, c): &(usize, usize)| next.tracks[t].clips[c].holds_notes();
@@ -114,8 +141,8 @@ impl Dragged {
         if self.stays(&goal) {
             return Ok(Action::Move(goal.one.0, goal.one.1, to));
         }
-        let (clips, how) = self.how(doc, project, &goal)?;
-        Ok(Action::Carry(clips, Box::new(how)))
+        let (_, clips, how) = self.how(doc, project, &goal)?;
+        Ok(Action::Carry(clips, Box::new(how), self.cut.clone()))
     }
 }
 /// The track at this height, or the nearest one.
@@ -127,12 +154,40 @@ pub(super) fn row_at(rows: &[(usize, Rect)], y: f32) -> Option<usize> {
 /// Each track goes as far down or up the tracks that show as the one under the mouse.
 fn how(doc: &Session, clips: &Clips, goal: &Goal, wide: Clips) -> Result<Carry> {
     const NONE: &str = "there are not enough tracks for these clips";
+    if goal.onto == doc.tracks.len() {
+        let sources = clips.iter().map(|c| c.0).collect::<BTreeSet<_>>();
+        let onto = sources
+            .into_iter()
+            .enumerate()
+            .map(|(n, t)| (t, goal.onto + n))
+            .collect();
+        return Ok(Carry {
+            onto,
+            by: goal.by,
+            copy: goal.copy,
+            still: goal.still,
+            shuffle: goal.shuffle,
+            follow: goal.follow,
+            wide,
+        });
+    }
     let shown = (0..doc.tracks.len()).filter(|&i| board::seen(doc, i));
     let shown = shown.collect::<Vec<_>>();
     let place = |t: usize| shown.iter().position(|&s| s == t);
     let (from, to) = place(goal.one.0).zip(place(goal.onto)).ok_or(NONE)?;
     let mut onto = BTreeMap::new();
+    let pair = clips.iter().map(|c| c.0).collect::<BTreeSet<_>>();
+    let join = pair.len() == 2
+        && wide.is_empty()
+        && doc.tracks[goal.onto].pan.is_some_and(|p| p.right.is_some())
+        && pair
+            .iter()
+            .all(|&i| doc.tracks[i].kind() == brotools_engine::Kind::Audio && board::seen(doc, i));
     for &(t, _) in clips {
+        if join {
+            onto.insert(t, goal.onto);
+            continue;
+        }
         let own = place(t).ok_or(edits::HIDDEN)?;
         let there = (own + to).checked_sub(from).and_then(|n| shown.get(n));
         onto.insert(t, *there.ok_or(NONE)?);
@@ -147,11 +202,51 @@ fn how(doc: &Session, clips: &Clips, goal: &Goal, wide: Clips) -> Result<Carry> 
         wide,
     })
 }
+/// Prepare the same empty destinations for the ghost and for the edit.
+/// A failed edit discards its private session, including any new tracks.
+fn append_destinations(doc: &mut Session, clips: &Clips, how: &Carry) -> Result<()> {
+    let first = doc.tracks.len();
+    let mut rows = vec![];
+    for (&source, &dest) in &how.onto {
+        if dest < first {
+            continue;
+        }
+        if dest != first + rows.len() {
+            return Err("there is no track there".into());
+        }
+        let track = &doc.tracks[source];
+        let mut held = clips.iter().filter(|c| c.0 == source);
+        if held.clone().any(|c| track.clips[c.1].holds_notes()) {
+            return Err("choose a track showing MIDI clips".into());
+        }
+        let wide = held.any(|c| how.wide.contains(c));
+        rows.push((track.name.clone(), wide));
+    }
+    if !rows.is_empty() {
+        doc.tracks.extend(dialogs::audio_tracks(doc, &rows));
+    }
+    Ok(())
+}
 impl Studio {
-    pub(super) fn carry_clips(&mut self, clips: &Clips, how: &Carry) -> Result<()> {
+    pub(super) fn carry_clips(
+        &mut self,
+        clips: &Clips,
+        how: &Carry,
+        cut: Option<tools::Span>,
+    ) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
+        if let Some(span) = cut {
+            let tracks = board::reach(&next, span.tracks());
+            edits::permit(self.allowed(), &mut next, |doc| {
+                doc.separate_range(&tracks, span.range())
+            })?;
+            if next.clips_in(&tracks, &span.range()) != *clips {
+                return Err("the selected clips changed during the drag".into());
+            }
+        }
+        append_destinations(&mut next, clips, how)?;
         let (made, missing) =
             edits::permit(self.allowed(), &mut next, |doc| doc.carry_clips(clips, how))?;
         if next == before {
@@ -163,12 +258,16 @@ impl Studio {
         let done = self.refresh(next, self.path.clone(), self.pool.clone());
         self.editing.carry = false;
         done?;
+        let before_len = before.tracks.len();
         self.history.record(before);
         self.span = None;
         let tracks = made.iter().map(|c| c.0).collect::<BTreeSet<_>>();
         self.choose_made(tracks.clone());
         self.pick_made(&made);
         self.paste_target = tracks.first().copied();
+        if how.onto.values().any(|n| *n >= before_len) {
+            self.reveal = self.paste_target;
+        }
         if self.selection.is_none()
             && let Some((first, last)) = tracks.first().zip(tracks.last())
         {
@@ -251,6 +350,44 @@ mod tests {
             let starts = |t: &Track| t.clips.iter().map(|c| c.start / 100).collect::<Vec<_>>();
             doc.tracks.iter().map(starts).collect::<Vec<_>>()
         };
+        // An interleaved clip keeps its exact channels through a round trip.
+        let mut session = made()?.studio.doc.clone().unwrap();
+        let original = session.tracks[1].clips[0].clone();
+        session.tracks[4].clips.push(original.clone());
+        let one = Clips::from([(4, 0)]);
+        let goal = Goal {
+            one: (4, 0),
+            onto: 2,
+            by: 100,
+            copy: false,
+            still: false,
+            shuffle: false,
+            follow: true,
+        };
+        let split = how(&session, &one, &goal, one.clone())?;
+        let (both, _) = session.carry_clips(&one, &split)?;
+        assert_eq!(both, Clips::from([(2, 0), (3, 0)]));
+        for t in 2..=3 {
+            assert_eq!(session.tracks[t].clips[0].props.channel, Some((t - 2) as _));
+        }
+        let join = how(
+            &session,
+            &both,
+            &Goal {
+                one: (3, 0),
+                onto: 4,
+                by: -100,
+                ..goal
+            },
+            Clips::new(),
+        )?;
+        let mut different = session.clone();
+        different.tracks[3].clips[0].frames -= 1;
+        let saved = different.clone();
+        assert!(different.carry_clips(&both, &join).is_err());
+        assert_eq!(different, saved);
+        session.carry_clips(&both, &join)?;
+        assert_eq!(session.tracks[4].clips[0], original);
         // Later and two tracks down, with its volume, in one step.
         let mut w = made()?;
         let before = w.studio.doc.clone();
@@ -265,6 +402,45 @@ mod tests {
         assert_eq!(w.studio.history.done(), done + 1);
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, before);
+        let below = w.at(0.35, 4, 1.) + egui::vec2(0., 10.);
+        drag(&mut w, from, below, none);
+        assert_eq!(all(&w).len(), 6, "{}", w.studio.status);
+        assert_eq!(all(&w)[5], [120]);
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(w.studio.doc, before);
+        w.frame(vec![]);
+        let mut section = made()?;
+        section.studio.tool = tools::Tool::Grab;
+        section.studio.separation = true;
+        section
+            .studio
+            .mark(tools::Span::over(0..=0, &(2400..7200)))?;
+        section.frame(vec![]);
+        drag(&mut section, from, to, none);
+        assert_eq!(
+            all(&section),
+            [vec![0, 72], vec![0], vec![144], vec![], vec![]],
+            "{}",
+            section.studio.status
+        );
+        assert_eq!(
+            section.studio.doc.as_ref().unwrap().tracks[2].clips[0].frames,
+            4800
+        );
+        section.studio.run(Action::Undo(false))?;
+        assert_eq!(section.studio.doc, before);
+        let mut snap = made()?;
+        snap.studio.put_insertion(6000);
+        let same = snap.at(0.35, 0, 0.7);
+        drag(&mut snap, from, same, start::START);
+        assert_eq!(all(&snap)[0], [60], "{}", snap.studio.status);
+        snap.studio.mode = tools::Mode::Grid;
+        snap.studio.grid = brotools_engine::midi::Grid::Eighth;
+        snap.studio.relative_grid = true;
+        let from_grid = snap.at(0.2, 0, 0.7);
+        let to_grid = snap.at(0.46, 2, 0.7);
+        drag(&mut snap, from_grid, to_grid, none);
+        assert_eq!(all(&snap)[2], [180], "{}", snap.studio.status);
         // Both with one of them, and with Alt as copies.
         w.studio.mark(tools::Span::over(0..=1, &(0..12_000)))?;
         w.frame(vec![]);
@@ -337,7 +513,7 @@ mod tests {
             follow: true,
             wide: Clips::new(),
         };
-        w.studio.run(Action::Carry(clips, Box::new(how)))?;
+        w.studio.run(Action::Carry(clips, Box::new(how), None))?;
         assert_eq!(from(&w), [(96_000, 192_000), (288_000, 192_000)]);
         Ok(())
     }

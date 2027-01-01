@@ -168,10 +168,29 @@ impl Studio {
         ] {
             let place = at(o, top, left, 20., 52.);
             let help = Mode::ALL.iter().find(|m| m.0 == mode).map_or("", |m| m.2);
+            let name = if mode == Mode::Grid && self.relative_grid {
+                "REL GRID"
+            } else {
+                name
+            };
             let on = self.mode == mode;
             let press = key(ui, place, Key::new(name, help).lit(on, color));
             let ink = if on { C::WHITE } else { LABEL };
             text(ui, place.center(), Align2::CENTER_CENTER, 10., ink, name);
+            if mode == Mode::Grid {
+                press.context_menu(|ui| {
+                    for (relative, label) in [(false, "Absolute Grid"), (true, "Relative Grid")] {
+                        if ui
+                            .selectable_label(self.relative_grid == relative, label)
+                            .clicked()
+                        {
+                            self.relative_grid = relative;
+                            self.mode = mode;
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if press.clicked() {
                 self.mode = mode;
             }
@@ -203,6 +222,16 @@ impl Studio {
             let tce = tool == Tool::Trim && self.warps.tce;
             let art = if tce { "tool-trim-tce" } else { art };
             icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
+            if tool == Tool::Grab {
+                egui::Popup::context_menu(&press).show(|ui| {
+                    for (separate, name) in [(false, "Time"), (true, "Separation")] {
+                        if skin::radio(ui, self.separation == separate, name).clicked() {
+                            (self.separation, self.tool) = (separate, tool);
+                            ui.close();
+                        }
+                    }
+                });
+            }
             if tool == Tool::Trim {
                 egui::Popup::context_menu(&press).show(|ui| {
                     for (tce, name) in [(false, "Standard"), (true, "TCE")] {

@@ -328,6 +328,8 @@ struct Studio {
     delays: delay_view::Delays,
     scripts: scripts::Scripts,
     mode: tools::Mode,
+    relative_grid: bool,
+    separation: bool,
     tool: tools::Tool,
     scrub: Option<scrub::Scrub>,
     span: Option<tools::Span>,
@@ -683,7 +685,11 @@ enum Action {
     Duplicate,
     Move(usize, usize, u64),
     /// Clips go to other tracks, or several go along theirs.
-    Carry(brotools_engine::Clips, Box<brotools_engine::Carry>),
+    Carry(
+        brotools_engine::Clips,
+        Box<brotools_engine::Carry>,
+        Option<tools::Span>,
+    ),
     /// Drag an end or a fade of a clip to a new place.
     Edge(usize, usize, tools::Zone, u64),
     Seek(u64),
@@ -1916,7 +1922,7 @@ impl Studio {
             Action::Move(track, clip, to) => {
                 self.command(edits::Command::Move(track, clip, to))?;
             }
-            Action::Carry(clips, how) => self.carry_clips(&clips, &how)?,
+            Action::Carry(clips, how, cut) => self.carry_clips(&clips, &how, cut)?,
             Action::Select(how) => self.reselect(how)?,
             Action::Extend => self.duplicate_and_extend()?,
             Action::Pick(by, to) => self.pick_notes(&by, to)?,
@@ -3840,7 +3846,19 @@ impl Studio {
                         // One of several that are selected takes the others along.
                         let many = several.as_ref().filter(|_| zone == tools::Zone::Grab);
                         let many = many.filter(|own| hit.is_some_and(|h| own.contains(&(i, h.0))));
-                        self.editing.dragged = carry::Dragged::new(many.cloned());
+                        let mut dragged = carry::Dragged::new(many.cloned());
+                        dragged.insertion = goal.as_ref().map_or(insertion, |r| r.start);
+                        if zone == tools::Zone::Grab
+                            && self.tool == tools::Tool::Grab
+                            && self.separation
+                        {
+                            dragged.cut = self.span.clone().filter(|s| {
+                                s.lane().is_none()
+                                    && s.tracks().contains(&i)
+                                    && s.range().contains(&pointer_frame(from.x))
+                            });
+                        }
+                        self.editing.dragged = dragged;
                         if many.is_none() {
                             self.selection = hit.map(|h| (i, h.0));
                             self.span = None;
@@ -3861,7 +3879,12 @@ impl Studio {
                         (tools::Zone::Grab, Some((j, _))) => Some(tools::Drag::Move {
                             track: i,
                             clip: j,
-                            from: track.clips[j].start,
+                            from: self
+                                .editing
+                                .dragged
+                                .cut
+                                .as_ref()
+                                .map_or(track.clips[j].start, |s| s.range().start),
                             hold: drawing.start + f64::from(from.x - left) / scale,
                         }),
                         (tools::Zone::Select, _) | (_, None) => {
@@ -4187,13 +4210,34 @@ impl Studio {
                     let moved = start + f64::from(at.x - left) / scale - hold;
                     let moved = moved.round() as i64;
                     // The sync point meets the grid in place of the start.
-                    let lead = clip_view::lead(held);
+                    let lead = if self.editing.dragged.cut.is_some() {
+                        0
+                    } else {
+                        clip_view::lead(held)
+                    };
                     let to = from.saturating_add_signed(lead.saturating_add(moved));
-                    let to = snap_with(to, keys).saturating_add_signed(-lead);
+                    let to = if gridded && self.relative_grid && !keys.shift {
+                        let anchor = snap_with(from.saturating_add_signed(lead), keys);
+                        let landed = snap_with(anchor.saturating_add_signed(moved), keys);
+                        from.saturating_add_signed(landed as i64 - anchor as i64)
+                    } else {
+                        snap_with(to, keys).saturating_add_signed(-lead)
+                    };
                     // With Start it keeps its time.
                     let still = start::is_held(keys);
-                    let to = if still { from } else { to };
-                    let onto = carry::row_at(&drops, at.y).unwrap_or(track);
+
+                    let below = at.y > bottom && vacant.contains(at) && at.x >= left;
+                    let onto = if below {
+                        doc.tracks.len()
+                    } else {
+                        carry::row_at(&drops, at.y).unwrap_or(track)
+                    };
+                    let to = match (still, onto == track) {
+                        (true, true) => self.editing.dragged.insertion,
+                        (true, false) => from,
+                        _ => to,
+                    };
+                    let still = still && onto != track;
                     let goal = carry::Goal {
                         one: (track, clip),
                         onto,
@@ -4213,6 +4257,20 @@ impl Studio {
                             {
                                 let at = x(first.unwrap_or(to));
                                 p.vline(at, row.y_range(), Stroke::new(2_f32, C::WHITE));
+                            }
+                            if below {
+                                for (t, _) in made {
+                                    if !rows.iter().any(|r| r.0 == *t) {
+                                        let top = bottom + (*t - doc.tracks.len()) as f32 * 32.;
+                                        rows.push((
+                                            *t,
+                                            Rect::from_x_y_ranges(
+                                                left..=r.right(),
+                                                top..=top + 32.,
+                                            ),
+                                        ));
+                                    }
+                                }
                             }
                             ghosts.extend(made.iter().cloned());
                             if (goal.onto, goal.copy) != (track, false) {
