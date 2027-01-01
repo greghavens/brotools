@@ -1,7 +1,9 @@
 //! The Beat Detective window. It finds the beats in the selection, shows them
 //! as lines in the tracks and cuts clips there.
 use super::*;
-use brotools_engine::{Clip, Emphasis, Line, Meter, Passage, Pulse, Transient, Triggers};
+use brotools_engine::{
+    Attack, ChordBeat, Clip, Emphasis, Line, Meter, Passage, Pulse, Transient, Triggers,
+};
 use edits::Command;
 use rulers::Bars;
 use skin::*;
@@ -27,6 +29,14 @@ const EMPHASES: [(Emphasis, &str); 3] = [
     (Emphasis::High, "High Emphasis"),
     (Emphasis::Low, "Low Emphasis"),
     (Emphasis::Full, "Enhanced Resolution"),
+];
+const CHORDS: [(ChordBeat, &str); 6] = [
+    (ChordBeat::First, "First Note"),
+    (ChordBeat::Last, "Last Note"),
+    (ChordBeat::Loudest, "Loudest Note"),
+    (ChordBeat::Average, "Average Location"),
+    (ChordBeat::Highest, "Highest Note"),
+    (ChordBeat::Lowest, "Lowest Note"),
 ];
 const PULSES: [(Pulse, &str, f32); 3] = [
     (Pulse::Bar, "Bars", 3.),
@@ -59,10 +69,11 @@ struct Source {
     how: Emphasis,
     /// What is heard on each track, whatever its name and place.
     tracks: BTreeMap<u64, Vec<Stretch>>,
-    notes: Option<BTreeMap<u64, u8>>,
+    notes: Option<Vec<Attack>>,
+    chords: Option<(Passage, ChordBeat)>,
 }
 impl Source {
-    fn attacks(&self, doc: &Session) -> Result<BTreeMap<u64, u8>> {
+    fn attacks(&self, doc: &Session) -> Result<Vec<Attack>> {
         let tracks = doc
             .tracks
             .iter()
@@ -75,9 +86,10 @@ impl Source {
             })
             .collect::<BTreeSet<_>>();
         if tracks.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(vec![]);
         }
-        doc.note_attacks(&tracks, &self.range)
+        let (passage, how) = self.chords.as_ref().ok_or("Select a MIDI chord rule")?;
+        Ok(passage.chords(doc.note_attacks(&tracks, &self.range)?, *how))
     }
     /// Whether all its tracks still play the same there.
     fn holds(&self, doc: &Session) -> bool {
@@ -179,6 +191,7 @@ struct Found {
 pub(super) struct Detective {
     mode: Mode,
     midi: bool,
+    chord: ChordBeat,
     /// The beats that were cut at last. They count for the very clips that this made.
     cut: Option<Cut>,
     /// What Conform and Smooth have to say, each for itself.
@@ -239,6 +252,7 @@ impl Default for Detective {
         Self {
             mode: Mode::default(),
             midi: false,
+            chord: ChordBeat::First,
             cut: None,
             notes: Default::default(),
             collects: false,
@@ -401,13 +415,14 @@ impl Studio {
     /// Begins to look for sounds, on a thread of its own.
     fn analyze(&self, d: &mut Detective) -> Result<()> {
         let area = self.beat_area(d.midi)?;
-        self.passage(d, area.range.clone())?;
+        let passage = self.passage(d, area.range.clone())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let mut source = Source {
             path: self.path.clone(),
             range: area.range,
             how: d.how,
             notes: None,
+            chords: d.midi.then_some((passage, d.chord)),
             tracks: BTreeMap::new(),
         };
         let mut all = Vec::new();
@@ -432,9 +447,9 @@ impl Studio {
         let mut attacks = Vec::new();
         if d.midi {
             let notes = source.attacks(doc)?;
-            attacks.extend(notes.iter().map(|(&at, &velocity)| Transient {
-                at,
-                strength: f32::from(velocity) / 127.,
+            attacks.extend(notes.iter().map(|note| Transient {
+                at: note.at,
+                strength: f32::from(note.velocity) / 127.,
             }));
             source.notes = Some(notes);
             if all.is_empty() && attacks.is_empty() {
@@ -447,7 +462,10 @@ impl Studio {
         let gone = Arc::new(AtomicBool::new(false));
         let stop = gone.clone();
         let look = move || {
-            let mut heard = vec![attacks];
+            if !attacks.is_empty() {
+                return Ok(attacks);
+            }
+            let mut heard = vec![];
             for (recorded, behind, at, clip) in all {
                 let place = |at: u64, by: i128| u64::try_from(i128::from(at) + by).unwrap_or(0);
                 let [from, to] = [at.start, at.end].map(|at| clip.searched(place(at, -behind)));
@@ -479,10 +497,17 @@ impl Studio {
         let area = self.beat_area(d.midi).ok();
         let revision = self.history.revision();
         let (how, doc) = (d.how, self.doc.as_ref());
+        let chords = if d.midi {
+            area.as_ref()
+                .and_then(|a| self.passage(d, a.range.clone()).ok())
+                .map(|p| (p, d.chord))
+        } else {
+            None
+        };
         let holds = |source: &Source, seen: &mut u64| {
             let same = *seen == revision || doc.is_some_and(|d| source.holds(d));
             *seen = revision;
-            same && source.how == how
+            same && source.how == how && source.chords == chords
         };
         // A search is for this very selection.
         let same = d.job.as_mut().is_none_or(|j| {
@@ -772,6 +797,20 @@ impl Studio {
             beats: d.beats,
             unit: d.unit,
         };
+        if !d.collects
+            && let Some(found) = &d.found
+            && let Some(notes) = &found.source.notes
+        {
+            if found
+                .source
+                .chords
+                .as_ref()
+                .is_none_or(|(p, c)| p != passage || *c != d.chord)
+            {
+                return Err(CHANGED.into());
+            }
+            return all.groove_with_notes(passage, &d.shown, meter, comment, notes);
+        }
         all.groove(passage, &d.shown, meter, comment)
     }
     /// Does what was answered about a new template.
@@ -1431,7 +1470,15 @@ impl Detective {
         }
         ui.horizontal(|ui| {
             if self.midi {
-                ui.label("Note velocity");
+                let name = CHORDS.iter().find(|(c, _)| *c == self.chord).unwrap().1;
+                egui::ComboBox::from_id_salt("chord analysis")
+                    .width(132.)
+                    .selected_text(name)
+                    .show_ui(ui, |ui| {
+                        for (choice, label) in CHORDS {
+                            ui.selectable_value(&mut self.chord, choice, label);
+                        }
+                    });
             } else {
                 let name = EMPHASES
                     .iter()
