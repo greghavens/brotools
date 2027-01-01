@@ -113,6 +113,17 @@ impl Freezer {
 }
 impl Studio {
     pub(super) fn mix_presets(&mut self, ui: &mut egui::Ui) {
+        if let Some(p) =
+            preferences::preset_files(ui, "Bounce Mix", || self.freezer.preset(), &mut self.status)
+        {
+            match self.freezer.recall(&p) {
+                Ok(true) => {}
+                Ok(false) => self
+                    .status
+                    .push_str(" · unavailable sources or location kept unchanged"),
+                Err(e) => self.status = format!("Error · {e}"),
+            }
+        }
         let occupied = self.preferences.bounce.each_ref().map(Option::is_some);
         let Some((i, store)) = preferences::preset_buttons(ui, occupied) else {
             return;
@@ -151,7 +162,20 @@ mod tests {
         f.place = Place::Folder;
         let dir = tempfile::tempdir()?;
         f.folder = dir.path().into();
-        let mut p: Preset = serde_json::from_str(&serde_json::to_string(&f.preset())?)?;
+        let path = dir.path().join("Main.json");
+        preferences::save_preset(&path, &f.preset())?;
+        let fade = (brotools_engine::FadeShape::Fast, true);
+        assert!(preferences::save_preset(&path, &fade).is_err());
+        let mut p: Preset = preferences::load_preset(&path)?;
+        let other = dir.path().join("Fade.json");
+        preferences::save_preset(&other, &fade)?;
+        assert!(preferences::load_preset::<Preset>(&other).is_err());
+        assert_eq!(
+            preferences::load_preset::<(brotools_engine::FadeShape, bool)>(&other)?,
+            fade
+        );
+        std::fs::write(&other, vec![b' '; 300_000])?;
+        assert!(preferences::load_preset::<Preset>(&other).is_err());
         f.offered = vec![
             (MixSource::Output(2), "Main".into()),
             (MixSource::Bus(4), "Main".into()),
