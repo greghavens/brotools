@@ -4,6 +4,16 @@
 use super::*;
 use std::{collections::BTreeSet, ops::Range};
 
+fn read_rating<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> std::result::Result<Option<u8>, D::Error> {
+    let rating = Option::<u8>::deserialize(reader)?;
+    if rating.is_some_and(|n| !(1..=5).contains(&n)) {
+        return Err(serde::de::Error::custom("rating must be one to five stars"));
+    }
+    Ok(rating)
+}
+
 /// Clips by track and place in it.
 pub type Clips = BTreeSet<(usize, usize)>;
 
@@ -24,6 +34,11 @@ pub struct ClipProps {
     /// Sample time of day of the source origin, independent of placement and trim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_stamp: Option<u64>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_rating"
+    )]
+    pub rating: Option<u8>,
     /// Multiplies the clip gain over time.
     #[serde(skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub line: Arc<[GainPoint]>,
