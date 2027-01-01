@@ -763,21 +763,16 @@ impl Plugs {
     pub fn is_quiet(&self, doc: &Session) -> bool {
         seen(&doc.tracks).all(|(_, kept)| {
             let own = self.own(kept, doc.sample_rate);
-            own.is_none_or(|h| h.is_quiet()) && !self.is_laying(kept.instance)
+            own.is_none_or(|h| h.is_quiet())
         })
     }
     /// The plug-ins of this session as they are now, each asked for its state. Whatever
     /// becomes of the session later, the answers are taken from these. Does not wait.
     pub fn pin(&self, doc: &Session) -> Pinned {
         let all = seen(&doc.tracks).filter_map(|(track, kept)| {
-            // One that waits for other settings is written with those that are heard.
-            let waits = self.is_laying(kept.instance);
-            let hosting = match waits {
-                true => self.hosting(kept.instance)?,
-                false => self.own(kept, doc.sample_rate)?,
-            };
+            // One that waits for other settings is written with these, as they were chosen.
+            let hosting = self.own(kept, doc.sample_rate)?;
             Some(Pin {
-                waits,
                 instance: kept.instance,
                 label: format!("{} on {track}", kept.name),
                 request: hosting.ask(Instant::now()),
@@ -886,8 +881,6 @@ impl Plugs {
 /// One plug-in of a session that was captured.
 #[derive(Clone)]
 struct Pin {
-    /// The session has settings for it that are not heard yet.
-    waits: bool,
     instance: u64,
     label: String,
     hosting: Arc<Hosting>,
@@ -921,15 +914,11 @@ impl Pinned {
                 old.push(pin.label.clone());
             }
             match answer {
-                Some(answer) if pin.waits => answer.restore(kept),
                 Some(answer) => _ = answer.note(kept),
                 // Nothing newer is known than this, if even that can be had.
                 None => {
                     if let Some(known) = pin.hosting.answer(Instant::now()) {
-                        match pin.waits {
-                            true => known.restore(kept),
-                            false => _ = known.note(kept),
-                        }
+                        known.note(kept);
                     }
                 }
             }
