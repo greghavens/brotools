@@ -14,8 +14,8 @@ const PANEL: [&str; 14] = [
     "L", "C", "R", "Ls", "Rs", "Lss", "Rss", "Lsr", "Rsr", "LFE", "Ltf", "Rtf", "Ltr", "Rtr",
 ];
 
-/// A track by its mark, whatever its place is by now, or one of its sends.
-type Source = (u64, Option<usize>);
+/// A track by its mark, whatever its place is by now, or one of its sends by the same.
+type Source = (u64, Option<u64>);
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -90,11 +90,25 @@ impl Studio {
                     .iter()
                     .position(own)
                     .ok_or("this track is gone")?;
-                for side in doc.linked([t]) {
+                // The other side has a send of its own to the same bus, in the same order.
+                let way = send.map(|id| {
+                    let sends = &doc.tracks[t].routing.sends;
+                    let n = sends.iter().position(|s| s.mark.id() == Some(id));
+                    let n = n.ok_or("this send is gone")?;
+                    let bus = sends[n].bus.clone();
+                    let before = sends[..n].iter().filter(|s| s.bus == bus).count();
+                    Ok::<_, &str>((bus, before))
+                });
+                let way = way.transpose()?;
+                for side in doc.sides(t) {
                     let track = &mut doc.tracks[side];
-                    let to = match send {
+                    let to = match &way {
                         None => Some(&mut track.props.surround),
-                        Some(n) => track.routing.sends.get_mut(n).map(|s| &mut s.surround),
+                        Some((bus, before)) => {
+                            let mut sends = track.routing.sends.iter_mut();
+                            let same = sends.by_ref().filter(|s| s.bus == *bus);
+                            same.map(|s| &mut s.surround).nth(*before)
+                        }
                     };
                     if let Some(to) = to {
                         *to = Some(Box::new(new.clone()));
@@ -228,25 +242,23 @@ impl Window {
         name: &str,
         cursor: u64,
     ) -> Option<(Source, Surround)> {
-        // One side of a pair stands for both. A surround bus has its channels already.
+        // One side of a pair stands for both.
         let tracks = (0..doc.tracks.len())
-            .filter(|t| doc.linked([*t]).first() == Some(t))
-            .filter(|t| doc.tracks[*t].routing.wide.is_none());
+            .filter(|t| doc.tracks[*t].has_place() && doc.is_active(*t))
+            .filter(|t| doc.sides(*t).first() == Some(t));
         let ways = tracks.flat_map(|t| {
             let (own, id) = (&doc.tracks[t], doc.tracks[t].props.mark.id());
             let plays = own.routing.output.as_deref() == Some(name);
             let sends = own.routing.sends.iter().enumerate();
             let sends = sends.filter(|(_, s)| s.bus == name);
-            let sends = sends.map(|(n, s)| (Some(n), s.surround.as_deref()));
-            let track = plays.then_some((None, own.props.surround.as_deref()));
-            let all = track.into_iter().chain(sends);
-            all.filter_map(move |(send, at)| {
-                let title = match send {
-                    None => own.name.clone(),
-                    Some(n) => format!("{} · Send {}", own.name, n + 1),
-                };
-                Some(((id?, send), title, at))
-            })
+            let sends = sends.filter_map(move |(n, s)| {
+                let title = format!("{} · Send {}", own.name, n + 1);
+                Some(((id?, Some(s.mark.id()?)), title, s.surround.as_deref()))
+            });
+            let place = own.props.surround.as_deref();
+            let track = id.filter(|_| plays);
+            let track = track.map(|id| ((id, None), own.name.clone(), place));
+            track.into_iter().chain(sends)
         });
         let ways = ways.collect::<Vec<_>>();
         let known = ways.iter().find(|w| Some(w.0) == self.source);
