@@ -192,6 +192,7 @@ fn tempo_curves_replace_only_the_requested_interval() -> Result<()> {
         doc.set_tempo(0, Some(600000))?;
         doc.set_tempo(123, Some(800000))?;
         doc.set_tempo(901, Some(900000))?;
+        Arc::make_mut(doc.song.as_mut().unwrap()).spread = vec![123, 222, 300, 901];
         let before = doc.clone();
         assert!(doc.tempo_ramp(100, 100, [120., 180.], shape, 32).is_err());
         assert!(
@@ -201,6 +202,7 @@ fn tempo_curves_replace_only_the_requested_interval() -> Result<()> {
         assert!(doc.tempo_ramp(100, 900, [120., 180.], shape, 4097).is_err());
         assert_eq!(doc, before);
         doc.tempo_ramp(100, 900, [60., 240.], shape, 4)?;
+        assert_eq!(doc.song.as_ref().unwrap().spread, [222, 901]);
         let score = Score::compile(&doc)?;
         let tempo = |tick| score.tempo_at_tick(tick);
         assert_eq!(
