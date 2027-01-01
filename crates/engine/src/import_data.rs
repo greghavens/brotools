@@ -287,6 +287,13 @@ macro_rules! hand_over {
     };
 }
 
+/// Says that this bus or output has other channels here than in the source.
+fn other_format(name: &str, there: Option<Layout>, here: Option<Layout>) -> Option<String> {
+    let title = |wide: Option<Layout>| wide.map_or("stereo", Layout::name);
+    let (there, here) = (title(there), title(here));
+    (there != here).then(|| format!("{name} is {here} here, and {there} in the source session"))
+}
+
 /// What tells one kind of plug-in from another.
 fn identity(i: &plugins::Insert) -> impl PartialEq {
     let foreign = i.foreign.as_ref();
@@ -1019,14 +1026,7 @@ impl<'a> Import<'a> {
             bus.or_else(output)
         };
         let (there, here) = (format(&self.src, name)?, format(self.doc, here)?);
-        let title = |wide: Option<Layout>| wide.map_or("stereo", Layout::name);
-        (there != here).then(|| {
-            format!(
-                "{label}: {name} is {} here, and {} in the source session",
-                title(here),
-                title(there)
-            )
-        })
+        other_format(name, there, here).map(|told| format!("{label}: {told}"))
     }
     /// Says that an output of this name plays on other channels here.
     fn channels(&self, label: &str, name: &str) -> Option<String> {
@@ -1171,6 +1171,9 @@ impl<'a> Import<'a> {
         } else {
             t.name.clone()
         };
+        if !new {
+            lost.extend(other_format(&label, from.routing.wide, t.routing.wide));
+        }
         // The source goes by the automation of the strip that takes it.
         match (from.is_automation_off(), t.is_automation_off()) {
             (true, false) => {
