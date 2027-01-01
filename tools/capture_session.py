@@ -97,8 +97,9 @@ def bind_sources(snapshot, audio_folder):
         if not file_id or file_id in bound:
             raise ValueError("Invalid file ID while matching WAV sources")
         original = Path(path)
-        folder = original.parent if original.parent in tables else audio_folder
-        matches = tables[folder].get(leaf, [])
+        nested = original.parent.parent == audio_folder and original.parent != audio_folder
+        folder = original.parent if nested else audio_folder
+        matches = tables.get(folder, {}).get(leaf, [])
         if len(matches) != 1:
             raise ValueError(f"Expected one regular file named {leaf} in the selected folder")
         candidate, = matches
@@ -115,10 +116,12 @@ def bind_sources(snapshot, audio_folder):
                 raise ValueError(f"Media changed during capture: {leaf}")
             hashes[candidate] = digest
         bound[file_id] = hashes[candidate]
-    if subfolders:
-        snapshot["source_media_subfolders"] = subfolders
     if not bound:
         raise ValueError("No WAV source IDs for media binding")
+    if subfolders:
+        snapshot["source_media_subfolders"] = subfolders
+    else:
+        snapshot.pop("source_media_subfolders", None)
     snapshot["source_media_sha256"] = bound
 
 
@@ -253,7 +256,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session", type=Path, help="saved .ptx already open in the source workstation")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--audio-folder", type=Path, help="bind all listed WAV files to their original whole-file SHA-256 in this folder")
+    parser.add_argument("--audio-folder", type=Path, help="bind listed WAV files in this folder or its immediate subfolders to their whole-file SHA-256")
     parser.add_argument("--saved", action="store_true", required=True,
                         help="confirm the session was just saved and will remain idle during capture")
     args = parser.parse_args()
