@@ -387,6 +387,7 @@ impl Session {
         if !job.mute && !job.switched {
             line.mute_points = Default::default();
         }
+        line.stay_open();
         line.fold_mutes(self.sample_rate, false, &mut made)?;
         let track = &mut doc.tracks[job.track];
         track.mute = line.mute;

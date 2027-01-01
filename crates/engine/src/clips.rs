@@ -286,6 +286,7 @@ impl Session {
         let mut next = self.clone();
         let out = edit(&mut next)?;
         next.end_views();
+        next.end_masters();
         self.check_frozen(&next)?;
         *self = next;
         Ok(out)

@@ -138,6 +138,13 @@ impl Session {
                 if let Some(to) = t.routing.output.as_ref().and_then(|o| names.get(o)) {
                     t.routing.output = to.clone();
                 }
+                // It follows its own output, or ends with it.
+                if let Some(master) = &mut t.routing.master
+                    && let MasterPath::To(name) = &master.path
+                    && let Some(to) = names.get(name)
+                {
+                    master.path = to.clone().map_or(MasterPath::Nothing, MasterPath::To);
+                }
                 t.keep_sends(|s| names.get(&s.bus).is_none_or(Option::is_some));
                 for s in &mut t.routing.sends {
                     if let Some(Some(to)) = names.get(&s.bus) {

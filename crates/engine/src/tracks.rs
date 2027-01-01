@@ -172,7 +172,7 @@ impl Track {
     fn check_channels(&self) -> Result<()> {
         let (wide, pair) = (self.routing.wide, self.routing.pair);
         let known = pair.is_none_or(|(w, n)| 2 * usize::from(n) < w.speakers().len());
-        let bus = self.routing.auxiliary && !self.is_control();
+        let bus = self.routing.auxiliary && !self.is_control() || self.is_master();
         if !known || wide.is_some() && (!bus || pair.is_some()) {
             return Err(format!("{} has channels that it cannot have", self.name).into());
         }
@@ -317,6 +317,7 @@ pub enum Kind {
     Folder,
     RoutingFolder,
     Vca,
+    Master,
 }
 impl Track {
     /// It is a folder or a VCA master.
@@ -326,6 +327,7 @@ impl Track {
     pub fn kind(&self) -> Kind {
         match (&self.props.folder, self.routing.auxiliary) {
             _ if self.props.vca.is_some() => Kind::Vca,
+            _ if self.is_master() => Kind::Master,
             (Some(_), true) => Kind::RoutingFolder,
             (Some(_), false) => Kind::Folder,
             (None, true) => Kind::Auxiliary,
@@ -449,7 +451,7 @@ impl Session {
             return Err(format!("invalid surround position on {}", track.name).into());
         }
         doc.tracks.iter().try_for_each(Track::check_channels)?;
-        Ok(doc)
+        Ok(Self::led_paths(doc))
     }
     fn heard_tracks(&self) -> Result<Cow<'_, Self>> {
         let shut = takes::shut(&self.tracks);
@@ -494,6 +496,7 @@ impl Session {
                 false => self.joined_mutes(&self.reaching(i)),
             };
             let keyed = keys.contains(track.name.as_str());
+            track.stay_open();
             track.fold_mutes(self.sample_rate, keyed, &mut made)?;
         }
         Ok(Cow::Owned(out))
@@ -538,7 +541,7 @@ impl Session {
     }
     /// Silent by its own mute, or by that of a basic folder or VCA master.
     pub fn is_muted(&self, i: usize) -> bool {
-        !self.muters(i).is_empty()
+        !self.tracks[i].is_master() && !self.muters(i).is_empty()
     }
     /// A track of what `heard` returned, for an input. That has no place on the
     /// timeline, so its fader and mutes are where the controls stand, whatever
@@ -553,6 +556,7 @@ impl Session {
         // What plays into its key inputs has been through this already.
         out.routing.gate = Default::default();
         out.mute |= self.reaching(i).iter().any(|&n| self.tracks[n].mute);
+        out.stay_open();
         for (to, own) in out
             .routing
             .sends
@@ -657,6 +661,7 @@ impl Session {
                 return Err(format!("invalid frozen audio on {}", t.name).into());
             }
             t.check_channels()?;
+            t.check_master()?;
             // They count again once the track is active or its automation is on.
             t.inserts.iter().try_for_each(|i| i.check_moves(&t.name))?;
             if let Some(f) = t.props.folder
@@ -1108,6 +1113,10 @@ impl Session {
             t.restamp(&mut stamp)?;
             if !what.sends {
                 t.keep_sends(|_| false);
+            }
+            // One path has one Master Fader.
+            if let Some(master) = &mut t.routing.master {
+                master.path = MasterPath::Nothing;
             }
             // One group has one master.
             if let Some(vca) = &mut t.props.vca {

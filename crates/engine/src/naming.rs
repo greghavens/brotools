@@ -315,7 +315,9 @@ impl Session {
         let (buses, keys) = (known(true), known(false));
         for t in &mut self.tracks {
             let sends = t.routing.sends.iter_mut().map(|s| &mut s.bus);
-            let uses = t.routing.output.iter_mut().chain(sends);
+            let path = t.routing.master.iter_mut();
+            let path = path.filter_map(|m| m.path.name_mut());
+            let uses = t.routing.output.iter_mut().chain(path).chain(sends);
             let heard = t.inserts.iter_mut().filter_map(|i| i.key.as_mut());
             let uses = uses.map(|n| (n, &buses)).chain(heard.map(|n| (n, &keys)));
             for (name, new) in uses {
@@ -409,6 +411,7 @@ fn kind_rank(kind: Kind) -> u8 {
         Kind::Auxiliary => 3,
         Kind::Instrument => 4,
         Kind::Vca => 5,
+        Kind::Master => 6,
     }
 }
 

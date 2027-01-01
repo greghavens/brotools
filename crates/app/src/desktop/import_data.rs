@@ -505,6 +505,7 @@ impl Window {
             (Kind::Folder, _) => "Basic Folder",
             (Kind::RoutingFolder, _) => "Routing Folder",
             (Kind::Vca, _) => "VCA Master",
+            (Kind::Master, _) => "Master Fader",
         };
         let indent = "    ".repeat(doc.depth(first));
         let mut text = RichText::new(format!(
