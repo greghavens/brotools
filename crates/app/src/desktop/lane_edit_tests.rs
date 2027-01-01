@@ -276,6 +276,10 @@ fn an_edit_group_goes_along() -> Result<()> {
     w.studio.answer(0, tracks::Ask::View(None));
     assert_eq!(w.studio.auto_lanes.view(1), Some(What::Mute));
     w.studio.doc.as_mut().unwrap().grouping.suspended = false;
+    w.studio.doc.as_mut().unwrap().tracks[1].props.hidden = true;
+    w.studio.answer(0, tracks::Ask::View(None));
+    assert_eq!(w.studio.auto_lanes.view(1), Some(What::Mute));
+    w.studio.doc.as_mut().unwrap().tracks[1].props.hidden = false;
     w.studio.answer(0, tracks::Ask::View(None));
     assert_eq!(w.studio.auto_lanes.view(1), None);
     for i in 0..2 {
