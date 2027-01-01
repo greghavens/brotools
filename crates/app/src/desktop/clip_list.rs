@@ -198,6 +198,7 @@ pub(super) enum Do {
     Batch,
     Stamp,
     SpotStamp(bool),
+    Compact,
     ExportAudio,
     ExportDefinitions,
 }
@@ -441,7 +442,8 @@ impl Bin {
         item(ui, any, "Time Stamp…", Do::Stamp);
         item(ui, any, "Spot to Original Time Stamp", Do::SpotStamp(false));
         item(ui, any, "Spot to User Time Stamp", Do::SpotStamp(true));
-        let rest = ["Auto Rename…", "Compact…"];
+        item(ui, any, "Compact to New Files", Do::Compact);
+        let rest = ["Auto Rename…"];
         menus::later(ui, &rest);
         ui.separator();
         ui.menu_button("Timeline Drop Order", |ui| {
@@ -816,6 +818,7 @@ impl Studio {
                         bin.chosen = BTreeSet::from([shown.row.clone()]);
                     }
                     for (name, what) in [
+                        ("Compact to New Files", Do::Compact),
                         ("Time Stamp…", Do::Stamp),
                         ("Spot to Original Time Stamp", Do::SpotStamp(false)),
                         ("Spot to User Time Stamp", Do::SpotStamp(true)),
@@ -831,7 +834,6 @@ impl Studio {
                         }
                     }
                     menus::later(ui, &["Spot to Edit Insertion"]);
-                    menus::later(ui, &["Compact…"]);
                 });
             }
         });
@@ -1054,6 +1056,11 @@ impl Studio {
         let rows = self.listed_rows();
         let bin = &mut self.clip_list;
         match what {
+            Do::Compact => {
+                if let Err(e) = self.compact_rows(rows) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Do::Stamp | Do::SpotStamp(_) => {
                 if let Err(e) = self.time_listed(&rows, what) {
                     self.status = format!("Error · {e}");
