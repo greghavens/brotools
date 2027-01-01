@@ -265,7 +265,6 @@ impl Studio {
                     self.solo_modes(ui);
                     ui.separator();
                     self.solo.choices(ui);
-                    later(ui, &["Momentary"]);
                 });
                 let still = self.tape.live.is_none();
                 for (mode, name) in [
