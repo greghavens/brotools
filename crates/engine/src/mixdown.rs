@@ -108,7 +108,7 @@ impl Session {
             let plays = track.routing.output.as_ref() == bus;
             let mut sends = track.routing.sends.iter();
             let into = plays || sends.any(|s| Some(&s.bus) == bus);
-            if !into || track.is_control() || !base.is_active(i) {
+            if !into || !base.gives_stem(i) {
                 continue;
             }
             if first + out.len() >= MOST_OUTPUTS + MOST_STEMS {
