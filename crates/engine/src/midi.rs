@@ -594,24 +594,10 @@ impl Score {
 
 /// Most beats one session may count, far beyond a day at any playable tempo.
 const MAX_BEATS: usize = 1 << 22;
-/// A beat, how long it is, and its place in a bar of so many. The unit is a power of two
-/// of a whole note.
-pub(super) struct Beat {
-    pub frame: u64,
-    pub frames: u32,
-    pub place: u8,
-    pub count: u8,
-    pub unit: u8,
-}
 impl Score {
-    /// Every beat before the end, and whether it opens a bar.
+    /// Every beat before the end, and whether it opens a bar. Without a meter
+    /// a bar has four quarters.
     pub(super) fn beats(&self, doc: &Session, end: u64) -> Result<Vec<(u64, bool)>> {
-        let all = self.each_beat(doc, end)?.into_iter();
-        Ok(all.map(|b| (b.frame, b.place == 0)).collect())
-    }
-    /// The same with all there is to know of each. Without a meter a bar has four
-    /// quarters.
-    pub(super) fn each_beat(&self, doc: &Session, end: u64) -> Result<Vec<Beat>> {
         let mut meters = BTreeMap::from([(0, (4u8, 2u8))]);
         for event in events(doc).filter(|e| e.meta == Some(0x58)) {
             meters.insert(event.tick, (event.data[0], event.data[1]));
@@ -639,18 +625,7 @@ impl Score {
                 if out.len() == MAX_BEATS {
                     return Err("the session has too many beats to click".into());
                 }
-                let next = (u128::from(n + 1) * u128::from(clock.ppq) * 4) >> unit;
-                let next = u64::try_from(next).ok().and_then(|p| from.checked_add(p));
-                let next = next.and_then(|t| clock.frame(t).ok()).unwrap_or(frame);
-                out.push(Beat {
-                    frame,
-                    frames: u32::try_from(next - frame).unwrap_or(u32::MAX).max(1),
-                    place: n
-                        .checked_rem(count.into())
-                        .map_or(u8::from(n > 0), |n| n as u8),
-                    count,
-                    unit: unit as u8,
-                });
+                out.push((frame, n.is_multiple_of(count.into())));
             }
         }
         Ok(out)
