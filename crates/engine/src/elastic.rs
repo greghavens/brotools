@@ -181,6 +181,33 @@ impl Clip {
     }
 }
 impl Warp {
+    /// Original recordings start at frame zero. Positions in the stretched file
+    /// use the same rounding as its clip, including the clip's timeline offset.
+    pub(super) fn change_rate(
+        &mut self,
+        recording: impl Fn(u64) -> Result<u64>,
+        file: impl Fn(u64) -> Result<u64>,
+    ) -> Result<()> {
+        for marks in [&mut self.marks, &mut self.handles] {
+            for m in marks.iter_mut() {
+                m.source = recording(m.source)?;
+                m.at = file(m.at)?;
+                if m.source > 1 << 40 || m.at > 1 << 40 {
+                    return Err("warp marker beyond the recording".into());
+                }
+            }
+            // Rounding cannot silently combine two markers or reverse a segment.
+            Map::of(marks).check()?;
+        }
+        if let Some(live) = &mut self.live {
+            live.frames = file(live.frames)?;
+            if !(1..=u64::from(u32::MAX)).contains(&live.frames) {
+                return Err("unsupported real-time stretch length".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn handles(&self) -> &[WarpMark] {
         if self.handles.is_empty() {
             &self.marks

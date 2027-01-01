@@ -217,7 +217,7 @@ impl Session {
         for i in self.chosen_tracks(what) {
             let track = &self.tracks[i];
             for clip in track.clips.iter().filter(|_| clips) {
-                out.extend(clip.needs().map(|(media, _)| media.to_owned()));
+                out.extend(clip.sources().map(|(media, _)| media.to_owned()));
             }
             let own = track.inserts.iter().filter(|_| sounds);
             out.extend(own.filter_map(|i| Some(i.impulse.as_ref()?.media.clone())));
@@ -283,13 +283,6 @@ impl Session {
             track.props.delay.offset = i64::try_from(turn(track.props.delay.offset.into()))?;
             track.each_line(&mut |line| timebase::shift_line(line, &go))?;
             for clip in &mut track.clips {
-                if clip.props.warp.is_some() {
-                    return Err(format!(
-                        "{} has clips that are stretched by Elastic Audio, which cannot be converted to another sample rate yet. Commit them in the source session first, or leave the track out.",
-                        track.name
-                    )
-                    .into());
-                }
                 let corners = clip.corners();
                 let zero = i128::from(clip.start) - i128::from(clip.offset);
                 let own = |at: u64| Ok(u64::try_from(turn(zero + i128::from(at)) - turn(zero))?);
@@ -308,6 +301,22 @@ impl Session {
                 let props = &mut clip.props;
                 props.ungrouped.clear();
                 props.sync = props.sync.map(own).transpose()?;
+                if let Some(warp) = &mut props.warp {
+                    warp.change_rate(go, own)
+                        .map_err(|e| format!("{}: Elastic Audio at {rate} Hz: {e}", track.name))?;
+                }
+                let events = props
+                    .events
+                    .iter()
+                    .copied()
+                    .map(own)
+                    .collect::<Result<BTreeSet<_>>>()?;
+                if events.len() != props.events.len() {
+                    return Err(
+                        format!("{}: analysis events coincide at {rate} Hz", track.name).into(),
+                    );
+                }
+                props.events = events;
                 props.moved = i64::try_from(turn(props.moved.into()))?;
                 let kept = props.bypassed.iter_mut().map(|b| &mut b.line);
                 for line in kept.chain([&mut props.line]) {
@@ -514,7 +523,7 @@ impl<'a> Import<'a> {
                     )
                     .into());
                 }
-                let mut files = row.tracks.iter().flat_map(clips).flat_map(|c| c.files());
+                let mut files = row.tracks.iter().flat_map(clips).flat_map(|c| c.sources());
                 if files.any(|(media, _)| what.missing.contains(media)) {
                     return Err(format!(
                         "Recordings of {} cannot be used, and laying them over {} would silence all of it. Choose another main playlist option.",
@@ -628,7 +637,7 @@ impl<'a> Import<'a> {
         }
         for &i in &self.chosen {
             for mut clip in std::mem::take(&mut self.src.tracks[i].clips) {
-                let there = clip.files().all(|(m, _)| !self.what.missing.contains(m));
+                let there = clip.sources().all(|(m, _)| !self.what.missing.contains(m));
                 if !self.what.data.contains(&TrackData::Media) || !there {
                     continue;
                 }
@@ -1361,9 +1370,9 @@ impl<'a> Import<'a> {
         };
         (find(&self.src)? == find(self.doc)?).then(|| name.to_owned())
     }
-    /// The files of a track that cannot be played.
+    /// Files needed for playback or further editing that could not be imported.
     fn unusable<'t>(&'t self, t: &'t Track) -> impl Iterator<Item = &'t Path> {
-        let clips = t.clips.iter().flat_map(|c| c.needs().map(|(m, _)| m));
+        let clips = t.clips.iter().flat_map(|c| c.sources().map(|(m, _)| m));
         let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
         let files = clips.chain(sounds.map(|s| s.media.as_path()));
         files.filter(|m| self.what.missing.contains(*m))
@@ -1387,6 +1396,10 @@ impl<'a> Import<'a> {
     fn fresh(&mut self, i: usize, name: &str) -> Result<Track> {
         let from = &self.src.tracks[i];
         let mut t = Track::blank(name);
+        if from.clips.iter().any(|c| c.props.warp.is_some()) {
+            t.props.elastic = from.props.elastic;
+            t.props.real_time = from.props.real_time;
+        }
         if from.props.aside {
             // It has nothing else.
             t.clips = self.clips(i);

@@ -863,10 +863,18 @@ impl Stage {
             if warming && let Some(new) = &mut self.coming {
                 new.warm_up(&mut other[..count], feeds);
             }
+            // Voice mixing has finished with both scratch buffers.
+            let mut routes = [None; 2];
             match &mut self.now {
                 Some(p) => {
                     gear.turn_to(false, p.retiring);
-                    p.fill(frames, feeds);
+                    routes[0] = p.preview_out;
+                    if routes[0].is_some() {
+                        p.fill(&mut one[..count], feeds);
+                        frames.fill([0.; 2]);
+                    } else {
+                        p.fill(frames, feeds);
+                    }
                 }
                 None => frames.fill([0.; 2]),
             }
@@ -878,9 +886,14 @@ impl Stage {
                 } else {
                     &[]
                 };
-                p.fill(old, input);
-                for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
-                    *x += old;
+                routes[1] = p.preview_out;
+                if routes[1].is_some() {
+                    p.fill(&mut two[..count], input);
+                } else {
+                    p.fill(old, input);
+                    for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
+                        *x += old;
+                    }
                 }
             }
             let mut pass = self.pass.as_mut().filter(|_| self.alone).map(|p| &mut p.1);
@@ -904,7 +917,7 @@ impl Stage {
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
             let plain = players.clone().all(|p| p.placed().next().is_none());
             let plain = plain && pass.iter().all(|p| p.placed().next().is_none());
-            let plain = plain && !gear.sends();
+            let plain = plain && !gear.sends() && routes.iter().all(Option::is_none);
             if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
                 encode(chunk);
                 if let Some(p) = pass {
@@ -919,6 +932,11 @@ impl Stage {
                 stereo: self.channels > 1,
             };
             audio_io::add(wide, self.channels, main, frames.iter().copied());
+            for (to, source) in routes.into_iter().zip([&one[..count], &two[..count]]) {
+                if let Some(to) = to {
+                    audio_io::add(wide, self.channels, to, source.iter().copied());
+                }
+            }
             let pick = |(first, stereo)| audio_io::Pick { first, stereo };
             for (to, from, own) in players.flat_map(|p| p.placed()) {
                 let wide = &mut wide[from * self.channels..];
@@ -991,6 +1009,10 @@ pub struct Out {
     late: [usize; 2],
     /// The channel and the clock of the timecode that it generates.
     pub coded: Option<(u16, brotools_engine::timecode::Timecode, u32)>,
+}
+enum Destination {
+    Timeline,
+    Audition(Option<audio_io::Pick>),
 }
 impl Out {
     /// Opens and starts the device, silent until something plays.
@@ -1108,15 +1130,25 @@ impl Out {
         cue: Option<Cue>,
         count: Count,
     ) -> Result<Playback> {
-        self.take_on(player, clock, cue, None, count, false)
+        self.take_on(player, clock, cue, None, count, Destination::Timeline)
     }
     /// Has a bounce heard at the pace of the device.
     pub fn bounce(&mut self, pass: Printing) -> Result<()> {
         self.passes.send(Box::new((self.codings, pass)))
     }
     /// Something to try, which is not on the timeline.
-    pub fn audition(&mut self, player: Player) -> Result<Playback> {
-        self.take_on(player, None, None, None, Count::default(), true)
+    pub fn audition(&mut self, player: Player, path: Option<audio_io::Pick>) -> Result<Playback> {
+        if path.is_some_and(|p| usize::from(p.last()) >= self.channels) {
+            return Err("audition path is unavailable on this output device".into());
+        }
+        self.take_on(
+            player,
+            None,
+            None,
+            None,
+            Count::default(),
+            Destination::Audition(path),
+        )
     }
     /// How often `turn` would be taken now.
     pub fn turns(&self) -> usize {
@@ -1144,7 +1176,7 @@ impl Out {
         edit: bool,
     ) -> Result<Playback> {
         let (follows, count) = (Some((last.ctrl.clone(), edit)), Count::default());
-        let mut next = self.take_on(player, None, None, follows, count, false)?;
+        let mut next = self.take_on(player, None, None, follows, count, Destination::Timeline)?;
         next.count = last.count.take();
         last.followed = true;
         Ok(next)
@@ -1156,8 +1188,12 @@ impl Out {
         cue: Option<Cue>,
         follows: Option<(Arc<Control>, bool)>,
         count: Count,
-        aside: bool,
+        destination: Destination,
     ) -> Result<Playback> {
+        let (aside, preview_out) = match destination {
+            Destination::Timeline => (false, None),
+            Destination::Audition(path) => (true, path),
+        };
         if self.failed() {
             return Err("the output device has stopped".into());
         }
@@ -1194,6 +1230,7 @@ impl Out {
         program.edit = edit;
         program.cue = cue;
         program.aside = aside;
+        program.preview_out = preview_out;
         program.coded = self.codings;
         program.count(count);
         program.players().for_each(Player::lead);

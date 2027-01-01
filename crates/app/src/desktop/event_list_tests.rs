@@ -11,6 +11,30 @@ pub(crate) struct Rig {
 const WIDE: f32 = 492.;
 const HIGH: f32 = 460.;
 
+#[test]
+fn event_markers_follow_properties_even_when_the_notes_do_not_change() -> Result<()> {
+    let mut rig = Rig::new(&[note(60, 480, 240)]);
+    assert!(!rig.shows("T"));
+    rig.studio.set_midi_properties(
+        0,
+        brotools_engine::MidiProperties {
+            transpose: 2,
+            ..Default::default()
+        },
+        false,
+    )?;
+    assert!(rig.shows("T"));
+    rig.studio.track_do_on(0, board::Do::NoteClips(true));
+    rig.studio.edit_midi(|doc| {
+        doc.tracks[0].clips[0].set_midi_override(Some(Default::default()))?;
+        Ok(Default::default())
+    })?;
+    assert!(rig.shows("R"));
+    assert!(!rig.shows("T"));
+    rig.studio.run(Action::Undo(false))?;
+    assert!(rig.shows("T"));
+    Ok(())
+}
 fn note(key: u8, tick: u64, length: u64) -> NoteEdit {
     NoteEdit {
         channel: 0,

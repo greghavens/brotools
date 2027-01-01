@@ -206,6 +206,9 @@ pub struct Grouping {
     /// What Solo buttons do, and the AFL/PFL path.
     #[serde(skip_serializing_if = "is_unused")]
     pub listen: Listen,
+    /// Preview audio uses the master when no dedicated output is selected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audition: Option<String>,
     /// Delay Compensation is off.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub uncompensated: bool,
@@ -282,6 +285,7 @@ impl Default for Grouping {
             suspended: false,
             led_follow: false,
             listen: Listen::default(),
+            audition: None,
             uncompensated: false,
             shared: None,
             score: Default::default(),

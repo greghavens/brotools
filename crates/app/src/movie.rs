@@ -3,6 +3,7 @@
 //!
 //! Uncompressed pictures, Motion JPEG and PNG are decoded here. All others go through the
 //! `ffmpeg` program of the user, if there is one.
+pub mod optimize;
 use brotools_engine::{
     Result,
     video::{Pace, Timing},
@@ -336,10 +337,11 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
         }
         at = at.checked_add(size).ok_or("the file is damaged")?;
     };
-    for packed in [b"cmov", b"mvex"] {
-        if find(&moov, packed, room)?.is_some() {
-            return Err("it is packed in a way that cannot be read here".into());
-        }
+    if find(&moov, b"mvex", room)?.is_some() {
+        return Err("choose File → Import → Optimized Movie for a fragmented MP4".into());
+    }
+    if find(&moov, b"cmov", room)?.is_some() {
+        return Err("it is packed in a way that cannot be read here".into());
     }
     let times = |all: &[u8]| big(all, if all.first() == Some(&1) { 20 } else { 12 });
     let whole = find(&moov, b"mvhd", room)?.map_or(Ok(1), times)?;

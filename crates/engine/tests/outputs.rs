@@ -463,6 +463,7 @@ fn soloed_tracks_play_into_the_path_of_afl_and_pfl() -> Result<()> {
     alone.tracks[1].mute = true;
     let alone = heard(&alone, false)?.swap_remove(0);
     let times = |x: f32| alone.iter().map(|f| f.map(|s| s * x)).collect::<Vec<_>>();
+    doc.grouping.audition = Some("Desk".into());
     doc.grouping.listen = Listen {
         mode: SoloMode::Afl,
         path: Some(Listen::MASTER.into()),
@@ -488,7 +489,9 @@ fn soloed_tracks_play_into_the_path_of_afl_and_pfl() -> Result<()> {
     // The path goes along with its output, and is gone with it.
     doc.set_outputs(vec![(Some(0), output("Big", 4))])?;
     assert_eq!(doc.grouping.listen.path.as_deref(), Some("Big"));
+    assert_eq!(doc.grouping.audition.as_deref(), Some("Big"));
     doc.set_outputs(vec![])?;
     assert_eq!(doc.grouping.listen.mode(), SoloMode::Sip);
+    assert!(doc.grouping.audition.is_none());
     Ok(())
 }

@@ -125,6 +125,7 @@ impl Studio {
                 .show(ui, |ui| match editor.page {
                     Page::Output => {
                         editor.solo_path(ui);
+                    editor.audition_path(ui);
                         editor.outputs.grid(ui, main, wide);
                     }
                     Page::Bus => editor.strips(ui),
@@ -194,6 +195,20 @@ impl Editor {
             error: String::new(),
             usual: Default::default(),
         }
+    }
+    fn audition_path(&mut self, ui: &mut egui::Ui) {
+        let path = &mut self.draft.grouping.audition;
+        ui.horizontal(|ui| {
+            ui.label("Audition Path");
+            egui::ComboBox::from_id_salt("audition path")
+                .selected_text(path.as_deref().unwrap_or(Listen::MASTER))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(path, None, Listen::MASTER);
+                    for out in self.draft.outputs.iter().filter(|o| o.wide.is_none()) {
+                        ui.selectable_value(path, Some(out.name.clone()), &out.name);
+                    }
+                });
+        });
     }
     /// Where soloed tracks go in the modes AFL and PFL.
     fn solo_path(&mut self, ui: &mut egui::Ui) {

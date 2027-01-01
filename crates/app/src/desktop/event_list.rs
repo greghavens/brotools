@@ -15,7 +15,7 @@ const HEAD_HIGH: f32 = 24.;
 const TITLES: f32 = 18.;
 const ROW: f32 = 16.;
 const GUTTER: f32 = 18.;
-const EVENT: f32 = 119.;
+const EVENT: f32 = 134.;
 const NAME: &str = "MIDI Event List";
 
 /// What is selected in the Edit window.
@@ -182,6 +182,8 @@ pub(super) struct EventList {
     location: insert::Location,
     filter: Filter,
     table: Option<Arc<Table>>,
+    property_revision: Option<(clip_list::Revision, usize)>,
+    overrides: Vec<std::ops::Range<u64>>,
     /// Selected lines that are no notes. Notes are selected in the Edit window.
     others: BTreeSet<usize>,
     /// The events that a range begins at, and that was reached last.
@@ -239,6 +241,8 @@ impl Default for EventList {
             location: insert::Location::Edit,
             filter: Filter::default(),
             table: None,
+            property_revision: None,
+            overrides: vec![],
             others: BTreeSet::new(),
             anchor: None,
             head: None,
@@ -563,7 +567,14 @@ impl Studio {
         let doc = self.doc.as_ref()?;
         let events = &doc.tracks.get(track)?.midi.as_ref()?.events;
         let notes = self.score.notes.get(track)?;
+        let revision = (self.revision(), track);
         let list = &mut self.event_list;
+        if list.property_revision != Some(revision) {
+            list.overrides = doc.tracks[track]
+                .midi_override_ranges(&self.score)
+                .unwrap_or_default();
+            list.property_revision = Some(revision);
+        }
         if !list.meters.as_ref().is_some_and(|m| m.fits(doc)) {
             list.meters = Some(Meters::read(doc));
         }
@@ -2040,6 +2051,15 @@ impl Studio {
                         C::from_rgb(120, 190, 255)
                     };
                     icons::mark(ui, arrow, "play", ink);
+                }
+                let index = list.overrides.partition_point(|r| r.end <= event.tick);
+                let clip = list
+                    .overrides
+                    .get(index)
+                    .is_some_and(|r| r.contains(&event.tick));
+                if clip || !doc.tracks[track].props.midi_properties.is_plain() {
+                    let tag = columns.event.with_min_x(columns.event.left() + 118.);
+                    write(ui, tag, ink, if clip { "R" } else { "T" });
                 }
                 // Only the first of several at one place is bright.
                 let first = row == 0 || table.tick(row - 1) != Some(event.tick);
