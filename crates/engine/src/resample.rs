@@ -387,7 +387,8 @@ mod notes {
                 false => &[b"bext", b"cue ", b"smpl", b"LIST", b"inst"],
             };
             if known.contains(&&name) && at + 8 + len <= long {
-                left = left.checked_sub(len).ok_or(
+                // With its head, and what it takes to keep it.
+                left = left.checked_sub(len + 64).ok_or(
                     "the file has more than 16 MB of markers and notes, which cannot be converted",
                 )?;
                 let mut body = vec![0; len as usize];
@@ -417,7 +418,16 @@ mod notes {
                 b.copy_from_slice(&now.to_le_bytes());
             }
         };
-        if let Some(time) = wav::time_reference(from)? {
+        let found = chunks(from, aiff, watch)?;
+        // That of an AIFF is at its beginning.
+        let time = match aiff {
+            true => wav::time_reference(from)?,
+            false => found.iter().find(|c| &c.0 == b"bext").and_then(|(_, b)| {
+                let told = b.get(338..346).filter(|_| b.len() >= 602)?;
+                Some(u64::from_le_bytes(told.try_into().ok()?))
+            }),
+        };
+        if let Some(time) = time {
             // The last moment of a day is still of that day.
             let late = time < wav::day(old);
             let now = place_at(time, old, new);
@@ -434,7 +444,6 @@ mod notes {
             let b = b.get(at..at + 4)?;
             Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         };
-        let found = chunks(from, aiff, watch)?;
         // Where each marker is, for the regions that begin there.
         let cues = found.iter().filter(|c| &c.0 == b"cue ").flat_map(|(_, b)| {
             let all = (4..b.len()).step_by(24);
@@ -476,7 +485,7 @@ mod notes {
                         if &head[..4] == b"ltxt" {
                             let cue = four(&body, at + 8).and_then(|id| cues.get(&id));
                             let cue = cue.copied().unwrap_or(0);
-                            let wide = |n: u32| go(cue.saturating_add(n)) - on(cue);
+                            let wide = |n: u32| (go(cue.saturating_add(n)) - on(cue)).max(n.min(1));
                             little(&mut body, at + 12, &wide);
                         }
                         at += 8 + len as usize + len as usize % 2;
