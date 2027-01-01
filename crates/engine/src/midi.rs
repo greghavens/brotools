@@ -756,7 +756,16 @@ impl Score {
         for tick in ticks {
             let i = clock.segments.partition_point(|s| s.0 <= tick) - 1;
             let (begin, base, tempo) = clock.segments[i];
-            let tempo = tempo.max(1);
+            let curve = clock.curve(i);
+            let offset = (tick - begin) as f64;
+            let base = base
+                + curve.map_or_else(
+                    || u128::from(tick - begin) * u128::from(tempo),
+                    |c| c.time(offset).round() as u128,
+                );
+            let tempo = curve
+                .map_or(tempo, |c| c.micros(offset).round() as u32)
+                .max(1);
             let new = meters.get(&tick).copied();
             let meter = match all.last().map(|s| s.meter) {
                 None => {
@@ -786,13 +795,14 @@ impl Score {
                 }),
             };
             if let Some(last) = all.last()
-                && (last.tempo, last.meter) == (tempo, meter)
+                && (last.tempo, last.meter, last.curve) == (tempo, meter, curve)
             {
                 continue;
             }
             all.push(Stretch {
                 tick,
-                base: base + u128::from(tick - begin) * u128::from(tempo),
+                base,
+                curve,
                 tempo,
                 meter,
             });
