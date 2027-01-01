@@ -18,6 +18,7 @@
 use super::{
     far::{Back, ROOM},
     keep::{LEAD, Listener, Status},
+    settings::lock,
     wire::{BLOCK, Block},
 };
 use rtrb::{Consumer, Producer};
@@ -25,7 +26,7 @@ use std::{
     collections::VecDeque,
     ops::Range,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::Ordering::Relaxed,
         mpsc::{Receiver, RecvTimeoutError, SyncSender},
     },
@@ -52,6 +53,8 @@ const PAST: usize = 4;
 pub(crate) struct Way {
     pub own: Arc<Listener>,
     pub to: SyncSender<Block>,
+    /// The wish that it is for, if any. Without that wish it is not heard.
+    pub wish: Option<u64>,
 }
 pub(crate) enum Word {
     /// An answer to the helper of this generation, or that one is of no use.
@@ -83,12 +86,15 @@ pub(crate) struct Giver {
     pub to: Consumer<Block>,
     from: Producer<Back>,
     status: Arc<Status>,
+    /// The last wish. Whoever has another one takes this lock, and so does a change, so one of
+    /// them is first.
+    wish: Arc<Mutex<u64>>,
     /// With the first block that is heard of it.
     plays: Option<(Way, u64)>,
     next: Option<Coming>,
     /// Whoever played before, and the blocks that were heard of it.
     past: VecDeque<(u64, Range<u64>)>,
-    /// The most blocks that one gets until it is warm.
+    /// The most blocks that one gets until it is warm, beside those that it needs for that.
     most: u64,
     /// Behind the last answer that was passed on.
     given: u64,
@@ -98,11 +104,18 @@ pub(crate) struct Giver {
     held: VecDeque<Back>,
 }
 impl Giver {
-    pub fn new(to: Consumer<Block>, from: Producer<Back>, status: Arc<Status>, rate: u32) -> Self {
+    pub fn new(
+        to: Consumer<Block>,
+        from: Producer<Back>,
+        status: Arc<Status>,
+        wish: Arc<Mutex<u64>>,
+        rate: u32,
+    ) -> Self {
         Self {
             to,
             from,
             status,
+            wish,
             plays: None,
             next: None,
             past: VecDeque::new(),
@@ -180,7 +193,9 @@ impl Giver {
             let rides = self.status.kept_from(plays.own.laid, &block.rides);
             let _ = plays.to.try_send(Block { rides, ..block });
         }
-        let over = |n: &mut Coming| n.cut.is_none() && (n.had > self.most || n.again > AGAIN);
+        let over = |n: &mut Coming| {
+            n.cut.is_none() && (n.had > self.most + n.way.own.needs || n.again > AGAIN)
+        };
         if let Some(next) = self.next.take_if(over) {
             next.way.own.stands.store(OVER, Relaxed);
         }
@@ -216,18 +231,30 @@ impl Giver {
             }
             Word::Fail(say) => {
                 let warm = self.next.as_ref().and_then(|n| n.cut);
-                match warm {
-                    Some(cut) => self.change(cut),
-                    None => (self.plays, self.next) = (None, None),
+                let goes = warm.is_some_and(|cut| self.change(cut));
+                if !goes {
+                    (self.plays, self.next) = (None, None);
                 }
-                let _ = say.send(warm.is_some());
+                let _ = say.send(goes);
             }
         }
     }
-    /// The next one plays from this block on.
-    fn change(&mut self, from: u64) {
-        let Some(next) = self.next.take() else { return };
-        next.way.own.stands.store(PLAYS, Relaxed);
+    /// The next one plays from this block on, unless it is not wished any more.
+    fn change(&mut self, from: u64) -> bool {
+        let Some(next) = self.next.take() else {
+            return false;
+        };
+        {
+            let wish = lock(&self.wish);
+            let wished = next.way.wish.is_none_or(|w| w == *wish);
+            let stands = if wished { PLAYS } else { OVER };
+            next.way.own.stands.store(stands, Relaxed);
+            if !wished {
+                drop(wish);
+                self.anew(false);
+                return false;
+            }
+        }
         if let Some((old, first)) = self.plays.replace((next.way, from)) {
             old.own.stands.store(OVER, Relaxed);
             // Its answers to earlier ones may still be on their way.
@@ -237,6 +264,7 @@ impl Giver {
             }
         }
         self.held.clear();
+        true
     }
     fn hear(&mut self, of: u64, back: Option<Back>) {
         let is = |w: &Way| w.own.generation == of;
@@ -273,8 +301,9 @@ impl Giver {
         }
         next.seen += 1;
         if next.cut == Some(number) {
-            self.change(number);
-            self.pass(back);
+            if self.change(number) {
+                self.pass(back);
+            }
         } else if next.cut.is_none() && next.seen > mark + next.way.own.needs {
             next.cut = Some(next.seen.max(self.given));
         }
