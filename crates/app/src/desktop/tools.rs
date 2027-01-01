@@ -496,9 +496,9 @@ pub(super) enum Drag {
     Move {
         track: usize,
         clip: usize,
-        /// Where the clip was, and where the mouse took hold of it.
+        /// Where the clip was, and the time at which the mouse took hold of it.
         from: u64,
-        hold: f32,
+        hold: f64,
     },
     Edge {
         track: usize,
