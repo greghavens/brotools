@@ -1,0 +1,105 @@
+use super::*;
+use brotools_engine::{Resampler, frames_at};
+use std::f64::consts::TAU;
+use tools::tests::Window;
+
+fn tone(hz: f64, rate: u32, n: u64) -> Vec<f32> {
+    let at = |i| (TAU * hz * i as f64 / f64::from(rate)).sin() as f32 / 2.;
+    (0..n).map(at).collect()
+}
+/// What is left of `all` in the middle without this tone, in dB below full scale.
+fn apart(all: &[f32], hz: f64, rate: u32) -> f64 {
+    let own = tone(hz, rate, all.len() as u64);
+    let middle = all.len() / 4..all.len() * 3 / 4;
+    let most = middle.map(|i| (all[i] - own[i]).abs()).fold(0., f32::max);
+    20. * f64::from(most).max(1e-9).log10()
+}
+
+/// The converter changes nothing up to 20 kHz and lets nothing through that does not belong
+/// there, and files at another rate come into the session as copies that are as long.
+#[test]
+fn audio_at_another_rate_is_converted() -> Result<()> {
+    let pairs = [
+        (44_100, 48_000),
+        (48_000, 44_100),
+        (96_000, 48_000),
+        (192_000, 44_100),
+    ];
+    for (from, to) in pairs {
+        let convert = |hz: f64| -> Result<Vec<f32>> {
+            let (mut turn, mut out) = (Resampler::new(from, to, 1, Quality::Better)?, vec![]);
+            let all = tone(hz, from, u64::from(from) / 4 + 1);
+            all.chunks(777).for_each(|part| turn.push(part, &mut out));
+            turn.finish(&mut out);
+            assert_eq!(out.len() as u64, frames_at(all.len() as u64, from, to));
+            Ok(out)
+        };
+        for hz in [20., 997., 15_000., 20_000.] {
+            let off = apart(&convert(hz)?, hz, to);
+            assert!(off < -110., "{from} to {to}, {hz} Hz: {off}");
+        }
+        for hz in [24_100., 30_000., 47_000.] {
+            if hz < f64::from(from) / 2. {
+                let left = apart(&convert(hz)?, 0., to);
+                assert!(left < -120., "{from} to {to}, {hz} Hz: {left}");
+            }
+        }
+    }
+
+    let mut w = Window::new()?;
+    let home = w.studio.path.parent().ok_or("no folder")?.to_owned();
+    let file = home.join("Fiddle.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 44_100,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav = hound::WavWriter::create(&file, spec)?;
+    for x in tone(997., 44_100, 44_100) {
+        wav.write_sample((x * 32_767.).round() as i16)?;
+    }
+    wav.finalize()?;
+    // A marker after half a second, behind the audio.
+    let mut bytes = std::fs::read(&file)?;
+    bytes.extend(b"cue \x1c\0\0\0\x01\0\0\0\x01\0\0\0");
+    bytes.extend(22_050u32.to_le_bytes());
+    bytes.extend(b"data\0\0\0\0\0\0\0\0");
+    bytes.extend(22_050u32.to_le_bytes());
+    let size = (bytes.len() as u32 - 8).to_le_bytes();
+    bytes[4..8].copy_from_slice(&size);
+    std::fs::write(&file, &bytes)?;
+
+    let wait = |w: &mut Window| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while w.studio.rates.works() && Instant::now() < end {
+            w.studio.follow_rates();
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    w.studio.run(Action::Import(vec![file.clone()], false))?;
+    assert!(w.studio.rates.works());
+    wait(&mut w);
+    let doc = w.studio.doc.as_ref().ok_or("no session")?;
+    let track = doc.tracks.last().ok_or("no track")?;
+    assert_eq!((&*track.name, track.clips[0].frames), ("Fiddle", 48_000));
+    let copy = home.join(&track.clips[0].media);
+    assert_eq!(copy, home.join("Audio Files").join("Fiddle.wav"));
+    let (spec, frames) = inspect_wav(&copy)?;
+    assert_eq!(
+        (spec.sample_rate, spec.bits_per_sample, frames),
+        (48_000, 24, 48_000)
+    );
+    let mut made = brotools_engine::open_audio(&copy)?;
+    let made = made.samples::<i32>().map(|x| Ok(x? as f32 / 8_388_608.));
+    let off = apart(&made.collect::<Result<Vec<_>>>()?, 997., 48_000);
+    assert!(off < -85., "{off}");
+    assert_eq!(std::fs::read(&file)?, bytes);
+    let made = std::fs::read(&copy)?;
+    let marker = made
+        .windows(4)
+        .position(|b| b == b"cue ")
+        .ok_or("no marker")?;
+    assert_eq!(made[marker + 16..marker + 20], 24_000u32.to_le_bytes());
+    Ok(())
+}
