@@ -1,5 +1,6 @@
 //! Field recorder channels. All disk access is on the control side.
 use super::*;
+use std::fs;
 
 struct Channel {
     path: PathBuf,
@@ -35,6 +36,9 @@ impl Clip {
         folder: &Path,
         watch: &Watch,
     ) -> Result<FieldMatches> {
+        if rate == 0 || self.frames == 0 {
+            return Err("invalid guide length or rate".into());
+        }
         if self.holds_notes()
             || self.right.is_some()
             || self.props.channel.is_some()
@@ -138,6 +142,7 @@ impl FieldMatches {
         project: &Path,
         at: (usize, usize),
         index: usize,
+        watch: &Watch,
     ) -> Result<()> {
         let channel = self
             .channels
@@ -156,8 +161,8 @@ impl FieldMatches {
         let (other, frames) = timing(&channel.path, self.rate)?.ok_or("missing channel time")?;
         if frames != channel.frames
             || guide.checked_add(self.guide.offset) != other.checked_add(channel.offset)
-            || file_sha256(&source)? != self.source
-            || file_sha256(&channel.path)? != channel.digest
+            || watch.hash(&source)? != self.source
+            || watch.hash(&channel.path)? != channel.digest
         {
             return Err("a recording changed. Search again".into());
         }
