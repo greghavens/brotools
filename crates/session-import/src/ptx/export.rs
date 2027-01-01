@@ -380,6 +380,13 @@ pub fn export(
     if fresh::has_meters(&session) {
         missing.push("Meters".to_owned().into());
     }
+    if timed && session.manual_tempo().is_some() {
+        let mut conductor = session.clone();
+        conductor.set_manual_tempo(None)?;
+        if Score::compile(&conductor)?.tempo_events() != score.tempo_events() {
+            missing.push("Inactive conductor tempo map".to_owned().into());
+        }
+    }
     let views = super::without_views(&mut now).into_iter();
     missing.extend(views.map(Into::into));
     let mut markers = Vec::new();
