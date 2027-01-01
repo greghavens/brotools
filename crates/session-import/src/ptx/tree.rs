@@ -11,7 +11,7 @@ pub(super) enum Part {
 #[derive(Clone, PartialEq)]
 pub(super) struct Node {
     pub kind: u16,
-    version: u16,
+    pub version: u16,
     pub parts: Vec<Part>,
 }
 impl Part {
