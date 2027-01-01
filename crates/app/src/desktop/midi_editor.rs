@@ -231,6 +231,8 @@ pub(super) struct Editor {
     show_lanes: bool,
     list: bool,
     expanded: bool,
+    both_steps: bool,
+    show_nudge: bool,
     grip: arrange::Grip,
     pitch_names: bool,
     key_names: bool,
@@ -291,6 +293,8 @@ impl Editor {
             show_lanes: true,
             list: true,
             expanded: true,
+            both_steps: false,
+            show_nudge: false,
             grip: arrange::Grip::default(),
             pitch_names: false,
             key_names: false,
@@ -619,6 +623,36 @@ impl Studio {
         let all = ctx.input(|i| window::struck(i, Key::A));
         let all = all.is_some_and(|m| m.command && !start::is_held(m));
         let any = !ed.hand.chosen.is_empty() || ed.hand.span.is_some();
+        if any {
+            let moves = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Key {
+                            key: key @ (Key::Plus | Key::Minus),
+                            physical_key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if modifiers.is_none()
+                            && (*key == Key::Minus
+                                || physical_key.is_none_or(|k| k == Key::Plus)) =>
+                        {
+                            Some(*key == Key::Plus)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if !moves.is_empty() {
+                for later in moves {
+                    if !self.midi_command(ed, Do::Nudge(later)) {
+                        break;
+                    }
+                }
+                return;
+            }
+        }
         let act = ctx.input(|i| midi_edit::key_command(i, any));
         if let Some(act) = act.or(all.then_some(Do::All)) {
             if self.midi_command(ed, act) && matches!(act, Do::Copy | Do::Cut) {
@@ -1851,7 +1885,7 @@ impl Studio {
                 }
                 Part::Tools => self.midi_tools(ui, o, ed),
                 Part::Modes => midi_modes(ui, o, ed),
-                Part::Grid => midi_grid(ui, o, ed),
+                Part::Grid => midi_grid(self, ui, o, ed),
                 Part::Quantize => self.midi_quantize(ui, o),
                 Part::Cursor => self.midi_cursor(ui, o, ed),
                 Part::Selection => self.midi_selection(ui, o, ed),
@@ -2296,28 +2330,89 @@ fn midi_modes(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
         }
     }
 }
-fn midi_grid(ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
-    well(ui, at(o, 9., 7., 22., 150.));
-    let place = at(o, 14., 12., 12., 32.);
-    let press = key(
+fn midi_grid(studio: &mut Studio, ui: &mut egui::Ui, o: egui::Pos2, ed: &mut Editor) {
+    let both = ed.both_steps;
+    well(
         ui,
-        place,
-        Key::new("Show Grid", "Show grid lines").lit(ed.lines, NUMBER_DIM),
+        at(
+            o,
+            if both { 2. } else { 8. },
+            5.,
+            if both { 33. } else { 22. },
+            155.,
+        ),
     );
-    let ink = if ed.lines { C::WHITE } else { LABEL };
-    text(ui, place.center(), Align2::CENTER_CENTER, 8., ink, "Grid");
-    if press.clicked() {
-        ed.lines = !ed.lines;
+    if !both {
+        let area = at(o, 12., 6., 14., 12.);
+        let press = key(
+            ui,
+            area,
+            Key::new("Grid/Nudge Display", "Switch between Grid and Nudge"),
+        );
+        icons::mark(ui, area, "dropdown-small", LABEL);
+        if press.clicked() {
+            ed.show_nudge = !ed.show_nudge;
+        }
     }
-    let place = at(o, 13., 54., 14., 100.);
-    if let Some(art) = ed.grid.art() {
-        icons::mark(ui, place.with_max_x(place.left() + 14.), art, NUMBER);
+    for nudge in [false, true] {
+        if !both && nudge != ed.show_nudge {
+            continue;
+        }
+        let top = if !both {
+            12.
+        } else if nudge {
+            20.
+        } else {
+            4.
+        };
+        let label = at(o, top, 19., 14., 35.);
+        let place = at(o, top, 55., 14., 103.);
+        let (name, art, value) = if nudge {
+            text(
+                ui,
+                label.center(),
+                Align2::CENTER_CENTER,
+                9.,
+                C::WHITE,
+                "Nudge",
+            );
+            let v = studio.nudge_value();
+            ("Nudge value", v.art(), v.name())
+        } else {
+            let press = key(
+                ui,
+                label,
+                Key::new("Show Grid", "Show grid lines").lit(ed.lines, NUMBER_DIM),
+            );
+            text(
+                ui,
+                label.center(),
+                Align2::CENTER_CENTER,
+                8.,
+                if ed.lines { C::WHITE } else { LABEL },
+                "Grid",
+            );
+            if press.clicked() {
+                ed.lines = !ed.lines;
+            }
+            ("Grid value", ed.grid.art(), ed.grid.name())
+        };
+        let mut words = place;
+        if let Some(art) = art {
+            icons::mark(ui, place.with_max_x(place.left() + 14.), art, NUMBER);
+            words = place.with_min_x(place.left() + 16.);
+        }
+        let press = popup(ui, words, name, name, &value);
+        egui::Popup::menu(&press)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                if nudge {
+                    studio.nudge_menu(ui);
+                } else {
+                    values(ui, &mut ed.grid);
+                }
+            });
     }
-    let words = place.with_min_x(place.left() + 20.);
-    let press = popup(ui, words, "Grid value", "Grid value", &ed.grid.name());
-    egui::Popup::menu(&press)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| _ = values(ui, &mut ed.grid));
 }
 /// Both return whether the arrangement was changed.
 fn display_menu(ui: &mut egui::Ui, ed: &mut Editor, layout: &mut Layout) -> bool {
@@ -2325,9 +2420,8 @@ fn display_menu(ui: &mut egui::Ui, ed: &mut Editor, layout: &mut Layout) -> bool
     let mut changed = layout.choice(ui, Part::Quantize);
     changed |= layout.choice(ui, Part::Selection);
     ui.checkbox(&mut ed.expanded, "Expanded Edit Tools");
-    for name in ["Expanded Grid/Nudge Display", "MIDI Input Display"] {
-        ui.add_enabled(false, egui::Checkbox::new(&mut soon, name));
-    }
+    ui.checkbox(&mut ed.both_steps, "Expanded Grid/Nudge Display");
+    ui.add_enabled(false, egui::Checkbox::new(&mut soon, "MIDI Input Display"));
     ui.checkbox(&mut ed.list, "Track List");
     changed
 }
