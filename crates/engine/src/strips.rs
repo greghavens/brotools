@@ -36,9 +36,11 @@ pub struct Strips {
     scales: Vec<(u64, u16)>,
     /// Where the timeline is, for effects that follow its keys.
     pub now: u64,
-    /// That at the last block, and how far plug-ins that follow the tempo are. They go
-    /// on from there while nothing plays.
-    paced: [u64; 2],
+    /// Where the next frames lie there, if it plays. To be told ahead of each `render`.
+    pub rolls: Option<super::Rolling>,
+    /// Where plug-ins that follow the tempo go on while nothing plays, and the place of
+    /// the timeline that they began at.
+    rests: Option<[u64; 2]>,
     /// The first set that messages for each track may be from, if that is not
     /// the one of these strips.
     since: Since,
@@ -256,7 +258,8 @@ impl Session {
             cuts: self.tracks.iter().map(|_| AtomicU64::new(0)).collect(),
             scales,
             now: 0,
-            paced: [0; 2],
+            rolls: None,
+            rests: None,
             since: vec![None; self.tracks.len()].into(),
             shapes: shapes.unwrap_or_default().into(),
             names: self.tracks.iter().map(|t| t.name.clone()).collect(),
@@ -452,7 +455,7 @@ impl Strips {
             };
             self.shut[i] = !stays;
         }
-        (self.at, self.paced) = (old.at, old.paced);
+        (self.at, self.rests) = (old.at, old.rests);
         self.wait = graph.latency;
     }
     /// See `Player::lead`. That goes for which tracks are open as well, so
@@ -604,9 +607,14 @@ impl Strips {
                 t.retarget(level, glide);
             }
         }
-        if self.paced[0] != self.now {
-            self.paced = [self.now; 2];
-        }
+        let rests = match self.rolls {
+            Some(_) => None,
+            None => Some(
+                self.rests
+                    .filter(|r| r[0] == self.now)
+                    .unwrap_or([self.now; 2]),
+            ),
+        };
         let tiles = out.chunks_mut(TILE).zip(buses.chunks_mut(TILE));
         for (n, (tile, bus)) in tiles.enumerate() {
             let count = tile.len();
@@ -623,8 +631,12 @@ impl Strips {
                 hand.mix(&mut graph.buffers[hand.track][..count]);
             }
             let next = self.at + count as u64;
-            graph.pace_from(self.paced[1]);
-            self.paced[1] += count as u64;
+            let rolls = self.rolls;
+            let frames = (n * TILE..n * TILE + count).map(move |k| match (rolls, rests) {
+                (Some(rolls), _) => rolls.frame(k) as i64,
+                (None, rests) => (rests.map_or(0, |r| r[1]) + k as u64) as i64,
+            });
+            graph.place(frames);
             graph.sum(
                 (tile, n * TILE),
                 self.at..next,
@@ -645,6 +657,7 @@ impl Strips {
             }
             graph.advance(count);
         }
+        self.rests = rests.map(|[at, on]| [at, on + out.len() as u64]);
         self.wait = self.wait.saturating_sub(out.len());
         if self.wait == 0 && !self.leaving {
             self.shut.fill(false);
