@@ -29,9 +29,10 @@ impl Scrub {
     }
 }
 /// The speeds of the keys from 1 to 9. The slowest are in the middle.
-fn speed(digit: u8) -> f64 {
+fn speed(digit: u8, lock_percent: u16) -> f64 {
     match digit {
         0 => 0.,
+        9 => f64::from(lock_percent.clamp(50, 800)) / 100.,
         1..=4 => -f64::from(1 << (4 - digit)),
         _ => f64::from(1 << (digit - 5)).min(MOST_SHUTTLE),
     }
@@ -183,7 +184,7 @@ impl Studio {
         for key in keypad::strokes(ctx) {
             match (key, self.locked()) {
                 (Stroke::Digit(n, true), _) | (Stroke::Digit(n, _), Some(_)) => {
-                    self.shuttle(speed(n));
+                    self.shuttle(speed(n, self.keypad.choices.lock_percent));
                 }
                 (Stroke::Forward, Some(now)) => self.shuttle(now.abs()),
                 (Stroke::Back, Some(now)) => self.shuttle(-now.abs()),
