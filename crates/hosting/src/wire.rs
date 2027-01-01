@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -360,6 +360,8 @@ pub enum Ask {
     Show(Show),
     /// Closes that. It is answered with the same number, whether there was one or not.
     Hide(u64),
+    /// What a hand did to this control was refused, so it goes back at once.
+    Fix(u32),
     /// Another plays it from the next block on. What automation has moved goes back.
     Anew,
 }
@@ -731,6 +733,7 @@ impl Ask {
             }),
             Self::Hide(number) => send(to, 7, |all| all.extend(number.to_le_bytes())),
             Self::Anew => send(to, 8, |_| {}),
+            Self::Fix(id) => send(to, 9, |all| all.extend(id.to_le_bytes())),
         }
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
@@ -742,6 +745,7 @@ impl Ask {
             5 | 8 => length == 0,
             6 => (20..=20 + TEXT).contains(&length),
             7 => length == 8,
+            9 => length == 4,
             _ => false,
         };
         let (kind, body) = Body::read(from, fits)?;
@@ -785,6 +789,7 @@ impl Ask {
             }
             7 => Self::Hide(u64::from_le_bytes(body.part(0)?)),
             8 => Self::Anew,
+            9 => Self::Fix(u32::from_le_bytes(body.part(0)?)),
             _ => {
                 let (id, value) = body.value(0)?;
                 Self::Set(id, value, u64::from_le_bytes(body.part(SET)?))
