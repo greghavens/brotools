@@ -127,7 +127,7 @@
   <li>On a bus it trims what goes into the auxiliary track, ahead of that track's plug-ins.</li>
   <li><strong>Bounce Mix</strong> has it in the file of its path, and so has <strong>Track → Bounce…</strong> on the Master Fader itself. Stems are taken ahead of the Master Fader of the path that they are made from. Freeze and Commit leave Master Faders alone.</li>
   <li>The master fader of a control board moves the Master Fader of Master.</li>
-  <li>A copy of a Master Fader begins without a path. An export to Pro Tools leaves Master Faders out and says so. When opening a .ptx, an active stereo Master Fader on the sole matching hardware output can control the main mix directly. An unassigned Master Fader can keep its empty path. More complex routing uses auxiliary tracks.</li>
+  <li>A copy of a Master Fader begins without a path. A PTX export leaves Master Faders out and says so. When opening a .ptx, an active stereo Master Fader on the sole matching hardware output can control the main mix directly. An unassigned Master Fader can keep its empty path. More complex routing uses auxiliary tracks.</li>
 </ul>
 <h3 id="send-window">The Send window</h3>
 <p>In a send selector, choose <strong>Track</strong> for an existing auxiliary track or <strong>New Track…</strong> to create and name an auxiliary. Choosing New Track on an occupied send keeps its mix settings and changes its destination. Undo removes the new auxiliary and restores the previous routing in one step. Surround sends need a matching destination.</p>
@@ -419,7 +419,7 @@ brotools print-stems Song.brotools Selection 48000 144000</code></pre>
   </div>
   <footer class="foot">
     <div class="wrap">
-      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <p>Bro Tools is free, open-source software under the MIT license. Bro Tools is an independent project.</p>
       <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
     </div>
   </footer>
