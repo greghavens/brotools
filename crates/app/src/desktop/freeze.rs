@@ -1,12 +1,14 @@
 //! Freeze, Commit and Bounce of tracks and of the mix: what the buttons and
 //! menus ask for, the dialogs, and the render that runs beside the window.
 use super::*;
+mod presets;
 use brotools_engine::{
     Bounce, Cancelled, Clip, Commit, CommitSource, Committed, Depth, Device, Format, Kind,
     MOST_SOURCES, MixSource, Mixdown, NewFile, Pace, Printing, Quality, Reserved, Track, Watch,
     discard,
 };
 use egui::{Key as Button, Modifiers};
+pub(super) use presets::Preset;
 use skin::*;
 use std::collections::BTreeSet;
 use {board::Do, tracks::Ask};
@@ -49,7 +51,7 @@ impl Kinds {
         }
     }
 }
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 enum Place {
     #[default]
     Session,
@@ -844,9 +846,13 @@ impl Studio {
             Dialog::Bounce => self
                 .freezer
                 .bounce_form(ui, (rate, &told), &mut ok, &mut cancel),
-            Dialog::Mix => self
-                .freezer
-                .mix_form(ui, (rate, &told), &mut ok, &mut cancel),
+            Dialog::Mix => {
+                ui.set_width(400.);
+                ui.heading("Bounce Mix");
+                self.mix_presets(ui);
+                self.freezer
+                    .mix_form(ui, (rate, &told), &mut ok, &mut cancel)
+            }
         });
         if cancel {
             self.freezer.open = None;
@@ -1183,7 +1189,6 @@ impl Freezer {
         cancel: &mut bool,
     ) {
         ui.set_width(400.);
-        ui.heading("Bounce Mix");
         egui::Grid::new("bounce mix").num_columns(2).show(ui, |ui| {
             let options = &mut self.mix;
             ui.label("File Name:");
