@@ -12,14 +12,18 @@
 //!    block and later ones are kept back.
 //! 5. Its answer to that very block is the change. If it does not come, what was kept back
 //!    is heard, and nothing has changed.
+//!
+//! Each that plays has a first block, and no answer to an earlier one counts. One that does not
+//! get warm is given up after a while. How it ended is said once, in `Listener::stands`.
 use super::{
     far::{Back, ROOM},
     keep::{LEAD, Listener, Status},
-    wire::Block,
+    wire::{BLOCK, Block},
 };
 use rtrb::{Consumer, Producer};
 use std::{
     collections::VecDeque,
+    ops::Range,
     sync::{
         Arc,
         atomic::Ordering::Relaxed,
@@ -34,6 +38,13 @@ const LOOK: Duration = Duration::from_micros(500);
 /// So many blocks before it is needed an answer is not kept back any more.
 const SOON: u64 = 4;
 
+/// One that has begun to count anew so often does not get warm.
+const AGAIN: u32 = 50;
+/// How it stands with a helper: it gets the blocks beside another, it is heard, or neither any
+/// more.
+pub(crate) const BESIDE: u8 = 0;
+pub(crate) const PLAYS: u8 = 1;
+pub(crate) const OVER: u8 = 2;
 /// So many that played before still have a say.
 const PAST: usize = 4;
 
@@ -51,8 +62,8 @@ pub(crate) enum Word {
     Next(Way),
     /// It is not to any more. Answers whether it does already.
     Drop(u64, SyncSender<bool>),
-    /// The one that plays has failed. Answers whether the next one goes on at once. If not,
-    /// the blocks wait for another.
+    /// The one that plays has failed. Answers whether the next one goes on, as it was warm. If
+    /// not it is given up too, and the blocks wait for another.
     Fail(SyncSender<bool>),
 }
 struct Coming {
@@ -64,15 +75,21 @@ struct Coming {
     seen: u64,
     /// It is heard from this block on, if it has an answer to that.
     cut: Option<u64>,
+    /// How many blocks it has been given, and how often it began anew.
+    had: u64,
+    again: u32,
 }
 pub(crate) struct Giver {
     pub to: Consumer<Block>,
     from: Producer<Back>,
     status: Arc<Status>,
-    plays: Option<Way>,
+    /// With the first block that is heard of it.
+    plays: Option<(Way, u64)>,
     next: Option<Coming>,
-    /// Whoever played before, and the first block that was not heard of it.
-    past: VecDeque<(u64, u64)>,
+    /// Whoever played before, and the blocks that were heard of it.
+    past: VecDeque<(u64, Range<u64>)>,
+    /// The most blocks that one gets until it is warm.
+    most: u64,
     /// Behind the last answer that was passed on.
     given: u64,
     /// The block that would go on without a gap, with its turn.
@@ -81,7 +98,7 @@ pub(crate) struct Giver {
     held: VecDeque<Back>,
 }
 impl Giver {
-    pub fn new(to: Consumer<Block>, from: Producer<Back>, status: Arc<Status>) -> Self {
+    pub fn new(to: Consumer<Block>, from: Producer<Back>, status: Arc<Status>, rate: u32) -> Self {
         Self {
             to,
             from,
@@ -89,6 +106,7 @@ impl Giver {
             plays: None,
             next: None,
             past: VecDeque::new(),
+            most: 2 * u64::from(rate) / BLOCK as u64,
             given: 0,
             follows: None,
             held: VecDeque::with_capacity(ROOM),
@@ -136,6 +154,7 @@ impl Giver {
     fn anew(&mut self, lost: bool) {
         let ticket = lost.then(|| self.ask());
         if let Some(next) = &mut self.next {
+            next.again += u32::from(next.mark.is_some());
             (next.mark, next.cut) = (None, None);
             next.ticket = ticket.unwrap_or(next.ticket);
         }
@@ -149,6 +168,7 @@ impl Giver {
             self.anew(false);
         }
         if let Some(next) = &mut self.next {
+            next.had += 1;
             if next.mark.is_none() && block.told == next.ticket {
                 (next.mark, next.seen) = (Some(number), number);
             }
@@ -156,8 +176,13 @@ impl Giver {
                 self.anew(true);
             }
         }
-        if let Some(plays) = &self.plays {
-            let _ = plays.to.try_send(block);
+        if let Some((plays, _)) = &self.plays {
+            let rides = self.status.kept_from(plays.own.laid, &block.rides);
+            let _ = plays.to.try_send(Block { rides, ..block });
+        }
+        let over = |n: &mut Coming| n.cut.is_none() && (n.had > self.most || n.again > AGAIN);
+        if let Some(next) = self.next.take_if(over) {
+            next.way.own.stands.store(OVER, Relaxed);
         }
     }
     fn heed(&mut self, word: Word) {
@@ -166,8 +191,8 @@ impl Giver {
             Word::Play(way) => {
                 self.catch_up(self.status.now.load(Relaxed));
                 self.ask();
-                way.own.plays.store(true, Relaxed);
-                (self.plays, self.follows) = (Some(way), None);
+                way.own.stands.store(PLAYS, Relaxed);
+                (self.plays, self.follows) = (Some((way, 0)), None);
             }
             Word::Next(way) => {
                 self.next = Some(Coming {
@@ -176,36 +201,37 @@ impl Giver {
                     mark: None,
                     seen: 0,
                     cut: None,
+                    had: 0,
+                    again: 0,
                 });
                 self.anew(true);
             }
             Word::Drop(of, say) => {
                 let plays = |w: &Way| w.own.generation == of;
-                let there = self.plays.as_ref().is_some_and(plays);
+                let there = self.plays.as_ref().is_some_and(|p| plays(&p.0));
                 if self.next.take_if(|n| plays(&n.way)).is_some() {
                     self.anew(false);
                 }
                 let _ = say.send(there);
             }
             Word::Fail(say) => {
-                self.anew(false);
-                let there = self.next.is_some();
-                match there {
-                    true => self.change(self.follows.map_or(0, |f| f.0)),
-                    false => self.plays = None,
+                let warm = self.next.as_ref().and_then(|n| n.cut);
+                match warm {
+                    Some(cut) => self.change(cut),
+                    None => (self.plays, self.next) = (None, None),
                 }
-                let _ = say.send(there);
+                let _ = say.send(warm.is_some());
             }
         }
     }
     /// The next one plays from this block on.
     fn change(&mut self, from: u64) {
         let Some(next) = self.next.take() else { return };
-        next.way.own.plays.store(true, Relaxed);
-        if let Some(old) = self.plays.replace(next.way) {
-            old.own.plays.store(false, Relaxed);
+        next.way.own.stands.store(PLAYS, Relaxed);
+        if let Some((old, first)) = self.plays.replace((next.way, from)) {
+            old.own.stands.store(OVER, Relaxed);
             // Its answers to earlier ones may still be on their way.
-            self.past.push_back((old.own.generation, from));
+            self.past.push_back((old.own.generation, first..from));
             if self.past.len() > PAST {
                 self.past.pop_front();
             }
@@ -214,8 +240,10 @@ impl Giver {
     }
     fn hear(&mut self, of: u64, back: Option<Back>) {
         let is = |w: &Way| w.own.generation == of;
-        if self.plays.as_ref().is_some_and(is) {
-            let Some(back) = back else { return };
+        if let Some((_, first)) = self.plays.as_ref().filter(|p| is(&p.0)) {
+            let Some(back) = back.filter(|b| b.block.number >= *first) else {
+                return;
+            };
             let cut = self.next.as_ref().and_then(|n| n.cut);
             return match cut.is_some_and(|c| back.block.number >= c) {
                 true => self.held.push_back(back),
@@ -223,7 +251,11 @@ impl Giver {
             };
         }
         let Some(next) = self.next.as_mut().filter(|n| is(&n.way)) else {
-            let past = |b: &Back| self.past.iter().any(|p| p.0 == of && b.block.number < p.1);
+            let past = |b: &Back| {
+                self.past
+                    .iter()
+                    .any(|p| p.0 == of && p.1.contains(&b.block.number))
+            };
             if let Some(back) = back.filter(past) {
                 self.pass(back);
             }
@@ -254,7 +286,7 @@ impl Giver {
             self.anew(false);
         }
         // Where nobody plays there is nothing that could be heard of the change.
-        if let (Some(plays), Some(_)) = (&self.plays, &self.next)
+        if let (Some((plays, _)), Some(_)) = (&self.plays, &self.next)
             && self.status.rests()
             && self.to.is_empty()
             && plays.own.is_through()
