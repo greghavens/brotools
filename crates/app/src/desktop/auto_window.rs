@@ -183,7 +183,14 @@ impl Studio {
                 next = face(ui, all, now, writes);
                 join = join_button(ui, all, self.riding.auto_join);
                 recall = recall_buttons(ui, all, &self.riding.memory);
-                far = reaches(ui, all, writes.contains(&true), &mut on_stop).or(far);
+                far = reaches(
+                    ui,
+                    all,
+                    writes.contains(&true),
+                    self.riding.memory.auditioning(),
+                    &mut on_stop,
+                )
+                .or(far);
             });
         });
         self.floats.automation = stays;
@@ -356,6 +363,7 @@ fn reaches(
     ui: &mut egui::Ui,
     all: Rect,
     writes: bool,
+    preview: bool,
     on_stop: &mut Option<(To, bool)>,
 ) -> Option<(To, bool)> {
     let at = |x: f32, y: f32| Rect::from_min_size(all.min + vec2(x, y), vec2(26., 17.));
@@ -381,7 +389,8 @@ fn reaches(
     ] {
         let own = format!("Write Automation to {name}");
         let help = format!("{own} · with {alt} and Shift on the selected tracks alone");
-        let face = Key::new(&own, &help).enabled(open && writes);
+        let available = if preview { to != To::Next } else { writes };
+        let face = Key::new(&own, &help).enabled(open && available);
         if small(ui, at(x, 152. + y), face, word).clicked() {
             far = Some((to, held.alt && held.shift));
         }

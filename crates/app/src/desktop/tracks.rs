@@ -141,6 +141,7 @@ pub(super) enum Ask {
     /// A hand is on the fader, which may not move yet.
     Touch(riding::What),
     Automation(AutomationMode),
+    ReleasePreview,
     /// Trim mode beside the automation mode.
     Trim(bool),
     /// Whether the modes leave the output or a send alone.
@@ -840,6 +841,9 @@ pub(super) fn automated(
         let line = Stroke::new(1.5_f32, YELLOW);
         let inside = egui::StrokeKind::Inside;
         ui.painter().rect_stroke(place, 2., line, inside);
+    }
+    if press.clicked() && window::click_keys(&press).command {
+        return Some(Ask::ReleasePreview);
     }
     let mut ask = None;
     window::choices(&press, |ui| {

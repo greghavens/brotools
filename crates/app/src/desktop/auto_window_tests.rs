@@ -83,6 +83,45 @@ fn barring_a_control_cancels_audition_and_blocks_recall() -> Result<()> {
     Ok(())
 }
 #[test]
+fn preview_write_to_only_affects_isolated_controls() -> Result<()> {
+    for to in [To::All, To::End, To::Start, To::Punch, To::Next] {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, AutomationMode::Touch);
+        mode(&mut room, 1, AutomationMode::Latch);
+        let before = doc(&room).clone();
+        room.studio.cursor = 1000;
+        room.studio
+            .recall_automation(Recall::Preview, egui::Modifiers::NONE);
+        pull(&mut room, 0, 0.5);
+        release(&mut room);
+        pull(&mut room, 1, 0.25);
+        release(&mut room);
+        room.studio.answer(1, tracks::Ask::ReleasePreview);
+        near(shown(&room, 1), 1.);
+        near(shown(&room, 0), 0.5);
+        room.studio.cursor = 3000;
+        room.studio.write_to(to, false);
+        assert!(room.studio.riding.memory.auditioning());
+        assert_eq!(doc(&room).tracks[1], before.tracks[1]);
+        let track = &doc(&room).tracks[0];
+        for at in [500, 2000, 3500] {
+            let writes = match to {
+                To::Start => at < 3000,
+                To::End => at >= 3000,
+                To::All => true,
+                To::Punch => (1000..3000).contains(&at),
+                To::Next => false,
+            };
+            near(track.level_at(at), if writes { 0.5 } else { 1. });
+        }
+        if to != To::Next {
+            room.studio.run(Action::Undo(false))?;
+        }
+        assert_eq!(doc(&room), &before);
+    }
+    Ok(())
+}
+#[test]
 fn preview_keeps_the_session_until_punch() -> Result<()> {
     let none = egui::Modifiers::NONE;
     for primed in [false, true] {
