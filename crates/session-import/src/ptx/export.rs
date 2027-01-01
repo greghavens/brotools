@@ -4,6 +4,7 @@
 use super::{
     buses::{self, Lead},
     desk::CENTER,
+    document::Document,
     fresh, names, newcomers,
     notice::{Notice, Owner, What},
     original::{Original, publish},
@@ -19,6 +20,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::{Duration, UNIX_EPOCH},
 };
 
 /// Made by the generator of the tests, never by another program. Each has recordings of
@@ -35,6 +37,8 @@ pub(super) const SKELETONS: [&[u8]; 7] = [
 ];
 pub(super) const DEPTHS: [u16; 3] = [16, 24, 32];
 pub(super) const BLANK: u32 = 480;
+/// When they were last changed, in seconds. The document says it too.
+pub(super) const BLANK_DATE: u64 = 1_767_225_600;
 const RATE: u32 = 48_000;
 /// The recordings that a skeleton lists, with their channels and depths. They are as long
 /// as it says, and silent.
@@ -116,25 +120,32 @@ fn taken(to: &Path) -> Box<dyn std::error::Error> {
     format!("{} exists already, choose a new name", to.display()).into()
 }
 
-/// What all lanes of real sessions begin with. The skeletons have zeros there.
-fn begin_lanes(node: &mut tree::Node) -> Result<()> {
-    if node.kind == 0x260a {
-        node.head(4)?[..4].copy_from_slice(&[1, 0x46, 1, 0]);
-        return Ok(());
-    }
-    node.nodes().try_for_each(begin_lanes)
-}
 /// The skeleton at this sample rate.
 fn skeleton(depths: usize, rate: u32) -> Result<Vec<u8>> {
-    let mut tree = tree::Document::read(SKELETONS[depths - 1])?;
-    tree.table(0x2624)?.nodes().try_for_each(begin_lanes)?;
     if rate == RATE {
-        return tree.write();
+        return Ok(SKELETONS[depths - 1].to_vec());
     }
+    let mut tree = tree::Document::read(SKELETONS[depths - 1])?;
     let format = tree.table(0x1028)?.flat()?;
     format[2..6].copy_from_slice(&rate.to_le_bytes());
     for record in tree.table(0x1004)?.nodes().filter(|n| n.kind == 0x1003) {
         record.child(0x1001)?.flat()?[..4].copy_from_slice(&rate.to_le_bytes());
+    }
+    tree.write()
+}
+/// The document with the name of each track as the title of its strip, which otherwise
+/// keeps that of the one it was copied from.
+fn titled(raw: &[u8]) -> Result<Vec<u8>> {
+    let doc = Document::decode(raw)?;
+    let mixer = doc.mixer?.ok_or("the file has no mixer")?;
+    let mut tree = tree::Document::read(raw)?;
+    for (row, strip) in tree.table(0x2624)?.nodes().zip(&mixer.strips) {
+        let title = row.child(0x261b)?.child(0x102d)?.child(0x2619)?;
+        let size = u32::from_le_bytes(title.head(4)?[..4].try_into()?) as usize;
+        let name = strip.name.as_bytes();
+        let count = u32::try_from(name.len())?.to_le_bytes();
+        let head = title.head(4 + size)?;
+        head.splice(..4 + size, [&count, name].concat());
     }
     tree.write()
 }
@@ -428,7 +439,13 @@ pub fn export(
     let depths = depths.max(1);
     for (name, channels, bits) in blanks(depths) {
         let silent = silence(channels, bits, rate);
-        publish(&audio.join(name), |f| Ok(f.write_all(&silent)?), || Ok(()))?;
+        let file = audio.join(name);
+        publish(&file, |f| Ok(f.write_all(&silent)?), || Ok(()))?;
+        let at = UNIX_EPOCH + Duration::from_secs(BLANK_DATE);
+        fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(at)?;
     }
     // Places of their levels are those of the format from here on.
     if now.pan_depth != Default::default() {
@@ -585,6 +602,7 @@ pub fn export(
             Err(e) => missing.push(format!("Outputs to buses and sends, because {e}").into()),
         }
     }
+    out.bytes = titled(&out.bytes)?;
     if !markers.is_empty() {
         match fresh::write_markers(&out.bytes, &markers) {
             Ok(bytes) => out.bytes = bytes,
