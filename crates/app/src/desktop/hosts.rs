@@ -439,6 +439,27 @@ fn fresh(found: &scan::Found, file: &Path) -> Insert {
     }
 }
 /// The found effects or instruments by their makers. Returns what was chosen.
+pub(super) fn searchable_effects(ctx: &egui::Context) -> Vec<(String, Insert)> {
+    let Some(offer) = ctx.data(|d| d.get_temp::<Arc<Offer>>(offer_id())) else {
+        return vec![];
+    };
+    offer
+        .list
+        .found()
+        .filter(|(f, _)| !f.instrument && f.not.is_none())
+        .map(|(f, file)| {
+            let name = if f.name.trim().is_empty() {
+                &f.id
+            } else {
+                &f.name
+            };
+            (
+                format!("{name} · {} ({})", f.vendor, format(file)),
+                fresh(f, file),
+            )
+        })
+        .collect()
+}
 fn makers(ui: &mut egui::Ui, offer: &Offer, instruments: bool) -> Option<Insert> {
     let mut chosen = None;
     let mut makers = std::collections::BTreeMap::<&str, Vec<(&scan::Found, &Path)>>::new();
