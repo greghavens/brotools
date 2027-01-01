@@ -1291,7 +1291,7 @@ fn what_is_moved_in_the_window_of_a_plug_in_is_written() -> Result<()> {
     let at = desk.studio.cursor;
     desk.until("goes on", |s| s.cursor > at + 20_000);
     assert_eq!(hosting.pane(), brotools_hosting::wire::Pane::Open);
-    // It goes with ours as well, and what plays goes on.
+    // It goes with ours as well, and what was moved right before that counts.
     desk.studio.rack.clear();
     desk.until("is closed", |_| {
         hosting.pane() == brotools_hosting::wire::Pane::Closed
@@ -1304,10 +1304,9 @@ fn what_is_moved_in_the_window_of_a_plug_in_is_written() -> Result<()> {
     let track = &desk.studio.doc.as_ref().unwrap().tracks[0];
     let points = &track.inserts[0].moves[&LEVEL.to_string()];
     let most = points.iter().map(|p| p.gain).fold(0., f32::max);
-    // Touch goes back to where it was.
-    assert!(
-        most > 0.7 && points.last().unwrap().gain == 0.5,
-        "{points:?}"
-    );
+    // Touch goes back to where it was, both times.
+    let is = |x: f32| points.iter().any(|p| p.gain == x);
+    assert!(is(0.75) && most == 0.9, "{points:?}");
+    assert_eq!(points.last().unwrap().gain, 0.5, "{points:?}");
     Ok(())
 }
