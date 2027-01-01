@@ -3,7 +3,7 @@
 use super::{
     Helper, Hosting, State as Stands,
     clap::FORMATS,
-    keep::{Older, start},
+    keep::{Older, Ready, start},
     presets::{self, Preset},
     print::Print,
     scan::{List, Placed},
@@ -547,11 +547,18 @@ impl Plugs {
         if old.tracks.len() != new.tracks.len() || !pairs().all(same) {
             return None;
         }
+        let numbers = old.tracks.iter().flat_map(|t| &t.inserts);
+        let numbers = numbers.filter_map(|i| Some(i.foreign.as_ref()?.instance));
+        let numbers = numbers.collect::<BTreeSet<_>>();
         let mut places = vec![];
         for (i, (a, b)) in pairs().enumerate() {
             for (n, (a, b)) in a.inserts.iter().zip(&b.inserts).enumerate() {
                 let both = a.foreign.as_ref().zip(b.foreign.as_ref());
-                if both.is_some_and(|(a, b)| a.instance != b.instance) {
+                if let Some((_, b)) = both.filter(|(a, b)| a.instance != b.instance) {
+                    // One that was there already has moved.
+                    if numbers.contains(&b.instance) {
+                        return None;
+                    }
                     places.push([i, n]);
                 }
             }
@@ -615,17 +622,12 @@ impl Plugs {
             let begun = begun.spawn(move || {
                 // Whoever has asked for the settings from before gets them.
                 let _ = hosting.fetch(WAITS);
-                // One that is opened with these tells whether it takes them, and how late it is
-                // then. It is the next that waits.
-                let base = Base {
-                    state: want.state.as_ref().map(|s| s.0.clone()),
-                    values: want.values.all().to_vec(),
-                    keyed,
-                    ..Base::default()
-                };
                 let made = find(&|| Ok(())).and_then(|name| {
-                    let ready = start(&helper, &name, rate, base, (true, false), &|| Ok(()));
-                    ready.map_err(|e| e.to_string())
+                    let next = Self::next(&helper, &name, rate, &want, keyed)?;
+                    match hosting.refuses(&next.0) {
+                        Some(why) => Err(why.into()),
+                        None => Ok(next),
+                    }
                 });
                 let Some(own) = inner.upgrade().map(Self) else {
                     return;
@@ -633,17 +635,12 @@ impl Plugs {
                 let mut all = lock(&own.0.all);
                 let entry = all.get_mut(&instance).filter(|e| e.turn == turn);
                 let Some(entry) = entry else { return };
-                let done = made.and_then(|mut ready| {
-                    let state = match (want.state, ready.saved.take()) {
-                        (Some(state), Some(Saved::State(_))) => state.0,
-                        (None, Some(Saved::State(state))) => state,
-                        _ => return Err("it has no state that it could take while it plays".into()),
-                    };
+                let done = made.and_then(|(ready, state)| {
+                    hosting.lay(ready, state, &want.values);
                     // What was set meanwhile comes last.
-                    match hosting.lay(ready, state, &want.values) {
-                        true if hosting.follow(&entry.want.values) => Ok(()),
-                        true => Err("what was set meanwhile cannot be taken back".into()),
-                        false => Err("it has another delay with them".into()),
+                    match hosting.follow(&entry.want.values) {
+                        true => Ok(()),
+                        false => Err("what was set meanwhile cannot be taken back".into()),
                     }
                 });
                 match done {
@@ -663,6 +660,45 @@ impl Plugs {
                 self.open(&mut all, own, (rate, keyed));
             }
         }
+    }
+    /// The next helper for one that plays, which has the settings that are wanted, and its
+    /// state with them.
+    fn next(
+        helper: &Helper,
+        name: &str,
+        rate: u32,
+        want: &Foreign,
+        keyed: bool,
+    ) -> Result<(Ready, Arc<[u8]>), String> {
+        let base = Base {
+            state: want.state.as_ref().map(|s| s.0.clone()),
+            values: want.values.all().to_vec(),
+            keyed,
+            ..Base::default()
+        };
+        let ready = start(helper, name, rate, base, (true, false), &|| Ok(()));
+        let mut ready = ready.map_err(|e| e.to_string())?;
+        match (&want.state, ready.saved.take()) {
+            (Some(state), Some(Saved::State(_))) => Ok((ready, state.0.clone())),
+            (None, Some(Saved::State(state))) => Ok((ready, state)),
+            _ => Err("it does not say its state".into()),
+        }
+    }
+    /// Whether this one could go on with these settings in its place, or why not. Opens it
+    /// with them, so it takes a while, and changes nothing.
+    pub fn tries(
+        &self,
+        now: &Foreign,
+        want: &Foreign,
+        rate: u32,
+        keyed: bool,
+    ) -> Result<(), String> {
+        let hosting = self.own(now, rate).ok_or("it is not open")?;
+        let name = self.finder(&self.list(), want)(&|| Ok(()))?;
+        let (ready, _) = Self::next(&self.0.helper, &name, rate, want, keyed)?;
+        hosting
+            .refuses(&ready)
+            .map_or(Ok(()), |why| Err(why.into()))
     }
     /// Where a control of this stands now.
     pub fn value(&self, kept: &Foreign, id: u32) -> Option<f64> {
