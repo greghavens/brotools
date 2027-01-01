@@ -130,6 +130,21 @@ fn a_moved_warp_marker_stretches_both_sides_and_nothing_else() -> Result<()> {
         let clip = &doc.tracks[0].clips[0];
         assert_eq!((clip.start, clip.frames), (0, 96_000));
         let now = heard(&doc)?;
+        let before = doc.clone();
+        assert!(warp(&mut doc, &[WarpEdit::Relocate(36_000, 61_000)]).is_err());
+        assert_eq!(doc, before);
+        assert!(warp(&mut doc, &[WarpEdit::Relocate(36_000, 40_000)])?.is_empty());
+        let changed = &doc.tracks[0].clips[0];
+        assert_eq!(changed.media, before.tracks[0].clips[0].media);
+        let handles = changed.props.warp.as_ref().unwrap().handles();
+        assert!(handles.iter().any(|m| m.at == 40_000));
+        assert!(!handles.iter().any(|m| m.at == 36_000));
+        assert_eq!(heard(&doc)?, now);
+        let mut again = doc.clone();
+        assert_eq!(
+            warp(&mut again, &[WarpEdit::Move(40_000, 42_000)])?.len(),
+            1
+        );
         assert!(now[..10_000] == first[..10_000] && now[60_000..] == first[60_000..]);
         // The click is where the marker went, with all of its level.
         let loud = |from: usize, to: usize| {
@@ -190,17 +205,22 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
         let mut edits = vec![
             WarpEdit::Move(1_000, 1_200),
             WarpEdit::Move(26_000, 36_000),
+            WarpEdit::Relocate(36_000, 38_000),
             WarpEdit::Stretch(false, 120_000),
         ];
         if how != Elastic::Varispeed {
             edits.extend([WarpEdit::Tune(300, 110_000), WarpEdit::Tune(-500, 110_000)]);
         }
         for edit in edits {
+            let voice = live.tracks[0].clips[0].stretched();
             let edit = [(own, edit)];
             written.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
             let before = files()?;
             live.warp_clips(&path, &mut pool, &edit, &reserved, &watch)?;
             assert_eq!(files()?, before);
+            if matches!(edit[0].1, WarpEdit::Relocate(..)) {
+                assert_eq!(live.tracks[0].clips[0].stretched(), voice);
+            }
             let (a, b) = (&written.tracks[0].clips[0], &live.tracks[0].clips[0]);
             assert_eq!((a.start, a.offset, a.frames), (b.start, b.offset, b.frames));
             assert_eq!(b.media, start.tracks[0].clips[0].media);
