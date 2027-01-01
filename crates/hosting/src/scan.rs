@@ -40,7 +40,7 @@ const STORE: usize = 256 << 20;
 const VERSION: u32 = 2;
 /// Goes up when more plug-ins can be opened than before. What was refused with a lower one
 /// is looked at once more. What crashed or hung is not.
-const ABLE: u32 = 1;
+const ABLE: u32 = 2;
 /// Ahead of what the first version of the list knew a file by.
 const BEFORE: &str = "1:";
 
