@@ -335,6 +335,33 @@ impl Session {
         *self = next;
         Ok(out)
     }
+    pub fn rate_listed(&mut self, rows: &BTreeSet<Row>, rating: Option<u8>) -> Result<()> {
+        if rows.is_empty() {
+            return Err("select clips to rate".into());
+        }
+        if rating.is_some_and(|v| !(1..=5).contains(&v)) {
+            return Err("choose one to five stars".into());
+        }
+        let all = self.clip_list();
+        let mut next = self.clone();
+        for row in rows {
+            let own = all.get(row).ok_or("the clip is no longer listed")?;
+            for &(i, j) in own.places() {
+                self.tracks[i].thawed()?;
+                self.tracks[i].clips[j].editable()?;
+                next.tracks[i].clips[j].props.rating = rating;
+            }
+            for &j in &own.loose {
+                self.loose[j].editable()?;
+                next.loose[j].props.rating = rating;
+            }
+        }
+        if !next.clip_list().keys().eq(all.keys()) {
+            return Err("the rating would change a stereo pair".into());
+        }
+        *self = next;
+        Ok(())
+    }
     /// Set a time of day in samples for one Clip List entry without writing to its media.
     pub fn stamp_listed(&mut self, row: &Row, stamp: Option<u64>) -> Result<()> {
         let day = 86400 * u64::from(self.sample_rate);
