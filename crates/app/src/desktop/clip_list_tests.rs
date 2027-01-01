@@ -554,6 +554,44 @@ fn a_clip_lands_by_the_edit_mode() -> Result<()> {
 #[test]
 fn a_clip_goes_only_where_it_fits() -> Result<()> {
     let mut w = listed()?;
+    let keys = Modifiers::COMMAND | Modifiers::ALT;
+    let to = at(&w, 0.7, 0);
+    take(&mut w, "Anna", to)?;
+    w.run(button(to, false, keys), keys);
+    assert!(
+        w.studio.status.contains("select time"),
+        "{}",
+        w.studio.status
+    );
+    assert!(w.clips(0).is_empty());
+    w.studio.arrange("", |d| {
+        d.tracks[1].pan = wide(0., false);
+        Ok(())
+    })?;
+    click(&mut w, "Anna", Modifiers::NONE)?;
+    click(&mut w, "Cleo", Modifiers::COMMAND)?;
+    w.studio.mark(tools::Span::over(0..=1, &(4800..28800)))?;
+    let source = doc(&w).clone();
+    let length = source.loose[2].frames;
+    take(&mut w, "Cleo", to)?;
+    let plan = w.studio.fit_plan(Some(0))?;
+    assert_eq!(plan.seats.len(), 2);
+    assert_eq!(plan.seats[1].frames, 24000);
+    w.run(button(to, false, keys), keys);
+    let since = std::time::Instant::now();
+    while w.studio.freezer.busy() {
+        assert!(since.elapsed().as_secs() < 30);
+        std::thread::sleep(Duration::from_millis(5));
+        w.frame(vec![]);
+    }
+    for (i, frames) in [(0, 24000 * 24000 / length), (1, 24000)] {
+        assert_eq!(w.clips(i).len(), 1, "{}", w.studio.status);
+        let clip = &doc(&w).tracks[i].clips[0];
+        assert_eq!((clip.start, clip.frames), (4800, frames));
+    }
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&w), &source);
+    let mut w = listed()?;
     let before = doc(&w).clone();
     for (name, track, why) in [("Bert", 0, "mono track"), ("Anna", 1, "stereo track")] {
         let to = at(&w, 0.2, track);
