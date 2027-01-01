@@ -222,7 +222,19 @@ impl Fetched {
                         start = start.min(at);
                         end = end.max(at.saturating_add(1));
                     }
+                    for &event in &clip.props.events {
+                        start = start.min(event);
+                        end = end.max(event.saturating_add(1));
+                    }
+                    // Keep the complete fetched recordings if an edit extends past
+                    // the playable span. Never truncate or relocate that edit.
+                    if end > available {
+                        continue;
+                    }
                     copies.change(clip, start, end)?;
+                    if start != 0 {
+                        clip.props.events = clip.props.events.iter().map(|p| p - start).collect();
+                    }
                 }
             }
             watch.go_on()
