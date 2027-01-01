@@ -53,6 +53,8 @@ pub struct TrackProps {
     /// How its notes are shown in the Score Editor.
     #[serde(skip_serializing_if = "notation::Look::is_plain")]
     pub notation: notation::Look,
+    #[serde(skip_serializing_if = "MidiProperties::is_plain")]
+    pub midi_properties: MidiProperties,
     #[serde(skip_serializing_if = "delays::DelayProps::is_plain")]
     pub delay: delays::DelayProps,
     /// A MIDI track shows its clips, which take the edits, and not its notes.
