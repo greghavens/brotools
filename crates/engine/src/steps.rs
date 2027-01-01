@@ -47,7 +47,12 @@ pub(crate) fn name(before: &Session, after: &Session) -> String {
     if before.locations != after.locations {
         kinds.push("Memory Locations");
     }
-    if before.grouping.uncolored() != after.grouping.uncolored() {
+    let mut prior = before.grouping.uncolored();
+    if before.grouping.project_notes != after.grouping.project_notes {
+        kinds.push("Project Notes");
+        prior.project_notes = after.grouping.project_notes.clone();
+    }
+    if prior != after.grouping.uncolored() {
         kinds.push("Groups");
     }
     if before.grouping.coding != after.grouping.coding {
