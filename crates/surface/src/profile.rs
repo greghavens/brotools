@@ -148,14 +148,18 @@ impl Profile {
                 return String::new();
             };
             // ALSA puts the name of the program and a colon ahead of that of the port.
-            let port = |n: &String| n.split_once(':').map_or("", |n| n.1).to_owned();
-            let same = |n: &&String| *n == wanted || port(n) == *wanted;
-            let mut own = all.iter().filter(same).collect::<Vec<_>>();
-            if own.is_empty() {
-                let wanted = plain(wanted);
-                let alike = |n: &&String| plain(n) == wanted || plain(&port(n)) == wanted;
-                own.extend(all.iter().filter(alike));
-            }
+            let port = |n: &str| n.split_once(':').map_or("", |n| n.1).to_owned();
+            let forms: [&dyn Fn(&str) -> bool; 4] = [
+                &|n| n == wanted,
+                &|n| port(n) == *wanted,
+                &|n| plain(n) == plain(wanted),
+                &|n| plain(&port(n)) == plain(wanted),
+            ];
+            let found = |form: &&dyn Fn(&str) -> bool| {
+                let own = all.iter().filter(|n| form(n)).collect::<Vec<_>>();
+                (!own.is_empty()).then_some(own)
+            };
+            let own = forms.iter().find_map(found).unwrap_or_default();
             match own[..] {
                 [one] => one.clone(),
                 _ => String::new(),
