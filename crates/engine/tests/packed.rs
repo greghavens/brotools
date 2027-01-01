@@ -91,6 +91,10 @@ fn packed_files_become_the_audio_they_hold() -> Result<()> {
         assert_eq!(Packing::of(&made.file)?, None);
         assert_eq!(inspect_wav(&made.file)?.1, 9_188);
         let bytes = std::fs::read(&path)?;
+        let mut padded = bytes.clone();
+        padded.splice(42..42, [1, 0, 0, 0].repeat(1025));
+        std::fs::write(&path, padded)?;
+        assert!(heard(&path)? == all);
         let mut broken = vec![bytes.clone(), bytes.clone(), bytes.clone()];
         broken[0][bytes.len() / 2] ^= 4;
         // Another checksum of the audio, and no length or checksum where a block is gone.
@@ -121,6 +125,15 @@ fn packed_files_become_the_audio_they_hold() -> Result<()> {
     let turns = steady.windows(2).filter(|w| w[0] * w[1] < 0.).count();
     // 20.5 of 576 parts of 22,050 Hz, with two turns for each wave.
     assert!((80..=84).contains(&turns), "{turns}");
+    let mut free = frame(20);
+    free[2] = 0;
+    free.truncate(400);
+    let mut misleading = free.repeat(5);
+    for offset in [200, 600] {
+        misleading[offset..offset + 4].copy_from_slice(&free[..4]);
+    }
+    std::fs::write(&path, misleading)?;
+    assert_eq!(heard(&path)?.len(), 5 * 1152);
     // A first frame that tells of the others, by a program that is known or not, and a last
     // one that is cut off.
     for (maker, long) in [(b"LAME", 4 * 1_152 - 576 - 1_000), (b"Odd ", 4 * 1_152)] {
