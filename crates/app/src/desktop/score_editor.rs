@@ -354,6 +354,7 @@ impl Pages {
                     id: n.on,
                 });
             }
+            let look = look.for_keys(sounds.iter().map(|s| s.key));
             let grand = look.clef == Clef::Grand;
             let (upper, lower) = match grand {
                 true => sounds.into_iter().partition(|s| s.key >= look.split),
@@ -374,7 +375,7 @@ impl Pages {
                 staves.push(Stave {
                     track,
                     clef,
-                    look: *look,
+                    look,
                     name: if n == 0 { name.clone() } else { String::new() },
                     voices,
                     twins,
@@ -1675,12 +1676,21 @@ fn look_rows(ui: &mut egui::Ui, own: &mut Look) {
                 }
             }
         });
+    ui.add_enabled_ui(!own.triplet && own.part >= 8, |ui| {
+        ui.checkbox(&mut own.straighten, "Straighten Swing");
+    });
     ui.checkbox(&mut own.overlap, "Allow Note Overlap");
     ui.add_enabled_ui(own.clef == Clef::Grand, |ui| {
+        ui.checkbox(&mut own.auto_split, "Automatic Split Point");
         ui.horizontal(|ui| {
             ui.add(egui::DragValue::new(&mut own.split).range(0..=127));
             let name = roll::key_name(own.split, false);
-            ui.label(format!("Split Point · {name}"));
+            let label = if own.auto_split {
+                "Fallback"
+            } else {
+                "Split Point"
+            };
+            ui.label(format!("{label} · {name}"));
         });
     });
 }
