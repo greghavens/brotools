@@ -914,6 +914,27 @@ fn instrument_tracks_go_along_in_an_export() {
     now.tracks.insert(0, keys);
     now.tracks.push(Track::auxiliary("Hall".into()));
     now.bind_media(&project).unwrap();
+    // Never expose a separately muted note by copying its parent as a plain clip.
+    let mut hidden = now.clone();
+    let events = &mut hidden.tracks[0].midi.as_mut().unwrap().events;
+    Arc::make_mut(events)[6].was = Some(Box::new(brotools_engine::midi::Played {
+        muted: true,
+        ..Default::default()
+    }));
+    hidden.show_note_clips(0, true).unwrap();
+    hidden.settle_note_clips(None).unwrap();
+    hidden.tracks[0].clips[0].muted = true;
+    let target = dir.path().join("Individually muted");
+    let made = export(&hidden, (&project, &MediaPool::default()), &target).unwrap();
+    assert!(
+        made.missing
+            .iter()
+            .flat_map(|(_, v)| v)
+            .any(|s| s.contains("individually muted notes"))
+    );
+    let doc = Document::decode(&fs::read(made.finish().unwrap()).unwrap()).unwrap();
+    assert!(doc.notes.iter().flatten().all(|note| note.key != 60));
+
     // The last note is under a muted clip, which the view of the notes does not change.
     now.show_note_clips(0, true).unwrap();
     now.settle_note_clips(None).unwrap();
