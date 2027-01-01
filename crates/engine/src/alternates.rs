@@ -104,14 +104,18 @@ impl Session {
             return Err("remove the crossfade before replacing this clip".into());
         }
         let family = self.playlists(at.0);
+        let original = guide.row();
         let mut out = vec![];
         let mut collect = |clip: &'a Clip, track: Option<&'a str>, start: Option<u64>| {
             if !valid(clip)
                 || !rule.time.accepts(guide, start, clip.frames)
                 || (rule.rating
                     && (guide.props.rating.is_none() || guide.props.rating != clip.props.rating))
-                || (rule.name && !family.iter().any(|t| related(&t.name, &clip.listed_name())))
-                || clip.row() == guide.row()
+            {
+                return;
+            }
+            let row = clip.row();
+            if row == original || (rule.name && !family.iter().any(|t| related(&t.name, &row.name)))
             {
                 return;
             }
