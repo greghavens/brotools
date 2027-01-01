@@ -721,6 +721,7 @@ impl<'a> Desk<'a> {
                     let own_path = !along && target.fit == Fit::Same;
                     track.routing.sends.push(Send {
                         suspended: Default::default(),
+                        trim_points: Default::default(),
                         surround: None,
                         mute_points: mute_points.clone(),
                         mark: Default::default(),
