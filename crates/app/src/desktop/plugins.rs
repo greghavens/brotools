@@ -699,7 +699,8 @@ impl Studio {
             false => playing.and_then(|all| all.get(rack.track)),
         };
         rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
-        let s = insert.as_ref().and_then(|i| spec(&i.plugin));
+        let s = insert.as_ref().filter(|i| i.hardware.is_none());
+        let s = s.and_then(|i| spec(&i.plugin));
         let face = s.map(Face::new);
         let own = insert.as_ref().is_some_and(|i| i.foreign.is_some());
         let bare = match (own, rack.own.sliders) {
@@ -752,6 +753,7 @@ impl Studio {
         let runs = match kept {
             Some(own) => hosts::word(plugs.as_ref(), own, doc.is_active(rack.track)),
             None if s.is_some() => "Native",
+            None if insert.as_ref().is_some_and(|i| i.hardware.is_some()) => "I/O",
             None => "Offline",
         };
         let mut look = Look {
@@ -1103,7 +1105,11 @@ fn words(ui: &mut egui::Ui, insert: Option<&Insert>) {
         match insert {
             Some(insert) => {
                 ui.heading(insert.title());
-                ui.label("This plug-in is not available here. Audio passes through unchanged, and its settings stay with the session.");
+                if insert.hardware.is_some() {
+                    ui.label("Audio goes to your equipment on the outputs of this path, and comes back on the inputs with the same numbers. Setup > I/O has the path and its delay, on the page Insert.");
+                } else {
+                    ui.label("This plug-in is not available here. Audio passes through unchanged, and its settings stay with the session.");
+                }
             }
             None => {
                 ui.label("Choose a plug-in in the header above.");
