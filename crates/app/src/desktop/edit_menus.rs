@@ -14,7 +14,7 @@ fn later(ui: &mut egui::Ui, names: &[&str]) {
     }
 }
 #[derive(Clone)]
-enum Do {
+pub(super) enum Do {
     Act(Action),
     Ask(fn(&mut Studio)),
     /// Copy automation alone, or cut it.
@@ -34,7 +34,7 @@ impl From<Select> for Do {
 struct Picked(Option<Do>);
 impl Picked {
     fn item(&mut self, ui: &mut egui::Ui, on: bool, name: &str, keys: &str, what: impl Into<Do>) {
-        let button = egui::Button::new(name).shortcut_text(keys);
+        let button = key_table::button(ui, name, keys);
         if ui.add_enabled(on, button).clicked() {
             self.0 = Some(what.into());
             ui.close();
@@ -50,6 +50,180 @@ impl From<fn(&mut Studio)> for Do {
     fn from(ask: fn(&mut Studio)) -> Self {
         Self::Ask(ask)
     }
+}
+
+/// The keys, and from which on they go on while they are held. The longer combinations come
+/// first, or the short ones take them.
+pub(super) fn edit_keys() -> (Vec<(Modifiers, Key, Do)>, usize) {
+    let all = Modifiers::COMMAND;
+    let (alt, shift) = (Modifiers::ALT, Modifiers::SHIFT);
+    let ask = |f: fn(&mut Studio)| Do::Ask(f);
+    let mut keys: Vec<(Modifiers, Key, Do)> = vec![
+        (all | alt, Key::Z, Select::Restore.into()),
+        (all | alt, Key::G, Command::Group.into()),
+        (all | alt, Key::U, Command::Ungroup { all: false }.into()),
+        (all | alt, Key::R, Command::Regroup.into()),
+        (all | alt, Key::L, ask(Studio::ask_loop)),
+        (all | shift, Key::R, ask(Studio::ask_names)),
+        (
+            alt | shift,
+            Key::Num7,
+            Command::Trim(Cut::StartToInsertion).into(),
+        ),
+        (
+            alt | shift,
+            Key::Num8,
+            Command::Trim(Cut::EndToInsertion).into(),
+        ),
+        (alt | shift, Key::X, Do::Special(Moves::All, true)),
+        (alt | shift, Key::Num3, Command::Consolidate.into()),
+        (alt | shift, Key::ArrowUp, Command::ToMain.into()),
+        (all, Key::H, Command::Heal.into()),
+        (all, Key::L, Command::EditLock.into()),
+        (all, Key::K, ask(|s| s.rolls.switch())),
+        (all, Key::U, ask(Studio::open_strip)),
+        (all, Key::Num0, Command::Quantize.into()),
+        (all, Key::Num8, ask(Studio::open_detective)),
+        (all | alt, Key::Num0, ask(Studio::quantize_now)),
+        (
+            alt,
+            Key::Num0,
+            ask(|s| s.open_midi_ops(Some(midi_ops::Page::Quantize))),
+        ),
+        (alt, Key::R, ask(Studio::ask_repeat)),
+        (all, Key::P, ask(Studio::ask_for_print)),
+        (
+            alt,
+            Key::P,
+            ask(|s| s.open_midi_ops(Some(midi_ops::Page::Duration))),
+        ),
+        (
+            alt,
+            Key::T,
+            ask(|s| s.open_midi_ops(Some(midi_ops::Page::Transpose))),
+        ),
+        (
+            alt,
+            Key::Y,
+            ask(|s| s.open_midi_ops(Some(midi_ops::Page::Pick))),
+        ),
+    ];
+    let start = start::START;
+    let far = all | alt | start;
+    // The guide's keys with Start, which is Control on a Mac.
+    keys.extend([
+        (far | shift, Key::Quote, Select::Double.into()),
+        (far | shift, Key::L, Select::Halve.into()),
+        (far | shift, Key::D, Do::Act(Action::Extend)),
+        (far, Key::K, ask(Studio::point_rolls)),
+        (alt | start, Key::P, Select::RemoveTop.into()),
+        (alt | start, Key::Semicolon, Select::RemoveBottom.into()),
+        (alt | start, Key::L, Command::TimeLock.into()),
+        (
+            alt | start,
+            Key::Comma,
+            Command::Snap(Snap::Previous).into(),
+        ),
+        (alt | start, Key::Period, Command::Snap(Snap::Next).into()),
+        (
+            all | start,
+            Key::R,
+            Command::Trim(Cut::File(true, false)).into(),
+        ),
+        (
+            all | start,
+            Key::Y,
+            Command::Trim(Cut::File(false, true)).into(),
+        ),
+        (
+            all | start,
+            Key::T,
+            Command::Trim(Cut::File(true, true)).into(),
+        ),
+        (all | start, Key::P, ask(Studio::turn_dynamic)),
+        (alt, Key::OpenBracket, ask(Studio::play_edit)),
+        (alt, Key::CloseBracket, ask(Studio::play_timeline)),
+        (alt | shift, Key::U, ask(Studio::fit_to_timeline)),
+        (alt | shift, Key::Num5, ask(|s| s.time_to_edit(Ends::Both))),
+        (alt | shift, Key::Num6, ask(|s| s.edit_to_time(Ends::Both))),
+        (shift, Key::Slash, ask(Studio::turn_link)),
+        (shift, Key::Questionmark, ask(Studio::turn_link)),
+        (
+            alt | start | shift,
+            Key::Num0,
+            ask(|s| s.edit_to_time(Ends::Start)),
+        ),
+        (
+            all | start | shift,
+            Key::Num0,
+            ask(|s| s.edit_to_time(Ends::End)),
+        ),
+        (
+            alt | start | shift,
+            Key::O,
+            ask(|s| s.time_to_edit(Ends::Start)),
+        ),
+        (
+            all | start | shift,
+            Key::O,
+            ask(|s| s.time_to_edit(Ends::End)),
+        ),
+        (all | start, Key::S, Do::Act(Action::Save(true))),
+        (all | start, Key::F, Command::Crossfade.into()),
+        (all | start, Key::B, ask(Studio::clear_whole)),
+        (all | start, Key::D, ask(|s| s.on_clips(Action::Duplicate))),
+        (
+            all | start | shift,
+            Key::E,
+            ask(|s| s.on_clips(Command::Silence.into())),
+        ),
+        (alt | start, Key::V, Command::ToMain.into()),
+        (all | start, Key::C, ask(|s| s.copy_whole(false))),
+        (all | start, Key::X, ask(|s| s.copy_whole(true))),
+        (
+            all | start,
+            Key::V,
+            Command::Special(Special::ToCurrent).into(),
+        ),
+        (start, Key::Equals, ask(|s| s.turn_midi_editor(false))),
+        (alt | start, Key::Equals, ask(|s| s.turn_midi_editor(true))),
+        (start, Key::Enter, ask(Studio::go_to_song_start)),
+        (start | shift, Key::Enter, ask(Studio::extend_to_song_start)),
+        (
+            start | shift,
+            Key::R,
+            ask(|s| s.clip_list_do(clip_list::Do::Batch)),
+        ),
+        (far, Key::ArrowUp, ask(Studio::fit_tracks)),
+        (far, Key::ArrowDown, ask(Studio::fit_tracks)),
+    ]);
+    keys.extend(gain_keys().map(|(key, what)| (start | shift, key, what)));
+    // Held down, only the steps and nudges from here on go on.
+    let once = keys.len();
+    keys.extend([
+        (far, Key::Quote, Select::Right.into()),
+        (far, Key::L, Select::Left.into()),
+        (start | shift, Key::P, Select::ExtendUp.into()),
+        (start | shift, Key::Semicolon, Select::ExtendDown.into()),
+        (start, Key::P, Select::Up.into()),
+        (start, Key::Semicolon, Select::Down.into()),
+        (start, Key::ArrowUp, ask(|s| s.step_heights(true))),
+        (start, Key::ArrowDown, ask(|s| s.step_heights(false))),
+        (
+            all | start,
+            Key::ArrowRight,
+            ask(|s| s.step_views(true, false)),
+        ),
+        (
+            all | start,
+            Key::ArrowLeft,
+            ask(|s| s.step_views(false, false)),
+        ),
+        (far, Key::ArrowRight, ask(|s| s.step_views(true, true))),
+        (far, Key::ArrowLeft, ask(|s| s.step_views(false, true))),
+    ]);
+    keys.extend(gain_steps().map(|(key, what)| (start | shift, key, what)));
+    (keys, once)
 }
 
 /// What the keys of clip gain do with Start and Shift.
@@ -347,6 +521,14 @@ impl Studio {
         p.item(ui, any, "Mute/Unmute", "Ctrl+M", Action::ToggleClipMute);
         p.item(ui, any, "Edit Lock/Unlock", "Ctrl+L", Command::EditLock);
         p.item(ui, any, "Time Lock/Unlock", "", Command::TimeLock);
+        let (by, start) = (self.nudge_value(), key_table::start_name());
+        for (name, sign, earlier) in [
+            ("Nudge Contents Earlier", "+", true),
+            ("Nudge Contents Later", "-", false),
+        ] {
+            let keys = format!("{start}+Num {sign}");
+            p.item(ui, any, name, &keys, Command::Slip(by, earlier));
+        }
         p.item(ui, any, "Send to Back", "", Command::Front(false));
         p.item(ui, any, "Bring to Front", "", Command::Front(true));
         ui.separator();
@@ -391,177 +573,9 @@ impl Studio {
         }
     }
 
-    /// Runs the command of a pressed shortcut. The longer combinations come
-    /// first, or the short ones take them.
+    /// Runs the command of a pressed shortcut.
     pub(super) fn edit_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        let all = Modifiers::COMMAND;
-        let (alt, shift) = (Modifiers::ALT, Modifiers::SHIFT);
-        let ask = |f: fn(&mut Self)| Do::Ask(f);
-        let mut keys: Vec<(Modifiers, Key, Do)> = vec![
-            (all | alt, Key::Z, Select::Restore.into()),
-            (all | alt, Key::G, Command::Group.into()),
-            (all | alt, Key::U, Command::Ungroup { all: false }.into()),
-            (all | alt, Key::R, Command::Regroup.into()),
-            (all | alt, Key::L, ask(Self::ask_loop)),
-            (all | shift, Key::R, ask(Self::ask_names)),
-            (
-                alt | shift,
-                Key::Num7,
-                Command::Trim(Cut::StartToInsertion).into(),
-            ),
-            (
-                alt | shift,
-                Key::Num8,
-                Command::Trim(Cut::EndToInsertion).into(),
-            ),
-            (alt | shift, Key::X, Do::Special(Moves::All, true)),
-            (alt | shift, Key::Num3, Command::Consolidate.into()),
-            (alt | shift, Key::ArrowUp, Command::ToMain.into()),
-            (all, Key::H, Command::Heal.into()),
-            (all, Key::L, Command::EditLock.into()),
-            (all, Key::K, ask(|s| s.rolls.switch())),
-            (all, Key::U, ask(Self::open_strip)),
-            (all, Key::Num0, Command::Quantize.into()),
-            (all, Key::Num8, ask(Self::open_detective)),
-            (all | alt, Key::Num0, ask(Self::quantize_now)),
-            (
-                alt,
-                Key::Num0,
-                ask(|s| s.open_midi_ops(Some(midi_ops::Page::Quantize))),
-            ),
-            (alt, Key::R, ask(Self::ask_repeat)),
-            (all, Key::P, ask(Self::ask_for_print)),
-            (
-                alt,
-                Key::P,
-                ask(|s| s.open_midi_ops(Some(midi_ops::Page::Duration))),
-            ),
-            (
-                alt,
-                Key::T,
-                ask(|s| s.open_midi_ops(Some(midi_ops::Page::Transpose))),
-            ),
-            (
-                alt,
-                Key::Y,
-                ask(|s| s.open_midi_ops(Some(midi_ops::Page::Pick))),
-            ),
-        ];
-        let start = start::START;
-        let far = all | alt | start;
-        // The guide's keys with Start, which is Control on a Mac.
-        keys.extend([
-            (far | shift, Key::Quote, Select::Double.into()),
-            (far | shift, Key::L, Select::Halve.into()),
-            (far | shift, Key::D, Do::Act(Action::Extend)),
-            (far, Key::K, ask(Self::point_rolls)),
-            (alt | start, Key::P, Select::RemoveTop.into()),
-            (alt | start, Key::Semicolon, Select::RemoveBottom.into()),
-            (alt | start, Key::L, Command::TimeLock.into()),
-            (
-                alt | start,
-                Key::Comma,
-                Command::Snap(Snap::Previous).into(),
-            ),
-            (alt | start, Key::Period, Command::Snap(Snap::Next).into()),
-            (
-                all | start,
-                Key::R,
-                Command::Trim(Cut::File(true, false)).into(),
-            ),
-            (
-                all | start,
-                Key::Y,
-                Command::Trim(Cut::File(false, true)).into(),
-            ),
-            (
-                all | start,
-                Key::T,
-                Command::Trim(Cut::File(true, true)).into(),
-            ),
-            (all | start, Key::P, ask(Self::turn_dynamic)),
-            (alt, Key::OpenBracket, ask(Self::play_edit)),
-            (alt, Key::CloseBracket, ask(Self::play_timeline)),
-            (alt | shift, Key::U, ask(Self::fit_to_timeline)),
-            (alt | shift, Key::Num5, ask(|s| s.time_to_edit(Ends::Both))),
-            (alt | shift, Key::Num6, ask(|s| s.edit_to_time(Ends::Both))),
-            (shift, Key::Slash, ask(Self::turn_link)),
-            (shift, Key::Questionmark, ask(Self::turn_link)),
-            (
-                alt | start | shift,
-                Key::Num0,
-                ask(|s| s.edit_to_time(Ends::Start)),
-            ),
-            (
-                all | start | shift,
-                Key::Num0,
-                ask(|s| s.edit_to_time(Ends::End)),
-            ),
-            (
-                alt | start | shift,
-                Key::O,
-                ask(|s| s.time_to_edit(Ends::Start)),
-            ),
-            (
-                all | start | shift,
-                Key::O,
-                ask(|s| s.time_to_edit(Ends::End)),
-            ),
-            (all | start, Key::S, Do::Act(Action::Save(true))),
-            (all | start, Key::F, Command::Crossfade.into()),
-            (all | start, Key::B, ask(Self::clear_whole)),
-            (all | start, Key::D, ask(|s| s.on_clips(Action::Duplicate))),
-            (
-                all | start | shift,
-                Key::E,
-                ask(|s| s.on_clips(Command::Silence.into())),
-            ),
-            (alt | start, Key::V, Command::ToMain.into()),
-            (all | start, Key::C, ask(|s| s.copy_whole(false))),
-            (all | start, Key::X, ask(|s| s.copy_whole(true))),
-            (
-                all | start,
-                Key::V,
-                Command::Special(Special::ToCurrent).into(),
-            ),
-            (start, Key::Equals, ask(|s| s.turn_midi_editor(false))),
-            (alt | start, Key::Equals, ask(|s| s.turn_midi_editor(true))),
-            (start, Key::Enter, ask(Self::go_to_song_start)),
-            (start | shift, Key::Enter, ask(Self::extend_to_song_start)),
-            (
-                start | shift,
-                Key::R,
-                ask(|s| s.clip_list_do(clip_list::Do::Batch)),
-            ),
-            (far, Key::ArrowUp, ask(Self::fit_tracks)),
-            (far, Key::ArrowDown, ask(Self::fit_tracks)),
-        ]);
-        keys.extend(gain_keys().map(|(key, what)| (start | shift, key, what)));
-        // Held down, only the steps and nudges from here on go on.
-        let once = keys.len();
-        keys.extend([
-            (far, Key::Quote, Select::Right.into()),
-            (far, Key::L, Select::Left.into()),
-            (start | shift, Key::P, Select::ExtendUp.into()),
-            (start | shift, Key::Semicolon, Select::ExtendDown.into()),
-            (start, Key::P, Select::Up.into()),
-            (start, Key::Semicolon, Select::Down.into()),
-            (start, Key::ArrowUp, ask(|s| s.step_heights(true))),
-            (start, Key::ArrowDown, ask(|s| s.step_heights(false))),
-            (
-                all | start,
-                Key::ArrowRight,
-                ask(|s| s.step_views(true, false)),
-            ),
-            (
-                all | start,
-                Key::ArrowLeft,
-                ask(|s| s.step_views(false, false)),
-            ),
-            (far, Key::ArrowRight, ask(|s| s.step_views(true, true))),
-            (far, Key::ArrowLeft, ask(|s| s.step_views(false, true))),
-        ]);
-        keys.extend(gain_steps().map(|(key, what)| (start | shift, key, what)));
+        let (mut keys, once) = edit_keys();
         // A quick press can be over before the frame is, so what counts is what
         // was held with the key. Exact, or a longer combination matches too.
         let hit = ctx.input_mut(|i| {
