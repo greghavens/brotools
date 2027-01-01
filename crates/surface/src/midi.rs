@@ -263,6 +263,10 @@ fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
 
 impl Ports for Midi {
     fn carries(&self, protocol: Protocol, pair: &Pair) -> bool {
+        #[cfg(target_os = "linux")]
+        if crate::usb::owns(&pair.input) || crate::usb::owns(&pair.output) {
+            return protocol == Protocol::Command8 && pair.input == pair.output;
+        }
         match protocol {
             Protocol::Digi002 | Protocol::Digi003 => {
                 pair.input == pair.output && console::serves(&pair.input, protocol)
@@ -289,9 +293,21 @@ impl Ports for Midi {
             names.inputs.push(name.clone());
             names.outputs.push(name);
         }
+        #[cfg(target_os = "linux")]
+        for name in crate::usb::names() {
+            names.inputs.push(name.clone());
+            names.outputs.push(name);
+        }
         Ok(names)
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
+        #[cfg(target_os = "linux")]
+        if crate::usb::owns(&pair.input) || crate::usb::owns(&pair.output) {
+            if pair.input != pair.output {
+                return Err("choose the same direct USB device for both ports".into());
+            }
+            return crate::usb::open(&pair.input);
+        }
         if console::owns(&pair.input) {
             return console::open(&pair.input);
         }
