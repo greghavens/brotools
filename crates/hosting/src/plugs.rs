@@ -220,7 +220,7 @@ impl Plugs {
     /// What finds the file of a plug-in, and makes sure that it still is the one that
     /// was looked into. That reads all of it, so the window does not wait for it. It can be
     /// told to stop.
-    fn finder(&self, kept: &Foreign) -> Finder {
+    fn finder(&self, list: &List, kept: &Foreign) -> Finder {
         enum How {
             Is(String),
             Not(&'static str),
@@ -231,8 +231,7 @@ impl Plugs {
         } else if !FORMATS.contains(&&*kept.format) {
             How::Not("is of a kind that cannot be opened here")
         } else {
-            self.list()
-                .place(kept)
+            list.place(kept)
                 .map_or(How::Not("is not on this computer"), How::At)
         };
         Box::new(move |stop| match &how {
@@ -266,7 +265,8 @@ impl Plugs {
         all.insert(kept.instance, entry);
         let (own, instance) = (Arc::downgrade(&self.0), kept.instance);
         let helper = self.0.helper.clone();
-        let (mut list, mut find) = (self.list(), self.finder(kept));
+        let mut list = self.list();
+        let mut find = self.finder(&list, kept);
         let opener = thread::Builder::new().name("plug-in opener".into());
         let begun = opener.spawn(move || {
             loop {
@@ -297,7 +297,7 @@ impl Plugs {
                 let found = inner.list();
                 if made.is_err() && !Arc::ptr_eq(&list, &found) {
                     // A scan has ended meanwhile, and may know of it.
-                    (list, find) = (found, inner.finder(&want));
+                    (find, list) = (inner.finder(&found, &want), found);
                     continue;
                 }
                 if let Ok(hosting) = &made {
@@ -606,7 +606,7 @@ impl Hosts for Plugs {
         } = *place;
         if how == Use::Print {
             let helper = self.0.helper.clone();
-            return Print::hosted(helper, self.finder(kept), kept, place);
+            return Print::hosted(helper, self.finder(&self.list(), kept), kept, place);
         }
         let label = |why: &str| Absent::hosted(format!("{} on {track} {why}", kept.name));
         if kept.instance == 0 {
