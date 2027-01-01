@@ -86,7 +86,9 @@ pub use places::{Configuration, Enabled, General, HEIGHTS, MOST_CONFIGURATIONS, 
 mod printing;
 pub use printing::{Device, Pace, Printing};
 mod performance;
+mod realtime;
 pub use groove::{COMMENT as GROOVE_COMMENT, Feel, Groove, GrooveOptions};
+pub use realtime::MidiProperties;
 mod quantize;
 pub use performance::{Duration, Length, Level, Notes, Pitch, Ramp, Velocity};
 pub use quantize::{Lines, Quantize, Shape};
@@ -860,7 +862,10 @@ impl Session {
     }
     /// Where the session ends, or the last of its notes if they come so much later.
     pub fn heard_end(&self, later: i64) -> Result<u64> {
-        let end = self.end()?;
+        let mut end = self.end()?;
+        if self.has_midi_properties() {
+            end = end.max(self.hushed()?.end()?);
+        }
         if later <= 0 {
             return Ok(end);
         }
