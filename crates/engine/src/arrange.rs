@@ -199,6 +199,45 @@ impl Session {
         })?;
         Ok(moved)
     }
+    /// Distance to leave between selected objects on each track, in frames.
+    pub fn spacing_moves(&self, clips: &Clips, gap: u64) -> Result<ClipMoves> {
+        let mut units = Vec::new();
+        for members in self.objects(clips)?.into_values() {
+            units.push((self.clip_range(&members)?, members));
+        }
+        units.sort_by_key(|(span, members)| (span.start, members.first().copied()));
+        let mut ends = BTreeMap::<usize, u64>::new();
+        let mut moves = ClipMoves::new();
+        let mut paired = false;
+        for (span, members) in units {
+            let prior = members
+                .iter()
+                .filter_map(|(t, _)| ends.get(t))
+                .max()
+                .copied();
+            let start = if let Some(end) = prior {
+                paired = true;
+                end.checked_add(gap).ok_or("gap exceeds the timeline")?
+            } else {
+                span.start
+            };
+            let end = start
+                .checked_add(span.end - span.start)
+                .ok_or("clips exceed the timeline")?;
+            let by = between(span.start, start)?;
+            for at in members {
+                moves.insert(at, by);
+                ends.insert(at.0, end);
+            }
+        }
+        if !paired {
+            return Err("select at least two clips on the same track".into());
+        }
+        Ok(moves)
+    }
+    pub fn space_clips(&mut self, clips: &Clips, gap: u64) -> Result<()> {
+        self.displace(&self.spacing_moves(clips, gap)?)
+    }
     /// Move a selection as a block, up against a neighbour or a position.
     pub fn snap_clips(&mut self, clips: &Clips, to: Snap) -> Result<()> {
         self.displace_block(&self.snap_moves(clips, to)?)
