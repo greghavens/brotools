@@ -149,18 +149,13 @@ fn keys_and_the_icon_reach_clip_gain() -> Result<()> {
     use egui::{Event, Key, Modifiers, PointerButton};
     let mut w = tools::tests::Window::new()?;
     let clip = |w: &tools::tests::Window| w.studio.doc.as_ref().unwrap().tracks[0].clips[0].clone();
-    // With the Start key, as each system tells of it.
     let press = |w: &mut tools::tests::Window, key| {
-        let (physical_key, modifiers) = match edit_menus::START {
-            Some(start) => (None, start | Modifiers::SHIFT),
-            None => (Some(Key::F35), Modifiers::SHIFT),
-        };
         let event = Event::Key {
             key,
-            physical_key,
+            physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers,
+            modifiers: start::START | Modifiers::SHIFT,
         };
         w.frame(vec![event]);
     };
