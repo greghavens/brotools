@@ -282,6 +282,45 @@ fn copies_stay_beside_files_of_the_same_name_and_are_made_once() -> Result<()> {
         copied,
         std::fs::read(two.path(false).with_file_name("A.wav"))?
     );
+    // Reduce a fresh copy to the used audio and available handles.
+    let mut spans = two.there.clone();
+    spans.tracks[0].clips = vec![clip("A.wav", 0, 7, 25), clip("A.wav", 50, 3970, 25)];
+    let what = every(&spans);
+    let (from, to) = (two.path(false), two.path(true));
+    let folder = to.with_file_name("Trimmed");
+    std::fs::create_dir(&folder)?;
+    let kept = History::default().reserved(&to, &two.here);
+    let watch = Watch::default();
+    let fetch = || {
+        spans.fetch_media(
+            (&from, &to),
+            &spans.session_media(&what),
+            Some(&folder),
+            (&kept, &watch),
+        )
+    };
+    let original = std::fs::read(from.with_file_name("A.wav"))?;
+    let made = fetch()?.consolidate_import(&to, &folder, &what, 10, &kept, &watch)?;
+    assert_eq!(made.files.len(), 2);
+    assert_eq!(std::fs::read_dir(&folder)?.count(), 2);
+    let clips = &made.session.tracks[0].clips;
+    assert_eq!((clips[0].offset, clips[1].offset), (7, 10));
+    for (clip, frames) in clips.iter().zip([42, 40]) {
+        let wav = hound::WavReader::open(to.parent().unwrap().join(&clip.media))?;
+        assert_eq!(wav.duration(), frames);
+    }
+    let mut target = two.here.clone();
+    target.import_session(&made.session, &what)?;
+    target.compile(&to, &mut MediaPool::default())?;
+    let fetched = fetch()?;
+    watch.cancel();
+    assert!(
+        fetched
+            .consolidate_import(&to, &folder, &what, 10, &kept, &watch)
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(&folder)?.count(), 2);
+    assert_eq!(std::fs::read(from.with_file_name("A.wav"))?, original);
     // One that is given up leaves nothing behind.
     let mut other = every(&two.there);
     two.there.tracks[0].clips[1].media = "B.wav".into();
