@@ -282,7 +282,7 @@ fn gain_steps() -> [(Key, Do); 6] {
     ]
 }
 impl Studio {
-    fn perform(&mut self, what: Do) {
+    pub(super) fn perform(&mut self, what: Do) {
         match what {
             Do::Act(action) => self.action(action),
             Do::Ask(ask) => ask(self),
