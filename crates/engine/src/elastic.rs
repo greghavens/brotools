@@ -711,6 +711,8 @@ impl Session {
             if tracks.iter().any(|&t| doc.elastic(t).0.is_some()) {
                 return Err("tracks with Elastic Audio are warped instead".into());
             }
+            // Both sides of a pair have the same clips, or nothing is moved.
+            doc.lanes(&tracks)?;
             doc.separate_range(&tracks, range.clone())?;
             if last > range.end {
                 doc.clear_range(&tracks, range.end..last, false)?;
