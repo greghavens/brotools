@@ -15,6 +15,11 @@ const PANEL: [&str; 14] = [
 
 /// A track by its mark, whatever its place is by now, or one of its sends by the same.
 type Source = (u64, Option<u64>);
+struct Delivery {
+    output: usize,
+    /// None keeps separate objects in ADM.
+    target: Option<Layout>,
+}
 
 #[derive(Default)]
 pub(super) struct Window {
@@ -129,7 +134,7 @@ impl Studio {
                 Ok(())
             });
         } else if let Some(output) = export {
-            told = self.export_adm(output);
+            told = self.export_surround(output);
         }
         if let Err(e) = told {
             self.status = format!("Error · {e}");
@@ -149,14 +154,18 @@ impl Studio {
         self.mix();
         Ok(())
     }
-    fn export_adm(&mut self, output: usize) -> Result<()> {
+    fn export_surround(&mut self, Delivery { output, target }: Delivery) -> Result<()> {
+        let suffix = target.map_or_else(
+            || "ADM".to_owned(),
+            |layout| format!("Render {}", layout.name()),
+        );
         let folder = self.path.parent().unwrap_or(std::path::Path::new(""));
         let folder = folder.join("Bounced Files");
         let stem = self.path.file_stem().unwrap_or_default();
         let stem = stem.to_string_lossy().into_owned();
         let mut names = (1..).map(|n| match n {
-            1 => format!("{stem} ADM"),
-            n => format!("{stem} ADM {n}"),
+            1 => format!("{stem} {suffix}"),
+            n => format!("{stem} {suffix} {n}"),
         });
         let free = |n: &String| !folder.join(format!("{n}.wav")).exists();
         let options = Mixdown {
@@ -170,23 +179,34 @@ impl Studio {
             stems: false,
             rate: None,
         };
-        self.render("ADM BWF", move |doc, path, pool, reserved, watch| {
+        let title = if target.is_some() {
+            "Render Objects"
+        } else {
+            "ADM BWF"
+        };
+        self.render(title, move |doc, path, pool, reserved, watch| {
+            let files = match target {
+                Some(layout) => {
+                    doc.render_objects(path, pool, &options, layout, reserved, watch)?
+                }
+                None => doc.export_adm(path, pool, &options, reserved, watch)?,
+            };
             Ok(Committed {
-                files: doc.export_adm(path, pool, &options, reserved, watch)?,
+                files,
                 ..Default::default()
             })
         })
     }
 }
 impl Window {
-    /// Returns what has another place, and the output whose ADM file is asked for.
+    /// Returns what has another place, and the requested output file.
     fn face(
         &mut self,
         ui: &mut egui::Ui,
         doc: &Session,
         now: (u64, bool),
         device: Option<usize>,
-    ) -> (Option<(Source, Surround)>, Option<usize>) {
+    ) -> (Option<(Source, Surround)>, Option<Delivery>) {
         let outputs = doc.outputs.iter().enumerate();
         let outputs = outputs.filter_map(|(i, o)| Some((WideStrips::Output(i), &o.name, o.wide?)));
         let buses = doc.tracks.iter().enumerate();
@@ -233,7 +253,15 @@ impl Window {
                     .button("Export ADM BWF…")
                     .on_hover_text("The bed, and every object with its positions, beside the session in Bounced Files");
                 if let WideStrips::Output(i) = place {
-                    export = adm.clicked().then_some(i);
+                    export = adm.clicked().then_some(Delivery{output:i,target:None});
+                    ui.menu_button("Render Objects…", |ui| {
+                        for target in [Layout::Five,Layout::Seven,Layout::Dome] {
+                            if ui.button(target.name()).clicked() {
+                                export = Some(Delivery{output:i,target:Some(target)});
+                                ui.close();
+                            }
+                        }
+                    }).response.on_hover_text("Mix the bed and moving objects to a 24-bit speaker WAV in Bounced Files");
                 }
             });
             ui.separator();
