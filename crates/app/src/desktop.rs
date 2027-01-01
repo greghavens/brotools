@@ -1194,12 +1194,14 @@ impl Studio {
                 self.heights = heights.filter_map(place).collect();
                 let trail = self.rack.plan.as_ref();
                 self.auto_lanes.follow(old, &doc, &places, trail);
+                self.zooming.follow(&places);
                 self.zooming.toggle.move_rows(&places);
                 stays = (!replaces).then(|| self.in_use(&doc, &places));
             }
             None => {
                 self.heights.clear();
                 self.auto_lanes.clear();
+                self.zooming.follow(&[]);
                 self.zooming.toggle.forget_rows();
             }
         }
@@ -3651,6 +3653,7 @@ impl Studio {
             }
         }
         let mut zoom_to = None;
+        let mut begin_zoom = None;
         let (mut spot, mut spotted, mut refused) = (None, false, None);
         let mut notes_did = Vec::new();
         let pointer = ui.input(|i| i.pointer.latest_pos());
@@ -3942,6 +3945,12 @@ impl Studio {
                         tools::Tool::Select if start => tools::Zone::Scrub,
                         tool => tools::zone(tool, hit.map(|h| h.1), from),
                     };
+                    if zone == tools::Zone::Zoom
+                        && start
+                        && start::exact(start::pressed_with(ui.ctx()), start::START)
+                    {
+                        begin_zoom = Some((i, from, frame(from.x)));
+                    }
                     let keeps = [tools::Zone::Zoom, tools::Zone::Scrub, tools::Zone::Nothing];
                     if !keeps.contains(&zone) {
                         self.paste_target = Some(i);
@@ -4106,7 +4115,7 @@ impl Studio {
                         clip: &shown[j],
                         sides: &self.peaks[i][j],
                         ink,
-                        tall: self.zooming.tall,
+                        tall: self.zooming.waveform(i),
                     };
                     let own = wave(j, ink);
                     own.paint(&cp, rect, self.waves, &drawing);
@@ -4446,7 +4455,7 @@ impl Studio {
                             clip,
                             sides: &sides.unwrap_or_default(),
                             ink: C::from_white_alpha(150),
-                            tall: self.zooming.tall,
+                            tall: self.zooming.waveform(*t),
                         };
                         wave.paint(&p, rect, self.waves, &drawing);
                     }
@@ -4609,6 +4618,7 @@ impl Studio {
         {
             self.status = format!("Error · {e}");
         }
+        self.drag_zoom(ui.ctx(), begin_zoom);
         if let Some((center, factor)) = zoom_to {
             let was = self.sight();
             self.magnify(center, factor);
