@@ -35,10 +35,7 @@ fn six_flac_channels_are_imported_together() -> Result<()> {
             assert_eq!(track.name, format!("Room-ch{:02}", n + 1));
             assert_eq!(track.props.comments, "Title · Room");
             let (spec, frames) = brotools_engine::inspect_wav(&home.join(&track.clips[0].media))?;
-            assert_eq!(
-                (spec.channels, u64::from(frames)),
-                (1, frames_at(1000, rate, 48000))
-            );
+            assert_eq!((spec.channels, frames), (1, frames_at(1000, rate, 48000)));
         }
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc.as_ref(), Some(&before));
