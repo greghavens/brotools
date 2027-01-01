@@ -124,7 +124,7 @@ fn taken(to: &Path) -> Box<dyn std::error::Error> {
 
 /// Discard the generator's models before any real clips are numbered. This
 /// only edits our bundled skeleton. No user file is matched by name or length.
-fn skeleton(rate: u32) -> Result<Vec<u8>> {
+pub(super) fn skeleton(rate: u32) -> Result<Vec<u8>> {
     let mut tree = tree::Document::read(SKELETONS[0])?;
     let format = tree.table(0x1028)?.flat()?;
     format[2..6].copy_from_slice(&rate.to_le_bytes());
