@@ -247,6 +247,68 @@ fn automation_that_is_off_rests_where_it_was_and_comes_back() -> Result<()> {
     Ok(())
 }
 #[test]
+fn suspended_lanes_rest_independently_and_retain_their_points() -> Result<()> {
+    use crate::{
+        Axis, Surround,
+        plugins::{BYPASS, Insert},
+    };
+    let mut vox = track(0.5, &[(0, 0.5)]);
+    vox.pan = Some(pan(0., Some(0.)));
+    vox.pan_points = places(&[(0, -1., Some(1.), false)]);
+    vox.mute_points = vec![MutePoint {
+        frame: 0,
+        mute: true,
+    }]
+    .into();
+    let mut send = Send {
+        bus: "Verb".into(),
+        gain: 0.75,
+        gain_points: vec![point(0, 0.5)].into(),
+        ..Default::default()
+    };
+    let mut room = Surround::default();
+    room.set_line(Axis::Center, vec![point(0, 0.25)].into());
+    room.set_line(Axis::Lfe, vec![point(0, 0.75)].into());
+    send.surround = Some(Box::new(room));
+    vox.routing.sends.push(send);
+    let mut insert = Insert::new("gain");
+    insert
+        .moves
+        .insert(BYPASS.into(), vec![point(0, 1.)].into());
+    vox.inserts.push(insert);
+    let original = vox.clone();
+    let state = &mut vox.props.automation.suspended;
+    state.left = true;
+    state.mute = true;
+    let send = &mut vox.routing.sends[0];
+    send.suspended.volume = true;
+    send.surround
+        .as_mut()
+        .unwrap()
+        .suspended
+        .insert(Axis::Center);
+    vox.inserts[0].suspended.insert(BYPASS.into());
+    let doc = session(vec![vox.clone(), Track::auxiliary("Verb".into())]);
+    let loaded = serde_json::from_str::<Session>(&serde_json::to_string(&doc)?)?;
+    assert_eq!(loaded, doc);
+    let heard = loaded.heard()?;
+    let now = &heard.tracks[0];
+    assert_eq!(now.level_at(0), 0.25);
+    assert!(!now.mute_at(0));
+    assert_eq!(now.place_at(0), Some(pan(0., Some(1.))));
+    assert_eq!(now.place_at(0), vox.place_at(0));
+    let send = &now.routing.sends[0];
+    assert_eq!(send.level_at(0), 0.75);
+    let room = send.surround.as_ref().unwrap().now(0);
+    assert_eq!((room.center, room.lfe), (1., 0.75));
+    assert!(!now.inserts[0].at(0).bypass);
+    assert!(now.inserts[0].moves[BYPASS].is_empty());
+    assert!(original.inserts[0].at(0).bypass);
+    vox.resume_lanes();
+    assert_eq!(original, vox);
+    Ok(())
+}
+#[test]
 fn a_fader_without_automation_stays_where_it_was_moved_while_off() -> Result<()> {
     let mut doc = session(vec![track(0.5, &[])]);
     doc.set_automation(0, AutomationMode::Off, 0)?;
