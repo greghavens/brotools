@@ -339,6 +339,41 @@ fn enter_adds_a_location_or_plays() -> Result<()> {
     // Enter of the other block goes to the start, as ever.
     desk.frame(vec![event(Key::Enter, Key::Enter, false)]);
     assert!(desk.room.studio.cursor == 0 && desk.locations() == 2);
+    let mut naming = Desk::new()?;
+    naming.press("0E");
+    assert!(naming.plays() && naming.locations() == 1);
+    assert_eq!(
+        naming.room.studio.doc.as_ref().unwrap().locations[0].name,
+        "Marker 1"
+    );
+    naming.room.studio.preferences.locations.auto = false;
+    naming.press("E");
+    assert!(naming.room.studio.memory.dialog.is_some());
+    let captured = naming.room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    naming.frame(vec![]);
+    naming.press("E");
+    assert_eq!(naming.locations(), 2);
+    assert_eq!(
+        naming.room.studio.doc.as_ref().unwrap().locations[1].start,
+        captured
+    );
+    naming.press("0");
+    let studio = &mut naming.room.studio;
+    studio.preferences.locations.marker = false;
+    studio.preferences.locations.auto = true;
+    studio.span = Some(tools::Span::over(0..=0, &(1300..5400)));
+    studio.new_location();
+    studio.memory.dialog.as_mut().unwrap().time = memory::Has::Selection;
+    naming.press("E");
+    naming.room.studio.span = Some(tools::Span::over(0..=0, &(2600..7400)));
+    naming.press("E");
+    let saved = &naming.room.studio.doc.as_ref().unwrap().locations;
+    assert!(
+        saved
+            .iter()
+            .any(|l| l.name == "2600" && l.start == 2600 && l.end == Some(7400)),
+        "{saved:?}"
+    );
     // 0 takes back Record as the Stop button does.
     desk.room.studio.tape.ready = true;
     desk.press("0");
