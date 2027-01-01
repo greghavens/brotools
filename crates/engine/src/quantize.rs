@@ -413,6 +413,32 @@ impl Session {
             Ok(u64::try_from(new.max(ahead.into()))?)
         })
     }
+    /// Where the sounds within clips on Elastic Audio tracks go, and how many stay
+    /// although a line is near enough.
+    pub fn quantize_events<T: AsRef<[Transient]>>(
+        &self,
+        area: (&Clips, &std::ops::Range<u64>),
+        found: &BTreeMap<usize, Vec<Vec<T>>>,
+        to: &Quantize,
+        seed: u64,
+    ) -> Result<(WarpMoves, usize)> {
+        to.check()?;
+        let ruler = Ruler::new(self, &to.lines);
+        let mut dice = Dice(seed);
+        let clock = Score::compile(self)?.timing(self.sample_rate);
+        let parts = ruler.tick.unsigned_abs();
+        self.events_to(area, found, |at| {
+            let Some(line) = ruler.aim(clock.place(at, parts)?, 0, to) else {
+                return Ok(None);
+            };
+            let frame = clock.frame_at(line, parts)?.unwrap_or(0);
+            let by = ruler.chance(to, &mut dice);
+            let beside = clock.frame_at(line + by, parts)?.unwrap_or(0);
+            let new = i128::from(toward(at, frame, to.strength));
+            let new = new + i128::from(beside) - i128::from(frame);
+            Ok(Some((line, frame, u64::try_from(new.max(0))?)))
+        })
+    }
     pub fn quantize_audio(&mut self, clips: &Clips, to: &Quantize, seed: u64) -> Result<()> {
         self.displace_noted(&self.quantize_moves(clips, to, seed)?)
     }
