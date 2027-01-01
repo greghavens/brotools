@@ -1999,6 +1999,36 @@ mod tests {
         }
     }
     #[test]
+    fn a_running_native_chain_keeps_its_place_and_audio() -> Result<()> {
+        use super::super::hear::tests::Room;
+        let mut room = Room::new()?;
+        let mut reference = Room::new()?;
+        room.play()?;
+        reference.play()?;
+        room.step(4);
+        reference.step(4);
+        let heard = |room: &Room| room.studio.playback.as_ref().unwrap().ctrl.reached();
+        for change in [
+            Change::Add("trim"),
+            Change::Add("eq7"),
+            Change::Swap(0, 1),
+            Change::Replace(0, "trim"),
+            Change::Remove(1),
+        ] {
+            let at = heard(&room);
+            assert!(room.studio.change_chain(0, change)?);
+            let moved = room.step(1);
+            let plain = reference.step(1);
+            assert_eq!(heard(&room), at + (moved.len() / 2) as u64);
+            if room.studio.doc.as_ref().unwrap().tracks[0].inserts.len() == 1 {
+                assert!(moved.iter().zip(plain).all(|(a, b)| (a - b).abs() < 1e-5));
+            }
+            room.step(3);
+            reference.step(3);
+        }
+        Ok(())
+    }
+    #[test]
     fn chain_changes_undo_and_refuse_bad_keys() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("mix.brotools");
