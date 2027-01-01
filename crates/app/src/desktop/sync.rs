@@ -122,7 +122,8 @@ impl Setup {
         Self {
             reader: text("mtc_reader"),
             ltc_in: channel("ltc_input"),
-            ltc_out: channel("ltc_output"),
+            // Without its device it would belong to any.
+            ltc_out: channel("ltc_output").filter(|_| file.get("ltc_output_device").is_some()),
             ltc_device: file["ltc_output_device"].as_str().map(str::to_owned),
             generates_ltc: on("generate_ltc"),
             generator: text("mtc_generator"),
@@ -477,8 +478,10 @@ pub(super) struct Sync {
     once: bool,
     /// Its end was reached.
     done: bool,
-    /// The code went away ahead of a take, which is to be recorded once it is back.
-    again: Option<u64>,
+    /// Where the take begins that was asked for by the code, until it really has begun.
+    waits: Option<u64>,
+    /// The code went away before that, so it is to be recorded once it is back.
+    again: bool,
     /// What comes of the input with timecode, its way and its channel.
     linear: Option<(u64, u16, crate::ltc::Heard)>,
     /// Milliseconds that playback is ahead of the code.
@@ -580,7 +583,7 @@ impl Sync {
     }
     /// Nothing that was heard counts any more.
     fn forget(&mut self) {
-        (self.once, self.again) = (false, None);
+        (self.once, self.waits, self.again) = (false, None, false);
         (self.chase, self.still) = (None, None);
         (self.follow, self.reader) = (Follow::Waits, Reader::default());
     }
@@ -745,8 +748,7 @@ impl Studio {
         self.tell_others(ctx);
     }
     fn stop_by_code(&mut self) {
-        let live = self.tape.live.as_ref();
-        self.sync.again = live.filter(|l| l.unused()).map(|l| l.start);
+        self.sync.again = self.sync.waits.is_some();
         self.by_code(|s| s.action(Action::Stop));
         self.sync.follow = Follow::Waits;
     }
@@ -762,14 +764,19 @@ impl Studio {
                 self.sync.online = false;
                 return self.sync.forget();
             }
-            if let Some(at) = self.sync.again.take() {
+            let at = self.sync.waits.take();
+            if let Some(at) = at.filter(|_| std::mem::take(&mut self.sync.again)) {
                 if self.preferences.insertion {
                     self.set_out_from(at);
                 }
                 self.tape.ready = true;
             }
-        } else if let Some((live, range)) = self.tape.live.as_ref().zip(self.sync.range.as_ref()) {
-            self.sync.done |= live.at >= range.end;
+        } else if let Some(live) = &self.tape.live {
+            let end = self.sync.range.as_ref().map(|r| r.end);
+            self.sync.done |= end.is_some_and(|end| live.at >= end);
+            if live.begun {
+                self.sync.waits = None;
+            }
         }
         let runs = self.sync.follow == Follow::Runs;
         if self.sync.silent(now, rate) {
@@ -860,6 +867,7 @@ impl Studio {
             // The code has begun it, and no note has to.
             let done = self.begin_recording(true, None);
             (self.sync.takes, self.sync.due) = (false, None);
+            (self.sync.waits, self.sync.again) = (Some(at), false);
             done
         } else {
             self.play_on(stage::Count {
