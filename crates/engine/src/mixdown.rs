@@ -82,7 +82,8 @@ impl Session {
         let mut plain = Track::auxiliary(bus);
         plain.routing.output = Some(behind);
         plain.routing.noted = Some(number);
-        plain.routing.stand_in = true;
+        plain.routing.wide = self.tracks[track].routing.wide;
+        plain.routing.stand_in = plain.routing.wide.is_none();
         self.tracks.push(plain);
     }
 
@@ -299,6 +300,7 @@ impl Session {
             watch.reach(played + n as f32 / count as f32 * (1. - played))?;
             let piece = Piece {
                 file: tempfile::NamedTempFile::from_parts(File::open(&reel)?, reel),
+                more: vec![],
                 start: range.start,
                 parts: vec![],
                 wide: true,
