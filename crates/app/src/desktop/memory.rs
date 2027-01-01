@@ -78,6 +78,7 @@ pub(super) struct Draft {
     name: String,
     comments: String,
     time: Has,
+    marker_folder: Option<String>,
     /// In the order of `Has::ALL`, without the first three.
     keeps: [bool; 6],
     windows: Option<u8>,
@@ -118,6 +119,7 @@ impl Studio {
             number,
             name: format!("Marker {number}"),
             comments: String::new(),
+            marker_folder: None,
             time: if range { Has::Selection } else { Has::Marker },
             keeps: [false; 6],
             windows: doc.grouping.configurations.first().map(|c| c.number),
@@ -139,6 +141,7 @@ impl Studio {
             number,
             name: own.name.clone(),
             comments: own.comments.clone(),
+            marker_folder: own.general.marker_folder.clone(),
             time: Has::ALL[all.iter().position(|on| *on).unwrap_or(0)].0,
             keeps: std::array::from_fn(|n| all[n + Has::GENERAL]),
             windows: own.general.windows.or(first),
@@ -191,6 +194,11 @@ impl Studio {
             comments: draft.comments.clone(),
             general: Box::new(General {
                 timeless,
+                marker_folder: if draft.time == Has::Marker {
+                    draft.marker_folder.clone()
+                } else {
+                    None
+                },
                 zoom: keep(zoom, was.zoom, now.zoom, anew),
                 rolls: keep(rolls, was.rolls, now.rolls, anew),
                 hidden: keep(hidden, was.hidden, now.hidden, anew),
@@ -322,6 +330,25 @@ impl Studio {
             for (has, _, name) in &Has::ALL[..Has::GENERAL] {
                 let name = if *has == Has::Nothing { "None" } else { name };
                 radio_value(ui, &mut draft.time, *has, name);
+            }
+            let mut folders = doc
+                .tracks
+                .iter()
+                .filter(|t| t.props.folder.is_some())
+                .peekable();
+            if draft.time == Has::Marker && folders.peek().is_some() {
+                egui::ComboBox::from_label("Marker line")
+                    .selected_text(draft.marker_folder.as_deref().unwrap_or("Ruler"))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut draft.marker_folder, None, "Ruler");
+                        for folder in folders {
+                            ui.selectable_value(
+                                &mut draft.marker_folder,
+                                Some(folder.name.clone()),
+                                format!("Folder · {}", folder.name),
+                            );
+                        }
+                    });
             }
             if draft.old.is_some() && draft.time != Has::Nothing {
                 let name = match draft.time {
