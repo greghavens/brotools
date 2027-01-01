@@ -2681,7 +2681,7 @@ impl Studio {
         self.ears.close();
         self.end_thru();
         self.come_back(true);
-        let take = record::Recording::begin(
+        let begun = record::Recording::begin(
             path,
             self.doc.as_ref().map(|s| s.sample_rate),
             if passes.is_some() {
@@ -2692,7 +2692,9 @@ impl Studio {
             &self.io,
             passes,
             self.doc.as_ref().map_or(Depth::Float, |s| s.bit_depth),
-        )?;
+        );
+        self.io.learn(true, &begun);
+        let take = begun?;
         if let Some(doc) = &self.doc {
             take.reserve(self.history.reserved(&self.path, doc));
             take.clock(doc.timecode);

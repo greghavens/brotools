@@ -144,6 +144,8 @@ pub struct Setup {
     doubt: [Option<Doubt>; 2],
     /// It is from an earlier run, and no scan has found it yet.
     unsure: [bool; 2],
+    /// The ALSA cards of its name among which it is known to be the right one.
+    cards: [BTreeSet<String>; 2],
     /// Whether it was there when that was last known.
     news: [Option<(Instant, bool)>; 2],
     /// When the last scan began, and when it was over.
@@ -390,7 +392,10 @@ impl Setup {
     pub fn learn<T>(&mut self, input: bool, came: &Result<T>) {
         match came.as_ref().map_err(|e| Doubt::of(&**e)) {
             Ok(_) => self.tell(input, Instant::now(), true),
-            Err(Some(Doubt::Absent)) => self.tell(input, Instant::now(), false),
+            Err(Some(Doubt::Absent)) => {
+                self.tell(input, Instant::now(), false);
+                self.lose(input);
+            }
             Err(Some(Doubt::Other)) => self.doubt[way(input)] = Some(Doubt::Other),
             Err(_) => {}
         }
@@ -403,8 +408,7 @@ impl Setup {
     /// Why the chosen device is not used now.
     pub fn doubts(&self, input: bool) -> Option<Doubt> {
         let absent = || self.misses(input).then_some(Doubt::Absent);
-        // The default can play until this is known, but must not be recorded.
-        let unsure = || (input && self.unsure[0]).then_some(Doubt::Unsure);
+        let unsure = || self.unsure[way(input)].then_some(Doubt::Unsure);
         self.doubt[way(input)].or_else(absent).or_else(unsure)
     }
     /// The chosen device itself, or why it cannot be had.
@@ -431,6 +435,7 @@ impl Setup {
         let known = self.endpoints.iter().find(|e| Some(&e.id) == id.as_ref());
         self.expect[n] = known.map(|e| e.name.clone());
         *own = id;
+        self.cards[n] = self.alike(n);
         (self.doubt[n], self.unsure[n], self.news[n]) = (None, false, None);
         self.touched.0[n] = true;
     }
@@ -530,6 +535,20 @@ impl Setup {
         self.times[1] = Some(Instant::now());
         self.recognize(began);
     }
+    /// The ALSA cards with the name of the chosen device. ALSA numbers those that are
+    /// alike in the order in which they come.
+    fn alike(&self, n: usize) -> BTreeSet<String> {
+        let all = self.endpoints.iter();
+        let all = all.filter(|e| self.expect[n].as_ref() == Some(&e.name));
+        all.filter_map(|e| card(&e.id).map(str::to_owned)).collect()
+    }
+    /// The chosen device is gone. What comes back can be another one that is alike.
+    fn lose(&mut self, input: bool) {
+        let n = way(input);
+        if std::mem::take(&mut self.cards[n]).len() > 1 {
+            self.doubt[n].get_or_insert(Doubt::Alike);
+        }
+    }
     /// Compares the chosen devices with those that a scan has found.
     fn recognize(&mut self, began: Instant) {
         for input in [true, false] {
@@ -537,19 +556,20 @@ impl Setup {
             let Some(id) = self.id(input) else { continue };
             let Some(e) = self.endpoints.iter().find(|e| e.id == *id) else {
                 self.tell(input, began, false);
+                self.lose(input);
                 continue;
             };
             let other = self.expect[n].as_ref().is_some_and(|name| *name != e.name);
-            // ALSA numbers cards that are alike in the order in which they come.
-            let twin = |o: &Endpoint| {
-                o.name == e.name && card(&o.id).is_some_and(|c| card(id).is_some_and(|d| c != d))
-            };
-            let alike = self.unsure[n] && self.endpoints.iter().any(twin);
+            let cards = self.alike(n);
+            let alike = cards.len() > 1 && cards != self.cards[n];
             self.tell(input, began, true);
             match self.doubt[n] {
                 None | Some(Doubt::Other) if other => self.doubt[n] = Some(Doubt::Other),
                 None | Some(Doubt::Other) if alike => self.doubt[n] = Some(Doubt::Alike),
-                None | Some(Doubt::Other) => (self.doubt[n], self.unsure[n]) = (None, false),
+                None | Some(Doubt::Other) => {
+                    (self.doubt[n], self.unsure[n]) = (None, false);
+                    self.cards[n] = cards;
+                }
                 Some(_) => {}
             }
         }
@@ -628,19 +648,16 @@ pub fn one_clock(input: &str, output: &str) -> bool {
     input == output && (!input.starts_with("alsa:") || input.contains("hw:"))
 }
 
-/// Input and output for one overdub, both found before either opens.
-pub fn pair(setup: &Setup) -> Result<(cpal::Device, cpal::Device)> {
-    if let (Some(input), Some(output)) = (&setup.input, &setup.output) {
-        if input == output {
-            let device = setup.open(true)?;
-            return Ok((device.clone(), device));
-        }
-        if is_asio(input) && is_asio(output) {
-            return Err("ASIO runs one driver at a time. Choose the same input and output".into());
-        }
+/// The chosen input, to be opened beside an output that is open already.
+pub fn beside(setup: &Setup) -> Result<cpal::Device> {
+    if let (Some(input), Some(output)) = (&setup.input, &setup.output)
+        && input != output
+        && is_asio(input)
+        && is_asio(output)
+    {
+        return Err("ASIO runs one driver at a time. Choose the same input and output".into());
     }
-    let output = setup.open(false)?;
-    Ok((setup.open(true)?, output))
+    setup.open(true)
 }
 
 pub fn precision(format: SampleFormat) -> u8 {
@@ -989,7 +1006,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            pair(&setup)
+            beside(&setup)
                 .err()
                 .unwrap()
                 .to_string()
