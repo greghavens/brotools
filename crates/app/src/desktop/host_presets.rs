@@ -147,7 +147,7 @@ impl Brought {
     }
 }
 /// The ending of the files that other programs have for this format, if there is one.
-fn ending(own: &Foreign) -> Option<&'static str> {
+pub(super) fn ending(own: &Foreign) -> Option<&'static str> {
     match &*own.format {
         "vst3" => Some("vstpreset"),
         "au" => Some("aupreset"),
@@ -155,7 +155,7 @@ fn ending(own: &Foreign) -> Option<&'static str> {
     }
 }
 /// Settings in a file of ours or of the format. That one stays as it is.
-fn bring_in(path: &Path, own: &Foreign) -> Result<Sound> {
+pub(super) fn bring_in(path: &Path, own: &Foreign) -> Result<Sound> {
     let kind = path.extension().and_then(|e| e.to_str());
     let kind = kind.map(str::to_lowercase).unwrap_or_default();
     let state = match ending(own) {
