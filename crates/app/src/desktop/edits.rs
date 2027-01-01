@@ -917,8 +917,14 @@ impl Studio {
                 // Notes that were chosen themselves are meant alone. A clip that
                 // was chosen after them is, too.
                 let audio = sound && !(hand && own);
-                let clip = audio && !hand && !self.ranged() && self.selection.is_some();
-                let audio = audio.then_some(area).transpose();
+                let holds = |&(t, c): &(usize, usize)| doc.tracks[t].clips[c].holds_notes();
+                let chosen = self.selection.filter(|one| !holds(one));
+                let clip = audio && !hand && !self.ranged() && chosen.is_some();
+                let mut audio = audio.then_some(area).transpose();
+                if let Ok(Some(area)) = &mut audio {
+                    // The notes of MIDI clips change, and the clips stay where they are.
+                    area.clips.retain(|one| !holds(one));
+                }
                 // Either may be missing from a selection that has the other.
                 let notes = (own && !clip).then(|| self.picked_notes());
                 let notes = notes.transpose();
@@ -1352,10 +1358,15 @@ impl Studio {
             }
             Command::Repeat(times) => {
                 let area = self.work()?;
-                let made = if strangers(doc, &area) {
-                    if shuffle {
-                        return Err("shuffle needs a clip without others in its range".into());
-                    }
+                let strangers = strangers(doc, &area);
+                if strangers && shuffle {
+                    return Err("shuffle needs a clip without others in its range".into());
+                }
+                let held = clipboard::Audio::members(doc, &area, follow)?;
+                let made = if held.is_musical() {
+                    let (first, end) = (area.own.0, area.range.end);
+                    held.repeat(doc, first, end, *times, shuffle, follow)?
+                } else if strangers {
                     repeat_members(doc, &area, *times, follow)?
                 } else {
                     let range = area.range.clone();
