@@ -12,6 +12,8 @@ pub enum FadeShape {
     SCurve,
     Fast,
     Slow,
+    Bent(i16),
+    BentS(i16),
 }
 impl FadeShape {
     pub(super) fn linear(&self) -> bool {
@@ -22,6 +24,8 @@ impl FadeShape {
         match self {
             Self::Fast => Self::Slow,
             Self::Slow => Self::Fast,
+            Self::Bent(n) => Self::Bent(n.saturating_neg()),
+            Self::BentS(n) => Self::BentS(n.saturating_neg()),
             other => other,
         }
     }
@@ -31,9 +35,37 @@ impl FadeShape {
             Self::EqualPower => x.sqrt(),
             Self::SCurve => x * x * (3. - 2. * x),
             Self::Slow => x * x,
+            Self::Bent(n) | Self::BentS(n) => {
+                // Interpolate from slow to fast without moving either endpoint.
+                let t = x + f32::from(n.clamp(-1000, 1000)) * 0.001 * x * (1. - x);
+                if matches!(self, Self::BentS(_)) {
+                    t * t * (3. - 2. * t)
+                } else {
+                    t
+                }
+            }
             Self::Fast => x * (2. - x),
         }
     }
+}
+
+#[test]
+fn adjustable_curves_preserve_endpoints_and_linked_levels() {
+    for n in [i16::MIN, -1000, -250, 0, 370, 1000, i16::MAX] {
+        for shape in [FadeShape::Bent(n), FadeShape::BentS(n)] {
+            assert_eq!(shape.scale(0.), 0.);
+            assert_eq!(shape.scale(1.), 1.);
+            let mut last = 0.;
+            for index in 0..=1024 {
+                let x = index as f32 / 1024.;
+                let level = shape.scale(x);
+                assert!(level >= last && level <= 1.);
+                assert!((level + shape.reversed().scale(1. - x) - 1.).abs() < 0.000001);
+                last = level;
+            }
+        }
+    }
+    assert_eq!(FadeShape::Bent(500).scale(0.5), 0.625);
 }
 
 pub(super) fn edge(clip: &mut Clip, incoming: bool, length: u64, shape: FadeShape) -> Result<()> {
