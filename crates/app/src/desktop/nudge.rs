@@ -69,9 +69,9 @@ impl Value {
                 let (code, hz) = (bars.code, bars.rate().max(1));
                 if n % 100 == 0 {
                     let by = i64::from(n / 100);
-                    let to = code.step(at, if later { by } else { -by }, hz);
-                    let ahead = || now - i128::from(code.rate.sample_of(u64::from(n / 100), hz));
-                    return Some(to.map_or_else(|| ahead().min(-1), i128::from));
+                    let to = code.reach(at, if later { by } else { -by }, hz);
+                    // No frame is ahead of midnight, but their length is known.
+                    return to.or_else(|| move_by(code.rate.sample_of(u64::from(n / 100), hz)));
                 }
                 // The length of a second of frames is exact enough for parts.
                 let many = u64::from(code.rate.count());
