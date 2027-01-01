@@ -14,6 +14,8 @@ pub struct Frame {
     view: Retained<NSView>,
     size: Size,
     shown: bool,
+    /// Where it is to be once it shows.
+    at: Option<[i32; 2]>,
 }
 fn size_of(view: &NSView) -> Size {
     let own = view.frame().size;
@@ -55,6 +57,7 @@ impl Frame {
             view,
             size,
             shown: false,
+            at: show.at,
         })
     }
     /// What the plug-in gets for it.
@@ -81,7 +84,15 @@ impl Frame {
         self.size = size;
         self.own.setContentSize(area(size));
     }
+    /// Where it is on the screen.
+    pub fn stands(&self) -> Option<[i32; 2]> {
+        let at = self.own.frame().origin;
+        Some([at.x.round() as i32, at.y.round() as i32])
+    }
     pub fn raise(&mut self) {
+        if let Some([x, y]) = self.at.take() {
+            self.own.setFrameOrigin(NSPoint::new(x.into(), y.into()));
+        }
         self.own.makeKeyAndOrderFront(None);
         self.shown = true;
     }

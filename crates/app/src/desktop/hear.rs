@@ -350,6 +350,10 @@ impl Ears {
         let sound = self.sound.as_ref().filter(|s| s.holds(track))?;
         sound.live.controls.get(track)
     }
+    /// No input is heard, nor about to be.
+    pub fn is_quiet(&self) -> bool {
+        self.on.is_empty() && self.past.is_empty()
+    }
     /// The session changed, so its strips may have.
     pub fn stale(&mut self) {
         self.unmade = None;
@@ -930,6 +934,9 @@ impl Studio {
         heard: &BTreeSet<usize>,
         around: multitrack::Around,
     ) -> Result<(Multitrack, Playback)> {
+        if self.hosts.plugs().is_some_and(|p| p.lays_any()) {
+            return Err("a plug-in still gets its settings. Record again in a moment".into());
+        }
         self.open_made(player.sample_rate())?;
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (want, list) = (self.want(doc.sample_rate), all(doc));

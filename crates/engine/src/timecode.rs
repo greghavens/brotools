@@ -231,6 +231,10 @@ impl Timecode {
 
     /// This many frames on or back, at the same place inside the frame.
     pub fn step(&self, sample: u64, by: i64, hz: u32) -> Option<u64> {
+        u64::try_from(self.reach(sample, by, hz)?).ok()
+    }
+    /// The same, also ahead of the timeline, but not of midnight.
+    pub fn reach(&self, sample: u64, by: i64, hz: u32) -> Option<i128> {
         let from = self.at(sample, hz);
         let to = from.checked_add_signed(by)?;
         let place = self.origin(hz).checked_add(sample)?;
@@ -238,7 +242,7 @@ impl Timecode {
         // Frames can differ by a sample.
         let last = self.rate.sample_of(to.checked_add(1)?, hz) - 1;
         let place = self.rate.sample_of(to, hz).checked_add(inside)?.min(last);
-        place.checked_sub(self.origin(hz))
+        Some(i128::from(place) - i128::from(self.origin(hz)))
     }
 
     /// The time of day at a place of the timeline, as recordings keep it.

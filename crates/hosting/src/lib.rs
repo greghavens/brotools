@@ -7,6 +7,7 @@
 pub mod clap;
 mod drive;
 mod far;
+mod give;
 pub mod helper;
 mod keep;
 pub mod link;

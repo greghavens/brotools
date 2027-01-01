@@ -71,7 +71,7 @@ pub struct Far {
     rests: bool,
     drive: Drive,
     notes: Player,
-    /// The helper that was told where the controls are.
+    /// Which request for the places of all controls it has heard last.
     helper: u64,
     /// The sound for its key input goes along.
     pub keyed: bool,
@@ -191,6 +191,8 @@ impl Outside for Far {
                 self.turn_over();
                 self.drive.begin(&mut self.fill.rides);
                 self.notes.begin(&mut self.fill.notes);
+                let through = self.drive.is_through() && self.notes.is_through();
+                self.fill.told = if through { self.helper } else { 0 };
             }
             self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;

@@ -212,6 +212,8 @@ impl Player {
                     to,
                 );
             }
+            // An order and no place, so it is only heard once.
+            What::Control if own.key >= 120 => {}
             _ => match self.set.iter().position(|s| own.replaces(s)) {
                 Some(n) => self.set[n] = own,
                 None if self.set.len() < SET => self.set.push(own),
@@ -261,6 +263,10 @@ impl Player {
         {
             self.waits.pop_front();
         }
+    }
+    /// Nothing waits for a later block.
+    pub fn is_through(&self) -> bool {
+        self.waits.is_empty()
     }
     /// The block is on its way, or goes nowhere. Then the next one tells all anew.
     pub fn end(&mut self, to: &mut Strikes, taken: bool) {
