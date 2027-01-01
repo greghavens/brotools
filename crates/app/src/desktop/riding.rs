@@ -1486,7 +1486,7 @@ impl Studio {
     }
     /// Whether a control can be moved now. One that follows its automation can
     /// only be written.
-    fn is_loose(&self, i: usize, what: What) -> bool {
+    pub(super) fn is_loose(&self, i: usize, what: What) -> bool {
         let Some(doc) = &self.doc else { return false };
         let writes = self.rides() && self.riding.may_write(doc, i, what);
         let held = self.riding.open(i, what).is_some() && !self.riding.leaves(doc, i, what);
@@ -1744,7 +1744,7 @@ impl Studio {
         true
     }
     /// Says so in the status line, and to who asked.
-    fn tell_kept(&mut self, i: usize, what: What) -> String {
+    pub(super) fn tell_kept(&mut self, i: usize, what: What) -> String {
         let Some(doc) = &self.doc else {
             return String::new();
         };

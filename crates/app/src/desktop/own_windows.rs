@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// How often what was moved in there is fetched.
 const LOOKS: Duration = Duration::from_millis(16);
+/// So long their ends are waited for, if that has to be at once.
+const ENDS: Duration = Duration::from_secs(1);
 
 /// What a plug-in window of ours knows of the other one.
 #[derive(Clone, Default)]
@@ -97,7 +99,9 @@ impl Studio {
                 own.hosting.hide();
             }
         }
-        for (instance, hosting, title) in wanted {
+        // Behind a dialog nothing is opened or edited. What is moved meanwhile waits.
+        let free = !self.dialog_open();
+        for (instance, hosting, title) in wanted.into_iter().filter(|_| free) {
             let mut all = self.rack.owns.shown.iter();
             // One that closes is over first.
             if all.any(|s| Arc::ptr_eq(&s.hosting, &hosting)) {
@@ -118,8 +122,31 @@ impl Studio {
                 held: BTreeSet::new(),
             });
         }
-        // Behind a dialog nothing is edited. What is moved meanwhile waits.
-        let free = !self.dialog_open();
+        self.take_owns(free);
+        if !self.rack.owns.shown.is_empty() {
+            ctx.request_repaint_after(LOOKS);
+        }
+    }
+    /// Closes them all, and the session has every edit from before that. For when another
+    /// one is to take its place, or somebody asks whether there are changes. They are opened
+    /// again if it stays.
+    pub(super) fn settle_owns(&mut self) {
+        for own in &mut self.rack.owns.shown {
+            if !std::mem::replace(&mut own.closes, true) {
+                own.hosting.hide();
+            }
+        }
+        // One that hangs is not waited for.
+        let until = Instant::now() + ENDS;
+        let open = |s: &Shown| s.hosting.is_shown();
+        while self.rack.owns.shown.iter().any(open) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.take_owns(true);
+    }
+    /// Takes what was moved in there, if it is `free` to be edited.
+    fn take_owns(&mut self, free: bool) {
+        let plugs = self.hosts.plugs().cloned();
         for mut own in std::mem::take(&mut self.rack.owns.shown) {
             own.row.extend(own.hosting.events());
             let now = plugs.as_ref().and_then(|p| p.hosting(own.instance));
@@ -145,7 +172,6 @@ impl Studio {
                 self.rack.owns.shown.push(own);
                 continue;
             };
-            ctx.request_repaint();
             self.end_own(&mut own, None);
             let why = match pane {
                 // It comes back with the plug-in that is opened in its place.
@@ -162,9 +188,6 @@ impl Studio {
             {
                 (rack.own.sliders, rack.own.why) = (true, why);
             }
-        }
-        if !self.rack.owns.shown.is_empty() {
-            ctx.request_repaint_after(LOOKS);
         }
     }
     /// A hand in there has let go of this control, or of all. With the last one the step to
@@ -204,6 +227,16 @@ impl Studio {
         let Some(knob) = knobs.iter().find(|k| k.id == id && !k.kind.shows) else {
             return;
         };
+        let what = riding::What::Plugin(short, id);
+        let frozen = doc.tracks[track].holds_insert(slot);
+        if frozen || !self.is_loose(track, what) {
+            let name = &doc.tracks[track].name;
+            self.status = format!("Error · {name} is frozen. Unfreeze it to edit it.");
+            if !frozen {
+                self.tell_kept(track, what);
+            }
+            return own.hosting.refuse(id);
+        }
         // What was set before, also by a hand in another plug-in, is a step of its own.
         if own.held.is_empty() || self.rack.owns.step != Some(instance) {
             self.commit_pending_mix();
@@ -229,7 +262,7 @@ impl Studio {
             }
             None => {
                 self.begin_gesture();
-                self.touch(track, riding::What::Plugin(short, id));
+                self.touch(track, what);
             }
         }
         self.riding.hand = last;
