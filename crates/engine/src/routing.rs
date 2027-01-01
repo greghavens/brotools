@@ -1146,9 +1146,10 @@ impl Graph {
     pub fn attach_tempo(&mut self, map: &Arc<plugins::Map>) {
         self.racks.iter_mut().for_each(|r| r.attach_tempo(map));
     }
-    /// See `Rack::pace_from`.
-    pub fn pace_from(&mut self, frame: u64) {
-        self.racks.iter_mut().for_each(|r| r.pace_from(frame));
+    /// See `Rack::place`.
+    pub fn place(&mut self, frames: impl Iterator<Item = i64> + Clone) {
+        let racks = self.racks.iter_mut();
+        racks.for_each(|r| r.place(frames.clone()));
     }
     /// How each strip was prepared, and whether anything of these tracks gets
     /// there.
