@@ -17,7 +17,7 @@ const NEW: C = C::from_rgb(138, 196, 254);
 const SAME: C = C::from_rgb(146, 255, 183);
 const OTHER: C = C::from_rgb(255, 191, 117);
 const ON_COLOR: C = C::from_rgb(3, 3, 3);
-const UNREAD: &str = "Of Pro Tools sessions the start time, meters, key signatures, track groups, \
+const UNREAD: &str = "Of PTX sessions the start time, meters, key signatures, track groups, \
     VCA masters, folders, comments, colors and plug-in automation are not read";
 
 type Job = thread::JoinHandle<std::result::Result<Fetched, String>>;
@@ -38,7 +38,7 @@ impl Source {
                 .is_some_and(|e| e.eq_ignore_ascii_case(ext))
         };
         if !SOURCES.iter().any(is) {
-            return Err("choose a Bro Tools or Pro Tools session".into());
+            return Err("choose a Bro Tools or PTX session".into());
         }
         let digest = file_sha256(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let foreign = brotools_session_import::is_foreign(&path);
@@ -375,7 +375,7 @@ impl Window {
             combo(ui, "mapping", names[now]).show_ui(ui, |ui| {
                 let absolute = egui::Button::selectable(now == 0, names[0]);
                 let absolute = ui.add_enabled(!self.source.foreign, absolute);
-                let why = "The start time of a Pro Tools session is not read";
+                let why = "The start time of a PTX session is not read";
                 if absolute.on_disabled_hover_text(why).clicked() {
                     self.what.map = TimeMap::Absolute;
                 }
@@ -412,7 +412,7 @@ impl Window {
             }
         };
         let kind = if self.source.foreign {
-            "Pro Tools"
+            "PTX"
         } else {
             "Bro Tools"
         };
@@ -655,7 +655,7 @@ impl Window {
         ok || done
     }
 }
-/// In the order of the dialog in Pro Tools. Those without data are not there yet.
+/// In session import dialog order. Those without data are not there yet.
 const DATA: [(Option<TrackData>, &str); 28] = [
     (Some(TrackData::Alternates), "Alternate Playlists"),
     (Some(TrackData::Media), "Clips and Media"),
