@@ -787,12 +787,13 @@ impl Renderer {
             self.ctrl.waits.store(self.wait, Relaxed);
             let gone = (heard.saturating_duration_since(due).as_secs_f64() * rate).round() as u64;
             if let Some(clock) = &self.clock {
-                // A take begins with its first frame in any case, and can tell.
-                clock.wait(self.wait, gone);
+                // What a take has missed can still wait in its input.
+                clock.wait(self.wait as i64 - gone as i64);
                 if let Some(cue) = &mut self.cue {
                     cue.wait = self.wait;
                 }
-            } else if gone > 0 {
+            }
+            if gone > 0 {
                 self.player
                     .seek(self.player.position().saturating_add(gone));
                 self.player.play();
