@@ -47,6 +47,8 @@ impl AutomationMode {
 #[serde(default, deny_unknown_fields)]
 pub struct Automated {
     pub mode: AutomationMode,
+    #[serde(skip_serializing_if = "Suspended::is_empty")]
+    pub suspended: Suspended,
     /// Where the controls are while the automation is off. The automation
     /// itself stays as it is.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,6 +67,29 @@ pub struct Still {
     pub gain: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<Pan>,
+}
+/// Individual control lanes that rest without discarding their written moves.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Suspended {
+    pub volume: bool,
+    pub mute: bool,
+    pub left: bool,
+    pub right: bool,
+}
+impl Suspended {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+    fn pan(self, fixed: Pan, mut moving: Pan) -> Pan {
+        if self.left {
+            moving.left = fixed.left;
+        }
+        if self.right {
+            moving.right = fixed.right;
+        }
+        moving
+    }
 }
 impl Automated {
     pub(super) fn is_plain(&self) -> bool {
@@ -355,8 +380,31 @@ pub fn level_at((gain, points): (f32, &[GainPoint]), frame: u64) -> f32 {
 /// A track and a send have a level and a pan alike, with points that move them
 /// and a place where they rest while automation is off.
 macro_rules! controls {
-    ($of:ty, $($still:ident).+) => {
+    ($of:ty, $($still:ident).+, $($paused:ident).+) => {
         impl $of {
+            pub fn suspended(&self) -> Suspended { self.$($paused).+ }
+            fn rest_suspended(&mut self) {
+                let paused = std::mem::take(&mut self.$($paused).+);
+                if paused.volume { self.gain_points = Default::default(); }
+                if paused.mute { self.mute_points = Default::default(); }
+                if (paused.left || paused.right) && let Some(pan) = self.pan {
+                    if paused.left && (paused.right || pan.right.is_none()) {
+                        self.pan_points = Default::default();
+                    } else {
+                        for point in Arc::make_mut(&mut self.pan_points) {
+                            if paused.left { point.left = pan.left; }
+                            if paused.right { point.right = pan.right; }
+                        }
+                    }
+                }
+            }
+            fn resume(&mut self, still: Still) {
+                if self.gain_points.is_empty() || self.suspended().volume { self.gain = still.gain; }
+                if self.pan_points.is_empty() { self.pan = still.pan; }
+                else if let (Some(fixed),Some(moving)) = (still.pan,self.pan) {
+                    self.pan = Some(self.suspended().pan(fixed,moving));
+                }
+            }
             pub fn is_automation_off(&self) -> bool {
                 self.$($still).+.is_some()
             }
@@ -378,7 +426,7 @@ macro_rules! controls {
             }
             /// Where the automation has the fader at this frame.
             pub fn level_at(&self, frame: u64) -> f32 {
-                match self.is_automation_off() {
+                match self.is_automation_off() || self.suspended().volume {
                     true => self.level(),
                     false => level_at((self.gain, &self.gain_points), frame),
                 }
@@ -431,16 +479,16 @@ macro_rules! controls {
             pub fn place_at(&self, frame: u64) -> Option<Pan> {
                 match self.is_automation_off() {
                     true => self.place(),
-                    false => pan_at(self.pan, &self.pan_points, frame),
+                    false => Some(self.suspended().pan(self.pan?,pan_at(self.pan, &self.pan_points, frame)?)),
                 }
             }
             /// The volume moves by itself.
             pub fn is_ridden(&self) -> bool {
-                !self.is_automation_off() && !self.gain_points.is_empty()
+                !self.is_automation_off() && !self.suspended().volume && !self.gain_points.is_empty()
             }
             /// It is muted and opened by automation, and not by its button.
             pub fn is_switched(&self) -> bool {
-                !self.is_automation_off() && !self.mute_points.is_empty()
+                !self.is_automation_off() && !self.suspended().mute && !self.mute_points.is_empty()
             }
             /// Muted all the time.
             pub fn stays_mute(&self) -> bool {
@@ -463,7 +511,8 @@ macro_rules! controls {
             }
             /// The pan moves by itself. While automation is off it rests, and can be set.
             pub fn is_panned(&self) -> bool {
-                !self.is_automation_off() && !self.pan_points.is_empty()
+                let paused = self.suspended();
+                !self.is_automation_off() && !self.pan_points.is_empty() && (!paused.left || (!paused.right && self.pan.is_some_and(|p|p.right.is_some())))
             }
             pub fn volume(&self) -> Volume {
                 (self.gain, self.gain_points.clone())
@@ -475,8 +524,8 @@ macro_rules! controls {
         }
     };
 }
-controls!(Track, props.automation.still);
-controls!(Send, still);
+controls!(Track, props.automation.still, props.automation.suspended);
+controls!(Send, still, suspended);
 
 impl Send {
     /// Play at this level and nothing else. Louder than the control alone can be,
@@ -495,8 +544,39 @@ impl Send {
     }
 }
 impl Track {
+    pub fn has_suspended_lanes(&self) -> bool {
+        !self.suspended().is_empty()
+            || self.inserts.iter().any(|i| !i.suspended.is_empty())
+            || self.props.surround.iter().any(|p| !p.suspended.is_empty())
+            || self.routing.sends.iter().any(|s| {
+                !s.suspended.is_empty() || s.surround.iter().any(|p| !p.suspended.is_empty())
+            })
+    }
+    /// Resume every lane, retaining the automation itself.
+    pub fn resume_lanes(&mut self) {
+        self.props.automation.suspended = Default::default();
+        self.inserts.iter_mut().for_each(|i| i.suspended.clear());
+        self.props
+            .surround
+            .iter_mut()
+            .for_each(|p| p.suspended.clear());
+        for send in &mut self.routing.sends {
+            send.suspended = Default::default();
+            send.surround.iter_mut().for_each(|p| p.suspended.clear());
+        }
+    }
     /// Take automation that is off away, with the controls where they rest.
     pub fn rest(&mut self) {
+        self.rest_suspended();
+        self.inserts.iter_mut().for_each(|i| i.rest_suspended());
+        self.props
+            .surround
+            .iter_mut()
+            .for_each(|p| p.rest_suspended());
+        for send in &mut self.routing.sends {
+            send.rest_suspended();
+            send.surround.iter_mut().for_each(|p| p.rest_suspended());
+        }
         let Some(still) = self.props.automation.still.take() else {
             return;
         };
@@ -524,20 +604,14 @@ impl Track {
         }
         if mode == AutomationMode::Off {
             // Everything stays where it is right now.
-            let pan = pan_at(self.pan, &self.pan_points, frame);
-            let gain = self.gain * Curve::new(&self.gain_points, frame).sample();
-            // The buttons count while the points do not.
-            let muted = |button: bool, points: &[MutePoint]| match points.is_empty() {
-                true => button,
-                false => mute_at(points, frame),
-            };
-            self.mute = muted(self.mute, &self.mute_points);
+            let pan = self.place_at(frame);
+            let gain = self.level_at(frame);
+            self.mute = self.mute_at(frame);
             for send in &mut self.routing.sends {
-                send.mute = muted(send.mute, &send.mute_points);
-                let gain = send.gain * Curve::new(&send.gain_points, frame).sample();
+                send.mute = send.mute_at(frame);
                 send.still = Some(Still {
-                    gain,
-                    pan: pan_at(send.pan, &send.pan_points, frame),
+                    gain: send.level_at(frame),
+                    pan: send.place_at(frame),
                 });
             }
             // Frozen audio has what its plug-ins did, and guards them.
@@ -554,21 +628,10 @@ impl Track {
             return;
         };
         // What does not move by itself was simply set meanwhile.
-        if self.gain_points.is_empty() {
-            self.gain = still.gain;
-        }
-        if self.pan_points.is_empty() {
-            self.pan = still.pan;
-        }
+        self.resume(still);
         for send in &mut self.routing.sends {
-            let Some(still) = send.still.take() else {
-                continue;
-            };
-            if send.gain_points.is_empty() {
-                send.gain = still.gain;
-            }
-            if send.pan_points.is_empty() {
-                send.pan = still.pan;
+            if let Some(still) = send.still.take() {
+                send.resume(still);
             }
         }
     }
