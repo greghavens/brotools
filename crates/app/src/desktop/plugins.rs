@@ -273,6 +273,7 @@ impl Racks {
         self.target = None;
         (self.gesture, self.audition) = (None, None);
         self.shelf.clear();
+        self.owns.forget();
     }
     /// Works out where the inserts go, unless that is known, ahead of `follow`.
     pub fn foresee(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
@@ -349,6 +350,10 @@ impl Racks {
             }
             self.open.retain(|r| r.id != other);
         }
+    }
+    /// What is moved next is another step.
+    pub fn part_gesture(&mut self) {
+        self.gesture = None;
     }
     /// One move of a control is one step to undo, however long it takes.
     pub fn holding(&self) -> bool {
