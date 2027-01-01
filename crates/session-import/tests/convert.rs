@@ -28,6 +28,56 @@ fn fixture_frames(frames: usize) -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 #[test]
+fn repeated_listed_offsets_are_absolute_and_diagnostics_name_the_event() -> Result<()> {
+    let dir = fixture_frames(5)?;
+    let info = dir.path().join("events.txt");
+    let edl = concat!(
+        "SAMPLE RATE:\t48000\n",
+        "CLIP NAME\tFILE NAME\tSOURCE OFFSET (SAMPLES)\n",
+        "Phrase\tAudio.wav\t2\n",
+        "TRACK NAME:\tRepeated\n",
+        "CLIP NAME\tSTART TIME\tDURATION\n",
+        "Phrase\t0\t3\n",
+        "Phrase\t6\t2\n",
+        "CLIP NAME\tSTART TIME\tDURATION\tSOURCE OFFSET (SAMPLES)\n",
+        "Phrase\t10\t1\t2\n"
+    );
+    fs::write(&info, edl)?;
+    let target = dir.path().join("Session");
+    let project = convert(&info, dir.path(), &target)?;
+    let doc = Session::load(&project)?;
+    let events = doc.tracks[0]
+        .clips
+        .iter()
+        .map(|c| (c.start, c.offset, c.frames))
+        .collect::<Vec<_>>();
+    assert_eq!(events, [(0, 2, 3), (6, 2, 2), (10, 2, 1)]);
+    for (invalid, why) in [
+        (
+            edl.replace("Phrase\t10\t1\t2", "Phrase\t10\t1\t3"),
+            "line 9: conflicting source offsets for Phrase",
+        ),
+        (
+            edl.replace("Phrase\t6\t2", "Phrase\t6\t4"),
+            "line 7: source trim exceeds the recording for Phrase",
+        ),
+        (
+            edl.replace("Audio.wav\t2", "Audio.wav\t18446744073709551615")
+                .replace("Phrase\t10\t1\t2", "Phrase\t10\t1\t18446744073709551615"),
+            "line 6: source trim exceeds the recording for Phrase",
+        ),
+    ] {
+        fs::write(&info, invalid)?;
+        let destination = dir.path().join("Refused");
+        let error = convert(&info, dir.path(), &destination)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(why), "{error}");
+        assert!(!destination.exists());
+    }
+    Ok(())
+}
+#[test]
 fn portable_project_keeps_the_export_and_track_order() -> Result<()> {
     let input = fixture()?;
     let output = tempfile::tempdir()?;
