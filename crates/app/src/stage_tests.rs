@@ -1445,6 +1445,25 @@ fn compensated_insert_changes_do_not_repeat_or_skip_audio() -> Result<()> {
     Ok(())
 }
 #[test]
+fn compensated_insert_warmup_keeps_alignment_when_resumed() -> Result<()> {
+    let mut desk = Desk::new(2, 0, 32, &[])?;
+    drop(backing(desk.dir.path(), 48_000, 48_000)?);
+    let mut prior = desk.out.play(delayed_player(&desk, 0, false)?, None)?;
+    desk.steps(10);
+    let next = desk
+        .out
+        .following(delayed_player(&desk, 3, false)?, &mut prior, true)?;
+    desk.steps(2);
+    next.ctrl.command.store(PAUSE, SeqCst);
+    desk.steps(5);
+    assert_eq!(next.ctrl.reached(), 12 * 32);
+    next.ctrl.command.store(PLAY, SeqCst);
+    desk.steps(24);
+    assert!(next.ctrl.begun.load(Acquire));
+    assert_eq!(next.ctrl.reached(), 36 * 32 + 288);
+    Ok(())
+}
+#[test]
 fn compensated_insert_warmup_tracks_pause_seek_and_replacement() -> Result<()> {
     let mut desk = Desk::new(2, 0, 32, &[])?;
     drop(backing(desk.dir.path(), 48_000, 48_000)?);
