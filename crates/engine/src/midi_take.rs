@@ -48,6 +48,8 @@ pub enum Merge {
 /// What came of a take.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Written {
+    /// Whether anything that was played is on the track now.
+    pub any: bool,
     pub notes: usize,
     /// Notes that ended ahead of bar 1, where there is no place for them.
     pub left_out: usize,
@@ -476,6 +478,9 @@ impl Writer<'_> {
         let mut new = new.collect::<Vec<Timed>>();
         // A channel that waits can be behind what others played after it.
         new.sort_by_key(|x| x.0.0.tick);
+        // Wheels that were only put to rest for the take were not played.
+        let was_played = |e: &Event| rest(kind(e)).is_none() || self.set.contains_key(&kind(e));
+        self.out.any |= new.iter().any(|x| was_played(&x.0.0));
         let how = std::mem::replace(&mut self.how, Overdub::Replace);
         if how != Overdub::Replace {
             for part in &round.gone {

@@ -113,9 +113,10 @@ fn a_session_becomes_a_new_pro_tools_session() {
     let to = dir.path().join("Song v1.2");
     let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
     let missing = [
-        "Verb: aux input",
-        "Quiet: output to Verb, so it plays into the main output",
+        ("Quiet", "its output to Verb. It plays into the main output"),
+        ("Verb", "the whole track, as it is an Aux Input"),
     ];
+    let missing = missing.map(|(track, what)| (track.to_owned(), vec![what.to_owned()]));
     assert_eq!(made.missing, missing);
     assert!(!to.exists());
     let path = made.finish().unwrap();
@@ -151,7 +152,7 @@ fn a_session_becomes_a_new_pro_tools_session() {
     })
     .unwrap();
     let empty = "No audio track goes along, so the new session has an empty one";
-    assert_eq!(e.missing, [empty]);
+    assert_eq!(e.missing, [("Session".to_owned(), vec![empty.to_owned()])]);
     // Nothing is ever replaced.
     assert!(export(&now, (&project, &MediaPool::default()), &to).is_err());
     now.sample_rate = 44_100;
@@ -215,4 +216,82 @@ fn a_session_becomes_a_new_pro_tools_session() {
     let other = again.playlists(main).iter().find(|l| l.aside).unwrap().lane;
     let starts = [main, other].map(|i| again.tracks[i].clips[0].start);
     assert_eq!(starts, [9_000, 7]);
+}
+
+/// Like the guitars of the demo song: crossfades with a curve, and a balance.
+#[test]
+fn crossfaded_guitars_go_along_in_an_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("Own");
+    fs::create_dir_all(&home).unwrap();
+    wav(&home.join("Guitar.wav"), 1, 60_000);
+    let project = home.join("Own.brotools");
+    let mut now = Session::stems(&project, &[home.join("Guitar.wav")]).unwrap();
+    let mut left = now.tracks.remove(0);
+    let whole = left.clips.remove(0);
+    left.clips.extend(
+        [
+            (0, 20_000),
+            (18_000, 20_000),
+            (40_000, 9_000),
+            (45_000, 9_000),
+        ]
+        .map(|(at, frames)| {
+            let mut clip = whole.clone();
+            (clip.start, clip.offset, clip.frames) = (at, at, frames);
+            clip
+        }),
+    );
+    left.crossfade(Some(19_000), FadeShape::EqualPower).unwrap();
+    // A silent clip on a higher layer keeps what is under it silent.
+    let mut silent = whole.clone();
+    (silent.start, silent.offset, silent.frames) = (5_000, 5_000, 3_000);
+    (silent.muted, silent.props.layer) = (true, 1);
+    left.clips.push(silent);
+    (left.name, left.gain, left.balance) = ("Guitar L".into(), 0.82, -0.72);
+    let mut right = left.clone();
+    (right.name, right.balance) = ("Guitar R".into(), 0.72);
+    now.tracks = vec![left, right];
+    now.bind_media(&project).unwrap();
+
+    let to = dir.path().join("Song");
+    let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
+    let lost = ["Guitar L", "Guitar R"].map(|t| {
+        let overlap = "overlaps without a crossfade, where one clip ends and the next begins (2)";
+        let curves = "fades with a curve, which are straight there (2)";
+        (
+            t.to_owned(),
+            [curves, overlap].map(|l| format!("its {l}")).to_vec(),
+        )
+    });
+    assert_eq!(made.missing, lost);
+    let there = open(&made.finish().unwrap(), &Choices::default());
+    let there = there.unwrap().session;
+    assert_eq!(there.tracks.len(), 2);
+    for (own, track) in now.tracks.iter().zip(&there.tracks) {
+        assert_eq!(own.name, track.name);
+        let clips = track.clips.iter().map(|c| {
+            let fades = c.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
+            assert_eq!(c.start, c.offset);
+            (c.start, c.frames, c.muted, fades)
+        });
+        let want = [
+            (0, 5_000, false, (0, 0)),
+            (5_000, 3_000, true, (0, 0)),
+            (8_000, 12_000, false, (0, 2_000)),
+            (18_000, 20_000, false, (2_000, 0)),
+            (40_000, 7_000, false, (0, 0)),
+            (47_000, 7_000, false, (0, 0)),
+        ];
+        assert_eq!(clips.collect::<Vec<_>>(), want);
+        // Each side is as loud as the balance made it.
+        let sides = track.pan.unwrap().spread()[0].map(|side| side * track.gain);
+        let plain = [1. - own.balance.max(0.), 1. + own.balance.min(0.)];
+        for (side, plain) in sides.into_iter().zip(plain) {
+            assert!(
+                (side / (plain * own.gain) - 1.).abs() < 0.02,
+                "{side} {plain}"
+            );
+        }
+    }
 }

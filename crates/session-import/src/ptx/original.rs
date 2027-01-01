@@ -1,4 +1,5 @@
 //! The Pro Tools file an open session came from, and goes back into.
+use super::notice::Notice;
 use super::{
     Before, Earlier, FileId, Place, Sources, container,
     document::Document,
@@ -35,6 +36,8 @@ pub enum Strips {
 /// A document with the edits of a session in it. Nothing is on disk yet.
 pub struct Rewritten {
     pub bytes: Vec<u8>,
+    /// The same as `missing`, with the tracks that they are about.
+    pub(super) notices: Vec<Notice>,
     /// Edits the document could not take, one per line. A reason can follow them.
     pub missing: Vec<String>,
     /// How many of those lines are edits.

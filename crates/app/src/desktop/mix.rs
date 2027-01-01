@@ -989,10 +989,10 @@ fn strip(
     }
 
     ui.painter()
-        .rect_filled(at(y + 2., 3., 31., part), 2., SHADE);
+        .rect_filled(at(y + 2., 3., 33., part), 2., SHADE);
     head(ui, y, "AUTO");
     if !folder {
-        ask = tracks::automated(ui, at(y + 14., 5., 17., slot), track, Some(Part::Output)).or(ask);
+        ask = tracks::automated(ui, at(y + 16., 5., 17., slot), track, Some(Part::Output)).or(ask);
     }
     // Without the fader, what stands below it moves up.
     let (back, foot) = match look.show.faders {

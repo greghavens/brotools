@@ -113,7 +113,8 @@ impl Warps {
         };
         (true, edit.map(|edit| ((track, c), edit)))
     }
-    pub fn show(
+    /// Where sounds begin. These lines stand behind the names of the clips.
+    pub fn show_events(
         &self,
         p: &egui::Painter,
         doc: &Session,
@@ -130,6 +131,18 @@ impl Warps {
             .filter(|x| lane.x_range().contains(*x))
         {
             p.vline(at, lane.y_range(), Stroke::new(1_f32, C::from_gray(150)));
+        }
+    }
+    pub fn show(
+        &self,
+        p: &egui::Painter,
+        doc: &Session,
+        track: usize,
+        lane: Rect,
+        x: impl Fn(u64) -> f32,
+    ) {
+        if !self.shows(doc, track) {
+            return;
         }
         let line = |at: u64, ink: C| {
             let at = x(at);

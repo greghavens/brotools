@@ -16,6 +16,7 @@ mod marks;
 mod mixer;
 mod names;
 mod newcomers;
+mod notice;
 mod numbers;
 mod order;
 pub(crate) mod original;
@@ -26,6 +27,7 @@ mod save;
 pub(crate) mod seconds;
 mod seen;
 mod settings;
+mod simple;
 pub(crate) mod stale;
 #[cfg(test)]
 use stale::Stale;
@@ -1309,18 +1311,20 @@ fn write_edits(
         true => None,
         false => save::why_tracks_stay(raw, &doc, &before.homes, now, &lost, why),
     };
-    let mut missing = save::lines(&save::unite(lost, &whole), &undone);
+    let mut notices = save::notices(&save::unite(lost, &whole), &undone);
     let aside = aside.iter();
-    missing.extend(aside.map(|[track, name]| format!("{track}: alternate playlist {name}")));
-    let edits = missing.len();
-    missing.extend(why);
-    missing.extend(hint);
+    let aside = aside.map(|(_, [track, name])| format!("{track}: alternate playlist {name}"));
+    notices.extend(aside.map(Into::into));
+    let edits = notices.len();
+    let why = why.map(|w| w.to_string());
+    notices.extend(why.into_iter().chain(hint).map(Into::into));
     let mut reopened = parted.clone();
     reopened.join_sides();
     playlists::fold(&mut reopened, raw);
     Ok(original::Rewritten {
         bytes,
-        missing,
+        notices,
+        missing: vec![],
         edits,
         strips,
         seconds: Default::default(),
