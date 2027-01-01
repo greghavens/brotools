@@ -182,6 +182,7 @@ pub(super) enum Ask {
     /// What it stretches is made while it plays.
     RealTime(bool),
     Warps(bool),
+    Analysis(bool),
     /// Whether the track goes by samples or by ticks, with its edit group.
     Timebase(Timebase),
     /// Shows a control on the track itself, or its clips alone again.
@@ -213,6 +214,7 @@ pub(super) struct Look<'a> {
     pub view: Option<riding::What>,
     /// It shows its warp markers.
     pub warps: bool,
+    pub analysis: bool,
 }
 
 /// A pop-up field with small text and a triangle.
@@ -476,7 +478,17 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             }
             ui.separator();
             if audio {
-                let mut on = look.warps;
+                let mut analysis = look.analysis;
+                if ui
+                    .add_enabled(
+                        own.props.elastic.is_some(),
+                        egui::Checkbox::new(&mut analysis, "Analysis"),
+                    )
+                    .clicked()
+                {
+                    ask = Some(Ask::Analysis(analysis));
+                }
+                let mut on = look.warps && !look.analysis;
                 let button = egui::Checkbox::new(&mut on, "Warp");
                 if ui
                     .add_enabled(own.props.elastic.is_some(), button)
