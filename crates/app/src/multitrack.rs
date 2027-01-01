@@ -202,8 +202,8 @@ impl Shared {
             .frames
             .load(Acquire)
             .saturating_add_signed(-self.lead());
-        let before = self.rolls()[0];
-        before > 0 && heard.min(self.span()) <= before
+        let before = self.rolls().0;
+        before > 0 && heard.min(self.span()) <= before as u64
     }
     /// The output was lost inside the take itself. Never for a callback.
     fn cut(&self) -> bool {
@@ -263,24 +263,26 @@ impl Shared {
     fn limit(&self) -> u64 {
         self.limit.load(Acquire) & !SHUT
     }
-    fn rolls(&self) -> [u64; 2] {
-        self.clock
-            .as_ref()
-            .map_or([0; 2], |c| [c.before(), c.rolls[1]])
+    /// Frames before the take, and after it. Below zero its first ones had passed.
+    fn rolls(&self) -> (i64, u64) {
+        let clock = self.clock.as_ref();
+        clock.map_or((0, 0), |c| (c.before(), c.rolls[1]))
     }
     fn counted(&self) -> u64 {
         self.clock.as_ref().map_or(0, |c| c.held())
     }
     /// All that is planned to play, with what comes before and after.
     fn total(&self) -> u64 {
-        let [before, after] = self.rolls();
-        let own = self.passes.map_or(u64::MAX, Passes::total);
-        own.saturating_add(before).saturating_add(after)
+        let after = self.rolls().1;
+        self.planned().saturating_add(after)
     }
     /// Everything planned up to the end of the take itself.
     fn planned(&self) -> u64 {
         let own = self.passes.map_or(u64::MAX, Passes::total);
-        own.saturating_add(self.rolls()[0])
+        match own {
+            u64::MAX => own,
+            own => own.saturating_add_signed(self.rolls().0),
+        }
     }
     /// The same, as far as it was heard.
     fn needed(&self) -> u64 {
@@ -386,7 +388,7 @@ impl Shared {
         let whole = || {
             let held = i128::from(warp.length(frames)) - i128::from(warp.lead);
             let heard = held.clamp(0, i128::from(self.needed())) as u64;
-            let read = warp.first(self.rolls()[0])..warp.needed(heard).min(frames) as i64;
+            let read = warp.first(self.rolls().0)..warp.needed(heard).min(frames) as i64;
             let clock = self.clock.as_ref();
             clock.is_some_and(|c| !c.broken(heard, read))
         };
@@ -1236,14 +1238,15 @@ impl Multitrack {
     pub fn pass_position(&self) -> (u64, Option<(u32, u32)>) {
         let heard = self.frames().saturating_add_signed(-self.shared.lead());
         let frames = heard.min(self.shared.span());
-        let before = self.shared.rolls()[0];
-        if frames < before {
+        let before = self.shared.rolls().0;
+        let passed = frames as i64 - before;
+        if passed < 0 {
             let first = self.shared.passes.map(|p| (1, p.count));
             // The timeline stands still during the count-off.
-            let left = before - frames.max(self.shared.counted());
-            return (self.start - left, first);
+            let left = before.saturating_sub_unsigned(frames.max(self.shared.counted()));
+            return (self.start - left.max(0) as u64, first);
         }
-        let frames = frames - before;
+        let frames = passed as u64;
         if let Some(p) = self.shared.passes {
             let pass = (frames / p.frames).min(u64::from(p.count - 1));
             (
@@ -1269,7 +1272,8 @@ impl Multitrack {
     }
     /// Playback came into the take.
     fn entered(&self) -> bool {
-        let into = |c: &Arc<Clock>| self.shared.span().min(c.asked()) > self.shared.rolls()[0];
+        let before = self.shared.rolls().0.max(0) as u64;
+        let into = |c: &Arc<Clock>| self.shared.span().min(c.asked()) > before;
         self.shared.clock.as_ref().is_some_and(into)
     }
     /// Overload, disconnection or a write error stopped the take.
@@ -1525,7 +1529,7 @@ impl Multitrack {
                     (!given).then(|| "playback stopped before its end".into())
                 };
                 // From here on only the take itself counts.
-                let before = self.shared.rolls()[0];
+                let before = self.shared.rolls().0;
                 // The end alone does not tell that its beginning is there.
                 let late = i128::from(take.lead) + i128::from(before) < 0;
                 let late = late.then(|| "the input began too late".to_owned());
@@ -1533,9 +1537,9 @@ impl Multitrack {
                 take.partial = !causes.is_empty();
                 take.cause = causes.join(" and ");
                 if take.span != u64::MAX {
-                    take.span = take.span.saturating_sub(before);
+                    take.span = take.span.saturating_add_signed(-before);
                 }
-                take.lead = take.lead.saturating_add_unsigned(before);
+                take.lead = take.lead.saturating_add(before);
                 if let Some(warp) = &mut take.warp {
                     warp.origin += before as f64 * warp.step;
                 }
@@ -1547,7 +1551,7 @@ impl Multitrack {
                 }
                 let code = self.shared.code.get().copied().unwrap_or_default();
                 for (file, lead) in times.iter().filter(|_| timed) {
-                    let first = first_frame(take.start, self.shared.rolls()[0], *lead);
+                    let first = first_frame(take.start, before, *lead);
                     let Some(first) = first.and_then(|f| code.stamp(f, self.rate)) else {
                         continue;
                     };
@@ -1594,7 +1598,7 @@ fn together(files: Written) -> std::result::Result<Vec<Kept>, String> {
 }
 /// Timeline frame of a file's first sample, `lead` frames ahead of the start.
 /// One before the timeline is not told.
-fn first_frame(start: u64, before: u64, lead: i64) -> Option<u64> {
+fn first_frame(start: u64, before: i64, lead: i64) -> Option<u64> {
     u64::try_from(i128::from(start) - i128::from(before) - i128::from(lead)).ok()
 }
 fn add(notices: &mut String, note: &str) {
