@@ -9,6 +9,7 @@ use brotools_hosting::{
     Helper, Pinned, Plugs,
     clap::{CLAP, format},
     scan::{self, List, Outcome, Scan, Which},
+    wire::Knob,
 };
 use std::collections::VecDeque;
 use std::sync::{
@@ -454,6 +455,30 @@ pub(super) fn menu(ui: &mut egui::Ui) -> Option<Insert> {
     }
     chosen
 }
+/// A slider that shows and takes the names that some values have.
+fn named<'a>(slider: egui::Slider<'a>, knob: &'a Knob) -> egui::Slider<'a> {
+    let words = &knob.words;
+    let shown = |value: f64| match words.name(value) {
+        Some(name) => name.to_owned(),
+        None if knob.kind.steps => format!("{value} {}", words.unit).trim_end().into(),
+        None => knob.text(value),
+    };
+    // The unit stands behind numbers only.
+    let slider = slider
+        .suffix("")
+        .custom_formatter(move |value, _| shown(value));
+    slider.custom_parser(|text| {
+        let text = text.trim();
+        let own = words.names.iter().find(|n| n.1.eq_ignore_ascii_case(text));
+        let number = || {
+            text.strip_suffix(&*words.unit)
+                .unwrap_or(text)
+                .trim()
+                .parse()
+        };
+        own.map(|n| n.0).or_else(|| number().ok())
+    })
+}
 /// The controls of one as plain sliders. Returns nothing, since the insert itself
 /// is changed.
 pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plugs>) {
@@ -503,6 +528,15 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
                 let slider = match knob.kind.steps {
                     true => slider.step_by(1.),
                     false => slider,
+                };
+                let words = &knob.words;
+                let slider = match words.unit.is_empty() {
+                    true => slider,
+                    false => slider.suffix(format!(" {}", words.unit)),
+                };
+                let slider = match words.names.is_empty() {
+                    true => slider,
+                    false => named(slider, knob),
                 };
                 ui.add(slider.text(&knob.name));
             });
