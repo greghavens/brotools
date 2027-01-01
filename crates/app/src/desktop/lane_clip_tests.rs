@@ -277,6 +277,7 @@ fn a_group_is_edited_together() -> Result<()> {
     assert_eq!(doc(&w), &first);
     // One that is frozen stays as it is.
     let ice = brotools_engine::Frozen {
+        more: vec![],
         made: 1,
         lead: 0,
         shift: 0,
@@ -488,6 +489,7 @@ fn what_cannot_be_edited_is_refused() -> Result<()> {
     curve(&mut w, 0, &[(0, 1.), (10_000, 0.2), (20_000, 0.8)]);
     choose(&mut w, 0, What::Volume, 5_000..15_000);
     let ice = brotools_engine::Frozen {
+        more: vec![],
         made: 1,
         lead: 0,
         shift: 0,
