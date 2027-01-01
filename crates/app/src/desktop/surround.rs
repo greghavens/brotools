@@ -2,12 +2,12 @@
 //! panner of the tracks and sends that play into it, and the ADM file of an output.
 use super::*;
 use brotools_engine::{
-    Axis, Committed, Depth, Format, Layout, MixSource, Mixdown, Surround, WideStrips,
+    Axis, Committed, Depth, Format, Layout, MixSource, Mixdown, Position, Surround, WideStrips,
 };
 use skin::*;
 use std::collections::BTreeMap;
 
-const SIZE: egui::Vec2 = vec2(620., 360.);
+const SIZE: egui::Vec2 = vec2(620., 406.);
 /// Channels as the panel of a mixer has them, whatever the order of the device is.
 const PANEL: [&str; 14] = [
     "L", "C", "R", "Ls", "Rs", "Lss", "Rss", "Lsr", "Rsr", "LFE", "Ltf", "Rtf", "Ltr", "Rtr",
@@ -21,8 +21,148 @@ struct Delivery {
     target: Option<Layout>,
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum View {
+    #[default]
+    Top,
+    Rear,
+}
+impl View {
+    /// Coordinates on the pad, measured from the lower left.
+    fn point(self, at: Position) -> egui::Vec2 {
+        let y = match self {
+            Self::Top => (at.y + 1.) * 0.5,
+            Self::Rear => at.z,
+        };
+        vec2((at.x + 1.) * 0.5, y)
+    }
+}
+struct Grip {
+    origin: egui::Vec2,
+    start: egui::Vec2,
+    horizontal: Option<bool>,
+}
+impl Grip {
+    fn move_to(
+        &mut self,
+        view: View,
+        mouse: egui::Vec2,
+        keys: egui::Modifiers,
+        at: &mut Position,
+        rides: &mut Vec<Axis>,
+    ) {
+        let delta = mouse - self.start;
+        let point = if keys.command {
+            self.origin + delta * 0.1
+        } else {
+            mouse
+        };
+        let lock = keys.shift.then(|| {
+            *self
+                .horizontal
+                .get_or_insert(delta.x.abs() >= delta.y.abs())
+        });
+        if lock != Some(false) {
+            at.x = (point.x * 2. - 1.).clamp(-1., 1.);
+            rides.push(Axis::Front);
+        }
+        if lock != Some(true) {
+            match view {
+                View::Top => {
+                    at.y = (point.y * 2. - 1.).clamp(-1., 1.);
+                    rides.push(Axis::Depth);
+                }
+                View::Rear => {
+                    at.z = point.y.clamp(0., 1.);
+                    rides.push(Axis::Height);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn fine_rear_motion_locks_height_and_leaves_depth_alone() {
+    let mut at = Position {
+        x: 0.,
+        y: -0.75,
+        z: 0.5,
+    };
+    let start = View::Rear.point(at);
+    let mut grip = Grip {
+        origin: start,
+        start,
+        horizontal: None,
+    };
+    let mut rides = Vec::new();
+    let keys = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    grip.move_to(View::Rear, vec2(0.51, 1.), keys, &mut at, &mut rides);
+    assert_eq!(rides, [Axis::Height]);
+    assert_eq!(
+        at,
+        Position {
+            x: 0.,
+            y: -0.75,
+            z: 0.55
+        }
+    );
+    rides.clear();
+    grip.move_to(View::Rear, vec2(1., 0.25), keys, &mut at, &mut rides);
+    assert_eq!(rides, [Axis::Height]);
+    assert_eq!(at.x, 0.);
+    let height = at.z;
+    rides.clear();
+    grip.move_to(
+        View::Top,
+        vec2(1., 0.),
+        egui::Modifiers::NONE,
+        &mut at,
+        &mut rides,
+    );
+    assert_eq!(rides, [Axis::Front, Axis::Depth]);
+    assert_eq!(
+        at,
+        Position {
+            x: 1.,
+            y: -1.,
+            z: height
+        }
+    );
+}
+#[test]
+fn open_the_requested_surround_track_and_send() -> Result<()> {
+    use brotools_engine::{Send, Track};
+    let mut w = tools::tests::Window::new()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    let mut aux = Track::auxiliary("Speaker path".into());
+    aux.routing.wide = Some(Layout::Five);
+    let t = &mut doc.tracks[1];
+    t.routing.output = Some(aux.name.clone());
+    t.routing.sends.push(Send {
+        bus: aux.name.clone(),
+        gain: 1.,
+        ..Default::default()
+    });
+    let path = WideStrips::Bus(doc.tracks.len());
+    doc.tracks.push(aux);
+    w.studio.put_curves(doc)?;
+    let doc = w.studio.doc.as_ref().unwrap();
+    assert_eq!(paths::Names::of(doc).wide["Speaker path"], path);
+    let t = &doc.tracks[1];
+    let id = t.props.mark.id().unwrap();
+    let send = t.routing.sends[0].mark.id().unwrap();
+    for (slot, mark) in [(Some(0), Some(send)), (None, None)] {
+        w.studio.answer(1, tracks::Ask::Panner(path, slot));
+        w.frame(vec![]);
+        assert!(w.studio.surround.open);
+        assert_eq!(w.studio.surround.chosen, Some(path));
+        assert_eq!(w.studio.surround.source, Some((id, mark)));
+    }
+    Ok(())
+}
 #[derive(Default)]
 pub(super) struct Window {
+    view: View,
+    grip: Option<Grip>,
     pub open: bool,
     chosen: Option<WideStrips>,
     source: Option<Source>,
@@ -37,6 +177,42 @@ pub(super) struct Window {
     pub made: Option<usize>,
 }
 impl Window {
+    pub(super) fn focus(
+        &mut self,
+        doc: &Session,
+        i: usize,
+        path: WideStrips,
+        slot: Option<usize>,
+    ) -> Option<()> {
+        let first = *doc.sides(i).first()?;
+        let track = doc.tracks.get(first)?;
+        if !track.has_place() || !doc.is_active(first) {
+            return None;
+        }
+        let send = if let Some(n) = slot {
+            let sends = &doc.tracks.get(i)?.routing.sends;
+            let name = &sends.get(n)?.bus;
+            let before = sends[..n].iter().filter(|s| &s.bus == name).count();
+            Some(
+                track
+                    .routing
+                    .sends
+                    .iter()
+                    .filter(|s| &s.bus == name)
+                    .nth(before)?
+                    .mark
+                    .id()?,
+            )
+        } else {
+            None
+        };
+        self.source = Some((track.props.mark.id()?, send));
+        self.chosen = Some(path);
+        self.draft = None;
+        self.grip = None;
+        self.open = true;
+        Some(())
+    }
     /// Another session has other tracks, also where they have the same marks.
     pub fn forget(&mut self) {
         (self.source, self.draft) = (None, None);
@@ -348,6 +524,10 @@ impl Window {
         let mut width = live.width;
         let mut levels = [live.center, live.lfe];
         let mut rides = Vec::new();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.view, View::Top, "Top");
+            ui.selectable_value(&mut self.view, View::Rear, "Rear");
+        });
         ui.horizontal_top(|ui| {
             let (pad, touch) =
                 ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
@@ -358,13 +538,32 @@ impl Window {
             if let Some(mouse) = touch.interact_pointer_pos()
                 && (touch.dragged() || touch.clicked())
             {
-                at.x = ((mouse.x - pad.center().x) / pad.width() * 2.).clamp(-1., 1.);
-                at.y = ((pad.center().y - mouse.y) / pad.height() * 2.).clamp(-1., 1.);
-                rides.extend([Axis::Front, Axis::Depth]);
+                let (start, keys) =
+                    ui.input(|i| (i.pointer.press_origin().unwrap_or(mouse), i.modifiers));
+                let point = |pos: egui::Pos2| {
+                    vec2(
+                        (pos.x - pad.left()) / pad.width(),
+                        (pad.bottom() - pos.y) / pad.height(),
+                    )
+                };
+                let view = self.view;
+                let grip = self.grip.get_or_insert_with(|| Grip {
+                    origin: view.point(at),
+                    start: point(start),
+                    horizontal: None,
+                });
+                grip.move_to(view, point(mouse), keys, &mut at, &mut rides);
             }
+            if !touch.dragged() {
+                self.grip = None;
+            }
+            touch.on_hover_text(
+                "Shift locks the first direction. Ctrl or Command moves in fine steps.",
+            );
+            let spot = self.view.point(at);
             let spot = pos2(
-                pad.center().x + at.x * pad.width() / 2.,
-                pad.center().y - at.y * pad.height() / 2.,
+                pad.left() + spot.x * pad.width(),
+                pad.bottom() - spot.y * pad.height(),
             );
             ui.painter().circle_filled(spot, 5., ACCENT);
             ui.vertical(|ui| {
