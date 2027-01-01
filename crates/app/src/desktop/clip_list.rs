@@ -181,6 +181,8 @@ pub(super) enum Do {
     Clear,
     Rename,
     Batch,
+    ExportAudio,
+    ExportDefinitions,
 }
 impl Bin {
     /// Another session has other clips. How the list shows them stays.
@@ -404,13 +406,9 @@ impl Bin {
         item(ui, any, "Clear…", Do::Clear);
         item(ui, any, "Rename…", Do::Rename);
         item(ui, any, "Batch Rename…", Do::Batch);
-        let rest = [
-            "Auto Rename…",
-            "Time Stamp…",
-            "Compact…",
-            "Export Clip Definitions…",
-            "Export Clips as Files…",
-        ];
+        item(ui, any, "Export Clip Definitions…", Do::ExportDefinitions);
+        item(ui, any, "Export Clips as Files…", Do::ExportAudio);
+        let rest = ["Auto Rename…", "Time Stamp…", "Compact…"];
         menus::later(ui, &rest);
         ui.separator();
         ui.menu_button("Timeline Drop Order", |ui| {
@@ -419,6 +417,29 @@ impl Bin {
         });
         out
     }
+}
+fn definitions_to(project: &Path, rate: u32, clips: &[Clip], path: &Path) -> Result<()> {
+    let parent = path.parent().ok_or("choose a folder")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[derive(serde::Serialize)]
+    struct Definitions<'a> {
+        version: u8,
+        sample_rate: u32,
+        media_root: &'a Path,
+        clips: &'a [Clip],
+    }
+    serde_json::to_writer_pretty(
+        &mut temp,
+        &Definitions {
+            version: 1,
+            sample_rate: rate,
+            media_root: folder_of(project),
+            clips,
+        },
+    )?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    Ok(())
 }
 fn folder_of(project: &Path) -> &Path {
     project.parent().unwrap_or(Path::new(""))
@@ -770,6 +791,8 @@ impl Studio {
                         ("Clear…", Do::Clear),
                         ("Rename…", Do::Rename),
                         ("Batch Rename…", Do::Batch),
+                        ("Export Clip Definitions…", Do::ExportDefinitions),
+                        ("Export Clips as Files…", Do::ExportAudio),
                     ] {
                         if ui.button(name).clicked() {
                             ui.close();
@@ -777,8 +800,7 @@ impl Studio {
                         }
                     }
                     menus::later(ui, &["Time Stamp…", "Spot to Edit Insertion"]);
-                    menus::later(ui, &["Compact…", "Export Clip Definitions…"]);
-                    menus::later(ui, &["Export Clips as Files…"]);
+                    menus::later(ui, &["Compact…"]);
                 });
             }
         });
@@ -915,6 +937,56 @@ impl Studio {
         self.editors.ringing.push((play, over));
         Ok(Some(ctrl))
     }
+    fn export_listed_rows(&mut self, rows: &BTreeSet<Row>, definitions: bool) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let clips = self.clips_of_rows(rows);
+        if clips.is_empty() || clips.len() != rows.len() {
+            return Err("choose visible clips in the Clip List".into());
+        }
+        if self.exporting.is_some() {
+            return Err("an export is already running".into());
+        }
+        let chooser = FileDialog::new().set_directory(folder_of(&self.path));
+        let path = if definitions {
+            chooser
+                .set_title("Bro Tools clip definitions without audio")
+                .add_filter("JSON", &["json"])
+                .set_file_name("Clip Definitions.json")
+                .save_file()
+        } else {
+            chooser
+                .set_title("Choose a folder for 32-bit float WAV files")
+                .pick_folder()
+        };
+        let Some(path) = path else { return Ok(()) };
+        let reserved = self.history.reserved(&self.path, doc);
+        let project = self.path.clone();
+        let doc = doc.clone();
+        let job = move || -> Result<String> {
+            if definitions {
+                if reserved.contains(&path) {
+                    return Err("this name belongs to session media".into());
+                }
+                definitions_to(&project, doc.sample_rate, &clips, &path)?;
+                Ok(format!(
+                    "Exported {} clip definitions to {}",
+                    clips.len(),
+                    path.display()
+                ))
+            } else {
+                let files = doc.export_listed(&project, &clips, &path, &reserved)?;
+                Ok(format!(
+                    "Exported {} WAV files to {}",
+                    files.len(),
+                    path.display()
+                ))
+            }
+        };
+        let worker = thread::Builder::new().name("clip-export".into());
+        let task = worker.spawn(move || job().map_err(|e| e.to_string()))?;
+        self.exporting = Some(export_ptx::Exporting::Clips(task));
+        Ok(())
+    }
     pub(super) fn clip_list_do(&mut self, what: Do) {
         if self.doc.is_none() {
             return;
@@ -923,6 +995,11 @@ impl Studio {
         let rows = self.listed_rows();
         let bin = &mut self.clip_list;
         match what {
+            Do::ExportAudio | Do::ExportDefinitions => {
+                if let Err(error) = self.export_listed_rows(&rows, what == Do::ExportDefinitions) {
+                    self.status = format!("Error · {error}");
+                }
+            }
             Do::Find => bin.dialog = Some(Dialog::Find(bin.find.clone())),
             Do::ClearFind => bin.find.clear(),
             Do::Clear => bin.dialog = Some(Dialog::Clear(false)),
