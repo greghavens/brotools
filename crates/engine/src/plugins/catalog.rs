@@ -124,6 +124,13 @@ pub(super) const PLAIN: Spec = Spec {
     make: |_, _| Box::new(super::Idle),
 };
 
+/// Equipment outside, which is in no list of plug-ins.
+static EQUIPMENT: Spec = Spec {
+    id: crate::HARDWARE,
+    name: "Hardware Insert",
+    ..PLAIN
+};
+
 const fn knob(
     id: &'static str,
     name: &'static str,
@@ -1727,7 +1734,8 @@ impl Param {
     }
 }
 pub fn spec(id: &str) -> Option<&'static Spec> {
-    CATALOG.iter().find(|s| s.id == id)
+    let mut all = CATALOG.iter().chain([&EQUIPMENT]);
+    all.find(|s| s.id == id)
 }
 /// Codes identify a product. Names vary between versions and languages, so they
 /// only decide for bundled plug-ins whose codes are not known.

@@ -106,6 +106,9 @@ pub struct Insert {
     /// audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreign: Option<Foreign>,
+    /// The path in I/O Setup to equipment outside that stands here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
     /// Plays it in place of a plug-in of the catalog. A session with one cannot
     /// be written yet, as it would come back without it.
     #[serde(
@@ -164,6 +167,7 @@ impl Insert {
         };
         let mut fixed = spec.params.iter().filter(|p| p.structural);
         (&self.plugin, &self.key, &self.impulse) == (&other.plugin, &other.key, &other.impulse)
+            && self.hardware == other.hardware
             && self.moves == other.moves
             && fixed.all(|p| self.value(p) == other.value(p))
     }
@@ -228,6 +232,9 @@ impl Insert {
         if let Some(foreign) = &self.foreign {
             return &foreign.name;
         }
+        if let Some(path) = &self.hardware {
+            return path;
+        }
         match (spec(&self.plugin), &self.compatibility) {
             (Some(s), _) => s.name,
             (None, Some(c)) => &c.name,
@@ -246,7 +253,9 @@ impl Insert {
         }
     }
     pub(super) fn validate(&self, track: &str) -> Result<()> {
-        if self.foreign.is_some() && !self.plugin.is_empty() {
+        if self.foreign.is_some() && !self.plugin.is_empty()
+            || self.hardware.is_some() != (self.plugin == crate::HARDWARE)
+        {
             return Err(format!("an insert on {track} has two plug-ins").into());
         }
         let sound = |f: &Foreign| {
@@ -470,7 +479,8 @@ impl Live {
     /// So do new points. What has none here goes by its setting at once.
     pub fn update(&self, insert: &Insert) {
         let own = insert.plugin == self.spec.id;
-        if !own && (insert.foreign.is_none() || self.spec.id != outside::OUTSIDE.id) {
+        let others = insert.foreign.is_some() || insert.hardware.is_some();
+        if !own && (!others || self.spec.id != outside::OUTSIDE.id) {
             return;
         }
         self.bypass.store(insert.bypass, Relaxed);
@@ -559,12 +569,14 @@ impl Plan {
 /// Whether all of these can play on a surround bus: each pair of channels by itself, or
 /// with one detector for all of them.
 pub(super) fn check_wide(inserts: &[Insert], bus: &str) -> Result<()> {
-    let fits = |i: &&Insert| i.foreign.is_none() && i.spec().is_none_or(|s| s.plays_wide());
+    let ours = |i: &Insert| i.foreign.is_none() && i.hardware.is_none();
+    let fits = |i: &&Insert| ours(i) && i.spec().is_none_or(|s| s.plays_wide());
     let Some(insert) = inserts.iter().find(|i| !fits(i)) else {
         return Ok(());
     };
     let name = match &insert.foreign {
         Some(own) => own.name.as_str(),
+        None if insert.hardware.is_some() => insert.title(),
         None => insert.spec().map_or(insert.plugin.as_str(), |s| s.name),
     };
     Err(format!("{name} cannot play on a surround bus such as {bus}").into())

@@ -216,6 +216,9 @@ pub struct Grouping {
     /// What gives tracks and clips their colors.
     #[serde(skip_serializing_if = "Coding::is_plain")]
     pub coding: Coding,
+    /// Inputs with names, and the paths of hardware inserts.
+    #[serde(skip_serializing_if = "Hardware::is_plain")]
+    pub hardware: Hardware,
 }
 /// What colors a track that was given none by hand.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -265,6 +268,7 @@ impl Default for Grouping {
             shared: None,
             score: Default::default(),
             coding: Coding::default(),
+            hardware: Hardware::default(),
         }
     }
 }
@@ -280,6 +284,7 @@ impl Grouping {
         }
     }
     pub(super) fn validate(&self) -> Result<()> {
+        self.hardware.validate()?;
         let ordered = self.groups.windows(2).all(|w| w[0].id < w[1].id);
         let fits = |g: &Group| {
             let named = !g.name.trim().is_empty();

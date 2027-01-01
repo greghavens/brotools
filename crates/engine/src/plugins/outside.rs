@@ -1,7 +1,7 @@
 //! Plug-ins that run elsewhere, as in a process of their own. The engine only
 //! knows how late they are and hands them audio.
 use super::{Foreign, Frame, Now, PLAIN, Process, Spec};
-use crate::{MediaPool, Result, Session, Watch};
+use crate::{HardwarePath, MediaPool, Result, Session, Watch};
 use std::{borrow::Cow, fmt, sync::Arc};
 
 /// Audio-thread side. No allocation, locks, I/O or waiting.
@@ -92,10 +92,20 @@ pub trait Hosts: Send + Sync {
     /// The one that plays this on this track. Does not wait. One that is not there
     /// is `Absent`.
     fn host(&self, kept: &Foreign, place: &Place) -> Hosted;
+    /// The same for equipment outside. There is none without an open interface.
+    fn hardware(&self, path: &HardwarePath, place: &Place) -> Hosted {
+        Absent::hosted(no_hardware(&path.name, place.track))
+    }
     /// Changes with everything that a player would have to be made anew for.
     fn stamp(&self) -> u64 {
         0
     }
+}
+/// Why equipment outside is in no file that is written faster than it plays.
+fn no_hardware(path: &str, track: &str) -> String {
+    format!(
+        "the hardware insert {path} on {track} only plays in real time. Use Bounce Mix without Offline, or bypass it"
+    )
 }
 /// Stands for a plug-in that cannot play. Audio passes, but into no file.
 pub struct Absent(pub String);
@@ -145,12 +155,34 @@ impl Session {
         // An inactive track has none that plays, and keeps it as it is.
         let open = |i: usize| {
             let mut all = self.tracks[i].inserts.iter();
-            self.is_active(i) && all.any(|i| i.foreign.is_some() && i.outside.is_none())
+            let theirs = |i: &super::Insert| i.foreign.is_some() || i.hardware.is_some();
+            self.is_active(i) && all.any(|i| theirs(i) && i.outside.is_none())
         };
         if !(0..self.tracks.len()).any(open) {
             return Cow::Borrowed(self);
         }
         let mut doc = self.clone();
+        for one in self.hardware_used() {
+            let insert = &mut doc.tracks[one.track].inserts[one.slot];
+            let track = &self.tracks[one.track];
+            let place = Place {
+                track: &track.name,
+                rate: self.sample_rate,
+                how,
+                keyed: false,
+                watch: pool.watch.as_ref(),
+            };
+            insert
+                .outside
+                .get_or_insert_with(|| match (one.path, &pool.hosts) {
+                    (Err(why), _) => Absent::hosted(why),
+                    (Ok(path), _) if how == Use::Print => {
+                        Absent::hosted(no_hardware(&path.name, &track.name))
+                    }
+                    (Ok(path), Some(hosts)) => hosts.hardware(&path, &place),
+                    (Ok(path), None) => Absent::hosted(no_hardware(&path.name, &track.name)),
+                });
+        }
         for (i, track) in doc.tracks.iter_mut().enumerate() {
             if !self.is_active(i) {
                 continue;
