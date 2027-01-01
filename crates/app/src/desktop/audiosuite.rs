@@ -285,7 +285,7 @@ impl Suite {
     fn is_changed(&self) -> bool {
         let own = &self.job.insert;
         match &own.foreign {
-            Some(kept) => !kept.values.is_empty(),
+            Some(kept) => !kept.values.is_empty() || kept.state.is_some(),
             None => own.params != Insert::fresh(&own.plugin).params,
         }
     }
@@ -297,6 +297,18 @@ impl Suite {
             (own.values, own.state) = (new.values.clone(), new.state.clone());
             own.instance = 0;
         }
+    }
+    fn import_settings(&mut self, path: &std::path::Path) -> Result<()> {
+        let mut new = self.factory();
+        if let Some(own) = &mut new.foreign {
+            (own.values, own.state) = host_presets::bring_in(path, own)?;
+        } else {
+            let s = spec(&new.plugin).ok_or("unknown AudioSuite plug-in")?;
+            new.params = presets::read(path, s)?.params;
+        }
+        self.take(&new);
+        self.aside = None;
+        Ok(())
     }
     fn has_handles(&self) -> bool {
         self.job.handles().is_some()
@@ -1216,7 +1228,28 @@ impl Studio {
                 own.aside = None;
             }
             ui.separator();
-            ui.add_enabled(false, egui::Button::new("Import Settings…"));
+            if ui.button("Import Settings…").clicked() {
+                ui.close();
+                let mut extensions = vec![presets::ENDING];
+                if let Some(ext) = own
+                    .job
+                    .insert
+                    .foreign
+                    .as_ref()
+                    .and_then(host_presets::ending)
+                {
+                    extensions.push(ext);
+                }
+                let dialog = FileDialog::new()
+                    .add_filter("Plug-in settings", &extensions)
+                    .set_title("Import Settings");
+                if let Some(path) = dialog.pick_file() {
+                    self.status = match own.import_settings(&path) {
+                        Ok(()) => format!("Imported settings for {}", own.name()),
+                        Err(e) => format!("Error · {e}"),
+                    };
+                }
+            }
         });
         let changed = own.is_changed();
         let place = at(o, 20., 304., 17., 121.);
