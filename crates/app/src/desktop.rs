@@ -66,6 +66,7 @@ mod names;
 mod notes;
 mod nudge;
 mod overwrite;
+mod own_windows;
 mod palette;
 mod paths;
 mod pdf;
@@ -4262,7 +4263,8 @@ pub(crate) fn blank() -> Session {
     }
 }
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.note_window(frame);
         self.mark_blocked();
         // Before anything is polled, which can end what holds the session.
         self.note_pads(ctx);
