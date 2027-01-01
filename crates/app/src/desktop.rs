@@ -3178,13 +3178,12 @@ impl Studio {
         if self.show.markers {
             let row = ruler("Markers", C::from_gray(38), plain.1, &[]);
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
-            for (at, name) in self
-                .score
-                .cues
-                .iter()
-                .map(|c| (c.frame, &c.name))
-                .chain(doc.locations.iter().map(|l| (l.start, &l.name)))
-            {
+            let cues = self.score.cues.iter().map(|c| (c.frame, &c.name));
+            let all = cues.chain(doc.locations.iter().map(|l| (l.start, &l.name)));
+            let all = all.collect::<Vec<_>>();
+            let mut starts = all.iter().map(|m| m.0).collect::<Vec<_>>();
+            starts.sort_unstable();
+            for (at, name) in all {
                 let mark = Rect::from_min_size(pos2(x(at) - 5., row.top() + 2.), vec2(10., 13.));
                 if mark.right() < left || mark.left() > r.right() {
                     continue;
@@ -3201,7 +3200,11 @@ impl Studio {
                     yellow,
                     Stroke::NONE,
                 ));
-                p.text(
+                // The name ends where the next marker begins.
+                let next = starts.get(starts.partition_point(|&s| s <= at));
+                let end = next.map_or(row.right(), |&next| x(next) - 7.);
+                let room = Rect::from_min_max(row.min, pos2(end, row.bottom()));
+                p.with_clip_rect(room.intersect(p.clip_rect())).text(
                     pos2(mark.right() + 3., row.center().y),
                     Align2::LEFT_CENTER,
                     name,
