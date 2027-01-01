@@ -683,6 +683,7 @@ enum Action {
     ChooseTake(usize),
     CompTake(usize),
     Crossfade {
+        outgoing: Option<brotools_engine::FadeShape>,
         batch: bool,
         shape: brotools_engine::FadeShape,
     },
@@ -2133,7 +2134,11 @@ impl Studio {
                             edits::may_change(old, &new, allow)?;
                             next.tracks[i].clips[j] = new;
                         }
-                        Action::Crossfade { batch, shape } => {
+                        Action::Crossfade {
+                            batch,
+                            shape,
+                            outgoing,
+                        } => {
                             let (batch, shape) = (*batch, *shape);
                             let selected = &next.tracks[i].clips[j];
                             if !batch
@@ -2144,7 +2149,7 @@ impl Studio {
                             }
                             let at = (!batch).then_some(self.insertion());
                             edits::permit(allow, &mut next, |doc| {
-                                doc.tracks[i].crossfade(at, shape)
+                                doc.tracks[i].crossfade_curves(at, shape, outgoing.unwrap_or(shape))
                             })?;
                         }
                         _ => unreachable!(),
@@ -2670,6 +2675,7 @@ impl Studio {
                 } else if let Some(held) = without(Key::X) {
                     Some(Action::Crossfade {
                         batch: held.alt,
+                        outgoing: None,
                         shape: if held.shift {
                             brotools_engine::FadeShape::Linear
                         } else {
