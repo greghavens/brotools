@@ -189,6 +189,8 @@ impl Session {
         let mut jobs = Vec::new();
         // Those of a wide output: the first one, and what the files are called.
         let mut wides = Vec::new();
+        // Each of them counts once, however many channels it has.
+        let mut stems = 0;
         for (n, source) in options.sources.iter().enumerate() {
             if options.sources[..n].contains(source) {
                 return Err("a source is chosen twice".into());
@@ -216,10 +218,11 @@ impl Session {
             };
             if options.stems {
                 let mono = matches!(*source, MixSource::Output(i) if !self.outputs[i].stereo);
-                let first = MOST_OUTPUTS + jobs.len();
+                let first = MOST_OUTPUTS + stems;
                 for (from, track) in doc.part_out(self, source, first, wide)? {
                     let (path, track) = (render::safe(title), render::safe(&track));
-                    let name = render::labeled(base, [&path, &track], jobs.len() + 1)?;
+                    stems += 1;
+                    let name = render::labeled(base, [&path, &track], stems)?;
                     let paths = render::claim(&options.folder, &name, reserved)?;
                     match wide {
                         Some(layout) => spread(&mut jobs, from, layout, name, paths)?,
