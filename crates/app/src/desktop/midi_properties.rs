@@ -2,6 +2,60 @@
 use super::*;
 use brotools_engine::MidiProperties;
 
+pub(super) fn duration(ui: &mut egui::Ui, p: &mut MidiProperties) {
+    use brotools_engine::MidiLength::*;
+    egui::ComboBox::from_label("Duration mode")
+        .selected_text(p.length_mode.label())
+        .show_ui(ui, |ui| {
+            for mode in [Scale, Set, Add, Subtract, Gap, Overlap] {
+                ui.selectable_value(&mut p.length_mode, mode, mode.label());
+            }
+        });
+    if p.length_mode == Scale {
+        ui.add(
+            egui::Slider::new(&mut p.duration, 1..=400)
+                .text("Duration")
+                .suffix("%"),
+        );
+    } else {
+        ui.add(
+            egui::DragValue::new(&mut p.length_ticks)
+                .range(u32::from(p.length_mode == Set)..=u32::MAX)
+                .suffix(" ticks"),
+        );
+    }
+    ui.collapsing("Duration limits", |ui| {
+        let bound = |ui: &mut egui::Ui, label: &str, value: &mut Option<u32>, low, high| {
+            ui.horizontal(|ui| {
+                let mut on = value.is_some();
+                if ui.checkbox(&mut on, label).changed() {
+                    *value = on.then_some(960u32.clamp(low, high));
+                }
+                if let Some(ticks) = value {
+                    ui.add(
+                        egui::DragValue::new(ticks)
+                            .range(low..=high)
+                            .suffix(" ticks"),
+                    );
+                }
+            });
+        };
+        bound(
+            ui,
+            "Minimum",
+            &mut p.minimum_ticks,
+            1,
+            p.maximum_ticks.unwrap_or(u32::MAX),
+        );
+        bound(
+            ui,
+            "Maximum",
+            &mut p.maximum_ticks,
+            p.minimum_ticks.unwrap_or(1),
+            u32::MAX,
+        );
+    });
+}
 impl Studio {
     pub(super) fn set_midi_properties(
         &mut self,
@@ -200,11 +254,7 @@ impl Studio {
                                 );
                             });
                         }
-                        ui.add(
-                            egui::Slider::new(&mut controls.duration, 1..=400)
-                                .text("Duration")
-                                .suffix("%"),
-                        );
+                        duration(ui, &mut controls);
                         ui.add(
                             egui::Slider::new(&mut controls.delay, -38400..=38400)
                                 .text("Delay (ticks)"),
