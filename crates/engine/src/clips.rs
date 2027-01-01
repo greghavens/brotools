@@ -58,7 +58,7 @@ pub struct ClipProps {
     /// Red, green and blue, once one was chosen in place of the track's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
-    /// The number of its color in the Pro Tools file it came from, like that of a track.
+    /// The number of its color in the PTX file it came from, like that of a track.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_color: Option<i16>,
     /// How far Quantize has moved it, for Restore Performance.
