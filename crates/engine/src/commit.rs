@@ -345,11 +345,7 @@ impl Session {
                 1 => base.to_owned(),
                 _ => format!("{base}_{}_{}", render::safe(&track.name), n + 1),
             };
-            let paths = render::claim(
-                &options.folder,
-                &name,
-                (reserved, render::ending(options.flac)),
-            )?;
+            let paths = render::paths(&options.folder, &name, render::ending(options.flac));
             let job = Job {
                 volume: options.volume,
                 // A mute button does not empty the file, but moves belong to the mix.
@@ -394,6 +390,7 @@ impl Session {
             };
             let sides = wanted.len();
             for (n, (mode, path)) in wanted.into_iter().enumerate() {
+                render::claim(path, reserved)?;
                 let halved = sides == 2 && n == 0;
                 let (rate, depth) = (self.sample_rate, options.depth);
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
