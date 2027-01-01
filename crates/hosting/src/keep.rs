@@ -829,12 +829,13 @@ impl Keeper {
             self.settings.with(|l| l.abandon(base.generation));
             return Came::Late;
         }
-        self.status.faults.tail.store(ready.tail, Relaxed);
+        let tail = ready.tail;
         let knobs = std::mem::take(&mut ready.knobs);
         let heard = |l: &mut Ledger| match l.heard(&base, knobs) {
             Heard::Stale if times < AGAIN => Some(l.again(base.generation)),
             Heard::Stale => Some(base.clone()),
             _ => {
+                self.status.faults.tail.store(tail, Relaxed);
                 l.rests(self.place);
                 None
             }
@@ -1241,7 +1242,12 @@ impl Hosting {
                 settings.outdated.store(true, Relaxed);
             }
             if let Some(ready) = &ready {
-                faults.tail.store(ready.tail, Relaxed);
+                // One with settings from before knows nothing of the tail of now.
+                settings.with(|l| {
+                    if l.fits(&ready.base) {
+                        faults.tail.store(ready.tail, Relaxed);
+                    }
+                });
             }
             if let Some(spare) = spare.upgrade() {
                 let mut spare = lock(&spare);
