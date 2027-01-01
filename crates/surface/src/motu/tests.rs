@@ -69,6 +69,12 @@ fn only_supported_explicit_changes_are_sent_and_read_back() {
     let (input, server) = simulate(&[
         BEFORE, BEFORE, BEFORE, BEFORE, BEFORE, "{}", AFTER, BEFORE, "{}", BEFORE,
     ]);
+    let guard = Permit::acquire(input.address).unwrap();
+    assert_eq!(
+        input.request(None).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(guard);
     let run = |change| input.request(change).unwrap().join().unwrap();
     let current = run(None).unwrap();
     assert_eq!(current.phase, Some(true));
