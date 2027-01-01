@@ -1247,6 +1247,7 @@ impl Session {
             *hash = Some(media[&name].sha256.clone());
             *file = name.into();
         }
+        lone.tracks.iter_mut().try_for_each(Track::seal_homes)?;
         if media.len() > FILES || lone.tracks.len() > LANES {
             return Err(format!("{} holds too much to be posted", first.name).into());
         }
@@ -1277,14 +1278,22 @@ impl Session {
         }
         Ok(())
     }
-    /// Copies the recordings of a post beside this session, and checks them. For a thread
-    /// of its own.
+    /// Copies the recordings of a post beside this session, and checks them. Also has the
+    /// pool search what is stretched with another tempo. For a thread of its own.
     pub fn fetch_track(
         &self,
         project: &Path,
         version: &Version,
+        pool: &mut MediaPool,
     ) -> std::result::Result<Vec<Track>, Refused> {
+        let search = |doc: &Self, pool: &mut MediaPool| {
+            let done = doc.prepare_stretch(project, pool, &Default::default());
+            done.map_err(|e| Refused::Later(e.to_string()))
+        };
         if version.thing.is_some() {
+            if version.track == TEMPO {
+                search(self, pool)?;
+            }
             return Ok(vec![]);
         }
         let mut lone = self.clone();
@@ -1304,6 +1313,7 @@ impl Session {
             *hash = Some(sha256.clone());
             *file = Path::new(LOADED).join(&*file);
         }
+        search(&lone, pool)?;
         Ok(lone.tracks)
     }
     fn fetch_shared(&self, project: &Path, version: &Version) -> Result<BTreeMap<PathBuf, String>> {
@@ -1327,13 +1337,18 @@ impl Session {
     /// Puts what was fetched in the place of its tracks, all of it at once: a bus and
     /// what plays into it can only change their names together. What cannot be loaded is
     /// returned with the reason, and the rest is.
-    pub fn load_tracks(&mut self, mut all: Vec<Arrived>) -> Vec<(PostId, Refused)> {
+    pub fn load_tracks(
+        &mut self,
+        mut all: Vec<Arrived>,
+        project: &Path,
+        pool: &mut MediaPool,
+    ) -> Vec<(PostId, Refused)> {
         let mut out = Vec::new();
         while !all.is_empty() {
             let mut next = self.clone();
             let mut wrong = None;
             for (n, one) in all.iter().enumerate() {
-                if let Err(e) = next.replace_unit(self, one) {
+                if let Err(e) = next.replace_unit(self, one, (project, pool)) {
                     wrong = Some((n, e));
                     break;
                 }
@@ -1351,13 +1366,13 @@ impl Session {
                 }
                 Err(e) if all.len() == 1 => {
                     let one = all.remove(0);
-                    let why = self.whose_fault(&one, &e.to_string());
+                    let why = self.whose_fault(&one, &e.to_string(), (project, pool));
                     out.push((one.id, why));
                 }
                 // One of them spoils it for the others.
                 Err(_) => {
                     for one in std::mem::take(&mut all) {
-                        out.extend(self.load_tracks(vec![one]));
+                        out.extend(self.load_tracks(vec![one], project, pool));
                     }
                 }
             }
@@ -1511,9 +1526,9 @@ impl Session {
     }
     /// Whether a post is broken in itself, or only does not fit this session as it is
     /// now. The first cannot even stand alone, with a bus for each that it names.
-    fn whose_fault(&self, one: &Arrived, why: &str) -> Refused {
+    fn whose_fault(&self, one: &Arrived, why: &str, media: (&Path, &mut MediaPool)) -> Refused {
         let mut lone = blank(self.sample_rate);
-        let alone = lone.place_unit(&[], one).and_then(|()| {
+        let alone = lone.place_unit(&[], one, media).and_then(|()| {
             let missing = |lone: &Self, names: BTreeSet<String>| {
                 let known = |n: &String| lone.tracks.iter().any(|t| t.answers_to(n));
                 names.into_iter().filter(|n| !known(n)).collect::<Vec<_>>()
@@ -1586,7 +1601,12 @@ impl Session {
         None
     }
     /// One of them in the place of what was there `before`, without a look at the whole.
-    fn replace_unit(&mut self, before: &Self, one: &Arrived) -> std::result::Result<(), Refused> {
+    fn replace_unit(
+        &mut self,
+        before: &Self,
+        one: &Arrived,
+        (project, pool): (&Path, &mut MediaPool),
+    ) -> std::result::Result<(), Refused> {
         let version = &one.version;
         if let Some(thing) = &version.thing {
             return self.replace_thing(before, one, thing);
@@ -1610,10 +1630,15 @@ impl Session {
             let why = "it counts its ticks in another way than this session";
             return Err(Refused::Later(why.into()));
         }
-        self.place_unit(&old, one)
-            .map_err(|e| self.whose_fault(one, &e.to_string()))
+        self.place_unit(&old, one, (project, pool))
+            .map_err(|e| self.whose_fault(one, &e.to_string(), (project, pool)))
     }
-    fn place_unit(&mut self, old: &[usize], one: &Arrived) -> Result<()> {
+    fn place_unit(
+        &mut self,
+        old: &[usize],
+        one: &Arrived,
+        media: (&Path, &mut MediaPool),
+    ) -> Result<()> {
         // A mono track without playlists is the main lane of one that has some.
         let place = |t: &Track| t.take.map_or((0, 0), |t| (t.lane, t.side));
         let had = old
@@ -1636,7 +1661,7 @@ impl Session {
         {
             return Err("its tempo makes no sense".into());
         }
-        self.bring(&mut new, &one.version.tempos)?;
+        self.bring(&mut new, &one.version.tempos, media)?;
         for t in &mut new {
             let was = had.iter().find(|o| place(o) == place(t));
             let lane = place(t).0;

@@ -123,7 +123,9 @@ impl Studio {
     }
     /// The dialog stays open with what was typed if this fails.
     pub(super) fn identify(&mut self, ask: Ask) {
-        if let Err(e) = self.identified(&ask) {
+        if let Err(e) = self.identified(&ask)
+            && !e.is::<elastic::Later>()
+        {
             self.status = format!("Error · {e}");
             self.editing.dialog = Some(edit_dialogs::Dialog::Beat(ask));
         }

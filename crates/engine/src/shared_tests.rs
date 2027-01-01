@@ -44,7 +44,7 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     let load = |doc: &mut Session, path: &Path, board: &Board, id: &PostId, apart| -> Result<()> {
         let version = board.version(id).ok_or("no such post")?.clone();
         let tracks = doc
-            .fetch_track(path, &version)
+            .fetch_track(path, &version, &mut MediaPool::default())
             .map_err(|e| e.why().to_owned())?;
         let unit = doc.shared_tracks().remove(&version.track);
         let from = unit.and_then(|u| doc.stake(&u)?.base.clone());
@@ -56,7 +56,10 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
             apart,
             over: None,
         };
-        match doc.load_tracks(vec![one]).pop() {
+        match doc
+            .load_tracks(vec![one], path, &mut MediaPool::default())
+            .pop()
+        {
             None => Ok(()),
             Some((_, why)) => Err(why.why().into()),
         }
@@ -119,7 +122,10 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     fs::write(&file, whole)?;
     let mut version = board.version(&late).unwrap().clone();
     version.tracks[0].clips[0].media = "../../secret.wav".into();
-    assert!(ben.fetch_track(&ben_path, &version).is_err());
+    assert!(
+        ben.fetch_track(&ben_path, &version, &mut MediaPool::default())
+            .is_err()
+    );
     Ok(())
 }
 #[test]
@@ -234,7 +240,9 @@ fn a_shared_session_has_one_tempo_and_the_same_folders_and_groups() -> Result<()
             let from = doc.base_of(track, here.get(track));
             if from.as_ref() != Some(&id) {
                 all.push(Arrived {
-                    tracks: doc.fetch_track(path, &version).unwrap(),
+                    tracks: doc
+                        .fetch_track(path, &version, &mut MediaPool::default())
+                        .unwrap(),
                     id,
                     version,
                     from,
@@ -244,7 +252,7 @@ fn a_shared_session_has_one_tempo_and_the_same_folders_and_groups() -> Result<()
             }
         }
         let before = doc.clone();
-        let refused = doc.load_tracks(all);
+        let refused = doc.load_tracks(all, path, &mut MediaPool::default());
         doc.settle(Some(&before)).unwrap();
         refused
     };

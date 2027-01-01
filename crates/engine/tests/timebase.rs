@@ -1,6 +1,7 @@
 //! Tracks by ticks go along with the bars, and those by samples stay.
 use brotools_engine::{
-    Clip, FadeShape, GainPoint, Place, Realign, Result, Session, Timebase, Track,
+    Clip, Elastic, FadeShape, Fades, GainPoint, MediaPool, Place, Realign, Result, Session,
+    Timebase, Track,
     midi::{Event, MidiTrack, Score},
 };
 use std::sync::Arc;
@@ -185,5 +186,129 @@ fn a_track_by_ticks_keeps_its_bars_and_one_by_samples_its_time() -> Result<()> {
     assert_eq!(starts(&doc, 0), later.collect::<Vec<_>>());
     assert_eq!(starts(&doc, 1), starts(&was, 1));
     assert_eq!(heard(&doc, 3)?, heard(&was, 3)?);
+    Ok(())
+}
+
+/// Every sound of a stretched clip stays on its beat, also where the tempo changes within
+/// it, and nothing is rounded on the way back. What needs more than can be stretched is
+/// refused.
+#[test]
+fn elastic_audio_by_ticks_stays_on_the_beat() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Song.brotools");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    // A click on each beat, from the second of them on.
+    let files = ["Kit.L.wav", "Kit.R.wav"].map(|name| dir.path().join(name));
+    for file in &files {
+        let mut wav = hound::WavWriter::create(file, spec)?;
+        for n in 0..12 * BEAT {
+            let click = n % BEAT < 40 && n >= BEAT;
+            wav.write_sample(if click { 0.8_f32 } else { 0. })?;
+        }
+        wav.finalize()?;
+    }
+    let mut doc = Session::stems(&path, &files)?;
+    doc.bind_media(&path)?;
+    doc.song = Some(serde_json::from_str(r#"{"ppq": 480}"#)?);
+    for track in &mut doc.tracks {
+        let clip = &mut track.clips[0];
+        (clip.start, clip.offset, clip.frames) = (2 * BEAT, 2 * BEAT, 4 * BEAT);
+        let mut next = clip.clone();
+        (next.start, next.offset) = (6 * BEAT - 200, 6 * BEAT - 200);
+        clip.frames += 200;
+        next.frames += 200;
+        clip.props.sync = Some(3 * BEAT);
+        clip.props.line = (0..3)
+            .map(|n| GainPoint {
+                frame: (2 + n) * BEAT,
+                gain: 1.,
+                step: false,
+            })
+            .collect();
+        let fades = |c: &Clip, into, out| Fades {
+            first: c.offset,
+            end: c.offset + c.frames,
+            fade_in: into,
+            fade_out: out,
+            in_shape: FadeShape::Linear,
+            out_shape: FadeShape::Linear,
+        };
+        clip.fades = Some(fades(clip, 0, 400));
+        next.fades = Some(fades(&next, 400, 0));
+        track.clips.push(next);
+    }
+    doc.set_elastic(&[0, 1].into(), Some(Elastic::Rhythmic))?;
+    doc.set_timebase(&[0, 1].into(), Timebase::Ticks)?;
+    doc.set_tempo(0, Some(500_000))?;
+    doc.settle(None)?;
+    doc.group_clips(&[0, 1].into(), 2 * BEAT..10 * BEAT, None)?;
+    let start = doc.clone();
+    for live in [true, false] {
+        let mut doc = start.clone();
+        doc.stretch_live(&[0, 1].into(), live)?;
+        doc.new_playlists(&[0].into(), Some("Other"), true)?;
+        let was = doc.clone();
+        let text = |doc: &Session| serde_json::to_string(doc);
+        let mut pool = MediaPool::default();
+        let (reserved, watch) = Default::default();
+        let quarter = |n: u64| n * 480;
+        let mut last = doc.clone();
+        for (tick, micros) in [
+            (0, Some(400_000)),
+            (quarter(3), Some(700_000)),
+            (quarter(5) + 7, Some(333_333)),
+        ] {
+            doc.set_tempo(tick, micros)?;
+            doc.settle_in(Some(&last), &path, &mut pool)?;
+            // Files change nothing of that.
+            let waits = doc.to_render();
+            assert_eq!(waits.len(), if live { 0 } else { 6 });
+            doc.process_clips(&path, &mut pool, &waits, &reserved, &watch)?;
+            assert!(doc.to_render().is_empty());
+            doc.settle_in(Some(&last), &path, &mut pool)?;
+            doc = serde_json::from_str(&text(&doc)?)?;
+            let score = Score::compile(&doc)?;
+            let beat = |n| score.frame_at_tick(quarter(n));
+            for track in &doc.tracks {
+                let [a, b] = &track.clips[..] else {
+                    panic!("{:?}", track.clips)
+                };
+                assert_eq!((a.start, b.start + b.frames), (beat(2)?, beat(10)?));
+                assert_eq!(a.span(), beat(2)?..beat(10)?);
+                assert!(a.crossfades(b) && a.sync_point() == Some(beat(3)?));
+                let place = |p: &GainPoint| a.start + p.frame - a.offset;
+                let line = a.props.line.iter().map(place).collect::<Vec<_>>();
+                assert_eq!(line, [beat(2)?, beat(3)?, beat(4)?]);
+            }
+            let mut player = doc.audition(&path, &mut pool)?;
+            player.play();
+            let mut out = vec![[0f32; 2]; beat(10)? as usize];
+            out.chunks_mut(512).for_each(|block| player.render(block));
+            for n in 2..10 {
+                let near = beat(n)? as usize;
+                let loud = |f: &[f32; 2]| f[0].abs().max(f[1].abs()) > 0.3;
+                let found = out[near - 400..near + 400].iter().position(loud);
+                let at = found.ok_or("no click")?.abs_diff(400);
+                assert!(at < 60, "{n} {at}");
+            }
+            last = doc.clone();
+        }
+        let before = doc.clone();
+        doc.set_tempo(quarter(3), Some(9_000_000))?;
+        let far = doc.settle_in(Some(&before), &path, &mut pool);
+        assert!(far.unwrap_err().to_string().contains("further"));
+        doc = before.clone();
+        for tick in [quarter(3), quarter(5) + 7] {
+            doc.set_tempo(tick, None)?;
+        }
+        doc.set_tempo(0, Some(500_000))?;
+        doc.settle_in(Some(&before), &path, &mut pool)?;
+        assert_eq!(text(&doc)?, text(&was)?);
+    }
     Ok(())
 }

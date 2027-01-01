@@ -119,8 +119,9 @@ enum Made {
     Refused(PostId, Refused),
     Wrong(String),
 }
-/// The session as it was then, the reader back, and what became of each.
-type Worked = (Session, Reader, Vec<Made>);
+/// The session as it was then, the reader back with what the pool has searched, and what
+/// became of each.
+type Worked = (Session, (Reader, MediaPool), Vec<Made>);
 struct Job {
     title: &'static str,
     /// Of the session it is for.
@@ -516,6 +517,7 @@ impl Studio {
             return;
         }
         let capture = self.hosts.capture(&doc);
+        let mut pool = self.pool.clone();
         let ctx = ctx.clone();
         let work = move || {
             let mut made = Vec::new();
@@ -552,7 +554,7 @@ impl Studio {
                 made.extend(known.err().map(|e| Made::Wrong(e.to_string())));
             }
             for (want, version) in loads {
-                made.push(match doc.fetch_track(&project, &version) {
+                made.push(match doc.fetch_track(&project, &version, &mut pool) {
                     Ok(tracks) => Made::Fetched(
                         Box::new(Arrived {
                             id: want.id,
@@ -568,7 +570,7 @@ impl Studio {
                 });
             }
             ctx.request_repaint();
-            (doc, reader, made)
+            (doc, (reader, pool), made)
         };
         let worker = thread::Builder::new().name("shared session".into());
         let turn = self.shared.turn;
@@ -587,7 +589,7 @@ impl Studio {
         let Some(job) = self.shared.job.take_if(|j| j.worker.is_finished()) else {
             return;
         };
-        let Ok((then, reader, all)) = job.worker.join() else {
+        let Ok((then, (reader, pool), all)) = job.worker.join() else {
             self.status = "Error · the shared folder could not be used".into();
             return;
         };
@@ -595,6 +597,7 @@ impl Studio {
             return;
         }
         self.shared.reader = Some(reader);
+        self.pool.learn(pool);
         let (mut posted, mut wrong) = (0, Vec::new());
         for made in all {
             match made {
@@ -718,7 +721,12 @@ impl Studio {
         let from = from.collect::<BTreeMap<_, _>>();
         let mut next = before.clone();
         self.hosts.note(&mut next);
-        let refused = next.load_tracks(all);
+        let mut refused = next.load_tracks(all, &self.path, &mut self.pool);
+        // A change of tempo waits here, not in the window, for what it stretches.
+        if !next.says_tempo(&before) && !next.stretch_ready(&self.path, &self.pool) {
+            let why = Refused::Later("its recordings have to be searched first".into());
+            refused = ids.iter().map(|id| (id.clone(), why.clone())).collect();
+        }
         let mut wrong = refused
             .iter()
             .map(|r| r.1.why().to_owned())

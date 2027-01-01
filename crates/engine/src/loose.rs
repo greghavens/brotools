@@ -261,7 +261,21 @@ impl Session {
             })
         };
         let gone = gone.into_iter().map(|(_, had)| had);
-        let gone = gone.filter(|had| !had.places().all(there));
+        // What only stood in until its file was there, or the next tempo, was never in the
+        // list. One that is removed is.
+        let waits = before.to_render().into_iter().collect::<BTreeSet<_>>();
+        let tempo = !before.says_tempo(self);
+        let stood = |at: &(usize, usize)| {
+            let clip = &old[at.0].clips[at.1];
+            let plan = |c: &Clip| {
+                let warp = c.props.warp.as_ref();
+                warp.map(|w| (w.how, w.cents, w.marks.clone()))
+            };
+            let now = became.get(&clip.props.mark.id()).into_iter().flatten();
+            let filed = |c: &&Clip| c.stretched().is_none() && plan(c) == plan(clip);
+            waits.contains(at) && now.into_iter().any(|c| tempo || filed(c))
+        };
+        let gone = gone.filter(|had| !had.places().all(|at| there(at) || stood(at)));
         let gone = gone.map(|had| had.clip.off_track()).collect::<Vec<_>>();
         self.loose.extend(gone);
     }
