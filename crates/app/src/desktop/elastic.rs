@@ -84,8 +84,6 @@ pub(super) struct Warps {
     sought: Option<u64>,
     /// What the render under way has to say beside what it does.
     pub said: Option<String>,
-    /// What is selected once it is done.
-    pub fits: Option<tools::Span>,
     /// The Trim tool stretches clips.
     pub tce: bool,
 }
@@ -391,6 +389,10 @@ impl Studio {
         }
     }
     fn try_fit(&mut self) -> Result<()> {
+        self.settle_use();
+        if self.in_lane() {
+            return Err(lane_edit::CLIPS.into());
+        }
         let to = self.timeline_range().filter(|_| self.split.is_some());
         let to = to.ok_or("unlink the selections and select a range in a ruler first")?;
         let area = self.work()?;
@@ -401,7 +403,7 @@ impl Studio {
         self.stretch_by(false, move |doc, path, pool, reserved, watch| {
             doc.fit_range(path, pool, (&tracks, range, frames), reserved, watch)
         })?;
-        self.warps.fits = Some(span);
+        self.select_after(span);
         Ok(())
     }
     fn search_for(
@@ -533,7 +535,6 @@ impl Studio {
         + Send
         + 'static,
     ) -> Result<()> {
-        self.warps.fits = None;
         if !now {
             self.warps.said = None;
             return self.render(NAME, move |doc, path, pool, reserved, watch| {
