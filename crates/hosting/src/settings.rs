@@ -115,7 +115,7 @@ pub(crate) struct Base {
     pub values: Vec<(u32, f64)>,
     /// Its key input has a source.
     pub keyed: bool,
-    /// How many settings were laid by then.
+    /// See `Ledger::laid`.
     pub laid: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,10 +258,8 @@ pub(crate) struct Ledger {
     asked: u64,
     /// Those without an answer.
     requests: BTreeMap<u64, Weak<Slot>>,
-    /// How many settings were laid while it was open, and the last of them with the number of
-    /// the last edit ahead of it.
+    /// How often it has got other settings in the place of all that it had.
     laid: u64,
-    load: Option<(Arc<[u8]>, u64)>,
 }
 impl Ledger {
     pub fn new(values: &[(u32, f64)], state: Option<Arc<[u8]>>) -> Self {
@@ -347,11 +345,14 @@ impl Ledger {
         });
         count - self.set.all().len()
     }
-    /// It gets other settings, and plays on with them. Whatever was asked until now is
-    /// answered with those from before, and nothing that is said of them counts any more.
+    /// It gets other settings in the place of all that it has. Whatever was asked until now is
+    /// answered with those from before. Who plays owns it no more, so nothing that is said
+    /// from there counts, and another is to take its place.
     pub fn lay(&mut self, state: Arc<[u8]>, values: &[(u32, f64)], knobs: Vec<Knob>) {
         self.say(u64::MAX);
         self.part();
+        (self.owner, self.coming) = (None, None);
+        (self.closing, self.handing) = (false, false);
         (self.trouble, self.regretted) = (None, None);
         self.before.clear();
         self.shown.clear();
@@ -359,20 +360,10 @@ impl Ledger {
         self.set = accepted(&knobs, values).into_iter().collect();
         self.knobs = Arc::new(knobs);
         self.first = self.last_edit();
-        self.load = Some((state.clone(), self.first));
-        self.log = self.set.all().iter().copied().collect();
+        self.log.clear();
         self.state = Some(state);
         self.version += 1;
         self.laid += 1;
-        // Who is open still is asked behind that.
-        self.sent = 0;
-    }
-    pub fn laid(&self) -> u64 {
-        self.laid
-    }
-    /// What one that has these is to be given first, and from which edit on it goes on then.
-    pub fn load(&self, laid: u64) -> Option<(Arc<[u8]>, u64)> {
-        self.load.clone().filter(|_| laid != self.laid)
     }
 
     // Generations.
@@ -816,7 +807,7 @@ pub(crate) struct Settings {
     ledger: Mutex<Ledger>,
     /// How many edits there were, for a look without the lock.
     edits: AtomicU64,
-    /// The same for `Ledger::laid`.
+    /// The same for how often it has got other settings.
     laid: AtomicU64,
     /// Nobody plays it and nothing is wrong, for the same.
     quiet: AtomicBool,
@@ -853,20 +844,12 @@ impl Settings {
     pub fn laid(&self) -> u64 {
         self.laid.load(Relaxed)
     }
-    /// For what a helper says that has these settings, which may be those from before.
-    pub fn heed(&self, laid: u64, work: impl FnOnce(&mut Ledger)) {
-        self.with(|l| {
-            if l.laid == laid {
-                work(l);
-            }
-        });
-    }
     pub fn is_quiet(&self) -> bool {
         self.quiet.load(Relaxed)
     }
     /// The state that a helper has said. They can be large, so equal ones are found and
     /// old ones dropped while nobody waits.
-    pub fn saved(&self, own: u64, laid: u64, number: u64, saved: Saved) {
+    pub fn saved(&self, own: u64, number: u64, saved: Saved) {
         let saved = match saved {
             Saved::State(new) => {
                 let old = self.with(|l| l.state.clone());
@@ -875,8 +858,7 @@ impl Settings {
             }
             other => other,
         };
-        let mut old = None;
-        self.heed(laid, |l| old = l.saved(own, number, saved).1);
+        let old = self.with(|l| l.saved(own, number, saved));
         drop(old);
     }
     /// None if it takes too long to ask.
