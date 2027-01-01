@@ -120,3 +120,75 @@ fn two_sessions_share_tracks_through_a_folder() -> Result<()> {
     assert!(ben.fetch_track(&ben_path, &version).is_err());
     Ok(())
 }
+#[test]
+fn a_shared_session_goes_on_without_what_is_lost() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let shared = dir.path().join("Song Shared");
+    create(&shared, "Song", 48_000)?;
+    let (path, ann) = begin(dir.path(), "Ann", &shared)?;
+    let ben = Member::new(shared.clone(), "Benjamin")?;
+    let (mut hers, mut his) = (Reader::default(), Reader::default());
+    let say = |who: &Member, reader: &mut Reader, text: &str| {
+        who.send(reader, What::Say { text: text.into() })
+    };
+    let said = |board: &Board| {
+        let all = board.said.iter().map(|s| s.2.clone());
+        all.collect::<Vec<_>>().join(" ")
+    };
+    // A post with the highest clock there is holds only its own author back.
+    let wild = Member::new(shared.clone(), "Wild")?;
+    let id = PostId {
+        author: wild.id.clone(),
+        number: 1,
+    };
+    let text = serde_json::to_vec(&Post {
+        format: FORMAT,
+        id: id.clone(),
+        name: "Wild".into(),
+        clock: LATEST - 1,
+        time: 0,
+        what: What::Join,
+    })?;
+    let whole = [format!("{}\n", sha256(&text)).into_bytes(), text].concat();
+    fs::write(shared.join(POSTS).join(id.file()), whole)?;
+    let me = ann.member().unwrap();
+    let (track, _) = ann.post_track(&path, &[0], None, &mut hers)?;
+    let what = What::Take {
+        track: track.clone(),
+        seize: false,
+    };
+    me.send(&mut hers, what)?;
+    let lost = say(me, &mut hers, "one")?;
+    say(me, &mut hers, "two")?;
+    say(&ben, &mut his, "three")?;
+    // One that is gone for good holds back its author until somebody goes on without it.
+    fs::remove_file(shared.join(POSTS).join(lost.file()))?;
+    let board = his.read(&shared)?;
+    assert_eq!(said(&board), "three");
+    assert!(board.held.contains(&lost) && board.held.contains(&id));
+    assert!(say(me, &mut hers, "four").is_err());
+    ben.send(&mut his, What::Without { post: lost.clone() })?;
+    say(me, &mut hers, "four")?;
+    let board = his.read(&shared)?;
+    assert_eq!(board, hers.read(&shared)?);
+    assert_eq!(said(&board), "two three four");
+    assert_eq!(
+        (&board.without[&lost], &board.held[..]),
+        (&ben.id, &[id][..])
+    );
+    // One who leaves owns nothing any more, and the session stays as it was.
+    assert_eq!(board.tracks[&track].owner.as_ref(), Some(&me.id));
+    me.send(&mut hers, What::Leave)?;
+    let board = his.read(&shared)?;
+    assert!(board.left.contains(&me.id) && board.tracks[&track].owner.is_none());
+    let mut alone = ann.clone();
+    alone.leave_shared();
+    assert!(alone.member().is_none() && alone.tracks[0].clips == ann.tracks[0].clips);
+    // What is made from a recording that came by its hash is called like the clip.
+    let mut clip = ann.tracks[0].clips[0].clone();
+    assert_eq!(clip.stem_of(&clip.media), "Ann");
+    clip.media = format!("{LOADED}/{}.wav", sha256(b"")).into();
+    clip.props.name = Some("Verse 1".into());
+    assert_eq!(clip.stem_of(&clip.media), "Verse 1");
+    Ok(())
+}
