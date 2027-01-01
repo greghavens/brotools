@@ -646,6 +646,11 @@ impl Studio {
                 }
             }
             Ask::View(what) => self.choose_track_view(i, what),
+            Ask::PlugAutomation => {
+                if let Err(e) = self.ask_automation(i) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::Safe(part, on) => {
                 if let Err(e) = self.set_safe(i, part, on) {
                     self.status = format!("Error · {e}");
