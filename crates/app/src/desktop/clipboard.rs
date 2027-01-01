@@ -10,6 +10,7 @@ pub(super) enum Audio {
     /// One clip, or both sides of a stereo clip, with their automation.
     Clip(Vec<Clip>, Vec<Curves>),
     Range {
+        markers: Vec<brotools_engine::Location>,
         frames: u64,
         lanes: Vec<Lane>,
         /// No other audio track lay between them.
@@ -471,7 +472,18 @@ impl Audio {
             .chain(notes.iter().map(|_| true));
         let parts = notes_on.map(|on| whole.iter().filter(|_| on).cloned().collect());
         let parts = parts.collect();
+        let markers = doc
+            .locations
+            .iter()
+            .filter(|m| !m.general.timeless && m.end.is_none() && range.contains(&m.start))
+            .cloned()
+            .map(|mut m| {
+                m.start -= range.start;
+                m
+            })
+            .collect();
         Ok(Self::Range {
+            markers,
             ticks,
             parts,
             beats: alone.then(|| doc.beats_of(&range)).transpose()?,
@@ -527,6 +539,7 @@ impl Audio {
                 .collect()
         });
         Ok(Self::Range {
+            markers: vec![],
             ticks,
             parts: parts.collect::<Result<_>>()?,
             beats: None,
@@ -536,6 +549,12 @@ impl Audio {
             tunes: Tunes::default(),
             curves: curves.collect::<Result<_>>()?,
         })
+    }
+    pub fn markers(&self) -> &[brotools_engine::Location] {
+        match self {
+            Self::Range { markers, .. } => markers,
+            _ => &[],
+        }
     }
     pub fn is_range(&self) -> bool {
         matches!(self, Self::Range { .. })
