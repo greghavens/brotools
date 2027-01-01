@@ -2,7 +2,6 @@
 use crate::{
     Button, Event, Profile, State, StripKey, Target, Wheel,
     codec::{self, Codec, Face, Input, Io, MASTER, Sent, Slot, StripFace},
-    model::Pot,
     motor::{Motor, Pickup},
 };
 use std::{
@@ -66,6 +65,9 @@ pub struct Surface {
     remap: BTreeMap<Button, Button>,
     /// Every track in mixer order, from the last call to [`Surface::show`].
     tracks: Vec<Goal>,
+    /// Knobs that belong to no track, by fader and ring.
+    knobs: Option<Vec<(f32, Option<f32>)>>,
+    flip: bool,
     master: f32,
     first: usize,
     wheel: Wheel,
@@ -98,6 +100,8 @@ impl Surface {
             travels: profile.protocol != crate::Protocol::Osc,
             remap: profile.remap.clone(),
             tracks: vec![],
+            knobs: None,
+            flip: false,
             master: 0.,
             first: 0,
             wheel: Wheel::Jog,
@@ -163,11 +167,11 @@ impl Surface {
         self.tracks.extend(state.tracks.iter().map(|t| Goal {
             id: t.id,
             fader: t.fader,
-            pan: match t.pot {
-                Pot::Pan(at) => Some((at + 1.) / 2.),
-                _ => None,
-            },
+            pan: t.pot.place(),
         }));
+        let knobs = state.knobs.as_ref();
+        self.knobs = knobs.map(|all| all.iter().map(|k| (k.fader, k.pot.place())).collect());
+        self.flip = state.flip;
         self.master = state.master;
         self.view(self.first);
         for unit in 0..self.units.len() {
@@ -215,28 +219,41 @@ impl Surface {
         let main = unit == self.main;
         let strip = |i: usize| {
             let free = !hands[i].held;
+            let turning = turned[i].is_some_and(|t| now.saturating_sub(t) < REST);
+            let own = state.knobs.as_ref().map(|all| all.get(unit * width + i));
+            let knob = |mut face: StripFace| {
+                let Some(own) = own else { return face };
+                let none = crate::Knob::default();
+                let own = own.unwrap_or(&none);
+                (face.name, face.value) = (own.name.clone(), own.value.clone());
+                match state.flip {
+                    true => face.fader = free.then_some(own.fader),
+                    false => (face.pot, face.turning) = (own.pot, turning),
+                }
+                face
+            };
             let track = state.tracks.get(self.first + unit * width + i);
             let Some(track) = track else {
-                return StripFace {
+                return knob(StripFace {
                     fader: free.then_some(0.),
                     peak: [f32::NEG_INFINITY; 2],
                     ..StripFace::default()
-                };
+                });
             };
-            StripFace {
+            knob(StripFace {
                 used: true,
                 fader: free.then_some(track.fader),
                 name: track.name.clone(),
                 value: track.value.clone(),
                 pot: track.pot,
-                turning: turned[i].is_some_and(|t| now.saturating_sub(t) < REST),
+                turning,
                 mute: track.mute,
                 solo: track.solo,
                 arm: track.arm,
                 select: track.select,
                 peak: track.peak,
                 clip: track.clip,
-            }
+            })
         };
         let face = Face {
             strips: (0..width).map(strip).collect(),
@@ -247,6 +264,7 @@ impl Surface {
             counter: state.counter,
             assignment: &state.assignment,
             message: &state.message,
+            parameters: state.parameters,
         };
         let units = &mut self.units[unit];
         units.codec.draw(&face, now, &mut sent, &mut out);
@@ -255,13 +273,7 @@ impl Surface {
             let (motor, at) = match slot {
                 Slot::Fader(MASTER) => (&mut units.faders[MASTER], Some(state.master)),
                 Slot::Fader(i) => (&mut units.faders[i], face.strips[i].fader),
-                Slot::Ring(i) => {
-                    let pan = match face.strips[i].pot {
-                        Pot::Pan(at) => Some((at + 1.) / 2.),
-                        _ => None,
-                    };
-                    (&mut units.knobs[i], pan)
-                }
+                Slot::Ring(i) => (&mut units.knobs[i], face.strips[i].pot.place()),
                 _ => continue,
             };
             if let Some(at) = at {
@@ -282,10 +294,23 @@ impl Surface {
     }
     fn target(&self, unit: usize, fader: usize) -> Option<Target> {
         if fader == MASTER {
-            (unit == self.main).then_some(Target::Master)
-        } else {
-            self.track(unit, fader).map(Target::Track)
+            return (unit == self.main).then_some(Target::Master);
         }
+        match (self.flip, &self.knobs) {
+            (false, _) => self.track(unit, fader).map(Target::Track),
+            (true, None) => self.track(unit, fader).map(Target::Pot),
+            (true, Some(all)) => {
+                let n = unit * self.width + fader;
+                (n < all.len()).then_some(Target::Knob(n))
+            }
+        }
+    }
+    /// The knob above a strip, if it belongs to no track now. None there is one that does
+    /// nothing.
+    fn knob(&self, unit: usize, strip: usize) -> Option<Option<usize>> {
+        let all = self.knobs.as_ref().filter(|_| !self.flip)?;
+        let n = unit * self.width + strip;
+        Some((n < all.len()).then_some(n))
     }
     /// Where a fader and the knob above it should stand.
     fn goal(&self, unit: usize, fader: usize) -> (f32, Option<f32>) {
@@ -293,7 +318,13 @@ impl Surface {
             return (self.master, None);
         }
         let track = self.tracks.get(self.first + unit * self.width + fader);
-        track.map_or((0., None), |t| (t.fader, t.pan))
+        let (at, pan) = track.map_or((0., None), |t| (t.fader, t.pan));
+        let Some(all) = &self.knobs else {
+            return (at, pan);
+        };
+        let own = all.get(unit * self.width + fader).copied();
+        let (fader, ring) = own.unwrap_or_default();
+        if self.flip { (fader, pan) } else { (at, ring) }
     }
     /// Whether a fader reports the hand on it. Otherwise it counts as held
     /// while it moves.
@@ -407,15 +438,23 @@ impl Surface {
                 self.events
                     .extend(on.map(|on| Event::Fader { on, position }));
             }
+            Input::Pot(strip, ticks) if self.knob(unit, strip).is_some() => {
+                let knob = self.knob(unit, strip).flatten().filter(|_| ticks != 0);
+                self.events
+                    .extend(knob.map(|knob| Event::Knob { knob, ticks }));
+            }
             Input::Pot(strip, ticks) => {
                 let track = self.track(unit, strip).filter(|_| ticks != 0);
                 self.events
                     .extend(track.map(|track| Event::Pan { track, ticks }));
             }
             Input::Knob(strip, at) => {
-                let Some(track) = self.track(unit, strip) else {
-                    return;
+                let free = self.knob(unit, strip);
+                let on = match free {
+                    Some(knob) => knob.map(Target::Knob),
+                    None => self.track(unit, strip).map(Target::Track),
                 };
+                let Some(on) = on else { return };
                 let (_, goal) = self.goal(unit, strip);
                 let driven = self.motor && self.units[unit].codec.drives(Slot::Ring(strip));
                 if driven {
@@ -424,15 +463,20 @@ impl Surface {
                         return;
                     }
                     knob.hand(at, false);
-                } else if let Some(goal) = goal {
-                    let on = Target::Track(track);
-                    if !self.units[unit].loose_knobs[strip].accept(on, at, goal) {
-                        return;
-                    }
+                } else if let Some(goal) = goal
+                    && !self.units[unit].loose_knobs[strip].accept(on, at, goal)
+                {
+                    return;
                 }
                 self.units[unit].turned[strip] = Some(now);
-                let at = at * 2. - 1.;
-                self.events.push(Event::PanTo { track, at });
+                self.events.push(match on {
+                    Target::Knob(knob) => Event::KnobTo { knob, at },
+                    Target::Track(track) => Event::PanTo {
+                        track,
+                        at: at * 2. - 1.,
+                    },
+                    _ => return,
+                });
             }
             Input::Strip(strip, key) => self.strip(unit, strip, key),
             Input::Set(strip, key, on) => {
@@ -495,6 +539,11 @@ impl Surface {
         }
     }
     fn strip(&mut self, unit: usize, strip: usize, key: StripKey) {
+        if let Some(knob) = self.knob(unit, strip).filter(|_| key == StripKey::Pot) {
+            self.events
+                .extend(knob.map(|knob| Event::KnobPress { knob }));
+            return;
+        }
         let track = self.track(unit, strip);
         self.events
             .extend(track.map(|track| Event::Strip { track, key }));
