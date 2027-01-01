@@ -252,6 +252,21 @@ tables! {
     Mapping 0xDF0FF9F7 0x49B74669 0xB63AB732 0x7ADBF5E5 {
         control(i32, i16, i16, *mut u32) -> i32;
     }
+    // Which part of a plug-in plays which channel.
+    Units 0x3D4BD6B5 0x913A4FD2 0xA886E768 0xA5EB92C1 {
+        count() -> i32;
+        unit(i32, This) -> i32;
+        lists() -> i32;
+        list(i32, This) -> i32;
+        name(i32, i32, *mut u16) -> i32;
+        about(i32, i32, *const c_char, *mut u16) -> i32;
+        pitched(i32, i32) -> i32;
+        pitch(i32, i32, i16, *mut u16) -> i32;
+        selected() -> i32;
+        select(i32) -> i32;
+        by_bus(i32, i32, i32, i32, *mut i32) -> i32;
+        set_data(i32, i32, This) -> i32;
+    }
     EventsTable 0x3A2C4214 0x346349FE 0xB2C4F397 0xB9695A44 {
         count() -> i32;
         event(i32, *mut Event) -> i32;
@@ -653,6 +668,13 @@ impl Ptr<Mapping> {
     pub fn control(&self, channel: i16, controller: i16) -> Option<u32> {
         let mut id = 0;
         (call!(self, control, 0, channel, controller, &mut id) == OK).then_some(id)
+    }
+}
+impl Ptr<Units> {
+    /// The unit that this channel of its first input for notes plays.
+    pub fn of(&self, channel: i32) -> Option<i32> {
+        let mut unit = 0;
+        (call!(self, by_bus, 1, INPUT, 0, channel, &mut unit) == OK).then_some(unit)
     }
 }
 impl Ptr<Controller> {
@@ -1587,6 +1609,13 @@ impl Changes {
         if let Some(queue) = self.of(id) {
             queue.add(at, value);
         }
+    }
+    /// Where it goes at this very frame.
+    pub fn at(&self, id: u32, at: i32) -> Option<f64> {
+        let queue = &self.all[*self.by.get(&id)?];
+        let mut all = (0..POINTS).map_while(|n| queue.point(n));
+        let own = all.find(|p| p.0 == at).filter(|_| queue.on.load(Relaxed));
+        own.map(|p| p.1)
     }
     pub fn is_empty(&self) -> bool {
         self.count.load(Relaxed) == 0

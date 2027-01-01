@@ -5,7 +5,7 @@ use super::{
     com::{
         self, About, Buses, Changes, Component, Context, Controller, Event, Events, Factory,
         Handler, Host, INPUT, Info, Look, Loop, Mapping, OUTPUT, Ours, Point, Processor, Ptr, Sill,
-        Stream,
+        Stream, Units,
     },
     frame::Frame as Window,
     host::{ENDED, Maker, Word, key_name, spread},
@@ -322,11 +322,22 @@ impl Core {
             std::array::from_fn(one)
         };
         let all = (0..own.count().clamp(0, KNOBS as i32)).filter_map(|n| own.info(n));
-        let mut all = all.filter(|i| i.flags & PROGRAM != 0 && i.flags & SHOWS == 0);
-        let chooser = all.find(|i| i.steps > 0);
+        let all = all.filter(|i| i.flags & PROGRAM != 0 && i.flags & SHOWS == 0 && i.steps > 0);
+        let all = all.collect::<Vec<_>>();
+        let units = own.query::<Units>();
+        let chooser = |c: usize| {
+            let unit = units.as_ref().and_then(|u| u.of(c as i32));
+            let own = match (unit, &all[..]) {
+                (Some(unit), _) => all.iter().find(|i| i.unit == unit)?,
+                // There is but one for all of them.
+                (None, [one]) => one,
+                _ => return None,
+            };
+            Some((own.id, own.steps.into()))
+        };
         Wheels {
             all: (0..16).map(channel).collect(),
-            program: chooser.map(|i| (i.id, i.steps.into())),
+            programs: std::array::from_fn(chooser),
         }
     }
     fn set(&self, id: u32, value: f64) {
@@ -476,22 +487,21 @@ pub(super) fn there<T: Send + 'static>(
 struct Wheels {
     /// Behind those of MIDI come the pressure of the channel and its bend.
     all: Vec<[Option<u32>; 130]>,
-    /// The one that chooses a program, and its last step.
-    program: Option<(u32, f64)>,
+    /// The one that chooses a program for each channel, and its last step.
+    programs: [Option<(u32, f64)>; 16],
 }
 impl Wheels {
     fn of(&self, own: &Strike) -> Option<(u32, f64)> {
-        let (which, value) = match own.what {
-            What::Control => (own.key.into(), own.value / 127.),
-            What::Press => (128, own.value / 127.),
-            What::Bend => (129, (own.value + 1.) / 2.),
+        let value = match own.what {
             What::Program => {
-                let (id, last) = self.program?;
+                let (id, last) = (*self.programs.get(usize::from(own.channel))?)?;
                 let to = f64::from(own.key);
                 return (to <= last).then_some((id, to / last));
             }
-            _ => return None,
+            What::Bend => (own.bend() + 1.) / 2.,
+            _ => own.part(),
         };
+        let which = usize::from(own.number()?);
         let id = (*self.all.get(usize::from(own.channel))?.get(which)?)?;
         Some((id, value.into()))
     }
@@ -511,7 +521,12 @@ struct Kit {
 }
 impl Kit {
     fn new((knobs, omitted): (Vec<Knob>, u32), wheels: Wheels, stamp: Stamp) -> Self {
-        let changes = || Ours::new(Changes::new(knobs.iter().map(|k| k.id)));
+        // Also for those that are in no list.
+        let notes = wheels.all.iter().flatten().flatten().copied();
+        let notes = notes.chain(wheels.programs.iter().flatten().map(|p| p.0));
+        let all = knobs.iter().map(|k| k.id).chain(notes);
+        let all = all.collect::<BTreeSet<_>>();
+        let changes = || Ours::new(Changes::new(all.iter().copied()));
         let [changes, part, said] = [(); 3].map(|()| changes());
         let rode = knobs
             .iter()
@@ -683,6 +698,12 @@ struct Audio {
     side: Option<[Frame; BLOCK]>,
     /// The notes of the next block, those of one piece of it, and none.
     notes: Vec<Strike>,
+    /// Those that wait for the one behind it, and the sample of each channel up to which they
+    /// have come. See `strike`.
+    later: Vec<Strike>,
+    clock: [u8; 16],
+    /// Channels with notes since it was started.
+    rings: [bool; 16],
     events: [Ours<Events>; 2],
     /// The last edit of a control, and the last that the plug-in has.
     edit: u64,
@@ -697,15 +718,12 @@ struct Audio {
 }
 /// A note as VST3 has it, in a piece of a block that begins there.
 fn event(own: &Strike, from: usize) -> Option<Event> {
-    let (note, value) = (Event::of(own.channel, own.key), own.value.to_bits());
+    let (note, value) = (Event::of(own.channel, own.key), own.part().to_bits());
     let id = own.id & i32::MAX as u32;
     let (kind, body) = match own.what {
         What::On => (Event::ON, [note, 0, value, 0, id, 0]),
         What::Off => (Event::OFF, [note, value, id, 0, 0, 0]),
-        What::Touch => {
-            let value = (own.value / 127.).to_bits();
-            (Event::TOUCH, [note, value, u32::MAX, 0, 0, 0])
-        }
+        What::Touch => (Event::TOUCH, [note, value, u32::MAX, 0, 0, 0]),
         _ => return None,
     };
     Some(Event {
@@ -758,6 +776,9 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         line,
         side: None,
         notes: Vec::with_capacity(ROOM),
+        later: Vec::with_capacity(ROOM),
+        clock: [0; 16],
+        rings: [false; 16],
         events: [ROOM, 0].map(|n| Ours::new(Events::new(n))),
         buses: buses(&shape.sides),
         sides: shape.sides,
@@ -914,6 +935,10 @@ impl Audio {
         }
         self.notes.clear();
         self.kit.changes.clear();
+        self.clock = [0; 16];
+        let mut later = std::mem::take(&mut self.later);
+        later.drain(..).for_each(|own| self.strike(&own));
+        self.later = later;
         self.had.store(self.edit, Release);
         match &self.buses[1].all[self.sides[1].main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
@@ -999,21 +1024,39 @@ impl Unit for Audio {
         self.places = *places;
     }
     fn strike(&mut self, own: &Strike) {
-        match self.kit.wheels.of(own) {
-            Some((id, value)) => {
-                let kit = &self.kit;
-                kit.changes.add(id, own.at.into(), value);
-                // Its window shows that too.
-                if let Some(place) = kit.table.place(id) {
-                    kit.note(place, value);
-                }
+        let mut own = *own;
+        let channel = usize::from(own.channel & 15);
+        own.at = own.at.max(self.clock[channel]);
+        self.rings[channel] |= own.what == What::On;
+        let to = self.kit.wheels.of(&own);
+        // A control has one place for each sample, and that counts ahead of its notes. So a
+        // pedal that goes down behind one of these goes down a sample later, and all that
+        // follows on its channel with it.
+        if let Some((id, 0.5..)) = to.filter(|_| own.number() == Some(64) && self.rings[channel]) {
+            let same = |s: &Strike| (s.what, s.channel, s.at) == (What::Off, own.channel, own.at);
+            let up = self.kit.changes.at(id, own.at.into());
+            if up.is_some_and(|v| v < 0.5) || self.notes.iter().any(same) {
+                own.at += 1;
+                self.clock[channel] = own.at;
             }
-            None => self.notes.push(*own),
+        }
+        if usize::from(own.at) == BLOCK {
+            return self.later.push(Strike { at: 0, ..own });
+        }
+        let Some((id, value)) = to else {
+            let place = self.notes.iter().rposition(|s| s.at <= own.at);
+            return self.notes.insert(place.map_or(0, |n| n + 1), own);
+        };
+        let kit = &self.kit;
+        kit.changes.add(id, own.at.into(), value);
+        // Its window shows that too.
+        if let Some(place) = kit.table.place(id) {
+            kit.note(place, value);
         }
     }
-    fn knows_pedal(&self) -> bool {
-        let mut all = self.kit.wheels.all.iter();
-        all.any(|c| c[64].is_some())
+    fn knows_pedal(&self, channel: u8) -> bool {
+        let own = self.kit.wheels.all.get(usize::from(channel));
+        own.is_some_and(|c| c[64].is_some())
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {
@@ -1077,6 +1120,12 @@ impl Unit for Audio {
         }))
     }
     fn reset(&mut self) {
+        // The ends of all notes are heard ahead of that, as not every one lets go by itself,
+        // and a pedal could not go up and down at the same sample behind it.
+        while !self.notes.is_empty() || !self.kit.changes.is_empty() {
+            self.process(&mut [[0.; 2]; BLOCK]);
+        }
+        self.rings = [false; 16];
         // The next block tells.
         self.broken = self.restart().err().map(|e| e.to_string());
     }
