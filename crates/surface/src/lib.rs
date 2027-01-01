@@ -30,6 +30,8 @@ mod surface;
 mod tcp;
 pub mod timecode;
 mod udp;
+#[cfg(target_os = "linux")]
+mod usb;
 mod wire;
 
 pub use button::Button;
