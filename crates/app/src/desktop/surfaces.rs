@@ -14,6 +14,9 @@ use std::sync::{
     mpsc::{Receiver, Sender, TryRecvError, channel},
 };
 
+#[path = "surface_knobs.rs"]
+mod knobs;
+
 const MOST: usize = 8;
 /// A knob has no touch sensor. Its moves join into one edit until it rests.
 pub(super) const REST: Duration = Duration::from_millis(600);
@@ -118,6 +121,8 @@ fn run<P: Ports>(
 /// A surface the user has set up, kept for the next start.
 struct Desk {
     profile: String,
+    /// It speaks the HUI protocol.
+    hui: bool,
     /// The unit from the left with the transport.
     main: u8,
     pairs: Vec<Pair>,
@@ -138,7 +143,9 @@ impl Desk {
             Some(e) => Err(e),
             None => connect(&profile, main, &pairs, ctx).map_err(|e| e.to_string()),
         };
+        let hui = |p: &Profile| p.name == profile && p.protocol == Protocol::Hui;
         Self {
+            hui: built_in().iter().any(hui),
             profile,
             main,
             pairs,
@@ -293,6 +300,8 @@ pub(super) struct Surfaces {
     /// The winding button that is down, and when it last moved the cursor. That
     /// lies ahead for as long as the press may be a tap.
     pub(super) winding: Option<(usize, Button, Instant)>,
+    /// What the knobs of each desk turn.
+    reach: std::collections::BTreeMap<usize, knobs::Reach>,
     panel: Option<Panel>,
     /// One at a time, also if the window closes and opens again.
     asked: Asked,
@@ -315,7 +324,13 @@ impl Surfaces {
     }
     /// This fader tells when it is touched and let go, and is touched now.
     pub fn feels(&self, desk: usize, id: u64) -> bool {
-        self.held.contains(&(desk, Target::Track(id)))
+        let on = [Target::Track(id), Target::Pot(id)];
+        on.iter().any(|on| self.held.contains(&(desk, *on)))
+    }
+    /// The same for any fader of a desk that has a control of a plug-in.
+    pub fn has_dials(&self, desk: usize) -> bool {
+        let dial = |h: &(usize, Target)| h.0 == desk && matches!(h.1, Target::Knob(_));
+        self.held.iter().any(dial)
     }
     /// Tracks keep their numbers wherever they went. `places` has the new
     /// place of each old track.
@@ -346,6 +361,7 @@ impl Surfaces {
         };
         self.desks.push(Desk {
             profile: profile.into(),
+            hui: false,
             main: 0,
             pairs: vec![pair],
             worker: Err("not started".into()),
@@ -439,11 +455,11 @@ impl Studio {
                 left => ctx.request_repaint_after(left),
             }
         }
-        let state = Arc::new(self.shown());
-        for desk in &self.surfaces.desks {
+        for (n, desk) in self.surfaces.desks.iter().enumerate() {
             if let Ok(worker) = &desk.worker {
+                let state = Arc::new(self.shown_on(n));
                 let mut board = open(&worker.board);
-                (board.applied, board.state) = (worker.heard, state.clone());
+                (board.applied, board.state) = (worker.heard, state);
             }
         }
         stop
@@ -528,20 +544,22 @@ impl Studio {
         match event {
             Event::Touch { on, held } => {
                 self.surfaces.held.retain(|h| *h != (desk, on));
-                let Target::Track(id) = on else {
-                    if held {
-                        self.surfaces.held.push((desk, on));
-                    }
-                    return;
-                };
-                let own = Hand::Desk(desk, id);
                 if held {
                     self.surfaces.held.push((desk, on));
-                    if let Some(i) = self.surfaces.track(id).filter(|_| free) {
-                        self.by(own, |studio| studio.touch(i, riding::What::Volume));
-                    }
+                    self.take_fader(desk, on, free);
                 } else {
-                    self.let_go(|hand, _| hand == own);
+                    let over = match on {
+                        Target::Track(id) | Target::Pot(id) => Some(Hand::Desk(desk, id)),
+                        _ => None,
+                    };
+                    // Which control of a plug-in a fader had does not matter, once no
+                    // fader has one.
+                    let last = !self.surfaces.has_dials(desk);
+                    let dials = last && matches!(on, Target::Knob(_));
+                    self.let_go(|hand, _| match hand {
+                        Hand::Dial(own, _) => dials && own == desk,
+                        hand => Some(hand) == over,
+                    });
                 }
                 return;
             }
@@ -584,6 +602,9 @@ impl Studio {
             _ if !free => return,
             _ => {}
         }
+        if self.heed_knobs(desk, event) {
+            return;
+        }
         match event {
             Event::Fader {
                 on: Target::Track(id),
@@ -620,7 +641,11 @@ impl Studio {
                     _ => {}
                 }
             }
-            Event::Button { button, down: true } => self.button(button),
+            Event::Button { button, down: true } => {
+                if !self.heed_button(desk, button) {
+                    self.button(button);
+                }
+            }
             Event::Jog { wheel, ticks } => {
                 let click = match wheel {
                     Wheel::Scrub => 0.01,
@@ -790,7 +815,16 @@ impl Studio {
             self.action(action);
         }
     }
+    #[cfg(test)]
     pub(super) fn shown(&self) -> State {
+        self.shown_on(0)
+    }
+    fn shown_on(&self, desk: usize) -> State {
+        let mut state = self.shown_by_all();
+        self.show_knobs(desk, &mut state);
+        state
+    }
+    fn shown_by_all(&self) -> State {
         let mut state = State {
             assignment: "PN".into(),
             ..State::default()
@@ -1032,7 +1066,9 @@ impl Studio {
         if let Some(n) = remove {
             self.surfaces.desks.remove(n);
             self.surfaces.held.clear();
-            self.let_go(|hand, _| matches!(hand, Hand::Desk(..) | Hand::Knob(..)));
+            self.surfaces.reach.clear();
+            let own = |hand| matches!(hand, Hand::Desk(..) | Hand::Knob(..) | Hand::Dial(..));
+            self.let_go(|hand, _| own(hand));
             self.surfaces.winding = None;
         }
         if add && let Some(profile) = panel.profiles.get(panel.picked) {
@@ -1187,6 +1223,79 @@ mod tests {
         studio.action(Action::Undo(false));
         assert_eq!(vox(&studio).gain, 1.);
         assert_eq!(studio.history.done(), 0);
+    }
+    #[test]
+    fn the_buttons_of_a_board_give_its_knobs_and_faders_other_controls() -> Result<()> {
+        use brotools_engine::{AutomationMode, plugins::Insert};
+        let mut studio = studio();
+        let mut doc = studio.doc.clone().unwrap();
+        let send = |gain| brotools_engine::Send {
+            bus: "Verb".into(),
+            gain,
+            ..Default::default()
+        };
+        doc.tracks[1].routing.sends = vec![send(1.), send(0.25)];
+        doc.tracks[1].inserts = vec![Insert::new("trim"), Insert::new("eq7")];
+        studio.refresh(doc, studio.path.clone(), MediaPool::default())?;
+        studio.paste_target = Some(1);
+        let profile = built_in().into_iter().find(|p| p.name == "Mackie Control");
+        let mut board = brotools_surface::Surface::new(&profile.ok_or("no board")?)?;
+        board.connect(0, Duration::ZERO);
+        let mut now = Duration::from_secs(2);
+        // What the board sends is carried out, and what it is shown then comes back.
+        let mut press = |studio: &mut Studio, bytes: &[u8]| {
+            board.receive(0, bytes, now);
+            for event in board.events() {
+                studio.heed(0, event, true);
+            }
+            now += Duration::from_millis(700);
+            board.show(&studio.shown(), now);
+            board.output(0)
+        };
+        let gains = |s: &Studio| [0, 1].map(|n| vox(s).routing.sends[n].gain);
+        let holds = |out: &[u8], part: &[u8]| out.windows(part.len()).any(|w| w == part);
+        press(&mut studio, &[]);
+        // Sends: once for A, and once more for B, of the second strip.
+        press(&mut studio, &[0x90, 0x29, 127, 0x90, 0x29, 0]);
+        let out = press(&mut studio, &[0x90, 0x29, 127, 0x90, 0x29, 0]);
+        assert!(holds(&out, b"-12.0"));
+        press(&mut studio, &[0xb0, 0x11, 5]);
+        let [a, b] = gains(&studio);
+        assert!(a == 1. && b > 0.25, "{b}");
+        assert_eq!(vox(&studio).pan, None);
+        // Flipped, the fader has the send and its motor goes there. The knob has the
+        // volume. A hold is one step.
+        let out = press(&mut studio, &[0x90, 0x32, 127, 0x90, 0x32, 0]);
+        assert!(holds(&out, &[0x90, 0x32, 127]) && out.contains(&0xe1));
+        studio.commit_pending_mix();
+        let steps = studio.history.done();
+        press(&mut studio, &[0x90, 0x69, 127, 0xe1, 0, 0x10]);
+        press(&mut studio, &[0xe1, 0, 0x20, 0x90, 0x69, 0]);
+        let low = mix::gain_at(0x1000 as f32 / 16383.);
+        assert!((gains(&studio)[1] - low).abs() < 1e-5 && vox(&studio).gain == 1.);
+        studio.commit_pending_mix();
+        assert_eq!(studio.history.done(), steps + 1);
+        press(&mut studio, &[0xb0, 0x11, 0x41]);
+        assert!(vox(&studio).gain < 1.);
+        press(&mut studio, &[0x90, 0x32, 127, 0x90, 0x32, 0]);
+        // The first EQ, whose controls lie on all eight knobs, with their names.
+        let out = press(&mut studio, &[0x90, 0x2c, 127, 0x90, 0x2c, 0]);
+        let first = studio.shown().knobs.unwrap()[0].clone();
+        let name = first.name.chars().take(3).collect::<String>();
+        assert!(holds(&out, name.as_bytes()), "{first:?}");
+        let before = vox(&studio).inserts.clone();
+        press(&mut studio, &[0xb0, 0x17, 3]);
+        assert_eq!(vox(&studio).inserts[0], before[0]);
+        assert_ne!(vox(&studio).inserts[1].params, before[1].params);
+        // The mode of the selected track, with its lamp.
+        let out = press(&mut studio, &[0x90, 0x4d, 127, 0x90, 0x4d, 0]);
+        let mode = |s: &Studio| vox(s).props.automation.mode;
+        assert_eq!(mode(&studio), AutomationMode::Touch);
+        assert!(holds(&out, &[0x90, 0x4d, 127]) && holds(&out, &[0x90, 0x4a, 0]));
+        // There is no second location to go to.
+        press(&mut studio, &[0x90, 0x37, 127, 0x90, 0x37, 0]);
+        assert_eq!(studio.status, "There is no memory location 2");
+        Ok(())
     }
     #[test]
     fn strips_keep_their_numbers_when_tracks_move() {
@@ -1493,6 +1602,7 @@ mod tests {
         for button in [Primary, Secondary, Middle] {
             let mut studio = studio();
             studio.surfaces.desks.push(Desk {
+                hui: false,
                 profile: "HUI".into(),
                 main: 0,
                 pairs: vec![],
@@ -1520,6 +1630,7 @@ mod tests {
     fn a_knob_at_rest_lets_the_window_sleep() {
         let mut studio = studio();
         let desk = Desk {
+            hui: false,
             profile: "HUI".into(),
             main: 0,
             pairs: vec![],
@@ -1597,6 +1708,7 @@ mod tests {
         // Ports not chosen yet are no clash.
         assert_eq!(clash(&[Pair::default(), Pair::default()], &[], false), None);
         let desk = Desk {
+            hui: false,
             profile: "HUI".into(),
             main: 0,
             pairs: one.to_vec(),
@@ -1618,6 +1730,7 @@ mod tests {
         }];
         let mut surfaces = Surfaces::default();
         surfaces.desks.push(Desk {
+            hui: false,
             profile: "HUI".into(),
             main: 2,
             pairs: pairs.clone(),
