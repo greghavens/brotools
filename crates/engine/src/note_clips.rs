@@ -357,8 +357,7 @@ impl Session {
         let same_clock = old.as_ref().is_some_and(|old| old.same_clock(&score));
         let old = old.filter(|_| !same_clock);
         let mut ready = BTreeMap::new();
-        for t in 0..self.tracks.len() {
-            let track = &self.tracks[t];
+        for (t, track) in self.tracks.iter().enumerate() {
             if !meant(track) {
                 continue;
             }
