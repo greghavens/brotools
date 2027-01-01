@@ -227,7 +227,9 @@ impl Insert {
     /// Those of others get the notes of their track as they are written, effects too, as some
     /// go by them.
     pub(super) fn hears_all(&self) -> bool {
-        self.foreign.is_some()
+        self.foreign.as_ref().is_some_and(|f| {
+            f.instrument || self.outside.as_ref().is_some_and(|o| o.0.accepts_notes())
+        })
     }
     /// Sounds the notes of its track, even while bypassed.
     pub(super) fn plays(&self) -> bool {
