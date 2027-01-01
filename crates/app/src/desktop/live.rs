@@ -31,6 +31,11 @@ pub(super) enum Mode {
     Track,
 }
 impl Mode {
+    /// The one below it in the menu, and the first after the last.
+    pub fn next(self) -> Self {
+        let at = Self::ALL.iter().position(|m| m.0 == self);
+        Self::ALL[at.map_or(0, |at| (at + 1) % Self::ALL.len())].0
+    }
     pub const ALL: [(Self, &str); 5] = [
         (Self::Normal, "Normal"),
         (Self::Destructive, "Destructive"),
@@ -737,12 +742,16 @@ pub(super) fn online_key(i: &mut egui::InputState) -> Option<bool> {
     let mut own = own.into_iter();
     own.find_map(|(held, key, records)| went_down(i, held, key).then_some(records))
 }
-/// Control and Space, which pauses on a Mac.
+/// Start and Space, which pauses.
 pub(super) fn pause_key(i: &mut egui::InputState) -> bool {
-    went_down(i, egui::Modifiers::CTRL, egui::Key::Space)
+    went_down(i, start::START, egui::Key::Space)
 }
 /// Consumes the key. One that is held down repeats itself, and counts once.
 fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) -> bool {
+    let same = |m: egui::Modifiers| match start::is_held(m) || start::is_held(held) {
+        true => start::exact(m, held),
+        false => m.matches_logically(held),
+    };
     let mut down = false;
     i.events.retain(|event| match event {
         egui::Event::Key {
@@ -751,7 +760,7 @@ fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) ->
             repeat,
             modifiers,
             ..
-        } if *key == own && modifiers.matches_logically(held) => {
+        } if *key == own && same(*modifiers) => {
             down |= !repeat;
             false
         }
