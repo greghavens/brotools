@@ -113,9 +113,10 @@ fn a_session_becomes_a_new_pro_tools_session() {
     let to = dir.path().join("Song v1.2");
     let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
     let missing = [
-        "Verb: aux input",
-        "Quiet: output to Verb, so it plays into the main output",
+        ("Quiet", "its output to Verb. It plays into the main output"),
+        ("Verb", "the whole track, as it is an Aux Input"),
     ];
+    let missing = missing.map(|(track, what)| (track.to_owned(), vec![what.to_owned()]));
     assert_eq!(made.missing, missing);
     assert!(!to.exists());
     let path = made.finish().unwrap();
@@ -151,7 +152,7 @@ fn a_session_becomes_a_new_pro_tools_session() {
     })
     .unwrap();
     let empty = "No audio track goes along, so the new session has an empty one";
-    assert_eq!(e.missing, [empty]);
+    assert_eq!(e.missing, [("Session".to_owned(), vec![empty.to_owned()])]);
     // Nothing is ever replaced.
     assert!(export(&now, (&project, &MediaPool::default()), &to).is_err());
     now.sample_rate = 44_100;

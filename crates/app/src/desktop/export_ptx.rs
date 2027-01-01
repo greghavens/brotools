@@ -79,8 +79,9 @@ impl Studio {
             let list = egui::ScrollArea::vertical().auto_shrink([false, true]);
             let list = list.max_height(ctx.content_rect().height() * 0.45);
             list.show(ui, |ui| {
-                for line in &made.missing {
-                    ui.label(line);
+                for (name, lines) in &made.missing {
+                    ui.strong(name);
+                    ui.indent(name, |ui| lines.iter().for_each(|line| _ = ui.label(line)));
                 }
             });
             ui.separator();
