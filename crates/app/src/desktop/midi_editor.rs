@@ -1084,6 +1084,18 @@ impl Studio {
         }
     }
 
+    pub(super) fn midi_playhead_ink(&self) -> C {
+        if self
+            .tape
+            .live
+            .as_ref()
+            .is_some_and(|pass| pass.records_now())
+        {
+            C::from_rgb(254, 60, 60)
+        } else {
+            C::from_rgb(82, 150, 255)
+        }
+    }
     /// Rulers, keyboard, notes and lanes.
     fn midi_body(
         &mut self,
@@ -1377,12 +1389,10 @@ impl Studio {
             did.extend(ed.hand.touch(ui, &press, &pane, ed.mode == Mode::Spot));
         }
         let (play, line) = if center {
-            let ink = if live {
-                C::from_rgb(254, 60, 60)
-            } else {
-                C::from_rgb(82, 150, 255)
-            };
-            (x(bars.tick(self.cursor)), Stroke::new(1., ink))
+            (
+                x(bars.tick(self.cursor)),
+                Stroke::new(1., self.midi_playhead_ink()),
+            )
         } else {
             (
                 x(self.editors.insertion(self.shown_place(), &bars)),
@@ -1761,8 +1771,8 @@ impl Studio {
                 .rect_filled(place, 0., C::from_white_alpha(40));
         }
         let center = ed.scrolling.resolve(self.scrolling.mode) == Scrolling::Center;
-        let ink = if center && self.tape.live.is_none() {
-            C::from_rgb(82, 150, 255)
+        let ink = if center {
+            self.midi_playhead_ink()
         } else {
             C::from_rgb(254, 60, 60)
         };
