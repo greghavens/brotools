@@ -152,11 +152,13 @@ fn describe(v: &Value) -> String {
             v["omitted_notes"]
         )
     } else if v.get("omitted_controllers").is_some() {
-        format!(
-            "{}: controllers of {} MIDI clips left out",
-            text("midi_track"),
-            v["omitted_controllers"]
-        )
+        let all = v["omitted_controllers"].as_array().into_iter().flatten();
+        let all = all.map(|n| match n.as_u64() {
+            Some(n) => n.to_string(),
+            None => "of an unknown kind".into(),
+        });
+        let all = all.collect::<Vec<_>>().join(", ");
+        format!("{}: controllers left out: {all}", text("midi_track"))
     } else if v.get("clip_edge_slivers").is_some() {
         format!(
             "{}: {} notes under one tick at a clip edge left out",
@@ -863,7 +865,7 @@ fn midi(
     let mut dropped = 0u64;
     let mut slivers = 0u64;
     let mut lengthened = 0u64;
-    let mut unread = 0u64;
+    let mut unread = BTreeSet::<Option<u32>>::new();
     let mut moves = Vec::new();
     let mut held = Vec::<(u64, u64, u8, u8)>::new();
     for placed in &list.events {
@@ -877,11 +879,12 @@ fn midi(
             .checked_add(i64::try_from(clip.ticks)?)
             .ok_or("MIDI clip overflow")?;
         // A clip exposes attacks inside its window and cuts held notes.
-        let all = doc.controls[clip.chunk].as_deref();
-        unread += u64::from(all.is_none());
-        let all = all.unwrap_or_default();
-        spend(budget, all.len())?;
-        for c in all.iter().filter(|c| (clip.offset..end).contains(&c.at)) {
+        let all = &doc.controls[clip.chunk];
+        unread.extend(&all.odd);
+        let from = all.moves.partition_point(|c| c.at < clip.offset);
+        let to = all.moves.partition_point(|c| c.at < end).max(from);
+        spend(budget, to - from)?;
+        for c in &all.moves[from..to] {
             let to = at.checked_add(c.at - clip.offset);
             let to = to.ok_or("MIDI position overflow")?;
             if to >= 0 {
@@ -944,7 +947,7 @@ fn midi(
             push(tick, 3, 0xb0 | channel as u8, None, data.clone());
         }
     }
-    if unread > 0 {
+    if !unread.is_empty() {
         warnings.push(json!({"midi_track":list.name,"omitted_controllers":unread}));
     }
     if crowded > 0 {
@@ -1072,6 +1075,8 @@ pub(super) struct Earlier<'a> {
     pub repair: bool,
     /// The volumes of these sessions can have mutes that move in them.
     pub folded: bool,
+    /// These sessions are without the controllers that the file has.
+    pub bare: bool,
     /// The number for the next track that the opened file does not have.
     pub next: u64,
     /// The document is made here, and all of it is known.
@@ -1087,6 +1092,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             most: container::MAX_BYTES as usize,
             repair: false,
             folded: false,
+            bare: false,
             next: 0,
             ours: false,
             budget: None,
@@ -1109,11 +1115,12 @@ fn write_edits(
         most,
         repair,
         folded,
+        bare,
         next,
         ours,
         budget,
     } = earlier;
-    let doc = Document::decode(raw)?;
+    let doc = Document::decode(raw)?.without_controls(bare);
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
     let mut before = shown(&doc)?;
     before.session.bind_media(project)?;
@@ -1131,7 +1138,7 @@ fn write_edits(
     };
     // A file made from this one, with every track known for what it was here.
     let again = |bytes: &[u8]| -> Result<(Session, listed::List)> {
-        let mut written = Document::decode(bytes)?;
+        let mut written = Document::decode(bytes)?.without_controls(bare);
         let links = links::Links::between(&written, &doc);
         links.conduct(&mut written);
         let Assembled {

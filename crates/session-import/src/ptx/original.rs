@@ -165,6 +165,8 @@ pub struct Original {
     /// The session came from an autosave of an earlier version, which showed mutes
     /// that move as part of the volume.
     folded: bool,
+    /// It came from one that read no controllers. It keeps what it plays, and has none.
+    bare: bool,
     /// The number for the next track that `raw` does not have. None is used twice, also
     /// if its track is gone.
     next: u64,
@@ -185,6 +187,9 @@ struct Note {
     /// Mutes that move are apart from the volume. Earlier versions do not say this.
     #[serde(default)]
     mutes_apart: bool,
+    /// Controllers were read. Earlier versions do not say this.
+    #[serde(default)]
+    controllers: bool,
     #[serde(default)]
     next: u64,
 }
@@ -297,6 +302,7 @@ impl Original {
             kept: false,
             answers: Answers::new(),
             folded: false,
+            bare: false,
             next: 0,
             ours: false,
         }
@@ -372,6 +378,7 @@ impl Original {
             disk: disk.map(|d| d.as_slice()),
             repair,
             folded: self.folded,
+            bare: self.bare,
             next: self.next,
             ours: self.ours,
             ..last.into()
@@ -489,6 +496,7 @@ impl Original {
             kept: self.kept,
             answers,
             folded: self.folded,
+            bare: self.bare,
             next,
             ours: self.ours,
         };
@@ -592,6 +600,7 @@ impl Original {
             disk: self.disk.as_ref().map(|d| sha256(d)),
             last: self.last.as_deref().cloned(),
             mutes_apart: !self.folded,
+            controllers: !self.bare,
             next: self.next,
         };
         publish(
@@ -627,6 +636,7 @@ impl Original {
             kept: false,
             answers: Answers::new(),
             folded: !about.mutes_apart,
+            bare: !about.controllers,
             next: about.next,
             ours: false,
         }))
