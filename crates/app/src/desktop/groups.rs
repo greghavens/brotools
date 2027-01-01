@@ -352,7 +352,7 @@ impl Draft {
                 ((false, true), "Mix"),
                 ((true, true), "Mix/Edit"),
             ] {
-                ui.radio_value(&mut kind, value, name);
+                skin::radio_value(ui, &mut kind, value, name);
             }
             (self.group.edit, self.group.mix) = kind;
             ui.separator();
@@ -806,7 +806,7 @@ impl Studio {
                     (Kept::Mix, "Mix Groups"),
                     (Kept::All, "All Groups"),
                 ] {
-                    ui.radio_value(&mut self.board.kept, kept, name);
+                    skin::radio_value(ui, &mut self.board.kept, kept, name);
                 }
             });
             let mut off = doc.grouping.suspended;

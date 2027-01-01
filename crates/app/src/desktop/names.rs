@@ -144,8 +144,8 @@ pub(super) fn batch(ui: &mut egui::Ui, how: &mut BatchRename, ok: &mut bool, don
         });
         ui.add_enabled_ui(s.range, |ui| {
             ui.horizontal(|ui| {
-                ui.radio_value(&mut s.from_end, false, "Count From Beginning");
-                ui.radio_value(&mut s.from_end, true, "Count From End");
+                skin::radio_value(ui, &mut s.from_end, false, "Count From Beginning");
+                skin::radio_value(ui, &mut s.from_end, true, "Count From End");
             });
         });
     });
@@ -171,9 +171,9 @@ pub(super) fn batch(ui: &mut egui::Ui, how: &mut BatchRename, ok: &mut bool, don
     ui.add_enabled_ui(n.on, |ui| {
         ui.horizontal(|ui| {
             ui.label("Position:");
-            ui.radio_value(&mut n.spot, Spot::Beginning, "Beginning");
-            ui.radio_value(&mut n.spot, Spot::End, "End");
-            ui.radio_value(&mut n.spot, Spot::Index, "At Index");
+            skin::radio_value(ui, &mut n.spot, Spot::Beginning, "Beginning");
+            skin::radio_value(ui, &mut n.spot, Spot::End, "End");
+            skin::radio_value(ui, &mut n.spot, Spot::Index, "At Index");
             let index = DragValue::new(&mut n.at).range(0..=999);
             ui.add_enabled(n.spot == Spot::Index, index);
         });

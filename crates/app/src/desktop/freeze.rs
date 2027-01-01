@@ -1124,15 +1124,15 @@ impl Freezer {
     fn location(&mut self, ui: &mut egui::Ui) {
         group(ui, "Location", |ui| {
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.place, Place::Session, "Session Folder:");
+                skin::radio_value(ui, &mut self.place, Place::Session, "Session Folder:");
                 let edit = egui::TextEdit::singleline(&mut self.inside).desired_width(190.);
                 if ui.add(edit).changed() {
                     self.place = Place::Session;
                 }
             });
-            ui.radio_value(&mut self.place, Place::Prompt, "Prompt for Location");
+            skin::radio_value(ui, &mut self.place, Place::Prompt, "Prompt for Location");
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.place, Place::Folder, "Directory:");
+                skin::radio_value(ui, &mut self.place, Place::Folder, "Directory:");
                 let shown = self.folder.display().to_string();
                 ui.add_sized([170., 18.], egui::Label::new(shown).truncate());
                 if ui.button("Choose…").clicked()

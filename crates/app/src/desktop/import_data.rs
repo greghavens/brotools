@@ -313,7 +313,7 @@ impl Window {
                 ),
                 (MainPlaylist::Leave, "Do not import"),
             ] {
-                ui.radio_value(&mut self.what.main, to, name);
+                skin::radio_value(ui, &mut self.what.main, to, name);
             }
             ui.horizontal(|ui| {
                 ui.label("Track Data to Import:");

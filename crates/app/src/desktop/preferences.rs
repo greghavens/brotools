@@ -459,8 +459,8 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             .enumerate()
             {
                 let place = at(208. + 22. * n as f32, 318., 20., 240.);
-                let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(place));
-                if ui.radio(draft.insertion == on, name).clicked() {
+                let button = skin::Radio::new(draft.insertion == on, name);
+                if edit_dialogs::left(ui, place, button).clicked() {
                     draft.insertion = on;
                 }
             }
@@ -483,7 +483,9 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
             ];
             for (n, (name, on)) in all.into_iter().enumerate() {
                 let place = at(142. + 22. * n as f32, 14., 20., 262.);
-                ui.add_enabled_ui(on, |ui| ui.put(place, egui::RadioButton::new(on, name)));
+                ui.add_enabled_ui(on, |ui| {
+                    edit_dialogs::left(ui, place, skin::Radio::new(on, name))
+                });
             }
             let head = at(220., 14., 16., 262.).left_center();
             let name = "Delay Compensation Time Mode";
@@ -493,8 +495,8 @@ pub(super) fn face(ui: &mut egui::Ui, page: &mut Page, draft: &mut Draft) -> Opt
                 .enumerate()
             {
                 let place = at(242. + 22. * n as f32, 14., 20., 262.);
-                let on = egui::RadioButton::new(draft.delay_ms == ms, name);
-                if ui.put(place, on).clicked() {
+                let on = skin::Radio::new(draft.delay_ms == ms, name);
+                if edit_dialogs::left(ui, place, on).clicked() {
                     draft.delay_ms = ms;
                 }
             }

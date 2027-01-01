@@ -923,8 +923,8 @@ impl Studio {
                 ui.heading("Move to New Folder");
                 ui.horizontal(|ui| {
                     ui.label("Type:");
-                    ui.radio_value(routing, false, "Basic Folder");
-                    ui.radio_value(routing, true, "Routing Folder");
+                    skin::radio_value(ui, routing, false, "Basic Folder");
+                    skin::radio_value(ui, routing, true, "Routing Folder");
                 });
                 ui.add_enabled(
                     *routing,

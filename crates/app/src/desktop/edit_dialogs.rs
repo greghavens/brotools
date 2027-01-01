@@ -392,7 +392,7 @@ impl Studio {
                         (196., FadeShape::Linear, "Linear"),
                     ] {
                         let name = RichText::new(name).size(11.);
-                        let radio = egui::RadioButton::new(l.shape == shape, name);
+                        let radio = skin::Radio::new(l.shape == shape, name);
                         let wide = if left > 150. { 60. } else { 86. };
                         if ui.put(at(ui, 56., left, 17., wide), radio).clicked() {
                             l.shape = shape;
@@ -416,7 +416,7 @@ impl Studio {
                     ] {
                         let name = RichText::new(name).size(11.);
                         let place = at(ui, top, 19., 18., wide);
-                        let radio = egui::RadioButton::new(l.how == how, name);
+                        let radio = skin::Radio::new(l.how == how, name);
                         if ui.scope(|ui| left(ui, place, radio)).inner.clicked() {
                             l.how = how;
                         }
@@ -463,8 +463,8 @@ impl Studio {
                     );
                     let place = at(ui, 28., 16., 44., 268.);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(place), |ui| {
-                        ui.radio_value(stay, true, "Preserve Sample Position (Don't Move)");
-                        ui.radio_value(stay, false, "Preserve Tick Position (Move)");
+                        skin::radio_value(ui, stay, true, "Preserve Sample Position (Don't Move)");
+                        skin::radio_value(ui, stay, false, "Preserve Tick Position (Move)");
                     });
                     done |= press(ui, at(ui, 80., 124., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 80., 209., 17., 78.), "OK", true);
@@ -567,7 +567,7 @@ pub(super) fn first(ui: &egui::Ui, edit: &egui::Response) {
     }
 }
 /// A widget at the left of its place rather than in the middle.
-fn left(ui: &mut egui::Ui, place: Rect, widget: impl egui::Widget) -> egui::Response {
+pub(super) fn left(ui: &mut egui::Ui, place: Rect, widget: impl egui::Widget) -> egui::Response {
     let layout = egui::Layout::left_to_right(egui::Align::Center);
     let part = egui::UiBuilder::new().max_rect(place).layout(layout);
     ui.scope_builder(part, |ui| ui.add(widget)).inner
@@ -585,7 +585,7 @@ fn rename_fields(ui: &mut egui::Ui, name: &mut String, clip: (usize, usize)) {
         (83., false, "Name clip and disk file"),
     ] {
         let place = at(ui, top, 20., 18., 248.);
-        let radio = egui::RadioButton::new(on, RichText::new(name).size(11.));
+        let radio = skin::Radio::new(on, RichText::new(name).size(11.));
         // Recordings keep their names on disk.
         ui.add_enabled_ui(on, |ui| left(ui, place, radio));
     }
@@ -630,7 +630,7 @@ fn shift_fields(ui: &mut egui::Ui, shift: &mut Shift, bars: &Bars) {
     let place = at(ui, 28., 0., 16., 45.);
     label(ui, place, Align2::RIGHT_CENTER, "Shift");
     for (top, later, name) in [(18., false, "Earlier"), (39., true, "Later")] {
-        let radio = egui::RadioButton::new(shift.later == later, RichText::new(name).size(11.));
+        let radio = skin::Radio::new(shift.later == later, RichText::new(name).size(11.));
         let place = at(ui, top, 50., 17., 66.);
         if left(ui, place, radio).clicked() && shift.later != later {
             shift.turn(later, bars);

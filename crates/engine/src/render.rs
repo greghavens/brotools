@@ -1052,7 +1052,8 @@ impl NewFile {
             false => Some(format!("{shown} was changed meanwhile and stays")),
         }
     }
-    pub(super) fn ours(&self, path: &Path) -> bool {
+    /// Whether this is still that file, and nobody has written to it.
+    pub fn ours(&self, path: &Path) -> bool {
         let id = self.id.as_ref();
         id.is_some_and(|id| id.is(path).unwrap_or(false))
     }

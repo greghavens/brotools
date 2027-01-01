@@ -168,8 +168,8 @@ impl Solo {
         (0..before.tracks.len()).map(place).collect()
     }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
-        ui.radio_value(&mut self.alone, false, "Latch");
-        ui.radio_value(&mut self.alone, true, "X-OR (Cancels Previous Solos)");
+        skin::radio_value(ui, &mut self.alone, false, "Latch");
+        skin::radio_value(ui, &mut self.alone, true, "X-OR (Cancels Previous Solos)");
     }
 }
 
@@ -180,12 +180,12 @@ impl Studio {
         let listen = &doc.grouping.listen;
         let (old, there) = (listen.mode(), listen.path.is_some());
         let mut mode = old;
-        ui.radio_value(&mut mode, SoloMode::Sip, "SIP (Solo In Place)");
+        skin::radio_value(ui, &mut mode, SoloMode::Sip, "SIP (Solo In Place)");
         for (own, name) in [
             (SoloMode::Afl, "AFL (After Fader Listen)"),
             (SoloMode::Pfl, "PFL (Pre Fader Listen)"),
         ] {
-            let press = egui::RadioButton::new(mode == own, name);
+            let press = skin::Radio::new(mode == own, name);
             let press = ui.add_enabled(there, press);
             let none = "Choose an AFL/PFL path on the Output page of the I/O Setup";
             if press.on_disabled_hover_text(none).clicked() {

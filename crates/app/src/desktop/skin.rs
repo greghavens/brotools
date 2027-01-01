@@ -108,6 +108,51 @@ pub(super) fn text(ui: &egui::Ui, at: egui::Pos2, align: Align2, size: f32, colo
     ui.painter().text(at, align, s, font, color);
 }
 
+/// A round button of several, of which one is chosen. A button can have no rim of
+/// its own, so that is drawn for this alone.
+#[must_use]
+pub(super) struct Radio<'a>(egui::RadioButton<'a>);
+impl<'a> Radio<'a> {
+    pub fn new(on: bool, name: impl egui::IntoAtoms<'a>) -> Self {
+        Self(egui::RadioButton::new(on, name))
+    }
+}
+impl egui::Widget for Radio<'_> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let own = ui.style().clone();
+        let seen = &mut ui.visuals_mut().widgets;
+        for (state, rim) in [
+            (&mut seen.inactive, LABEL),
+            (&mut seen.hovered, C::WHITE),
+            (&mut seen.active, C::WHITE),
+        ] {
+            (state.bg_fill, state.bg_stroke) = (WELL, Stroke::new(1_f32, rim));
+        }
+        let press = ui.add(self.0);
+        ui.set_style(own);
+        press
+    }
+}
+pub(super) fn radio<'a>(
+    ui: &mut egui::Ui,
+    on: bool,
+    name: impl egui::IntoAtoms<'a>,
+) -> egui::Response {
+    ui.add(Radio::new(on, name))
+}
+pub(super) fn radio_value<'a, T: PartialEq>(
+    ui: &mut egui::Ui,
+    now: &mut T,
+    own: T,
+    name: impl egui::IntoAtoms<'a>,
+) -> egui::Response {
+    let mut press = radio(ui, *now == own, name);
+    if press.clicked() && *now != own {
+        *now = own;
+        press.mark_changed();
+    }
+    press
+}
 /// The look of every menu, list and dialog.
 pub(super) fn dress(style: &mut egui::Style) {
     use egui::{CornerRadius, FontFamily, TextStyle};
