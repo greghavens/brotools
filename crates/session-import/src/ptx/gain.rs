@@ -484,7 +484,7 @@ pub(super) fn describe(v: &Value) -> Option<String> {
         Some(format!("{what}: {some}{more}"))
     };
     let clips = "The clip gain of these clips could not be read and is not applied";
-    let held = "Because of unread clip gain, changes to clips of these recordings cannot be saved in the Pro Tools session yet";
+    let held = "Because of unread clip gain, changes to clips of these recordings cannot be saved in the PTX session yet";
     list("clip_gain_unread", clips).or_else(|| list("clip_gain_held", held))
 }
 /// The recordings that a clip shows whose gain cannot be read. No clip says that it
