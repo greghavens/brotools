@@ -1049,7 +1049,11 @@ impl Session {
                     bar_offset: self.bar_offset,
                 }
             }
-            MARKERS => Thing::Markers(self.locations.clone()),
+            MARKERS => {
+                let mut all = self.locations.clone();
+                all.iter_mut().for_each(|l| *l.general = l.general.bare());
+                Thing::Markers(all)
+            }
             GROUPS => {
                 let mut groups = self.grouping.groups.clone();
                 // Which of them are on is a matter of each session.
@@ -1517,7 +1521,21 @@ impl Session {
                 put.map_err(|e| Refused::Never(e.to_string()))
             }
             Thing::Markers(all) => {
-                self.locations.clone_from(all);
+                let mut old = std::mem::replace(&mut self.locations, all.clone());
+                for place in &mut self.locations {
+                    // What it says about this session alone stays here.
+                    let own = old.iter_mut().find(|l| l.number == place.number);
+                    let own = own
+                        .map(|l| std::mem::take(&mut *l.general))
+                        .unwrap_or_default();
+                    let new = place.general.bare();
+                    *place.general = General {
+                        timeless: new.timeless,
+                        zoom: new.zoom,
+                        rolls: new.rolls,
+                        ..own
+                    };
+                }
                 Ok(())
             }
             // These wait for the tracks that come along.
