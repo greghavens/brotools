@@ -2,24 +2,16 @@
 //! marker of its own.
 use super::*;
 use elastic::Map;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use transients::Transient;
 
-/// A sound or a warp marker of a clip: where its recording has it, where it was on the
-/// timeline and where it goes.
-struct Held {
-    source: i64,
-    from: u64,
-    to: u64,
-    /// It was a warp marker before, or is an end of the clip.
-    fixed: bool,
-}
 /// Where something goes: what line that is, where it lies, and the place on the way.
 pub(super) type Aim = (i128, u64, u64);
 
 impl Session {
-    /// Of all sounds and warp markers in clips and a range the nearest to each line goes there, and
-    /// what lies between is stretched. What would need more than that can do stays.
+    /// Of all sounds and warp markers in clips and a range the nearest to each line goes
+    /// there, and what lies between is stretched. What would need more than that can do
+    /// stays. A clip where nothing moves is not touched.
     /// Returns what moves for `move_warps`, and how many stay. `found` holds, for each
     /// track, the transients of the recordings of its clips.
     pub(super) fn events_to<T: AsRef<[Transient]>>(
@@ -78,47 +70,51 @@ impl Session {
                     *own = new.min(*own);
                 }
             }
-            let goes = best.into_values().map(|(_, from, to)| (from, to));
-            let goes = goes.collect::<BTreeMap<_, _>>();
-            let held = |from: u64, to: u64, fixed| Held {
-                source: map.source((from - clip.start + first) as f64).round() as i64,
-                from,
-                to,
-                fixed,
-            };
-            let mut line = vec![held(clip.start, clip.start, true)];
-            for (at, mark) in all {
-                match goes.get(&at) {
-                    Some(to) => line.push(held(at, *to, mark)),
-                    None if mark => line.push(held(at, at, true)),
-                    None => {}
+            // As places of its file. What has its marker where it goes stays as it is.
+            let file = |at: u64| (at - clip.start + first) as i64;
+            let mut goes = BTreeMap::new();
+            for (_, from, to) in best.into_values() {
+                if !(clip.start + 1..clip.end()).contains(&to) {
+                    stay += 1;
+                } else if from != to || marks.binary_search(&from).is_err() {
+                    goes.insert(file(from), file(to));
                 }
             }
-            line.push(held(clip.end(), clip.end(), true));
-            // Until all fits, the one that goes further gives way.
-            let mut n = 1;
-            while n < line.len() {
-                let pair = [&line[n - 1], &line[n]];
-                let far = pair.map(|h| h.from.abs_diff(h.to));
-                let marks = pair.map(|h| (h.source, h.to as i64));
-                if far == [0, 0] || Map(marks.to_vec()).check().is_ok() {
-                    n += 1;
-                    continue;
+            loop {
+                // One that holds still is only needed beside one that moves.
+                let all = goes.keys().copied().chain(marks.iter().map(|m| file(*m)));
+                let all = all.collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+                let moves = |at: &i64| goes.get(at).is_some_and(|to| to != at);
+                let bare = |n: usize| !all[n.saturating_sub(1)..].iter().take(3).any(moves);
+                let idle = (0..all.len()).filter(|n| bare(*n)).map(|n| all[n]);
+                let idle = idle.collect::<BTreeSet<_>>();
+                goes.retain(|from, _| !idle.contains(from));
+                // Until all fits, the one that goes further gives way.
+                let from = goes.iter().map(|(from, to)| (*to, *from));
+                let from = from.collect::<BTreeMap<_, _>>();
+                let new = map.moved([first as i64, last as i64], &goes);
+                let mut gone = BTreeSet::new();
+                for pair in new.0.windows(2).filter(|m| Map::wrong(m).is_some()) {
+                    let own = || pair.iter().filter_map(|m| Some((m.1, *from.get(&m.1)?)));
+                    if own().any(|(_, from)| gone.contains(&from)) {
+                        continue;
+                    }
+                    match own().max_by_key(|(to, from)| to.abs_diff(*from)) {
+                        Some((_, from)) => drop(gone.insert(from)),
+                        // The clip itself cannot be stretched as it is.
+                        None => gone.extend(goes.keys()),
+                    }
                 }
-                let gone = if far[0] > far[1] { n - 1 } else { n };
-                stay += 1;
-                match line[gone].fixed {
-                    true => line[gone].to = line[gone].from,
-                    false => drop(line.remove(gone)),
+                if gone.is_empty() {
+                    break;
                 }
-                n = gone.saturating_sub(1).max(1);
+                stay += gone.len();
+                goes.retain(|from, _| !gone.contains(from));
             }
-            let ends = [clip.start, clip.end()];
-            let moved = line.iter().filter(|h| !ends.contains(&h.from));
-            let moved = moved.filter(|h| !h.fixed || h.from != h.to);
-            let moved = moved.map(|h| (h.from, h.to)).collect::<Vec<_>>();
-            if !moved.is_empty() {
-                out.insert((t, c), moved);
+            if !goes.is_empty() {
+                let place = |at: &i64| *at as u64 - first + clip.start;
+                let moved = goes.iter().map(|(from, to)| (place(from), place(to)));
+                out.insert((t, c), moved.collect());
             }
         }
         if !any {
