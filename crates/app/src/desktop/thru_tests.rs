@@ -1063,6 +1063,7 @@ fn a_control_that_was_turned_does_not_end_a_note_later() -> Result<()> {
 fn a_note_goes_on_behind_a_change_of_what_all_wait_for() -> Result<()> {
     use brotools_engine::plugins::Insert;
     let mut keys = Keys::new()?;
+    keys.room.press(keys.synth, arm::Press::Timing);
     // This one makes all others wait.
     let other = second(&mut keys, vec![Insert::new("limiter")]);
     keys.room.studio.ears.stale();
