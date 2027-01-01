@@ -465,6 +465,12 @@ impl Unit for Audio {
     fn place(&mut self, places: &Places) {
         self.places = *places;
     }
+    fn accepts_notes(&self) -> bool {
+        self.plugin
+            .ports
+            .iter()
+            .any(|p| p.input && p.notes && matches!(p.kind,Kind::Events(room) if room>0))
+    }
     fn strike(&mut self, own: &Strike) {
         self.notes.push(*own);
     }
