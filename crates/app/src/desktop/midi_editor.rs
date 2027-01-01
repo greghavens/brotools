@@ -271,7 +271,9 @@ pub(super) struct Editor {
     /// The Timeline selection as that began.
     timed: Range<u64>,
     pub hover: Option<(u64, u8)>,
-    /// It shows pages with staves, as the Score Editor.
+    /// Preserve the roll zoom while the MIDI window displays notation.
+    roll_width: Option<f32>,
+    /// Whether this is the dedicated Score Editor window.
     pub score: bool,
     /// Those pages, unless they are being drawn.
     pub sheet: Option<Box<score_editor::Sheet>>,
@@ -329,6 +331,7 @@ impl Editor {
             timed: 0..0,
             hover: None,
             score: false,
+            roll_width: None,
             sheet: None,
         }
     }
@@ -370,6 +373,7 @@ enum Ask {
     Operations,
     Events,
     Score,
+    Notation,
     Twin,
     Target,
     Command(Do),
@@ -849,7 +853,7 @@ impl Studio {
             self.midi_tracks(ui, place, ed);
             body.min.x = place.right() + 4.;
         }
-        if ed.score {
+        if ed.sheet.is_some() {
             let any = !ed.hand.chosen.is_empty();
             let holds = self.editors.held.is_some();
             let unmute = self.notes_muted(ed);
@@ -867,6 +871,18 @@ impl Studio {
             Some(Ask::Insert(kind)) => self.insert_from_notes(ed, kind),
             Some(Ask::Operations) => self.operations(ui.ctx(), None),
             Some(Ask::Events) => self.open_event_list(ed.pencil.first().copied()),
+            Some(Ask::Notation) => {
+                if !ed.score {
+                    if let Some(wide) = ed.roll_width.take() {
+                        ed.sheet = None;
+                        ed.wide = wide;
+                    } else {
+                        ed.roll_width = Some(ed.wide);
+                        ed.sheet = Some(Box::default());
+                        ed.wide = 45.;
+                    }
+                }
+            }
             Some(Ask::Twin) => {
                 let id = self.editors.next;
                 self.editors.next += 1;
@@ -1967,9 +1983,18 @@ impl Studio {
                 Part::Switches => self.midi_switches(ui, o, ed, asked),
                 Part::Notation => {
                     let place = at(o, 9., 7., 20., 31.);
-                    let help = "Notation view is not available yet";
-                    key(ui, place, Key::new("Notation", help).enabled(false));
-                    icons::mark(ui, place, "note-eighth", LABEL.gamma_multiply(0.4));
+                    let help = if ed.sheet.is_some() {
+                        "Show piano roll"
+                    } else {
+                        "Display notation"
+                    };
+                    let toggle = Key::new("Notation", help)
+                        .lit(ed.sheet.is_some(), PICKED)
+                        .enabled(!ed.score);
+                    if key(ui, place, toggle).clicked() {
+                        *asked = Some(Ask::Notation);
+                    }
+                    icons::mark(ui, place, "note-eighth", LABEL);
                 }
                 Part::Tools => self.midi_tools(ui, o, ed),
                 Part::Modes => midi_modes(ui, o, ed),
@@ -2644,7 +2669,14 @@ fn notes_menu(
         *asked = Some(Ask::Events);
         ui.close();
     }
-    ui.add_enabled(false, egui::Button::new("Display Notation"));
+    if !ed.score
+        && ui
+            .selectable_label(ed.roll_width.is_some(), "Display Notation")
+            .clicked()
+    {
+        *asked = Some(Ask::Notation);
+        ui.close();
+    }
 }
 /// A scroll bar along the longer side of a place. Positions are parts of the
 /// whole. Returns where the view begins once it was moved.
