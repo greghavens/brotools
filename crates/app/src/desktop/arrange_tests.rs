@@ -428,6 +428,12 @@ fn place(words: &Words, name: &str) -> Pos2 {
 #[test]
 fn the_menu_hides_and_shows_groups() {
     let mut bar = Bar::new(1920.);
+    let words = bar.frame(vec![]);
+    place(&words, "DLY");
+    let before = bar.studio.delays.indicator(true);
+    let off = bar.studio.delays.indicator(false);
+    assert_ne!(before.0, off.0);
+    assert_eq!(off.1, "Delay Compensation off");
     let shown = bar.click(pos2(1920. - 7., 8.));
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("preferences.json");
