@@ -47,17 +47,31 @@ struct Line {
     error: Option<String>,
 }
 
+/// Calls what it is given, or does not.
+pub type Gate<'a> = &'a dyn Fn(&mut dyn FnMut());
 /// A surface with its ports. Times are measured from any fixed start.
 pub struct Driver<P> {
     ports: P,
     surface: Surface,
     lines: Vec<Line>,
     reopen: bool,
+    /// How often a port was opened or lost.
+    changes: usize,
+}
+/// Nothing is driven and lit where nothing can be sent.
+fn heard_only(profile: &crate::Profile, mut outputs: impl Iterator<Item = bool>) -> crate::Profile {
+    let mut profile = profile.clone();
+    if profile.protocol == crate::Protocol::Midi && outputs.any(|there| !there) {
+        profile.motor = false;
+        profile.controls.iter_mut().for_each(|c| c.feedback = false);
+    }
+    profile
 }
 impl<P: Ports> Driver<P> {
     /// Takes one pair of ports for each unit, in order from the left.
     pub fn new(mut ports: P, profile: &crate::Profile, pairs: Vec<Pair>) -> Result<Self, String> {
-        let surface = Surface::new(profile)?;
+        let outputs = pairs.iter().map(|p| !p.output.is_empty());
+        let surface = Surface::new(&heard_only(profile, outputs))?;
         if pairs.len() != surface.units() {
             let (want, got) = (surface.units(), pairs.len());
             return Err(format!(
@@ -75,6 +89,7 @@ impl<P: Ports> Driver<P> {
         Ok(Self {
             ports,
             surface,
+            changes: 0,
             lines: pairs.into_iter().map(line).collect(),
             // Only these answer all the time, so only there is silence a sign.
             reopen: matches!(
@@ -95,8 +110,43 @@ impl<P: Ports> Driver<P> {
         self.lose(unit, Duration::ZERO, None);
     }
 
+    /// What the units send while the user teaches them, and what ends with that. None of
+    /// it does anything. None if a port was opened or lost meanwhile.
+    pub fn listen(&mut self, now: Duration) -> (Option<Vec<u8>>, Vec<Event>) {
+        let (mut heard, before) = (vec![], self.changes);
+        for unit in 0..self.lines.len() {
+            self.surface.disconnect(unit);
+        }
+        let events = self.take(now, Some(&mut heard), &|heed| heed());
+        ((self.changes == before).then_some(heard), events)
+    }
+    /// Goes on with what the units were taught. Their ports stay open.
+    pub fn take_up(&mut self, profile: &crate::Profile, now: Duration) -> Result<(), String> {
+        let outputs = self.lines.iter().map(|l| !l.pair.output.is_empty());
+        let mut surface = Surface::new(&heard_only(profile, outputs))?;
+        if surface.units() != self.lines.len() {
+            return Err("the number of units has changed".into());
+        }
+        surface.follow(&mut self.surface);
+        surface.events();
+        self.surface = surface;
+        for unit in 0..self.lines.len() {
+            if self.lines[unit].port.is_some() {
+                self.surface.connect(unit, now);
+            }
+        }
+        Ok(())
+    }
     /// Opens missing ports and collects what the units have done.
     pub fn poll(&mut self, now: Duration) -> Vec<Event> {
+        self.take(now, None, &|heed| heed())
+    }
+    /// The same, but `gate` is asked about each batch right before that does anything, and
+    /// calls what it is given if it may.
+    pub fn poll_through(&mut self, now: Duration, gate: Gate) -> Vec<Event> {
+        self.take(now, None, gate)
+    }
+    fn take(&mut self, now: Duration, mut heard: Option<&mut Vec<u8>>, gate: Gate) -> Vec<Event> {
         for unit in 0..self.lines.len() {
             let line = &mut self.lines[unit];
             if line.port.is_none() && now >= line.next {
@@ -107,6 +157,7 @@ impl<P: Ports> Driver<P> {
                         line.port = Some(port);
                         line.next = now + CHECK;
                         line.error = None;
+                        self.changes += 1;
                         self.surface.connect(unit, now);
                     }
                     Err(e) => line.error = Some(e),
@@ -121,7 +172,10 @@ impl<P: Ports> Driver<P> {
                 state = port.check();
             }
             // What arrived before a fault still counts.
-            self.surface.receive(unit, &bytes, now);
+            match &mut heard {
+                Some(heard) => heard.extend(&bytes),
+                None => gate(&mut || self.surface.receive(unit, &bytes, now)),
+            }
             if self.surface.answered(unit) {
                 line.answered = now;
             } else if self.reopen && now.saturating_sub(line.answered) >= REOPEN {
@@ -153,6 +207,7 @@ impl<P: Ports> Driver<P> {
         line.port = None;
         line.next = next;
         line.error = error;
+        self.changes += 1;
         self.surface.disconnect(unit);
     }
 }

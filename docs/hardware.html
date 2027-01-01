@@ -74,6 +74,8 @@
 <p>The control boards on this page are built from the makers' published documents and tested with simulated devices. Nobody has confirmed the real units yet, and no audio interface has been measured either. If you have one, please tell us on <a href="https://github.com/greghavens/brotools/issues">GitHub</a> how it works, with its model and your system. Reports of trouble help as much as good news.</p>
 <h2 id="audio-interfaces">Audio interfaces</h2>
 <p>Bro Tools uses every audio device that your system offers. It needs no driver of its own, and no maker or model is left out on purpose. Choose yours in <strong>Setup → Playback Engine…</strong>. <strong>Setup → Hardware…</strong> shows what it can do.</p>
+<figure class="shot"><img src="img/playback-engine-1040.webp" srcset="img/playback-engine-1040.webp 1040w" sizes="(max-width: 860px) 92vw, 720px" width="1040" height="640" alt="The Audio I/O dialog with an eight-channel interface chosen as input and output, and a requested buffer of 128." loading="lazy"></figure>
+<figure class="shot"><img src="img/hardware-setup-1240.webp" srcset="img/hardware-setup-1000.webp 1000w, img/hardware-setup-1240.webp 1240w" sizes="(max-width: 860px) 92vw, 720px" width="1240" height="500" alt="Hardware Setup with the details of an interface: 8 inputs, 8 outputs, its sample rates and its buffer sizes." loading="lazy"></figure>
 <table>
 <thead><tr><th scope="col">System</th><th scope="col">Goes through</th><th scope="col">Good to know</th></tr></thead>
 <tbody>
@@ -90,6 +92,7 @@
 </ul>
 <h2 id="control-surfaces">Control surfaces</h2>
 <p>Choose your board in <strong>Setup → Peripherals…</strong> on <strong>MIDI Controllers</strong>, pick its ports and click <strong>Connect</strong>. Bro Tools remembers it. Up to eight boards can be connected, and one of them can have up to 16 units side by side, each with eight strips and ports of its own. The <a href="getting-started.html#quickstart-board">Quickstart</a> has two worked examples.</p>
+<figure class="shot"><img src="img/board-list-1160.webp" srcset="img/board-list-1000.webp 1000w, img/board-list-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="640" alt="The MIDI Controllers page with its list of boards open." loading="lazy"></figure>
 <p>What a board can do depends on the language it speaks:</p>
 <table>
 <thead><tr><th scope="col">Language</th><th scope="col">Faders</th><th scope="col">Display and meters</th><th scope="col">Transport and more</th></tr></thead>
@@ -157,8 +160,10 @@
 </table>
 <h3 id="digidesign">Desks by Digidesign</h3>
 <p>ProControl, Control 24, C24 and D-Command have a network protocol of their own. Bro Tools does not speak it. They are meant to be used through V-Control Pro by Neyrinck, a separate program for Mac and Windows. How to set it up is in <a href="recording.html#digidesign-desks">Recording</a>.</p>
+<figure class="shot"><img src="img/board-units-1180.webp" srcset="img/board-units-1000.webp 1000w, img/board-units-1180.webp 1180w" sizes="(max-width: 860px) 92vw, 720px" width="1180" height="670" alt="Control 24 through a bridge, set up as three units with a port of V-Control for each." loading="lazy"></figure>
 <h3 id="osc-tablet">A tablet as a board</h3>
 <p>With an app such as TouchOSC or Open Stage Control you build a board of your own. Choose <strong>OSC tablet</strong> and type the address and port that Bro Tools listens on, and those of the tablet. It has eight strips, and each control has an address:</p>
+<figure class="shot"><img src="img/osc-tablet-1160.webp" srcset="img/osc-tablet-1000.webp 1000w, img/osc-tablet-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="560" alt="OSC tablet with the address and port that Bro Tools listens on, and those of the tablet." loading="lazy"></figure>
 <ul>
   <li><code>/strip/1/fader</code> to <code>/strip/8/fader</code>, and in the same way <code>touch</code>, <code>pan</code>, <code>select</code>, <code>solo</code>, <code>mute</code> and <code>arm</code>. <code>name</code>, <code>value</code> and <code>meter</code> are sent to the tablet.</li>
   <li><code>/button/play</code>, and in the same way <code>stop</code>, <code>record</code>, <code>rewind</code>, <code>forward</code>, <code>to_start</code>, <code>to_end</code>, <code>loop</code>, <code>bank_left</code>, <code>bank_right</code>, <code>channel_left</code>, <code>channel_right</code>, <code>undo</code> and <code>save</code>.</li>
@@ -166,15 +171,26 @@
 </ul>
 <p>A button sends 1 when it is pressed and 0 when it is let go. Its light comes back at the same address with <code>/light</code> behind it.</p>
 <h3 id="other-controllers">Another controller</h3>
-<p>If yours is not in the list and has a Mackie Control mode, choose <strong>Mackie Control</strong>. If it has a HUI mode, choose <strong>HUI</strong>. A controller with neither cannot be taught yet: there is no window for that.</p>
+<p>If yours is not in the list and has a Mackie Control mode, choose <strong>Mackie Control</strong>. If it has a HUI mode, choose <strong>HUI</strong>. You can teach a controller that has neither:</p>
+<ol>
+  <li>In <strong>Setup → Peripherals… → MIDI Controllers</strong>, choose <strong>My own controller</strong>, its ports and <strong>Connect</strong>. <strong>Send to</strong> can stay empty.</li>
+  <li>Click what you want to teach, for example the fader of strip 1, and move that control. The page shows what it sends, such as <code>CC 7, channel 1</code>. Turn a knob to the right and back, so that Bro Tools can tell whether it has ends. Where that is not certain, as with most wheels, it asks how the knob turns, and the knob does nothing until you choose.</li>
+  <li>If a knob or a button does not work as it should, choose another way to read it beside <strong>Clear</strong>.</li>
+  <li>Type a name and click <strong>Done</strong>.</li>
+</ol>
+<p>You can teach faders, knobs, mute, solo, record enable and select for up to 16 strips, the transport, the bank and channel buttons and a wheel for the cursor. While the page is open, the controller controls nothing. A fader without a motor does nothing until it meets the level on the screen, so the sound does not jump.</p>
+<p><strong>Teach…</strong> opens the page again. <strong>Export…</strong> saves the controller as a file, and <strong>Import…</strong> beside <strong>My own controller</strong> reads one.</p>
 <h2 id="keyboards">MIDI keyboards</h2>
 <p>Every keyboard, pad or controller that your system shows as a MIDI input can play <a href="recording.html#record-midi">instrument tracks</a>. Tick it in <strong>Setup → MIDI → Input Devices…</strong>. Up to 32 can be on at once. A port plays notes or belongs to a control board, not both.</p>
+<figure class="shot"><img src="img/input-devices-900.webp" srcset="img/input-devices-900.webp 900w" sizes="(max-width: 860px) 92vw, 720px" width="900" height="320" alt="MIDI Input Enable with Stage Keys ticked and open, and Drum Pads not ticked." loading="lazy"></figure>
 <h2 id="timecode">Timecode and other machines</h2>
 <ul>
   <li><strong>MIDI Timecode.</strong> Bro Tools follows it, or sends it while the session plays.</li>
   <li><strong>MIDI Machine Control.</strong> Bro Tools starts, stops and locates other machines, or does as they say.</li>
 </ul>
 <p>Both are in <strong>Setup → Peripherals…</strong>, on <strong>Synchronization</strong> and <strong>Machine Control</strong>. <a href="recording.html#timecode">Follow timecode, and lead others</a> explains them. Timecode as an audio signal (LTC) and MIDI Beat Clock are not there yet.</p>
+<figure class="shot"><img src="img/synchronization-1160.webp" srcset="img/synchronization-1000.webp 1000w, img/synchronization-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="500" alt="The Synchronization page with a port to read timecode from and a freewheel of 8 frames." loading="lazy"></figure>
+<figure class="shot"><img src="img/machine-control-1160.webp" srcset="img/machine-control-1000.webp 1000w, img/machine-control-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="590" alt="The Machine Control page: Bro Tools runs the machine on the chosen port." loading="lazy"></figure>
 <h2 id="not-working">What does not work, and why</h2>
 <ul>
   <li><strong>EUCON.</strong> The language of the boards by Avid is closed. S1, S3, Dock and the Artist series can be used on Mac and Windows, as Avid's EuControl translates for them. There is no EuControl for Linux.</li>
