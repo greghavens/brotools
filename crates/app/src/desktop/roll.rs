@@ -642,7 +642,12 @@ impl Pane<'_> {
                 let Some(r) = self.place(t, n).filter(|r| r.intersects(self.area)) else {
                     continue;
                 };
-                let color = tint(t, n.velocity);
+                let muted = self.events(t)[n.on].muted();
+                let color = if muted {
+                    C::from_gray(78)
+                } else {
+                    tint(t, n.velocity)
+                };
                 let on = hand.chosen.contains(&(t, n.on));
                 let (face, rim) = match on {
                     true => (C::from_gray(16), C::WHITE),
@@ -655,6 +660,9 @@ impl Pane<'_> {
                 if self.rows.high >= 5. {
                     let rim = Stroke::new(1_f32, rim);
                     p.rect_stroke(r, 1., rim, egui::StrokeKind::Inside);
+                }
+                if muted {
+                    p.hline(r.x_range(), r.center().y, (1., C::from_gray(164)));
                 }
                 let words = label(n.key, n.velocity);
                 if !words.is_empty() && self.rows.high >= 9. && r.width() > 18. {
