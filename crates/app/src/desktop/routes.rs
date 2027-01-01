@@ -16,6 +16,8 @@ pub(super) struct Editor {
     pub draft: Session,
     /// The outputs as they are typed. They reach the draft when their page is left.
     pub outputs: paths::Outputs,
+    inputs: equipment::Paths,
+    inserts: equipment::Paths,
     pub page: Page,
     name: String,
     pub error: String,
@@ -24,8 +26,10 @@ pub(super) struct Editor {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
+    Input,
     Output,
     Bus,
+    Insert,
 }
 
 /// A text at the left of a column that is as wide in every row.
@@ -50,14 +54,14 @@ impl Studio {
     fn count_channels(&mut self, page: Page) {
         // A scan may open devices, which no recording should notice.
         let quiet = self.tape.live.is_none();
-        if page == Page::Output && quiet && self.io.width(false).is_none() {
+        if page != Page::Bus && quiet && self.io.width(page == Page::Input).is_none() {
             self.io.scan();
         }
     }
     pub(super) fn routes_changed(&self) -> bool {
         self.routes
             .as_ref()
-            .is_some_and(|r| Some(&r.draft) != self.doc.as_ref() || r.outputs.changed(&r.draft))
+            .is_some_and(|r| Some(&r.draft) != self.doc.as_ref() || r.is_open())
     }
     pub(super) fn routing_window(&mut self, ctx: &egui::Context) {
         let Some(mut editor) = self.routes.take() else {
@@ -67,24 +71,34 @@ impl Studio {
         let mut apply = false;
         let before = editor.page;
         let main = self.io.output_pick.unwrap_or(audio_io::Pick::MAIN);
-        let wide = self.io.width(false);
+        let [wide, ins] = [false, true].map(|input| self.io.width(input));
+        let both = wide.zip(ins).map(|(a, b)| a.min(b));
         egui::Modal::new("mix-routing".into()).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 110.).clamp(650., 960.));
             ui.horizontal(|ui| {
                 ui.heading("I/O Setup");
                 ui.separator();
                 let mut page = editor.page;
-                ui.selectable_value(&mut page, Page::Output, "Output");
-                ui.selectable_value(&mut page, Page::Bus, "Bus");
+                for (to, name) in [
+                    (Page::Input, "Input"),
+                    (Page::Output, "Output"),
+                    (Page::Bus, "Bus"),
+                    (Page::Insert, "Insert"),
+                ] {
+                    ui.selectable_value(&mut page, to, name);
+                }
                 if page != editor.page {
                     editor.turn_to(page);
                 }
                 ui.separator();
-                if editor.page == Page::Output {
-                    editor
-                        .outputs
-                        .buttons(ui, &editor.draft, main, wide.unwrap_or(0));
-                    return;
+                match editor.page {
+                    Page::Output => {
+                        let wide = wide.unwrap_or(0);
+                        return editor.outputs.buttons(ui, &editor.draft, main, wide);
+                    }
+                    Page::Input => return editor.inputs.buttons(ui, main, ins.unwrap_or(0)),
+                    Page::Insert => return editor.inserts.buttons(ui, main, both.unwrap_or(0)),
+                    Page::Bus => {}
                 }
                 let field =
                     ui.add(egui::TextEdit::singleline(&mut editor.name).hint_text("New bus name"));
@@ -98,6 +112,8 @@ impl Studio {
                 Page::Output => {
                     "Click the grid to choose the channels of an output. Apply stops playback."
                 }
+                Page::Input => "Click the grid to choose the channels of an input. Its name shows where inputs are chosen.",
+                Page::Insert => "Audio goes to your equipment on these outputs, and comes back on the inputs with the same numbers.",
                 Page::Bus => "Pre bypasses gain, pan and automation. Apply stops playback.",
             });
             ui.separator();
@@ -112,9 +128,14 @@ impl Studio {
                         editor.outputs.grid(ui, main, wide);
                     }
                     Page::Bus => editor.strips(ui),
+                    Page::Input => editor.inputs.grid(ui, ins),
+                    Page::Insert => editor.inserts.grid(ui, both),
                 });
             ui.separator();
             if let Some(text) = editor.outputs.warning(&editor.draft) {
+                ui.colored_label(C::LIGHT_RED, text);
+            }
+            if let Some(text) = editor.inserts.warning(&editor.draft, main) {
                 ui.colored_label(C::LIGHT_RED, text);
             }
             ui.horizontal(|ui| {
@@ -165,6 +186,8 @@ impl Editor {
     fn new(draft: Session, page: Page) -> Self {
         Self {
             outputs: paths::Outputs::of(&draft),
+            inputs: equipment::Paths::of(&draft.grouping.hardware.inputs, false),
+            inserts: equipment::Paths::of(&draft.grouping.hardware.inserts, true),
             draft,
             page,
             name: String::new(),
@@ -193,13 +216,28 @@ impl Editor {
     /// Has the draft take the outputs, or says why it cannot.
     fn settle(&mut self) -> bool {
         self.error.clear();
-        match self.outputs.settle(&mut self.draft) {
+        let done = self.outputs.settle(&mut self.draft);
+        match done.and_then(|()| self.settle_paths()) {
             Ok(()) => true,
             Err(e) => {
                 self.error = e.to_string();
                 false
             }
         }
+    }
+    /// Something was typed that the draft does not have yet.
+    fn is_open(&self) -> bool {
+        let own = &self.draft.grouping.hardware;
+        let paths = self.inputs.changed(&own.inputs) || self.inserts.changed(&own.inserts);
+        paths || self.outputs.changed(&self.draft)
+    }
+    fn settle_paths(&mut self) -> Result<()> {
+        let inputs = self.inputs.tidy().into_iter().map(|(_, p)| p).collect();
+        self.draft.set_hardware(inputs, self.inserts.tidy())?;
+        let own = &self.draft.grouping.hardware;
+        self.inputs = equipment::Paths::of(&own.inputs, false);
+        self.inserts = equipment::Paths::of(&own.inserts, true);
+        Ok(())
     }
     fn turn_to(&mut self, page: Page) {
         if self.settle() {
