@@ -9,7 +9,7 @@ use brotools_engine::{Result, Session};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Longest name the original shows in full is not known. The reader stops here.
-const LONGEST: usize = 255;
+pub(super) const LONGEST: usize = 255;
 
 fn text(name: &str) -> Vec<u8> {
     let size = (name.len() as u32).to_le_bytes();
