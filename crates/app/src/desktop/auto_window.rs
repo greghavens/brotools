@@ -2,6 +2,7 @@
 //! is safe from them. A control that may not be written plays as in read mode.
 use super::*;
 use brotools_engine::Part;
+use riding::preview::Recall;
 use riding::{Riding, What, to::To};
 use skin::*;
 use window::plate;
@@ -118,7 +119,15 @@ impl Studio {
     pub(super) fn set_writing(&mut self, next: Writing) {
         self.advance();
         self.riding.writing = next;
+        let audition = self.riding.memory.previewed() || self.riding.memory.sounds();
+        if audition && let Some(doc) = &self.doc {
+            self.riding.prune_memory(doc);
+        }
         self.hold_back(|riding, doc, i, what| riding.bar(doc, i, what).is_some());
+        if audition {
+            self.mix();
+            self.update_inserts();
+        }
         self.ready_writes();
     }
     /// Keeps a part of a track from being written, or lets it be.
@@ -166,17 +175,22 @@ impl Studio {
         let writes = Type::ALL.map(|(one, ..)| self.riding.writes_now(|w| Type::of(w) == one));
         let free = free && self.doc.is_some();
         let (mut next, mut on_stop, mut far) = (now, self.riding.on_stop, None);
+        let mut recall = None;
         let mut join = None;
         let (stays, key) = window::show(ctx, &shell, |ui| {
             let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
             ui.add_enabled_ui(free, |ui| {
                 next = face(ui, all, now, writes);
                 join = join_button(ui, all, self.riding.auto_join);
+                recall = recall_buttons(ui, all, &self.riding.memory);
                 far = reaches(ui, all, writes.contains(&true), &mut on_stop).or(far);
             });
         });
         self.floats.automation = stays;
         self.riding.on_stop = on_stop;
+        if let Some((act, keys)) = recall {
+            self.recall_automation(act, keys);
+        }
         if let Some(manual) = join {
             self.auto_join(manual);
         }
@@ -188,6 +202,86 @@ impl Studio {
         }
         key
     }
+}
+fn recall_buttons(
+    ui: &mut egui::Ui,
+    all: Rect,
+    m: &riding::preview::Memory,
+) -> Option<(Recall, egui::Modifiers)> {
+    let mut chosen = None;
+    let modifier = ui.ctx().format_modifiers(egui::Modifiers::COMMAND);
+    let preview = format!(
+        "Audition controls without writing · {modifier}-click to compare · Alt for all, Alt+Shift for selected tracks"
+    );
+    for (act, y, punch, name, help, on, enabled) in [
+        (
+            Recall::Preview,
+            299.,
+            false,
+            "Preview",
+            preview.as_str(),
+            m.enabled,
+            true,
+        ),
+        (
+            Recall::Capture,
+            319.,
+            false,
+            "Capture",
+            "Remember writing or previewed controls · Alt for all, Alt+Shift for selected tracks",
+            m.captured(),
+            true,
+        ),
+        (
+            Recall::PunchPreview,
+            299.,
+            true,
+            "Punch Preview",
+            "Write previewed controls or prime them for playback",
+            m.previewed(),
+            m.previewed() && !m.suspended,
+        ),
+        (
+            Recall::PunchCapture,
+            319.,
+            true,
+            "Punch Capture",
+            "Recall captured controls into Preview or punch them",
+            m.captured(),
+            m.captured(),
+        ),
+    ] {
+        let (x, width, size) = if punch {
+            (71., 26., 7.5)
+        } else {
+            (4., 65., 10.)
+        };
+        let place = Rect::from_min_size(all.min + vec2(x, y), vec2(width, 17.));
+        let color = if matches!(act, Recall::Preview) && m.suspended {
+            C::from_rgb(206, 143, 35)
+        } else {
+            C::from_rgb(34, 149, 67)
+        };
+        let face = Key::new(name, help)
+            .lit(on, color)
+            .enabled(ui.is_enabled() && enabled);
+        let press = key(ui, place, face);
+        let ink = if enabled {
+            LABEL
+        } else {
+            LABEL.gamma_multiply(0.45)
+        };
+        let word = if punch {
+            "PUNCH".to_owned()
+        } else {
+            name.to_uppercase()
+        };
+        text(ui, place.center(), Align2::CENTER_CENTER, size, ink, &word);
+        if press.clicked() {
+            chosen = Some((act, window::click_keys(&press)));
+        }
+    }
+    chosen
 }
 /// Command-click joins now without changing automatic recall.
 fn join_button(ui: &mut egui::Ui, all: Rect, on: bool) -> Option<bool> {
@@ -252,15 +346,7 @@ fn face(ui: &mut egui::Ui, all: Rect, now: Writing, writes: [bool; Type::ALL.len
             word,
         );
     };
-    for (y, wide, word, name) in [
-        (278., 94., "AUTO MATCH", "AutoMatch"),
-        (299., 65., "PREVIEW", "Preview"),
-        (319., 65., "CAPTURE", "Capture"),
-    ] {
-        later(ui, [4., y, wide], word, name);
-    }
-    later(ui, [71., 299., 26.], "PUNCH", "Punch Preview");
-    later(ui, [71., 319., 26.], "PUNCH", "Punch Capture");
+    later(ui, [4., 278., 94.], "AUTO MATCH", "AutoMatch");
     next
 }
 

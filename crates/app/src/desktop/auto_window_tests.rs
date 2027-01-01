@@ -43,6 +43,110 @@ fn bars() -> [(&'static str, Set); 3] {
 }
 
 #[test]
+fn capture_all_can_remember_read_but_normal_punch_cannot_write_it() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Read);
+    room.studio
+        .recall_automation(Recall::Capture, egui::Modifiers::ALT);
+    assert!(room.studio.riding.memory.captured());
+    let before = doc(&room).tracks[0].clone();
+    room.studio
+        .recall_automation(Recall::PunchCapture, egui::Modifiers::NONE);
+    assert_eq!(doc(&room).tracks[0], before);
+    mode(&mut room, 0, AutomationMode::Touch);
+    room.studio
+        .recall_automation(Recall::Preview, egui::Modifiers::NONE);
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    near(shown(&room, 0), 0.5);
+    room.studio
+        .recall_automation(Recall::PunchCapture, egui::Modifiers::NONE);
+    near(shown(&room, 0), 1.);
+    Ok(())
+}
+#[test]
+fn barring_a_control_cancels_audition_and_blocks_recall() -> Result<()> {
+    for (_, bar) in bars() {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, AutomationMode::Latch);
+        let none = egui::Modifiers::NONE;
+        room.studio.recall_automation(Recall::Preview, none);
+        pull(&mut room, 0, 0.5);
+        release(&mut room);
+        room.studio.recall_automation(Recall::Capture, none);
+        bar(&mut room.studio, true);
+        room.studio.recall_automation(Recall::PunchCapture, none);
+        assert!(!room.studio.riding.memory.previewed());
+        bar(&mut room.studio, false);
+        near(shown(&room, 0), 1.);
+    }
+    Ok(())
+}
+#[test]
+fn preview_keeps_the_session_until_punch() -> Result<()> {
+    let none = egui::Modifiers::NONE;
+    for primed in [false, true] {
+        let mut room = Room::new()?;
+        mode(&mut room, 0, AutomationMode::Touch);
+        let before = doc(&room).clone();
+        let undo = steps(&room);
+        room.studio.recall_automation(Recall::Preview, none);
+        pull(&mut room, 0, 0.5);
+        release(&mut room);
+        near(shown(&room, 0), 0.5);
+        room.studio.recall_automation(Recall::Capture, none);
+        pull(&mut room, 0, 0.25);
+        release(&mut room);
+        near(shown(&room, 0), 0.25);
+        room.studio
+            .recall_automation(Recall::Preview, egui::Modifiers::COMMAND);
+        near(shown(&room, 0), 1.);
+        room.studio.recall_automation(Recall::PunchCapture, none);
+        near(shown(&room, 0), 0.5);
+        assert_eq!(doc(&room), &before);
+        assert_eq!(steps(&room), undo);
+        if primed {
+            room.studio.recall_automation(Recall::Preview, none);
+            room.studio.recall_automation(Recall::PunchCapture, none);
+        }
+        room.play()?;
+        room.step(10);
+        room.studio.meters.clear();
+        room.step(5);
+        let [start, end] = room.level(0);
+        assert!(
+            (shown(&room, 0) - 0.5).abs() < 0.01,
+            "primed={primed} previewed={} input={start:?} output={end:?}",
+            room.studio.riding.memory.previewed()
+        );
+        let staged = room.studio.riding.staged(doc(&room));
+        near(staged.tracks[0].level_at(room.studio.cursor), 0.5);
+        assert!(
+            (end[0] / start[0] - 0.5).abs() < 0.01,
+            "primed={primed} input={start:?} output={end:?}"
+        );
+
+        if !primed {
+            assert_eq!(doc(&room), &before);
+            assert!(!room.studio.riding.writes_now(|_| true));
+            room.studio.recall_automation(Recall::PunchPreview, none);
+        }
+        room.step(20);
+        let last = room.studio.cursor;
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        assert_eq!(track.props.automation.mode, AutomationMode::Latch);
+        near(track.level_at(last - 512), 0.5);
+        near(track.level_at(128), if primed { 0.5 } else { 1. });
+        room.studio.run(Action::Undo(false))?;
+        assert_eq!(
+            doc(&room).tracks[0].gain_points,
+            before.tracks[0].gain_points
+        );
+    }
+    Ok(())
+}
+#[test]
 fn a_held_fader_is_written_only_until_it_is_barred() -> Result<()> {
     for (name, bar) in bars() {
         for how in [AutomationMode::Touch, AutomationMode::Latch] {
@@ -416,6 +520,9 @@ fn click(window: &mut Window, at: egui::Pos2, modifiers: egui::Modifiers) {
                     let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
                     let now = studio.riding.writing;
                     let next = face(ui, all, now, [false; Type::ALL.len()]);
+                    if let Some((act, keys)) = recall_buttons(ui, all, &studio.riding.memory) {
+                        studio.recall_automation(act, keys);
+                    }
                     if let Some(manual) = join_button(ui, all, studio.riding.auto_join) {
                         studio.auto_join(manual);
                     }
@@ -454,8 +561,14 @@ fn the_buttons_turn_what_they_name() -> Result<()> {
     assert!(window.studio.status.contains("previous Latch"));
     click(&mut window, join, none);
     assert!(!window.studio.riding.auto_join);
-    // The rest is not there yet, and does nothing.
-    for y in [160., 180., 220., 240., 286., 306., 326.] {
+    let preview = egui::pos2(40., 306.);
+    click(&mut window, preview, none);
+    assert!(window.studio.riding.memory.enabled);
+    click(&mut window, preview, egui::Modifiers::COMMAND);
+    assert!(window.studio.riding.memory.suspended);
+    click(&mut window, preview, none);
+    assert!(!window.studio.riding.memory.enabled);
+    for y in [160., 180., 220., 240., 286.] {
         click(&mut window, egui::pos2(40., y), none);
         assert_eq!(window.studio.riding.writing, suspended());
     }
