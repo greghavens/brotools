@@ -28,7 +28,7 @@ impl Memory {
     pub(super) fn active(&self) -> bool {
         self.enabled && !self.suspended
     }
-    pub(super) fn sounds(&self) -> bool {
+    pub(in crate::desktop) fn sounds(&self) -> bool {
         !self.prime.is_empty() || self.active() && self.previewed()
     }
     pub(super) fn isolated(&self, i: usize, w: What) -> bool {
@@ -65,7 +65,7 @@ impl Riding {
             .or_else(|| m.prime.get(&(i, w)))?;
         self.eligible(doc, i, w, false).then_some(*value)
     }
-    pub(super) fn prune_memory(&mut self, doc: &Session) {
+    pub(in crate::desktop) fn prune_memory(&mut self, doc: &Session) {
         for preview in [true, false] {
             let mut bank = if preview {
                 std::mem::take(&mut self.memory.preview)
