@@ -388,7 +388,8 @@ pub(crate) struct Ready {
     pub(crate) tail: u32,
     pub(crate) omitted: u32,
     /// What its key input is called, if it has one.
-    pub(crate) key: Option<String>,
+    pub(crate) accepts_notes: bool,
+    key: Option<String>,
     pub(crate) knobs: Vec<Knob>,
     /// Its first state, if that was asked for.
     pub(crate) saved: Option<Saved>,
@@ -471,15 +472,16 @@ pub(crate) fn start(
         }
     };
     let made = (|| {
-        let (latency, tail, omitted, key, knobs) = match next()? {
+        let (latency, tail, omitted, accepts_notes, key, knobs) = match next()? {
             Answer::Ready {
                 version,
                 latency,
                 tail,
                 omitted,
+                accepts_notes,
                 key,
                 knobs,
-            } if version == VERSION => (latency, tail, omitted, key, knobs),
+            } if version == VERSION => (latency, tail, omitted, accepts_notes, key, knobs),
             Answer::Ready { version, .. } => {
                 return Err(format!("the helper speaks version {version}, not {VERSION}").into());
             }
@@ -496,6 +498,7 @@ pub(crate) fn start(
             latency,
             tail,
             omitted,
+            accepts_notes,
             key,
             knobs,
             saved,
@@ -1314,6 +1317,7 @@ pub struct Hosting {
     /// Controls that it left out, and settings that it has no place for.
     left: [usize; 2],
     /// What its key input is called, and whether that is there and has a source.
+    accepts_notes: bool,
     key: Option<String>,
     keyed: bool,
     settings: Arc<Settings>,
@@ -1383,6 +1387,7 @@ impl Hosting {
             }),
             left: [ready.omitted as usize, lost],
             keyed: ready.base.keyed && ready.key.is_some(),
+            accepts_notes: ready.accepts_notes,
             key: ready.key.clone(),
             settings: Arc::new(settings),
             spare: Arc::new(Mutex::new(Spare {
@@ -1811,6 +1816,9 @@ impl Drop for Hosting {
     }
 }
 impl Host for Hosting {
+    fn accepts_notes(&self) -> bool {
+        self.accepts_notes
+    }
     fn latency(&self) -> usize {
         LEAD * BLOCK + self.latency as usize
     }
@@ -1829,6 +1837,9 @@ pub(crate) struct Older {
     pub opens: bool,
 }
 impl Host for Older {
+    fn accepts_notes(&self) -> bool {
+        self.hosting.accepts_notes
+    }
     fn latency(&self) -> usize {
         self.hosting.latency()
     }
