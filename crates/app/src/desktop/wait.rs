@@ -22,7 +22,7 @@ struct Asked {
 pub(super) struct Wait {
     pub on: bool,
     asked: Option<Asked>,
-    /// The project it was asked for, and its Pro Tools file. Save As goes on in
+    /// The project it was asked for, and its PTX file. Save As goes on in
     /// another one.
     project: (PathBuf, Option<PathBuf>),
     /// Where it was to record.
