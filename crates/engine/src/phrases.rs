@@ -963,14 +963,23 @@ impl Session {
         how: Paste,
     ) -> Result<()> {
         let score = Score::compile(self)?;
-        let gone = passes.iter().filter(|_| how == Paste::Replace);
-        let gone = gone.map(|p| p.ticks()).collect::<Vec<_>>();
+        // A note just ahead of a range is not in it, however near its tick is.
+        let ticks = passes.iter().map(|p| {
+            let end = p.at.checked_add(p.notes).ok_or(FAR)?;
+            Ok(first_tick(&score, p.at)?..first_tick(&score, end)?)
+        });
+        let ticks = ticks.collect::<Result<Vec<_>>>()?;
+        let gone = if how == Paste::Replace {
+            &ticks[..]
+        } else {
+            &[]
+        };
         for (track, new) in rows {
             if let Some(first) = passes.first() {
                 landing(&score, first.at, new)?;
             }
-            let copies = passes.iter().map(|p| new.whole(p.ticks().start));
-            self.put(*track, &gone, new, &copies.collect::<Vec<_>>())?;
+            let copies = ticks.iter().map(|t| new.whole(t.start));
+            self.put(*track, gone, new, &copies.collect::<Vec<_>>())?;
         }
         Ok(())
     }
