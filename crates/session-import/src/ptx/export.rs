@@ -418,8 +418,12 @@ pub fn export(
                 rows.push(n - 1);
                 return true;
             }
-            Kind::Auxiliary => match no_bus(t) {
+            Kind::Auxiliary | Kind::RoutingFolder => match no_bus(t) {
                 None => {
+                    if t.props.folder.take().is_some() {
+                        let what = "folder. It is an Aux Input there";
+                        missing.push(Notice::detail(n - 1, &t.name, what));
+                    }
                     // Notes are what tells the others from these.
                     t.midi = None;
                     rows.push(n - 1);
@@ -448,7 +452,7 @@ pub fn export(
                     _ => "as its notes cannot be read",
                 }
             }
-            Kind::Folder | Kind::RoutingFolder => "as it is a folder",
+            Kind::Folder => "as it is a folder",
             Kind::Vca => "as it is a VCA Master",
         };
         missing.push(Notice::of(n - 1, &t.name, What::Whole(what)));
@@ -588,6 +592,10 @@ pub fn export(
         }
         if t.frozen.take().is_some() {
             lost.push("frozen audio. Its clips are there instead".into());
+        }
+        let unread = std::mem::take(&mut t.props.comments_unread);
+        if unread && t.props.comments.is_empty() {
+            lost.push("comments, which could not be read".into());
         }
         if t.props.within.take().is_some() {
             lost.push("place in a folder".into());

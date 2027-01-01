@@ -190,8 +190,11 @@ fn folders_go_with_their_tracks() {
         delete(&mut now, gone);
         let out = original.rewrite(&now).unwrap();
         assert_eq!(check::order::shortened(&raw, &out.bytes), listed);
-        let named =
-            |l: &String| stay.iter().any(|s| l.starts_with(s)) && l.ends_with(": removed track");
+        let named = |l: &String| {
+            let left = stay.iter().any(|s| l.starts_with(s)) && l.ends_with(": removed track");
+            // The file has them in the folder that it keeps.
+            left || gone == ["Hall"] && l.ends_with(": place in a folder")
+        };
         assert_eq!(out.missing.is_empty(), stay.is_empty());
         assert!(out.missing.iter().all(named), "{:?}", out.missing);
     }
@@ -352,7 +355,8 @@ fn folders_in_folders_go_as_far_as_they_can() {
     delete(&mut now, &["Hall", "Mono", "Wide", "Room"]);
     let out = original.rewrite(&now).unwrap();
     let named = ["Hall", "Mono", "Room"].map(|n| format!("{n}: removed track"));
-    assert_eq!(out.missing, named);
+    assert_eq!(out.missing[0], "Keys: place in a folder");
+    assert_eq!(out.missing[1..], named);
     assert_eq!(check::order::shortened(&raw, &out.bytes), ["Wide"]);
     assert!(indexed(&out.bytes) == out.bytes);
 }

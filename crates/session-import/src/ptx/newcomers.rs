@@ -209,6 +209,15 @@ fn prepared(
 }
 /// The strips that a new track can start from. They have no part that would have to be
 /// taken out without knowing how.
+/// Nothing that a new track could not have, but for what it gets of its own.
+fn plain_props(t: &Track) -> bool {
+    let mut props = (*t.props).clone();
+    props.comments.clear();
+    props.comments_unread = false;
+    props.file_color = None;
+    props.within = None;
+    props == Default::default()
+}
 fn models(
     doc: &Document,
     before: &Assembled,
@@ -244,7 +253,7 @@ fn models(
             sides == Some(width)
                 && t.routing.output == output
                 && t.routing.sends.is_empty()
-                && *t.props == Default::default()
+                && plain_props(t)
         });
         plain
             && home.is_some_and(|h| h.pans)
@@ -454,7 +463,7 @@ fn save_each(
     if !old.into_iter().any(|t| known(t.origin).is_some()) && !now.tracks.iter().any(comes) {
         return write_edits(raw, folder, chosen, project, now, earlier);
     }
-    let doc = Document::decode(raw)?.without_controls(earlier.bare);
+    let doc = Document::decode(raw)?.read_before(earlier.bare);
     let before = assemble(&doc, folder, chosen, Place::Keep(project))?;
     // Tracks that an earlier save wrote are in the file it left.
     let ids = match earlier.last {

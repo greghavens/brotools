@@ -10,7 +10,7 @@ use super::{
     desk,
     document::Document,
     index::{self, Copied},
-    marks,
+    looks, marks,
     mixer::{Id, Kind, Strip, TAG},
     names,
     numbers::{self, Numbers, Of},
@@ -584,6 +584,8 @@ pub(super) fn placed(
     let channels = channels.map_or(&[][..], |t| &t.channels);
     let mut tree = tree::Document::read(&long)?;
     unplug(&mut tree, last)?;
+    let bare = (Some(""), Some(looks::NONE));
+    looks::write(&mut tree, (last, &strips[last]), bare)?;
     let playlists = tree.table(0x1054)?.nodes().filter(|n| n.kind == 0x1052);
     for (n, list) in playlists.enumerate() {
         if channels.contains(&n) {
@@ -618,6 +620,9 @@ pub(super) fn placed(
         .iter()
         .all(|&n| made.playlists[n].events.is_empty());
     let there = Some(leads(own)) == output;
+    // Nothing of what its model says or where that is.
+    let inside = mixer.is_some_and(|m| m.folders.iter().any(|f| f.1.contains(&last)));
+    let there = there && own.look == Default::default() && !inside;
     match own.name == name && own.inserts.is_empty() && empty && there {
         true => Ok(bytes),
         false => Err(unknown()),

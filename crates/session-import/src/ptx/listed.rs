@@ -82,6 +82,8 @@ impl List {
     pub fn holds(&self, clip: &Clip) -> bool {
         let mut rest = clip.props.clone();
         (rest.name, rest.channel, rest.line) = Default::default();
+        // It has no color there.
+        rest.file_color = None;
         // Nothing else that belongs to a clip is written into the list.
         if !rest.is_plain() || clip.muted || clip.fades.is_some() {
             return false;
