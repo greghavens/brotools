@@ -302,6 +302,7 @@ impl TrackProps {
                     still: None,
                     safe: self.automation.safe,
                     trim: self.automation.trim,
+                    trim_points: Default::default(),
                 },
                 ..Self::default()
             }
@@ -474,7 +475,11 @@ impl Session {
             !t.mute_points.is_empty() || sends.any(|s| !s.mute_points.is_empty())
         };
         let mut known = known.map(|(&s, t)| {
-            s == t.routing.shut && t.props.is_silent() && !t.has_suspended_lanes() && !switched(t)
+            s == t.routing.shut
+                && t.props.is_silent()
+                && !t.has_suspended_lanes()
+                && !t.has_trim()
+                && !switched(t)
         });
         if known.all(|same| same) {
             return Ok(Cow::Borrowed(self));
@@ -501,6 +506,7 @@ impl Session {
                 continue;
             }
             track.rest();
+            track.merge_trims(&mut made)?;
             // The mutes of a take that is not chosen do not open it.
             track.mute = track.routing.shut || self.is_muted(i);
             let masters = self.masters(i);
@@ -547,7 +553,9 @@ impl Session {
             still.gain *= level;
         }
         track.gain *= level;
-        let moving = masters.filter(|m| m.is_ridden()).map(|m| &m.gain_points);
+        let moving = masters
+            .filter(|m| m.is_ridden())
+            .flat_map(|m| [&m.gain_points, m.trim_points()]);
         let lanes = std::iter::once(&track.gain_points).chain(moving);
         let lanes = lanes.filter(|l| !l.is_empty()).cloned().collect();
         let (share, points) = made.of(lanes)?;
@@ -591,6 +599,11 @@ impl Session {
                 (to.mute, to.gain) = (own.mute, own.gain);
                 if own.is_ridden() {
                     to.gain_points = own.gain_points.clone();
+                    to.trim_points = own.trim_points.clone();
+                    // These same curves were validated and mixed by heard().
+                    if to.merge_trim(&mut automation::Products::default()).is_err() {
+                        to.mute = true;
+                    }
                 } else {
                     to.gain_points = Default::default();
                 }
@@ -675,6 +688,14 @@ impl Session {
             };
             if t.recordings().any(stray) {
                 return Err(format!("invalid clip in {}", t.name).into());
+            }
+            let trims = std::iter::once(t.trim_points())
+                .chain(t.routing.sends.iter().map(Send::trim_points));
+            if !trims
+                .into_iter()
+                .all(|points| automation::valid(points, automation::MAX_GAIN))
+            {
+                return Err(format!("invalid Trim automation in {}", t.name).into());
             }
             // These are part of the volume by the time it is checked.
             let mut mutes = t.routing.sends.iter().map(|s| &s.mute_points);
@@ -1120,6 +1141,7 @@ impl Session {
                 let held = t.frozen.as_ref().filter(|_| !t.is_automation_off());
                 let held = held.map_or(0, |f| f.inserts);
                 t.rest();
+                t.set_trim_points(Default::default());
                 t.gain_points = Default::default();
                 t.pan_points = Default::default();
                 t.mute_points = Default::default();
@@ -1128,6 +1150,7 @@ impl Session {
                 t.props.surround.iter_mut().for_each(|s| s.rest());
                 for send in &mut t.routing.sends {
                     send.surround.iter_mut().for_each(|s| s.rest());
+                    send.trim_points = Default::default();
                     send.gain_points = Default::default();
                     send.pan_points = Default::default();
                     send.mute_points = Default::default();
