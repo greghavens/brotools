@@ -5,7 +5,7 @@ use super::{
     Clock, Placed, TOUCH,
     container::MAX_NAME,
     document::{AudioClip, Document, Fade, FadeKind, Position},
-    gain, levels,
+    gain, levels, looks,
     recordings::{Added, New},
     save::{Tracks, find},
     tree::{self, Node, Part},
@@ -19,8 +19,6 @@ use std::{
 
 /// A linear ramp, as the original format knows it.
 const EQUAL: u8 = 2;
-/// Fades carry no colour of their own.
-const UNCOLOURED: [u8; 2] = [0xfe, 0xff];
 
 /// What a listener hears of a clip, however its fades were noted down.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,7 +50,7 @@ impl Heard {
         }
         let fits = fade_in.checked_add(fade_out)? <= clip.frames;
         let mut props = clip.props.clone();
-        (props.color, props.moved) = (None, 0);
+        (props.color, props.file_color, props.moved) = (None, None, 0);
         let line = std::mem::take(&mut props.line);
         (props.is_plain() && clip.frames > 0 && fits).then_some(Self {
             start: clip.start,
@@ -81,8 +79,9 @@ impl Heard {
 enum Row {
     /// An event of the playlist, unchanged.
     Kept(usize),
-    /// A clip record, and the event whose look it takes over.
-    Clip(usize, Option<usize>, bool),
+    /// A clip record, the event whose look it takes over, whether it is muted, and the
+    /// number of its color.
+    Clip(usize, Option<usize>, bool, i16),
     Fade(usize),
 }
 struct Event {
@@ -826,7 +825,8 @@ impl Lane<'_> {
             }
             edges.push((start, end));
             let record = book.clip(base, (offset, end - start), &clip.gain)?;
-            let row = Row::Clip(record, look, clip.muted);
+            let color = self.now[n].props.file_color.unwrap_or(looks::NONE);
+            let row = Row::Clip(record, look, clip.muted, color);
             out.push(Event { at: start, row });
         }
         if self.caught(&dropped, &edges) {
@@ -848,14 +848,23 @@ impl Lane<'_> {
 const NEXT: usize = 1 << (usize::BITS - 1);
 
 /// One row of a playlist, in the timebase the playlist keeps.
-fn row(look: Option<&Node>, index: usize, at: Position, flags: [u8; 3]) -> Option<Node> {
+fn row(
+    look: Option<&Node>,
+    index: usize,
+    at: Position,
+    flags: [u8; 3],
+    color: Option<i16>,
+) -> Option<Node> {
     let raw = at.encode()?.to_le_bytes();
     let index = u32::try_from(index).ok()?.to_le_bytes();
     if let Some(look) = look {
         let mut row = look.clone();
-        let core = row.child(0x104f).ok()?.head(15).ok()?;
+        let core = row.child(0x104f).ok()?.head(18).ok()?;
         core[2..6].copy_from_slice(&index);
         core[7..15].copy_from_slice(&raw);
+        if let Some(color) = color {
+            core[16..18].copy_from_slice(&color.to_le_bytes());
+        }
         let Some(Part::Bytes(tail)) = row.parts.last_mut() else {
             return None;
         };
@@ -864,7 +873,7 @@ fn row(look: Option<&Node>, index: usize, at: Position, flags: [u8; 3]) -> Optio
     }
     let fade = flags[0] == 1;
     let mut core = [&[0, 0], &index[..], &[0], &raw, &[if fade { 1 } else { 3 }]].concat();
-    core.extend(UNCOLOURED);
+    core.extend(color.unwrap_or(looks::NONE).to_le_bytes());
     core.extend([0; 4]);
     core.extend([0xff; 8]);
     core.extend([0; 5]);
@@ -1031,8 +1040,8 @@ pub(super) fn relay(
                 Row::Kept(n) => old.get(n).map(|&n| n.clone()),
                 Row::Fade(n) => book
                     .reserve(0)
-                    .and_then(|()| row(None, n, place(e.at)?, [1, 1, 1])),
-                Row::Clip(n, look, muted) => {
+                    .and_then(|()| row(None, n, place(e.at)?, [1, 1, 1], None)),
+                Row::Clip(n, look, muted, color) => {
                     let look = look.and_then(|l| Some((l, *old.get(l)?)));
                     let before = |l: usize| doc.playlists[lane.placed.list].events[l].index;
                     // Stretch marks belong to exactly the clip they are on.
@@ -1041,8 +1050,11 @@ pub(super) fn relay(
                         return None;
                     }
                     book.reserve(look.map_or(0, |l| l.1.size()))?;
+                    // One that an earlier version did not see stays.
+                    let old = look.map(|(l, _)| doc.playlists[lane.placed.list].events[l].color);
+                    let color = Some(color).filter(|c| old != Some(*c));
                     let flags = [0, u8::from(!muted), 1];
-                    row(look.map(|l| l.1), n, place(e.at)?, flags)
+                    row(look.map(|l| l.1), n, place(e.at)?, flags, color)
                 }
             };
             let rows = events.iter().map(make).collect::<Option<_>>()?;

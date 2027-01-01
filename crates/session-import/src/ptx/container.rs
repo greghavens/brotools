@@ -203,6 +203,9 @@ fn block(data: &[u8], at: usize, limit: usize, depth: usize, budget: &mut usize)
             match block(data, next, end, depth + 1, budget) {
                 Some(child) => {
                     next = child.body.end;
+                    if kind == 0x2015 && children.is_empty() {
+                        next += super::looks::text(&data[next..end]);
+                    }
                     children.push(child);
                 }
                 None => next += 1,

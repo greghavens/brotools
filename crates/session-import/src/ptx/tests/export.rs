@@ -61,6 +61,10 @@ fn a_session_becomes_a_new_pro_tools_session() {
     clip.fades = Some(faded);
     let mut third = now.tracks[0].clone();
     third.name = "Quiet".into();
+    // What the numbers of colors mean is not known, so they only go back.
+    third.props.comments = "Second mic\nkeep".into();
+    third.props.file_color = Some(44);
+    third.clips[0].props.file_color = Some(45);
     (third.gain, third.mute) = (0.5011872, true);
     third.pan = Some(Pan {
         left: -0.5,
@@ -97,6 +101,12 @@ fn a_session_becomes_a_new_pro_tools_session() {
     assert_eq!(quiet.routing.output.as_deref(), Some("Verb"));
     assert!(quiet.mute && (quiet.gain - 0.5011872).abs() < 1e-4);
     assert!((quiet.pan.unwrap().left + 0.5).abs() < 0.006);
+    assert_eq!(quiet.props.comments, "Second mic\nkeep");
+    let colors = (quiet.props.file_color, quiet.clips[0].props.file_color);
+    assert_eq!(colors, (Some(44), Some(45)));
+    assert!(
+        there.tracks[0].props.comments.is_empty() && there.tracks[3].props.file_color.is_none()
+    );
     // Without a pan it was three decibels louder than one in the center.
     assert!((there.tracks[0].gain - 1.4125).abs() < 0.01);
     let empty = Session {

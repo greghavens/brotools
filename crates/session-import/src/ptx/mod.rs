@@ -13,6 +13,7 @@ mod lanes;
 mod levels;
 mod links;
 mod listed;
+mod looks;
 mod markers;
 mod marks;
 mod mixer;
@@ -221,6 +222,10 @@ fn describe_mixer(v: &Value) -> Option<String> {
     let count = |k: &str| v[k].as_u64();
     Some(if let Some(reason) = v["mixer_not_applied"].as_str() {
         format!("Mixer settings were not applied: {reason}")
+    } else if let Some(names) = list("folders_unread") {
+        format!("Folders and what is in them, which cannot be told apart: {names}")
+    } else if let Some(why) = v["comments_unread"].as_str() {
+        format!("{track}: comments, which {why} and stay in the file")
     } else if let Some(names) = list("alternate_playlists") {
         format!("{AS_TRACKS}{names}")
     } else if let Some(names) = list("outputs_in_stereo") {
@@ -267,7 +272,7 @@ fn spend(budget: &mut usize, amount: usize) -> Result<()> {
     Ok(())
 }
 
-const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. What holds clip gain is inferred from the document corpus, and its lines are taken as straight in decibels. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume, mute, pan and send automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the knob scales of older delays, reverbs and hardware models are estimates. Plug-in automation, solo, VCA and folder grouping, surround positions, controllers, MIDI channels, meter and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
+const LIMITS: &str = "Audio and MIDI edits, stereo pairs, clip mutes, fade lengths, tempo and markers are read directly from the PTX. Fade curves are applied as linear. What holds clip gain is inferred from the document corpus, and its lines are taken as straight in decibels. Clip mute flags are inferred from the document corpus and need confirmation against the reference application. Mixer strips, faders, pan, mutes, volume, mute, pan and send automation, buses, sends, master faders, inserts and the settings of plug-ins with a counterpart are applied. The pan law is assumed to sit at -3 dB in the center, and the knob scales of older delays, reverbs and hardware models are estimates. Plug-in automation, solo, groups and VCA masters, surround positions, controllers but the sustain pedal and the modulation wheel, MIDI channels, meter, colors and video are not applied. Alternate playlists open as muted tracks. The complete original is retained in Source.ptx.";
 
 pub(super) fn is_document(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -610,6 +615,7 @@ fn lane(
             fade,
             muted,
             at,
+            color,
         } = row;
         let start = clock
             .frame(*at)
@@ -662,6 +668,7 @@ fn lane(
             fades: None,
             props: Box::new(ClipProps {
                 line,
+                file_color: Some(*color).filter(|n| *n != looks::NONE),
                 ..Default::default()
             }),
         });
@@ -1084,8 +1091,8 @@ pub(super) struct Earlier<'a> {
     pub repair: bool,
     /// The volumes of these sessions can have mutes that move in them.
     pub folded: bool,
-    /// These sessions are without the controllers that the file has.
-    pub bare: bool,
+    /// These sessions are without this of the file.
+    pub bare: document::Unread,
     /// The number for the next track that the opened file does not have.
     pub next: u64,
     /// The document is made here, and all of it is known.
@@ -1101,7 +1108,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             most: container::MAX_BYTES as usize,
             repair: false,
             folded: false,
-            bare: false,
+            bare: Default::default(),
             next: 0,
             ours: false,
             budget: None,
@@ -1129,7 +1136,7 @@ fn write_edits(
         ours,
         budget,
     } = earlier;
-    let doc = Document::decode(raw)?.without_controls(bare);
+    let doc = Document::decode(raw)?.read_before(bare);
     let shown = |doc: &Document| assemble(doc, folder, chosen, Place::Keep(project));
     let mut before = shown(&doc)?;
     before.session.bind_media(project)?;
@@ -1145,15 +1152,30 @@ fn write_edits(
         numbers::State::Mended(new, _) if repair => (&new[..], Strips::Repaired),
         numbers::State::Mended(_, tracks) => (raw, Strips::Repairable { tracks: *tracks }),
     };
+    let user_tracks = &now.tracks;
     // A file made from this one, with every track known for what it was here.
     let again = |bytes: &[u8]| -> Result<(Session, listed::List)> {
-        let mut written = Document::decode(bytes)?.without_controls(bare);
+        // What the user wrote since counts, also where an earlier version saw nothing.
+        let unread = document::Unread {
+            comments: false,
+            ..bare
+        };
+        let mut written = Document::decode(bytes)?.read_before(unread);
+        if let (Ok(Some(new)), Ok(Some(old))) = (&mut written.mixer, &doc.mixer) {
+            new.numbers.extend(&old.numbers);
+        }
         let links = links::Links::between(&written, &doc);
         links.conduct(&mut written);
         let Assembled {
             mut session, media, ..
         } = shown(&written)?;
         links.carry(&mut session);
+        for t in session.tracks.iter_mut().filter(|_| bare.comments) {
+            let mut all = user_tracks.iter().filter(|u| u.origin == t.origin);
+            if all.all(|u| u.props.comments.is_empty()) {
+                t.props.comments.clear();
+            }
+        }
         recognize(&mut session, &before.session, project)?;
         let list = listed::List::of((&written, &media), (&doc, &before.media));
         Ok((session, list))
@@ -1180,6 +1202,7 @@ fn write_edits(
     let from = (&before.homes, before.lanes.as_slice());
     let shelf = recordings::Shelf {
         folded,
+        bare,
         home: project.parent().unwrap_or(Path::new("")),
         local: local_audio(folder)?,
         times: disk.map_or(Ok(Default::default()), recordings::times)?,

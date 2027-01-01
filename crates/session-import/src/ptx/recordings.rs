@@ -58,6 +58,8 @@ pub(super) type Refused = Vec<(PathBuf, &'static str)>;
 pub(super) struct Shelf<'a> {
     /// The session can have mutes that move in its volumes.
     pub folded: bool,
+    /// What of the file the session is without.
+    pub bare: super::document::Unread,
     /// What media paths are relative to.
     pub home: &'a Path,
     /// By name in small letters.
@@ -409,6 +411,7 @@ impl Facts {
 pub(super) fn refusal(media: &Path, home: &Path, rate: u32) -> Result<Option<&'static str>> {
     let shelf = Shelf {
         folded: false,
+        bare: Default::default(),
         home,
         local: super::local_audio(home)?,
         times: BTreeMap::new(),
