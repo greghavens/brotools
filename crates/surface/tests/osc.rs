@@ -52,7 +52,7 @@ fn a_tablet_works_both_ways_without_hearing_itself() {
     let mut s = Surface::new(&built("tablet")).unwrap();
     s.connect(0, ms(0));
     s.show(&now, ms(0));
-    assert_eq!(s.output(0), [], "nobody has spoken yet");
+    assert!(s.output(0).is_empty(), "nobody has spoken yet");
     s.receive(0, &framed(&packet("/refresh", ",", &[])), ms(1));
     s.show(&now, ms(1));
     let out = s.output(0);
@@ -69,7 +69,7 @@ fn a_tablet_works_both_ways_without_hearing_itself() {
     assert_eq!(s.events(), [touch(true), Event::Fader { on, position }]);
     now.tracks[0].fader = 0.25;
     s.show(&now, ms(20));
-    assert_eq!(s.output(0), [], "not under the finger");
+    assert!(s.output(0).is_empty(), "not under the finger");
     s.show(&now, ms(600));
     assert_eq!(s.events(), [touch(false)]);
     assert_eq!(s.output(0), framed(&float("/strip/1/fader", 0.25)));
@@ -195,7 +195,7 @@ fn a_mixer_is_only_listened_to_until_the_user_agrees() {
     assert!(has(&out, &packet("/-stat/solosw/32", ",", &[])));
     s.events();
     s.show(&now, ms(6));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
     // The first word is where it stands. On means that it can be heard.
     let mut say = |value| {
         s.receive(0, &framed(&int("/ch/02/mix/on", value)), ms(7));
@@ -229,7 +229,10 @@ fn a_mixer_is_only_listened_to_until_the_user_agrees() {
     let text = String::from_utf8_lossy(&out);
     assert!(text.contains("/ch/08/mix/fader") && !text.contains("/ch/09/mix/fader"));
     s.show(&state(7), ms(2));
-    assert_eq!(s.output(0), [], "a deleted track leaves its channel alone");
+    assert!(
+        s.output(0).is_empty(),
+        "a deleted track leaves its channel alone"
+    );
     s.show(&now, ms(3));
     assert!(has(&s.output(0), &float("/ch/08/mix/fader", 0.)));
 }
