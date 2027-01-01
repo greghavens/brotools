@@ -49,6 +49,7 @@ mod host_presets;
 mod hosts;
 mod icons;
 mod import_data;
+mod input_filter;
 mod inputs;
 mod key_table;
 mod keylive;
@@ -196,6 +197,7 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio
                 .preferences
                 .load(zoom, &mut studio.inputs.thru_off, keypad);
+            studio.inputs.take.filter = studio.preferences.filter;
             if studio.preferences.dynamic {
                 studio.turn_dynamic();
             }
@@ -4951,6 +4953,8 @@ impl eframe::App for Studio {
             self.rates_window(ctx);
         } else if self.surfaces.is_open() {
             self.peripherals(ctx);
+        } else if self.inputs.filter_dialog.is_some() {
+            self.filter_window(ctx);
         } else if self.inputs.is_open() {
             self.input_window(ctx);
         } else if self.asks_midi_out() {
@@ -5152,6 +5156,7 @@ impl Studio {
             || self.preflight.is_some()
             || self.rates.asks()
             || self.surfaces.is_open()
+            || self.inputs.filter_dialog.is_some()
             || self.inputs.is_open()
             || self.asks_midi_out()
             || self.dialog.is_some()
