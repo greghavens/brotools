@@ -1445,6 +1445,9 @@ fn without_views(session: &mut Session) -> Vec<String> {
         !general.timeless
     });
     for track in &mut session.tracks {
+        if !std::mem::take(&mut track.props.midi_properties).is_plain() {
+            out.push(format!("MIDI Real-Time Properties on {}", track.name));
+        }
         if track.has_suspended_lanes() {
             out.push(format!("Suspended automation lanes on {}", track.name));
             track.resume_lanes();
