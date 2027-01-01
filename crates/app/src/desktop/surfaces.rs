@@ -16,6 +16,8 @@ use std::sync::{
 
 #[path = "surface_knobs.rs"]
 mod knobs;
+#[path = "preamps.rs"]
+mod preamps;
 
 const MOST: usize = 8;
 /// Of a gesture that waits for the window.
@@ -291,12 +293,14 @@ type Scan = std::result::Result<(Names, Option<String>), String>;
 type Asked = Option<Receiver<Scan>>;
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Page {
+    Preamps,
     Sync,
     Machines,
     #[default]
     Controllers,
 }
 struct Panel {
+    preamps: preamps::Preamps,
     page: Page,
     profiles: Vec<Profile>,
     picked: usize,
@@ -310,6 +314,7 @@ impl Panel {
     fn new() -> Self {
         let mut panel = Self {
             page: Page::default(),
+            preamps: Default::default(),
             profiles: teaching::profiles(),
             picked: 0,
             main: 0,
@@ -1217,17 +1222,32 @@ impl Studio {
             }
             ui.set_width(560.);
             ui.heading("Peripherals");
-            ui.horizontal(|ui| {
-                for (page, name) in [
-                    (Page::Sync, "Synchronization"),
-                    (Page::Machines, "Machine Control"),
-                    (Page::Controllers, "MIDI Controllers"),
-                ] {
-                    ui.selectable_value(&mut panel.page, page, name);
-                }
+            ui.add_enabled_ui(!panel.preamps.busy(), |ui| {
+                ui.horizontal(|ui| {
+                    for (page, name) in [
+                        (Page::Sync, "Synchronization"),
+                        (Page::Machines, "Machine Control"),
+                        (Page::Controllers, "MIDI Controllers"),
+                        (Page::Preamps, "Mic Preamps"),
+                    ] {
+                        ui.selectable_value(&mut panel.page, page, name);
+                    }
+                });
             });
             ui.separator();
+            if panel.page != Page::Preamps {
+                panel.preamps.cancel();
+            }
             match panel.page {
+                Page::Preamps => {
+                    panel.preamps.show(ui);
+                    ui.separator();
+                    close |= ui
+                        .add_enabled(!panel.preamps.busy(), egui::Button::new("Close"))
+                        .clicked();
+                    close &= !panel.preamps.busy();
+                    return;
+                }
                 Page::Sync => self.sync_page(ui, &panel.names),
                 Page::Machines => self.machine_page(ui, &panel.names),
                 Page::Controllers => {}
