@@ -238,6 +238,29 @@ impl Source {
         }
         out
     }
+    /// Tick, number and value of every controller, chunk by chunk.
+    pub fn controls(&self) -> Vec<Vec<(i64, i64, i64)>> {
+        let Some((a, _)) = self.top(0x2000) else {
+            return vec![];
+        };
+        let mut at = a + 4;
+        let chunk = |_| {
+            let end = at + 12 + self.u32(at + 8) as usize;
+            let lists = (at..end - 30).filter(|n| self.d[*n..].starts_with(b"MdCDS"));
+            let rows = lists.flat_map(|list| {
+                let number = self.u32(list + 22).into();
+                (0..self.u32(list + 36) as usize).map(move |n| {
+                    let row = list + 40 + 12 * n;
+                    let tick = (self.u64(row) & !MUSICAL) as i64 - ORIGIN;
+                    (tick, number, self.u32(row + 8).into())
+                })
+            });
+            let rows = rows.collect();
+            at = end;
+            rows
+        };
+        (0..self.u32(a)).map(chunk).collect()
+    }
     /// Tick, length, key and velocity of every note, chunk by chunk.
     pub fn notes(&self) -> Vec<Vec<(i64, i64, u8, u8)>> {
         let Some((a, _)) = self.top(0x2000) else {

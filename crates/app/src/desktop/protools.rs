@@ -218,7 +218,13 @@ fn wrong(out: &Rewritten) -> Vec<String> {
     };
     let markers = out.stale.markers.then(|| MARKERS.to_owned());
     let paths = out.stale.paths.then(|| PATHS.to_owned());
-    let all = numbers.into_iter().chain(markers).chain(paths);
+    let back = (!out.returning.is_empty()).then(|| {
+        let all = out.returning.join(", ");
+        format!(
+            "The sustain pedal or modulation wheel of {all} is not in this session, as an earlier version made it. It stays in the file and plays when you open that"
+        )
+    });
+    let all = numbers.into_iter().chain(markers).chain(paths).chain(back);
     all.chain(shares).collect()
 }
 /// The answer, once one is clicked. None in it is to cancel. Enter clicks the button
@@ -363,6 +369,9 @@ impl Studio {
             }
             0 if asked.out.stale.markers || asked.out.stale.paths => {
                 format!("Not saved yet · {file} has entries for tracks it does not have")
+            }
+            0 if !asked.out.returning.is_empty() => {
+                format!("Not saved yet · {file} has controllers that this session does not have")
             }
             0 => format!("Not saved yet · Volumes in {file} have two different values"),
             1 => format!("Not saved yet · 1 thing cannot go into {file}"),
@@ -610,6 +619,9 @@ impl Studio {
                 true => "Not everything can be saved",
                 false if numbers => "The file has wrong track numbers",
                 false if stale => "The file has entries for tracks it does not have",
+                false if !asked.out.returning.is_empty() => {
+                    "The file has controllers that this session does not have"
+                }
                 false => "Some volumes have two different values",
             });
             for wrong in &wrong {

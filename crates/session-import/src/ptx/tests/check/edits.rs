@@ -306,7 +306,7 @@ fn conductor(s: &Source, track: &Value, first: bool) {
                 whole(&e["tick"]) == 0 && track["name"].as_str().unwrap().as_bytes() == name
             }
             (0xff, Some(0x2f)) => data.is_empty(),
-            (status, None) => matches!(status & 0xf0, 0x80 | 0x90),
+            (status, None) => matches!(status & 0xf0, 0x80 | 0x90 | 0xb0),
             _ => false,
         };
         assert!(known, "a stray MIDI event");
@@ -340,6 +340,7 @@ pub fn notes(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
         return;
     }
     let chunks = s.notes();
+    let controls = s.controls();
     let clips = s.rows(0x2634, 0x2633);
     let clips = clips.into_iter().map(|r| s.clip(r)).collect::<Vec<_>>();
     let [mut slivers, mut lengthened, mut dropped] = [0; 3];
@@ -351,11 +352,17 @@ pub fn notes(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
         let quarter = QUARTER as i64;
         let tick = |at: i64| (2 * at * ppq + quarter).div_euclid(2 * quarter);
         let near = |at: i64, got: i64| (2 * (at * ppq - got * quarter)).abs() <= quarter;
-        let mut want = Vec::new();
+        let (mut want, mut moves) = (Vec::new(), Vec::new());
         for row in s.kids(*span, 0x1056) {
             let core = s.kids(row, 0x104f)[0];
             let clip = &clips[s.u32(core.0 + 2) as usize];
             let at = (s.u64(core.0 + 7) & !MUSICAL) as i64 - ORIGIN;
+            for &(start, number, value) in &controls[clip.media] {
+                let inside = start - (clip.offset - ORIGIN);
+                if (0..clip.length).contains(&inside) && at + inside >= 0 {
+                    moves.push((tick(at + inside), number, value));
+                }
+            }
             for &(start, length, key, velocity) in &chunks[clip.media] {
                 let inside = start - (clip.offset - ORIGIN);
                 if !(0..clip.length).contains(&inside) {
@@ -374,7 +381,7 @@ pub fn notes(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
             }
         }
         let mut held = HashMap::<(i64, i64), Vec<(i64, i64)>>::new();
-        let mut got = Vec::new();
+        let (mut got, mut set) = (Vec::new(), Vec::new());
         for e in list(&track["midi"], "events") {
             let status = whole(&e["status"]);
             let data = list(e, "data").iter().map(whole).collect::<Vec<_>>();
@@ -388,9 +395,13 @@ pub fn notes(s: &Source, doc: &Value, report: &Value, counts: &mut Counts) {
                     let (from, velocity) = held.get_mut(&(status & 15, data[0])).unwrap().remove(0);
                     got.push((data[0] as u8, velocity as u8, from, at));
                 }
+                0xb0 if status == 0xb0 => set.push((at, data[0], data[1])),
                 _ => {}
             }
         }
+        moves.sort_unstable();
+        set.sort_unstable();
+        assert_eq!(moves, set, "controllers");
         assert!(held.values().all(Vec::is_empty), "a note hangs");
         assert_eq!(want.len(), got.len(), "note count");
         want.sort_unstable();
