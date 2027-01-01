@@ -174,6 +174,15 @@ impl Toggle {
 }
 
 impl Studio {
+    /// Gives all shown tracks heights that fit the window together.
+    pub(super) fn fit_tracks(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let all = (0..doc.tracks.len()).filter(|t| board::seen(doc, *t));
+        let all = all.collect::<Vec<_>>();
+        let lanes = all.iter().map(|t| self.auto_lanes.high(*t)).sum::<f32>();
+        let high = ((self.zooming.deep - lanes) / all.len().max(1) as f32).max(LEAST);
+        self.heights.extend(all.into_iter().map(|t| (t, high)));
+    }
     /// The tracks with the selection or the insertion point that are shown.
     pub(super) fn selected_rows(&self) -> BTreeSet<usize> {
         let Some(doc) = &self.doc else {
