@@ -335,6 +335,14 @@ impl Session {
     /// The same tracks in the same places, with only this one going to the
     /// master and nothing playing that does not reach it.
     fn alone(&self, job: &Job) -> Result<Self> {
+        let mut reached = self.feeding(job, true).into_iter().chain([job.track]);
+        if let Some(bus) = reached.find(|&i| self.tracks[i].routing.wide.is_some()) {
+            return Err(format!(
+                "{} is a surround bus, which cannot be frozen or committed, nor can what it plays into",
+                self.tracks[bus].name
+            )
+            .into());
+        }
         let mut doc = self.heard()?.into_owned();
         // What a track prints does not depend on where it goes.
         doc.tracks.truncate(self.tracks.len());
