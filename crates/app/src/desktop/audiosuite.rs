@@ -22,6 +22,15 @@ pub(super) enum Choice {
     Own(&'static Spec),
     Other(Box<Insert>),
 }
+impl Choice {
+    fn is(&self, insert: &Insert) -> bool {
+        let name = |i: &Insert| i.foreign.as_ref().map(|f| f.name.clone());
+        match self {
+            Self::Own(s) => insert.foreign.is_none() && insert.plugin == s.id,
+            Self::Other(own) => own.foreign.is_some() && name(own) == name(insert),
+        }
+    }
+}
 impl From<&'static Spec> for Choice {
     fn from(s: &'static Spec) -> Self {
         Self::Own(s)
@@ -392,6 +401,11 @@ impl Studio {
     /// From the menu: into the targeted window, or into a new one.
     pub(super) fn open_audiosuite(&mut self, plugin: impl Into<Choice>) {
         let plugin = plugin.into();
+        let hidden = self.reveals();
+        let same = |s: &Suite| s.target && plugin.is(&s.job.insert);
+        if hidden && self.suites.open.iter().any(same) {
+            return;
+        }
         if let Some(own) = self.suites.open.iter_mut().find(|s| s.target) {
             own.load(plugin);
             return;
