@@ -144,6 +144,23 @@ fn notes_reach_a_port_in_time_and_none_hangs() -> Result<()> {
         [on.clone(), off.clone(), on.clone(), off.clone(), on.clone()]
     );
 
+    {
+        let (port, mut heart) = (Port::default(), Heart::new("Module"));
+        heart.take(view(&doc, true)?)?;
+        heart.open(port.sink(), None)?;
+        let play = line(3, 47_000, round.clone());
+        heart.turn(Some((play.clone(), 2000.)))?;
+        let keys = Arc::from("Keys");
+        heart.play(&keys, Some([0x90, 70, 80]))?;
+        heart.play(&keys, Some([0xb0, 64, 127]))?;
+        port.got();
+        heart.turn(Some((play, 6000.)))?;
+        let messages = port.got();
+        assert!(
+            messages.contains(&up) && messages.iter().any(|b| b.starts_with(&[0x85, 70])),
+            "{messages:?}"
+        );
+    }
     // Pulled out while it sounds: the end is owed, and goes first once the port is back.
     port.pull(true);
     assert!(heart.turn(None).is_err());
