@@ -31,10 +31,14 @@ pub(super) enum By {
     File,
     FileLength,
     Width,
+    Original,
+    User,
 }
 /// A row as it shows.
 struct Shown {
     row: Row,
+    original: Option<u64>,
+    user: Option<u64>,
     /// Its name with all that tells it from others.
     label: String,
     /// The letters of it where others go on in another way.
@@ -69,14 +73,20 @@ pub(super) type Revision = (u64, u64);
 /// When a file was changed, and how long it is.
 type Stamp = Option<(std::time::SystemTime, u64)>;
 /// Length and channels of a recording, or none if it cannot be read.
-type Facts = Option<(u64, u16)>;
+type Facts = Option<(u64, u16, Option<u64>)>;
 /// Files that were looked at beside the window, and what changed.
 type Looked = Vec<(PathBuf, (Stamp, Facts))>;
 fn look(file: &Path) -> (Stamp, Facts) {
     let read = brotools_engine::inspect_wav(file).ok();
     (
         stamp(file),
-        read.map(|(spec, frames)| (frames, spec.channels)),
+        read.map(|(spec, frames)| {
+            (
+                frames,
+                spec.channels,
+                brotools_engine::time_reference(file).ok().flatten(),
+            )
+        }),
     )
 }
 fn stamp(file: &Path) -> Stamp {
@@ -155,6 +165,11 @@ impl Held {
 }
 pub(super) enum Dialog {
     Find(String),
+    Stamp {
+        row: Box<Row>,
+        original: Option<u64>,
+        typed: String,
+    },
     /// Whether everything unused goes, whatever is chosen.
     Clear(bool),
     Rename {
@@ -181,6 +196,8 @@ pub(super) enum Do {
     Clear,
     Rename,
     Batch,
+    Stamp,
+    SpotStamp(bool),
     ExportAudio,
     ExportDefinitions,
 }
@@ -274,12 +291,18 @@ impl Bin {
             let mut left = self.facts(project, &row.media);
             if listed.clip.holds_notes() {
                 // It has no file that could be missing.
-                left = Some((u64::MAX, 1));
+                left = Some((u64::MAX, 1, None));
             }
             let right = row.right.as_ref().map(|r| self.facts(project, r));
             let both = left.filter(|_| right != Some(None));
-            let full = |f: (u64, u16)| row.offset == 0 && row.frames == f.0;
+            let full = |f: (u64, u16, Option<u64>)| row.offset == 0 && row.frames == f.0;
             rows.push(Shown {
+                user: listed.clip.user_stamp(doc.sample_rate),
+                original: both
+                    .and_then(|f| f.2)
+                    .filter(|&n| right.is_none_or(|f| f.and_then(|r| r.2) == Some(n)))
+                    .and_then(|stamp| stamp.checked_add(row.offset))
+                    .map(|n| n % (86400 * u64::from(doc.sample_rate).max(1))),
                 label: row.name.clone(),
                 places: vec![],
                 short: RefCell::default(),
@@ -310,6 +333,8 @@ impl Bin {
         });
         let files = &self.files;
         let key = |shown: &Shown| match self.sort {
+            By::Original => shown.original.unwrap_or(u64::MAX),
+            By::User => shown.user.unwrap_or(u64::MAX),
             By::Length => shown.row.frames,
             By::Start => shown.row.offset,
             By::End => shown.row.offset.saturating_add(shown.row.frames),
@@ -394,10 +419,12 @@ impl Bin {
                 (By::File, "File Name"),
                 (By::FileLength, "File Length"),
                 (By::Width, "Track Format/Width"),
+                (By::Original, "Original Time Stamp"),
+                (By::User, "User Time Stamp"),
             ] {
                 skin::radio_value(ui, &mut self.sort, by, name);
             }
-            menus::later(ui, &["Original Time Stamp", "User Time Stamp", "Disk Name"]);
+            menus::later(ui, &["Disk Name"]);
             ui.separator();
             skin::radio_value(ui, &mut self.descending, false, "Ascending");
             skin::radio_value(ui, &mut self.descending, true, "Descending");
@@ -408,7 +435,10 @@ impl Bin {
         item(ui, any, "Batch Rename…", Do::Batch);
         item(ui, any, "Export Clip Definitions…", Do::ExportDefinitions);
         item(ui, any, "Export Clips as Files…", Do::ExportAudio);
-        let rest = ["Auto Rename…", "Time Stamp…", "Compact…"];
+        item(ui, any, "Time Stamp…", Do::Stamp);
+        item(ui, any, "Spot to Original Time Stamp", Do::SpotStamp(false));
+        item(ui, any, "Spot to User Time Stamp", Do::SpotStamp(true));
+        let rest = ["Auto Rename…", "Compact…"];
         menus::later(ui, &rest);
         ui.separator();
         ui.menu_button("Timeline Drop Order", |ui| {
@@ -783,6 +813,9 @@ impl Studio {
                         bin.chosen = BTreeSet::from([shown.row.clone()]);
                     }
                     for (name, what) in [
+                        ("Time Stamp…", Do::Stamp),
+                        ("Spot to Original Time Stamp", Do::SpotStamp(false)),
+                        ("Spot to User Time Stamp", Do::SpotStamp(true)),
                         ("Clear…", Do::Clear),
                         ("Rename…", Do::Rename),
                         ("Batch Rename…", Do::Batch),
@@ -794,7 +827,7 @@ impl Studio {
                             act = Some(what);
                         }
                     }
-                    menus::later(ui, &["Time Stamp…", "Spot to Edit Insertion"]);
+                    menus::later(ui, &["Spot to Edit Insertion"]);
                     menus::later(ui, &["Compact…"]);
                 });
             }
@@ -982,6 +1015,34 @@ impl Studio {
         self.exporting = Some(export_ptx::Exporting::Clips(task));
         Ok(())
     }
+    fn time_listed(&mut self, rows: &BTreeSet<Row>, what: Do) -> Result<()> {
+        let row = rows
+            .first()
+            .filter(|_| rows.len() == 1)
+            .ok_or("select one audio clip")?;
+        let shown = self
+            .clip_list
+            .rows
+            .iter()
+            .find(|s| &s.row == row && !s.notes)
+            .ok_or("select one audio clip")?;
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if let Do::SpotStamp(user) = what {
+            let stamp = if user { shown.user } else { shown.original }
+                .ok_or("the clip has no such time stamp")?;
+            let at = doc.timecode.place(stamp, doc.sample_rate)?;
+            let onto = self.paste_target.ok_or("select a track first")?;
+            let held = self.grip(self.clips_of_rows(rows))?;
+            return self.put_listed(&held, Some(onto), at);
+        }
+        let typed = shown.user.map(|v| v.to_string()).unwrap_or_default();
+        self.clip_list.dialog = Some(Dialog::Stamp {
+            row: Box::new(row.clone()),
+            original: shown.original,
+            typed,
+        });
+        Ok(())
+    }
     pub(super) fn clip_list_do(&mut self, what: Do) {
         if self.doc.is_none() {
             return;
@@ -990,6 +1051,11 @@ impl Studio {
         let rows = self.listed_rows();
         let bin = &mut self.clip_list;
         match what {
+            Do::Stamp | Do::SpotStamp(_) => {
+                if let Err(e) = self.time_listed(&rows, what) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Do::ExportAudio | Do::ExportDefinitions => {
                 if let Err(error) = self.export_listed_rows(&rows, what == Do::ExportDefinitions) {
                     self.status = format!("Error · {error}");
@@ -1130,6 +1196,7 @@ impl Studio {
             Dialog::Clear(_) => "Clear Clips",
             Dialog::Rename { .. } => "Name",
             Dialog::Batch(_) => "Batch Clip Rename",
+            Dialog::Stamp { .. } => "Time Stamp",
             Dialog::Spot { .. } => "Spot Dialog",
         };
         let (rows, units) = (self.listed_rows().len(), self.units);
@@ -1204,6 +1271,40 @@ impl Studio {
                         names::batch(ui, how, Some(timeline), &mut ok, &mut done);
                     });
                 }
+                Dialog::Stamp {
+                    original, typed, ..
+                } => sized(ui, 146., 398., |ui| {
+                    label(
+                        ui,
+                        at(ui, 10., 12., 17., 370.),
+                        left,
+                        "Samples since midnight · clear the field to remove the user stamp",
+                    );
+                    let old = original.map_or_else(|| "None".to_owned(), |v| v.to_string());
+                    label(
+                        ui,
+                        at(ui, 33., 12., 17., 370.),
+                        left,
+                        &format!("Original: {old}"),
+                    );
+                    label(ui, at(ui, 56., 12., 17., 60.), left, "User");
+                    field(ui, at(ui, 56., 76., 17., 292.), 0, typed);
+                    if let Some(n) = original
+                        && press(ui, at(ui, 82., 12., 17., 105.), "Use Original", false)
+                    {
+                        *typed = n.to_string();
+                    }
+                    if let Some(n) = self
+                        .doc
+                        .as_ref()
+                        .and_then(|d| d.timecode.stamp(self.insertion(), d.sample_rate))
+                        && press(ui, at(ui, 82., 130., 17., 105.), "Use Insertion", false)
+                    {
+                        *typed = n.to_string();
+                    }
+                    done |= press(ui, at(ui, 116., 210., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 116., 300., 17., 78.), "OK", true);
+                }),
                 Dialog::Spot { typed, .. } => sized(ui, 96., 302., |ui| {
                     let scale = match units {
                         rulers::Units::Bars => "Bars|Beats",
@@ -1257,6 +1358,29 @@ impl Studio {
                     return;
                 }
                 self.rename_listed(named)
+            }
+            Dialog::Stamp {
+                row,
+                original,
+                typed,
+            } => {
+                let stamp = (!typed.trim().is_empty())
+                    .then(|| typed.trim().parse::<u64>())
+                    .transpose();
+                let outcome = self.may_change_list().and_then(|()| {
+                    let stamp = stamp.map_err(|_| "enter a whole number of samples")?;
+                    self.arrange("Changed clip time stamp", |doc| {
+                        doc.stamp_listed(&row, stamp)
+                    })
+                });
+                if outcome.is_err() {
+                    self.clip_list.dialog = Some(Dialog::Stamp {
+                        row,
+                        original,
+                        typed,
+                    });
+                }
+                outcome
             }
             Dialog::Spot { held, onto, typed } => {
                 let doc = self.doc.as_ref();
