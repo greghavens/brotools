@@ -1099,6 +1099,49 @@ fn crossfades_keep_source_anchors_and_power_through_splits() -> Result<()> {
 }
 
 #[test]
+fn curved_fade_presets_are_complementary_and_survive_a_session() -> Result<()> {
+    use brotools_engine::{FadeShape, Fades};
+    for (shape, quarter) in [
+        (FadeShape::SCurve, 0.15625),
+        (FadeShape::Fast, 0.4375),
+        (FadeShape::Slow, 0.0625),
+    ] {
+        let first = Fades {
+            first: 0,
+            end: 101,
+            fade_in: 101,
+            fade_out: 0,
+            in_shape: shape,
+            out_shape: shape,
+        };
+        let last = Fades {
+            fade_in: 0,
+            fade_out: 101,
+            ..first
+        };
+        assert_eq!(first.level(25), quarter);
+        for frame in 0..=100 {
+            let x = first.level(frame);
+            assert!((0.0..=1.0).contains(&x));
+            assert!((x + last.level(frame) - 1.).abs() < 1e-6);
+            assert!(x <= first.level(frame + 1));
+        }
+        let (_dir, path, mut doc) = fixture()?;
+        let track = &mut doc.tracks[0];
+        let mut other = track.clips[0].clone();
+        other.start += 1;
+        track.clips.push(other);
+        assert_eq!(track.crossfade(None, shape)?, 1);
+        doc.save_new(&path)?;
+        let saved = Session::load(&path)?;
+        let pair = &saved.tracks[0].clips;
+        assert_eq!(pair[0].fades.unwrap().out_shape, shape);
+        assert_eq!(pair[1].fades.unwrap().in_shape, shape);
+    }
+    Ok(())
+}
+
+#[test]
 fn batch_fades_reject_ambiguous_overlaps_as_one_transaction() -> Result<()> {
     use brotools_engine::FadeShape;
     let (_dir, _path, mut doc) = fixture()?;
