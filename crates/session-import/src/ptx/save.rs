@@ -351,6 +351,19 @@ impl Main {
     }
 }
 
+/// Gives a feed that rests the levels, the mute and the pan of a track, with their moves.
+pub(super) fn feed(
+    node: &mut Node,
+    (strip, feed): (&Strip, &Feed),
+    (before, now): (&Track, &Track),
+    clock: &Clock,
+) -> Result<()> {
+    let own = (true, false, false);
+    Main::between(before, now, strip, feed, own, clock)
+        .0
+        .write(node)
+}
+
 /// The session with these edits in it. Whatever has no record yet stays as it
 /// was, so compare the result with `unwritten`. Moves that were not written
 /// although they changed come back by name. They can be too small to notice in
