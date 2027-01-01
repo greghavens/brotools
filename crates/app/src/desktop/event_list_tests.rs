@@ -479,7 +479,31 @@ fn controllers_are_typed_and_the_rest_is_only_shown() {
     for (row, kind) in kinds.iter().enumerate() {
         let table = rig.studio.event_table(0).unwrap();
         let off = table.rows[row].note.is_none() && *kind == Kind::Note;
-        if off || matches!(kind, Kind::Poly | Kind::Program | Kind::Exclusive) {
+        if *kind == Kind::Exclusive {
+            rig.double(rig.at(row, Field::Value));
+            let Some(Dialog::Message(mut message)) = rig.studio.event_list.dialog.take() else {
+                panic!("no SysEx dialog")
+            };
+            assert_eq!(message.hex, "01 02");
+            assert!(rig.studio.send_exclusive(0, &mut message).is_err());
+            message.hex = "7D 12 7F".into();
+            rig.studio.event_list.dialog = Some(Dialog::Message(message));
+            rig.plain(K::Escape);
+            assert_eq!(*rig.doc(), before);
+            rig.studio.type_event(0, row, Field::Value);
+            let Some(Dialog::Message(message)) = &mut rig.studio.event_list.dialog else {
+                panic!("no edit dialog")
+            };
+            message.hex = "7D 12 7F".into();
+            let mut expected = rig.events().to_vec();
+            expected[table.rows[row].at].data = vec![0x7d, 0x12, 0x7f, 0xf7];
+            rig.plain(K::Enter);
+            assert_eq!(rig.events(), expected);
+            rig.studio.action(Action::Undo(false));
+            rig.shown();
+            assert_eq!(*rig.doc(), before);
+        }
+        if off || matches!(kind, Kind::Poly | Kind::Program) {
             for field in [Field::Start, Field::Value] {
                 rig.double(rig.at(row, field));
                 assert!(rig.studio.event_list.typing.is_none(), "{kind:?}");
