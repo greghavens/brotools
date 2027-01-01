@@ -95,7 +95,7 @@ pub use pan::{Pan, PanDepth};
 mod render;
 mod resample;
 pub use render::{Cancelled, Depth, NewFile, Noted, Watch, base as file_base, discard};
-pub use resample::{Converted, Quality, Resampler, convert_file, frames_at};
+pub use resample::{Converted, Quality, Resampler, convert_file, convert_tracks, frames_at};
 pub use speak::{MOST_OUTLETS, Outlet, Program, Spoken, What};
 mod routing;
 pub use routing::{Routing, Send};
