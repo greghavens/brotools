@@ -1731,7 +1731,8 @@ fn a_pass_can_begin_with_the_armed_tracks_punched() -> Result<()> {
     assert!(desk.studio.ears.hears(1) && !desk.studio.ears.hears(2));
     desk.step(20);
     let frame = desk.studio.cursor;
-    desk.studio.keypad_location();
+    let ctx = egui::Context::default();
+    keypad::tests::frame(&ctx, &mut desk.studio, 1., vec![keypad::tests::key('E')]);
     assert!(desk.studio.memory.dialog.is_none());
     desk.arm(&[2]);
     desk.step(20);
