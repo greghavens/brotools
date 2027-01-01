@@ -802,6 +802,8 @@ struct Hold {
     /// Nobody has heard it yet, so nothing is written. It begins where the stream
     /// tells that it does.
     fresh: bool,
+    /// An explicit punch awaits the stream even without a hand on the control.
+    primed: bool,
     /// It was moved meanwhile, and that is no edit of its own.
     moved: bool,
     /// The step that is open was begun for this one and its group.
@@ -1861,7 +1863,7 @@ impl Studio {
                 false => own,
             };
             // Before anything was played, no mode has latched.
-            let early = hold.fresh && !begun && mode != AutomationMode::Write;
+            let early = hold.fresh && !hold.primed && !begun && mode != AutomationMode::Write;
             // A short move ends once all of it was heard.
             let over_now = early || hold.what.is_brief(mode) && hold.waits.is_empty();
             if hold.hands.is_empty() && over_now {
@@ -2894,6 +2896,7 @@ impl Studio {
     }
     /// They were made ready for nothing.
     pub(super) fn disarm_rides(&mut self) {
+        self.riding.restore_primes();
         self.riding.holds.retain(|h| !h.fresh);
     }
     /// Each strip as the stream should play it.
@@ -3242,6 +3245,7 @@ fn new(track: usize, what: What, level: At, at: u64) -> Hold {
         hands: Hands::new(),
         open: true,
         fresh: false,
+        primed: false,
         moved: false,
         grouped: false,
         stood: None,
