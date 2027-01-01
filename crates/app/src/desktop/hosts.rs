@@ -825,7 +825,7 @@ impl Studio {
         if told {
             // The window saved this too, so the question is for the user. Nothing is
             // written yet, which is all that the script hears.
-            let asks = self.unwritten.as_ref().map(protools::Unwritten::says);
+            let asks = self.unwritten.as_ref().map(ptx::Unwritten::says);
             let done = done.as_ref().map(drop).map_err(ToString::to_string);
             self.end_script(done.and_then(|()| asks.map_or(Ok(()), Err)));
         }
