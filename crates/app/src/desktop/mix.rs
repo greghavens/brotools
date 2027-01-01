@@ -528,7 +528,7 @@ impl Studio {
             (meter.clipped, meter.peak) = (false, 0.);
         }
         if let Some((i, ask)) = asked {
-            self.answer_mouse(i, ask);
+            self.answer_mouse(ui.ctx(), i, ask);
         }
         if tools::let_go(ui.ctx()) && !self.holding() {
             self.rest_mix();
@@ -575,9 +575,12 @@ impl Studio {
     }
     /// Carries out what a control under the mouse asked for, unless its drag was
     /// overtaken.
-    pub(super) fn answer_mouse(&mut self, i: usize, ask: Ask) {
+    pub(super) fn answer_mouse(&mut self, ctx: &egui::Context, i: usize, ask: Ask) {
         if !self.overtaken || !matches!(ask, Ask::Mix(_) | Ask::Send(..) | Ask::Hold { .. }) {
+            let old = self.riding.isolated;
+            self.riding.isolated = start::exact(start::pressed_with(ctx), start::START);
             self.answer(i, ask);
+            self.riding.isolated = old;
         }
     }
     /// Carries out what a track's controls asked for, in either window.
@@ -812,6 +815,7 @@ impl Studio {
             return self.rewire(Wire::Change(i, n, next));
         }
         let mut next = before.clone();
+        next.grouping.suspended |= self.riding.isolated;
         groups::set_send(&mut next, i, n, send.clone())?;
         before.check_frozen(&next)?;
         // It was turned from where its automation had it.
