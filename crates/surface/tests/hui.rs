@@ -228,7 +228,7 @@ fn a_held_fader_is_never_moved_and_settles_once_when_released() {
         state.tracks[0].fader = n as f32 / 1000.;
         s.receive(0, &REPLY, ms(n));
         s.show(&state, ms(n));
-        assert_eq!(s.output(0), [], "fought the hand at {n}");
+        assert!(s.output(0).is_empty(), "fought the hand at {n}");
     }
     s.receive(0, &release(0, 0), ms(999));
     assert_eq!(s.events(), [held(false)]);
@@ -236,7 +236,7 @@ fn a_held_fader_is_never_moved_and_settles_once_when_released() {
     s.show(&state, ms(999));
     assert_eq!(s.output(0), [0xb0, 0, 0, 0xb0, 0x20, 0]);
     s.show(&state, ms(999));
-    assert_eq!(s.output(0), []);
+    assert!(s.output(0).is_empty());
 }
 
 #[test]
