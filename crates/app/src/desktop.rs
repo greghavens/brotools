@@ -2441,6 +2441,7 @@ impl Studio {
         self.catch_up();
         self.show_copied(ctx);
         if !ctx.wants_keyboard_input() {
+            self.claim_letters(ctx);
             if self.edit_window_notes(ctx) {
                 return;
             }

@@ -169,10 +169,8 @@ pub(super) struct Collaboration {
     leaving: bool,
     /// Whether the window has the keys, once it is open.
     front: Option<bool>,
-}
-/// The one field of the window.
-fn field() -> egui::Id {
-    egui::Id::new("collaboration field")
+    /// The field that is there and can be typed in.
+    field: Option<egui::Id>,
 }
 impl Collaboration {
     /// Another session, or the same one opened again. Nothing that was asked for in the
@@ -181,6 +179,7 @@ impl Collaboration {
         *self = Self {
             open: self.open,
             front: self.front,
+            field: self.field,
             name: std::mem::take(&mut self.name),
             turn: self.turn + 1,
             ..Self::default()
@@ -882,10 +881,14 @@ impl Studio {
     fn collaboration_window(&mut self, ctx: &egui::Context, free: bool) {
         if !self.shared.open {
             self.shared.front = None;
+            if let Some(old) = self.shared.field.take() {
+                ctx.memory_mut(|m| m.surrender_focus(old));
+            }
             return;
         }
         let mut open = true;
         let mut act = None;
+        let old = self.shared.field.take();
         let shown = egui::Window::new("Collaboration")
             .open(&mut open)
             .collapsible(false)
@@ -895,25 +898,22 @@ impl Studio {
             });
         // Until something else is clicked, all that is typed goes to its field and not to
         // the commands of the session.
-        let (at, leaves) = ctx.input(|i| {
-            let at = i.pointer.interact_pos().filter(|_| i.pointer.any_pressed());
-            (at, i.key_pressed(egui::Key::Escape))
-        });
         let own = shown.map(|s| s.response.layer_id);
-        // Not the click in the menu that has opened it.
-        let at = at.filter(|_| self.shared.front.is_some());
-        let front = self.shared.front.get_or_insert(true);
-        if let Some(at) = at {
-            *front = ctx.layer_id_at(at) == own;
-            if !*front {
-                ctx.memory_mut(|m| m.surrender_focus(field()));
+        let front = window::leads(ctx, own, &mut self.shared.front);
+        let front = front && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        self.shared.front = Some(front);
+        let now = self.shared.field;
+        let want = now.filter(|_| front && open);
+        ctx.memory_mut(|m| {
+            for id in old.into_iter().chain(now).filter(|id| want != Some(*id)) {
+                m.surrender_focus(id);
             }
-        }
-        *front &= !leaves;
-        let none = ctx.memory(|m| m.focused().is_none() && m.top_modal_layer().is_none());
-        if *front && open && free && none {
-            ctx.memory_mut(|m| m.request_focus(field()));
-        }
+            if let Some(id) =
+                want.filter(|_| m.focused().is_none() && m.top_modal_layer().is_none())
+            {
+                m.request_focus(id);
+            }
+        });
         self.shared.open = open;
         let done = match act {
             None => Ok(()),
@@ -1166,7 +1166,9 @@ impl Studio {
             ui.label(format!("{name}: {text}"));
         }
         ui.horizontal(|ui| {
-            let line = egui::TextEdit::singleline(&mut self.shared.text).id(field());
+            let id = egui::Id::new(("collaboration message", self.shared.turn));
+            self.shared.field = ui.is_enabled().then_some(id);
+            let line = egui::TextEdit::singleline(&mut self.shared.text).id(id);
             let line = line.char_limit(500);
             let line = ui.add(line.hint_text("Say something").desired_width(400.));
             let enter = line.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1198,7 +1200,9 @@ impl Studio {
         );
         ui.horizontal(|ui| {
             ui.label("Your name:");
-            let name = egui::TextEdit::singleline(&mut self.shared.name).id(field());
+            let id = egui::Id::new("collaboration name");
+            self.shared.field = ui.is_enabled().then_some(id);
+            let name = egui::TextEdit::singleline(&mut self.shared.name).id(id);
             ui.add(name.char_limit(60));
         });
         let mut act = None;
