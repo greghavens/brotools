@@ -783,7 +783,10 @@ impl Track {
         let mut sends = self.routing.sends.iter();
         let own = !(self.gain_points.is_empty() && self.pan_points.is_empty());
         let own = own || !self.mute_points.is_empty();
-        own || self.inserts.iter().any(plugins::Insert::is_ridden)
+        let places = self.routing.sends.iter().map(|s| &s.surround);
+        let mut places = places.chain([&self.props.surround]).flatten();
+        own || places.any(|s| s.is_ridden())
+            || self.inserts.iter().any(plugins::Insert::is_ridden)
             || sends.any(|s| {
                 let moves = !(s.gain_points.is_empty() && s.pan_points.is_empty());
                 moves || !s.mute_points.is_empty()
@@ -820,6 +823,14 @@ impl Track {
             }
             if moves && !pans.is_empty() {
                 *pans = pan(pans)?.into();
+            }
+        }
+        let places = self.routing.sends.iter_mut();
+        let places = places.filter(|_| send_pan).map(|s| &mut s.surround);
+        let own = Some(&mut self.props.surround).filter(|_| what.pan());
+        for place in places.chain(own).flatten().filter(|s| s.is_ridden()) {
+            for points in place.every_line() {
+                *points = gain(points)?.into();
             }
         }
         // Frozen audio already has the moves of its plug-ins.
