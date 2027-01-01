@@ -117,7 +117,7 @@ impl Studio {
         };
         let clip = || Some(self.area().ok()?.range);
         let range = self.time_range().or_else(clip);
-        let range = range.unwrap_or(self.cursor..self.cursor);
+        let range = range.unwrap_or_else(|| self.edited());
         let ask = Ask::new(range, &Bars::new(doc, &self.score));
         self.editing.dialog = Some(edit_dialogs::Dialog::Beat(ask));
     }
