@@ -743,7 +743,7 @@ mod tests {
             ask.send(Ok(next)).unwrap();
         }
         let mut out = vec![];
-        play(&all, &mut out, test_unit).unwrap();
+        play(&all, &mut out, test_unit, &Default::default()).unwrap();
         let (mut from, mut inbox) = (&out[..], Inbox::default());
         std::iter::from_fn(|| inbox.read(&mut from).ok()).collect()
     }
