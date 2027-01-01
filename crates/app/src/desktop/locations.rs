@@ -86,8 +86,8 @@ impl Studio {
         }
     }
     pub(super) fn go_to_location(&mut self, location: &Location) -> Result<()> {
-        self.memory.current = (location.number > 0).then_some(location.number);
         self.recall_general(&location.general)?;
+        self.memory.current = (location.number > 0).then_some(location.number);
         if location.general.timeless {
             return Ok(());
         }
