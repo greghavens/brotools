@@ -261,6 +261,18 @@ pub(super) fn struck(i: &egui::InputState, key: egui::Key) -> Option<egui::Modif
         _ => None,
     })
 }
+/// What was held as the left button went down or up in this frame, or else is held now.
+pub(super) fn mouse_keys(i: &egui::InputState) -> egui::Modifiers {
+    let own = |event: &egui::Event| match event {
+        egui::Event::PointerButton {
+            button: egui::PointerButton::Primary,
+            modifiers,
+            ..
+        } => Some(*modifiers),
+        _ => None,
+    };
+    i.events.iter().rev().find_map(own).unwrap_or(i.modifiers)
+}
 /// What was held as this was clicked. The mouse goes by its own button, as the keys
 /// can be up again by the time the frame is drawn. A click by the keyboard goes by
 /// the frame, whatever the mouse did elsewhere.
