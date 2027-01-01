@@ -3,16 +3,20 @@ use super::host::{ENDED, Ports, Ready, Stopped, Tools, Wishes, Word, turn};
 use brotools_hosting::{
     Frame, Result, Unit,
     helper::News,
-    wire::{BLOCK, Knob, Saved, accepted},
+    wire::{BLOCK, Knob, Places, Saved, Spot, accepted},
 };
 use clack_extensions::tail::{PluginTail, TailLength};
 use clack_host::{
-    events::event_types::ParamValueEvent,
+    events::{
+        EventFlags, EventHeader,
+        event_types::{ParamValueEvent, TransportEvent, TransportFlags},
+    },
     prelude::*,
     process::{
         StartedPluginAudioProcessor,
         audio_buffers::{AudioPortBuffer, AudioPortBufferType, AudioPorts, InputChannel},
     },
+    utils::{BeatTime, SecondsTime},
 };
 use std::{
     sync::{
@@ -27,6 +31,35 @@ use std::{
 /// a second. One that fails now and then goes on.
 const FAILS: u32 = 64;
 
+/// What CLAP wants to know of a place in the session, from this sample on.
+fn transport(at: u8, spot: &Spot, rate: f64) -> TransportEvent {
+    let seconds = |frame: i64| SecondsTime::from_float(frame as f64 / rate);
+    let beats = BeatTime::from_float;
+    let mut flags = TransportFlags::HAS_TEMPO
+        | TransportFlags::HAS_BEATS_TIMELINE
+        | TransportFlags::HAS_SECONDS_TIMELINE
+        | TransportFlags::HAS_TIME_SIGNATURE;
+    flags.set(TransportFlags::IS_PLAYING, spot.plays);
+    flags.set(TransportFlags::IS_RECORDING, spot.records);
+    flags.set(TransportFlags::IS_LOOP_ACTIVE, spot.cycle.is_some());
+    let [from, to] = spot.cycle.unwrap_or_default();
+    TransportEvent {
+        header: EventHeader::new_core(at.into(), EventFlags::empty()),
+        flags,
+        song_pos_beats: beats(spot.quarter),
+        song_pos_seconds: seconds(spot.frame),
+        tempo: spot.tempo,
+        tempo_inc: 0.,
+        loop_start_beats: beats(from.1),
+        loop_end_beats: beats(to.1),
+        loop_start_seconds: seconds(from.0),
+        loop_end_seconds: seconds(to.0),
+        bar_start: beats(spot.bar),
+        bar_number: spot.bars as i32,
+        time_signature_numerator: spot.count.into(),
+        time_signature_denominator: spot.unit.min(1 << 15) as u16,
+    }
+}
 /// Every channel of every port.
 struct Buffers {
     all: Vec<Vec<[f32; BLOCK]>>,
@@ -59,6 +92,8 @@ pub(super) struct Clap {
     news: Vec<News>,
     /// What is set with the next block.
     events: EventBuffer,
+    places: Places,
+    rate: f64,
     said: EventBuffer,
     /// Its state, once the main thread has it.
     saved: Option<Receiver<Saved>>,
@@ -66,7 +101,12 @@ pub(super) struct Clap {
     main: Sender<Word>,
 }
 impl Clap {
-    pub(super) fn new(ready: Ready, wishes: Arc<Wishes>, main: Sender<Word>) -> Result<Self> {
+    pub(super) fn new(
+        ready: Ready,
+        rate: u32,
+        wishes: Arc<Wishes>,
+        main: Sender<Word>,
+    ) -> Result<Self> {
         let _ = wishes.audio.set(thread::current().id());
         let mut own = Self {
             audio: None,
@@ -79,7 +119,9 @@ impl Clap {
             omitted: ready.omitted,
             fails: 0,
             news: vec![],
-            events: EventBuffer::new(),
+            events: EventBuffer::with_capacity(64),
+            places: Places::default(),
+            rate: rate.into(),
             said: EventBuffer::new(),
             saved: None,
             wishes,
@@ -194,13 +236,20 @@ impl Clap {
             }
         }));
         self.said.clear();
+        // Behind what is set, which is for the first sample.
+        let mut places = self.places.all().iter();
+        let now = places.next().filter(|p| p.0 == 0);
+        let now = now.map(|(at, spot)| transport(*at, spot, self.rate));
+        for (at, spot) in self.places.all().iter().filter(|p| p.0 > 0) {
+            self.events.push(&transport(*at, spot, self.rate));
+        }
         let done = plugin.process(
             &input,
             &mut output,
             &InputEvents::from_buffer(&self.events),
             &mut OutputEvents::from_buffer(&mut self.said),
             Some(self.time),
-            None,
+            now.as_ref(),
         );
         // It has had them, whatever came of it, and the time has passed.
         self.events.clear();
@@ -252,6 +301,9 @@ impl Unit for Clap {
             let knob = self.knobs.iter_mut().find(|k| k.id == id);
             knob.into_iter().for_each(|k| k.now = value);
         }
+    }
+    fn place(&mut self, places: &Places) {
+        self.places = *places;
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if self.wishes.restart.load(Relaxed) {
