@@ -145,7 +145,13 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{
+            AtomicU64,
+            Ordering::{self, Relaxed},
+        },
+    },
 };
 mod writing;
 pub use wav::{
@@ -666,7 +672,7 @@ impl Session {
             end,
             pos: 0,
             playing: false,
-            records: false,
+            records: Arc::default(),
             rate: self.sample_rate,
             fed: false,
             live: false,
@@ -996,6 +1002,25 @@ struct Region {
     /// Plays this channel of the recording on both sides.
     channel: Option<usize>,
 }
+/// The frames of the session that a take records, which can change while it plays.
+#[derive(Default)]
+pub struct TakeSpan(AtomicU64, AtomicU64);
+impl TakeSpan {
+    /// From this frame on.
+    pub fn begin(&self, from: u64) {
+        // None are between the two.
+        self.0.store(from, Ordering::Relaxed);
+        self.1.store(u64::MAX, Ordering::Release);
+    }
+    /// Up to this frame.
+    pub fn end(&self, to: u64) {
+        self.1.store(to, Ordering::Release);
+    }
+    fn now(&self) -> (u64, u64) {
+        let to = self.1.load(Ordering::Acquire);
+        (self.0.load(Ordering::Relaxed), to)
+    }
+}
 /// Frames of the session one after the other, which go round in a loop.
 #[derive(Clone, Copy, Debug)]
 pub struct Rolling {
@@ -1028,8 +1053,8 @@ pub struct Player {
     end: u64,
     pos: u64,
     playing: bool,
-    /// What it plays is recorded to, for plug-ins that want to know.
-    records: bool,
+    /// What is recorded to it, for plug-ins that want to know.
+    records: Arc<TakeSpan>,
     rate: u32,
     /// Audio has entered the plug-ins since they were last silenced.
     fed: bool,
@@ -1635,12 +1660,16 @@ impl Player {
         self.seek(self.pos);
         Ok(())
     }
-    /// Whether something is recorded from the next block on. For the audio thread too.
-    pub fn record(&mut self, on: bool) {
-        self.records = on;
+    /// A take records these frames of the session. Call it ahead of playback.
+    pub fn record(&mut self, what: &Arc<TakeSpan>) {
+        self.records = what.clone();
         if let Some(keys) = &mut self.keys {
-            keys.player_mut().records = on;
+            keys.player_mut().records = what.clone();
         }
+    }
+    /// The first frame that is recorded by now, and the one behind the last.
+    pub fn records(&self) -> (u64, u64) {
+        self.records.now()
     }
     /// Continue from the current position. Echoes in flight carry on.
     pub fn play(&mut self) {
@@ -1913,7 +1942,7 @@ impl Player {
             // A player for a file never rolls.
             let plays = self.playing || !self.live;
             let cycle = self.repeat.as_ref().map(|r| (r.start, r.end));
-            graph.stand((plays, self.records), cycle, self.pos);
+            graph.stand(plays, self.records.now(), cycle, self.pos);
         }
         let out = &mut *master;
         let next = self.pos + out.len() as u64;

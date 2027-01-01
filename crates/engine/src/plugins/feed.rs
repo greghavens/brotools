@@ -233,6 +233,10 @@ impl Times {
             };
         }
     }
+    /// Whether both are as late.
+    pub fn is_like(&self, other: &Self) -> bool {
+        self.line.len() == other.line.len()
+    }
     pub fn reset(&mut self) {
         self.valid = 0;
     }

@@ -38,8 +38,8 @@ pub struct Strips {
     pub now: u64,
     /// Where the next frames lie there, if it plays. To be told ahead of each `render`.
     pub rolls: Option<super::Rolling>,
-    /// Whether anything is recorded then.
-    pub records: bool,
+    /// See `Player::records`.
+    pub records: (u64, u64),
     /// Where plug-ins that follow the tempo go on while nothing plays, and the place of
     /// the timeline that they began at.
     rests: Option<[u64; 2]>,
@@ -261,7 +261,7 @@ impl Session {
             scales,
             now: 0,
             rolls: None,
-            records: false,
+            records: (0, 0),
             rests: None,
             since: vec![None; self.tracks.len()].into(),
             shapes: shapes.unwrap_or_default().into(),
@@ -639,7 +639,7 @@ impl Strips {
             ),
         };
         let cycle = self.rolls.and_then(|r| r.wraps);
-        graph.stand((self.rolls.is_some(), self.records), cycle, self.now);
+        graph.stand(self.rolls.is_some(), self.records, cycle, self.now);
         let tiles = out.chunks_mut(TILE).zip(buses.chunks_mut(TILE));
         for (n, (tile, bus)) in tiles.enumerate() {
             let count = tile.len();

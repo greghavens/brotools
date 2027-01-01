@@ -124,6 +124,8 @@ pub struct Now {
     frame: i64,
     plays: bool,
     records: bool,
+    /// A hand moves the sound.
+    hand: bool,
     /// Where a loop begins and ends, in frames and in quarter notes.
     cycle: Option<[(i64, f64); 2]>,
 }
@@ -157,7 +159,7 @@ impl Map {
     pub fn now(
         &self,
         (frame, place): (i64, Place),
-        (plays, records): (bool, bool),
+        [plays, records, hand]: [bool; 3],
         cycle: Option<[(i64, f64); 2]>,
     ) -> Now {
         Now {
@@ -166,6 +168,7 @@ impl Map {
             frame: frame + self.zero,
             plays,
             records,
+            hand,
             cycle,
         }
     }
@@ -173,11 +176,12 @@ impl Map {
 /// A hand can move the sound that far in one sample. What goes further is a jump.
 const HAND: u64 = 16;
 impl Now {
-    /// Whether `next` is about where this has come to by so many samples. What is a little
-    /// beside that, as under a hand, is put right with the next block.
+    /// Whether `next` is where this has come to by so many samples. Under a hand it can be
+    /// a little beside that, which is put right with the next block.
     pub fn leads_to(&self, next: &Self, after: u32) -> bool {
         let (a, b) = (&self.place.on, &next.place.on);
-        self.later(after).abs_diff(next.frame) <= HAND
+        let beside = if self.hand && next.hand { HAND } else { 0 };
+        self.later(after).abs_diff(next.frame) <= beside
             && (a.tick, a.tempo, a.meter) == (b.tick, b.tempo, b.meter)
             && (self.plays, self.records, self.cycle) == (next.plays, next.records, next.cycle)
     }

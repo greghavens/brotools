@@ -638,19 +638,78 @@ fn counted(frame: i64) -> u64 {
 fn frame_of(count: u64) -> Option<i64> {
     (count != NONE).then(|| count.wrapping_sub(ZERO) as i64)
 }
-/// What one of others is told of the session.
+/// What one of others is told of the session. Whether it plays and records there, and the
+/// loop, belong to each sample as its frame does, and come as late.
 struct Told {
     map: Option<Arc<Map>>,
     times: Times,
     /// See `Paced::told`.
     placed: bool,
+    /// By these the next samples are marked.
     plays: bool,
-    /// Where it stands while it does not.
     still: i64,
-    records: bool,
+    records: (u64, u64),
     cycle: Option<(u64, u64)>,
-    /// The same as it is told.
-    bounds: Option<[(i64, f64); 2]>,
+    /// The last loops, of which this is the newest.
+    loops: [Option<[(i64, f64); 2]>; 4],
+    newest: usize,
+}
+const MARKS: u32 = 5;
+/// Further away than any session goes.
+const FAR: i64 = 1 << 57;
+impl Told {
+    fn new(late: usize) -> Self {
+        Self {
+            map: None,
+            times: Times::new(late),
+            placed: false,
+            plays: true,
+            still: 0,
+            records: (0, 0),
+            cycle: None,
+            loops: [None; 4],
+            newest: 0,
+        }
+    }
+    fn enter(&mut self, frames: impl Iterator<Item = i64>, hand: bool) {
+        let (plays, still, (from, to)) = (self.plays, self.still, self.records);
+        let marks = u64::from(plays) | u64::from(hand) << 2 | (self.newest as u64) << 3;
+        self.times.take(frames.map(|frame| {
+            let frame = if plays { frame } else { still }.clamp(-FAR, FAR);
+            let on = plays && u64::try_from(frame).is_ok_and(|f| (from..to).contains(&f));
+            ((frame + FAR) as u64) << MARKS | marks | u64::from(on) << 1
+        }));
+    }
+    /// How many of these samples can be told of at once, and what. See `Paced::run`.
+    fn run(&self, map: &Map, now: &[u64]) -> (usize, Option<Now>) {
+        if now[0] == NONE {
+            return (now.iter().take_while(|n| **n == NONE).count(), None);
+        }
+        let marks = now[0] & ((1 << MARKS) - 1);
+        let is = |n: u32| marks >> n & 1 == 1;
+        let frame = |own: u64| (own >> MARKS) as i64 - FAR;
+        let mut all = [NONE; TILE];
+        let mut count = 0;
+        for (to, own) in all.iter_mut().zip(now) {
+            let alike = *own != NONE && own & ((1 << MARKS) - 1) == marks;
+            if !alike || !is(0) && *own != now[0] {
+                break;
+            }
+            *to = counted(frame(*own));
+            count += 1;
+        }
+        let here = match is(0) {
+            true => {
+                let here;
+                (count, here) = Paced::run(map, &all[..count]);
+                here
+            }
+            false => Some((frame(now[0]), map.place(frame(now[0]), 0))),
+        };
+        let cycle = self.loops[(marks >> 3) as usize];
+        let here = here.map(|here| map.now(here, [is(0), is(1), is(2)], cycle));
+        (count, here)
+    }
 }
 impl Paced {
     /// Delay times as they are at this frame.
@@ -784,18 +843,7 @@ impl Rack {
                         last: None,
                     })
                 }),
-                told: from.map(|_| {
-                    Box::new(Told {
-                        map: None,
-                        times: Times::new(late),
-                        placed: false,
-                        plays: true,
-                        still: 0,
-                        records: false,
-                        cycle: None,
-                        bounds: None,
-                    })
-                }),
+                told: from.map(|_| Box::new(Told::new(late))),
                 lines: Lines::new(insert, spec),
                 last: NONE,
                 rings: 0.,
@@ -873,18 +921,20 @@ impl Rack {
             pace.map = Some(map.clone());
         }
         for told in self.slots.iter_mut().filter_map(|s| s.told.as_mut()) {
-            (told.map, told.cycle, told.bounds) = (Some(map.clone()), None, None);
+            (told.map, told.cycle) = (Some(map.clone()), None);
+            (told.loops, told.newest) = ([None; 4], 0);
         }
     }
     /// What goes on in the session by the next `run`, for the plug-ins of others: whether
-    /// it plays and records, its loop, and the frame where it is.
-    pub fn stand(&mut self, (plays, records): (bool, bool), cycle: Option<(u64, u64)>, at: u64) {
+    /// it plays, which frames are recorded, its loop, and the frame where it is.
+    pub fn stand(&mut self, plays: bool, records: (u64, u64), cycle: Option<(u64, u64)>, at: u64) {
         for told in self.slots.iter_mut().filter_map(|s| s.told.as_mut()) {
             (told.plays, told.records, told.still) = (plays, records, at as i64);
             if told.cycle != cycle {
                 told.cycle = cycle;
+                told.newest = (told.newest + 1) % told.loops.len();
                 let map = told.map.as_ref();
-                told.bounds = cycle.and_then(|c| Some(map?.bounds(c)));
+                told.loops[told.newest] = cycle.and_then(|c| Some(map?.bounds(c)));
             }
         }
     }
@@ -896,7 +946,7 @@ impl Rack {
             pace.told = true;
         }
         for told in self.slots.iter_mut().filter_map(|s| s.told.as_mut()) {
-            told.times.take(frames.clone().map(counted));
+            told.enter(frames.clone(), false);
             told.placed = true;
         }
     }
@@ -938,6 +988,15 @@ impl Rack {
             std::mem::swap(&mut a.times, &mut b.times);
             std::mem::swap(&mut a.pace, &mut b.pace);
             std::mem::swap(&mut a.told, &mut b.told);
+            if let (Some(a), Some(b)) = (&mut a.told, &mut b.told)
+                && a.times.is_like(&b.times)
+            {
+                // What is still on its way goes along with the sound.
+                std::mem::swap(&mut a.times, &mut b.times);
+                std::mem::swap(&mut a.loops, &mut b.loops);
+                std::mem::swap(&mut a.newest, &mut b.newest);
+                std::mem::swap(&mut a.cycle, &mut b.cycle);
+            }
             std::mem::swap(&mut a.last, &mut b.last);
             std::mem::swap(&mut a.late, &mut b.late);
             std::mem::swap(&mut a.until, &mut b.until);
@@ -1378,10 +1437,8 @@ impl Slot {
             let count = audio.len();
             match places {
                 _ if std::mem::take(&mut told.placed) => {}
-                Some(places) => told
-                    .times
-                    .take(places.iter().take(count).map(|f| counted(*f as i64))),
-                None => told.times.enter(counted(frame as i64), count),
+                Some(places) => told.enter(places.iter().take(count).map(|f| *f as i64), true),
+                None => told.enter((frame as i64..).take(count), false),
             }
         }
         if let Some(feed) = &mut self.feed {
@@ -1407,12 +1464,8 @@ impl Slot {
             if let Some(told) = &self.told
                 && let Some(map) = &told.map
             {
-                let mut here = Some((told.still, map.place(told.still, 0)));
-                if told.plays {
-                    (count, here) = Paced::run(map, &told.times.now[from..from + count]);
-                }
-                let on = (told.plays, told.records);
-                let now = here.map(|here| map.now(here, on, told.bounds));
+                let now;
+                (count, now) = told.run(map, &told.times.now[from..from + count]);
                 self.process.tell(now.as_ref());
             }
             if let Some(times) = &self.times {
