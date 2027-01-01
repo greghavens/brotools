@@ -61,6 +61,7 @@ pub(super) struct Memory {
     /// The one that was recalled last.
     pub current: Option<u32>,
     pub dialog: Option<Draft>,
+    last: Option<(Has, [bool; 6], Option<u8>)>,
     /// The window shows only those with one of these. All do without any.
     only: std::collections::BTreeSet<Has>,
     text: String,
@@ -78,6 +79,7 @@ pub(super) struct Draft {
     name: String,
     comments: String,
     time: Has,
+    captured: Option<u64>,
     marker_folder: Option<String>,
     marker_track: Option<String>,
     /// In the order of `Has::ALL`, without the first three.
@@ -115,22 +117,75 @@ impl Studio {
         let Some(doc) = &self.doc else { return };
         let used = |n: &u32| doc.locations.iter().any(|l| l.number == *n);
         let number = (1..=u32::MAX).find(|n| !used(n)).unwrap_or(1);
-        let range = self.time_range().is_some();
+        let options = self.preferences.locations;
+        let previous = (!options.marker).then_some(self.memory.last).flatten();
+        let time = previous.map_or(Has::Marker, |p| p.0);
+        let name = match time {
+            Has::Marker => format!("Marker {number}"),
+            Has::Selection => self.time_range().map_or_else(
+                || format!("Selection {number}"),
+                |r| rulers::show(self.units, r.start, &rulers::Bars::new(doc, &self.score)),
+            ),
+            _ => format!("Location {number}"),
+        };
         self.memory.dialog = Some(Draft {
             old: None,
             number,
-            name: format!("Marker {number}"),
+            name,
             comments: String::new(),
             marker_folder: None,
             marker_track: None,
-            time: if range { Has::Selection } else { Has::Marker },
-            keeps: [false; 6],
-            windows: doc.grouping.configurations.first().map(|c| c.number),
+            time,
+            captured: None,
+            keeps: previous.map_or([false; 6], |p| p.1),
+            windows: previous
+                .and_then(|p| p.2)
+                .filter(|n| doc.grouping.configurations.iter().any(|c| c.number == *n))
+                .or_else(|| doc.grouping.configurations.first().map(|c| c.number)),
             place: true,
             general: true,
             warned: None,
             error: String::new(),
         });
+    }
+    pub(super) fn keypad_location(&mut self) {
+        if self.memory.dialog.is_some() {
+            return;
+        }
+        let live = self.tape.live.as_ref();
+        let playing = live.is_some() || self.playback.is_some() && !self.paused;
+        let frame = live.map_or_else(
+            || {
+                self.playback
+                    .as_ref()
+                    .map_or(self.cursor, |p| p.ctrl.cursor())
+            },
+            |l| l.at,
+        );
+        let options = self.preferences.locations;
+        if playing && !options.auto && live.is_some() {
+            self.status = "Enable Auto-Name Memory Locations before a record pass".into();
+            return;
+        }
+        self.new_location();
+        let Some(mut draft) = self.memory.dialog.take() else {
+            return;
+        };
+        draft.captured = Some(frame);
+        if playing && !options.auto {
+            self.memory.dialog = Some(draft);
+            return;
+        }
+        let result = self.made(&draft).and_then(|one| {
+            let mut all = self.doc.as_ref().ok_or("open a session")?.locations.clone();
+            all.push(one);
+            Location::validate(&all)?;
+            self.commit_locations(all)
+        });
+        match result {
+            Ok(()) => self.memory.last = Some((draft.time, draft.keeps, draft.windows)),
+            Err(e) => self.status = format!("Error · {e}"),
+        }
     }
     pub(super) fn edit_location(&mut self, number: u32) {
         let Some(doc) = &self.doc else { return };
@@ -141,6 +196,7 @@ impl Studio {
         let first = doc.grouping.configurations.first().map(|c| c.number);
         self.memory.dialog = Some(Draft {
             old: Some(number),
+            captured: None,
             number,
             name: own.name.clone(),
             comments: own.comments.clone(),
@@ -181,6 +237,11 @@ impl Studio {
             let whole = draft.time != Has::Selection || l.end.is_some();
             !draft.place && !l.general.timeless && whole
         });
+        let at = if draft.time == Has::Marker {
+            draft.captured.unwrap_or(at)
+        } else {
+            at
+        };
         let start = held.map_or(at, |l| l.start);
         let end = match draft.time {
             Has::Selection => {
@@ -460,7 +521,12 @@ impl Studio {
                 self.commit_locations(all)
             });
             match made {
-                Ok(()) => return,
+                Ok(()) => {
+                    if draft.old.is_none() {
+                        self.memory.last = Some((draft.time, draft.keeps, draft.windows));
+                    }
+                    return;
+                }
                 Err(e) => draft.error = e.to_string(),
             }
         }
@@ -489,6 +555,7 @@ impl Studio {
     fn memory_list(&mut self, ui: &mut egui::Ui) {
         let Some(doc) = &self.doc else { return };
         let all = doc.locations.len();
+        let mut options = self.preferences.locations;
         let own = &mut self.memory;
         let current = own.current;
         let known = current.is_some_and(|n| doc.locations.iter().any(|l| l.number == n));
@@ -527,6 +594,9 @@ impl Studio {
                     radio_value(ui, &mut own.descending, false, "Ascending");
                     radio_value(ui, &mut own.descending, true, "Descending");
                 });
+                ui.separator();
+                ui.checkbox(&mut options.marker, "Default To Marker");
+                ui.checkbox(&mut options.auto, "Auto-Name Memory Locations");
                 ui.separator();
                 new = ui.button("New Memory Location…").clicked();
                 let edit = ui.add_enabled(known, egui::Button::new("Edit…"));
@@ -629,6 +699,9 @@ impl Studio {
                 }
             });
         });
+        if options != self.preferences.locations {
+            self.location_options(options);
+        }
         if new {
             self.new_location();
         }
@@ -646,7 +719,7 @@ impl Studio {
 impl Memory {
     /// Another session has other ones.
     pub fn reset(&mut self) {
-        (self.current, self.dialog) = (None, None);
+        (self.current, self.dialog, self.last) = (None, None, None);
     }
     fn turn(&mut self, has: Has) {
         if !self.only.remove(&has) {
