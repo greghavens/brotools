@@ -448,6 +448,39 @@ pub(super) enum Change {
     /// The patterns of the drum machine.
     Steps(usize, Box<Sequence>),
 }
+fn automation_keys(keys: egui::Modifiers) -> Option<bool> {
+    let view = egui::Modifiers::COMMAND | start::START;
+    if start::exact(keys, view) {
+        Some(false)
+    } else if start::exact(keys, view | egui::Modifiers::ALT) {
+        Some(true)
+    } else {
+        None
+    }
+}
+fn automation_click(ui: &egui::Ui) -> Option<bool> {
+    if !ui.is_enabled() {
+        return None;
+    }
+    ui.input(|i| {
+        if !i.pointer.primary_clicked() {
+            return None;
+        }
+        i.events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                    ..
+                } => Some(*modifiers),
+                _ => None,
+            })
+            .and_then(automation_keys)
+    })
+}
 /// What was asked for in a plug-in window, besides moving its controls.
 enum Wish {
     Hosted(host_presets::Ask),
@@ -458,6 +491,7 @@ enum Wish {
     Safe(bool),
     Automation,
     ApplyAutomation,
+    Parameter(u32, bool),
     Enable(Vec<riding::What>, bool),
     Compare,
     Take(Preset),
@@ -877,9 +911,18 @@ impl Studio {
                         }
                         (Some(face), Some(s), Some(insert)) => {
                             let depth = look.rack.meter;
+                            let shortcut = automation_click(ui).and_then(|enable| {
+                                face.automation_at(ui, s)
+                                    .map(|id| Wish::Parameter(id, enable))
+                            });
+                            if shortcut.is_some() {
+                                ui.disable();
+                            }
                             let settled = face.show(ui, s, insert, depth, doc.sample_rate);
                             let slot = look.rack.slot;
-                            settled.map(|(p, v)| Wish::Chain(Change::Structural(slot, p, v)))
+                            shortcut.or_else(|| {
+                                settled.map(|(p, v)| Wish::Chain(Change::Structural(slot, p, v)))
+                            })
                         }
                         (_, _, Some(insert)) if insert.foreign.is_some() => {
                             if look.rack.own.sliders {
@@ -1039,6 +1082,29 @@ impl Studio {
             }
             Wish::Automation => {
                 rack.question = Some(self.automation_choices(at, Some(slot))?.1);
+                return Ok(true);
+            }
+            Wish::Parameter(id, enable) => {
+                let what = riding::What::Plugin(u8::try_from(slot)?, id);
+                let track = self
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.tracks.get(at))
+                    .ok_or("Choose a track")?;
+                if enable {
+                    if !track.inserts.get(slot).is_some_and(|i| i.foreign.is_some())
+                        && !riding::plugs::choices(track, slot)
+                            .iter()
+                            .any(|p| p.0 == what)
+                    {
+                        return Err("This control cannot be automated".into());
+                    }
+                    self.enable_plugs(at, &[what], true)?;
+                } else if what.has_lane(track) {
+                    self.choose_track_view(at, Some(what));
+                } else {
+                    return Err("Enable automation for this control first".into());
+                }
                 return Ok(true);
             }
             Wish::ApplyAutomation => {
@@ -1435,6 +1501,9 @@ impl Look<'_> {
         let face = Key::new("Automation", help).lit(any, RED);
         let face = face.enabled(!known.is_empty());
         let press = plate(ui, at(20., 262., 17., 32.), face, "Auto");
+        if press.clicked() && automation_keys(window::click_keys(&press)) == Some(true) {
+            return Some(Wish::Enable(known.iter().map(|c| c.0).collect(), true));
+        }
         window::choices(&press, |ui| {
             if ui.button("Plug-In Automation…").clicked() {
                 wish = Some(Wish::Automation);
@@ -1459,8 +1528,13 @@ impl Look<'_> {
             wish = Some(Wish::Safe(!insert.safe));
         }
         let face = Key::new("Effect Bypass", "Effect Bypass").lit(insert.bypass, ORANGE);
-        if plate(ui, at(20., 305., 17., 50.), face, "Bypass").clicked() {
-            insert.bypass ^= true;
+        let bypass = plate(ui, at(20., 305., 17., 50.), face, "Bypass");
+        if bypass.clicked() {
+            if let Some(enable) = automation_keys(window::click_keys(&bypass)) {
+                wish = Some(Wish::Parameter(riding::plugs::BYPASSED, enable));
+            } else {
+                insert.bypass ^= true;
+            }
         }
         let native = at(38., 305., 17., 50.);
         ui.painter().rect_filled(native, 2., EDGE);
@@ -2139,6 +2213,35 @@ mod tests {
             desk.studio.run(Action::Undo(false))?;
         }
         assert_eq!(*desk.insert(), Insert::new("comp"));
+        let gesture = |desk: &mut Desk, pos: egui::Pos2, enable: bool| {
+            let mods = egui::Modifiers::COMMAND | egui::Modifiers::MAC_CMD | start::START;
+            desk.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                desk.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: if enable {
+                        mods | egui::Modifiers::ALT
+                    } else {
+                        mods
+                    },
+                }]);
+            }
+        };
+        for name in ["Threshold", "Bypass"] {
+            let offset = if name == "Threshold" { 28. } else { 0. };
+            let pos = desk.find(name) + vec2(0., offset);
+            gesture(&mut desk, pos, true);
+            assert!(desk.insert().params.is_empty() && !desk.insert().bypass);
+            let (what, ..) =
+                riding::plugs::choices(&desk.studio.doc.as_ref().unwrap().tracks[0], 0)
+                    .into_iter()
+                    .find(|c| c.1 == name && c.2)
+                    .ok_or("not enabled")?;
+            gesture(&mut desk, pos, false);
+            assert_eq!(desk.studio.auto_lanes.view(0), Some(what));
+        }
         let mut desk = Desk::new(&["comp", "trim"])?;
         for accept in [false, true] {
             desk.click("Auto");
