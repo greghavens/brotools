@@ -210,8 +210,22 @@ impl Studio {
                                 .text("Delay (ticks)"),
                         );
                         ui.add(
-                            egui::Slider::new(&mut controls.velocity, -126..=126).text("Velocity"),
+                            egui::Slider::new(&mut controls.velocity, -127..=127).text("Velocity"),
                         );
+                        ui.collapsing("Velocity options", |ui| {
+                            let d = &mut controls.dynamics;
+                            ui.add(
+                                egui::Slider::new(&mut d.percent, 0..=200)
+                                    .text("Dynamics")
+                                    .suffix("%"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut d.minimum, 1..=d.maximum).text("Minimum"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut d.maximum, d.minimum..=127).text("Maximum"),
+                            );
+                        });
                         ui.add(
                             egui::Slider::new(&mut controls.transpose, -127..=127)
                                 .text("Transpose"),
