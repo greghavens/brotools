@@ -254,6 +254,14 @@ impl Session {
 }
 /// Where the movie of a clip is: where it was, or beside the session.
 pub fn movie_file(media: &Path, session: &Path) -> PathBuf {
+    if media.is_relative()
+        && let Some(folder) = session.parent()
+    {
+        let local = folder.join(media);
+        if local.is_file() || media.starts_with("Shared Video") {
+            return local;
+        }
+    }
     let beside = || Some(session.parent()?.join(media.file_name()?));
     match media.is_file() {
         true => media.into(),
