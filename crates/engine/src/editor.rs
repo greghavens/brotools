@@ -656,6 +656,10 @@ impl MediaPool {
         let turn = self.turn;
         if !self.warped.contains_key(&key) {
             // No longer than a file could be, and than its recordings are.
+            let far = |m: &WarpMark| m.source.max(m.at) > 1 << 40;
+            if warp.marks.iter().any(far) {
+                return Err(wrong().into());
+            }
             let map = elastic::Map::of(&warp.marks);
             let least = sides.iter().map(Media::len).min().unwrap_or(0);
             let end = map.place(least as f64).round() + 1.;
