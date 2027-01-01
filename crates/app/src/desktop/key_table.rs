@@ -689,6 +689,7 @@ pub(super) static ALL: LazyLock<Vec<Row>> = LazyLock::new(|| {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Own {
     keys: BTreeMap<usize, Option<Chord>>,
+    tags: BTreeMap<usize, String>,
     /// What another Bro Tools has written and this one does not know.
     others: BTreeMap<String, String>,
 }
@@ -744,7 +745,11 @@ impl Own {
         let key = |c: &Option<Chord>| c.map(Chord::plain).unwrap_or_default();
         let own = self.keys.iter().map(|(n, c)| (ALL[*n].id(), key(c)));
         let others = self.others.clone().into_iter();
-        let pairs = own.chain(others).collect::<Vec<_>>();
+        let tags = self
+            .tags
+            .iter()
+            .map(|(n, tag)| (format!("@tag/{}", ALL[*n].id()), tag.clone()));
+        let pairs = own.chain(tags).chain(others).collect::<Vec<_>>();
         serde_json::json!(pairs)
     }
     /// Returns how many keys cannot be had here as well.
@@ -755,6 +760,15 @@ impl Own {
         for (id, key) in saved.map_err(|_| "this is no list of keys")? {
             if !seen.insert(id.clone()) {
                 return Err(format!("{id} is in the list twice").into());
+            }
+            if let Some(command) = id.strip_prefix("@tag/")
+                && let Some(n) = ALL.iter().position(|r| r.id() == command)
+            {
+                if key.chars().count() > 128 || key.chars().any(char::is_control) {
+                    return Err("invalid shortcut tag".into());
+                }
+                out.tags.insert(n, key);
+                continue;
             }
             let Some(n) = ALL.iter().position(|r| r.id() == id) else {
                 out.others.insert(id, key);
@@ -927,6 +941,8 @@ pub(super) fn translate(ctx: &egui::Context, window: egui::ViewportId, events: &
     }
 }
 
+#[path = "key_lists.rs"]
+mod lists;
 /// The window with all of them.
 #[derive(Default)]
 pub(super) struct Keys {
@@ -935,6 +951,7 @@ pub(super) struct Keys {
     /// The place that is shown alone.
     place: Option<&'static str>,
     only_own: bool,
+    lists: lists::Options,
     only_clashes: bool,
     by_key: bool,
     /// The key that is searched for.
@@ -974,6 +991,9 @@ impl Studio {
     }
     pub(super) fn open_keys(&mut self) {
         self.keys.open = self.turned(self.keys.open);
+        if self.keys.open {
+            self.find_key_presets();
+        }
     }
     /// Does what was asked for by a key that only this table knows.
     pub(super) fn run_keys(&mut self, ctx: &egui::Context) -> bool {
@@ -1017,6 +1037,7 @@ impl Studio {
         }
         egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
             self.keys_head(ui);
+            self.key_options(ui);
             ui.separator();
             let low = 26.;
             let room = (ui.available_height() - low).max(60.);
@@ -1087,7 +1108,7 @@ impl Studio {
         let words = words.split_whitespace().collect::<Vec<_>>();
         let fits = |n: &usize| {
             let (row, chord) = (&ALL[*n], own.of(*n));
-            let text = format!("{} {}", row.place, row.name).to_lowercase();
+            let text = format!("{} {} {}", row.place, row.name, own.tag(*n)).to_lowercase();
             let key = chord.map(Chord::shown).unwrap_or_default().to_lowercase();
             words.iter().all(|w| text.contains(w) || key == *w)
                 && keys.place.is_none_or(|p| p == row.place)
@@ -1099,7 +1120,9 @@ impl Studio {
                     chord.is_some_and(|c| c == s || bare && c.key == s.key)
                 })
         };
-        (0..ALL.len()).filter(fits).collect()
+        let mut found = (0..ALL.len()).filter(fits).collect::<Vec<_>>();
+        self.keys.lists.order(own, &mut found);
+        found
     }
     fn keys_list(&mut self, ui: &mut egui::Ui) {
         let found = self.keys_found();
@@ -1120,10 +1143,15 @@ impl Studio {
                     let [place, command, key, clash] = COLUMNS.map(|c| c.0);
                     cell(ui, place, |ui| ui.label(RichText::new(row.place).weak()));
                     let on = self.keys.picked == Some(n);
-                    let name = egui::Button::selectable(on, row.name);
+                    let label = match own.tag(n) {
+                        "" => row.name.to_owned(),
+                        tag => format!("{}  ·  {tag}", row.name),
+                    };
+                    let name = egui::Button::selectable(on, label).truncate();
                     let name = cell(ui, command, |ui| ui.add(name));
                     if name.clicked() {
                         self.keys.picked = Some(n);
+                        self.keys.lists.tag = own.tag(n).to_owned();
                     }
                     let waits = self.keys.gets == Some(n);
                     let text = match (waits, chord.map(Chord::shown)) {
@@ -1163,6 +1191,7 @@ impl Studio {
             }
         });
         if let Some(n) = gets {
+            self.keys.lists.tag = self.preferences.keys.tag(n).to_owned();
             self.keys.told.clear();
             (self.keys.picked, self.keys.gets, self.keys.by_key) = (Some(n), Some(n), false);
         }
@@ -1174,11 +1203,14 @@ impl Studio {
     fn keys_foot(&mut self, ui: &mut egui::Ui) {
         let any = *self.preferences.keys != Own::default();
         if ui
-            .add_enabled(any, egui::Button::new("Reset All"))
+            .add_enabled(
+                !self.preferences.keys.keys.is_empty(),
+                egui::Button::new("Reset All"),
+            )
             .clicked()
         {
             self.keys.told.clear();
-            self.keep_keys(Own::default());
+            self.change_key(|own| own.keys.clear());
         }
         let file = || FileDialog::new().add_filter("Keys of Bro Tools", &["json"]);
         if ui.button("Import…").clicked()
@@ -1209,6 +1241,9 @@ impl Studio {
         }
         let (own, left) = Own::read(serde_json::from_slice(&std::fs::read(path)?)?)?;
         let left = left + own.others.len();
+        self.keys.picked = None;
+        self.keys.lists.tag.clear();
+        self.keys.gets = None;
         self.keep_keys(own);
         Ok(match left {
             0 => "Imported".into(),
