@@ -297,6 +297,7 @@ pub fn serve(
         if last.replace(next).is_some_and(|l| !follows(l)) {
             unit.reset();
         }
+        unit.place(&block.places);
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
             return refuse(&mut to, e.to_string());
@@ -327,6 +328,7 @@ mod tests {
             number,
             turn,
             audio: [[(number + 1) as f32; 2]; BLOCK],
+            ..Block::default()
         })
     }
     /// Hands out all that is asked, and then waits a moment before it ends.
