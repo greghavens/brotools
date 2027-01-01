@@ -149,8 +149,7 @@ impl Hand {
     }
     /// The mouse is here now.
     fn follow(&mut self, sight: &Sight, lane: Rect, at: Pos2, held: egui::Modifiers, smart: bool) {
-        // Control on a Mac. The toolkit does not tell of the Windows key.
-        self.alone = held.ctrl && !held.command;
+        self.alone = start::is_held(held) && !held.command;
         let fine = held.command && held.shift;
         let by = part_at(lane, at.y) - part_at(lane, self.from.y);
         let by = if fine { by * FINE } else { by };
@@ -341,7 +340,7 @@ pub(super) fn show(
         Zone::Point(n) => {
             let (frame, part) = trace.point(n);
             let mut hand = start(Kind::Point { frame, part });
-            hand.alone = held.ctrl && !held.command;
+            hand.alone = start::is_held(held) && !held.command;
             match clicked {
                 true if held.alt && !held.shift && !held.command => {
                     hand.edits = vec![PointEdit::Remove { frame }];
@@ -373,7 +372,7 @@ pub(super) fn show(
             }
             let part = beside.map_or_else(|| trace.at(frame), |f| trace.at(f));
             let mut hand = start(Kind::Point { frame, part });
-            hand.alone = held.ctrl && !held.command;
+            hand.alone = start::is_held(held) && !held.command;
             // From where the grid took it, it goes where the mouse goes.
             hand.from.x = (sight.x)(frame);
             hand.edits = vec![PointEdit::Add { frame, at: level }];
