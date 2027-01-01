@@ -27,7 +27,10 @@ fn audio_at_another_rate_is_converted() -> Result<()> {
     ];
     for (from, to) in pairs {
         let convert = |hz: f64| -> Result<Vec<f32>> {
-            let (mut turn, mut out) = (Resampler::new(from, to, 1, Quality::Better)?, vec![]);
+            let (mut turn, mut out) = (
+                Resampler::new(from, to, 1, Quality::Better, &Watch::default())?,
+                vec![],
+            );
             let all = tone(hz, from, u64::from(from) / 4 + 1);
             all.chunks(777).for_each(|part| turn.push(part, &mut out));
             turn.finish(&mut out);
@@ -101,5 +104,40 @@ fn audio_at_another_rate_is_converted() -> Result<()> {
         .position(|b| b == b"cue ")
         .ok_or("no marker")?;
     assert_eq!(made[marker + 16..marker + 20], 24_000u32.to_le_bytes());
+
+    // Clips that touch still do, and each of them fits into its recording, which may be no
+    // longer than the clip.
+    let mut source = w.studio.doc.clone().ok_or("no session")?;
+    source.tracks.truncate(1);
+    source.sample_rate = 44_100;
+    let clip = source.tracks[0].clips.remove(0);
+    for (start, offset, frames) in [(5, 0, 446), (451, 0, 447), (898, 1, 1), (899, 7, 300)] {
+        let mut clip = clip.clone();
+        (clip.start, clip.offset, clip.frames) = (start, offset, frames);
+        clip.props.sync = Some(offset);
+        clip.props.name = Some((offset + frames).to_string());
+        source.tracks[0].clips.push(clip);
+    }
+    let what = brotools_engine::SessionData {
+        to: vec![brotools_engine::Destination::New],
+        ..Default::default()
+    };
+    for rate in [48_000, 96_000, 32_000, 11_025] {
+        let (to, gone) = source.at_rate(rate, &what)?;
+        let clips = &to.tracks[0].clips;
+        assert!(
+            clips
+                .windows(2)
+                .all(|c| c[0].start + c[0].frames == c[1].start)
+        );
+        assert_eq!(clips.len() + gone.len(), 4, "{rate}: {gone:?}");
+        for clip in clips {
+            // The name is where it ends in the recording of the source.
+            let ends = clip.props.name.as_deref().unwrap_or_default().parse()?;
+            let long = frames_at(ends, 44_100, rate);
+            assert!(clip.offset + clip.frames <= long, "{rate}: {clip:?}");
+            assert_eq!(clip.sync_point(), Some(clip.start));
+        }
+    }
     Ok(())
 }
