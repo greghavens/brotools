@@ -207,7 +207,7 @@ impl Session {
         for i in self.chosen_tracks(what) {
             let track = &self.tracks[i];
             for clip in track.clips.iter().filter(|_| clips) {
-                out.extend(clip.files().map(|(media, _)| media.to_owned()));
+                out.extend(clip.needs().map(|(media, _)| media.to_owned()));
             }
             let own = track.inserts.iter().filter(|_| sounds);
             out.extend(own.filter_map(|i| Some(i.impulse.as_ref()?.media.clone())));
@@ -1074,7 +1074,7 @@ impl<'a> Import<'a> {
     }
     /// The files of a track that cannot be played.
     fn unusable<'t>(&'t self, t: &'t Track) -> impl Iterator<Item = &'t Path> {
-        let clips = t.clips.iter().flat_map(|c| c.files().map(|(m, _)| m));
+        let clips = t.clips.iter().flat_map(|c| c.needs().map(|(m, _)| m));
         let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
         let files = clips.chain(sounds.map(|s| s.media.as_path()));
         files.filter(|m| self.what.missing.contains(*m))

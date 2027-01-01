@@ -87,6 +87,8 @@ pub struct Sound {
     audio: Media,
     summary: Arc<Summary>,
     part: Range<usize>,
+    /// What it is stretched by while it plays. The recording is drawn that way.
+    map: Option<elastic::Map>,
     /// Without one, both channels count.
     side: Option<usize>,
 }
@@ -98,7 +100,10 @@ impl Sound {
         side: Option<usize>,
     ) -> Result<Self> {
         let end = clip.offset.checked_add(clip.frames);
-        let end = end.filter(|&end| end <= audio.len() as u64);
+        let long = clip
+            .live()
+            .map_or(audio.len() as u64, |(_, live)| live.frames);
+        let end = end.filter(|&end| end <= long);
         let part = clip.offset as usize..end.ok_or("invalid source range")? as usize;
         if part.is_empty() || side.is_some_and(|n| n > 1) {
             return Err("invalid source range".into());
@@ -107,6 +112,7 @@ impl Sound {
             audio: audio.clone(),
             summary: summary.clone(),
             part,
+            map: clip.live_map(),
             side,
         })
     }
@@ -126,7 +132,13 @@ impl Sound {
     /// With the number of frames there are.
     fn measure(&self, frames: Range<usize>) -> (Measure, usize) {
         let at = |n: usize| self.part.start.saturating_add(n).min(self.part.end);
-        let part = at(frames.start)..at(frames.end).max(at(frames.start));
+        let mut part = at(frames.start)..at(frames.end).max(at(frames.start));
+        if let Some(map) = self.map.as_ref().filter(|_| !part.is_empty()) {
+            let long = self.audio.len();
+            let from = map.source(part.start as f64).floor().max(0.) as usize;
+            let to = map.source(part.end as f64).ceil().max(0.) as usize;
+            part = from.min(long)..to.min(long).max(from.min(long));
+        }
         let count = part.len();
         let blocks = part.start.div_ceil(BLOCK)..part.end / BLOCK;
         if blocks.is_empty() {

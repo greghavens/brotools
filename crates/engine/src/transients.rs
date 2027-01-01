@@ -401,13 +401,14 @@ impl Track {
             for part in layers.audible(c) {
                 // Of the recording.
                 let place = |at: u64| (at - clip.start).saturating_add(clip.offset);
-                let (from, to) = (place(part.start), place(part.end));
+                let (first, last) = (place(part.start), place(part.end));
+                let (from, to) = (clip.searched(first), clip.searched(last));
                 for all in sides {
                     let all = all.as_ref();
-                    let first = all.partition_point(|t| t.at < from);
-                    let all = all[first..].iter().take_while(|t| t.at < to);
+                    let ahead = all.partition_point(|t| t.at < from);
+                    let all = all[ahead..].iter().take_while(|t| t.at < to);
                     out.extend(all.map(|t| {
-                        let at = t.at - from + part.start;
+                        let at = clip.found(t.at).clamp(first, last) - first + part.start;
                         (part.start, Transient { at, ..*t })
                     }));
                 }

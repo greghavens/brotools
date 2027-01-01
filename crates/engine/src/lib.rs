@@ -27,7 +27,8 @@ mod disk;
 pub use disk::hold_recordings;
 mod editor;
 mod elastic;
-pub use elastic::{Elastic, MOST_CENTS, Warp, WarpEdit, WarpMark};
+mod events;
+pub use elastic::{Elastic, Live, MOST_CENTS, Stretched, Warp, WarpEdit, WarpMark, WarpMoves};
 mod folders;
 mod follow;
 pub use follow::Moved;
@@ -139,6 +140,7 @@ mod trim;
 pub use trim::{Edge, Trim};
 pub mod video;
 pub use video::{Cut, Shot, Video};
+mod warped;
 mod wav;
 pub use editor::{History, MediaPool, Mixer, Reserved, Step, replace_file, replace_keeping};
 use serde::{Deserialize, Serialize};
@@ -557,7 +559,8 @@ impl Session {
         // Resolve each logical path once per plan. Repeated edits share one
         // snapshot even when a source changes during a later compile.
         let mut resolved = HashMap::<PathBuf, disk::Media>::new();
-        let mut open = |media: &Path| -> Result<disk::Media> {
+        pool.turn();
+        let mut open = |pool: &mut MediaPool, media: &Path| -> Result<disk::Media> {
             if let Some(audio) = resolved.get(media) {
                 return Ok(audio.clone());
             }
@@ -602,12 +605,15 @@ impl Session {
             let layers = clips::Layers::new(&t.clips);
             let sounds = t.clips.iter().enumerate();
             for (n, c) in sounds.filter(|(_, c)| !c.holds_notes()) {
-                let audio = open(&c.media)?;
-                let right = c.right.as_ref().map(|r| open(&r.media)).transpose()?;
+                let mut of =
+                    |pool: &mut MediaPool, media: &Path, _: Option<&str>| open(pool, media);
+                let mut sides = pool.sound_of(c, self.sample_rate, &mut of)?.into_iter();
+                let audio = sides.next().ok_or("a clip without a recording")?;
+                let right = sides.next();
                 let length = right
                     .as_ref()
                     .map_or(audio.len(), |r| r.len().min(audio.len()));
-                let stop = validate_region(t, c, length as u64)?;
+                let stop = validate_played(t, c, length as u64)?;
                 // A group or loop may go on in silence after its last clip.
                 let last = stop.max(c.span().end);
                 end = end.max(last.saturating_sub(t.routing.lead as u64));
@@ -648,7 +654,7 @@ impl Session {
                     .map(|i| {
                         i.impulse
                             .as_ref()
-                            .map(|m| open(&m.media)?.whole())
+                            .map(|m| open(pool, &m.media)?.whole())
                             .transpose()
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -885,7 +891,13 @@ fn moved(note: &midi::Note, later: i64) -> Option<(std::ops::Range<u64>, u64)> {
     (!place.is_empty()).then_some((place, ahead.saturating_sub(note.start)))
 }
 
-fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {
+/// Whether a clip fits into what it plays, where the shortest recording behind it has so
+/// many frames.
+fn validate_region(t: &Track, c: &Clip, shortest: u64) -> Result<u64> {
+    validate_played(t, c, c.file_length(shortest)?)
+}
+/// The same for how long that is itself.
+fn validate_played(t: &Track, c: &Clip, len: u64) -> Result<u64> {
     let gain = t.gain * c.gain;
     if !gain.is_finite()
         || c.frames == 0
