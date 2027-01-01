@@ -127,7 +127,7 @@ impl Studio {
         let doc = self.doc.clone().ok_or("open a session")?;
         // Better told now than after the first note.
         self.armed(&doc)?;
-        if self.inputs.on().is_empty() {
+        if !self.inputs.has_keyboard() {
             return Err("turn on a MIDI input before waiting for a note".into());
         }
         self.quiet_auditions();
@@ -180,7 +180,7 @@ impl Studio {
             self.status =
                 "Error · what would be recorded has changed, so nothing waits for a note any more"
                     .into();
-        } else if self.inputs.on().is_empty() {
+        } else if !self.inputs.has_keyboard() {
             self.give_up_wait();
             self.status = "Error · no MIDI input is on any more to wait for".into();
         }
