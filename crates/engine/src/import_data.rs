@@ -119,6 +119,7 @@ pub struct SessionData {
     pub map: TimeMap,
     /// Tempos and meters, in place of those that are here.
     pub tempo: bool,
+    pub harmony: bool,
     pub markers: bool,
     /// Memory locations with a selection.
     pub memory: bool,
@@ -521,7 +522,7 @@ impl<'a> Import<'a> {
             }
         }
         let chosen = src.chosen_tracks(what);
-        let other = what.tempo || what.markers || what.memory || what.windows;
+        let other = what.harmony || what.tempo || what.markers || what.memory || what.windows;
         if chosen.is_empty() && !other {
             return Err("choose a destination for a track first".into());
         }
@@ -561,7 +562,7 @@ impl<'a> Import<'a> {
         let lag = self.lag()?;
         self.shift(lag)?;
         self.locate(lag)?;
-        self.time(lag)?;
+        let harmony = self.time(lag)?;
         self.overlay()?;
         let chosen = &self.chosen;
         let tracks = self.src.tracks.iter_mut().enumerate();
@@ -572,6 +573,9 @@ impl<'a> Import<'a> {
         // What masters did in the source is compared with the result.
         let source = self.src.clone();
         let tracks = self.place()?;
+        if self.what.harmony {
+            self.replace_harmony(harmony)?;
+        }
         self.views()?;
         self.compare(&source);
         self.doc.check_mix()?;
@@ -734,8 +738,47 @@ impl<'a> Import<'a> {
         }
         Ok(())
     }
+    fn replace_harmony(&mut self, changes: Vec<midi::Event>) -> Result<()> {
+        if changes.is_empty() {
+            return Err("the source has no key signatures or chord symbols".into());
+        }
+        let mut first = None;
+        for (i, track) in self.doc.tracks.iter_mut().enumerate() {
+            let Some(sheet) = track.midi.as_ref() else {
+                continue;
+            };
+            for e in sheet.events.iter().filter(|e| e.meta == Some(0x59)) {
+                if midi::Harmony::read(e).is_none() {
+                    return Err("the destination contains an unknown key signature".into());
+                }
+            }
+            if sheet
+                .events
+                .iter()
+                .any(|e| midi::Harmony::read(e).is_some())
+            {
+                track.thawed()?;
+                let sheet = track.midi.as_mut().unwrap();
+                Arc::make_mut(&mut sheet.events).retain(|e| midi::Harmony::read(e).is_none());
+            }
+            if track.frozen.is_none() {
+                first.get_or_insert(i);
+            }
+        }
+        let index =
+            first.ok_or("create or import an unfrozen MIDI track for the key and chord map")?;
+        let sheet = self.doc.tracks[index].midi.as_mut().unwrap();
+        let rows = Arc::make_mut(&mut sheet.events);
+        let mut end = rows.pop().ok_or("missing MIDI track end")?;
+        rows.extend(changes);
+        rows.sort_by_key(|e| e.tick);
+        end.tick = end.tick.max(rows.last().map_or(0, |e| e.tick));
+        rows.push(end);
+        Score::compile(self.doc)?;
+        Ok(())
+    }
     /// Bring the bars over, and the notes to the bars they will be in.
-    fn time(&mut self, lag: i64) -> Result<()> {
+    fn time(&mut self, lag: i64) -> Result<Vec<midi::Event>> {
         let leaves = self.what.main == MainPlaylist::Leave;
         let sheets = self.chosen.iter().copied();
         let sheets = sheets.filter(|&i| self.src.tracks[i].midi.is_some());
@@ -747,20 +790,25 @@ impl<'a> Import<'a> {
         // Nothing of the others reaches a track that keeps its notes.
         sheets.retain(|&i| !leaves || new(i));
         let more = sheets.iter().any(|&i| new(i));
-        if sheets.is_empty() && !self.what.tempo {
-            return Ok(());
+        if sheets.is_empty() && !self.what.tempo && !self.what.harmony {
+            return Ok(vec![]);
         }
-        let keyed = |t: &Track| {
-            let mut all = t.midi.iter().flat_map(|m| m.events.iter());
-            all.any(|e| match e.meta {
-                Some(0x59) => e.data != [0, 0],
-                Some(6 | 7) => true,
-                _ => false,
-            })
-        };
-        if self.src.tracks.iter().any(keyed) {
+        let source = self
+            .src
+            .tracks
+            .iter()
+            .filter_map(|t| t.midi.as_ref())
+            .flat_map(|m| m.events.iter());
+        if !self.what.harmony
+            && source
+                .clone()
+                .any(|e| e.meta == Some(0x59) || midi::Harmony::read(e).is_some())
+        {
             self.notes
-                .push("Key signatures and the markers of MIDI tracks are left out".into());
+                .push("Key signatures and chord symbols are left out".into());
+        }
+        if source.clone().any(|e| matches!(e.meta, Some(6 | 7))) {
+            self.notes.push("MIDI track markers are left out".into());
         }
         let before = Score::compile(&self.src)?;
         let from = self.src.ppq().unwrap_or(960);
@@ -828,6 +876,25 @@ impl<'a> Import<'a> {
                 }
             }
         };
+        let mut harmony = Vec::new();
+        if self.what.harmony {
+            let mut seen = BTreeSet::new();
+            for event in source {
+                if midi::Harmony::read(event).is_none() {
+                    if event.meta == Some(0x59) {
+                        return Err("the source contains an unknown key signature".into());
+                    }
+                    continue;
+                }
+                let mut change = event.clone();
+                change.tick = u64::try_from(i128::from(scaled(event.tick)?) + by)
+                    .map_err(|_| "a key or chord falls outside the destination timeline")?;
+                if !seen.insert((change.tick, change.meta)) {
+                    return Err("two key signatures or chords share a destination tick".into());
+                }
+                harmony.push(change);
+            }
+        }
         for i in sheets {
             let name = &self.src.tracks[i].name;
             let Some(sheet) = &self.src.tracks[i].midi else {
@@ -839,7 +906,10 @@ impl<'a> Import<'a> {
             let (mut last, mut early, mut late) = (0, 0, 0);
             for event in sheet.events.iter() {
                 let ends = event.meta == Some(0x2f);
-                if tracks::conducts(event) || leaves && event.status != 0xff {
+                if tracks::conducts(event)
+                    || midi::Harmony::read(event).is_some()
+                    || leaves && event.status != 0xff
+                {
                     continue;
                 }
                 let mut event = event.clone();
@@ -914,7 +984,7 @@ impl<'a> Import<'a> {
         for sheet in all.filter_map(|t| t.midi.as_mut()) {
             sheet.format = 1;
         }
-        Ok(())
+        Ok(harmony)
     }
     /// Make room for the clips that are laid over others.
     fn overlay(&mut self) -> Result<()> {
@@ -1334,7 +1404,9 @@ impl<'a> Import<'a> {
                 t.clips = self.clips(i);
                 if let (Some(own), Some(sheet)) = (&mut t.midi, &self.src.tracks[i].midi) {
                     // What rules the bars and the name of the track stay.
-                    let stays = |e: &&midi::Event| tracks::conducts(e) || e.meta == Some(3);
+                    let stays = |e: &&midi::Event| {
+                        tracks::conducts(e) || midi::Harmony::read(e).is_some() || e.meta == Some(3)
+                    };
                     let mut events = own.events.iter().filter(stays).cloned().collect::<Vec<_>>();
                     events.extend(sheet.events.iter().filter(|e| e.meta != Some(3)).cloned());
                     // The end of the source stays behind all others.
