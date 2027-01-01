@@ -988,6 +988,7 @@ impl Studio {
         bound: bool,
     ) -> Result<()> {
         if let Some(old) = self.doc.as_ref().filter(|_| self.path == path) {
+            doc.end_masters();
             if let Err(e) = old.check_frozen(&doc) {
                 self.editing.steady = Default::default();
                 return Err(e);
@@ -1289,6 +1290,7 @@ impl Studio {
             self.end_playback("Stopped");
         }
         self.settle_point();
+        self.lose_hands();
         Ok(())
     }
     /// A player for the edited session that ends where the current one does.

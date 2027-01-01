@@ -47,6 +47,7 @@ pub(super) enum Kind {
     Audio,
     Aux,
     Instrument,
+    Master,
     Vca,
     Routing,
     Folder,
@@ -58,10 +59,11 @@ impl Kind {
             _ => Timebase::Samples,
         }
     }
-    const ALL: [(Self, &str, &str); 6] = [
+    const ALL: [(Self, &str, &str); 7] = [
         (Self::Audio, "Audio Track", "Audio"),
         (Self::Aux, "Aux Input", "Aux"),
         (Self::Instrument, "Instrument Track", "Inst"),
+        (Self::Master, "Master Fader", "Master"),
         (Self::Vca, "VCA Master", "VCA"),
         (Self::Routing, "Routing Folder", "Folder"),
         (Self::Folder, "Basic Folder", "Folder"),
@@ -72,10 +74,11 @@ impl Kind {
     }
 }
 /// What scripts call the kinds.
-const WORDS: [(&str, Kind); 6] = [
+const WORDS: [(&str, Kind); 7] = [
     ("audio", Kind::Audio),
     ("aux", Kind::Aux),
     ("instrument", Kind::Instrument),
+    ("master_fader", Kind::Master),
     ("vca", Kind::Vca),
     ("routing_folder", Kind::Routing),
     ("folder", Kind::Folder),
@@ -86,6 +89,7 @@ pub(super) fn kind_word(track: &Track) -> &'static str {
         Own::Audio => Kind::Audio,
         Own::Auxiliary => Kind::Aux,
         Own::Instrument => Kind::Instrument,
+        Own::Master => Kind::Master,
         Own::Vca => Kind::Vca,
         Own::RoutingFolder => Kind::Routing,
         Own::Folder => Kind::Folder,
@@ -120,6 +124,13 @@ impl Default for Row {
 impl Row {
     fn make(&self, name: String, ppq: u16, depth: PanDepth) -> Track {
         let mut track = Track::auxiliary(name);
+        if self.kind == Kind::Master {
+            let mono = !self.stereo && self.wide.is_none();
+            track = Track::master_fader(&track.name, mono, self.wide);
+            let usual = self.kind.timebase();
+            track.props.timebase = self.timebase.filter(|own| *own != usual);
+            return track;
+        }
         track.routing.auxiliary = matches!(self.kind, Kind::Aux | Kind::Routing);
         track.routing.wide = self.wide.filter(|_| track.routing.auxiliary);
         match self.kind {
@@ -172,6 +183,16 @@ fn tracks(doc: &Session, rows: &[Row]) -> Vec<Track> {
             };
             made.push(row.make(name, ppq.unwrap_or(480), doc.pan_depth));
         }
+    }
+    // The first stereo one is for the stereo master, unless that has one.
+    let mut free = made.iter_mut().filter_map(|t| {
+        let stereo = t.routing.wide.is_none();
+        t.routing.master.as_mut().filter(|m| stereo && !m.mono)
+    });
+    if doc.master_of(&brotools_engine::MasterPath::Main).is_none()
+        && let Some(master) = free.next()
+    {
+        master.path = brotools_engine::MasterPath::Main;
     }
     made
 }
@@ -743,7 +764,7 @@ fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
                 ui.label("Create");
                 ui.add(egui::DragValue::new(&mut row.count).range(1..=128));
                 ui.label("new");
-                let bus = matches!(row.kind, Kind::Aux | Kind::Routing);
+                let bus = matches!(row.kind, Kind::Aux | Kind::Routing | Kind::Master);
                 row.wide.take_if(|_| !bus);
                 let shown = match row.wide {
                     Some(wide) => wide.name(),
@@ -773,7 +794,7 @@ fn rows_editor(ui: &mut egui::Ui, rows: &mut Vec<Row>) {
                         for (kind, name, _) in Kind::ALL {
                             ui.selectable_value(&mut row.kind, kind, name);
                         }
-                        for name in ["Master Fader", "MIDI Track", "Video Track"] {
+                        for name in ["MIDI Track", "Video Track"] {
                             ui.add_enabled(false, egui::Button::selectable(false, name));
                         }
                     });

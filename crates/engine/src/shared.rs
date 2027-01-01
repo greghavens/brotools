@@ -1537,6 +1537,12 @@ impl Session {
             let mut keys = BTreeSet::new();
             for t in &lone.tracks {
                 buses.extend(t.routing.output.clone());
+                buses.extend(
+                    t.routing
+                        .master
+                        .iter()
+                        .filter_map(|m| m.path.bus().cloned()),
+                );
                 buses.extend(t.routing.sends.iter().map(|s| s.bus.clone()));
                 keys.extend(t.inserts.iter().filter_map(|i| i.key.clone()));
             }
@@ -1567,7 +1573,8 @@ impl Session {
         let own = names(self);
         let needs = |t: &Track| {
             let buses = t.routing.sends.iter().map(|s| &s.bus);
-            let mut buses = buses.chain(&t.routing.output);
+            let path = t.routing.master.iter().filter_map(|m| m.path.bus());
+            let mut buses = buses.chain(&t.routing.output).chain(path);
             let bus = buses.find(|b| !own.contains(*b));
             let keys = t.inserts.iter().filter_map(|i| i.key.as_ref());
             let known = |k: &&String| self.tracks.iter().any(|t| t.answers_to(k));
