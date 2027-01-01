@@ -12,7 +12,7 @@ use brotools_engine::plugins::{
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
     fs::File,
     path::PathBuf,
@@ -1155,7 +1155,18 @@ impl Hosting {
     /// Notes in it what the plug-in has said of its state, and what it has moved by itself.
     /// Returns whether that changed anything. Whoever else asks gets the same.
     pub fn note(&self, kept: &mut Foreign) -> bool {
-        self.settings.with(|l| l.note(kept))
+        let mut any = self.settings.with(|l| l.note(kept));
+        // Where those rest that are automated, if nobody has said that yet.
+        let unknown = kept.automated.keys().copied();
+        let unknown = unknown.filter(|id| kept.values.get(*id).is_none());
+        let unknown = unknown.collect::<BTreeSet<_>>();
+        if !unknown.is_empty() {
+            for knob in self.knobs().iter().filter(|k| unknown.contains(&k.id)) {
+                kept.values.found(knob.id, self.value(knob));
+                any = true;
+            }
+        }
+        any
     }
     /// How many blocks were heard without it so far, how often it has failed, and why the
     /// last time. Both only grow, also over places that are gone.
