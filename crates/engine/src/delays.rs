@@ -156,36 +156,43 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("monitor.brotools");
         let heard = [0, 1, 2].into();
-        let (bare, _) = doc.stripped(&heard);
-        for keys in [true, false] {
-            for inputs in [true, false] {
-                pool.raw_keys = !keys;
-                pool.raw_inputs = !inputs;
-                let aligned = if keys { delay * 2 } else { delay };
-                assert_eq!(doc.timing(&pool)?.system, aligned);
-                let count = delay * 3 + 128;
-                let mut strips = bare.live_strips(&path, &mut pool, &heard, count)?;
-                strips.start(|_| true);
-                let mut out = vec![[0.; 2]; count];
-                let mut buses = out.clone();
-                strips.render(
-                    &mut out,
-                    &mut buses,
-                    None,
-                    |_| true,
-                    |i, from, part| {
-                        part.fill([0.; 2]);
-                        if i == 2 && from == 0 {
-                            part[0] = [0.5; 2];
-                        }
-                    },
-                );
-                let first = out.iter().position(|s| s[0].abs() > 0.01);
-                assert_eq!(
-                    first,
-                    Some(if inputs { aligned } else { 0 }),
-                    "keys={keys} inputs={inputs}"
-                );
+        for force in [false, true] {
+            let aligned_tracks = if force {
+                [2].into()
+            } else {
+                Default::default()
+            };
+            let (bare, _) = doc.monitor_strips(&heard, &aligned_tracks);
+            for keys in [true, false] {
+                for inputs in [true, false] {
+                    pool.raw_keys = !keys;
+                    pool.raw_inputs = !inputs;
+                    let aligned = if keys { delay * 2 } else { delay };
+                    assert_eq!(doc.timing(&pool)?.system, aligned);
+                    let count = delay * 3 + 128;
+                    let mut strips = bare.live_strips(&path, &mut pool, &heard, count)?;
+                    strips.start(|_| true);
+                    let mut out = vec![[0.; 2]; count];
+                    let mut buses = out.clone();
+                    strips.render(
+                        &mut out,
+                        &mut buses,
+                        None,
+                        |_| true,
+                        |i, from, part| {
+                            part.fill([0.; 2]);
+                            if i == 2 && from == 0 {
+                                part[0] = [0.5; 2];
+                            }
+                        },
+                    );
+                    let first = out.iter().position(|s| s[0].abs() > 0.01);
+                    assert_eq!(
+                        first,
+                        Some(if inputs && force { aligned } else { 0 }),
+                        "keys={keys} inputs={inputs}"
+                    );
+                }
             }
         }
         assert_eq!(doc, before);
