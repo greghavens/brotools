@@ -67,8 +67,55 @@ pub struct NoteClip {
     items: Arc<Vec<Item>>,
     /// Start, offset and length of the clip when these ticks were worked out.
     seen: (u64, u64, u64),
+    /// What all parts of one clip share, whatever becomes of their notes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    made: u64,
+    /// Where time that was cut or put in leaves the groups of the clip.
+    #[serde(skip)]
+    groups: Option<Vec<[Spot; 4]>>,
+}
+/// A tick, and how many frames from there.
+type Spot = (u64, i128);
+fn spot(score: &Score, at: i128) -> Result<Spot> {
+    let tick = score.tick_at_frame(u64::try_from(at).unwrap_or(0))?;
+    Ok((tick, at - i128::from(score.frame_at_tick(tick)?)))
+}
+fn frame(score: &Score, (tick, by): Spot) -> Result<i128> {
+    Ok(i128::from(score.frame_at_tick(tick)?) + by)
+}
+/// The same for all corners of groups.
+fn each<A: Copy, B: Copy + Default>(
+    all: &[[A; 4]],
+    to: impl Fn(usize, A) -> Result<B>,
+) -> Result<Vec<[B; 4]>> {
+    let mut out = vec![[B::default(); 4]; all.len()];
+    for (new, old) in out.iter_mut().zip(all) {
+        for (n, (new, old)) in new.iter_mut().zip(old).enumerate() {
+            *new = to(n, *old)?;
+        }
+    }
+    Ok(out)
+}
+/// The first of the clips that one edit moved equally far: where it is now, and the tick
+/// that it came from.
+type Moved = BTreeMap<i128, (u64, i128)>;
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 impl NoteClip {
+    /// The tick of a place in the clip, where the clip was before.
+    fn edge(&self, score: &Score, at: u64) -> Result<i128> {
+        let (start, offset, frames) = self.seen;
+        let by = i128::from(at) - i128::from(offset);
+        if by == 0 {
+            return Ok(self.tick.into());
+        }
+        if by == i128::from(frames) {
+            return Ok((self.tick + self.ticks).into());
+        }
+        let place = u64::try_from(i128::from(start) + by).unwrap_or(0);
+        Ok(score.tick_at_frame(place)?.into())
+    }
     /// From its own ticks to those of the timeline.
     fn shift(&self) -> i128 {
         i128::from(self.tick) - i128::from(self.skip)
@@ -97,6 +144,13 @@ impl NoteClip {
         let ends = ends.is_some() && self.tick.checked_add(self.ticks).is_some();
         ends && self.items.iter().all(Item::valid)
     }
+}
+/// A range with MIDI clips in it, in ticks and in frames at the tempo there.
+#[derive(Clone, Copy, Debug)]
+pub struct NoteRange {
+    frames: u64,
+    all: (u64, u64),
+    ahead: (u64, u64),
 }
 /// What plays on a track, each note with its release.
 fn read(score: &Score, doc: &Session, t: usize) -> Vec<Item> {
@@ -185,15 +239,27 @@ fn heard_ticks(score: &Score, clips: &[Clip]) -> Result<Vec<(usize, Range<u64>)>
     out.sort_by_key(|(c, r)| (r.start, *c));
     Ok(out)
 }
-/// Whether two halves of a cut can be one again: what one shows, the other holds.
+/// Whether two halves of a cut can be one again. Their notes can have been edited since.
 pub(super) fn mends(a: &Clip, b: &Clip) -> bool {
     match (&a.props.notes, &b.props.notes) {
         (None, None) => true,
         (Some(x), Some(y)) => {
             let next = i128::from(x.skip) + i128::from(x.ticks);
-            a.end() == b.start && next == i128::from(y.skip) && x.holds_the_same(y)
+            let one = x.made != 0 && x.made == y.made || x.holds_the_same(y);
+            a.end() == b.start && next == i128::from(y.skip) && one
         }
         _ => false,
+    }
+}
+/// The first clip gets what the second one has from its own beginning on. That is
+/// all it shows, and what it holds behind that.
+pub(super) fn join(a: &mut Clip, b: &Clip) {
+    if let (Some(x), Some(y)) = (&mut a.props.notes, &b.props.notes)
+        && !x.holds_the_same(y)
+    {
+        let later = |i: &&Item| i128::from(i.event.tick) >= i128::from(y.skip);
+        let own = x.items.iter().filter(|i| !later(i));
+        x.items = Arc::new(own.chain(y.items.iter().filter(later)).cloned().collect());
     }
 }
 fn shape(c: &Clip) -> (u64, u64, u64, i32, Option<&NoteClip>) {
@@ -253,10 +319,18 @@ impl Session {
             return Ok(());
         }
         let score = Score::compile(self)?;
-        let same_clock = match before {
-            Some(old) => Score::compile(old)?.same_clock(&score),
-            None => false,
-        };
+        let old = before.map(Score::compile).transpose()?;
+        let same_clock = old.as_ref().is_some_and(|old| old.same_clock(&score));
+        let old = old.filter(|_| !same_clock);
+        // Clips that moved together stay as far apart as they were, at any tempo.
+        let mut moved = Moved::new();
+        for clip in self.tracks.iter().flat_map(|t| &t.clips) {
+            if let (Some(notes), by @ 1.. | by @ ..=-1) = (&clip.props.notes, clip.moved()) {
+                let here = (clip.start, notes.edge(&score, clip.offset)?);
+                let first = moved.entry(by).or_insert(here);
+                *first = here.min(*first);
+            }
+        }
         for t in 0..self.tracks.len() {
             let track = &self.tracks[t];
             if !meant(track) {
@@ -277,7 +351,7 @@ impl Session {
             let mut clips = track.clips.clone();
             for clip in &mut clips {
                 (clip.gain, clip.fades) = (1., None);
-                clip.settle_ticks(&score)?;
+                clip.settle_ticks(&score, old.as_ref(), &moved)?;
             }
             clips.retain(|c| c.frames > 0);
             // Two clips cannot hold one stretch of the sheet. The newer one covers.
@@ -491,6 +565,17 @@ impl Session {
                     let mut clip = clip.clone();
                     // Its place in frames follows from the ticks, in the tempo to come.
                     let by = score.frame_at_tick(part.start)? - score.frame_at_tick(from)?;
+                    // All that is in a group gets the same places for it.
+                    let corners = each(&clip.corners(), |n, at| {
+                        let (tick, by) = spot(&score, at)?;
+                        let ends = n == 1 || n == 2;
+                        if tick < ticks.start || ends && tick == ticks.start {
+                            return Ok((tick, by));
+                        }
+                        let inside = tick < ticks.end;
+                        Ok((place(tick.max(ticks.end))?, if inside { 0 } else { by }))
+                    })?;
+                    new.groups = Some(corners);
                     clip.start += by;
                     clip.offset += by;
                     new.seen = (clip.start, clip.offset, clip.frames);
@@ -533,6 +618,58 @@ impl Session {
         }
         doc.minimum_frames = Some(self.end()?);
         Ok(Cow::Owned(doc))
+    }
+    /// How many frames a range of MIDI clips takes where it goes, and how much later its
+    /// clips begin there than at the tempo that they come from.
+    pub fn notes_last(&self, of: &NoteRange, at: u64) -> Result<(u64, i64)> {
+        let score = Score::compile(self)?;
+        let first = score.tick_at_frame(at)?;
+        // What is no whole tick stays as long as it is.
+        let more = |(ticks, frames): (u64, u64)| -> Result<i64> {
+            let end = first.checked_add(ticks).ok_or("no time left")?;
+            let here = score.frame_at_tick(end)? - score.frame_at_tick(first)?;
+            Ok(i64::try_from(here)? - i64::try_from(frames)?)
+        };
+        Ok((
+            of.frames.saturating_add_signed(more(of.all)?),
+            more(of.ahead)?,
+        ))
+    }
+    /// The musical length of a range, and of the part ahead of the first of its clips.
+    pub fn note_range(&self, range: &Range<u64>, first: u64) -> Result<NoteRange> {
+        let score = Score::compile(self)?;
+        let from = score.tick_at_frame(range.start)?;
+        let long = |to: u64| -> Result<(u64, u64)> {
+            let to = score.tick_at_frame(to)?.max(from);
+            Ok((
+                to - from,
+                score.frame_at_tick(to)? - score.frame_at_tick(from)?,
+            ))
+        };
+        Ok(NoteRange {
+            frames: range.end - range.start,
+            all: long(range.end)?,
+            ahead: long(first)?,
+        })
+    }
+    /// The notes that these clips show.
+    pub fn notes_of(&self, clips: &Clips) -> Result<Notes> {
+        let score = Score::compile(self)?;
+        let mut out = Notes::new();
+        for t in clips.iter().map(|c| c.0).collect::<BTreeSet<_>>() {
+            let track = self.tracks.get(t).ok_or("unknown track")?;
+            let Some(midi) = &track.midi else { continue };
+            let parts = heard_ticks(&score, &track.clips)?.into_iter();
+            let parts = parts.filter(|p| clips.contains(&(t, p.0)));
+            let parts = parts.map(|p| p.1).collect::<Vec<_>>();
+            let all = score.notes[t].iter().filter(|n| n.off.is_some());
+            let all = all.filter(|n| {
+                let tick = midi.events[n.on].tick;
+                parts.iter().any(|p| p.contains(&tick))
+            });
+            out.extend(all.map(|n| (t, n.on)));
+        }
+        Ok(out)
     }
     /// Shows clips of notes on a MIDI track, or its notes.
     pub fn show_note_clips(&mut self, track: usize, on: bool) -> Result<()> {
@@ -596,37 +733,66 @@ impl Clip {
                     skip: i64::try_from(ticks.start)?,
                     items: Arc::new(items),
                     seen: (start, start, frames),
+                    made: 0,
+                    groups: None,
                 })),
                 ..Default::default()
             }),
         })
     }
+    /// How far an edit moved the clip since its ticks were worked out.
+    fn moved(&self) -> i128 {
+        self.props.notes.as_ref().map_or(0, |notes| {
+            let place = |start: u64, offset: u64| i128::from(start) - i128::from(offset);
+            place(self.start, self.offset) - place(notes.seen.0, notes.seen.1)
+        })
+    }
     /// Finds the ticks of a window that an edit moved or cut. One that no edit touched
-    /// stays on its ticks, wherever the tempo puts them.
-    fn settle_ticks(&mut self, score: &Score) -> Result<()> {
+    /// stays on its ticks, wherever the tempo puts them, and so do its groups. `old` is
+    /// the clock until now, if there is another one.
+    fn settle_ticks(&mut self, score: &Score, old: Option<&Score>, moved: &Moved) -> Result<()> {
+        let (corners, by) = (self.corners(), self.moved());
         let Some(notes) = &mut self.props.notes else {
             return Ok(());
         };
-        let (start, offset, frames) = notes.seen;
+        if notes.made == 0 {
+            let mut all = DefaultHasher::new();
+            (notes.identity(), notes.shift()).hash(&mut all);
+            notes.made = all.finish().max(1);
+        }
+        let mut groups = match (notes.groups.take(), old) {
+            (Some(groups), _) => Some(each(&groups, |_, at| frame(score, at))?),
+            (None, Some(old)) => Some(each(&corners, |_, at| frame(score, spot(old, at)?))?),
+            (None, None) => None,
+        };
         let edited = (self.start, self.offset, self.frames) != notes.seen;
         if edited {
             // Both edges where the clip was before, as its notes were there.
-            let edge = |at: u64| -> Result<i128> {
-                let by = i128::from(at) - i128::from(offset);
-                if by == 0 {
-                    return Ok(notes.tick.into());
-                }
-                if by == i128::from(frames) {
-                    return Ok((notes.tick + notes.ticks).into());
-                }
-                let place = u64::try_from(i128::from(start) + by).unwrap_or(0);
-                Ok(score.tick_at_frame(place)?.into())
-            };
-            let (from, to) = (edge(self.offset)?, edge(self.offset + self.frames)?);
+            let from = notes.edge(score, self.offset)?;
+            let to = notes.edge(score, self.offset + self.frames)?;
             let skip = i128::from(notes.skip) + from - i128::from(notes.tick);
             notes.skip = i64::try_from(skip)?;
             notes.ticks = u64::try_from(to - from).unwrap_or(0);
             notes.tick = score.tick_at_frame(self.start)?;
+            if let Some(&(start, first)) = moved.get(&by) {
+                let tick = score.tick_at_frame(start)?;
+                let rounded = i128::from(score.frame_at_tick(tick)?) - i128::from(start);
+                let shift = i128::from(tick) - first;
+                notes.tick = u64::try_from(from + shift)?;
+                groups = groups.map_or_else(
+                    || {
+                        let all = each(&corners, |_, at| {
+                            let (tick, rest) = spot(score, at - by)?;
+                            let tick = u64::try_from(i128::from(tick) + shift).unwrap_or(0);
+                            let new = frame(score, (tick, rest))? - rounded;
+                            // At one tempo they go as far as audio clips do.
+                            Ok(if new.abs_diff(at) > 2 { new } else { at })
+                        });
+                        all.map(Some)
+                    },
+                    |groups| Ok(Some(groups)),
+                )?;
+            }
         }
         let end = notes
             .tick
@@ -641,7 +807,7 @@ impl Clip {
         self.start = start;
         self.frames = score.frame_at_tick(end)? - self.start;
         notes.seen = (self.start, self.offset, self.frames);
-        Ok(())
+        groups.map_or(Ok(()), |groups| self.put_corners(&groups))
     }
     /// The notes it shows, as start and length within the clip from 0 to 1, and key.
     pub fn sketch(&self) -> Vec<([f32; 2], u8)> {
