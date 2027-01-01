@@ -9,7 +9,7 @@ use super::{
     seconds::{Answers, Seconds},
     stale::Stale,
 };
-use brotools_engine::{Result, Session, file_sha256, replace_file, sha256};
+use brotools_engine::{Result, Session, file_sha256, replace_keeping, sha256};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -384,6 +384,10 @@ impl Original {
     /// Replaces the file, if it still is what it was. Returns the backup of it,
     /// or nothing if the file already holds these bytes.
     pub fn replace(&mut self, out: Rewritten) -> Result<Option<PathBuf>> {
+        self.replace_keeping(out, 0)
+    }
+    /// The same, and only so many newest backups stay. Zero is for all.
+    pub fn replace_keeping(&mut self, out: Rewritten, most: usize) -> Result<Option<PathBuf>> {
         let answers = out.seconds.answers();
         let bytes = out.bytes;
         let known = self
@@ -396,7 +400,7 @@ impl Original {
             self.next = out.next;
             return Ok(None);
         }
-        let backup = replace_file(&self.path, known, &bytes, ".ptx")?;
+        let backup = replace_keeping(&self.path, known, &bytes, ".ptx", most)?;
         self.disk = Some(Arc::new(bytes));
         self.last = Some(Arc::new(out.parted));
         self.answers.extend(answers);

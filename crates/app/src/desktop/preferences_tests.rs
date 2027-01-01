@@ -228,29 +228,30 @@ fn what_is_chosen_changes_what_it_is_for_and_nothing_else() -> Result<()> {
         assert!(before.iter().all(|p| all.contains(p)), "{all:?}");
     }
 
-    // Only the oldest backups of this very file go.
+    // Only backups go that were made here and are still the same.
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Song.json");
-    let others = [
-        "brotools-backup-abcdef.json",
-        "brotools-backup-Song.json-2-abcdef.json",
-    ];
-    others
-        .iter()
-        .try_for_each(|name| std::fs::write(dir.path().join(name), "{}"))?;
+    std::fs::write(dir.path().join("brotools-backup-abcdef.json"), "other")?;
     std::fs::write(&path, "0")?;
-    for n in 0..4 {
+    let mut made = vec![];
+    for n in 0..6 {
         let (old, new) = (n.to_string(), (n + 1).to_string());
-        let newest = brotools_engine::replace_file(&path, old.as_bytes(), new.as_bytes(), ".json")?;
-        std::thread::sleep(Duration::from_millis(5));
-        brotools_engine::prune_backups(&path, &newest, 2)?;
+        let (old, new) = (old.as_bytes(), new.as_bytes());
+        made.push(brotools_engine::replace_keeping(
+            &path, old, new, ".json", 2,
+        )?);
+        match n {
+            // One is a session of its own by now, and another has a second name.
+            0 => std::fs::write(&made[0], "A")?,
+            1 => std::fs::hard_link(&made[1], dir.path().join("link"))?,
+            _ => {}
+        }
     }
-    let mut left = vec![];
-    for file in std::fs::read_dir(dir.path())? {
-        left.push(std::fs::read_to_string(file?.path())?);
-    }
-    left.sort();
-    assert_eq!(left, ["2", "3", "4", "{}", "{}"]);
+    let left = made.iter().map(|p| std::fs::read_to_string(p).ok());
+    let left = left.collect::<Vec<_>>();
+    let is = |text: &str| Some(text.to_owned());
+    assert_eq!(left, [is("A"), is("1"), None, None, is("4"), is("5")]);
+    assert!(dir.path().join("brotools-backup-abcdef.json").exists());
     Ok(())
 }
 #[test]
