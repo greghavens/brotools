@@ -951,6 +951,61 @@ impl Studio {
         }
         (stays, key)
     }
+    fn automation_choices(&self, at: usize, slot: Option<usize>) -> Result<(usize, Question)> {
+        let track = self
+            .doc
+            .as_ref()
+            .and_then(|d| d.tracks.get(at))
+            .ok_or("Choose a track")?;
+        let rows = track
+            .inserts
+            .iter()
+            .enumerate()
+            .map(|(n, insert)| {
+                let knobs = insert
+                    .foreign
+                    .as_ref()
+                    .and_then(|f| self.hosts.plugs()?.hosting(f.instance).map(|h| h.knobs()));
+                riding::plugs::all_choices(track, n, knobs.as_ref().map(|k| &k[..]))
+            })
+            .collect::<Vec<_>>();
+
+        let slot = slot
+            .filter(|&i| rows.get(i).is_some_and(|r| !r.is_empty()))
+            .or_else(|| rows.iter().position(|r| !r.is_empty()))
+            .ok_or("No plug-in controls can be automated on this track")?;
+        Ok((
+            slot,
+            Question::Automation(Box::new(Automation {
+                track: track.props.mark.id(),
+                inserts: track.inserts.clone(),
+                slot,
+                rows,
+                changes: vec![],
+                error: String::new(),
+            })),
+        ))
+    }
+    pub(super) fn ask_automation(&mut self, at: usize) -> Result<()> {
+        if self
+            .rack
+            .open
+            .iter()
+            .any(|r| r.track == at && r.question.is_some())
+        {
+            return Err("Finish the open plug-in dialog on this track first".into());
+        }
+        let (slot, question) = self.automation_choices(at, None)?;
+        self.rack.beside(at, slot);
+        let rack = self
+            .rack
+            .open
+            .iter_mut()
+            .find(|r| r.track == at && r.slot == slot)
+            .ok_or("No plug-in window")?;
+        rack.question = Some(question);
+        Ok(())
+    }
     /// Do what was asked. Returns whether the window stays open.
     fn grant(
         &mut self,
@@ -987,33 +1042,7 @@ impl Studio {
                 return Ok(true);
             }
             Wish::Automation => {
-                let track = self
-                    .doc
-                    .as_ref()
-                    .and_then(|d| d.tracks.get(at))
-                    .ok_or("Choose a track")?;
-                let rows = track
-                    .inserts
-                    .iter()
-                    .enumerate()
-                    .map(|(n, insert)| {
-                        let knobs = insert.foreign.as_ref().and_then(|f| {
-                            self.hosts.plugs()?.hosting(f.instance).map(|h| h.knobs())
-                        });
-                        riding::plugs::all_choices(track, n, knobs.as_ref().map(|k| &k[..]))
-                    })
-                    .collect::<Vec<_>>();
-                if slot >= rows.len() {
-                    return Err("Choose an insert".into());
-                }
-                rack.question = Some(Question::Automation(Box::new(Automation {
-                    track: track.props.mark.id(),
-                    inserts: track.inserts.clone(),
-                    slot,
-                    rows,
-                    changes: vec![],
-                    error: String::new(),
-                })));
+                rack.question = Some(self.automation_choices(at, Some(slot))?.1);
                 return Ok(true);
             }
             Wish::ApplyAutomation => {
