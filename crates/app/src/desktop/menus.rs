@@ -271,6 +271,17 @@ impl Studio {
                         }
                     }
                 });
+                let instrument = self.midi_track();
+                if ui
+                    .add_enabled(
+                        instrument.is_some(),
+                        egui::Button::new("MIDI Real-Time Properties…"),
+                    )
+                    .clicked()
+                {
+                    self.editors.properties = instrument;
+                    ui.close();
+                }
                 ui.menu_button("MIDI Operations", |ui| {
                     let mut item = |ui: &mut egui::Ui, name, keys, page| {
                         let button = key_table::button(ui, name, keys);
