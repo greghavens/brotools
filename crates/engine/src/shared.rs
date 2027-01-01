@@ -1129,7 +1129,9 @@ impl Session {
             let Some(mut stake) = self.stake(&unit).cloned() else {
                 continue;
             };
-            if stake.digest == self.old_digest(&unit)? {
+            // They did not say in which shared folder a track is, so that is news.
+            let named = matches!(self.place_of(&unit), Within::Folder(_));
+            if !named && stake.digest == self.old_digest(&unit)? {
                 stake.digest = self.unit_digest(&unit, &now)?;
                 self.set_stake(&unit, &stake);
             }

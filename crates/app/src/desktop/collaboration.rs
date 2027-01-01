@@ -436,10 +436,13 @@ impl Studio {
         match order {
             Order::Say(what) => said = Some(what),
             Order::Post(mut all) => {
-                // With the first tempo go those that were posted without one.
+                // With the first tempo go those that were posted without one. Edits wait for the
+                // user.
                 let first = |a: &(Asked, _)| a.0.track.as_deref() == Some(shared::TEMPO);
                 if all.iter().any(first) && latest(shared::TEMPO).is_none() {
                     let here = doc.shared_tracks();
+                    let mut now = doc.clone();
+                    self.hosts.note(&mut now);
                     for (track, own) in board.iter().flat_map(|b| &b.tracks) {
                         let free = own.owner.as_ref().is_none_or(|o| *o == member.id);
                         let asked = here.get(track).and_then(|u| self.asked_of(u));
@@ -448,6 +451,7 @@ impl Studio {
                         let dated = own.latest.as_ref().and_then(|id| board?.version(id));
                         if let Some(asked) = asked.filter(new)
                             && dated.is_some_and(shared::Version::lacks_tempo)
+                            && !now.is_unposted(&here[track])
                         {
                             all.push((asked, own.latest.clone()));
                         }
