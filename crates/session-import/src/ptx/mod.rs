@@ -18,6 +18,7 @@ mod marks;
 mod mixer;
 mod names;
 mod newcomers;
+mod notes;
 mod notice;
 mod numbers;
 mod order;

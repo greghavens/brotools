@@ -192,6 +192,10 @@ fn block(data: &[u8], at: usize, limit: usize, depth: usize, budget: &mut usize)
         cut = (start..end).any(|at| head(data, at, end).is_some());
     } else {
         let mut next = start;
+        // Notes can look like anything, and have no blocks.
+        if kind == 0x2000 {
+            next = end;
+        }
         if kind == 0x2077 && [14, 18].contains(&data[at + 1]) {
             next += marker_head(&data[start..end]).unwrap_or(0);
         }

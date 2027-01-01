@@ -81,7 +81,7 @@ pub(super) fn set(doc: &mut Session, i: usize, next: &Track) -> Result<()> {
 }
 
 /// Take over the settings of a plug-in, and what changed for the same one in
-/// this slot of its group.
+/// its group, by which of those on the track it is.
 pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Insert) {
     let old = std::mem::replace(&mut doc.tracks[track].inserts[slot], next.clone());
     let Ok(n) = u8::try_from(slot) else { return };
@@ -105,9 +105,9 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
             return;
         }
         for i in doc.followers(track, Attribute::Plugin(n)) {
-            if i == track || doc.tracks[i].holds_insert(slot) {
-                continue;
-            }
+            let slot = riding::What::slot_on(slot, &doc.tracks[track], &doc.tracks[i]);
+            let slot = slot.filter(|&slot| i != track && !doc.tracks[i].holds_insert(slot));
+            let Some(slot) = slot else { continue };
             let insert = doc.tracks[i].inserts.get_mut(slot);
             let kept = insert.and_then(|i| i.foreign.as_mut());
             let Some(kept) = kept.filter(|k| (&k.format, &k.id) == (&to.format, &to.id)) else {
@@ -129,9 +129,9 @@ pub(super) fn set_insert(doc: &mut Session, track: usize, slot: usize, next: Ins
         return;
     }
     for i in doc.followers(track, Attribute::Plugin(n)) {
-        if doc.tracks[i].holds_insert(slot) {
-            continue;
-        }
+        let slot = riding::What::slot_on(slot, &doc.tracks[track], &doc.tracks[i]);
+        let slot = slot.filter(|&slot| !doc.tracks[i].holds_insert(slot));
+        let Some(slot) = slot else { continue };
         let insert = doc.tracks[i].inserts.get_mut(slot);
         let Some(insert) = insert.filter(|i| i.plugin == next.plugin) else {
             continue;

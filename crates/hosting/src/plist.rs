@@ -186,15 +186,18 @@ impl<'a> Text<'a> {
         if let Some(own) = self.0.strip_prefix("<!DOCTYPE") {
             let (own, more) = own.split_once('>')?;
             self.0 = more;
-            let parts = own.split('"').collect::<Vec<_>>();
-            let words = parts[0].split_whitespace().collect::<Vec<_>>();
-            let known = match parts.len() {
-                3 => words == ["plist", "SYSTEM"],
-                5 => words == ["plist", "PUBLIC"],
-                _ => false,
+            let after = |own: &'a str| Some(own.strip_prefix(SPACE)?.trim_start_matches(SPACE));
+            let own = after(after(own)?.strip_prefix("plist")?)?;
+            let (mut own, names) = match own.strip_prefix("PUBLIC") {
+                Some(own) => (own, 2),
+                None => (own.strip_prefix("SYSTEM")?, 1),
             };
-            let blank = |p: &&str| p.trim_matches(SPACE).is_empty();
-            if !known || !parts.iter().skip(2).step_by(2).all(blank) {
+            for _ in 0..names {
+                let next = after(own)?;
+                let quote = next.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+                own = next[1..].split_once(quote)?.1;
+            }
+            if !own.trim_matches(SPACE).is_empty() {
                 return None;
             }
         }
