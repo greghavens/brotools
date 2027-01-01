@@ -2,7 +2,7 @@
 use super::{
     container::{Block, Container, Cursor},
     gain,
-    mixer::Mixer,
+    mixer::{Mixer, TAG},
 };
 use brotools_engine::Result;
 use serde::Serialize;
@@ -212,6 +212,18 @@ impl Document {
             self.controls.fill(Controls::default());
         }
         self
+    }
+    /// The MIDI tracks on which controllers show.
+    pub fn controlled(&self) -> Vec<String> {
+        let shows = |e: &Placement| {
+            let clip = &self.midi_clips[e.index];
+            let window = clip.offset..clip.offset.saturating_add_unsigned(clip.ticks);
+            let mut moves = self.controls[clip.chunk].moves.iter();
+            moves.any(|c| window.contains(&c.at))
+        };
+        let all = self.midi_playlists.iter();
+        let all = all.filter(|l| l.events.iter().any(shows));
+        all.map(|l| l.name.clone()).collect()
     }
     /// Every cross-reference must resolve before any edit is trusted.
     fn check(&self) -> Result<()> {
@@ -535,7 +547,12 @@ fn controls(data: &[u8]) -> Controls {
                 out.odd.insert(None);
             }
         }
-        match r.take(4)? == b"MdES" {
+        // All real ones end like this, with a number of their own.
+        let end = framed(&mut r, b"MdES")?;
+        let end = end.rest() == b"MdTEL\x01\0\x04\0\0\0\0\0\0\0";
+        let end = end && r.take(8)? == [0, 0, 0, 0, TAG as u8, 0, 0, 0];
+        r.skip(8)?;
+        match end && r.rest() == [1] {
             true => Ok(()),
             false => Err("more than the lists of controllers".into()),
         }
