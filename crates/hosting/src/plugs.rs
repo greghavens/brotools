@@ -1,16 +1,18 @@
 //! The plug-ins of an open session: each is opened once, beside everything else,
 //! and is there for every way to play it.
 use super::{
-    Helper, Hosting, State,
+    Helper, Hosting, State as Stands,
     clap::FORMATS,
-    keep::Older,
+    keep::{Older, start},
+    presets::{self, Preset},
     print::Print,
     scan::{List, Placed},
-    settings::{Request, lock},
+    settings::{Base, Request, lock},
+    wire::Saved,
 };
 use brotools_engine::{
     Session, Track,
-    plugins::{Absent, Foreign, Host, Hosted, Hosts, Outside, Place, Use},
+    plugins::{Absent, Foreign, Host, Hosted, Hosts, Outside, Place, State, Use},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -49,6 +51,8 @@ struct Entry {
     /// more it goes on without that.
     unsaid: Option<String>,
     what: What,
+    /// The one with other settings that it takes the place of. That plays on meanwhile.
+    meanwhile: Option<Arc<Hosting>>,
     /// Which opening this waits for.
     turn: u64,
     /// When it was opened again for another delay.
@@ -271,6 +275,7 @@ impl Plugs {
         let changes = old.as_ref().map(|o| o.changes.clone());
         let unsaid = old.as_ref().and_then(|o| o.unsaid.clone());
         let insists = unsaid.is_some();
+        let meanwhile = old.as_ref().and_then(|o| o.meanwhile.clone());
         // One of the same kind plays on until the new one is there.
         let old = old.filter(|o| o.is_for(kept, rate));
         let hosting = old.as_ref().and_then(Entry::hosting).cloned();
@@ -283,6 +288,7 @@ impl Plugs {
             keyed,
             unsaid,
             what: What::Opening(hosting),
+            meanwhile,
             turn,
             changes: changes.unwrap_or_default(),
             since: 0,
@@ -373,12 +379,15 @@ impl Plugs {
                     }
                 }
                 entry.unsaid = None;
+                let gone = entry.meanwhile.take();
                 entry.what = match made {
                     Ok(hosting) => What::Open(hosting),
                     Err(why) => What::Failed(why),
                 };
                 // Under the lock, so that nobody sees the one without the other.
                 entry.since = inner.tell();
+                drop(all);
+                drop(gone);
                 return;
             }
         });
@@ -429,7 +438,7 @@ impl Plugs {
             }
             What::Open(hosting) => {
                 let states = hosting.statuses();
-                let bad = states.iter().find(|s| s.state() != State::Running);
+                let bad = states.iter().find(|s| s.state() != Stands::Running);
                 let worst = bad.or_else(|| states.iter().max_by_key(|s| s.missed()));
                 let told = worst.and_then(|s| s.told());
                 told.or_else(|| hosting.left_out())
@@ -476,7 +485,60 @@ impl Plugs {
             }
         }
         number(doc, old);
+        self.hand_over(doc, old);
         self.follow(doc);
+    }
+    /// One that is opened anew with other settings in the place of the same plug-in has that
+    /// play on until it is there.
+    fn hand_over(&self, doc: &Session, old: Option<&Session>) {
+        let rate = doc.sample_rate;
+        let mut all = lock(&self.0.all);
+        for track in &doc.tracks {
+            let was = old.and_then(|o| o.tracks.iter().find(|t| t.name == track.name));
+            let pairs = track
+                .inserts
+                .iter()
+                .zip(was.iter().flat_map(|t| &t.inserts));
+            for (insert, was) in pairs.skip(held(track)) {
+                let (Some(new), Some(was)) = (&insert.foreign, &was.foreign) else {
+                    continue;
+                };
+                let same = (&new.format, &new.id) == (&was.format, &was.id);
+                let before = all
+                    .get(&was.instance)
+                    .filter(|e| same && e.is_for(new, rate));
+                let before = before.and_then(|e| e.hosting().or(e.meanwhile.as_ref()));
+                let (Some(before), false) = (before.cloned(), all.contains_key(&new.instance))
+                else {
+                    continue;
+                };
+                self.open(&mut all, new, (rate, insert.key.is_some()));
+                if let Some(entry) = all.get_mut(&new.instance) {
+                    entry.meanwhile = Some(before);
+                }
+            }
+        }
+    }
+    /// What this brings along to choose from. Opens it for that, so it takes a while.
+    pub fn presets(&self, kept: &Foreign) -> Result<Vec<Preset>, String> {
+        let name = self.finder(&self.list(), kept)(&|| Ok(()))?;
+        presets::of(&self.0.helper, &name).map_err(|e| e.to_string())
+    }
+    /// Its state with all that was set since it said that, for a file that only has a state.
+    /// Opens it for that, so it takes a while.
+    pub fn whole(&self, kept: &Foreign, rate: u32) -> Result<State, String> {
+        let name = self.finder(&self.list(), kept)(&|| Ok(()))?;
+        let base = Base {
+            state: kept.state.as_ref().map(|s| s.0.clone()),
+            values: kept.values.all().to_vec(),
+            ..Base::default()
+        };
+        let ready = start(&self.0.helper, &name, rate, base, (true, false), &|| Ok(()));
+        match ready.map_err(|e| e.to_string())?.saved.take() {
+            Some(Saved::State(state)) => Ok(State(state)),
+            Some(Saved::Failed(why)) => Err(why),
+            _ => Err("the plug-in has no state for a file".into()),
+        }
     }
     /// Sets the controls as the session has them. If that takes more than edits, the
     /// plug-in is opened again with what the session has.
@@ -580,7 +642,7 @@ impl Plugs {
             };
             let Some(hosting) = hosting else { continue };
             let states = hosting.statuses();
-            let bad = states.iter().filter(|s| s.state() != State::Running);
+            let bad = states.iter().filter(|s| s.state() != Stands::Running);
             let bad = bad.filter_map(|s| s.told()).collect::<Vec<_>>();
             // Every fault is told, also if whoever had it is well again or gone.
             let (missed, times, why) = hosting.faults();
@@ -715,6 +777,13 @@ impl Hosts for Plugs {
         let Some(entry) = all.get(&kept.instance) else {
             return label("cannot be opened");
         };
+        if let (What::Opening(None), Some(before), Use::Play) = (&entry.what, &entry.meanwhile, how)
+        {
+            return Hosted(Arc::new(Older {
+                hosting: before.clone(),
+                opens: true,
+            }));
+        }
         match (entry.hosting(), &entry.what) {
             (Some(hosting), what) if how == Use::Play && !hosting.fits(place.keyed) => {
                 Hosted(Arc::new(Older {
