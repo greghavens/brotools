@@ -1082,6 +1082,7 @@ impl Studio {
                 self.event_list.renew();
                 self.editors.mark = None;
                 self.clip_list.forget();
+                self.warps.forget();
                 self.hush_file();
                 self.held_clips.clear();
                 self.board.sought = None;
