@@ -90,6 +90,7 @@
 </ul>
 <p>Go back to the tempo from before, without an edit on the track in between, and everything is exactly where it was. Time that you insert or cut with the tempo and the meters takes along the tracks by ticks. With <a href="#elastic-audio">Elastic Audio</a>, a track by ticks is stretched as well.</p>
 <p>With <strong>Options &rsaquo; Automation Follows Edit</strong> on, the automation of volume, pan, surround places, sends and plug-in controls goes along when you cut, copy, paste, move, repeat or delete clips and notes. Turn it off to leave automation in place. The button below the tools is blue when it is on and orange when it is off. Trimming and separating never move automation. Automation of a send, a surround place or a plug-in control stays out of a paste when the other track does not have it, and the status line says so.</p>
+<figure class="shot"><img src="img/curve-along-1820.webp" srcset="img/curve-along-1000.webp 1000w, img/curve-along-1820.webp 1820w" sizes="(max-width: 860px) 92vw, 720px" width="1820" height="656" alt="Two harmony clips were copied from the chorus to the second verse, and the curve of Level in the plug-in Warm Gain came along in the lane below." loading="lazy"></figure>
 <h2 id="nudge">Nudge</h2>
 <p>Nudging moves clips by an exact amount, also while the session plays. Choose the amount from the <strong>Nudge</strong> menu below the grid: bars and notes, milliseconds, frames of timecode or samples. It uses the main time scale, or one of its own when <strong>Follow Main Time Scale</strong> is off.</p>
 <figure class="shot"><img src="img/nudge-menu-1390.webp" srcset="img/nudge-menu-1000.webp 1000w, img/nudge-menu-1390.webp 1390w" sizes="(max-width: 860px) 92vw, 720px" width="1390" height="960" alt="The Nudge menu under the grid with the values from 8 bars to 1/64 note, 1/4 note chosen and Follow Main Time Scale on." loading="lazy"></figure>
@@ -179,6 +180,7 @@
 </ul>
 <h3 id="batch-rename">Rename many clips at once</h3>
 <p>Select clips in the Clip List and choose <strong>Batch Rename…</strong> in its menu or with a right-click. The steps work from top to bottom: replace text, trim letters, add text, and number the clips by the timeline or by the list. It is one step to undo, and the audio files on the disk keep their names. Clip groups and the clips in them are left alone. For tracks, right-click a track name and choose <strong>Batch Rename…</strong></p>
+<figure class="shot"><img src="img/batch-rename-900.webp" srcset="img/batch-rename-900.webp 900w" sizes="(max-width: 860px) 92vw, 720px" width="900" height="1090" alt="The Batch Clip Rename window puts Gtr in place of Guitar and a number at the end of each name." loading="lazy"></figure>
 <h2 id="timeline-selection">Play one part and edit another</h2>
 <p>Usually what you select in the tracks is also what plays and records. Turn off <strong>Options → Link Timeline and Edit Selection</strong>, or the button with the chain below the edit tools, and there are two selections. The same button is in the MIDI and Score Editor. The key is <kbd>Shift</kbd>+<kbd>/</kbd>.</p>
 <ul>
@@ -188,6 +190,7 @@
 <li>Playback, recording, punches, loops, pre-roll and post-roll go by the rulers. Edits, pasting, notes and zooming go by the tracks.</li>
 <li>The start, end and length of what plays are in the transport, and those of what you edit beside the main counter. Click one and type, with or without the link. <kbd>/</kbd> goes on to the next field.</li>
 </ul>
+<figure class="shot"><img src="img/timeline-selection-2070.webp" srcset="img/timeline-selection-1000.webp 1000w, img/timeline-selection-2070.webp 2070w" sizes="(max-width: 860px) 92vw, 720px" width="2070" height="960" alt="The button with the chain is off. The ruler selects the chorus to play, with blue arrows, while the last chorus is selected on the vocal track to edit, with brackets in the ruler." loading="lazy"></figure>
 <p>In <strong>Edit → Selection</strong>:</p>
 <ul>
 <li><strong>Play Edit</strong> (<kbd>Alt</kbd>+<kbd>[</kbd>) plays what you edit and leaves the other selection as it is. <strong>Play Timeline</strong> is on <kbd>Alt</kbd>+<kbd>]</kbd>.</li>
@@ -442,7 +445,7 @@
 <figure class="shot"><img src="img/memory-locations-1200.webp" srcset="img/memory-locations-1000.webp 1000w, img/memory-locations-1200.webp 1200w" sizes="(max-width: 860px) 92vw, 720px" width="1200" height="730" alt="The Memory locations window with the five parts of a song and where they start and end in bars and beats." loading="lazy"></figure>
 <p>With Loop enabled choose <strong>+ From loop</strong> to save the range. <strong>Go</strong> commits the list, recalls the cursor, and enables the saved range if present.</p>
 <p>Recalling a range stops playback. Use <strong>Apply</strong> to commit the list without seeking.</p>
-<p>MIDI markers are read-only in this window. A marker dropped during playback uses the most recent device cursor reported to the editor.</p>
+<p>Markers inside a MIDI file are not listed in this window. A marker dropped during playback uses the most recent device cursor reported to the editor.</p>
 <nav class="next" aria-label="More documentation"><a rel="prev" href="recording.html"><span>Previous</span>Recording</a><a rel="next" href="mixing.html"><span>Next</span>Mixing</a></nav>
     </main>
     <nav class="toc" aria-label="On this page">
