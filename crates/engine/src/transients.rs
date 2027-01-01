@@ -223,7 +223,8 @@ impl Recorded {
             Some(t) if begin < part.len() && !rings(&t) => {
                 let mut part = part.to_vec();
                 let first = begin..begin + hop.min(part.len() - begin);
-                let all = [Some(first.clone()), tail(&t), gap(&t)]
+                let silent = (level(begin..begin + 2) == 0.).then_some(begin..begin + 2);
+                let all = [silent, Some(first.clone()), tail(&t), gap(&t)]
                     .into_iter()
                     .flatten();
                 let all = all.map(|own| own.start..own.end.min(part.len()));
@@ -241,6 +242,14 @@ impl Recorded {
         };
         let first = all.first().map_or(begin as u64, |t| t.at + near + 1);
         all.extend(rest.into_iter().filter(|t| t.at >= first));
+        if let Some(at) = all.first_mut()
+            && at.at < (begin + hop) as u64
+            && level(begin..at.at as usize + 1) == 0.
+            && let Some(n) =
+                (at.at as usize + 1..(begin + hop).min(start.len())).find(|&n| level(n..n + 1) > 0.)
+        {
+            at.at = n as u64;
+        }
         all.iter_mut().for_each(|t| t.at += lead as u64);
         Ok(all)
     }
