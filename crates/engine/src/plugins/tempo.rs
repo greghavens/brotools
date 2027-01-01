@@ -1,80 +1,171 @@
 //! Musical time for plug-ins that follow the session. Where a frame lies in beats and
-//! bars comes from that frame alone, never from what was played before it.
+//! bars comes from that frame alone, never from what was played before it. All of it is
+//! counted in whole numbers, so that a beat begins at its frame and not beside it.
 use super::{Insert, Param, Spec};
 
-/// From here on tempo and meter stay the same.
+/// The bars from one meter on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Meter {
+    /// Where it begins, and the beats and bars ahead of that.
+    pub tick: u64,
+    pub beats: u64,
+    pub bars: u64,
+    /// So many of these parts of a whole note, as a power of two, make a bar.
+    pub count: u8,
+    pub unit: u8,
+    pub number: u32,
+}
+/// From this tick on tempo and meter stay the same.
 #[derive(Clone, Copy, Debug)]
 pub struct Stretch {
-    /// The frame, which can lie between two samples.
-    pub from: f64,
-    /// Quarter notes in a frame, in a beat and in a bar.
-    pub pace: f64,
-    pub beat: f64,
-    pub bar: f64,
-    /// How many have passed: quarters since the meter began, and beats and bars in all.
-    pub quarters: f64,
-    pub beats: f64,
-    pub bars: f64,
-    /// The number of its meter.
-    pub meter: u32,
+    pub tick: u64,
+    /// Microseconds up to there times the ticks of a quarter note.
+    pub base: u128,
+    /// Microseconds in a quarter note.
+    pub tempo: u32,
+    pub meter: Meter,
 }
 /// All stretches of a session, in order and at least one.
-#[derive(Debug)]
-pub struct Map(pub Vec<Stretch>);
-/// A frame in its stretch.
+#[derive(Clone, Debug)]
+pub struct Map {
+    /// The frame of the first tick, and frames in a second.
+    pub start: i64,
+    pub rate: u32,
+    pub ppq: u16,
+    pub all: Vec<Stretch>,
+}
+impl PartialEq for Map {
+    /// Everything lies where it does in the other, however fine the ticks of either are.
+    fn eq(&self, other: &Self) -> bool {
+        let [a, b] = [self, other].map(|m| u128::from(m.ppq));
+        let alike = |(x, y): (&Stretch, &Stretch)| {
+            let tick = |x: u64, y: u64| u128::from(x) * b == u128::from(y) * a;
+            let bar = |m: &Meter| (m.beats, m.bars, m.count, m.unit);
+            tick(x.tick, y.tick)
+                && tick(x.meter.tick, y.meter.tick)
+                && x.base * b == y.base * a
+                && x.tempo == y.tempo
+                && bar(&x.meter) == bar(&y.meter)
+        };
+        (self.start, self.rate, self.all.len()) == (other.start, other.rate, other.all.len())
+            && self.all.iter().zip(&other.all).all(alike)
+    }
+}
+impl Map {
+    /// What a frame is worth, in the numbers that a stretch begins with times the rate.
+    fn frame(&self) -> i128 {
+        i128::from(self.ppq) * 1_000_000
+    }
+    fn begins(&self, s: &Stretch) -> i128 {
+        s.base as i128 * i128::from(self.rate)
+    }
+    fn past(&self, frame: i64) -> i128 {
+        (i128::from(frame) - i128::from(self.start)) * self.frame()
+    }
+    /// The stretch of a frame. What lies ahead of the first tick belongs to the first.
+    pub fn stretch(&self, frame: i64) -> usize {
+        let past = self.past(frame);
+        let next = self.all.partition_point(|s| self.begins(s) <= past);
+        next.saturating_sub(1)
+    }
+    /// The first frame of a stretch.
+    pub fn first(&self, stretch: usize) -> Option<i64> {
+        let begins = self.begins(self.all.get(stretch)?);
+        let whole = (begins + self.frame() - 1).div_euclid(self.frame());
+        i64::try_from(whole + i128::from(self.start)).ok()
+    }
+    /// Where this frame is, if each of the next lies so many frames further on.
+    pub fn place(&self, frame: i64, step: i64) -> Place {
+        let on = self.all[self.stretch(frame)];
+        let tick = i128::from(on.tempo) * i128::from(self.rate);
+        let ticks = i128::from(on.tick - on.meter.tick) * tick;
+        Place {
+            on,
+            at: ticks + self.past(frame) - self.begins(&on),
+            quarter: i128::from(self.ppq) * tick,
+            step: self.frame() * i128::from(step),
+        }
+    }
+    /// The same map for what counts its frames from this one on.
+    pub fn from(&self, frame: i64) -> Self {
+        Self {
+            start: self.start - frame,
+            ..self.clone()
+        }
+    }
+    /// The frames at which that changes.
+    pub fn changes(&self) -> impl Iterator<Item = i64> + '_ {
+        (1..self.all.len()).filter_map(|n| self.first(n))
+    }
+}
+/// A frame in its stretch, in parts of a tick behind the beginning of its meter.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
     pub on: Stretch,
-    into: f64,
-}
-impl Map {
-    pub fn place(&self, frame: u64) -> Place {
-        let frame = frame as f64;
-        let next = self.0.partition_point(|s| s.from <= frame);
-        let on = self.0[next.saturating_sub(1)];
-        Place {
-            on,
-            into: frame - on.from,
-        }
-    }
-    /// The first frame behind this one that lies in another stretch.
-    pub fn next(&self, frame: u64) -> u64 {
-        let next = self.0.partition_point(|s| s.from <= frame as f64);
-        self.0.get(next).map_or(u64::MAX, |s| s.from.ceil() as u64)
-    }
-    /// The frames at which that changes, and those right ahead of them.
-    pub fn changes(&self) -> impl Iterator<Item = u64> + '_ {
-        let all = self.0.iter().skip(1).map(|s| s.from.max(0.).ceil() as u64);
-        all.flat_map(|f| [f.saturating_sub(1), f])
-    }
-}
-impl Place {
-    /// How many cycles have passed some samples later, if so many of these make one, and
-    /// how many are added with each sample. The same frame always gives the same.
-    pub fn cycles(&self, unit: Unit, sample: usize) -> f64 {
-        let (start, step) = self.pace(unit);
-        start + (self.into + sample as f64) * step
-    }
-    pub fn pace(&self, unit: Unit) -> (f64, f64) {
-        let s = &self.on;
-        match unit {
-            Unit::Quarters(n) => (s.quarters / n, s.pace / n),
-            Unit::Beats(n) => (s.beats / n, s.pace / s.beat / n),
-            Unit::Bars(n) => (s.bars / n, s.pace / s.bar / n),
-        }
-    }
+    at: i128,
+    quarter: i128,
+    step: i128,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Unit {
-    Quarters(f64),
-    Beats(f64),
-    Bars(f64),
+    /// A note of which so many make a quarter.
+    Parts(u8),
+    Beats(u8),
+    Bars(u8),
+}
+/// How far something has gone around that takes so long.
+#[derive(Clone, Copy, Debug)]
+pub struct Wave {
+    /// How often, and how far since.
+    pub cycle: i128,
+    at: i128,
+    length: i128,
+    step: i128,
+}
+impl Wave {
+    /// From zero up to one.
+    pub fn phase(&self) -> f64 {
+        self.at as f64 / self.length as f64
+    }
+    /// How much of it each sample is, whichever way it goes.
+    pub fn pace(&self) -> f64 {
+        self.step.unsigned_abs() as f64 / self.length as f64
+    }
+    pub fn go_on(&mut self) {
+        self.at += self.step;
+        if !(0..self.length).contains(&self.at) {
+            self.cycle += self.at.div_euclid(self.length);
+            self.at = self.at.rem_euclid(self.length);
+        }
+    }
+}
+impl Place {
+    pub fn wave(&self, unit: Unit) -> Wave {
+        let meter = &self.on.meter;
+        // Parts of a whole note can be shorter than a tick.
+        let share = 1i128 << meter.unit;
+        let whole = self.quarter * 4;
+        let (at, length, share) = match unit {
+            Unit::Parts(n) => (self.at * i128::from(n), self.quarter, i128::from(n)),
+            Unit::Beats(n) => {
+                let before = i128::from(meter.beats) * whole;
+                (before + self.at * share, whole * i128::from(n), share)
+            }
+            Unit::Bars(n) => {
+                let bar = whole * i128::from(meter.count);
+                let before = i128::from(meter.bars) * bar;
+                (before + self.at * share, bar * i128::from(n), share)
+            }
+        };
+        Wave {
+            cycle: at.div_euclid(length),
+            at: at.rem_euclid(length),
+            length,
+            step: self.step * share,
+        }
+    }
 }
 
-/// Quarter notes in a whole note, a half and so on.
-fn quarters(note: f32) -> f64 {
-    4. / f64::from(1u32 << (note as u32).min(5))
-}
 /// A delay time that comes from a note value while the tempo is followed, by the places
 /// of its controls.
 #[derive(Clone, Copy, Debug)]
@@ -117,22 +208,25 @@ impl Echo {
         };
         ["", "l_", "r_"].into_iter().filter_map(one).collect()
     }
-    /// Milliseconds with these settings at the tempo there. One that is too long for the
+    /// Milliseconds with these settings in this stretch. A note that is too long for the
     /// plug-in is halved until it is not, and stays on the beat.
-    pub fn time(&self, set: &[f32], place: &Place, rate: f64, most: f32) -> f32 {
-        let feel = match set[self.feel] as u8 {
-            0 => 1.,
-            1 => 1.5,
-            _ => 2. / 3.,
+    pub fn time(&self, set: &[f32], on: &Stretch, most: f32) -> f32 {
+        let (more, less) = match set[self.feel] as u8 {
+            0 => (1, 1),
+            1 => (3, 2),
+            _ => (2, 3),
         };
-        let quarter = 1000. / (place.on.pace * rate);
-        let mut time = quarters(set[self.note]) * feel * quarter;
-        let most = f64::from(most);
-        while time > most {
-            time /= 2.;
+        // Microseconds, as a fraction.
+        let time = u128::from(on.tempo) * 4 * more;
+        let limit = (f64::from(most) * 1000.) as u128;
+        let mut parts = less << (set[self.note] as u32).min(5);
+        while time > limit * parts && parts < 1 << 64 {
+            parts *= 2;
         }
-        // Parts of a quarter of the beat.
+        let time = time as f64 / parts as f64 / 1000.;
+        // Parts of a quarter of the beat, which is a sixteenth in most meters.
+        let beat = f64::from(on.tempo) * 4. / f64::from(1u32 << on.meter.unit) / 1000.;
         let groove = self.groove.map_or(0., |n| f64::from(set[n]) / 100.);
-        (time + groove * place.on.beat / 4. * quarter).clamp(0., most) as f32
+        (time + groove * beat / 4.).clamp(0., f64::from(most)) as f32
     }
 }
