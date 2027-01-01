@@ -16,7 +16,7 @@ use std::{
     ops::Range,
 };
 
-mod print;
+pub(super) mod print;
 
 /// The space between two lines of a staff. All of a page is measured by it, and staves of
 /// another size make the page larger or smaller.
@@ -25,8 +25,13 @@ const SPACE: f32 = 6.;
 const GAP: f32 = 14.;
 /// Empty bars behind the last note, where the score is not ended.
 const EMPTY: usize = 8;
+/// The least room that a page number takes at the bottom, in points.
+const FOOT: f32 = 12.;
 /// Where the composer ends below the margin, in points.
 const HEAD: f32 = 42.;
+/// Bars that are wider are set closer where they are alone on a system, down to this. Any
+/// page of the usual size has room for it.
+const DENSE: f32 = 45. * SPACE;
 /// What can be set, in points.
 const STAFF_SIZE: Range<f32> = 8.0..100.0;
 const APART: Range<f32> = 0.0..300.0;
@@ -100,6 +105,8 @@ struct Pages {
     system: f32,
     /// From the lowest line of the composer to the first staff.
     title: f32,
+    /// All of it is smaller than it was set, as the pages have no room for more.
+    smaller: bool,
     count: usize,
     /// There are more bars than are shown.
     cut: bool,
@@ -112,7 +119,9 @@ enum Draft {
 pub(super) struct Sheet {
     /// It ends behind the last note.
     ended: bool,
-    pages: Pages,
+    pages: Arc<Pages>,
+    /// The system that the mouse works on, until its button is up.
+    owner: Option<usize>,
     meters: Option<rulers::Meters>,
     /// The file is written once the pages are up to date.
     export: bool,
@@ -233,7 +242,7 @@ impl Pages {
         let scale = points(space.staff, STAFF_SIZE) / (4. * SPACE);
         let apart = |n: u32| points(n, APART) / scale;
         let [staff, system] = [space.staves, space.systems].map(|n| apart(n) + 4. * SPACE);
-        let margins = space.margins.map(|n| points(n, MARGINS) / scale);
+        let margins = space.margins.map(|n| points(n, MARGINS));
         let midi = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
         let events = midi.map(|m| m.events.clone()).collect::<Vec<_>>();
         let song = doc.song.iter().flat_map(|s| &s.events);
@@ -354,12 +363,13 @@ impl Pages {
             bars: all,
             staves,
             systems: vec![],
-            size: vec2(wide, high) / scale,
+            size: vec2(wide, high),
             scale,
             margins,
             staff,
             system,
             title: apart(space.title),
+            smaller: false,
             count: 1,
             cut,
             seen,
@@ -412,14 +422,19 @@ impl Pages {
             (self.bars[n].lead, self.bars[n].wide) = (lead, wide);
         }
         let titled = !self.seen.setup.title.is_empty() || !self.seen.setup.composer.is_empty();
-        let deep = self.staves.len().max(1) as f32 * self.staff + self.system - self.staff;
+        let deep = (self.staves.len().max(1) - 1) as f32 * self.staff;
+        let [over, below] = self.reach();
+        self.shrink(titled, deep, [over, below]);
         let [above, under, before, behind] = self.margins;
+        // From the edges of a page to its first and last staff.
+        let high = (above + 7. * SPACE).max(over);
+        let low = self.size.y - (under.max(FOOT / self.scale) + 5. * SPACE).max(below);
         let right = self.size.x - behind;
         let head = match titled {
             true => HEAD / self.scale + self.title - 3. * SPACE,
             false => 10.,
         };
-        let (mut page, mut top) = (0, above + head + 7. * SPACE);
+        let (mut page, mut top) = (0, high.max(above + head + 7. * SPACE));
         let mut first = 0;
         while first < self.bars.len() {
             let names = if first == 0 { 64. } else { 0. };
@@ -434,9 +449,9 @@ impl Pages {
                 last += 1;
             }
             if !self.systems.is_empty() {
-                top += deep;
-                if top + deep - self.system + 5. * SPACE > self.size.y - under {
-                    (page, top) = (page + 1, above + 7. * SPACE);
+                top += deep + self.system;
+                if top + deep > low {
+                    (page, top) = (page + 1, high);
                 }
             }
             let fill = ((room - lead) / wide).max(0.1);
@@ -454,8 +469,60 @@ impl Pages {
             first = last;
         }
         self.count = page + 1;
-        // Many staves make a page longer rather than disappear.
-        self.size.y = self.size.y.max(above + under + head + deep);
+    }
+    /// How far the notes go beyond the lowest line of the first staff upwards, and of the
+    /// last one downwards.
+    fn reach(&self) -> [f32; 2] {
+        let far = |stave: Option<&Stave>, up: bool| {
+            let Some(stave) = stave else { return 0. };
+            let way = if up { 1. } else { -1. };
+            let [one, two] = &stave.voices;
+            let (own, other) = if up { (one, two) } else { (two, one) };
+            let most = |spans: &Spans, more: f32| {
+                let steps = spans.all().iter().map(|s| {
+                    let key = i32::from(s.key) + i32::from(stave.look.transpose);
+                    way * (notation::spell(key, 0).0 - stave.clef.lowest()) as f32
+                });
+                steps.fold(0., f32::max) / 2. * SPACE + more * SPACE
+            };
+            // With two voices the stems go outwards, and otherwise only the signs do.
+            match two.all().is_empty() {
+                true => most(one, 1.5),
+                false => most(own, 4.).max(most(other, 1.5)),
+            }
+        };
+        [
+            far(self.staves.first(), true),
+            far(self.staves.last(), false),
+        ]
+    }
+    /// Makes all of the music as small as it takes for the widest bar and the staves of a
+    /// system to be on a page, and measures the pages by it. What fits stays as it is.
+    fn shrink(&mut self, titled: bool, deep: f32, [over, below]: [f32; 2]) {
+        let [above, under, before, behind] = self.margins;
+        let wide = self.bars.iter().enumerate().map(|(n, bar)| {
+            let names = if n == 0 { 64. } else { 0. };
+            names + self.begins(n) + bar.lead + (bar.wide * 0.1).max(bar.wide.min(DENSE))
+        });
+        let wide = wide.fold(1., f32::max);
+        let first = match titled {
+            true => (above + HEAD, self.title + 4. * SPACE),
+            false => (above, 10. + 7. * SPACE),
+        };
+        // Parts of a page that keep their size, and parts of the music.
+        let tops = [first, (above, 7. * SPACE), (0., over)];
+        let feet = [(under.max(FOOT), 5. * SPACE), (0., below)];
+        let high = tops
+            .iter()
+            .flat_map(|t| feet.iter().map(move |f| (t.0 + f.0, t.1 + f.1)));
+        let most = high.map(|(fixed, own)| (self.size.y - fixed) / (own + deep));
+        let most = most.fold((self.size.x - before - behind) / wide, f32::min);
+        if most < self.scale {
+            // A bit less, as sums are not exact.
+            (self.scale, self.smaller) = (most * 0.999, true);
+        }
+        self.size /= self.scale;
+        self.margins = self.margins.map(|m| m / self.scale);
     }
     /// What is on a page beside the music. Its texts have sizes of their own.
     fn paper(&self, p: &egui::Painter, corner: Pos2, page: usize, zoom: f32) {
@@ -463,14 +530,32 @@ impl Pages {
         p.rect_filled(paper, 0., PAPER);
         let font = |size: f32| FontId::proportional(size * zoom);
         let [above, under, _, behind] = self.margins.map(|m| m * self.scale);
-        let foot = paper.center_bottom() - vec2(0., under / 2.) * zoom;
+        let foot = paper.center_bottom() - vec2(0., under.max(FOOT) / 2.) * zoom;
         p.text(foot, Align2::CENTER_CENTER, page + 1, font(8.), INK);
+        // Long names are written smaller.
+        let room = (self.size.x - self.margins[2] - self.margins[3]) * self.scale * zoom;
+        let fitted = |words: &str, size: f32| {
+            let long = p.layout_no_wrap(words.into(), font(size), INK).size().x;
+            font(size * (room / long.max(1.)).min(1.))
+        };
         if page == 0 {
             let setup = &self.seen.setup;
             let top = paper.center_top() + vec2(0., above) * zoom;
-            p.text(top, Align2::CENTER_TOP, &setup.title, font(20.), INK);
+            p.text(
+                top,
+                Align2::CENTER_TOP,
+                &setup.title,
+                fitted(&setup.title, 20.),
+                INK,
+            );
             let at = paper.right_top() + vec2(-behind, above + 30.) * zoom;
-            p.text(at, Align2::RIGHT_TOP, &setup.composer, font(10.), INK);
+            p.text(
+                at,
+                Align2::RIGHT_TOP,
+                &setup.composer,
+                fitted(&setup.composer, 10.),
+                INK,
+            );
         }
     }
     /// The pages as they are shown, but black on white.
@@ -481,7 +566,7 @@ impl Pages {
         let setup = &self.seen.setup;
         let mut out = pdf::Pdf::new(size, FINE, [(INK, C::BLACK), (PAPER, C::WHITE)]);
         let ctx = egui::Context::default();
-        for page in 0..self.count {
+        for (page, systems) in self.systems.chunk_by(|a, b| a.page == b.page).enumerate() {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size * FINE)),
                 ..Default::default()
@@ -489,7 +574,7 @@ impl Pages {
             let drawn = ctx.run(input, |ctx| {
                 let p = ctx.layer_painter(egui::LayerId::background());
                 self.paper(&p, Pos2::ZERO, page, FINE);
-                for system in self.systems.iter().filter(|s| s.page == page) {
+                for system in systems {
                     let view = View {
                         pages: self,
                         system,
@@ -598,6 +683,12 @@ impl View<'_> {
                 low + 5. * SPACE,
             ),
         )
+    }
+    /// How far this is above or below its staves.
+    fn away(&self, y: f32) -> f32 {
+        let last = self.low(self.pages.staves.len().max(1) - 1);
+        let [top, low] = [self.system.top - 4. * SPACE, last].map(|y| self.spot(0., y).y);
+        (top - y).max(y - low).max(0.)
     }
     /// The staff that this place is nearest to.
     fn stave(&self, y: f32) -> usize {
@@ -1095,6 +1186,10 @@ impl Studio {
             }
             let words = format!("{:.0}% · {} page(s)", ed.scale() * 100., sheet.pages.count);
             ui.label(RichText::new(words).size(11.).color(LABEL));
+            if sheet.pages.smaller {
+                let told = RichText::new("made smaller to fit the pages").size(11.);
+                ui.label(told.color(RED));
+            }
             if let Some(told) = sheet.pages.rounded() {
                 let told = RichText::new(told).size(11.).color(RED);
                 ui.add(egui::Label::new(told).truncate());
@@ -1113,7 +1208,7 @@ impl Studio {
         let Some(doc) = &self.doc else { return did };
         let shown = ed.shown.iter().copied().collect::<Vec<_>>();
         if shown.is_empty() {
-            sheet.pages = Pages::default();
+            sheet.pages = Arc::default();
             let words = "Show a track in the list to see its notes.";
             text(ui, area.center(), Align2::CENTER_CENTER, 12., LABEL, words);
             return did;
@@ -1133,7 +1228,7 @@ impl Studio {
             .insert(known.unwrap_or_else(|| rulers::Meters::read(doc)));
         let bars = Bars::over(doc, &self.score, meters);
         if !sheet.pages.fits(doc, &seen) {
-            sheet.pages = Pages::new(doc, &self.score, &bars, seen);
+            sheet.pages = Arc::new(Pages::new(doc, &self.score, &bars, seen));
         }
         let zoom = ed.scale() * sheet.pages.scale;
         let now = self.editors.insertion(self.cursor, &bars);
@@ -1141,7 +1236,7 @@ impl Studio {
         let system = sheet.pages.system_at(now);
         let follows = playing && ed.follows() && system != sheet.played;
         sheet.played = system.filter(|_| playing);
-        let (pages, asks) = (&sheet.pages, &mut sheet.asks);
+        let (pages, asks, owner) = (&*sheet.pages, &mut sheet.asks, &mut sheet.owner);
         let step = pages.size.y * zoom + GAP;
         let whole = vec2(
             pages.size.x * zoom + 2. * GAP,
@@ -1184,9 +1279,23 @@ impl Studio {
             let hand = origin.filter(|_| ed.hand.dragging() || press.is_pointer_button_down_on());
             let hand = hand.or(pointer).filter(|p| seen.contains(*p));
             ed.hover = None;
+            let holds = ed.hand.dragging()
+                || press.is_pointer_button_down_on()
+                || press.clicked()
+                || press.drag_stopped();
+            if !holds || owner.is_none() || ui.input(|i| i.pointer.any_pressed()) {
+                // Where systems are close, the one whose staves are nearest has it.
+                let near = hand.into_iter().flat_map(|at| {
+                    let all = views.clone().enumerate();
+                    all.filter(move |v| v.1.area().y_range().contains(at.y))
+                        .map(move |(n, v)| (n, v.away(at.y)))
+                });
+                let near = near.min_by(|a, b| a.1.total_cmp(&b.1));
+                *owner = near.map(|n| n.0);
+            }
             for (n, mut view) in views.enumerate() {
                 let place = view.area();
-                let own = hand.is_some_and(|p| place.y_range().contains(p.y));
+                let own = *owner == Some(n);
                 if follows && system == Some(n) {
                     ui.scroll_to_rect(place, Some(egui::Align::Center));
                 }
