@@ -556,6 +556,19 @@ fn still(port: &Listed, since: Option<u64>) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test]
+    fn output_generation_survives_refresh_but_not_replacement() {
+        let mut register = Inputs::default();
+        let port = ("Synth".to_owned(), "1:0".to_owned());
+        let ports = std::slice::from_ref(&port);
+        register.look(ports);
+        let original = register.since(&port).unwrap();
+        register.look(ports);
+        assert_eq!(register.since(&port), Some(original));
+        register.look(&[]);
+        register.look(ports);
+        assert_ne!(register.since(&port).unwrap(), original);
+    }
+    #[test]
     fn a_port_serves_a_surface_or_a_keyboard() {
         let port = ("Claimed twice".to_owned(), "1:0".to_owned());
         let twin = (port.0.clone(), "2:0".to_owned());
