@@ -558,7 +558,7 @@ impl Studio {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(", ");
-        if clean.len() > 512 || paths.is_empty() {
+        if clean.len() > 512 || paths.is_empty() || (clean.is_empty() && !text.is_empty()) {
             return Err("Select audio and enter up to 512 bytes of tags".into());
         }
         let map = std::sync::Arc::make_mut(&mut tags);
@@ -1948,6 +1948,43 @@ mod tests {
     }
     /// Files below a folder are found, come to the tracks and the Clip List, and a
     /// session opens once the changes may go.
+    #[test]
+    fn workspace_tags_are_local_and_searchable() -> Result<()> {
+        let mut w = Window::new()?;
+        let home = w.studio.path.parent().unwrap().to_owned();
+        let file = home.join("settings.json");
+        let one = home.join("one.wav");
+        let two = home.join("two.wav");
+        let before = std::fs::read(&one)?;
+        w.studio.preferences.file = Some(file.clone());
+        w.studio
+            .tag_audio(vec![one.clone(), two.clone()], " Drums,  Bright ")?;
+        w.studio.preferences.sound_tags = Default::default();
+        w.studio
+            .preferences
+            .load(&mut Default::default(), &mut false, &mut Default::default());
+        w.studio.turn_workspace();
+        wait(&mut w);
+        let browser = own(&mut w);
+        browser.lines = vec![Line {
+            field: Field::Tags,
+            how: How::Contains,
+            word: "BRIGHT".into(),
+        }];
+        browser.search();
+        wait(&mut w);
+        assert_eq!(names(&mut w), ["one.wav", "two.wav"]);
+        assert_eq!(own(&mut w).rows[0].tags, "Drums, Bright");
+        w.studio.preferences.file = Some(file.join("blocked"));
+        assert!(w.studio.tag_audio(vec![one.clone()], "Changed").is_err());
+        assert_eq!(w.studio.preferences.sound_tags[&one], "Drums, Bright");
+        w.studio.preferences.file = Some(file);
+        w.studio.tag_audio(vec![one.clone()], "")?;
+        wait(&mut w);
+        assert_eq!(names(&mut w), ["two.wav"]);
+        assert_eq!(before, std::fs::read(&one)?);
+        Ok(())
+    }
     #[test]
     fn library_shortcuts_persist_and_never_move_media() -> Result<()> {
         let mut w = Window::new()?;
