@@ -758,6 +758,11 @@ impl Studio {
             session: session.as_deref(),
             target: self.rack.target,
             copied: self.rack.hosted.is_some(),
+            runs: match kept {
+                Some(own) => hosts::word(plugs.as_ref(), own),
+                None if s.is_some() => "Native",
+                None => "Offline",
+            },
             knobs: hosting.as_ref().map(|h| h.knobs()),
             key: hosting.and_then(|h| h.key().map(Into::into)),
             brought: brought.as_ref(),
@@ -1116,6 +1121,8 @@ struct Look<'a> {
     target: Option<u64>,
     /// Settings of a plug-in of somebody else were copied.
     copied: bool,
+    /// Whether it runs, in a word.
+    runs: &'static str,
     /// Its controls, as it is open now.
     knobs: Option<Arc<Vec<brotools_hosting::wire::Knob>>>,
     /// What its key input is called there, if it has one.
@@ -1288,13 +1295,15 @@ impl Look<'_> {
         }
         let native = at(38., 305., 17., 50.);
         ui.painter().rect_filled(native, 2., EDGE);
-        let ink = if self.s.is_some() { HEAD } else { DIM };
-        let word = if self.s.is_some() {
-            "Native"
-        } else {
-            "Offline"
-        };
-        text(ui, native.center(), Align2::CENTER_CENTER, 10., ink, word);
+        let ink = if self.runs == "Native" { HEAD } else { DIM };
+        text(
+            ui,
+            native.center(),
+            Align2::CENTER_CENTER,
+            10.,
+            ink,
+            self.runs,
+        );
         let lit = self.target == Some(self.rack.id);
         let place = Rect::from_min_size(pos2(all.right() - 21., all.top() + 20.), vec2(17., 17.));
         let help = "Target: the next plug-in opens in this window";

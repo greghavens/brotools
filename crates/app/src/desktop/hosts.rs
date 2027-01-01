@@ -6,7 +6,7 @@ use brotools_engine::{
     plugins::{Foreign, Insert, Use},
 };
 use brotools_hosting::{
-    Helper, Pinned, Plugs,
+    Helper, Pinned, Plugs, State, Status,
     clap::{CLAP, format},
     scan::{self, List, Outcome, Scan, Which},
     wire::Knob,
@@ -379,6 +379,23 @@ pub(super) fn explain(plugs: &Plugs, doc: &mut Session, track: usize, slot: usiz
                 kept.values.found(id, value);
             }
         }
+    }
+}
+/// What the bar of its window says of a plug-in of somebody else.
+pub(super) fn word(plugs: Option<&Plugs>, own: &Foreign) -> &'static str {
+    let Some(plugs) = plugs else { return "Missing" };
+    if let Some(hosting) = plugs.hosting(own.instance) {
+        let off = |s: &Arc<Status>| s.state() == State::Off;
+        return match hosting.statuses().iter().any(off) {
+            true => "Failed",
+            false => "Native",
+        };
+    }
+    let there = |f: (&scan::Found, &Path)| f.0.id == own.id && format(f.1) == own.format;
+    match plugs.is_opening(own.instance) {
+        true => "Opening",
+        false if plugs.list().found().any(there) => "Failed",
+        false => "Missing",
     }
 }
 /// An insert for one that was found.
