@@ -56,5 +56,16 @@ fn what_plays_and_what_is_edited_go_their_own_ways() -> Result<()> {
         (desk.studio.cursor, desk.studio.insertion()),
         (12_000, 12_000)
     );
+    // It plays no more than that and records nothing, whatever the transport would do.
+    desk.studio.cycle.recall(Some(30_000..40_000));
+    desk.studio.cycle.enabled = false;
+    desk.studio.tape.ready = true;
+    desk.studio.play_edit();
+    assert!(desk.studio.tape.live.is_none());
+    let (from, to) = played(&mut desk);
+    assert!(
+        from >= Some(12_000) && to <= Some(15_000),
+        "{from:?} {to:?}"
+    );
     Ok(())
 }
