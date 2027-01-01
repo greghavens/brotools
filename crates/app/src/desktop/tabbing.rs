@@ -318,12 +318,12 @@ impl Studio {
             span: self.span.clone(),
             selection: self.selection,
             track: self.paste_target,
-            cursor: self.stands().then_some(self.cursor),
+            cursor: self.stands().then_some(self.insertion()),
         }
     }
     /// The cursor stays where it is put, rather than going with the playback.
     fn stands(&self) -> bool {
-        self.playback.is_none() || self.paused
+        self.rests()
     }
     /// Takes the steps that were asked for, once all transients are known.
     fn run_tabs(&mut self) {
@@ -489,7 +489,7 @@ impl Studio {
             (None, Some(_)) => self.area()?.span(),
             // While it plays, the cursor is not the insertion point.
             (Some(span), _) if !self.stands() => span.clone(),
-            _ => tools::Span::over(self.tab_tracks()?, &(self.cursor..self.cursor)),
+            _ => tools::Span::over(self.tab_tracks()?, &(self.insertion()..self.insertion())),
         })
     }
     /// Goes from mark to mark, and puts the cursor or the selection where that
