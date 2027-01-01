@@ -91,6 +91,21 @@ fn the_buttons_of_a_lane_add_and_remove() -> Result<()> {
     let all = What::lanes(&doc(&w).tracks[0]);
     let shown = whats(&w, 0);
     assert_eq!(shown.len(), 3);
+    let ids = |w: &Window| {
+        w.studio
+            .auto_lanes
+            .shown(0)
+            .iter()
+            .map(|l| l.id)
+            .collect::<Vec<_>>()
+    };
+    let before = ids(&w);
+    let first = pos2(6., top() + MEDIUM + 8.);
+    let last = pos2(6., top() + MEDIUM + 3. * USUAL - 8.);
+    w.drag(first, last);
+    assert_eq!(ids(&w), [before[1], before[2], before[0]]);
+    w.drag(last, first);
+    assert_eq!(ids(&w), before);
     assert!(shown.iter().all(|what| all.contains(what)));
     assert_eq!(shown.iter().filter(|w| **w == What::Volume).count(), 1);
     click(&mut w, less);
