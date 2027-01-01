@@ -487,6 +487,39 @@ mod tests {
         }
         let doc = w.studio.doc.as_ref().ok_or("a session")?;
         assert_eq!(doc.tracks[0].clips[0].start, 24_000, "{}", w.studio.status);
+        let mut w = tools::tests::Window::new()?;
+        let doc = w.studio.doc.as_mut().unwrap();
+        doc.move_to_new_folder(&[0].into(), "Outer", false, false)?;
+        doc.move_to_new_folder(&[1].into(), "Inner", false, false)?;
+        doc.locations.push(brotools_engine::Location {
+            name: "Guide".into(),
+            start: 12000,
+            end: None,
+            number: 1,
+            comments: String::new(),
+            general: Box::new(brotools_engine::General {
+                marker_folder: Some("Outer".into()),
+                ..Default::default()
+            }),
+        });
+        let lines = |w: &mut tools::tests::Window| {
+            w.shapes(vec![]).iter().filter(|shape| {
+            matches!(shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == egui::Color32::from_rgba_unmultiplied(232,196,60,155))
+        }).count()
+        };
+        press(&mut w, Key::R, all | alt);
+        assert!(w.studio.show.ruler_lines);
+        assert_eq!(lines(&mut w), 0);
+        press(&mut w, Key::F, all | alt);
+        assert_eq!(lines(&mut w), 3);
+        w.studio
+            .doc
+            .as_mut()
+            .unwrap()
+            .open_folders(&[1].into(), false)?;
+        assert_eq!(lines(&mut w), 2);
+        w.studio.show.markers = false;
+        assert_eq!(lines(&mut w), 0);
         Ok(())
     }
 }
