@@ -34,6 +34,7 @@ pub(super) struct Note {
     stop: u64,
 }
 /// A clip of notes.
+#[derive(Clone)]
 pub(super) struct Phrase {
     name: String,
     at: u64,
@@ -47,6 +48,7 @@ pub(super) struct Part {
     phrases: Vec<Phrase>,
     /// Rows in the clip list only. No playlist may refer to them.
     unplaced: Vec<Phrase>,
+    muted: usize,
     played: Vec<Note>,
     controls: Vec<Control>,
 }
@@ -257,11 +259,10 @@ pub(super) fn part(
         let (moved, rest) = moves.into_iter().partition(|m| ticks.contains(&m.0));
         moves = rest;
         let clip = &t.clips[*clip];
-        all.push(phrase(
-            clip.props.name.clone(),
-            (fine(ticks.start, ppq)?, fine(ticks.end, ppq)?),
-            own,
-            moved,
+        let span = (fine(ticks.start, ppq)?, fine(ticks.end, ppq)?);
+        all.push((
+            phrase(clip.props.name.clone(), span, own, moved),
+            Some(span),
         ));
     }
     // What is in no clip, which is all of a track without any.
@@ -270,12 +271,41 @@ pub(super) fn part(
         let first = left.iter().map(|n| n.1.at);
         let first = first.chain(moves.iter().map(|m| m.1.at as u64)).min();
         let from = first.filter(|_| clips).unwrap_or(0);
-        all.push(phrase(None, (from, from), left, moves));
+        all.push((phrase(None, (from, from), left, moves), None));
     }
-    all.sort_by_key(|p| p.at);
+    all.sort_by_key(|(p, _)| p.at);
+    // The playlist clips releases at the end of each entry. Keep the
+    // sounding run there and its individual windows in the Clip List.
+    // Each window owns only the onsets heard within it, with their full
+    // durations in the source chunk, even beyond its visible end.
+    let mut unplaced_clips = Vec::new();
     let mut phrases = Vec::<Phrase>::new();
     let mut joined = 0;
-    for next in all {
+    let mut all = all.into_iter().enumerate().peekable();
+    while let Some((index, (mut next, span))) = all.next() {
+        let inside = phrases.last().is_some_and(|last| last.end > next.at);
+        let overlaps = all
+            .peek()
+            .is_some_and(|(_, (after, _))| next.end > after.at);
+        if let Some((at, end)) = span
+            && (inside || overlaps || next.end > end)
+            && at < end
+        {
+            let mut original = next.clone();
+            original.at = at;
+            original.end = end;
+            if original.name.is_empty() {
+                original.name = format!("{}-{:02}", t.name, index + 1);
+            }
+            original.name = original.name.replace(char::is_control, " ");
+            original
+                .controls
+                .retain(|c| (at..end).contains(&(c.at as u64)));
+            unplaced_clips.push(original);
+            if !inside {
+                next.name = format!("{}-{:02} (playlist)", t.name, index + 1);
+            }
+        }
         match phrases.last_mut() {
             // A clip ends its notes, and these ring on.
             Some(last) if last.end > next.at => {
@@ -356,7 +386,7 @@ pub(super) fn part(
     ];
     let lost = lost.into_iter().filter(|l| l.0).map(|l| l.1.to_owned());
     let mut unlisted = Vec::new();
-    let mut unplaced_clips = Vec::new();
+    let windows = unplaced_clips.len();
     for (index, clip) in t
         .clips
         .iter()
@@ -374,7 +404,14 @@ pub(super) fn part(
     }
     let counted = [
         (short, "notes without any length, which are left out"),
-        (joined, "edges between MIDI clips that a note rings across"),
+        (
+            joined,
+            "edges between MIDI clips that a note rings across on the playlist",
+        ),
+        (
+            windows,
+            "MIDI clip boundaries stored separately in the Clip List to preserve ringing notes on the playlist",
+        ),
     ];
     let lost = lost
         .chain(unmoved)
@@ -383,6 +420,7 @@ pub(super) fn part(
         .collect();
     let part = Part {
         phrases,
+        muted: unplaced_clips.len() - windows,
         unplaced: unplaced_clips,
         played,
         controls,
@@ -451,7 +489,7 @@ pub(super) fn differences(opened: &Session, track: usize, part: &Part) -> Result
     }
     Ok(counts(&[
         (
-            part.unplaced.len(),
+            part.muted,
             "muted MIDI clip placements and mute states. These clips are in the Clip List only",
         ),
         (missing, "notes, which are missing or end elsewhere there"),

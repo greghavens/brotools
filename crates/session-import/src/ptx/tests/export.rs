@@ -912,6 +912,101 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
 
 /// Notes at ticks, a clip for each phrase, a fader, a send, and what stays out.
 #[test]
+fn ringing_notes_keep_their_clip_list_boundaries_and_play_once() {
+    use brotools_engine::midi::{Event, MidiTrack, Score};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("Original");
+    fs::create_dir_all(&home).unwrap();
+    wav(&home.join("Voice.wav"), 1, 60000);
+    let project = home.join("Original.brotools");
+    let mut now = Session::stems(&project, &[home.join("Voice.wav")]).unwrap();
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    let mut midi = MidiTrack::empty(480, "Keys");
+    let events = Arc::make_mut(&mut midi.events);
+    let note = |tick, key, velocity| Event {
+        tick,
+        status: if velocity > 0 { 0x90 } else { 0x80 },
+        meta: None,
+        data: vec![key, velocity],
+        was: None,
+    };
+    events.splice(
+        1..1,
+        [
+            note(0, 60, 100),
+            note(480, 64, 80),
+            note(720, 64, 0),
+            note(960, 67, 110),
+            note(1200, 67, 0),
+            note(1440, 60, 0),
+        ],
+    );
+    events.last_mut().unwrap().tick = 1920;
+    keys.midi = Some(midi);
+    now.tracks.insert(0, keys);
+    now.bind_media(&project).unwrap();
+    now.show_note_clips(0, true).unwrap();
+    now.settle(None).unwrap();
+    let before = now.clone();
+    now.split(0, 0, 24000).unwrap();
+    now.split(0, 1, 48000).unwrap();
+    let names = ["First", "Middle", "Last"];
+    for (c, name) in now.tracks[0].clips.iter_mut().zip(names) {
+        c.props.name = Some(name.into());
+    }
+    now.settle(Some(&before)).unwrap();
+    let original = now.clone();
+    let target = dir.path().join("Song");
+    let made = export(&now, (&project, &MediaPool::default()), &target).unwrap();
+    let missing = made
+        .missing
+        .iter()
+        .flat_map(|(_, items)| items)
+        .collect::<Vec<_>>();
+    assert!(
+        missing
+            .iter()
+            .any(|m| m.contains("boundaries stored separately") && m.ends_with("(3)")),
+        "{missing:?}"
+    );
+    assert!(!missing.iter().any(|m| m.contains("muted MIDI")));
+    let path = made.finish().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    check::indexed(&bytes).unwrap();
+    let doc = Document::decode(&bytes).unwrap();
+    let placed = doc
+        .midi_playlists
+        .iter()
+        .flat_map(|p| &p.events)
+        .map(|e| e.index)
+        .collect::<Vec<_>>();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(doc.midi_clips.len(), 4);
+    for (i, name) in names.iter().enumerate() {
+        let n = doc.midi_clips.iter().position(|c| &c.name == name).unwrap();
+        assert!(!placed.contains(&n));
+        let c = &doc.midi_clips[n];
+        assert_eq!(c.ticks, [960000, 960000, 1920000][i]);
+        let notes = &doc.notes[c.chunk];
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            (notes[0].at, notes[0].key, notes[0].ticks),
+            (0, [60, 64, 67][i], [2880000, 480000, 480000][i])
+        );
+    }
+    let reopened = open(&path, &Choices::default()).unwrap().session;
+    let heard = |s: &Session| {
+        Score::compile(s).unwrap().notes[0]
+            .iter()
+            .map(|n| (n.key, n.start, n.stop))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(heard(&now), heard(&reopened));
+    assert_eq!(now, original);
+}
+
+#[test]
 fn instrument_tracks_go_along_in_an_export() {
     use brotools_engine::{Send, midi::Event};
     let dir = tempfile::tempdir().unwrap();
