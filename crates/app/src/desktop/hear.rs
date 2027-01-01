@@ -1142,7 +1142,7 @@ impl Studio {
     pub(super) fn monitor_settings(&self, i: usize) -> Option<crate::thru::Monitor> {
         let t = self.doc.as_ref()?.tracks.get(i)?;
         Some(if self.arm.keys().contains(&i) {
-            t.props.midi_properties.into()
+            t.props.midi_properties.clone().into()
         } else {
             Default::default()
         })

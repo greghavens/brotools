@@ -1092,7 +1092,7 @@ fn undo_from_a_window_keeps_it_on_its_track() {
     };
     preview
         .studio
-        .set_midi_properties(0, controls, false)
+        .set_midi_properties(0, controls.clone(), false)
         .unwrap();
     assert_eq!(preview.studio.score.notes[0][0].key, 60);
     let heard = preview.studio.doc.as_ref().unwrap().heard().unwrap();

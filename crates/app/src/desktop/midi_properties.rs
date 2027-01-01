@@ -67,6 +67,8 @@ impl Studio {
             self.editors.properties = None;
             return;
         }
+        self.offer_grooves(ctx);
+        let mut problem = None;
         let mut open = true;
         let mut change = None;
         let mut clip_change = None;
@@ -92,12 +94,12 @@ impl Studio {
                         .filter(|(i, _)| *i == track)
                         .and_then(|(_, index)| {
                             let notes = t.clips.get(index)?.props.notes.as_ref()?;
-                            Some((index, notes.properties))
+                            Some((index, notes.properties.as_ref()))
                         });
                 let current = selected
                     .and_then(|s| s.1)
-                    .unwrap_or(t.props.midi_properties);
-                let mut controls = current;
+                    .unwrap_or(&t.props.midi_properties);
+                let mut controls = current.clone();
                 ui.add_enabled_ui(
                     t.frozen.is_none() && !self.takes() && !self.waiting(),
                     |ui| {
@@ -107,7 +109,7 @@ impl Studio {
                                 .checkbox(&mut enabled, "Override track for selected clip")
                                 .changed()
                             {
-                                clip_change = Some((index, enabled.then_some(current)));
+                                clip_change = Some((index, enabled.then(|| current.clone())));
                             }
                         }
                         ui.label(if selected.is_some_and(|s| s.1.is_some()) {
@@ -123,10 +125,31 @@ impl Studio {
                             }
                         };
                         egui::ComboBox::from_label("Quantize")
-                            .selected_text(grid(controls.grid))
+                            .selected_text(controls.groove.as_ref().map_or_else(
+                                || grid(controls.grid),
+                                |g| format!("Groove · {}", g.about()),
+                            ))
                             .show_ui(ui, |ui| {
                                 for n in [0, 1, 2, 4, 8, 16, 32, 64] {
-                                    ui.selectable_value(&mut controls.grid, n, grid(n));
+                                    if ui
+                                        .selectable_label(
+                                            controls.groove.is_none() && controls.grid == n,
+                                            grid(n),
+                                        )
+                                        .clicked()
+                                    {
+                                        controls.grid = n;
+                                        controls.groove = None;
+                                    }
+                                }
+                                ui.separator();
+                                let mut chosen = None;
+                                if let Some(error) = grooves::menu(ui, &mut chosen) {
+                                    problem = Some(error);
+                                }
+                                if let Some(chosen) = chosen {
+                                    controls.grid = 0;
+                                    controls.groove = Some(chosen.groove);
                                 }
                             });
                         if controls.grid != 0 {
@@ -199,10 +222,10 @@ impl Studio {
                                 controls = Default::default();
                             }
                             if let Some((index, Some(_))) = selected {
-                                if controls != current {
+                                if &controls != current {
                                     clip_change = Some((index, Some(controls)));
                                 }
-                            } else if controls != current {
+                            } else if &controls != current {
                                 change = Some((controls, false));
                             }
                             if ui
@@ -215,7 +238,7 @@ impl Studio {
                                 )
                                 .clicked()
                             {
-                                change = Some((t.props.midi_properties, true));
+                                change = Some((t.props.midi_properties.clone(), true));
                             }
                         });
                     },
@@ -224,6 +247,9 @@ impl Studio {
                     ui.label("Unfreeze this track to change its properties.");
                 }
             });
+        if let Some(error) = problem {
+            self.status = error;
+        }
         self.editors.properties = open.then_some(track);
         if let Some((index, properties)) = clip_change {
             if let Err(e) = self.set_clip_properties(track, index, properties) {

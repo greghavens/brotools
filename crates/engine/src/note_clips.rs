@@ -174,7 +174,7 @@ impl NoteClip {
         let ends = i64::try_from(self.ticks).ok();
         let ends = ends.and_then(|n| self.skip.checked_add(n));
         let ends = ends.is_some() && self.tick.checked_add(self.ticks).is_some();
-        ends && self.properties.is_none_or(|p| p.check().is_ok())
+        ends && self.properties.as_ref().is_none_or(|p| p.check().is_ok())
             && self.items.iter().all(Item::valid)
     }
 }
