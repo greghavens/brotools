@@ -50,6 +50,11 @@ impl Owns {
     pub fn holding(&self) -> bool {
         self.shown.iter().any(|s| !s.held.is_empty())
     }
+    /// Whether the window of this insert is open, or about to be.
+    pub fn shows(&self, instance: u64) -> bool {
+        let mut all = self.shown.iter();
+        all.any(|s| s.instance == instance && !s.closes)
+    }
     /// Another session begins.
     pub fn forget(&mut self) {
         self.none.clear();
