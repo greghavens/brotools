@@ -26,8 +26,11 @@ pub trait Port: Send {
 }
 pub trait Ports {
     /// Whether a pair can carry the messages of this protocol unchanged.
-    fn carries(&self, _protocol: crate::Protocol, _pair: &Pair) -> bool {
-        true
+    fn carries(&self, protocol: crate::Protocol, _pair: &Pair) -> bool {
+        !matches!(
+            protocol,
+            crate::Protocol::ProControl | crate::Protocol::Control24
+        )
     }
     /// Learns every pair that will be opened, before the first one is.
     fn expect(&mut self, _pairs: &[Pair]) {}
