@@ -1093,6 +1093,7 @@ impl<'a> Import<'a> {
             return Ok(t);
         }
         (t.routing.auxiliary, t.routing.wide) = (from.routing.auxiliary, from.routing.wide);
+        t.routing.pair = from.routing.pair;
         t.props.vca = from.props.vca.map(|_| Vca::default());
         t.props.playlist = from.props.playlist;
         if let Some(f) = from.props.folder {
