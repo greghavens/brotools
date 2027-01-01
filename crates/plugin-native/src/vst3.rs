@@ -955,11 +955,11 @@ impl Unit for Audio {
         while let Ok(kit) = self.kits.pop() {
             self.renew(kit);
         }
-        for _ in 0..TAKES {
-            match self.line.said() {
-                None => break,
-                Some(Said::Hand(_, hand)) => self.hand(hand),
-                Some(Said::Pane(number, pane)) => {
+        let mut room = TAKES;
+        while let Some(said) = self.line.said(&mut room) {
+            match said {
+                Said::Hand(_, hand) => self.hand(hand),
+                Said::Pane(number, pane) => {
                     if pane != Pane::Open {
                         self.held.clear();
                         self.news.push(News::Hand(HandMove::AllOff));

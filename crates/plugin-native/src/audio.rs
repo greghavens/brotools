@@ -449,8 +449,8 @@ impl Unit for Clap {
         if self.line.open && self.ran.elapsed() > RESTS {
             self.flush();
         }
-        for _ in 0..TAKES {
-            let Some(said) = self.line.said() else { break };
+        let mut room = TAKES;
+        while let Some(said) = self.line.said(&mut room) {
             if let Said::Pane(number, pane) = said {
                 if pane != Pane::Open {
                     // All that was moved before that comes before it.

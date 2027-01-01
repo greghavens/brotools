@@ -480,11 +480,11 @@ impl Unit for Audio {
         }))
     }
     fn news(&mut self, to: &mut Vec<News>) {
-        for _ in 0..TAKES {
-            match self.line.said() {
-                None => break,
-                Some(Said::Hand(_, hand)) => self.heed(hand),
-                Some(Said::Pane(number, pane)) => {
+        let mut room = TAKES;
+        while let Some(said) = self.line.said(&mut room) {
+            match said {
+                Said::Hand(_, hand) => self.heed(hand),
+                Said::Pane(number, pane) => {
                     if pane != Pane::Open {
                         self.held.clear();
                         self.news.push(News::Hand(HandMove::AllOff));

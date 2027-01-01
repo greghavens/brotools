@@ -191,8 +191,11 @@ impl Line {
             let _ = main.send(word);
         })
     }
-    pub fn said(&mut self) -> Option<Said> {
+    /// The next that counts. Those that do not are looked at for as long as there is
+    /// `room`, like all others.
+    pub fn said(&mut self, room: &mut usize) -> Option<Said> {
         loop {
+            *room = room.checked_sub(1)?;
             let said = self.told.pop().ok()?;
             match &said {
                 Said::Pane(number, pane) => {
