@@ -3,12 +3,17 @@
 use super::*;
 use skin::*;
 
+#[cfg(target_os = "linux")]
+mod clock;
+
 const SIZE: egui::Vec2 = vec2(620., 300.);
 
 #[derive(Default)]
 pub(super) struct Hardware {
     pub open: bool,
     chosen: Option<String>,
+    #[cfg(target_os = "linux")]
+    clock: clock::Panel,
 }
 fn khz(rate: u32) -> String {
     format!("{}", f64::from(rate) / 1000.)
@@ -63,7 +68,11 @@ impl Studio {
                     });
                 });
                 ui.separator();
-                ui.vertical(|ui| self.hardware_details(ui));
+                egui::ScrollArea::vertical()
+                    .id_salt("hardware details")
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| self.hardware_details(ui));
+                    });
             });
             ui.horizontal(|ui| {
                 let still = self.tape.live.is_none() && self.recording.is_none();
@@ -79,12 +88,19 @@ impl Studio {
         });
     }
     fn hardware_details(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "linux")]
+        let idle = self.playback.is_none()
+            && !self.takes()
+            && !self.waiting()
+            && self.io.pending.is_none();
         let io = &mut self.io;
         let chosen = self.hardware.chosen.as_ref();
         let Some(d) = io.endpoints.iter().find(|d| Some(&d.id) == chosen) else {
             ui.label("Choose a device on the left.");
             return;
         };
+        #[cfg(target_os = "linux")]
+        let clock_id = d.id.clone();
         ui.strong(&d.name);
         let used = [(&io.input, "Input"), (&io.output, "Output")];
         let used = used.into_iter().filter(|u| u.0.as_ref() == Some(&d.id));
@@ -148,6 +164,8 @@ impl Studio {
             menu.response.labelled_by(label.id);
             ui.end_row();
         });
+        #[cfg(target_os = "linux")]
+        self.hardware.clock.show(ui, &clock_id, idle);
         ui.label("Choose the devices to play and record with in Setup > Playback Engine.");
     }
 }
