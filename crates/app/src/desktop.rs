@@ -3029,9 +3029,16 @@ impl Studio {
         self.zooming.width = width;
         let scale = width as f64 / visible;
         let hidden = (self.end as f64 - visible).max(0.);
-        if hidden > 0. && ui.rect_contains_pointer(ui.max_rect()) {
-            let sideways = ui.input(|i| i.smooth_scroll_delta.x);
-            self.scroll -= f64::from(sideways) / scale / hidden;
+        let centered = self.scrolling.mode == scrolling::Mode::Center;
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            let by = f64::from(ui.input(|i| i.smooth_scroll_delta.x)) / scale;
+            if centered {
+                if !under_way && self.tape.live.is_none() && by != 0. {
+                    self.cursor = ((self.cursor as f64 - by).round() as u64).min(self.end);
+                }
+            } else if hidden > 0. {
+                self.scroll -= by / hidden;
+            }
         }
         let mut sight = scrolling::View {
             zoom: self.zoom,
@@ -3043,7 +3050,7 @@ impl Studio {
         };
         sight.scroll = self.scrolling.follow(&sight);
         self.scroll = sight.scroll;
-        let start = hidden * self.scroll;
+        let start = self.scrolling.origin(&sight);
         let strip = f32::from(u8::from(self.dynamic.on)) * tracks::RULER;
         let movies = if doc.video.is_some() { video::HIGH } else { 0. };
         let (r, response) = ui.allocate_exact_size(
@@ -3409,7 +3416,14 @@ impl Studio {
         p.with_clip_rect(band).vline(
             x(self.cursor),
             r.y_range(),
-            Stroke::new(1_f32, C::from_rgb(254, 60, 60)),
+            Stroke::new(
+                1_f32,
+                if centered && self.tape.live.is_none() {
+                    C::from_rgb(82, 150, 255)
+                } else {
+                    C::from_rgb(254, 60, 60)
+                },
+            ),
         );
         // Arrows for the Timeline selection and brackets for the Edit selection.
         let row = lane(0);
@@ -4212,7 +4226,14 @@ impl Studio {
                     );
                 }
                 p.vline(x(insertion), row.y_range(), Stroke::new(1_f32, C::WHITE));
-                if apart.is_some() && under_way {
+                if centered {
+                    let color = if self.tape.live.is_some() {
+                        C::from_rgb(254, 60, 60)
+                    } else {
+                        C::from_rgb(82, 150, 255)
+                    };
+                    p.vline(x(self.cursor), row.y_range(), Stroke::new(1., color));
+                } else if apart.is_some() && under_way {
                     let ink = Stroke::new(1_f32, C::from_rgb(254, 60, 60));
                     p.vline(x(self.cursor), row.y_range(), ink);
                 }
@@ -4557,21 +4578,38 @@ impl Studio {
         ui.painter().rect_filled(r, 0., PANEL);
         let bar = Rect::from_min_size(pos2(left, r.top()), vec2(width, BOTTOM));
         ui.painter().rect_filled(bar, 0., BG);
-        let part = (visible / self.end.max(1) as f64).clamp(0., 1.) as f32;
+        let centered = self.scrolling.mode == scrolling::Mode::Center;
+        let end = self.end.max(1) as f64;
+        let length = if centered { end + visible } else { end };
+        let part = (visible / length).clamp(0., 1.) as f32;
+        let mut position = if centered {
+            self.cursor as f64 / end
+        } else {
+            self.scroll
+        };
         let thumb = (width * part).max(24.);
         let room = width - thumb;
-        let from = bar.left() + room.max(0.) * self.scroll as f32;
+        let from = bar.left() + room.max(0.) * position as f32;
         let knob = Rect::from_min_size(pos2(from, bar.top() + 2.), vec2(thumb, BOTTOM - 4.));
         let touch = ui.interact(bar, ui.id().with("scroll"), egui::Sense::click_and_drag());
         if room > 0. {
             if touch.dragged() {
                 let by = f64::from(touch.drag_delta().x / room);
-                self.scroll = (self.scroll + by).clamp(0., 1.);
+                position = (position + by).clamp(0., 1.);
             } else if touch.clicked()
                 && let Some(at) = touch.interact_pointer_pos()
             {
                 let to = (at.x - bar.left() - thumb / 2.) / room;
-                self.scroll = f64::from(to).clamp(0., 1.);
+                position = f64::from(to).clamp(0., 1.);
+            }
+            if !centered {
+                self.scroll = position;
+            } else if self.playback.is_none()
+                && !self.aside
+                && self.tape.live.is_none()
+                && (touch.clicked() || touch.dragged())
+            {
+                self.cursor = ((position * end).round() as u64).min(self.end);
             }
         }
         let lit = touch.hovered() || touch.dragged();
