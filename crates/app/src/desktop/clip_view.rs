@@ -134,6 +134,7 @@ fn marks(clip: &Clip) -> Vec<(&'static str, bool)> {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Shows {
     pub name: bool,
+    pub rating: bool,
     /// Start and end of the clip.
     pub times: bool,
     pub sync: bool,
@@ -151,6 +152,7 @@ impl Default for Shows {
     fn default() -> Self {
         Self {
             name: true,
+            rating: true,
             times: false,
             sync: true,
             shadows: true,
@@ -168,7 +170,7 @@ impl Studio {
         ui.checkbox(&mut show.name, "Name");
         ui.checkbox(&mut show.sync, "Sync Point");
         ui.checkbox(&mut show.processed, "Processing State");
-        menus::later(ui, &["Rating"]);
+        ui.checkbox(&mut show.rating, "Rating");
         ui.checkbox(&mut show.shadows, "Overlap Shadows");
         ui.checkbox(&mut show.transparent, "Transparency");
         ui.checkbox(&mut show.gain_line, "Clip Gain Line");
@@ -336,7 +338,16 @@ impl Look<'_> {
         let start = if single { corner } else { part.left() + 1. };
         let mut at = pos2(start, part.top() + 1.);
         let (first, mut left, mut wide) = (at, corner, 0_f32);
-        for text in named.into_iter().chain(times.into_iter().flatten()) {
+        let rating = clip
+            .props
+            .rating
+            .filter(|_| self.show.rating)
+            .map(|n| format!("{n}/5"));
+        for text in named
+            .into_iter()
+            .chain(rating)
+            .chain(times.into_iter().flatten())
+        {
             let label = write(text);
             let size = label.size() + vec2(6., 0.);
             if at.y + size.y > floor + 1. && at.y > first.y {
