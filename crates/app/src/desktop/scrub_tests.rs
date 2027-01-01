@@ -59,5 +59,22 @@ fn the_scrubber_plays_under_the_hand_both_ways_and_leaves_the_insertion_there() 
     play(200);
     assert!(aim.heard().abs_diff(24_000) < 10);
     assert!(play(1).iter().flatten().all(|x| x.abs() < 1e-3));
+    for (rate, repeat) in [(1., true), (-1., false), (1., false)] {
+        let aim = Arc::new(Aim::selected(12000..12317, rate, repeat)?);
+        let mut player = doc.scrub(&path, &mut MediaPool::default(), &[0], &aim)?;
+        player.play();
+        let mut audio = vec![[0.; 2]; 1024];
+        for block in audio.chunks_mut(256) {
+            player.render(block);
+        }
+        assert!(audio[100][0] > 0.);
+        if repeat {
+            assert_eq!(audio[100], audio[417]);
+            assert_eq!(audio[100], audio[734]);
+        } else {
+            assert_eq!(audio[100][0] > audio[200][0], rate < 0.);
+            assert!(audio[317..].iter().flatten().all(|v| v.abs() < 1e-6));
+        }
+    }
     Ok(())
 }
