@@ -505,6 +505,8 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
             return;
         };
         let mut group = "";
+        let values = ui.id().with(("widest value", kept.instance));
+        let mut widest = ui.data(|d| d.get_temp(values)).unwrap_or(0_f32);
         let knobs = hosting.knobs();
         for knob in knobs.iter().filter(|k| !k.kind.hidden) {
             if knob.group != group {
@@ -527,7 +529,7 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             row.spacing_mut().slider_width = 170.;
-            row.add_enabled_ui(!knob.kind.shows, |ui| {
+            let set = row.add_enabled_ui(!knob.kind.shows, |ui| {
                 let slider = egui::Slider::new(&mut value, knob.least..=knob.most);
                 let slider = match knob.kind.steps {
                     true => slider.step_by(1.),
@@ -542,12 +544,31 @@ pub(super) fn sliders(ui: &mut egui::Ui, insert: &mut Insert, plugs: Option<&Plu
                     true => slider,
                     false => named(slider, knob),
                 };
-                ui.add(slider.text(&knob.name));
+                ui.add(slider)
             });
+            // The names stand in one column, behind the widest value.
+            widest = widest.max(set.response.rect.right() - place.left());
+            let name = place.left() + widest + 8.;
+            let name = place.with_min_x(name.min(place.right()));
+            let ink = match knob.kind.shows {
+                true => DIM,
+                false => ui.visuals().text_color(),
+            };
+            let text = RichText::new(&knob.name).color(ink);
+            let text = egui::Label::new(text).truncate().selectable(false);
+            let mut part = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("name", knob.id))
+                    .max_rect(name)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let text = part.add(text);
+            set.inner.labelled_by(text.id);
             if value != before {
                 kept.values.insert(knob.id, knob.fits(value));
             }
         }
+        ui.data_mut(|d| d.insert_temp(values, widest));
     });
 }
 
