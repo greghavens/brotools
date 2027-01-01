@@ -167,7 +167,10 @@ mod tests {
         let fade = (brotools_engine::FadeShape::Fast, true);
         assert!(preferences::save_preset(&path, &fade).is_err());
         let mut p: Preset = preferences::load_preset(&path)?;
-        let other = dir.path().join("Fade.json");
+        let wrong = dir.path().join("Fade.wav");
+        assert!(preferences::save_preset(&wrong, &fade).is_err());
+        assert!(!wrong.exists());
+        let other = dir.path().join("Fade.JSON");
         preferences::save_preset(&other, &fade)?;
         assert!(preferences::load_preset::<Preset>(&other).is_err());
         assert_eq!(
