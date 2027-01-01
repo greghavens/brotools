@@ -69,7 +69,6 @@ impl<T: Copy + PartialEq> Arrangement<T> {
     pub fn part(&self, group: usize) -> T {
         self.all[group].part
     }
-    #[cfg(test)]
     pub fn shows(&self, part: T) -> bool {
         let all = self.all.iter().zip(&self.shown);
         all.into_iter().any(|(g, on)| *on && g.part == part)
