@@ -213,6 +213,8 @@ struct Voice {
     way: u64,
     /// See `Out::set`.
     set: u64,
+    /// See `Stage::coded`.
+    coded: u64,
     /// Frames of a change to or from it, and how many are left. New ones stay
     /// silent for as long as nothing can have come through them.
     fade: [usize; 2],
@@ -339,6 +341,11 @@ fn owns(curves: &Turning, ctrl: &Arc<Control>) -> bool {
     Arc::ptr_eq(&curves.0, ctrl)
 }
 
+/// The number of a reservation for timecode, what makes that, if anything does, and
+/// whether it only remembers more than the last one.
+type Coding = Box<(u64, Option<ltc::Coder>, bool)>;
+/// A bounce that is heard, made for the reservation of this number.
+type Pass = Box<(u64, Printing)>;
 /// Everything the output callback owns.
 pub struct Stage {
     programs: Slot<Box<Renderer>>,
@@ -348,8 +355,8 @@ pub struct Stage {
     /// Starts once its faders were read together with all others.
     coming: Option<Box<Renderer>>,
     /// A bounce that is heard. It begins once nothing else plays.
-    passes: Slot<Box<Printing>>,
-    pass: Option<Box<Printing>>,
+    passes: Slot<Pass>,
+    pass: Option<Pass>,
     alone: bool,
     curves: Slot<Turning>,
     /// Taken in, but their players are not there yet, or some strips still have
@@ -368,6 +375,11 @@ pub struct Stage {
     held: [u64; 2],
     block: u64,
     hands: thru::Hands,
+    codes: Slot<Coding>,
+    /// Makes the timecode for one of the channels.
+    coder: Option<Coding>,
+    /// Remembers more, for the next player. Until then the last one goes on.
+    longer: Option<Coding>,
     line: Arc<Line>,
     channels: usize,
     /// First of the picked outputs.
@@ -394,14 +406,15 @@ impl Stage {
                 self.programs.give_back(old);
             }
         }
-        if let Some(old) = self.pass.take_if(|p| p.is_over()) {
+        if let Some(old) = self.pass.take_if(|p| p.1.is_over()) {
             self.passes.give_back(old);
         }
         let plays = self.now.is_some() || self.leaving.is_some() || self.coming.is_some();
         if self.pass.is_none() {
             self.pass = self.passes.next();
         }
-        self.alone = self.pass.is_some() && !plays;
+        let coded = self.coded();
+        self.alone = self.pass.as_ref().is_some_and(|p| p.0 <= coded) && !plays;
         let room = self.leaving.as_ref().is_none_or(|p| p.faded());
         if self.pass.is_some() {
             // It has the output to itself, and nothing new comes until it is over.
@@ -432,6 +445,12 @@ impl Stage {
         if self.before.is_none() && settled && self.fresh.is_none() {
             self.fresh = self.voices.next();
         }
+    }
+    /// The last reservation for timecode that it has. Nothing that was made for a later
+    /// one is heard yet.
+    fn coded(&self) -> u64 {
+        let last = self.longer.as_ref().or(self.coder.as_ref());
+        last.map_or(0, |c| c.0)
     }
     /// Whether what plays goes on for now, as plug-ins of the next player cannot be heard
     /// yet. Not for ever, and not once anybody wants something of that one.
@@ -470,10 +489,16 @@ impl Stage {
     }
     /// Changes over to what is new.
     fn start(&mut self) {
+        let coded = self.coded();
         if !self.holds()
-            && let Some(mut new) = self.coming.take()
+            && let Some(mut new) = self.coming.take_if(|p| p.coded <= coded)
         {
             self.held[0] = 0;
+            if let Some(longer) = self.longer.take_if(|c| c.0 <= new.coded)
+                && let Some(old) = self.coder.replace(longer)
+            {
+                self.codes.give_back(old);
+            }
             new.catch_up();
             if let Some(old) = self.leaving.take() {
                 old.ctrl.done.store(true, Relaxed);
@@ -486,7 +511,7 @@ impl Stage {
             }
         }
         if !self.holds_voice()
-            && let Some(mut new) = self.fresh.take()
+            && let Some(mut new) = self.fresh.take_if(|v| v.coded <= coded)
         {
             let old = self.voice.as_mut();
             let last = old.filter(|old| new.strips.follows(old.set));
@@ -577,7 +602,7 @@ impl Stage {
     fn look_late(&mut self, spent: Duration, samples: u64, second: u64) {
         let late = spent.as_micros() * u128::from(second) > u128::from(samples) * 1_000_000;
         if let Some(p) = self.pass.as_mut().filter(|_| late && self.alone) {
-            p.be_late();
+            p.1.be_late();
         }
     }
     pub fn render<T: SizedSample + FromSample<f32>>(
@@ -596,18 +621,31 @@ impl Stage {
                 && self.alone
                 && kind == cpal::ErrorKind::Xrun
             {
-                p.skip(count);
+                p.1.skip(count);
             }
         });
         self.block = (out.len() / self.channels) as u64;
         self.turn();
         if let Some(p) = &mut self.pass {
-            p.begin();
+            p.1.begin();
         }
         if let Some(new) = self.inputs.next()
             && let Some(old) = self.heard.replace(new)
         {
             self.inputs.give_back(old);
+        }
+        // All that what came in above can wait for.
+        for _ in 0..HELD {
+            let Some(new) = self.codes.next() else { break };
+            // Any other change comes with room for all players so far.
+            let longer = self.longer.take();
+            let old = match new.2 {
+                true => self.longer.replace(new),
+                false => self.coder.replace(new),
+            };
+            for old in [longer, old].into_iter().flatten() {
+                self.codes.give_back(old);
+            }
         }
         let seen = self.look();
         #[cfg(test)]
@@ -681,6 +719,23 @@ impl Stage {
                 .as_ref()
                 .filter(|p| p.wait == 0 && !p.retiring && !p.aside);
             let rolls = on.and_then(|p| p.player.rolls());
+            let plays = on.filter(|p| p.playing);
+            let plays = plays.map(|p| (p.player.latency(), p.player.end()));
+            let coder = self.coder.as_mut().and_then(|c| c.1.as_mut());
+            let coder = coder.filter(|c| c.channel < self.channels);
+            // Nothing else is heard there, and no bounce comes this way.
+            let encode = |chunk: &mut [T]| {
+                let Some(coder) = coder else { return };
+                let own = chunk.iter_mut().skip(coder.channel).step_by(self.channels);
+                let Some((late, end)) = plays else {
+                    coder.rest();
+                    return own.for_each(|x| *x = T::EQUILIBRIUM);
+                };
+                for (n, x) in own.enumerate() {
+                    let place = rolls.as_ref().map(|r| r.frame(n)).filter(|at| *at < end);
+                    *x = T::from_sample(coder.next(place, late));
+                }
+            };
             let (keys, cue) = match &mut self.now {
                 Some(p) => p.beside(count),
                 None => (None, None),
@@ -714,7 +769,7 @@ impl Stage {
                     *x += old;
                 }
             }
-            let mut pass = self.pass.as_mut().filter(|_| self.alone);
+            let mut pass = self.pass.as_mut().filter(|_| self.alone).map(|p| &mut p.1);
             if let Some(p) = &mut pass {
                 p.fill(count);
                 for (x, own) in frames.iter_mut().flatten().zip(p.master().iter().flatten()) {
@@ -735,6 +790,7 @@ impl Stage {
             let plain = players.clone().all(|p| p.placed().next().is_none());
             let plain = plain && pass.iter().all(|p| p.placed().next().is_none());
             if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
+                encode(chunk);
                 if let Some(p) = pass {
                     p.keep(frames);
                 }
@@ -768,6 +824,7 @@ impl Stage {
                 audio_io::add(wide, self.channels, pick(to), own);
             }
             audio_io::send(chunk, wide);
+            encode(chunk);
             if let Some(p) = pass {
                 // The files have the inputs that are heard beside it as well, once each.
                 for (output, _, own) in voices.flat_map(|v| v.strips.placed()) {
@@ -793,7 +850,7 @@ pub struct Out {
     pub channels: usize,
     line: Arc<Line>,
     programs: Feed<Box<Renderer>>,
-    passes: Feed<Box<Printing>>,
+    passes: Feed<Pass>,
     curves: Feed<Turning>,
     /// How many of them were sent.
     numbers: u64,
@@ -803,6 +860,12 @@ pub struct Out {
     pub set: u64,
     /// For the keyboards, until they take it.
     pub wire: Option<thru::Wire>,
+    codes: Feed<Coding>,
+    /// How many of them were sent, and for what latency the last one is.
+    codings: u64,
+    late: [usize; 2],
+    /// The channel and the clock of the timecode that it generates.
+    pub coded: Option<(u16, brotools_engine::timecode::Timecode, u32)>,
 }
 impl Out {
     /// Opens and starts the device, silent until something plays.
@@ -849,6 +912,7 @@ impl Out {
         let (curves, turning) = slot_for(CURVES, PLAYERS);
         let (voices, voice) = slot();
         let (wire, hands) = thru::wire();
+        let (codes, code) = slot();
         let stage = Stage {
             programs: next,
             now: None,
@@ -868,6 +932,9 @@ impl Out {
             held: [0; 2],
             block: 0,
             hands,
+            codes: code,
+            coder: None,
+            longer: None,
             line: line.clone(),
             channels,
             first,
@@ -892,6 +959,10 @@ impl Out {
             voices,
             set: 0,
             wire: Some(wire),
+            codes,
+            codings: 0,
+            late: [0; 2],
+            coded: None,
         };
         (out, stage)
     }
@@ -913,7 +984,7 @@ impl Out {
     }
     /// Has a bounce heard at the pace of the device.
     pub fn bounce(&mut self, pass: Printing) -> Result<()> {
-        self.passes.send(Box::new(pass))
+        self.passes.send(Box::new((self.codings, pass)))
     }
     /// Something to try, which is not on the timeline.
     pub fn audition(&mut self, player: Player) -> Result<Playback> {
@@ -956,6 +1027,8 @@ impl Out {
         }
         nanos(Instant::now());
         player.stream()?;
+        self.late[0] = self.late[0].max(player.latency());
+        self.encode(self.coded)?;
         let halt = follows.as_ref().map(|last| last.halt.clone());
         // It goes on with what the last one has left of its count-off.
         let left = follows.as_ref().map(|last| last.waits.load(Relaxed));
@@ -982,6 +1055,7 @@ impl Out {
         program.follows = follows;
         program.cue = cue;
         program.aside = aside;
+        program.coded = self.codings;
         program.count(count);
         program.players().for_each(Player::lead);
         self.programs.send(Box::new(program))?;
@@ -1018,9 +1092,25 @@ impl Out {
             gates,
             way,
             set: self.set + 1,
+            coded: self.codings,
             fade: [fade, fade + late],
         }))?;
         self.set += 1;
+        Ok(())
+    }
+    /// Generates timecode on one channel from now on, or none.
+    pub fn encode(
+        &mut self,
+        what: Option<(u16, brotools_engine::timecode::Timecode, u32)>,
+    ) -> Result<()> {
+        let [late, held] = self.late;
+        if self.coded != what || what.is_some() && late > held {
+            let coder = what.map(|(channel, code, hz)| ltc::Coder::new(channel, code, hz, late));
+            let longer = self.coded == what;
+            self.codes
+                .send(Box::new((self.codings + 1, coder, longer)))?;
+            (self.codings, self.coded, self.late[1]) = (self.codings + 1, what, late);
+        }
         Ok(())
     }
     /// Whether the device has taken on enough of the last inputs and strips for
@@ -1054,6 +1144,7 @@ impl Out {
         self.curves.sweep();
         self.inputs.sweep();
         self.voices.sweep();
+        self.codes.sweep();
     }
     #[cfg(test)]
     pub fn changes(&self) -> u64 {

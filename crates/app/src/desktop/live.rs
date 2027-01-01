@@ -139,9 +139,11 @@ pub(super) struct Live {
     /// Tracks whose inputs open with the take and close with it, if anything
     /// plays around it.
     cue: Option<stage::Gates>,
-    at: u64,
+    pub at: u64,
     /// Nothing of the take itself was heard yet.
     early: bool,
+    /// Something of the take itself was heard.
+    pub begun: bool,
     /// The count-off is still heard.
     counting: bool,
     /// Frames captured by then.
@@ -323,6 +325,7 @@ impl Live {
         self.taken = take.frames();
         let (at, pass) = take.pass_position();
         (self.at, self.early) = (at, take.early());
+        self.begun |= take.begun();
         self.counting = take.counting();
         let pass = pass.map_or(1, |p| p.0);
         if pass != self.pass {
@@ -854,7 +857,8 @@ impl Studio {
     pub(super) fn place(&self) -> Place {
         if self.sync.takes {
             // From where the code is, whatever is selected.
-            return (self.cursor, None, false);
+            let range = self.sync.range.clone();
+            return (self.cursor, range, false);
         }
         let range = self.time_range();
         let range = range.filter(|_| !self.tape.mode.punches());
@@ -935,8 +939,8 @@ impl Studio {
             let end = if length.is_some() { end } else { rest.end()? };
             keylive::silence(&mut rest, self.arm.keys(), start..end.max(start))?;
         }
-        // The loop may reach past the last clip, and so may the click.
-        let clicks = !click::clicking(&doc).is_empty();
+        // The loop may reach past the last clip, and so may the click and timecode.
+        let clicks = !click::clicking(&doc).is_empty() || self.sync.coded_output().is_some();
         let least = rest.minimum_frames;
         let own = rest.end()?;
         if looped || clicks {
@@ -1044,6 +1048,7 @@ impl Studio {
             cue,
             at: first,
             early: first < start || count > 0,
+            begun: false,
             counting: count > 0,
             taken: 0,
             rate: doc.sample_rate,
@@ -1259,6 +1264,8 @@ impl Studio {
             let reserved =
                 doc.map_or_else(Default::default, |d| self.history.reserved(&self.path, d));
             let early = (take.empty() || cancelled).then(|| take.trouble());
+            let clock = self.playback.as_ref().and_then(|p| p.clock());
+            let late = clock.is_some_and(|c| c.before() < 0);
             live.written = Some(thread::spawn(move || {
                 let Reel::Audio(take) = take else {
                     return (
@@ -1280,6 +1287,10 @@ impl Studio {
                 let weave = |(take, clips): &Placed| {
                     let old = old.get(&take.track)?;
                     let new = clips.as_ref().ok()?.first()?;
+                    if late && take.lead < 0 {
+                        let why = "the take began too late, so the old file stays as it was";
+                        return Some((take.track, (old.clone(), Err(why.into()))));
+                    }
                     let one = overwrite::weave(old, new, take, &project, &reserved);
                     Some((take.track, (old.clone(), one.map_err(|e| e.to_string()))))
                 };

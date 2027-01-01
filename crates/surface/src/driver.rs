@@ -25,6 +25,10 @@ pub trait Port: Send {
     fn check(&mut self) -> Result<(), String>;
 }
 pub trait Ports {
+    /// Whether a pair can carry the messages of this protocol unchanged.
+    fn carries(&self, _protocol: crate::Protocol, _pair: &Pair) -> bool {
+        true
+    }
     /// Learns every pair that will be opened, before the first one is.
     fn expect(&mut self, _pairs: &[Pair]) {}
     fn names(&mut self) -> Result<Names, String>;
@@ -37,12 +41,20 @@ const CHECK: Duration = Duration::from_secs(5);
 /// A unit with an open port that stays silent this long gets a new port. A
 /// device plugged back in can look unchanged to the system.
 const REOPEN: Duration = Duration::from_secs(6);
+/// A Digi 002 taken again while it is still falling asleep hears nothing until
+/// it is switched off.
+const ASLEEP: Duration = Duration::from_secs(10);
 
 struct Line {
     pair: Pair,
     port: Option<Box<dyn Port>>,
     /// When to look at the system again.
     next: Duration,
+    /// Time to wait from the next poll on. Opening a port can take a while,
+    /// so nothing is measured from before it.
+    wait: Option<Duration>,
+    /// The surface does not know of the port yet.
+    joins: bool,
     answered: Duration,
     error: Option<String>,
 }
@@ -55,6 +67,8 @@ pub struct Driver<P> {
     surface: Surface,
     lines: Vec<Line>,
     reopen: bool,
+    /// Time a unit needs between two connections.
+    pause: Option<Duration>,
     /// How often a port was opened or lost.
     changes: usize,
 }
@@ -78,17 +92,27 @@ impl<P: Ports> Driver<P> {
                 "{want} units need {want} pairs of ports, not {got}"
             ));
         }
+        if !pairs.iter().all(|p| ports.carries(profile.protocol, p)) {
+            return Err(
+                "this port cannot reach the board. Choose the one that the note names".into(),
+            );
+        }
         ports.expect(&pairs);
+        let pause = (profile.protocol == crate::Protocol::Digi002).then_some(ASLEEP);
         let line = |pair| Line {
             pair,
             port: None,
             next: Duration::ZERO,
+            // An earlier driver may just have closed the ports.
+            wait: pause,
+            joins: false,
             answered: Duration::ZERO,
-            error: None,
+            error: pause.map(|_| "waits until the console can be woken".into()),
         };
         Ok(Self {
             ports,
             surface,
+            pause,
             changes: 0,
             lines: pairs.into_iter().map(line).collect(),
             // Only these answer all the time, so only there is silence a sign.
@@ -149,6 +173,9 @@ impl<P: Ports> Driver<P> {
     fn take(&mut self, now: Duration, mut heard: Option<&mut Vec<u8>>, gate: Gate) -> Vec<Event> {
         for unit in 0..self.lines.len() {
             let line = &mut self.lines[unit];
+            if let Some(wait) = line.wait.take() {
+                line.next = now + wait;
+            }
             if line.port.is_none() && now >= line.next {
                 line.next = now + RETRY;
                 line.answered = now;
@@ -158,12 +185,22 @@ impl<P: Ports> Driver<P> {
                         line.next = now + CHECK;
                         line.error = None;
                         self.changes += 1;
-                        self.surface.connect(unit, now);
+                        line.joins = true;
                     }
-                    Err(e) => line.error = Some(e),
+                    Err(e) => {
+                        line.error = Some(e);
+                        // Half of it may have been open for a moment.
+                        line.wait = self.pause;
+                    }
+                }
+                if self.pause.is_some() {
+                    continue;
                 }
             }
             let line = &mut self.lines[unit];
+            if std::mem::take(&mut line.joins) {
+                self.surface.connect(unit, now);
+            }
             let Some(port) = &mut line.port else { continue };
             let mut bytes = vec![];
             let mut state = port.read(&mut bytes);
@@ -174,7 +211,14 @@ impl<P: Ports> Driver<P> {
             // What arrived before a fault still counts.
             match &mut heard {
                 Some(heard) => heard.extend(&bytes),
-                None => gate(&mut || self.surface.receive(unit, &bytes, now)),
+                None => {
+                    gate(&mut || self.surface.receive(unit, &bytes, now));
+                    // An answer to that does not wait for the next drawing.
+                    let answer = self.surface.output(unit);
+                    if state.is_ok() && !answer.is_empty() {
+                        state = port.write(&answer);
+                    }
+                }
             }
             if self.surface.answered(unit) {
                 line.answered = now;
@@ -205,7 +249,9 @@ impl<P: Ports> Driver<P> {
     fn lose(&mut self, unit: usize, next: Duration, error: Option<String>) {
         let line = &mut self.lines[unit];
         line.port = None;
+        line.joins = false;
         line.next = next;
+        line.wait = self.pause;
         line.error = error;
         self.changes += 1;
         self.surface.disconnect(unit);

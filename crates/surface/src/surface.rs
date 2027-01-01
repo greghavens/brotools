@@ -456,7 +456,7 @@ impl Surface {
                 if hand.doubt {
                     // The motor is off, so only a hand can have moved it. It
                     // takes nothing else than it had.
-                    if hand.was.is_some() {
+                    if hand.was.is_some() && !self.units[unit].codec.returns() {
                         self.take(unit, fader, None);
                     }
                 } else if !feels && (!hand.held || hand.until.is_some()) {
