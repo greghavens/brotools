@@ -55,6 +55,16 @@ impl Owns {
         self.none.clear();
     }
 }
+impl plugins::Racks {
+    /// A plug-in plays on with other settings, for which it has another number. Its window
+    /// stays as it is.
+    pub(super) fn keep_own(&mut self, old: u64, new: u64) {
+        let racks = self.open.iter_mut().filter(|r| r.own.of == old);
+        racks.for_each(|r| r.own.of = new);
+        let shown = self.owns.shown.iter_mut().filter(|s| s.instance == old);
+        shown.for_each(|s| s.instance = new);
+    }
+}
 impl Studio {
     /// Notes which window is the main one.
     pub(super) fn note_window(&mut self, frame: &eframe::Frame) {
