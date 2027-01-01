@@ -377,6 +377,7 @@ enum Ask {
     Twin,
     Target,
     Command(Do),
+    Arm,
     Solo,
     Mute,
 }
@@ -904,6 +905,11 @@ impl Studio {
                 }
             }
             Some(Ask::Command(act)) => _ = self.midi_command(ed, act),
+            Some(Ask::Arm) => {
+                if let Err(err) = self.arm_editor(&ed.shown) {
+                    self.status = format!("Error · {err}");
+                }
+            }
             Some(Ask::Solo) => self.midi_solo(&ed.shown),
             Some(Ask::Mute) => {
                 let mute = !self.muted(&ed.shown).0;
@@ -2060,6 +2066,42 @@ impl Studio {
         }
         bar.bottom()
     }
+    fn recordable_in_editor(&self, shown: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let Some(doc) = &self.doc else {
+            return BTreeSet::new();
+        };
+        shown
+            .iter()
+            .copied()
+            .filter(|&i| arm::playable(doc, i) && !self.arm.lamp(i, None).safe)
+            .collect()
+    }
+    fn arm_editor(&mut self, shown: &BTreeSet<usize>) -> brotools_engine::Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
+        let tracks = self.recordable_in_editor(shown);
+        let on = !tracks.is_subset(self.arm.keys());
+        let Some(doc) = &self.doc else { return Ok(()) };
+        // Stage all changes together so an over-limit request cannot arm a subset.
+        let mut next = self.arm.clone();
+        let single = next.single;
+        next.single = false;
+        for track in tracks {
+            if next.keys().contains(&track) != on {
+                next.press(
+                    doc,
+                    track,
+                    &BTreeSet::new(),
+                    arm::Press::Record(arm::Reach::Isolated),
+                    self.stopped(),
+                )?;
+            }
+        }
+        next.single = single;
+        self.arm = next;
+        Ok(())
+    }
     fn midi_switches(
         &self,
         ui: &mut egui::Ui,
@@ -2068,9 +2110,22 @@ impl Studio {
         asked: &mut Option<Ask>,
     ) {
         let place = at(o, 9., 7., 20., 28.);
-        let help = "Record-enabling tracks is not available yet";
-        key(ui, place, Key::new("Record Enable", help).enabled(false));
-        icons::mark(ui, place, "record-enable", RED.gamma_multiply(0.45));
+        let tracks = self.recordable_in_editor(&ed.shown);
+        let any = !tracks.is_disjoint(self.arm.keys());
+        let all = any && tracks.is_subset(self.arm.keys());
+        let tint = if all {
+            RED
+        } else {
+            RED.gamma_multiply(0.45).to_opaque()
+        };
+        let help = "Record enable every available track shown here";
+        let button = Key::new("Record Enable", help)
+            .lit(any, tint)
+            .enabled(!tracks.is_empty());
+        if key(ui, place, button).clicked() {
+            *asked = Some(Ask::Arm);
+        }
+        icons::mark(ui, place, "record-enable", if any { C::WHITE } else { RED });
         let yellow = C::from_rgb(232, 196, 60);
         let orange = C::from_rgb(226, 128, 38);
         for (left, name, sign, (all, any), color, ask) in [
