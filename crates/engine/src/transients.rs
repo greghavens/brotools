@@ -196,7 +196,15 @@ impl Recorded {
             let least = level(t.at as usize..begin) / 8.;
             let goes_on = |part: Range<usize>| level(part) >= least;
             let own = tail(t).is_none_or(goes_on) && goes_on(begin..begin + hop);
-            begin < part.len() && own && gap(t).is_none()
+            // Exact silence at the cut is distinct from a low point in a
+            // sustained tone. A gap entirely after the cut cannot hide an
+            // attack that still sounds on the first sample.
+            let first = level(begin..begin + 1);
+            let separated = first == 0. && level(begin..begin + 2) == 0.;
+            begin < part.len()
+                && own
+                && !separated
+                && gap(t).is_none_or(|quiet| quiet.start > begin && first >= least)
         };
         let fresh = |t: &Transient| begin - t.at as usize <= rate as usize / 100;
         let mut all = Vec::new();
@@ -758,6 +766,24 @@ mod tests {
             let none = own.transients_in(&(0..48_000), RATE, how, &stop).unwrap();
             assert!(none.is_empty());
             assert!(measure(&own.audio.whole().unwrap(), None, 48, None, &stop).is_empty());
+        }
+    }
+    #[test]
+    fn a_short_tail_at_the_cut_differs_from_a_new_hit_after_silence() {
+        for (tail, next, expected) in [(3, None, 20_000), (0, Some(8), 20_008)] {
+            let mut audio = vec![[0.; 2]; RATE as usize];
+            audio[19_970..20_000 + tail].fill([0.8; 2]);
+            if let Some(gap) = next {
+                audio[20_000 + gap..20_070].fill([0.5; 2]);
+            }
+            let own = Recorded {
+                audio: disk::Media::held(Arc::new(audio)),
+                side: None,
+            };
+            let found = own
+                .transients_in(&(20_000..48_000), RATE, Emphasis::Full, &GO_ON)
+                .unwrap();
+            assert_eq!(found.iter().map(|t| t.at).collect::<Vec<_>>(), [expected]);
         }
     }
     #[test]
