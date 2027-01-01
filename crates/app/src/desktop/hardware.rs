@@ -5,6 +5,8 @@ use skin::*;
 
 #[cfg(target_os = "linux")]
 mod clock;
+#[cfg(target_os = "linux")]
+mod levels;
 
 const SIZE: egui::Vec2 = vec2(620., 300.);
 
@@ -14,6 +16,8 @@ pub(super) struct Hardware {
     chosen: Option<String>,
     #[cfg(target_os = "linux")]
     clock: clock::Panel,
+    #[cfg(target_os = "linux")]
+    levels: levels::Panel,
 }
 fn khz(rate: u32) -> String {
     format!("{}", f64::from(rate) / 1000.)
@@ -166,6 +170,8 @@ impl Studio {
         });
         #[cfg(target_os = "linux")]
         self.hardware.clock.show(ui, &clock_id, idle);
+        #[cfg(target_os = "linux")]
+        self.hardware.levels.show(ui, &clock_id, idle);
         ui.label("Choose the devices to play and record with in Setup > Playback Engine.");
     }
 }
