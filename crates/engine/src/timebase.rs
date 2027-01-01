@@ -418,14 +418,15 @@ impl Session {
                 track.each_line(&mut |line| shift_line(line, &go))?;
             }
         }
+        for (&(t, _), (home, _)) in homes.iter().filter(|h| *h.1.1 == now) {
+            // It is back, with the clips of its notes as they were too.
+            home.places.put(&mut self.tracks[t])?;
+        }
         self.place_groups(&was, &first, &homes, &now)?;
         let mut kept = false;
         for ((t, part), (mut home, tempo)) in homes {
             let track = &mut self.tracks[t];
-            if *tempo == now {
-                // It is back, with its groups and the clips of its notes as they were too.
-                home.places.put(track)?;
-            } else if !home.places.is_empty() {
+            if *tempo != now && !home.places.is_empty() {
                 home.made = mark(&Places::of(track, part)?)?;
                 kept |= tempo == last;
                 *track.home(part) = Some(Box::new(home));
@@ -510,7 +511,12 @@ impl Session {
                 let from = tempo.clock()?;
                 let home = first[&t][c][depth];
                 let mut place = home;
-                if **tempo != *now {
+                let back = own.iter().all(|m| {
+                    let parts = [Part::Clips, Part::Notes];
+                    let mut homes = parts.iter().filter_map(|p| homes.get(&(m.at.0, *p)));
+                    homes.all(|(_, tempo)| **tempo == *now)
+                });
+                if !back {
                     for at in &mut place {
                         if let Ok(frame) = u64::try_from(*at) {
                             *at = there(&from, &to, frame)?.into();
@@ -658,21 +664,33 @@ fn stack(clips: &mut [Clip], was: &[Clip], pairs: &[(usize, usize)]) {
         }
     }
     // From the lowest on, each above all that it covers.
-    let mut ready = vec![None; clips.len()];
-    for (n, clip) in clips.iter_mut().enumerate() {
+    let mut ready = vec![None::<i64>; clips.len()];
+    for n in 0..one.len() {
         let mut open = vec![find(&mut one, n)];
         while let Some(&top) = open.last() {
             let waits = below[top].iter().copied().filter(|&n| ready[n].is_none());
             let waits = waits.collect::<Vec<_>>();
             if waits.is_empty() || ready[top].is_some() {
                 let least = below[top].iter().filter_map(|&n| ready[n]).max();
-                ready[top] = Some(layer(top).max(least.map_or(i32::MIN, |n: i32| n + 1)));
+                let own = i64::from(layer(top));
+                ready[top] = Some(own.max(least.map_or(own, |n| n + 1)));
                 open.pop();
             } else {
                 open.extend(waits);
             }
         }
-        let own = find(&mut one, n);
-        clip.props.layer = ready[own].unwrap_or(layer(n));
+    }
+    let layers = (0..one.len()).map(|n| ready[find(&mut one, n)].unwrap_or(0));
+    let layers = layers.collect::<Vec<_>>();
+    // Without room above they are numbered anew in the same order.
+    let order = layers.iter().copied().collect::<BTreeSet<_>>();
+    let full = order.last().is_some_and(|n| i32::try_from(*n).is_err());
+    for (clip, n) in clips.iter_mut().zip(layers) {
+        let n = if full {
+            order.range(..n).count() as i64
+        } else {
+            n
+        };
+        clip.props.layer = i32::try_from(n).unwrap_or(i32::MAX);
     }
 }
