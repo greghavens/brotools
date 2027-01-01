@@ -378,6 +378,8 @@ fn number_keys_follow_the_preset_preference() -> Result<()> {
     };
     for (focus, preferred, other) in [
         (Focus::Commands, Modifiers::NONE, Modifiers::COMMAND),
+        (Focus::Clips, start::START, both),
+        (Focus::Groups, start::START, both),
         (Focus::Off, start::START, both),
     ] {
         for effects in [false, true] {
