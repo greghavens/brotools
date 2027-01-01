@@ -97,8 +97,8 @@ impl Stale {
 /// Asks one plug-in how it sounds now, for what is to be done with that.
 pub(super) struct Wanted {
     worker: thread::JoinHandle<(Session, std::result::Result<bool, String>)>,
-    /// The window, and the plug-in.
-    rack: u64,
+    /// The window as it was, and the plug-in.
+    rack: Box<Rack>,
     of: u64,
     values: Values,
     ask: Ask,
@@ -585,7 +585,7 @@ impl Studio {
                 let done = state.map(|state| own.state = Some(state));
                 (part, done.map(|()| known))
             })?,
-            rack: rack.id,
+            rack: Box::new(rack.clone()),
             of,
             values: own.values.clone(),
             ask,
@@ -606,11 +606,27 @@ impl Studio {
             return;
         };
         ctx.request_repaint();
+        // What was chosen belongs to the plug-in, whether its window is still there or not.
+        let place = hosted(self.doc.as_ref(), wanted.of).map(|o| (o.0, o.1));
         let mut open = self.rack.open.iter();
-        let Some(mut rack) = open.find(|r| r.id == wanted.rack).cloned() else {
+        let shows = |r: &&Rack| r.id == wanted.rack.id && Some((r.track, r.slot)) == place;
+        let open = open.find(shows).cloned();
+        let closed = open.is_none();
+        if closed && !wanted.ask.changes() {
             return;
-        };
+        }
+        let mut rack = open.unwrap_or_else(|| (*wanted.rack).clone());
         let done = self.finish_hosted(&mut rack, wanted);
+        if closed {
+            self.status = match (&done, &rack.question) {
+                (Err(e), _) => format!("Error · {e}"),
+                (_, Some(Question::Stale(stale))) => {
+                    format!("{} did not answer, so its settings stay", stale.now.name)
+                }
+                _ => return,
+            };
+            return;
+        }
         if let Err(e) = done {
             match &mut rack.question {
                 Some(Question::Name { error, .. }) => *error = e.to_string(),
