@@ -22,6 +22,8 @@ type Outline = std::result::Result<Vec<(usize, Clip)>, String>;
 pub(super) struct Dragged {
     /// All that are selected, if the one that was taken is among them.
     many: Option<Clips>,
+    pub cut: Option<tools::Span>,
+    pub insertion: u64,
     /// Those of them that are stereo, once their recordings were asked.
     wide: Option<std::result::Result<Clips, String>>,
     /// What came of the last place of the mouse, as the tracks were then.
@@ -33,6 +35,25 @@ impl Dragged {
             many,
             ..Self::default()
         }
+    }
+    fn separated(&self, doc: &mut Session, goal: &Goal) -> Result<Clips> {
+        let Some(span) = &self.cut else {
+            return self.clips(doc, goal);
+        };
+        let tracks = board::reach(doc, span.tracks());
+        if tracks
+            .iter()
+            .any(|&i| doc.tracks[i].kind() != brotools_engine::Kind::Audio)
+        {
+            return Err("select audio tracks for the Separation Grabber".into());
+        }
+        let range = span.range();
+        doc.allow_locked(|d| d.separate_range(&tracks, range.clone()))?;
+        let clips = doc.clips_in(&tracks, &range);
+        if !clips.iter().any(|c| c.0 == goal.one.0) {
+            return Err("select audio to separate".into());
+        }
+        Ok(clips)
     }
     fn clips(&self, doc: &Session, goal: &Goal) -> Result<Clips> {
         match &self.many {
@@ -46,8 +67,10 @@ impl Dragged {
         doc: &Session,
         project: &std::path::Path,
         goal: &Goal,
-    ) -> Result<(Clips, Carry)> {
-        let clips = self.clips(doc, goal)?;
+    ) -> Result<(Session, Clips, Carry)> {
+        let mut next = doc.clone();
+        let clips = self.separated(&mut next, goal)?;
+        let doc = &next;
         let wide = self.wide.get_or_insert_with(|| {
             let mut out = Clips::new();
             for &(t, c) in &clips {
@@ -62,11 +85,15 @@ impl Dragged {
         });
         let wide = wide.clone()?;
         let how = how(doc, &clips, goal, wide)?;
-        Ok((clips, how))
+        Ok((next, clips, how))
     }
     /// It only goes along its track, as one clip or group.
     fn stays(&self, goal: &Goal) -> bool {
-        goal.onto == goal.one.0 && !goal.copy && !goal.shuffle && self.many.is_none()
+        goal.onto == goal.one.0
+            && !goal.copy
+            && !goal.shuffle
+            && self.many.is_none()
+            && self.cut.is_none()
     }
     /// Their places there, or why they cannot go. Worked out once for each place.
     pub fn plan(&mut self, doc: &Session, project: &std::path::Path, goal: Goal) -> Outline {
@@ -90,8 +117,7 @@ impl Dragged {
             });
             return moved.collect();
         }
-        let (clips, how) = self.how(doc, project, goal)?;
-        let mut next = doc.clone();
+        let (mut next, clips, how) = self.how(doc, project, goal)?;
         append_destinations(&mut next, &clips, &how)?;
         // A lock is asked about once they are let go.
         let (made, _) = next.allow_locked(|doc| doc.carry_clips(&clips, &how))?;
@@ -115,8 +141,8 @@ impl Dragged {
         if self.stays(&goal) {
             return Ok(Action::Move(goal.one.0, goal.one.1, to));
         }
-        let (clips, how) = self.how(doc, project, &goal)?;
-        Ok(Action::Carry(clips, Box::new(how)))
+        let (_, clips, how) = self.how(doc, project, &goal)?;
+        Ok(Action::Carry(clips, Box::new(how), self.cut.clone()))
     }
 }
 /// The track at this height, or the nearest one.
@@ -202,10 +228,24 @@ fn append_destinations(doc: &mut Session, clips: &Clips, how: &Carry) -> Result<
     Ok(())
 }
 impl Studio {
-    pub(super) fn carry_clips(&mut self, clips: &Clips, how: &Carry) -> Result<()> {
+    pub(super) fn carry_clips(
+        &mut self,
+        clips: &Clips,
+        how: &Carry,
+        cut: Option<tools::Span>,
+    ) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
+        if let Some(span) = cut {
+            let tracks = board::reach(&next, span.tracks());
+            edits::permit(self.allowed(), &mut next, |doc| {
+                Ok(doc.separate_range(&tracks, span.range())?)
+            })?;
+            if next.clips_in(&tracks, &span.range()) != *clips {
+                return Err("the selected clips changed during the drag".into());
+            }
+        }
         append_destinations(&mut next, clips, how)?;
         let (made, missing) =
             edits::permit(self.allowed(), &mut next, |doc| doc.carry_clips(clips, how))?;
@@ -441,7 +481,7 @@ mod tests {
             follow: true,
             wide: Clips::new(),
         };
-        w.studio.run(Action::Carry(clips, Box::new(how)))?;
+        w.studio.run(Action::Carry(clips, Box::new(how), None))?;
         assert_eq!(from(&w), [(96_000, 192_000), (288_000, 192_000)]);
         Ok(())
     }
