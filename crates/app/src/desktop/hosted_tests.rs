@@ -827,11 +827,20 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
 }
 #[test]
 fn a_player_keeps_the_stamp_of_what_it_was_made_with() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
-    let doc = desk.studio.doc.clone().unwrap();
-    // It is made without the plug-in, which opens before playback begins.
-    let player = desk.studio.player(&doc)?;
-    let made = desk.studio.hosts.stamp();
+    // It is made without the plug-in, which opens before playback begins. Where the
+    // computer stood still, it can be open already, and then another is made.
+    let mut tries = 0;
+    let (mut desk, plugs, player, made) = loop {
+        let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
+        let doc = desk.studio.doc.clone().unwrap();
+        let player = desk.studio.player(&doc)?;
+        let made = desk.studio.hosts.stamp();
+        if plugs.hosting(desk.kept(0).instance).is_none() {
+            break (desk, plugs, player, made);
+        }
+        tries += 1;
+        assert!(tries < 10);
+    };
     let since = Instant::now();
     while plugs.stamp() == made {
         assert!(since.elapsed() < LIMIT);
