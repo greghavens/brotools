@@ -28,7 +28,6 @@ impl Studio {
         if self.tape.live.is_some() || self.recording.is_some() || self.playback.is_some() {
             return Err("stop before copying to sends".into());
         }
-        self.commit_pending_mix();
         let CopyMix {
             number,
             level,
@@ -97,6 +96,7 @@ impl Studio {
                 }
             }
         }
+        self.commit_pending_mix();
         self.status = if self.put_curves(next)? {
             format!("Copied to send {number}")
         } else {
