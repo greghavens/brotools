@@ -457,10 +457,8 @@ pub(super) fn split(format: Format) -> Result<bool> {
     match format {
         Format::Interleaved => Ok(false),
         Format::MultipleMono => Ok(true),
-        Format::Mono => Err(
-            "a surround output cannot be summed to mono. Choose one file, \
+        Format::Mono => Err("surround cannot be summed to mono. Choose one file, \
                              or a file for each channel"
-                .into(),
-        ),
+            .into()),
     }
 }
