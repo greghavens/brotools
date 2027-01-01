@@ -20,7 +20,7 @@ fn placed(clip: &Clip, source: u64) -> i128 {
 fn goes_on(a: &Clip, b: &Clip) -> [bool; 2] {
     let right = |c: &Clip| c.right.as_ref().map(|r| r.media.clone());
     let same = [a.media == b.media, right(a) == right(b)];
-    let place = placed(a, 0) == placed(b, 0) && a.live() == b.live();
+    let place = placed(a, 0) == placed(b, 0) && a.stretched() == b.stretched();
     let place = place && a.props.channel == b.props.channel;
     let halves = same[0] || right(a).is_some() && same[1];
     [place && same[0] && same[1], place && halves]
