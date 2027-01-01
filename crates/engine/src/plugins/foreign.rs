@@ -25,6 +25,9 @@ pub struct Foreign {
     /// The version that was used last.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
+    /// It sounds the notes of its track in place of audio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instrument: bool,
     /// Where its controls stand that were set.
     #[serde(default, skip_serializing_if = "Values::is_empty")]
     pub values: Values,
