@@ -76,6 +76,19 @@ fn a_session_becomes_a_new_ptx_session() {
     now.bind_media(&project).unwrap();
 
     let to = dir.path().join("Song v1.2");
+    let mut annotated = now.clone();
+    annotated.grouping.project_notes = "Keep this in the native session".into();
+    let staged = as_built(|| export(&annotated, (&project, &MediaPool::default()), &to)).unwrap();
+    assert_eq!(
+        staged.missing,
+        vec![("Session".into(), vec!["Project Notes".into()])]
+    );
+    drop(staged);
+    assert!(!to.exists());
+    assert_eq!(
+        &*annotated.grouping.project_notes,
+        "Keep this in the native session"
+    );
     let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
     assert_eq!(made.missing, []);
     assert!(!to.exists());
