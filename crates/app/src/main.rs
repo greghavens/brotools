@@ -872,6 +872,11 @@ impl Renderer {
             *taken += self.share[0];
         }
     }
+    /// Whether its take goes on, as for plug-ins that ask.
+    fn records(&self) -> bool {
+        let open = |c: &stage::Cue| c.open.contains(&c.gone.saturating_sub(c.wait));
+        self.playing && self.clock.is_some() && self.cue.as_ref().is_none_or(open)
+    }
     fn fill(&mut self, frames: &mut [[f32; 2]], live: &[&brotools_engine::Feed]) {
         if self.wait > 0 {
             let count = frames.len() as u64;
