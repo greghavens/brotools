@@ -416,6 +416,9 @@ fn click(window: &mut Window, at: egui::Pos2, modifiers: egui::Modifiers) {
                     let (all, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
                     let now = studio.riding.writing;
                     let next = face(ui, all, now, [false; Type::ALL.len()]);
+                    if let Some(manual) = join_button(ui, all, studio.riding.auto_join) {
+                        studio.auto_join(manual);
+                    }
                     if next != now {
                         studio.set_writing(next);
                     }
@@ -443,8 +446,16 @@ fn the_buttons_turn_what_they_name() -> Result<()> {
     let suspend = egui::pos2(50., 16.);
     click(&mut window, suspend, none);
     assert_eq!(window.studio.riding.writing, suspended());
+    let join = egui::pos2(40., 266.);
+    click(&mut window, join, none);
+    assert!(window.studio.riding.auto_join);
+    click(&mut window, join, egui::Modifiers::COMMAND);
+    assert!(window.studio.riding.auto_join);
+    assert!(window.studio.status.contains("previous Latch"));
+    click(&mut window, join, none);
+    assert!(!window.studio.riding.auto_join);
     // The rest is not there yet, and does nothing.
-    for y in [160., 180., 220., 240., 266., 286., 306., 326.] {
+    for y in [160., 180., 220., 240., 286., 306., 326.] {
         click(&mut window, egui::pos2(40., y), none);
         assert_eq!(window.studio.riding.writing, suspended());
     }
