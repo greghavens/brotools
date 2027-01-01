@@ -608,7 +608,11 @@ impl Studio {
                         on,
                         &format!("{label}, {name}"),
                         "",
-                        Action::Crossfade { batch, shape },
+                        Action::Crossfade {
+                            batch,
+                            shape,
+                            outgoing: None,
+                        },
                     );
                 }
             }
