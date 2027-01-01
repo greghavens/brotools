@@ -94,7 +94,7 @@ impl Session {
                     let right = &self.tracks[other];
                     right.thawed()?;
                     if !plain(right)
-                        || !right.pan.is_some_and(|p| p.right.is_none())
+                        || right.pan.is_none_or(|p| p.right.is_some())
                         || from.contains(&other)
                     {
                         return Err("a stereo clip needs two mono tracks".into());
