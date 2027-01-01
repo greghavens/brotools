@@ -1,4 +1,4 @@
-//! Mackie HUI, the protocol other makers' surfaces use with Pro Tools. There
+//! Mackie HUI control surface protocol. There
 //! is no official document. The byte tables come from theageman's published
 //! observations of a unit with firmware 1.45, checked against an independent
 //! open implementation.
