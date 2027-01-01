@@ -155,6 +155,10 @@ impl Outside for Far {
     fn ready(&self) -> bool {
         self.status.is_ready()
     }
+    fn fault(&self) -> Option<&str> {
+        let late = self.status.missed() > 0;
+        late.then_some("a plug-in did not answer in time")
+    }
     fn failed(&self) -> Option<String> {
         // It leaves out what is late, which no file may.
         Some("a plug-in was prepared to be heard, not to be written".into())

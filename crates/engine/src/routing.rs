@@ -1233,6 +1233,12 @@ impl Graph {
     pub fn failed(&self) -> Option<String> {
         self.racks.iter().find_map(Rack::failed)
     }
+    pub fn fault(&self) -> Option<&str> {
+        self.racks.iter().find_map(Rack::fault)
+    }
+    pub fn keeps_pace(&self) -> bool {
+        self.racks.iter().any(Rack::keeps_pace)
+    }
     /// Whether all plug-ins can be heard by now.
     pub fn ready(&self) -> bool {
         self.racks.iter().all(Rack::ready)

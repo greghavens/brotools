@@ -345,6 +345,14 @@ pub(super) trait Process: Send {
     fn failed(&self) -> Option<String> {
         None
     }
+    /// See `Outside::fault`.
+    fn fault(&self) -> Option<&str> {
+        None
+    }
+    /// Whether it can run no faster than the audio is heard.
+    fn keeps_pace(&self) -> bool {
+        false
+    }
     /// Seconds of sound after the input stops. May be infinite.
     fn tail(&self) -> f64 {
         0.
@@ -823,6 +831,13 @@ impl Rack {
     pub fn failed(&self) -> Option<String> {
         let mut heard = self.slots.iter().filter(|s| s.sounds());
         heard.find_map(|s| s.process.failed())
+    }
+    pub fn fault(&self) -> Option<&str> {
+        let mut heard = self.slots.iter().filter(|s| s.sounds());
+        heard.find_map(|s| s.process.fault())
+    }
+    pub fn keeps_pace(&self) -> bool {
+        self.slots.iter().any(|s| s.process.keeps_pace())
     }
     /// Whether all of it can be heard by now.
     pub fn ready(&self) -> bool {
