@@ -443,7 +443,7 @@ impl Studio {
         let picked = self.arm.picked_punch(doc, &chosen);
         let mut rows = Vec::new();
         let view = ui.max_rect();
-        egui::ScrollArea::both()
+        let pane = egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let shown = (0..doc.tracks.len()).filter(|&i| board::seen(doc, i));
@@ -501,6 +501,23 @@ impl Studio {
                     dark = clear.map(|alt| (i, alt)).or(dark);
                 }
             });
+        let area = pane.inner_rect;
+        let mut right = area;
+        right.min.x = rows
+            .last()
+            .map_or(area.left(), |(_, r)| r.right().max(area.left()));
+        let mut below = area;
+        below.max.x = right.left().min(area.right());
+        if self.aux_in_space(ui, right, area.top(), "right")
+            || self.aux_in_space(
+                ui,
+                below,
+                rows.first().map_or(area.top(), |(_, r)| r.bottom()),
+                "below",
+            )
+        {
+            return;
+        }
         self.drop_tracks(ui, view, &rows, true);
         if !ui.input(|i| i.pointer.primary_down()) {
             self.board.drag = None;
