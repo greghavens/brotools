@@ -37,11 +37,12 @@ impl FadeShape {
             Self::Slow => x * x,
             Self::Bent(n) | Self::BentS(n) => {
                 // Interpolate from slow to fast without moving either endpoint.
-                let t = x + f32::from(n.clamp(-1000, 1000)) * 0.001 * x * (1. - x);
+                let x = f64::from(x);
+                let t = x + f64::from(n.clamp(-1000, 1000)) * 0.001 * x * (1. - x);
                 if matches!(self, Self::BentS(_)) {
-                    t * t * (3. - 2. * t)
+                    (t * t * (3. - 2. * t)) as f32
                 } else {
-                    t
+                    t as f32
                 }
             }
             Self::Fast => x * (2. - x),
