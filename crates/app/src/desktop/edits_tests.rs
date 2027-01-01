@@ -314,6 +314,23 @@ fn repeat_shift_and_silence_move_what_the_dialogs_say() -> Result<()> {
     Ok(())
 }
 #[test]
+fn spacing_clips_measures_each_group_edge() -> Result<()> {
+    let w = Window::new()?;
+    let mut doc = w.doc().clone();
+    let mut first = doc.tracks[0].clips[0].clone();
+    first.frames = 1000;
+    let mut second = first.clone();
+    second.start = 4000;
+    doc.tracks[0].clips = vec![first.clone(), second.clone()];
+    first.frames = 2000;
+    doc.tracks[1].clips = vec![first, second];
+    doc.group_clips(&[0, 1].into(), 0..2000, None)?;
+    doc.space_clips(&[(0, 0), (0, 1), (1, 1)].into(), 50)?;
+    assert_eq!(doc.tracks[0].clips[1].start, 1050);
+    assert_eq!(doc.tracks[1].clips[1].start, 2050);
+    Ok(())
+}
+#[test]
 fn spacing_clips_keeps_the_first_and_is_one_edit() -> Result<()> {
     let mut w = Window::new()?;
     w.span(12000..24000, (0, 0));
