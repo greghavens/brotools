@@ -85,7 +85,11 @@ impl Session {
                 let all = goes.keys().copied().chain(marks.iter().map(|m| file(*m)));
                 let all = all.collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
                 let moves = |at: &i64| goes.get(at).is_some_and(|to| to != at);
-                let bare = |n: usize| !all[n.saturating_sub(1)..].iter().take(3).any(moves);
+                let bare = |n: usize| {
+                    !all[n.saturating_sub(1)..all.len().min(n + 2)]
+                        .iter()
+                        .any(moves)
+                };
                 let idle = (0..all.len()).filter(|n| bare(*n)).map(|n| all[n]);
                 let idle = idle.collect::<BTreeSet<_>>();
                 goes.retain(|from, _| !idle.contains(from));
