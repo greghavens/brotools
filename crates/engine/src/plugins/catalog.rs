@@ -1,7 +1,7 @@
 //! Built-in processors, their controls and the identities they stand in for.
 use super::{
-    Identity, Process, dynamics, eq, harmonic, impulse, level, motion, pedals, room, space, synth,
-    tools, vintage,
+    Identity, PTX_MAKER, PTX_MAKER_MIXED, Process, dynamics, eq, harmonic, impulse, level, motion,
+    pedals, room, space, synth, tools, vintage,
 };
 
 /// What a plug-in works on.
@@ -524,7 +524,7 @@ pub static CATALOG: &[Spec] = &[
             KEY_LP,
             KEY_LISTEN,
         ],
-        replaces: &[("AVID", "ChSt")],
+        replaces: &[(PTX_MAKER, "ChSt")],
         storage: 0.01,
         make: |rate, _| Box::new(dynamics::Strip::new(rate)),
         ..PLAIN
@@ -617,7 +617,7 @@ pub static CATALOG: &[Spec] = &[
             KEY_LP,
             KEY_LISTEN,
         ],
-        replaces: &[("AVID", "PrCm")],
+        replaces: &[(PTX_MAKER, "PrCm")],
         storage: 0.01,
         make: |rate, _| Box::new(vintage::Modern::new(rate)),
         ..PLAIN
@@ -801,7 +801,7 @@ pub static CATALOG: &[Spec] = &[
             pick("r_feel", "Right value", FEELS, 0.),
             knob("r_groove", "Right groove", -100., 100., 0., "%"),
         ],
-        replaces: &[("Avid", "mdl3")],
+        replaces: &[(PTX_MAKER_MIXED, "mdl3")],
         storage: 10.1,
         make: |rate, _| Box::new(space::ModDelay::new(rate)),
         names: &[
@@ -1468,7 +1468,7 @@ pub static CATALOG: &[Spec] = &[
             switch("r_invert", "Right invert", false),
             knob("output", "Output", -45., 12., -6., "dB"),
         ],
-        names: &["Down Mixer", "Avid Down Mixer"],
+        names: &["Down Mixer"],
         make: |_, _| Box::new(tools::Fold::new()),
         ..PLAIN
     },
@@ -1547,7 +1547,7 @@ pub static CATALOG: &[Spec] = &[
         name: "Bro Layers",
         family: "instruments",
         params: LAYERS,
-        replaces: &[("Wzoo", "WSL1"), ("AVID", "AVPC")],
+        replaces: &[("Wzoo", "WSL1"), (PTX_MAKER, "AVPC")],
         role: Role::Instrument,
         storage: 0.02,
         make: |rate, _| Box::new(synth::Layers::new(rate)),
@@ -1584,7 +1584,7 @@ pub static CATALOG: &[Spec] = &[
         name: "Bro Drums",
         family: "instruments",
         params: DRUMS,
-        replaces: &[("Avid", "GVCL")],
+        replaces: &[(PTX_MAKER_MIXED, "GVCL")],
         role: Role::Instrument,
         make: |rate, _| Box::new(synth::Kit::new(rate)),
         ..PLAIN
@@ -1630,7 +1630,7 @@ pub static CATALOG: &[Spec] = &[
         name: "Bro Note Stack",
         family: "utility",
         params: STACK,
-        replaces: &[("AVID", "NtSt")],
+        replaces: &[(PTX_MAKER, "NtSt")],
         role: Role::Notes,
         ..PLAIN
     },
@@ -1665,7 +1665,7 @@ pub static CATALOG: &[Spec] = &[
             knob("all", "All to key", 0., 127., 60., ""),
             knob("steps", "Scale steps", -14., 14., 0., ""),
         ],
-        replaces: &[("AVID", "PtCt")],
+        replaces: &[(PTX_MAKER, "PtCt")],
         role: Role::Notes,
         ..PLAIN
     },
@@ -1702,7 +1702,7 @@ pub static CATALOG: &[Spec] = &[
                 ..switch("alone", "Limit and randomize without a change", false)
             },
         ],
-        replaces: &[("AVID", "VlCr")],
+        replaces: &[(PTX_MAKER, "VlCr")],
         role: Role::Notes,
         ..PLAIN
     },
@@ -1745,10 +1745,14 @@ pub fn for_identity(identity: &Identity) -> Option<&'static Spec> {
             .iter()
             .any(|&(m, p)| m == identity.manufacturer && p == identity.product)
     };
-    let bundled = ["AVID", "Avid", "Digi", "Wzoo", "BFD ", "TrLn"];
+    let bundled = [PTX_MAKER, PTX_MAKER_MIXED, "Digi", "Wzoo", "BFD ", "TrLn"];
     let bundled = bundled.contains(&identity.manufacturer.as_str());
     let same = |n: &&str| n.eq_ignore_ascii_case(&identity.name);
-    let name = |s: &&Spec| bundled && s.names.iter().any(same);
+    let prefixed_fold = identity.name.split_once(' ').is_some_and(|(prefix, name)| {
+        prefix.eq_ignore_ascii_case(PTX_MAKER) && name.eq_ignore_ascii_case("Down Mixer")
+    });
+    let name =
+        |s: &&Spec| bundled && (s.names.iter().any(same) || (s.id == "fold" && prefixed_fold));
     CATALOG
         .iter()
         .find(code)
