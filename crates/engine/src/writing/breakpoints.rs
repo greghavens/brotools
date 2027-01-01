@@ -313,6 +313,14 @@ fn turn_volume((own, old): &Volume, place: &Place, turn: Turn) -> Result<Volume>
 /// `switch` holds until the next one.
 pub fn edit_spots(old: &[GainPoint], rest: f32, switch: bool, edit: &PointEdit) -> Result<Points> {
     let (place, turn) = edit.parts();
+    turn_spots(old, (rest, switch), &place, turn)
+}
+fn turn_spots(
+    old: &[GainPoint],
+    (rest, switch): (f32, bool),
+    place: &Place,
+    turn: Turn,
+) -> Result<Points> {
     let line = |p: &GainPoint| ((p.frame, [p.gain; 2]), p.step);
     let line = old.iter().map(line).collect::<Vec<_>>();
     let new = |at: f32| match turn {
@@ -320,7 +328,7 @@ pub fn edit_spots(old: &[GainPoint], rest: f32, switch: bool, edit: &PointEdit) 
         Turn::To(goal) => goal.clamp(0., 1.),
         Turn::By(by) => (at + by).clamp(0., 1.),
     };
-    let out = edited(&line, rest, &place, &new, false)?;
+    let out = edited(&line, rest, place, &new, false)?;
     let point = |&((frame, [gain, _]), step): &Held| {
         let known = find(&line, frame).is_ok();
         GainPoint {
@@ -500,7 +508,7 @@ impl Session {
                 let was = old.at(frame);
                 match old {
                     _ if goal == was => Turn::Same,
-                    Own::Side(..) => Turn::By(goal - was),
+                    Own::Side(..) | Own::Spot(_) => Turn::By(goal - was),
                     Own::Level(_) if was <= FLOOR && !group.is_empty() => {
                         return Err(NO_SHARE.into());
                     }
@@ -544,6 +552,15 @@ enum Own {
     Side(PanSide, Path),
     /// And whether its automation is off.
     Switch(Mutes, bool),
+    Spot(Spot),
+}
+/// A control of a plug-in or of a surround panner, from zero to one.
+struct Spot {
+    /// The id of a plug-in's control.
+    id: String,
+    rest: f32,
+    switch: bool,
+    points: Points,
 }
 impl Own {
     fn of(track: &Track, curve: CurveOf) -> Option<Self> {
@@ -561,6 +578,28 @@ impl Own {
                 return Some(Self::Switch(send.mutes(), send.is_automation_off()));
             }
             CurveOf::Control(control) => control,
+            CurveOf::Plugin(slot, place) => {
+                let insert = track.inserts.get(usize::from(slot))?;
+                let own = pieces::knob(insert, place)?;
+                let points = insert.moves.get(&own.id).cloned().unwrap_or_default();
+                // Nobody may know yet where it rests.
+                let first = points.first().map(|p| p.gain);
+                return Some(Self::Spot(Spot {
+                    rest: own.rest.or(first)?,
+                    switch: own.scale.steps.is_some(),
+                    id: own.id,
+                    points,
+                }));
+            }
+            CurveOf::Room(place, axis) => {
+                let own = pieces::surround(track, place)?;
+                return Some(Self::Spot(Spot {
+                    id: String::new(),
+                    rest: own.spot(axis),
+                    switch: false,
+                    points: own.line(axis),
+                }));
+            }
         };
         match control {
             Control::Volume => Some(Self::Level(track.volume())),
@@ -576,6 +615,11 @@ impl Own {
             Self::Level(own) => Self::Level(turn_volume(own, place, turn)?),
             Self::Side(side, own) => Self::Side(*side, turn_pan(own, *side, place, turn)?),
             Self::Switch(own, off) => Self::Switch(turn_mutes(own, *off, place)?, *off),
+            Self::Spot(own) => Self::Spot(Spot {
+                id: own.id.clone(),
+                points: turn_spots(&own.points, (own.rest, own.switch), place, turn)?,
+                ..*own
+            }),
         })
     }
     fn at(&self, frame: u64) -> f32 {
@@ -586,6 +630,8 @@ impl Own {
                 pan.and_then(|p| side.of(p)).unwrap_or(0.)
             }
             Self::Switch((on, points), _) => f32::from(u8::from(muted_at((*on, points), frame))),
+            Self::Spot(own) if own.points.is_empty() => own.rest,
+            Self::Spot(own) => level_at((1., &own.points), frame),
         }
     }
     fn frames(&self) -> Vec<u64> {
@@ -593,6 +639,7 @@ impl Own {
             Self::Level((_, p)) => p.iter().map(|p| p.frame).collect(),
             Self::Side(_, (_, p)) => p.iter().map(|p| p.frame).collect(),
             Self::Switch((_, p), _) => p.iter().map(|p| p.frame).collect(),
+            Self::Spot(own) => own.points.iter().map(|p| p.frame).collect(),
         }
     }
     fn has(&self, frame: u64) -> bool {
@@ -609,6 +656,12 @@ impl Own {
         Some(room(&frames, frames.binary_search(&frame).ok()?))
     }
     fn put(self, track: &mut Track, curve: CurveOf) {
+        if let (Self::Spot(own), CurveOf::Plugin(slot, _)) = (&self, curve) {
+            // With that it is enabled too.
+            let moves = &mut track.inserts[usize::from(slot)].moves;
+            moves.insert(own.id.clone(), own.points.clone());
+            return;
+        }
         let send = curve.slot().and_then(|n| track.routing.sends.get_mut(n));
         match (self, send) {
             (Self::Level(own), None) => (track.gain, track.gain_points) = own,
@@ -618,6 +671,15 @@ impl Own {
             }
             (Self::Side(_, (pan, points)), Some(send)) => {
                 (send.pan, send.pan_points) = (Some(pan), points);
+            }
+            (Self::Spot(own), send) => {
+                let place = match send {
+                    None => track.props.surround.as_deref_mut(),
+                    Some(send) => send.surround.as_deref_mut(),
+                };
+                if let (Some(place), CurveOf::Room(_, axis)) = (place, curve) {
+                    place.set_line(axis, own.points);
+                }
             }
             (Self::Switch(own, _), None) => (track.mute, track.mute_points) = own,
             (Self::Switch(own, _), Some(send)) => (send.mute, send.mute_points) = own,

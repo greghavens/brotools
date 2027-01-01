@@ -48,7 +48,13 @@ impl Points {
     fn copy(doc: &Session, track: usize, what: What, range: &Range<u64>) -> Result<Self> {
         let (all, _) = taking_part(doc, &BTreeSet::from([track]), what);
         let curve = what.playlist();
-        let rows = all.iter().map(|&i| doc.copy_curve(i, curve, range));
+        let lead = &doc.tracks[track];
+        let rows = all
+            .iter()
+            .map(|&i| match what.is_alike(lead, &doc.tracks[i]) {
+                true => doc.copy_curve(i, curve, range),
+                false => Ok(None),
+            });
         let rows = rows.collect::<Result<Vec<_>>>()?;
         if rows.iter().all(Option::is_none) {
             return Err("there is no automation in this lane to copy".into());
@@ -120,9 +126,6 @@ impl Studio {
         let span = self.span.as_ref();
         let own = self.chosen_lane().zip(span.map(tools::Span::range));
         let ((track, _, what), range) = own.ok_or("click in an automation lane first")?;
-        if what.is_spot() {
-            return Err("the clipboard does not hold this automation of a lane yet".into());
-        }
         Ok((track, what, range))
     }
     /// The tracks that an edit of this lane changes, and how many of the group
@@ -234,9 +237,15 @@ impl Studio {
         // By how high it is in its lane.
         let pan = |level| 1. - 2. * mix::throw(level);
         let level = |pan| mix::gain_at((1. - pan) / 2.);
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let on = &doc.tracks[track];
         for row in held.rows.iter_mut().flatten() {
-            let new = row.turned(what.playlist(), pan, level);
-            *row = new.ok_or("mutes and controls that move gradually cannot be exchanged")?;
+            *row = match what.is_spot() || held.what.is_spot() {
+                true => (row.exchanged(what.playlist(), on))
+                    .ok_or("the values of these two controls have another range or meaning"),
+                false => (row.turned(what.playlist(), pan, level))
+                    .ok_or("mutes and controls that move gradually cannot be exchanged"),
+            }?;
         }
         let (tracks, range) = (BTreeSet::from([track]), self.pasted(&held)?);
         self.lay_points(&held, &tracks, Some(what), &range, "Pasted automation")
@@ -270,8 +279,17 @@ impl Studio {
                 Some(what) => Some(what),
                 None => piece.place(track).map(What::from),
             };
-            let own = own.filter(|what| what.has_lane(track));
+            let lead = tracks.first().map(|&i| &doc.tracks[i]);
+            let own = own.filter(|what| match into {
+                Some(_) => what.has_lane(track) && lead.is_some_and(|l| what.is_alike(l, track)),
+                // A control of our own plug-ins is enabled by what is pasted.
+                None => what.has_lane(track) || what.is_plugin(),
+            });
             let why = match own {
+                None if new.what.is_plugin() => Some(format!(
+                    "{} has no such plug-in here, or the control is not enabled for automation",
+                    track.name
+                )),
                 None => Some(format!("what was copied does not fit {}", track.name)),
                 Some(_) if track.frozen.is_some() => Some(lane_edit::FROZEN.into()),
                 Some(_) => None,
@@ -327,6 +345,8 @@ impl What {
         match (self, self.knob()) {
             (_, Some(knob)) => CurveOf::Control(knob),
             (Self::SendMute(n), None) => CurveOf::SendMute(n),
+            (Self::Plugin(slot, place), None) => CurveOf::Plugin(slot, place),
+            (Self::Room(place, axis), None) => CurveOf::Room(place, axis),
             (_, None) => CurveOf::Mute,
         }
     }
@@ -337,6 +357,8 @@ impl From<CurveOf> for What {
             CurveOf::Control(knob) => Self::of(knob),
             CurveOf::Mute => Self::Mute,
             CurveOf::SendMute(n) => Self::SendMute(n),
+            CurveOf::Plugin(slot, place) => Self::Plugin(slot, place),
+            CurveOf::Room(place, axis) => Self::Room(place, axis),
         }
     }
 }

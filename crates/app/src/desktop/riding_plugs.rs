@@ -8,7 +8,7 @@ use brotools_engine::{
 };
 
 /// The place of the bypass, behind all controls.
-pub(in crate::desktop) const BYPASSED: u32 = u32::MAX;
+pub(in crate::desktop) const BYPASSED: u32 = brotools_engine::BYPASS_PLACE;
 
 #[derive(Clone, Copy)]
 enum Own<'a> {

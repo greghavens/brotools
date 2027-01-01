@@ -181,6 +181,8 @@ impl What {
             (Self::Send(_), Self::Send(_)) | (Self::SendMute(_), Self::SendMute(_)) => true,
             (Self::SendPan(_, a), Self::SendPan(_, b)) => a == b,
             (Self::Room(Some(_), a), Self::Room(Some(_), b)) => a == b,
+            // It is found by its plug-in and not by the slot.
+            (Self::Plugin(..), Self::Plugin(..)) => true,
             (a, b) => a == b,
         };
         Self::lanes(track).iter().any(same)

@@ -259,10 +259,12 @@ pub(super) fn others(
     alone: bool,
 ) -> (BTreeSet<usize>, usize) {
     let all = doc.point_followers(track, what.attribute(), alone);
-    let count = all.len();
+    let (count, lead) = (all.len(), &doc.tracks[track]);
     let free = |&i: &usize| {
         let track = &doc.tracks[i];
-        track.frozen.is_none() && what.has_lane(track)
+        // The same slot can hold another plug-in there.
+        let same = what.is_alike(lead, track);
+        track.frozen.is_none() && same && what.has_lane(track)
     };
     let free = all.into_iter().filter(free).collect::<BTreeSet<_>>();
     let left = count - free.len();
