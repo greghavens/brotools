@@ -161,6 +161,33 @@ fn listed_time_stamps_follow_source_trims_and_spot_without_changing_media() -> R
     Ok(())
 }
 #[test]
+fn compact_disposes_of_copies_if_the_session_changed() -> Result<()> {
+    let mut w = listed()?;
+    let folder = w.studio.path.parent().unwrap().join("Audio Files");
+    let row = doc(&w).loose[0].row();
+    w.studio.compact_rows([row].into())?;
+    w.studio.rework("", |d, _, _| {
+        d.minimum_frames = Some(123000);
+        Ok(Default::default())
+    })?;
+    let edited = doc(&w).clone();
+    let ctx = egui::Context::default();
+    let until = Instant::now() + Duration::from_secs(20);
+    while w.studio.is_exporting() {
+        assert!(Instant::now() < until);
+        let _ = ctx.run(Default::default(), |ctx| w.studio.export_window(ctx));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        w.studio.status.contains("session changed"),
+        "{}",
+        w.studio.status
+    );
+    assert_eq!(doc(&w), &edited);
+    assert_eq!(std::fs::read_dir(folder)?.count(), 0);
+    Ok(())
+}
+#[test]
 fn compact_makes_new_media_and_keeps_the_original_and_undo() -> Result<()> {
     let mut w = listed()?;
     let home = w.studio.path.parent().unwrap().to_owned();
