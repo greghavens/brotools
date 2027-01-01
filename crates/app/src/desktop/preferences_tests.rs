@@ -646,6 +646,7 @@ fn the_keypad_is_kept_and_starts_in_transport_mode() -> Result<()> {
     let first = Keypad {
         mode: Mode::Transport,
         apart: false,
+        lock_percent: 800,
     };
     assert_eq!(read(), (first, false));
     // What a later version may know stays what it was here.
@@ -656,9 +657,19 @@ fn the_keypad_is_kept_and_starts_in_transport_mode() -> Result<()> {
     studio.follow_playback(true);
     let all: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
     assert_eq!(all["operation"]["numeric_keypad_mode"], "shuttle");
+    for bad in [49, 801] {
+        std::fs::write(
+            &file,
+            serde_json::json!({"operation":{"shuttle_lock_percent":bad,"follows":true}})
+                .to_string(),
+        )?;
+        assert_eq!(read().0, first);
+    }
+    std::fs::write(&file, all.to_string())?;
     let own = Keypad {
         mode: Mode::Classic,
         apart: true,
+        lock_percent: 125,
     };
     studio.open_preferences();
     let (was, mut now) = studio.preferences.open.ok_or("not open")?;
