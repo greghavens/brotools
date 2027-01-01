@@ -1880,7 +1880,7 @@ fn a_bypass_that_opens_later_is_heard_behind_a_part_that_is_frozen() -> Result<(
 #[test]
 fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
     const LOOP: std::ops::Range<u64> = 20_000..23_000;
-    for (offset, noise) in [(100, false), (0, true)] {
+    for (source, bus_offset, noise) in [(-100, 100, false), (0, 0, true), (100, 0, false)] {
         let mut b = Bench::new(48_000, &[("A", 1)])?;
         b.doc.tracks[0].clips[0].start = 40;
         b.doc.tracks[0].routing.output = Some("Bus".into());
@@ -1890,7 +1890,7 @@ fn a_loop_over_a_frozen_bus_comes_round_in_time() -> Result<()> {
             bus.inserts = vec![with("tape", &[("noise", -60.)])];
         }
         b.doc.tracks.push(bus);
-        for (track, offset) in [(0, -offset), (1, offset)] {
+        for (track, offset) in [(0, source), (1, bus_offset)] {
             let to = DelayProps {
                 offset,
                 ..Default::default()
