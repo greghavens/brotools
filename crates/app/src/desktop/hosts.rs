@@ -667,9 +667,10 @@ impl Studio {
         let takes = self.tape.live.is_some() || self.recording.is_some();
         if takes && let Some(play) = &self.playback {
             // A take keeps to what it was prepared with.
-            let missing = plugs
-                .missing(doc, play.stamp & equipment::LOWER)
-                .into_iter();
+            // Hardware may have changed since the take began. Recover the host
+            // identity without relying on the current hardware configuration.
+            let generation = (plugs.stamp() & !equipment::LOWER) | (play.stamp & equipment::LOWER);
+            let missing = plugs.missing(doc, generation).into_iter();
             let why = "The plug-in was not open when the take began, and is not heard in it";
             told.now
                 .extend(missing.map(|label| format!("{label}: {why}")));
