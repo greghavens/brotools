@@ -3,6 +3,52 @@ use super::*;
 use std::sync::mpsc::channel;
 
 #[test]
+fn scripts_pause_and_exchange_only_saved_sessions() -> Result<()> {
+    let mut room = hear::tests::Room::new()?;
+    let ask = |studio: &mut Studio, line: Value| -> Result<Value> {
+        match studio.script(line.as_object().unwrap())? {
+            Made::Now(value) => Ok(value),
+            _ => Err("unexpected pending script".into()),
+        }
+    };
+    let path = room.studio.path.clone();
+    let before = std::fs::read(&path)?;
+    let open = json!({"command":"open","file":path});
+    let close = json!({"command":"close"});
+    let pause = json!({"command":"pause"});
+    let play = json!({"command":"play"});
+    assert_eq!(ask(&mut room.studio, pause.clone())?["state"], "stopped");
+    ask(&mut room.studio, play.clone())?;
+    room.step(3);
+    assert!(ask(&mut room.studio, close.clone()).is_err());
+    let first = ask(&mut room.studio, pause.clone())?;
+    assert_eq!(first["state"], "paused");
+    assert_eq!(ask(&mut room.studio, pause)?, first);
+    assert_eq!(ask(&mut room.studio, play)?["state"], "playing");
+    ask(&mut room.studio, json!({"command":"stop"}))?;
+    assert!(
+        ask(
+            &mut room.studio,
+            json!({"command":"open","file":"relative.brotools"})
+        )
+        .is_err()
+    );
+    assert_eq!(ask(&mut room.studio, close.clone())?["open"], false);
+    assert!(room.studio.doc.is_none());
+    assert_eq!(ask(&mut room.studio, open.clone())?["open"], true);
+    let studio = &mut room.studio;
+    ask(
+        studio,
+        json!({"command":"rename","track":1,"name":"Changed"}),
+    )?;
+    let dirty = studio.doc.clone();
+    assert!(ask(studio, close).is_err());
+    assert!(ask(studio, open).is_err());
+    assert_eq!(studio.doc, dirty);
+    assert_eq!(std::fs::read(&path)?, before);
+    Ok(())
+}
+#[test]
 fn a_script_works_on_the_session_as_the_window_does() -> Result<()> {
     let mut window = tools::tests::Window::new()?;
     let studio = &mut window.studio;
