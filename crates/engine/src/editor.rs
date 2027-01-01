@@ -427,6 +427,8 @@ struct Cached {
     wide: bool,
     audio: Media,
     summary: std::sync::OnceLock<Arc<sound::Summary>>,
+    /// Where its sounds begin, once anyone has asked.
+    begins: std::sync::OnceLock<Arc<Vec<u64>>>,
 }
 /// Finds a recording of this identity.
 pub(super) type Opening<'a> = dyn FnMut(&mut MediaPool, &Path, Option<&str>) -> Result<Media> + 'a;
@@ -512,6 +514,7 @@ impl MediaPool {
             wide,
             audio: Media::held(Arc::new(audio)),
             summary: Default::default(),
+            begins: Default::default(),
         };
         self.files.insert((path, rate), new);
         Ok((rate, frames, digest))
@@ -609,6 +612,7 @@ impl MediaPool {
                     wide,
                     audio: data,
                     summary: Default::default(),
+                    begins: Default::default(),
                 })
                 .audio
                 .clone())
@@ -669,6 +673,20 @@ impl MediaPool {
         let own = self.warped.get_mut(&key).ok_or_else(wrong)?;
         own.2 = turn;
         Ok(owns.into_iter().map(|n| own.1[n].clone()).collect())
+    }
+    /// Where sounds begin in a recording. It is searched only once.
+    pub(super) fn begins(&self, path: PathBuf, rate: u32) -> Result<Arc<Vec<u64>>> {
+        let held = self.files.get(&(path, rate));
+        let held = held.ok_or("source not present in open project cache")?;
+        if let Some(known) = held.begins.get() {
+            return Ok(known.clone());
+        }
+        let all = transients::Recorded {
+            audio: held.audio.clone(),
+            side: None,
+        };
+        let all = all.transients(rate)?.iter().map(|t| t.at).collect();
+        Ok(held.begins.get_or_init(|| Arc::new(all)).clone())
     }
     pub(super) fn is_wide(&self, path: PathBuf, rate: u32) -> Result<bool> {
         let held = self.files.get(&(path, rate));
