@@ -34,10 +34,8 @@ fn list() -> Result<Vec<(String, DeviceInfo)>, String> {
 pub(crate) fn owns(name: &str) -> bool {
     name.starts_with(LABEL)
 }
-pub(crate) fn names() -> Vec<String> {
-    // Without USB there is still MIDI.
-    let found = list().unwrap_or_default();
-    found.into_iter().map(|(name, _)| name).collect()
+pub(crate) fn names() -> Result<Vec<String>, String> {
+    Ok(list()?.into_iter().map(|(name, _)| name).collect())
 }
 pub(crate) fn open(name: &str) -> Result<Box<dyn Port>, String> {
     let found = list()?.into_iter().find(|(n, _)| n == name);
