@@ -236,6 +236,7 @@ pub(super) struct Draft {
 }
 #[derive(Default)]
 pub(super) struct Preferences {
+    pub recent: Vec<PathBuf>,
     /// The cursor stays where playback stops, rather than going back to where
     /// it began.
     pub follows: bool,
@@ -297,6 +298,15 @@ impl Preferences {
             return;
         };
         let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
+        self.recent = saved["dashboard"]["recent"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|path| path.as_str())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .take(12)
+            .collect();
         let follows = &saved["operation"]["insertion_follows_playback"];
         self.follows = follows.as_bool().unwrap_or(self.follows);
         let marker = &saved["operation"][MARKER];
