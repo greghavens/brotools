@@ -748,16 +748,40 @@ struct Pad {
 }
 /// Sixteen drums without recordings. Every pad plays one hit at a time.
 pub struct Kit {
+    live: Option<super::beats::Live>,
     rate: f64,
     pads: [Pad; PADS],
     level: f64,
     noise: Noise,
 }
 impl Kit {
+    fn strike(&mut self, i: usize, velocity: u8) {
+        // The first choice is an empty pad.
+        let Some(drum) = self.pads[i].sound.checked_sub(1).map(|s| DRUMS[s]) else {
+            return;
+        };
+        let pad = &mut self.pads[i];
+        pad.hit = (f64::from(velocity) / 127.).powf(1.5);
+        (pad.age, pad.phase, pad.metal) = (0., 0., [0.; 6]);
+        pad.now = [1.; 3];
+        let length = pad.length;
+        pad.fall = [drum[2] / 3., drum[4] * length / 5., drum[6] * length / 5.]
+            .map(|t| pole(t, self.rate));
+        pad.edge.reset();
+        pad.edge.design(Shape::High, drum[7], 0.8, 0., self.rate);
+        // A closed hat ends an open one.
+        if pad.sound == 5 {
+            for pad in self.pads.iter_mut().filter(|p| p.sound == 6) {
+                pad.fall = [pole(0.005, self.rate); 3];
+            }
+        }
+    }
+
     const SEED: Noise = Noise::new(0x1b87_3593);
     pub fn new(rate: f64) -> Self {
         Self {
             rate,
+            live: None,
             pads: Default::default(),
             level: 1.,
             noise: Self::SEED,
@@ -787,28 +811,40 @@ impl Process for Kit {
         else {
             return;
         };
-        // The first choice is an empty pad.
-        let Some(drum) = self.pads[i].sound.checked_sub(1).map(|s| DRUMS[s]) else {
-            return;
-        };
-        let pad = &mut self.pads[i];
-        pad.hit = (f64::from(velocity) / 127.).powf(1.5);
-        (pad.age, pad.phase, pad.metal) = (0., 0., [0.; 6]);
-        pad.now = [1.; 3];
-        let length = pad.length;
-        pad.fall = [drum[2] / 3., drum[4] * length / 5., drum[6] * length / 5.]
-            .map(|t| pole(t, self.rate));
-        pad.edge.reset();
-        pad.edge.design(Shape::High, drum[7], 0.8, 0., self.rate);
-        // A closed hat ends an open one.
-        if pad.sound == 5 {
-            for pad in self.pads.iter_mut().filter(|p| p.sound == 6) {
-                pad.fall = [pole(0.005, self.rate); 3];
+        self.strike(i, velocity);
+    }
+    fn sequence(&mut self, s: &super::Sequence) {
+        self.live = Some(super::beats::Live::new(s));
+    }
+    fn pace(&mut self, place: Option<&super::tempo::Place>) {
+        if let (Some(live), Some(place)) = (&mut self.live, place) {
+            live.tempo = place.on.tempo;
+        }
+    }
+    fn live(&mut self, act: Act) {
+        if let Some(live) = &mut self.live {
+            match act {
+                Act::On { id, key, .. } => live.play(id, key),
+                Act::Off { id, .. } => live.stop(id),
+                _ => {}
             }
+        }
+        self.cue(act);
+    }
+    fn release_live(&mut self) {
+        if let Some(live) = &mut self.live {
+            live.clear();
         }
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         for f in audio {
+            if let Some(hits) = self.live.as_mut().and_then(|live| live.tick(self.rate)) {
+                for (pad, velocity) in hits.into_iter().enumerate() {
+                    if velocity > 0 {
+                        self.strike(pad, velocity);
+                    }
+                }
+            }
             let noise = self.noise.next();
             let mut out = [0.; 2];
             for pad in &mut self.pads {
@@ -854,6 +890,7 @@ impl Process for Kit {
         false
     }
     fn reset(&mut self) {
+        self.release_live();
         for pad in &mut self.pads {
             pad.hit = 0.;
         }
