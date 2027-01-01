@@ -266,6 +266,10 @@ pub struct Clock {
     pub rolls: [u64; 2],
     /// How many of those before it are a count-off, which come first.
     pub counted: u64,
+    /// More of these, as it was to begin at some moment. The callback finds out how many.
+    waits: AtomicU64,
+    /// It began so many frames after that moment.
+    slipped: AtomicU64,
     moved: AtomicU64,
     lost: AtomicU64,
 }
@@ -292,6 +296,8 @@ impl Clock {
             planned: AtomicU64::new(u64::MAX),
             rolls: [0; 2],
             counted: 0,
+            waits: AtomicU64::new(0),
+            slipped: AtomicU64::new(0),
             moved: AtomicU64::new(u64::MAX),
             lost: AtomicU64::new(u64::MAX),
         }
@@ -303,6 +309,27 @@ impl Clock {
     }
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+    /// The callback's end, ahead of the first frame. So many are silent before it, or it
+    /// came this late.
+    pub fn wait(&self, frames: u64, late: u64) {
+        self.waits.store(frames, Relaxed);
+        self.slipped.store(late, Relaxed);
+        if self.planned.load(Relaxed) != u64::MAX {
+            self.planned.fetch_add(frames, Relaxed);
+        }
+    }
+    /// Frames that pass before the take.
+    pub fn before(&self) -> u64 {
+        self.rolls[0].saturating_add(self.waits.load(Relaxed))
+    }
+    /// How many of those come before the timeline goes on.
+    pub fn held(&self) -> u64 {
+        self.counted.saturating_add(self.waits.load(Relaxed))
+    }
+    /// By how many frames it missed the moment that it was to begin at.
+    pub fn slipped(&self) -> u64 {
+        self.slipped.load(Relaxed)
     }
     fn since(&self, now: Instant) -> i64 {
         now.saturating_duration_since(self.base).as_nanos() as i64
@@ -382,7 +409,7 @@ impl Clock {
             let first = v.input.first().is_some_and(|f| std::ptr::eq(f, input));
             // Until the count-off and the plug-in delay have passed, nothing of
             // the timeline was played yet, so a gap there delays all of it.
-            first && output.began <= self.delay.saturating_add(self.counted)
+            first && output.began <= self.delay.saturating_add(self.held())
         })
     }
     /// How capture ran against playback, once both have run long enough.
@@ -438,7 +465,7 @@ impl Clock {
             });
             Some(all.collect::<Vec<_>>())
         })?;
-        let (base, before) = (self.base, self.delay.saturating_add(self.rolls[0]));
+        let (base, before) = (self.base, self.delay.saturating_add(self.before()));
         Some(move |at: Instant| {
             // Keys can be down since before there was a clock.
             let since = match at.checked_duration_since(base) {
@@ -496,7 +523,7 @@ impl Clock {
     /// A gap came before the drift could be measured.
     pub fn unmeasured(&self) -> bool {
         self.view(|v| {
-            let start = |lead: i64| lead.saturating_add_unsigned(self.rolls[0]);
+            let start = |lead: i64| lead.saturating_add_unsigned(self.before());
             let gap = v
                 .lead()
                 .is_some_and(|l| v.broken(u64::MAX, start(l)..i64::MAX));
@@ -560,7 +587,7 @@ impl<'a> View<'a> {
     /// The take itself among `total` played frames, without what is played
     /// before and after it.
     fn own(&self, total: u64) -> std::ops::Range<u64> {
-        let [before, after] = self.clock.rolls;
+        let [before, after] = [self.clock.before(), self.clock.rolls[1]];
         let planned = self.clock.planned.load(Relaxed);
         before..total.min(planned.saturating_sub(after)).max(before)
     }
@@ -607,7 +634,7 @@ impl<'a> View<'a> {
     }
     fn lead(&self) -> Option<i64> {
         let (input, output) = self.runs()?;
-        let before = self.clock.rolls[0];
+        let before = self.clock.before();
         if before > 0 {
             // As it is when the take begins, not when playback does.
             let at = self.taken((input, output), self.clock.delay.saturating_add(before));
@@ -639,7 +666,7 @@ impl<'a> View<'a> {
             return false;
         };
         let missed = i64::try_from(input.gap(read.start)).unwrap_or(i64::MAX);
-        let start = self.clock.delay.saturating_add(self.clock.rolls[0]);
+        let start = self.clock.delay.saturating_add(self.clock.before());
         missed < read.end || output.gap(start as i64) < given
     }
     fn span(&self) -> u64 {
