@@ -4420,8 +4420,11 @@ impl Studio {
                 }
             }
         });
-        if !guides.is_empty() && bottom > vacant.top() {
-            let area = Rect::from_min_max(pos2(left, vacant.top()), pos2(r.right(), bottom))
+        if self.show.markers
+            && !guides.is_empty()
+            && let (Some((_, first)), Some((_, last))) = (drops.first(), drops.last())
+        {
+            let area = Rect::from_min_max(pos2(left, first.top()), pos2(r.right(), last.bottom()))
                 .intersect(pane.inner_rect);
             if area.is_positive() {
                 let painter = floor.with_clip_rect(area);
