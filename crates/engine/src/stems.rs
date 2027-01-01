@@ -28,6 +28,14 @@ impl Session {
         range: Option<Range<u64>>,
         pool: &mut MediaPool,
     ) -> Result<PathBuf> {
+        // They are what the Master Fader of the stereo master gets.
+        if let Some(own) = self.master_of(&MasterPath::Main) {
+            let mut bare = self.clone();
+            if let Some(master) = &mut bare.tracks[own].routing.master {
+                master.path = MasterPath::Nothing;
+            }
+            return bare.stems_once(project, destination, range, pool);
+        }
         let mut player = self.compile(project, pool)?;
         player.whole = range.is_none();
         // What plays, not what the document says.
@@ -63,7 +71,8 @@ impl Session {
             .master_inputs()
             .filter(|&i| {
                 let track = doc.tracks[i].routing.folds.unwrap_or(i);
-                self.is_active(track) && !self.tracks[track].is_control()
+                let own = &self.tracks[track];
+                self.is_active(track) && !own.is_control() && !own.is_master()
             })
             .collect::<Vec<_>>();
         // A surround bus plays into the master by a strip that folds it down.
