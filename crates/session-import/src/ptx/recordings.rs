@@ -488,21 +488,45 @@ fn whole(model: &Node, name: &str, media: usize, side: u32, facts: &Facts) -> Op
         return None;
     };
     let media = u32::try_from(media).ok()?.to_le_bytes();
-    let old: [u8; 4] = std::mem::replace(tail.first_chunk_mut()?, media);
+    *tail.first_chunk_mut()? = media;
     tail.get_mut(4..8)?.copy_from_slice(&side.to_le_bytes());
-    // Newer sessions say it again eight bytes before the end, behind another block.
-    if let [_, _, .., Part::Bytes(end)] = &mut *row.parts
-        && let Some(again) = end.len().checked_sub(8)
-        && end[again..again + 4] == old
+    if row.version == 11
+        && let Some(Part::Bytes(end)) = row.parts.last_mut()
     {
-        end[again..again + 4].copy_from_slice(&media);
+        end.get_mut(AGAIN..AGAIN + 4)?.copy_from_slice(&media);
     }
     Some(row)
+}
+/// Where newer clips have the number of their recording again, behind their last block.
+const AGAIN: usize = 96;
+/// Whether a clip has that number once, as the older real sessions, or twice and the same,
+/// as all clips of the newer ones.
+fn numbered(row: &Node) -> bool {
+    let [Part::Node(_), Part::Bytes(tail), behind @ ..] = &*row.parts else {
+        return false;
+    };
+    match (row.version, behind) {
+        (7, []) => true,
+        (7, [Part::Node(own), Part::Bytes(end)]) => own.kind == 0x4403 && end.len() == 2,
+        (11, [Part::Node(own), Part::Bytes(end)]) => {
+            own.kind == 0x4403
+                && end.len() == AGAIN + 8
+                && end[5..11] == *b"MdChun"
+                && end[64..69] == *b"MdTEL"
+                && end[AGAIN - 1] == 1
+                && tail.starts_with(&end[AGAIN..AGAIN + 4])
+                && end[AGAIN + 4..] == [0; 4]
+        }
+        _ => false,
+    }
 }
 /// Whether a clip has nothing on it that belongs to its own recording. Those the
 /// user cut are like that. Those that came with a recording are not, as they
 /// repeat its material number.
 fn ordinary(row: &Node) -> bool {
+    if !numbered(row) {
+        return false;
+    }
     let [Part::Node(core), Part::Bytes(tail), ..] = &*row.parts else {
         return false;
     };
