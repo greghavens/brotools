@@ -523,7 +523,7 @@ fn bring(
 pub(super) struct Workspace {
     pub open: bool,
     /// They are open and do not show.
-    behind: bool,
+    pub(super) behind: bool,
     all: Vec<Browser>,
     /// How many there have been.
     count: u64,
