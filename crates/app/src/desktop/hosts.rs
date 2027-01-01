@@ -475,7 +475,8 @@ fn named<'a>(slider: egui::Slider<'a>, knob: &'a Knob) -> egui::Slider<'a> {
                 .trim()
                 .parse()
         };
-        words.value(text).or_else(|| number().ok())
+        let number = number().ok().filter(|x: &f64| x.is_finite());
+        number.or_else(|| words.value(text))
     })
 }
 /// The controls of one as plain sliders. Returns nothing, since the insert itself
