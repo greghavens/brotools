@@ -166,6 +166,9 @@ impl Output {
         say(name, true).map(Self)
     }
     /// What the system calls it.
+    pub fn since(&self) -> Option<u64> {
+        self.0.since
+    }
     pub fn port(&self) -> &(String, String) {
         &self.0.port
     }
