@@ -13,6 +13,10 @@ mod flac_write;
 mod md5;
 mod mp3;
 mod mp3_tables;
+mod tags;
+pub(super) fn comments(path: &Path) -> String {
+    tags::read(path).unwrap_or_default()
+}
 pub use flac_write::FlacTake;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
