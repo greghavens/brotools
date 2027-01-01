@@ -425,6 +425,17 @@ fn place(words: &Words, name: &str) -> Pos2 {
 fn the_menu_hides_and_shows_groups() {
     let mut bar = Bar::new(1920.);
     let shown = bar.click(pos2(1920. - 7., 8.));
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("preferences.json");
+    bar.studio.preferences.file = Some(file.clone());
+    assert!(!bar.studio.preferences.compact_transport);
+    bar.click(place(&shown, "Expanded Transport"));
+    assert!(bar.studio.preferences.compact_transport);
+    let mut read = preferences::Preferences::default();
+    read.file = Some(file);
+    read.load(&mut Default::default(), &mut false, &mut Default::default());
+    assert!(read.compact_transport);
+    let shown = bar.frame(vec![]);
     let zoom = place(&shown, "Zoom Controls");
     bar.click(zoom);
     assert!(!bar.studio.toolbars.edit.shows(Part::Zoom));
