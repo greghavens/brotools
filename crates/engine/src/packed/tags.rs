@@ -152,7 +152,7 @@ fn id3(data: &[u8], version: u8, flags: u8, tags: &mut Vec<String>) -> Option<()
         } else {
             body
         };
-        if format & 1 != 0 && sync(bytes(&mut body, 4)?)? != body.len() {
+        if format & 1 != 0 && bytes(&mut body, 4).and_then(sync) != Some(body.len()) {
             continue;
         }
         let code = std::str::from_utf8(&header[..4]).ok()?;
@@ -215,6 +215,14 @@ fn text_tags_ignore_short_and_unknown_fields() {
     }
     assert_eq!(tags, ["Artist · Band", "Title · A"]);
     let next = b"TPE1\0\0\0\x05\0\0\x03Band";
+    for invalid in [
+        &b"TIT2\0\0\0\x04\0\x01\xff\0\0\0"[..],
+        b"TIT2\0\0\0\x01\0\x01\0",
+    ] {
+        let mut found = vec![];
+        id3(&[invalid, next].concat(), 4, 0, &mut found);
+        assert_eq!(found, ["Artist · Band"]);
+    }
     for (version, flags, ext, frame) in [
         (
             3,
