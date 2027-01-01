@@ -652,6 +652,27 @@ mod tests {
             elastic.studio.run(Action::Undo(false))?;
             assert_eq!(elastic.studio.doc.as_ref(), Some(&before));
         }
+        elastic.studio.tool = tools::Tool::Grab;
+        elastic.studio.marker_view(0, true, true);
+        let here = elastic.at(0.25, 0, 0.5);
+        elastic.frame(vec![Event::PointerMoved(here)]);
+        for pressed in [true, false] {
+            send(
+                &mut elastic,
+                vec![Event::PointerButton {
+                    pos: here,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: none,
+                }],
+            );
+        }
+        let clip = &elastic.studio.doc.as_ref().unwrap().tracks[0].clips[0];
+        assert_eq!(clip.props.events.len(), 1, "{}", elastic.studio.status);
+        assert!(clip.props.events.first().unwrap().abs_diff(12000) < 100);
+        assert_eq!(clip.props.warp, before.tracks[0].clips[0].props.warp);
+        elastic.studio.run(Action::Undo(false))?;
+        assert_eq!(elastic.studio.doc.as_ref(), Some(&before));
         let blank = egui::pos2(950., 535.);
         double(&mut w, blank, alt);
         assert_eq!(w.studio.doc.as_ref().unwrap().tracks.len(), 2);
