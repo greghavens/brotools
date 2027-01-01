@@ -300,7 +300,7 @@ impl Studio {
         icons::mark(ui, place, "conductor", C::WHITE.gamma_multiply(0.4));
         self.merge_key(ui, at(o, top, 81., 20., 31.));
     }
-    fn output_meter(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
+    pub(super) fn output_meter(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
         let (area, bars) = match full {
             true => (at(o, 10., 8., 85., 30.), at(o, 18., 14., 68., 18.)),
             false => (at(o, 6., 8., 38., 30.), at(o, 9., 14., 32., 18.)),
