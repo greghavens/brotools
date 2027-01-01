@@ -56,15 +56,52 @@ impl Owns {
     }
 }
 impl plugins::Racks {
-    /// A plug-in has other settings, for which it has another number, and is shown as before.
-    /// The window of the one from before keeps the old number, so nothing that is done in
-    /// there counts any more. It closes once the next one has opened its own.
+    /// A plug-in is to get other settings, for which it has another number, and is shown as
+    /// before once it has them. Its window takes nothing any more until then.
     fn keep_own(&mut self, old: u64, new: u64) {
+        self.owns.close(old);
         let racks = self.open.iter_mut().filter(|r| r.own.of == old);
         racks.for_each(|r| r.own.of = new);
     }
 }
+impl Owns {
+    pub(super) fn close(&mut self, of: u64) {
+        for own in self.shown.iter_mut().filter(|s| s.instance == of) {
+            if !std::mem::replace(&mut own.closes, true) {
+                own.hosting.hide();
+            }
+        }
+    }
+}
 impl Studio {
+    /// Takes come with what they began with, also while they are counted off.
+    pub(super) fn takes(&self) -> bool {
+        let counts = |p: &Playback| p.ctrl.waits.load(Relaxed) > 0;
+        self.tape.live.is_some()
+            || self.recording.is_some()
+            || self.playback.as_ref().is_some_and(counts)
+    }
+    /// The controls of the plug-ins at these places that automation has elsewhere at rest with
+    /// the settings in this session than with those in the open one. None if nobody knows
+    /// where that is.
+    pub(super) fn others_at_rest(
+        &self,
+        doc: &Session,
+        places: &[[usize; 2]],
+    ) -> Option<Vec<Vec<u32>>> {
+        let old = self.doc.as_ref()?;
+        let all = places.iter().map(|[i, n]| {
+            let [a, b] = [old, doc].map(|d| self.riding.insert_now(d, *i, *n, self.cursor));
+            let own = b.foreign.as_ref()?;
+            let before = &a.foreign.as_ref()?.values;
+            let rests = |id: &&u32| !b.moves.contains_key(&id.to_string());
+            let ids = own.automated.keys().filter(rests);
+            let ids = ids.filter(|id| before.get(**id) != own.values.get(**id));
+            let known = |id: &u32| own.values.get(*id).map(|_| *id);
+            ids.map(known).collect::<Option<Vec<_>>>()
+        });
+        all.collect()
+    }
     /// The plug-ins at these places have other settings in this session than in the open one.
     pub(super) fn lay_owns(&mut self, doc: &Session, places: &[[usize; 2]]) {
         for [i, n] in places {
@@ -99,6 +136,7 @@ impl Studio {
     }
     /// Opens and closes them, and takes what was moved in there. Once in each picture.
     pub(super) fn poll_owns(&mut self, ctx: &egui::Context) {
+        let takes = self.takes();
         let plugs = self.hosts.plugs().cloned();
         let mut wanted = vec![];
         // They go with ours, also while those are hidden.
@@ -117,7 +155,13 @@ impl Studio {
                     why,
                 };
             }
-            let hosting = plugs.as_ref().and_then(|p| p.hosting(own.instance));
+            let waits = |p: &&brotools_hosting::Plugs| {
+                let wanted = self.rack.wanted.as_ref();
+                let wanted = wanted.is_some_and(|w| w.changes(own.instance));
+                wanted && !takes || p.is_laying(own.instance)
+            };
+            let there = plugs.as_ref().filter(|p| !waits(p));
+            let hosting = there.and_then(|p| p.hosting(own.instance));
             if let Some(hosting) = hosting.filter(|_| !rack.own.sliders) {
                 let title = format!("{} · {}", track.name, own.name);
                 wanted.push((own.instance, hosting, title));
