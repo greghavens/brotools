@@ -520,6 +520,32 @@ mod tests {
             .unwrap()
             .open_folders(&[1].into(), false)?;
         assert_eq!(lines(&mut w), 2);
+        let flag = egui::pos2(w.at(0.25, 0, 0.).x, w.studio.show.rulers() - 9.);
+        let click_flag = |w: &mut tools::tests::Window, modifiers| {
+            w.frame(vec![Event::PointerMoved(flag)]);
+            for pressed in [true, false] {
+                send(
+                    w,
+                    vec![Event::PointerButton {
+                        pos: flag,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers,
+                    }],
+                );
+            }
+        };
+        click_flag(&mut w, none);
+        assert!(w.studio.memory.dialog.take().is_some());
+        for (held, expected) in [(none, 6000), (all, 18000)] {
+            w.studio.span = Some(tools::Span::over(0..=0, &(6000..18000)));
+            click_flag(&mut w, held);
+            let marker =
+                |w: &tools::tests::Window| w.studio.doc.as_ref().unwrap().locations[0].start;
+            assert_eq!(marker(&w), expected);
+            w.studio.run(Action::Undo(false))?;
+            assert_eq!(marker(&w), 12000);
+        }
         w.studio.show.markers = false;
         assert_eq!(lines(&mut w), 0);
         let mut w = tools::tests::Window::new()?;
