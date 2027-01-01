@@ -216,6 +216,39 @@ fn faced(
     fitted(ui, at.shrink2(vec2(4., 0.)), 10., ink, value);
     press
 }
+/// The name of a track. Where there is no room for all of a take, its number stays and
+/// the name of the track is cut. What fits is kept under `id` until the name or the
+/// width is another one.
+fn fitted_name(ui: &egui::Ui, id: egui::Id, at: Rect, ink: C, name: &str) {
+    type Short = Arc<(String, [f32; 2], String)>;
+    if !ui.is_rect_visible(at) {
+        return;
+    }
+    let letters = name.chars().collect::<Vec<_>>();
+    let Some(sign) = letters.iter().rposition(|c| *c == '·') else {
+        return fitted(ui, at, 11., ink, name);
+    };
+    let id = id.with("short");
+    let room = [at.width(), ui.ctx().pixels_per_point()];
+    let kept = ui.data(|d| d.get_temp::<Short>(id));
+    if let Some(kept) = kept.filter(|k| k.0 == name && k.1 == room) {
+        return fitted(ui, at, 11., ink, &kept.2);
+    }
+    let wide = |text: &str| {
+        let font = FontId::proportional(11.);
+        let galley = ui.painter().layout_no_wrap(text.into(), font, ink);
+        galley.size().x <= at.width()
+    };
+    let word = letters.iter().rposition(|c| *c == ' ').unwrap_or(sign);
+    let short = |from: usize| {
+        let stays = (from + 1..letters.len()).filter(|n| letters[*n] != ' ');
+        clip_list::shortened(name, &stays.collect::<Vec<_>>(), &wide)
+    };
+    let whole = Some(short(sign)).filter(|s| wide(s));
+    let short = whole.unwrap_or_else(|| short(word));
+    fitted(ui, at, 11., ink, &short);
+    ui.data_mut(|d| d.insert_temp::<Short>(id, Arc::new((name.into(), room, short))));
+}
 /// Text cut to its place, never spilling into the next control.
 pub(super) fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) {
     let mut job =
@@ -537,7 +570,7 @@ pub(super) fn name(ui: &mut egui::Ui, place: Rect, track: &Track, picked: bool) 
         false => (LIST, C::WHITE),
     };
     ui.painter().rect_filled(place, 2., back);
-    fitted(ui, place.shrink2(vec2(4., 0.)), 11., ink, &track.name);
+    fitted_name(ui, press.id, place.shrink2(vec2(4., 0.)), ink, &track.name);
     press.on_hover_text(&track.name)
 }
 /// The automation mode. With `safe` its menu also has Automation Safe for that.
@@ -1001,7 +1034,7 @@ impl Studio {
                     let icon = Rect::from_min_size(r.min + vec2(left, 0.), vec2(14., r.height()));
                     icons::mark(ui, icon, art(t), ink(LABEL));
                     let name = Rect::from_min_max(r.min + vec2(left + 17., 0.), r.max);
-                    fitted(ui, name, 11., ink(C::WHITE), &t.name);
+                    fitted_name(ui, press.id, name, ink(C::WHITE), &t.name);
                     press.widget_info(|| {
                         egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &t.name)
                     });

@@ -513,16 +513,20 @@ fn whole(doc: &Session, new: &New) -> Vec<bool> {
     new.iter().map(whole).collect()
 }
 /// Leave only the latest pass of `length` frames to be placed, and return the
-/// earlier ones. A last pass that ended before its middle is given up, unless
-/// it is all there is.
+/// others. A last pass that ended before its middle is one of those, unless it is
+/// all there is.
 fn split(new: &mut New, length: u64) -> Vec<Vec<(usize, Vec<Clip>)>> {
     let mut earlier = Vec::new();
     for (track, clips) in new {
-        if clips.len() > 1 && clips.last().is_some_and(|c| c.frames < length.div_ceil(2)) {
-            clips.pop();
-        }
+        let short = |c: &mut Clip| c.frames < length.div_ceil(2);
+        let short = if clips.len() > 1 {
+            clips.pop_if(short)
+        } else {
+            None
+        };
         let latest = clips.split_off(clips.len().saturating_sub(1));
-        for (n, clip) in std::mem::replace(clips, latest).into_iter().enumerate() {
+        let others = std::mem::replace(clips, latest).into_iter().chain(short);
+        for (n, clip) in others.enumerate() {
             earlier.resize_with(earlier.len().max(n + 1), Vec::new);
             earlier[n].push((*track, vec![clip]));
         }
@@ -1367,7 +1371,8 @@ impl Studio {
         live: Option<&Live>,
     ) -> std::result::Result<String, String> {
         let mut trouble = errors.into_iter().map(|e| e.1).collect::<Vec<_>>();
-        let mut recorded = false;
+        // Where the tracks went that were there, once the audio is placed.
+        let mut placed_at = None;
         // Told of every take, wherever it ends up.
         let mut notes = Vec::from_iter(cut_short(self.doc.as_ref(), takes.iter().map(|t| &t.0)));
         notes.extend(takes.iter().map(|t| t.0.notices.clone()));
@@ -1456,8 +1461,9 @@ impl Studio {
                 match placed {
                     Ok(()) if new.is_empty() => {}
                     Ok(()) => {
+                        let now = self.doc.as_ref();
+                        placed_at = now.map(|doc| solo::Solo::places(&before, doc));
                         self.history.record(before);
-                        recorded = true;
                         for (track, (_, clip)) in live.iter().flat_map(|l| &l.woven) {
                             if let Ok((_, made)) = clip {
                                 made.used.set(inside.contains(track));
@@ -1487,7 +1493,7 @@ impl Studio {
                 format!("{e}. Audio kept at {}{at}", paths.join(" and "))
             }
         }));
-        let keys = live.map(|l| self.place_keys(&l.keys, l.loop_record, recorded));
+        let keys = live.map(|l| self.place_keys(&l.keys, l.loop_record, placed_at));
         let (played, [more, lost]) = keys.unwrap_or_default();
         notes.extend(more);
         trouble.extend(lost);
