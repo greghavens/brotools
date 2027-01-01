@@ -102,7 +102,7 @@
 <tr><th scope="row">HUI</th><td>Move by themselves and feel your hand</td><td>Track names with four letters, stereo meters, the counter, the status line</td><td>Play, Stop, Record, Rewind, Fast Forward, Return to Zero, End, Loop, Save, Undo, Cut, Copy, Paste, the windows, the wheel</td></tr>
 <tr><th scope="row">Command 8</th><td>Move by themselves and feel your hand</td><td>Track names, volumes, a meter for each track</td><td>Play, Stop, Record, Rewind, Fast Forward, Return to Zero, Loop, Undo, the Mix and Edit windows</td></tr>
 <tr><th scope="row">Digi 002 and 003, on Linux</th><td>Move by themselves and feel your hand</td><td>Track names and volumes. On a Digi 002 a name has four letters, the volume takes its place while you move something, and its Meter button turns the knobs' rings into meters. On a 003 both are shown, with a meter for each track</td><td>Play, Stop, Record, Rewind, Fast Forward, Return to Zero, Loop, Undo, the Mix and Edit windows, memory locations. On a 003 also Save, the wheel, and the ring around it, which winds</td></tr>
-<tr><th scope="row">MIDI</th><td>Do not move. A fader takes over once it meets the value on the screen</td><td>None</td><td>Play, Stop, Record, Rewind, Fast Forward</td></tr>
+<tr><th scope="row">MIDI</th><td>Do not move, except on an Allen &amp; Heath mixer. A fader takes over once it meets the value on the screen</td><td>None</td><td>Play, Stop, Record, Rewind, Fast Forward</td></tr>
 <tr><th scope="row">OSC</th><td>As your layout or your mixer has them</td><td>Names, volumes, meters and the counter, if the layout has them</td><td>The buttons of the layout</td></tr>
 </tbody>
 </table>
@@ -143,6 +143,8 @@
 <tr><th scope="row">SSL UF8</th><td>Mac and Windows, through SSL 360 with a layer set to Mackie Control</td><td>Mackie Control</td></tr>
 <tr><th scope="row">SSL UF1</th><td>Mac and Windows, through SSL 360 with a layer set to Mackie Control</td><td>Mackie Control</td></tr>
 <tr><th scope="row">SSL UC1</th><td>Mac and Windows, through SSL 360 with a layer set to Mackie Control</td><td>Mackie Control</td></tr>
+<tr><th scope="row">Allen &amp; Heath SQ or Qu-5, 6, 7 over the network</th><td>Network, port 51325, without the maker's app. See <a href="#allen-heath">below</a></td><td>MIDI</td></tr>
+<tr><th scope="row">Allen &amp; Heath SQ or Qu-5, 6, 7 over USB</th><td>USB, without the maker's app. See <a href="#allen-heath">below</a></td><td>MIDI</td></tr>
 <tr><th scope="row">Allen &amp; Heath SQ</th><td>Mac and Windows, through the maker's MIDI control app set to Mackie Control</td><td>Mackie Control</td></tr>
 <tr><th scope="row">Allen &amp; Heath Qu</th><td>Mac and Windows, through the maker's MIDI control app set to Mackie Control</td><td>Mackie Control</td></tr>
 <tr><th scope="row">Avid S1</th><td>Mac and Windows, through EuControl</td><td>Mackie Control</td></tr>
@@ -164,6 +166,21 @@
 <tr><th scope="row">OSC tablet</th><td>Network, with an app such as TouchOSC</td><td>OSC</td></tr>
 </tbody>
 </table>
+<h3 id="allen-heath">Allen &amp; Heath SQ and Qu</h3>
+<p>An SQ or a Qu-5, Qu-6 or Qu-7 has 32 MIDI strips beside its audio channels, and Bro Tools uses only these, so your mix in the mixer stays as it is. Put as many of them as you like on a fader layer of their own, and switch to that layer when you want to work on the session.</p>
+<ol>
+  <li>On the mixer, assign MIDI strips to the faders of a layer. Its manual shows how. On the MIDI page, under Utility and General, leave the MIDI channel at 1, as the MIDI strips then use channel 2. On the network, a mixer on another channel does not answer, and Bro Tools gives the connection up.</li>
+  <li>For the network, connect the mixer and the computer to the same one, and pick <strong>Allen &amp; Heath SQ or Qu-5, 6, 7 over the network</strong> in Bro Tools. Type the address that the mixer shows, such as <code>192.168.1.60</code>, and click <strong>Connect</strong>. Bro Tools calls this address and no other.</li>
+  <li>For a USB cable, pick <strong>Allen &amp; Heath SQ or Qu-5, 6, 7 over USB</strong> and the ports of the mixer.</li>
+</ol>
+<ul>
+  <li>The faders move the volume and go to their places by themselves. When you connect, they go to the volumes of the session, as on other boards with motors.</li>
+  <li><strong>Mute</strong>, <strong>Sel</strong> and <strong>PAFL</strong> mute, select and solo the track.</li>
+  <li>For the transport, give the Soft Keys of the mixer the MMC functions Play, Stop, Record, Rewind and Fast Forward. Pause does nothing.</li>
+  <li>For other tracks, give Soft Keys a MIDI note on channel 2: note 96 (C7) goes back by 32 tracks and 97 goes on, 98 and 99 do so by one track. The documents do not say what the mixer's own Bank Up and Bank Down send, so Bro Tools does not know them.</li>
+  <li>If the mixer is switched off or the network fails, Bro Tools calls again every two seconds and sets the faders anew.</li>
+</ul>
+<p>The maker's documents have no pan, no track names and no meters for the MIDI strips. They ask for firmware 1.5 or later on an SQ and 1.1 or later on a Qu. Nobody has tried this with a real mixer yet. The older Qu-16, 24, 32, Pac and SB are not meant here. With the maker's app on a Mac or on Windows you can also use the mixer as Mackie Control, by the entries <strong>Allen &amp; Heath SQ</strong> and <strong>Allen &amp; Heath Qu</strong>.</p>
 <h3 id="digidesign">Desks by Digidesign</h3>
 <p>ProControl, Control 24, C24 and D-Command have a network protocol of their own. Bro Tools does not speak it. They are meant to be used through V-Control Pro by Neyrinck, a separate program for Mac and Windows. How to set it up is in <a href="recording.html#digidesign-desks">Recording</a>.</p>
 <figure class="shot"><img src="img/board-units-1180.webp" srcset="img/board-units-1000.webp 1000w, img/board-units-1180.webp 1180w" sizes="(max-width: 860px) 92vw, 720px" width="1180" height="670" alt="Control 24 through a bridge, set up as three units with a port of V-Control for each." loading="lazy"></figure>
@@ -223,6 +240,7 @@
       <a href="#audio-interfaces">Audio interfaces</a>
       <a href="#control-surfaces">Control surfaces</a>
       <a class="sub" href="#boards">All boards</a>
+      <a class="sub" href="#allen-heath">Allen &amp; Heath SQ and Qu</a>
       <a class="sub" href="#digidesign">Digidesign desks</a>
       <a class="sub" href="#osc-tablet">A tablet as a board</a>
       <a class="sub" href="#other-controllers">Another controller</a>
