@@ -1,0 +1,471 @@
+//! Instrument tracks of a new session, with the clips of their notes. All of it is laid
+//! out as real sessions have it. What was not seen in one is not written: there are notes,
+//! and neither controllers nor anything else that MIDI can say.
+use super::{
+    buses::{bytes, lane, node, text},
+    clips::packed,
+    container::Container,
+    document::{Document, TICK_ORIGIN, TICKS_PER_QUARTER},
+    mixer::{Id, Kind, TAG},
+    numbers::Numbers,
+    tree::{self, Node, Part as Piece},
+};
+use brotools_engine::{HeardClip, Result, Session, midi::Score, sha256};
+use std::collections::BTreeMap;
+
+/// A note as it plays, in ticks of the format.
+#[derive(Clone)]
+pub(super) struct Note {
+    at: u64,
+    end: u64,
+    key: u8,
+    velocity: u8,
+    release: u8,
+    channel: u8,
+}
+/// A clip of notes.
+pub(super) struct Phrase {
+    name: String,
+    at: u64,
+    end: u64,
+    notes: Vec<Note>,
+}
+/// What a track has in the file, and all notes that the engine plays.
+pub(super) struct Part {
+    phrases: Vec<Phrase>,
+    played: Vec<Note>,
+}
+fn fine(tick: u64, ppq: u64) -> Result<u64> {
+    let fine = u128::from(tick) * u128::from(TICKS_PER_QUARTER) + u128::from(ppq / 2);
+    Ok(u64::try_from(fine / u128::from(ppq))?)
+}
+/// The notes of a track, each with the tick where it begins. Those without any length are
+/// counted, as they are not heard.
+fn heard(session: &Session, score: &Score, track: usize) -> Result<(Vec<(u64, Note)>, usize)> {
+    let midi = session.tracks[track].midi.as_ref();
+    let midi = midi.ok_or("the track has no notes")?;
+    let ppq = u64::from(session.ppq().unwrap_or(midi.ppq));
+    let last = midi.events.last().ok_or("the track has no end")?;
+    let all = score.notes[track].iter().map(|n| {
+        let on = midi.events[n.on].tick;
+        // One without an end rings until the track ends.
+        let off = n.off.map_or(last, |off| &midi.events[off]);
+        let note = Note {
+            at: fine(on, ppq)?,
+            end: fine(off.tick, ppq)?,
+            key: n.key,
+            velocity: n.velocity,
+            release: n.off.map_or(0, |off| midi.events[off].data[1]),
+            channel: n.channel,
+        };
+        Ok((on, note))
+    });
+    let mut all = all.collect::<Result<Vec<_>>>()?;
+    let count = all.len();
+    all.retain(|(_, n)| n.at < n.end);
+    let short = count - all.len();
+    Ok((all, short))
+}
+
+/// What the file has of a track, and what not. `parts` are its clips as they are heard.
+pub(super) fn part(
+    (session, plays): (&Session, &Session),
+    score: &Score,
+    parts: &[HeardClip],
+    track: usize,
+) -> Result<(Part, Vec<String>)> {
+    let t = &session.tracks[track];
+    let midi = plays.tracks[track].midi.as_ref();
+    let midi = midi.ok_or("the track has no notes")?;
+    let ppq = u64::from(plays.ppq().unwrap_or(midi.ppq));
+    let (mut left, short) = heard(plays, score, track)?;
+    let played = left.iter().map(|n| n.1.clone()).collect();
+    let mut all = Vec::new();
+    for (clip, ticks) in parts {
+        let (own, rest) = left.into_iter().partition(|n| ticks.contains(&n.0));
+        left = rest;
+        let clip = &t.clips[*clip];
+        all.push(phrase(
+            clip.props.name.clone(),
+            (fine(ticks.start, ppq)?, fine(ticks.end, ppq)?),
+            own,
+        ));
+    }
+    // What is in no clip, which is all of a track without any.
+    if !left.is_empty() {
+        let first = left.iter().map(|n| n.1.at).min().unwrap_or(0);
+        let clips = t.clips.iter().any(|c| c.holds_notes());
+        let from = if clips { first } else { 0 };
+        all.push(phrase(None, (from, from), left));
+    }
+    all.sort_by_key(|p| p.at);
+    let mut phrases = Vec::<Phrase>::new();
+    let mut joined = 0;
+    for next in all {
+        match phrases.last_mut() {
+            // A clip ends its notes, and these ring on.
+            Some(last) if last.end > next.at => {
+                joined += 1;
+                last.end = last.end.max(next.end);
+                last.notes.extend(next.notes);
+            }
+            _ => phrases.push(next),
+        }
+    }
+    for (n, p) in phrases.iter_mut().enumerate() {
+        p.notes.sort_by_key(|n| n.at);
+        if p.name.is_empty() {
+            p.name = format!("{}-{:02}", t.name, n + 1);
+        }
+        p.name = p.name.replace(char::is_control, " ");
+    }
+    let kinds = |of: &[u8]| {
+        let mut all = midi.events.iter().filter(|e| e.meta.is_none());
+        all.any(|e| of.contains(&(e.status >> 4)))
+    };
+    let other = |m: u8| matches!(m, 1 | 2 | 4..=7 | 0x54 | 0x59 | 0x7f);
+    let changed = midi.events.iter().any(|e| e.was.is_some());
+    let lost = [
+        (true, "instrument. It is silent there until you insert one"),
+        (kinds(&[11]), "controllers, like the sustain pedal"),
+        (kinds(&[14]), "pitch bend"),
+        (kinds(&[12]), "program changes"),
+        (kinds(&[10, 13]), "aftertouch"),
+        (kinds(&[15]), "system exclusive data"),
+        (
+            midi.events.iter().any(|e| e.meta.is_some_and(other)),
+            "texts, cues and key signatures",
+        ),
+        (
+            changed,
+            "performance as it was played before it was changed",
+        ),
+    ];
+    let lost = lost.into_iter().filter(|l| l.0).map(|l| l.1.to_owned());
+    let muted = t.clips.iter().filter(|c| c.muted && c.holds_notes());
+    let counted = [
+        (short, "notes without any length, which are left out"),
+        (joined, "edges between MIDI clips that a note rings across"),
+        (muted.count(), "muted MIDI clips, which are left out"),
+    ];
+    let lost = lost.chain(counts(&counted)).collect();
+    Ok((Part { phrases, played }, lost))
+}
+fn phrase(name: Option<String>, (at, end): (u64, u64), notes: Vec<(u64, Note)>) -> Phrase {
+    let notes = notes.into_iter().map(|n| n.1).collect::<Vec<_>>();
+    Phrase {
+        name: name.unwrap_or_default(),
+        at,
+        end: notes.iter().map(|n| n.end).max().unwrap_or(0).max(end),
+        notes,
+    }
+}
+fn counts(all: &[(usize, &str)]) -> Vec<String> {
+    let all = all.iter().filter(|c| c.0 > 0);
+    all.map(|(n, what)| format!("{what} ({n})")).collect()
+}
+/// What of these notes does not come back from the file as it was played.
+pub(super) fn differences(opened: &Session, track: usize, part: &Part) -> Result<Vec<String>> {
+    let (there, _) = heard(opened, &Score::compile(opened)?, track)?;
+    // Places are as fine as opening has them, and tell which notes are the same.
+    let sorted = |notes: Vec<Note>| -> Result<BTreeMap<_, Vec<_>>> {
+        let mut all = BTreeMap::<_, Vec<_>>::new();
+        for n in notes {
+            let [at, end] = [n.at, n.end].map(|t| super::reduce(t as i64));
+            let rest = [n.velocity, n.release, n.channel];
+            all.entry((at?, n.key, end?)).or_default().push(rest);
+        }
+        all.values_mut().for_each(|all| all.sort_unstable());
+        Ok(all)
+    };
+    let own = sorted(part.played.clone())?;
+    let mut there = sorted(there.into_iter().map(|n| n.1).collect())?;
+    let (mut missing, mut differ) = (0, [0; 3]);
+    for (place, own) in own {
+        let back = there.remove(&place).unwrap_or_default();
+        missing += own.len().saturating_sub(back.len());
+        for (a, b) in own.iter().zip(back) {
+            (0..3).for_each(|n| differ[n] += usize::from(a[n] != b[n]));
+        }
+    }
+    Ok(counts(&[
+        (missing, "notes, which are missing or end elsewhere there"),
+        (differ[0], "notes with another velocity"),
+        (differ[1], "release velocities, which do not come back"),
+        (differ[2], "MIDI channels"),
+    ]))
+}
+
+/// A place in the format, or a length, which looks the same but for where it counts from.
+fn musical(tick: u64) -> [u8; 8] {
+    (tick | 1 << 62).to_le_bytes()
+}
+/// The notes of a clip, which real sessions have one after the other in one table.
+fn chunk(phrase: &Phrase, id: &Id) -> Result<Vec<u8>> {
+    let notes = &phrase.notes;
+    let count = u32::try_from(notes.len())?.to_le_bytes();
+    let mut list = count.to_vec();
+    for n in notes {
+        list.extend(musical(TICK_ORIGIN + n.at - phrase.at));
+        list.push(n.key);
+        list.extend(musical(n.end - n.at));
+        list.extend([n.velocity, n.release]);
+        // Nothing moved since it was played.
+        list.extend([musical(0), musical(0)].concat());
+    }
+    // How they were played.
+    list.extend(count);
+    list.extend(11u32.to_le_bytes());
+    for n in notes {
+        list.push(n.key);
+        list.extend(musical(n.end - n.at));
+        list.extend([n.velocity, n.release]);
+    }
+    list.extend(count);
+    list.extend([1, 0, 1, 0, 0, 0]);
+    list.resize(list.len() + notes.len(), 0);
+    let framed = |name: &[u8], version: u8, body: Vec<u8>| -> Result<Vec<u8>> {
+        let size = u32::try_from(body.len())?.to_le_bytes();
+        Ok([name, &[version, 0], &size, &body].concat())
+    };
+    // No controllers, and no name of a patch.
+    let end = framed(b"MdTEL", 1, vec![0; 4])?;
+    let all = [
+        framed(b"MdNLB", 3, list)?,
+        vec![0; 4],
+        framed(b"MdES", 1, end)?,
+        vec![0; 4],
+        TAG.to_le_bytes().to_vec(),
+        id.to_vec(),
+        vec![1],
+    ];
+    framed(b"MdChun", 1, all.concat())
+}
+/// The row of a clip with these notes.
+fn clip(phrase: &Phrase, chunk: usize) -> Result<Node> {
+    let (long, place) = (packed(phrase.end - phrase.at), packed(phrase.at));
+    let mut core = text(&phrase.name);
+    let width = place.len() as u8;
+    core.extend([1, 0x51, (long.len() as u8) << 4, width << 4 | width, 0]);
+    core.extend(&TICK_ORIGIN.to_le_bytes()[..5]);
+    core.extend([long, place.clone(), place].concat());
+    core.extend([0xfe, 0xff, 0, 0, 0, 0, 0xff, 0xff, 4, 0, 4, 0]);
+    core.extend([0; 21]);
+    core.extend([0xff, 0xff, 0xff, 0xff, 0, 0]);
+    let parts = vec![
+        Piece::Node(Node::new(0x2628, 4, core)),
+        bytes(u32::try_from(chunk)?.to_le_bytes()),
+    ];
+    Ok(node(0x2633, 1, parts))
+}
+/// The row of a track with its clips, which count from `first` on.
+fn playlist(name: &str, phrases: &[Phrase], first: usize) -> Result<Node> {
+    let mut head = text(name);
+    head.extend(u32::try_from(phrases.len())?.to_le_bytes());
+    let mut parts = vec![bytes(head)];
+    for (n, phrase) in (first..).zip(phrases) {
+        let mut core = vec![0; 2];
+        core.extend(u32::try_from(n)?.to_le_bytes());
+        core.push(0);
+        core.extend(musical(TICK_ORIGIN + phrase.at));
+        core.extend([3, 0xfe, 0xff, 0, 0, 1, 0]);
+        core.extend([0xff; 8]);
+        core.extend([0; 5]);
+        let core = Piece::Node(Node::new(0x104f, 10, core));
+        parts.push(Piece::Node(node(0x1056, 1, vec![core])));
+    }
+    // How the notes show and what new ones are like, as almost all real tracks have it.
+    let mut own = vec![0x45, 0, 0, 0, 0, 0, 0, 0, 0, 0x4c, 0x0d, 0x41];
+    own.extend([0, 0, 0, 0, 0, 0x4c, 0xfd, 0x40]);
+    for (number, zeros) in [(5u32, 0), (3, 0), (2, 8), (100, 4), (100, 4)] {
+        own.extend(number.to_le_bytes());
+        own.resize(own.len() + zeros, 0);
+    }
+    own.extend([1, 0, 0]);
+    let rest = [
+        0, 0, 100, 0, 100, 0, 0, 0, 0, 0, 0, 1, 0, 166, 14, 0, 0, 0, 0, 0, 192, 3, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 0, 100, 0, 0, 232, 3, 0, 0, 0, 0, 0, 0, 0, 0, 50, 170, 5, 0, 0, 0, 0, 1, 0, 0,
+        0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 1, 0, 127, 0, 0, 0, 0, 60, 0, 0,
+    ];
+    let look = vec![
+        bytes([1, 1, 0, 1]),
+        Piece::Node(Node::new(0x103d, 4, own)),
+        bytes(rest),
+    ];
+    parts.extend([Piece::Node(node(0x2502, 2, look)), bytes([2])]);
+    Ok(node(0x1057, 3, parts))
+}
+/// How the track shows in the Edit window, without a color and comments.
+fn view(place: u32) -> Node {
+    let box_of = |on: u8| {
+        let none = Piece::Node(node(0x2037, 1, vec![]));
+        Piece::Node(node(0x203a, 1, vec![none, bytes([on])]))
+    };
+    let mut own = vec![0, 1, 0, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0];
+    own.extend([0x1e, 0x1e, 0x1e, 0x1e, 0x1e, 0x1e, 0xde, 0x3f]);
+    own.extend([0, 2, 0xfe, 0xff, 1, 0, 0x35, 0x0c, 0, 0, 1, 43, 0, 0, 0, 3]);
+    own.extend([0, 0, 0, 0x35, 0x0c]);
+    own.extend([0; 11]);
+    own.extend([7, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let gap = [
+        0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+    ];
+    let inner = vec![bytes([0]), box_of(3), bytes(gap), box_of(3)];
+    let lines = vec![
+        box_of(1),
+        bytes(own),
+        Piece::Node(Node::new(0x2434, 1, vec![4, 0, 0, 0, 0, 0, 0, 60, 0])),
+        bytes(place.to_le_bytes()),
+        box_of(1),
+        bytes([0, 1, 0, 0, 0]),
+        Piece::Node(node(0x2580, 3, inner)),
+        bytes([0; 8]),
+    ];
+    let all = vec![
+        Piece::Node(node(0x2015, 21, lines)),
+        bytes([0; 2]),
+        box_of(1),
+        bytes([19, 0, 0, 0xd4, 0x30, 0, 23, 0, 0xff, 0xff, 0xff, 0xff]),
+        box_of(1),
+        bytes([2, 0, 0, 0]),
+        box_of(1),
+        box_of(1),
+    ];
+    let mut rest = vec![0, 0, 0, 0, 1, 0, 0x60, 0x40, 0, 0, 0, 0];
+    rest.extend([0, 0, 0xf0, 0xbf, 0, 0, 0, 0, 0, 0, 0xf0, 0xbf]);
+    node(
+        0x2010,
+        3,
+        vec![Piece::Node(node(0x200a, 10, all)), bytes(rest)],
+    )
+}
+/// The strip of an Aux Input without a bus, as that of an Instrument track. `place` is
+/// that among all tracks and `row` that among those with notes, both from 0.
+fn strip(aux: &mut Node, place: usize, row: usize) -> Result<Node> {
+    let wrong = "a strip has an unknown layout";
+    let mut parts = std::mem::take(&mut aux.child(0x261b)?.parts);
+    let Some(Piece::Bytes(tail)) = parts.pop() else {
+        return Err(wrong.into());
+    };
+    let feeds = parts.iter().filter(|p| p.is(0x260d)).count();
+    // Where the numbers of ten sends begin, and their identities end.
+    let numbers = if feeds == 1 { 6 } else { 4 };
+    let ids = tail.len().checked_sub(27).ok_or(wrong)?;
+    let (head, ids) = tail
+        .get(..numbers + 40)
+        .zip(tail.get(ids.wrapping_sub(160)..ids))
+        .filter(|(head, _)| head[numbers - 2..numbers] == [10, 0])
+        .ok_or(wrong)?;
+    let own = u32::try_from(row)?.to_le_bytes();
+    let mut ahead = head.to_vec();
+    ahead.extend([0; 8]);
+    ahead.extend([&own[..], &[1, 0], &own, &[1]].concat());
+    // A port of its own. In two sessions with other versions all of them lead nowhere.
+    let mut port = vec![0x60, 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0];
+    port.extend(u32::try_from(row + 1)?.to_le_bytes());
+    port.extend([0x80, 0xff, 0, 0xc0, 1, 0, 0x60]);
+    port.extend([0, 0, 0, 0, 0, 0, 0, 0x40]);
+    port.resize(67, 0);
+    let out = vec![
+        Piece::Node(Node::new(0x2036, 7, port)),
+        bytes([1]),
+        Piece::Node(lane(0, true)),
+    ];
+    let mut behind = vec![0; 28];
+    behind.extend([0xff, 0xff, 0xff, 0xff, 0, 0, 0xff, 0x7f, 10, 0]);
+    behind.extend(ids);
+    behind.push(1);
+    behind.extend(own);
+    behind.extend([1, 0, 1]);
+    behind.extend([0; 20]);
+    parts.extend([
+        bytes(ahead),
+        Piece::Node(view(u32::try_from(place + 1)?)),
+        bytes([0; 8]),
+        Piece::Node(Node::new(0x206f, 2, vec![1, 0, 0, 0])),
+        Piece::Node(node(0x2611, 1, out)),
+        bytes(behind),
+    ]);
+    Ok(node(0x2621, 12, parts))
+}
+/// Makes the track with this identifier one of instruments in both lists of all tracks.
+fn listed(tree: &mut tree::Document, id: &Id) -> Result<()> {
+    const INSTRUMENT: u8 = 7;
+    let wrong = || "the list of tracks has an unknown layout";
+    let has = |b: &[u8]| b.windows(id.len()).any(|w| w == id);
+    let list = tree.table(0x2519)?;
+    let head = list.head(20)?;
+    let mut at = 20;
+    loop {
+        // The kind, the name, and its identifier ten bytes behind that.
+        let size = head.get(at + 2..at + 6).ok_or_else(wrong)?;
+        let size = u32::from_le_bytes(size.try_into()?) as usize;
+        let next = at + 6 + size + 21;
+        if has(head.get(next - 21..next).ok_or_else(wrong)?) {
+            head[at] = INSTRUMENT;
+            break;
+        }
+        at = next;
+    }
+    for row in list.nodes().filter(|n| n.kind == 0x251a) {
+        let own = row.head(1)?;
+        if has(own) {
+            own[0] = INSTRUMENT;
+            let Some(Piece::Bytes(end)) = row.parts.last_mut() else {
+                return Err(wrong().into());
+            };
+            *end.get_mut(6).ok_or_else(wrong)? = 1;
+        }
+    }
+    let every = tree.table(0x2107)?.nodes();
+    let own = every.map(|row| row.head(4)).collect::<Result<Vec<_>>>()?;
+    for row in own.into_iter().filter(|r| has(r)) {
+        row[3] = INSTRUMENT;
+    }
+    Ok(())
+}
+/// Makes Aux Inputs without a bus into Instrument tracks with these clips, by the names of
+/// their strips, or fails if they do not open as they were written.
+pub(super) fn write(raw: &[u8], tracks: &mut [(String, Part)]) -> Result<Vec<u8>> {
+    let doc = Document::decode(raw)?;
+    let mixer = doc.mixer?.ok_or("the file has no mixer")?;
+    let mut tree = tree::Document::read(raw)?;
+    let seed = sha256(raw);
+    // In the order of the mixer.
+    let place = |name: &String| mixer.strips.iter().position(|s| s.name == *name);
+    tracks.sort_by_key(|t| place(&t.0));
+    let (mut chunks, mut clips, mut lists) = (vec![], vec![], vec![]);
+    for (row, (name, Part { phrases, .. })) in tracks.iter().enumerate() {
+        let n = place(name).ok_or("a strip has no name of its own")?;
+        let own = tree.table(0x2624)?.nodes().nth(n);
+        let own = own.ok_or("a strip is missing")?;
+        *own = strip(own, n, row)?;
+        listed(&mut tree, &mixer.strips[n].id)?;
+        lists.push(playlist(name, phrases, clips.len())?);
+        for phrase in phrases {
+            let n = clips.len();
+            let id = super::add::identifier(&format!("{seed} notes {n}"));
+            chunks.push(chunk(phrase, &id)?);
+            clips.push(clip(phrase, n)?);
+        }
+    }
+    let list = |kind, rows: Vec<Node>| -> Result<Node> {
+        let count = bytes(u32::try_from(rows.len())?.to_le_bytes());
+        let rows = rows.into_iter().map(Piece::Node);
+        Ok(node(kind, 1, std::iter::once(count).chain(rows).collect()))
+    };
+    let count = u32::try_from(chunks.len())?.to_le_bytes().to_vec();
+    let notes = Node::new(0x2000, 1, [vec![count], chunks].concat().concat());
+    tree.behind(0x1022, vec![notes, list(0x2634, clips)?])?;
+    tree.behind(0x1055, vec![list(0x1058, lists)?])?;
+    let out = tree.anew()?;
+    let there = Document::decode(&out)?;
+    Numbers::read(&Container::parse(&out)?, &there)?;
+    let strips = there.mixer?.ok_or("the file has no mixer")?.strips;
+    let instruments = strips.iter().filter(|s| s.kind == Kind::Instrument);
+    let named = instruments.map(|s| &s.name).eq(tracks.iter().map(|t| &t.0));
+    match named {
+        true => Ok(out),
+        false => Err("the tracks do not open as they were written".into()),
+    }
+}

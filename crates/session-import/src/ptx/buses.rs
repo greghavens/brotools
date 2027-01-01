@@ -29,15 +29,15 @@ pub(super) struct Bus {
     pub id: Id,
     pub name: String,
 }
-fn node(kind: u16, version: u16, parts: Vec<Part>) -> Node {
+pub(super) fn node(kind: u16, version: u16, parts: Vec<Part>) -> Node {
     let mut out = Node::new(kind, version, vec![]);
     out.parts = parts;
     out
 }
-fn bytes(all: impl Into<Vec<u8>>) -> Part {
+pub(super) fn bytes(all: impl Into<Vec<u8>>) -> Part {
     Part::Bytes(all.into())
 }
-fn text(name: &str) -> Vec<u8> {
+pub(super) fn text(name: &str) -> Vec<u8> {
     [&(name.len() as u32).to_le_bytes()[..], name.as_bytes()].concat()
 }
 fn tagged(id: &Id) -> Vec<u8> {
@@ -45,7 +45,7 @@ fn tagged(id: &Id) -> Vec<u8> {
 }
 
 /// A lane that rests at this value.
-fn lane(value: i32, musical: bool) -> Node {
+pub(super) fn lane(value: i32, musical: bool) -> Node {
     let mut out = vec![1, 0x46, 1, 0, 20, 0, 0, 0, u8::from(musical), 0];
     out.extend([1, 0, 0, 0, 2, 0, 0, 0]);
     let first = if musical {
@@ -286,12 +286,12 @@ fn hashed<const N: usize>(seed: &str) -> [u8; N] {
     let hash = sha256(seed.as_bytes());
     std::array::from_fn(|n| u8::from_str_radix(&hash[2 * n..2 * n + 2], 16).unwrap_or_default())
 }
-/// The document with an Aux Input and its bus for each of these names, in place of the
-/// one that it was made with. Their names still have to be written. Returns where their
+/// The document with an Aux Input for each of these names, and its bus if it has one, in
+/// place of the one that it was made with. Their names still have to be written. Returns where their
 /// strips are, and every bus with the main output first.
 pub(super) fn places(
     raw: &[u8],
-    names: &[String],
+    names: &[(String, bool)],
     now: &Session,
 ) -> Result<(Vec<u8>, Vec<usize>, Vec<Bus>)> {
     let opened = sha256(raw);
@@ -327,7 +327,7 @@ pub(super) fn places(
     let mut tree = tree::Document::read(&out)?;
     let mut rows = vec![listed(&buses[0].name, &buses[0].id, 1)];
     let mut paths = vec![];
-    for name in names {
+    for (name, _) in names.iter().filter(|n| n.1) {
         let bus = Bus {
             row: u16::try_from(buses.len())?,
             id: hashed(&format!("{opened} bus {name}")),
@@ -349,7 +349,14 @@ pub(super) fn places(
     let ids = ids.collect::<Vec<_>>();
     // The numbers of their sends go on behind those of all strips there are.
     let mut first = 1_000;
-    for ((n, bus), &at) in (0..).zip(&buses[1..]).zip(&own) {
+    let none = Bus {
+        row: u16::MAX,
+        id: Id::default(),
+        name: String::new(),
+    };
+    let mut with = buses[1..].iter().peekable();
+    for ((n, name), &at) in (0..).zip(names).zip(&own) {
+        let bus = with.next_if(|_| name.1).unwrap_or(&none);
         let sends = std::array::from_fn(|k| {
             let mut id = hashed::<16>(&format!("{opened} aux {n} send {k}"));
             (id[6], id[8]) = (id[6] & 15 | 0x40, id[8] & 63 | 0x80);

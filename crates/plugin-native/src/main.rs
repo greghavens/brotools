@@ -27,10 +27,15 @@ mod vst3;
 use brotools_hosting::clap::AU;
 use brotools_hosting::{
     Result, Unit,
-    clap::{LV2, VST3, format, parts_of},
+    clap::{LV2, Told, VST3, format, parts_of},
     helper, link,
 };
-use std::{path::PathBuf, process::ExitCode, thread, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    thread,
+    time::Duration,
+};
 
 /// The longest that looking into one file may take.
 const ALONE: Duration = Duration::from_secs(60);
@@ -51,20 +56,45 @@ fn run() -> Result<()> {
     rustix::stdio::dup2_stdin(std::fs::File::open("/dev/null")?)?;
     let mut args = std::env::args_os().skip(1);
     if let Some(what) = args.next() {
-        let file = args.next().filter(|_| what == "--list");
-        let file = PathBuf::from(file.ok_or("usage: brotools-plugin-helper [--list FILE]")?);
+        let own = args.next();
+        let names = own.as_ref().filter(|_| what == "--presets");
+        let names = names.and_then(|n| n.to_str()).map(str::to_owned);
+        let file = own.filter(|_| what == "--list");
         // Bro Tools ends one that takes too long. If Bro Tools itself is gone, this
         // does.
         thread::spawn(|| {
             thread::sleep(ALONE);
             std::process::abort()
         });
-        return helper::tell(to, || match format(&file) {
-            VST3 => vst3::list(&file),
-            LV2 => lv2::list(&file),
-            #[cfg(target_os = "macos")]
-            AU => au::list(&file),
-            _ => load::list(&file),
+        if let Some(name) = names {
+            let of = |format| parts_of(format, &name).map(|(id, file)| (id, Path::new(file)));
+            return helper::tell(to, || {
+                let all = if let Some((id, file)) = of(VST3) {
+                    vst3::presets(id, file)?
+                } else if let Some((id, file)) = of(LV2) {
+                    brotools_hosting::lv2::presets(file, id)?
+                } else {
+                    #[cfg(target_os = "macos")]
+                    if let Some((id, _)) = of(AU) {
+                        return Ok(Told::Presets(au::presets(id)?));
+                    }
+                    // CLAP has another way for them, which is not there yet.
+                    vec![]
+                };
+                Ok(Told::Presets(all))
+            });
+        }
+        let file = file.ok_or("usage: brotools-plugin-helper [--list FILE | --presets NAME]")?;
+        let file = PathBuf::from(file);
+        return helper::tell(to, || {
+            let all = match format(&file) {
+                VST3 => vst3::list(&file),
+                LV2 => lv2::list(&file),
+                #[cfg(target_os = "macos")]
+                AU => au::list(&file),
+                _ => load::list(&file),
+            };
+            all.map(Told::Found)
         });
     }
     #[cfg(windows)]

@@ -77,9 +77,11 @@ impl Facts {
         self.known.insert(own.clone());
         Ok(own)
     }
-    pub fn read(&mut self, text: &str) -> Result<()> {
+    /// Takes up the text of a file of this name, which it can mean without naming it.
+    pub fn read(&mut self, file: &str, text: &str) -> Result<()> {
         let mut own = Reader {
             text,
+            file,
             at: 0,
             base: String::new(),
             short: HashMap::new(),
@@ -100,6 +102,7 @@ impl Facts {
 }
 struct Reader<'a> {
     text: &'a str,
+    file: &'a str,
     at: usize,
     base: String,
     short: HashMap<String, String>,
@@ -299,11 +302,14 @@ impl<'a> Reader<'a> {
         self.wants("<")?;
         let own = self.run(|c| c != '>' && c != '\n');
         self.wants(">")?;
-        if own.len() + self.base.len() > LONG {
+        if own.len() + self.base.len().max(self.file.len()) > LONG {
             return Err("an address is too long".into());
         }
         Ok(match own.contains(':') {
             true => own.into(),
+            false if self.base.is_empty() && (own.is_empty() || own.starts_with('#')) => {
+                format!("{}{own}", self.file)
+            }
             false => format!("{}{own}", self.base),
         })
     }

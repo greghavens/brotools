@@ -160,6 +160,24 @@ impl Document {
         let table = self.tables.iter_mut().find(|t| t.kind == kind);
         table.ok_or_else(|| format!("the session has no block {kind:#x}").into())
     }
+    /// Puts new tables behind another one.
+    pub fn behind(&mut self, kind: u16, new: Vec<Node>) -> Result<()> {
+        let at = self.tables.iter().position(|t| t.kind == kind);
+        let at = at.ok_or_else(|| format!("the session has no block {kind:#x}"))? + 1;
+        self.tables.splice(at..at, new);
+        Ok(())
+    }
+    /// The document with an index of its own. That is only for one that we made, as only
+    /// its blocks are known to need no more.
+    pub fn anew(&self) -> Result<Vec<u8>> {
+        let mut out = self.head.clone();
+        if self.room().is_none() {
+            return Err("the session document gets too large".into());
+        }
+        let mut tables = self.tables.iter().filter(|t| t.kind != 2);
+        tables.try_for_each(|t| t.write(&mut out))?;
+        Ok(super::container::unmask(&super::index::anew(out)?))
+    }
     /// Bytes that can be added before the document gets too large to open. None
     /// if it is already.
     pub fn room(&self) -> Option<usize> {

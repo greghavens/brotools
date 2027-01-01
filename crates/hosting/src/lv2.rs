@@ -2,11 +2,12 @@
 use super::{
     Result,
     clap::{LONG, MOST, is_here},
+    presets::Preset,
     turtle::{Facts, Term},
     wire::{Room, STEP, Words},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -201,7 +202,7 @@ impl Bundle {
         if self.bytes > BYTES {
             return Err("its files are too large".into());
         }
-        let read = self.facts.read(&text);
+        let read = self.facts.read(name, &text);
         read.map_err(|e| format!("{name}, {e}").into())
     }
     /// It may be a link out of the bundle, as the program of any other format may. What
@@ -260,6 +261,81 @@ pub fn read(folder: &Path) -> Result<Vec<Plugin>> {
     let known = all.iter().take(MOST);
     let known = known.filter_map(|p| plugin(&own, p, &mut room));
     Ok(known.collect())
+}
+/// The presets for this plug-in in its own bundle and in those beside it, where hands and
+/// other programs put theirs. One that has more in it than controls is left out, and so is
+/// one that cannot be read as a whole or sets what the plug-in does not have.
+pub fn presets(folder: &Path, uri: &str) -> Result<Vec<Preset>> {
+    const SETS: &str = "http://lv2plug.in/ns/ext/presets#";
+    let plugin = read(folder)?.into_iter().find(|p| p.uri == uri);
+    let ports = plugin.ok_or("the bundle has no such plug-in")?.ports;
+    let controls = ports.iter().filter(|p| p.input && p.kind == Kind::Control);
+    let controls = controls
+        .map(|p| (&*p.symbol, p.id))
+        .collect::<BTreeMap<_, _>>();
+    let around = folder.parent().and_then(|p| std::fs::read_dir(p).ok());
+    let around = around.into_iter().flatten().flatten().map(|e| e.path());
+    let others = around.take(MOST).filter(|p| p != folder);
+    let (mut made, kind) = (vec![], format!("{SETS}Preset"));
+    for folder in std::iter::once(folder.to_path_buf()).chain(others) {
+        let Ok(mut own) = Bundle::open(&folder) else {
+            continue;
+        };
+        let mut bad = BTreeSet::new();
+        for one in own.facts.all_of(&kind) {
+            let is = |t: &Term| matches!(t, Term::Name(n) if **n == *uri);
+            if !own.facts.of(&one, &core("appliesTo")).any(is) {
+                continue;
+            }
+            let see = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
+            let files = own.facts.of(&one, see).cloned().collect::<Vec<_>>();
+            let mut reads = |file: Term| {
+                let Term::Name(file) = file else { return false };
+                let good = !bad.contains(&file) && own.file(&file).is_ok();
+                // One more than a bundle may have is not read either.
+                let good = good && own.place(&file).is_some_and(|p| own.read.contains(&p));
+                if !good {
+                    bad.insert(file);
+                }
+                good
+            };
+            if !files.into_iter().all(&mut reads) {
+                continue;
+            }
+            let (facts, more) = (&own.facts, "http://lv2plug.in/ns/ext/state#state");
+            let name = facts.text(&one, "http://www.w3.org/2000/01/rdf-schema#label");
+            let Some(name) = name.filter(|_| facts.of(&one, more).next().is_none()) else {
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            let (number, symbol) = (format!("{SETS}value"), core("symbol"));
+            let value = |port: &Term| {
+                // Of two nobody knows which one is meant.
+                let only = |what| {
+                    let mut all = facts.of(port, what);
+                    match (all.next(), all.next()) {
+                        (Some(Term::Text(own, _)), None) => Some(own),
+                        _ => None,
+                    }
+                };
+                let value = only(&number)?.parse::<f64>().ok();
+                let value = value.filter(|x| x.is_finite())?;
+                let id = *controls.get(&**only(&symbol)?)?;
+                seen.insert(id).then_some((id, value))
+            };
+            let port = core("port");
+            let values = facts.of(&one, &port).map(value).collect::<Option<Vec<_>>>();
+            if let Some(values) = values.filter(|v| !v.is_empty()) {
+                made.push(Preset {
+                    name: name.chars().filter(|c| !c.is_control()).collect(),
+                    values: values.into_iter().collect(),
+                    state: None,
+                });
+            }
+        }
+    }
+    made.sort_by_key(|p| p.name.to_lowercase());
+    Ok(made)
 }
 /// The window for this system.
 fn face(own: &Bundle, of: &Term) -> std::result::Result<Face, String> {

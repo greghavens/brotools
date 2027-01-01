@@ -7,6 +7,7 @@ use super::{
     host::{ENDED, Maker, Word, key_name},
     vst3::there,
 };
+use brotools_hosting::presets::State;
 use brotools_hosting::{
     Frame, Result, Unit,
     clap::{AU, Found, LONG, parts_of},
@@ -33,7 +34,7 @@ const EFFECT: [u8; 4] = *b"aufx";
 const MUSIC: [u8; 4] = *b"aumf";
 const INSTRUMENT: [u8; 4] = *b"aumu";
 /// Ahead of a state, which is a property list.
-const HEAD: &[u8; 4] = b"AU\0\x01";
+use brotools_hosting::presets::{AU as HEAD, AU_OWN, Preset};
 /// So many blocks that fail one after the other are the end of it.
 const FAILS: u32 = 64;
 
@@ -102,6 +103,22 @@ pub(super) fn list(bundle: &Path) -> Result<Vec<Found>> {
     Ok(all.into_iter().filter_map(found).collect())
 }
 
+/// What a unit brings along. Runs its code.
+pub(super) fn presets(id: &str) -> Result<Vec<Preset>> {
+    let mut unit = Instance::make(code(id).ok_or("this names no Audio Unit")?)?;
+    let all = unit.presets().into_iter().map(|(number, name)| Preset {
+        name: name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(LONG)
+            .collect(),
+        values: Default::default(),
+        state: Some(State([&AU_OWN[..], &number.to_le_bytes()].concat().into())),
+    });
+    let all = all.collect();
+    unit.end();
+    Ok(all)
+}
 /// Seconds as frames. Forever is the most that there is, and nonsense is nothing.
 fn frames(seconds: f64, rate: u32) -> u32 {
     (seconds * f64::from(rate)).round() as u32
@@ -120,6 +137,9 @@ impl Core {
         self.begun.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn load(&self, state: &[u8]) -> Result<()> {
+        if let Some(own) = state.strip_prefix(AU_OWN).and_then(|o| o.try_into().ok()) {
+            return self.unit.choose(i32::from_le_bytes(own));
+        }
         let own = state.strip_prefix(HEAD);
         self.unit
             .load(own.ok_or("its state is not one of an Audio Unit")?)
