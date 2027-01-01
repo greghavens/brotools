@@ -152,6 +152,12 @@ fn the_mix_is_bounced_from_the_sources_in_the_dialog() -> Result<()> {
         all.map(|s| s.1.clone()).collect::<Vec<_>>()
     };
     assert_eq!(named(&w), ["Master"]);
+    let mut preset = w.studio.freezer.preset();
+    preset.stems = true;
+    w.studio.preferences.bounce[4] = Some(preset);
+    w.frame(key(Button::Num5, start::START));
+    assert!(w.studio.freezer.mix.stems);
+    w.studio.freezer.mix.stems = false;
     // The dialog needs some frames to find its size.
     w.frame(vec![]);
     w.frame(vec![]);
