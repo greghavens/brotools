@@ -712,6 +712,8 @@ fn states(a: &TrackProps, b: &TrackProps) -> [(&'static str, bool); 17] {
         color,
         file_color,
         comments,
+        // They are still in the file.
+        comments_unread: _,
         delay,
         listen,
         automation,

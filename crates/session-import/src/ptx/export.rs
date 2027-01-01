@@ -593,6 +593,10 @@ pub fn export(
         if t.frozen.take().is_some() {
             lost.push("frozen audio. Its clips are there instead".into());
         }
+        let unread = std::mem::take(&mut t.props.comments_unread);
+        if unread && t.props.comments.is_empty() {
+            lost.push("comments, which could not be read".into());
+        }
         if t.props.within.take().is_some() {
             lost.push("place in a folder".into());
         }

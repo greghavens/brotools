@@ -213,6 +213,7 @@ fn prepared(
 fn plain_props(t: &Track) -> bool {
     let mut props = (*t.props).clone();
     props.comments.clear();
+    props.comments_unread = false;
     props.file_color = None;
     props.within = None;
     props == Default::default()
