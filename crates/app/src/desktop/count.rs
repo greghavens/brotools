@@ -104,7 +104,8 @@ impl Studio {
         let left = playing.map_or(0, |p| p.ctrl.waits.load(Relaxed));
         // As it began, wherever the cursor has gone since.
         let (beats, whole) = (self.counted.beats, self.counted.frames);
-        let beats = u128::from(left) * u128::from(beats);
+        // It can be quiet ahead of it.
+        let beats = u128::from(left.min(whole)) * u128::from(beats);
         Shown {
             counting: left > 0,
             text: match left {
