@@ -266,7 +266,7 @@ impl Preferences {
     }
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
     /// have saved them. Leaves a file alone that is there and cannot be read.
-    fn save(&self, page: &str, name: &str, value: Value) -> Result<()> {
+    pub(super) fn save(&self, page: &str, name: &str, value: Value) -> Result<()> {
         self.change(|_| serde_json::json!({ page: { name: value } }))
     }
     /// The same for whatever is made of the newest file, in one go.
