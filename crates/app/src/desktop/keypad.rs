@@ -92,9 +92,14 @@ pub(super) enum Mode {
     Classic,
     #[default]
     Transport,
+    Shuttle,
 }
 impl Mode {
-    pub const ALL: [(Self, &str); 2] = [(Self::Classic, "classic"), (Self::Transport, "transport")];
+    pub const ALL: [(Self, &str); 3] = [
+        (Self::Classic, "classic"),
+        (Self::Transport, "transport"),
+        (Self::Shuttle, "shuttle"),
+    ];
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Choices {
@@ -115,6 +120,7 @@ impl Default for Choices {
 #[derive(Default)]
 pub(super) struct Keypad {
     pub choices: Choices,
+    shuttle: Option<(f64, bool)>,
     /// The number of a location as far as it is typed, and when that was.
     typed: Option<(String, f64)>,
     /// What the keys so far have begun.
@@ -467,6 +473,24 @@ type Begun = (Way, Mode, bool, Option<Pad>);
 fn begun_id() -> egui::Id {
     egui::Id::new("what the keypad has begun")
 }
+fn shuttle_id() -> egui::Id {
+    egui::Id::new("held shuttle digits")
+}
+fn rate(mask: u16) -> Option<(f64, bool)> {
+    let held = |n: u8| mask & (1u16 << n) != 0;
+    if held(0) {
+        return Some((1., true));
+    }
+    for (middle, normal, slow) in [(2, 0.25, 0.0625), (5, 1., 0.5), (8, 4., 2.)] {
+        let direction = match (held(middle - 1), held(middle + 1)) {
+            (true, false) => -1.,
+            (false, true) => 1.,
+            _ => continue,
+        };
+        return Some((direction * if held(middle) { slow } else { normal }, false));
+    }
+    None
+}
 fn take(ctx: &egui::Context, enter: bool) {
     let window = ctx.input_mut(|i| {
         let new = |e: &egui::Event| matches!(e, egui::Event::Key { repeat: false, .. });
@@ -477,11 +501,18 @@ fn take(ctx: &egui::Context, enter: bool) {
     if window {
         ctx.data_mut(|d| d.insert_temp(automation_id(), true));
     }
+    let shuttle = ctx
+        .data(|d| d.get_temp::<Begun>(begun_id()))
+        .is_some_and(|b| b.1 == Mode::Shuttle);
     if is_typed_in(ctx) {
+        if shuttle {
+            ctx.data_mut(|d| d.remove::<u16>(shuttle_id()));
+        }
         return;
     }
-    // They do not wait, or a later key could end the lock ahead of them.
-    take_strokes(ctx);
+    if !shuttle {
+        take_strokes(ctx);
+    }
     let [before, now] = focus(ctx);
     if is_unsure(ctx) {
         wait(ctx, |e| sign(e).is_some());
@@ -496,38 +527,75 @@ fn take(ctx: &egui::Context, enter: bool) {
     let begun = ctx.data(|d| d.get_temp::<Begun>(begun_id()));
     let (mut way, mode, recalled, mut last) = begun.unwrap_or_default();
     let mut typed = false;
+    let mut mask = ctx
+        .data(|d| d.get_temp::<u16>(shuttle_id()))
+        .unwrap_or_default();
     ctx.input_mut(|i| {
-        i.events.retain(|e| match pad(e) {
-            // What it types goes with the key that was taken.
-            _ if std::mem::take(&mut typed) && matches!(e, egui::Event::Text(_)) => false,
-            Some((Pad::Enter, _)) if !enter => true,
-            Some((pad, repeat)) => {
-                if !repeat {
-                    (way, last) = (way.after(pad, mode, recalled), None);
-                    new.push((pad, guards.of(e)));
+        i.events.retain(|e| {
+            if shuttle {
+                match e {
+                    egui::Event::Key {
+                        physical_key: Some(place),
+                        pressed: false,
+                        ..
+                    } => {
+                        if let Some((_, Pad::Digit(n))) = PADS.iter().find(|p| p.0 == *place) {
+                            mask &= !(1u16 << n);
+                        }
+                    }
+                    egui::Event::WindowFocused(false)
+                    | egui::Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    } => mask = 0,
+                    _ => {}
                 }
-                false
             }
-            None => match sign(e) {
-                // It is still held down.
-                Some((pad, true)) if last == Some(pad) => {
-                    typed = true;
+            match pad(e) {
+                // What it types goes with the key that was taken.
+                _ if std::mem::take(&mut typed) && matches!(e, egui::Event::Text(_)) => false,
+                Some((Pad::Digit(n), repeat))
+                    if shuttle && !matches!(way, Way::Point | Way::Number) =>
+                {
+                    let held = guards.of(e);
+                    if !repeat && !held.asked && !held.took {
+                        mask |= 1u16 << n;
+                    }
                     false
                 }
-                Some((pad, false)) if way.takes(pad) => {
-                    (way, last) = (way.after(pad, mode, recalled), Some(pad));
-                    typed = true;
-                    new.push((pad, guards.of(e)));
+                Some((Pad::Enter, _)) if !enter => true,
+                Some((pad, repeat)) => {
+                    if !repeat {
+                        (way, last) = (way.after(pad, mode, recalled), None);
+                        new.push((pad, guards.of(e)));
+                    }
                     false
                 }
-                Some((_, false)) => {
-                    last = None;
-                    true
-                }
-                _ => true,
-            },
+                None => match sign(e) {
+                    // It is still held down.
+                    Some((pad, true)) if last == Some(pad) => {
+                        typed = true;
+                        false
+                    }
+                    Some((pad, false)) if way.takes(pad) => {
+                        (way, last) = (way.after(pad, mode, recalled), Some(pad));
+                        typed = true;
+                        new.push((pad, guards.of(e)));
+                        false
+                    }
+                    Some((_, false)) => {
+                        last = None;
+                        true
+                    }
+                    _ => true,
+                },
+            }
         });
     });
+    if shuttle {
+        ctx.data_mut(|d| d.insert_temp(shuttle_id(), mask));
+    }
     ctx.data_mut(|d| d.insert_temp(begun_id(), (way, mode, recalled, last)));
     if !new.is_empty() {
         ctx.data_mut(|d| {
@@ -562,7 +630,25 @@ impl Studio {
     /// false while a dialog or a recording holds the session. Returns whether
     /// one of them stops a recording then.
     pub(super) fn run_pads(&mut self, ctx: &egui::Context, free: bool) -> bool {
-        self.shuttle_keys(ctx);
+        let active = self.keypad.choices.mode == Mode::Shuttle
+            && free
+            && !self.records_now()
+            && !self.keypad.held.asked
+            && !self.keypad.held.took;
+        let mask = ctx.data_mut(|d| {
+            if !active {
+                d.remove::<u16>(shuttle_id());
+            }
+            d.get_temp::<u16>(shuttle_id()).unwrap_or_default()
+        });
+        let next = rate(mask);
+        if self.keypad.shuttle != next {
+            self.keypad.shuttle = next;
+            self.held_shuttle(next);
+        }
+        if self.keypad.choices.mode != Mode::Shuttle {
+            self.shuttle_keys(ctx);
+        }
         let all = ctx.data_mut(|d| d.remove_temp::<Vec<(Pad, Held)>>(pressed_id()));
         if ctx
             .data_mut(|d| d.remove_temp::<bool>(automation_id()))
@@ -595,7 +681,10 @@ impl Studio {
             (Mode::Classic, Pad::Digit(n), typed) => {
                 self.keep_typing(typed.unwrap_or_default(), n, now);
             }
-            (Mode::Transport, Pad::Digit(n), Some(typed)) => self.keep_typing(typed, n, now),
+            (Mode::Transport | Mode::Shuttle, Pad::Digit(n), Some(typed)) => {
+                self.keep_typing(typed, n, now)
+            }
+            (Mode::Shuttle, Pad::Digit(_), None) => {}
             (Mode::Transport, Pad::Digit(n), None) => return self.transport_key(n, free),
             (_, Pad::Point, Some(typed)) if !typed.is_empty() => {
                 self.recall_number(&typed, free);
@@ -755,7 +844,7 @@ pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
     for (n, (mode, name)) in [
         (Some(Mode::Classic), "Classic"),
         (Some(Mode::Transport), "Transport"),
-        (None, "Shuttle"),
+        (Some(Mode::Shuttle), "Shuttle"),
     ]
     .into_iter()
     .enumerate()
@@ -786,8 +875,11 @@ pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
     let speed = egui::DragValue::new(&mut own.lock_percent)
         .range(50..=800)
         .suffix("%");
-    ui.put(at(124., 435., 78.), speed)
-        .on_hover_text("Shuttle Lock speed for keypad 9");
+    ui.add_enabled_ui(own.mode != Mode::Shuttle, |ui| {
+        ui.put(at(124., 435., 78.), speed)
+    })
+    .inner
+    .on_hover_text("Shuttle Lock speed for keypad 9");
 }
 
 #[cfg(test)]
