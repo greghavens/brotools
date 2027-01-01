@@ -54,12 +54,28 @@ pub fn cues(
     let events = events.unwrap_or_default();
     let place = |frame: u64| i128::from(frame) + i128::from(later);
     let real = || notes.iter().enumerate().filter(|(_, n)| n.stop > n.start);
+    let mut modes = BTreeMap::<(u8, u64), Vec<usize>>::new();
+    for (i, e) in events.iter().enumerate().filter(|_| whole) {
+        if e.status >> 4 == 11 && matches!(e.data[0], 120 | 123..=127) {
+            modes
+                .entry((e.status & 15, score.frame_at_tick(e.tick)?))
+                .or_default()
+                .push(i);
+        }
+    }
     // The end of a note, and its event if that is where it lies.
     let end = |note: &Note| -> Result<(u64, usize)> {
         let own = note.off.and_then(|n| Some((n, events.get(n)?)));
         let own = own.filter(|(_, e)| whole && matches!(e.status >> 4, 8 | 9));
         let Some((n, event)) = own else {
-            return Ok((note.stop, if whole { usize::MAX } else { 0 }));
+            let mode = modes
+                .get(&(note.channel, note.stop))
+                .and_then(|v| v.get(v.partition_point(|i| *i <= note.on)))
+                .copied();
+            return Ok((
+                note.stop,
+                if whole { mode.unwrap_or(usize::MAX) } else { 0 },
+            ));
         };
         let at = score.frame_at_tick(event.tick)?;
         let inside = (note.start..=note.stop).contains(&at);
