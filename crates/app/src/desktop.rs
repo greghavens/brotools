@@ -3180,6 +3180,7 @@ impl Studio {
             (rulers::Units::Bars, self.show.bars),
             (rulers::Units::Minutes, self.show.minutes),
             (rulers::Units::Timecode, self.show.timecode),
+            (rulers::Units::Feet, self.show.feet),
             (rulers::Units::Samples, self.show.samples),
         ];
         let main = shows.iter().find(|s| s.1 && s.0 == self.units);
@@ -3245,6 +3246,7 @@ impl Studio {
         let plain = (C::from_gray(45), C::from_gray(208));
         let none = !(self.show.minutes
             || self.show.timecode
+            || self.show.feet
             || self.show.samples
             || self.show.tempo
             || self.show.keys
@@ -3272,6 +3274,13 @@ impl Studio {
             let marks = rulers::timecodes(view.clone(), &bars, most);
             ruler("Timecode", plain.0, plain.1, &marks);
             if dynamic && main == Some(rulers::Units::Timecode) {
+                strip = Some(ruler("", plain.0, plain.1, &[]));
+            }
+        }
+        if self.show.feet {
+            let marks = rulers::feet(view.clone(), &bars, most);
+            ruler("Feet+Frames", plain.0, plain.1, &marks);
+            if dynamic && main == Some(rulers::Units::Feet) {
                 strip = Some(ruler("", plain.0, plain.1, &[]));
             }
         }
