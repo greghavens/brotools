@@ -3305,9 +3305,9 @@ fn equipment_in_an_insert_is_heard_in_time() -> Result<()> {
     );
     assert!(made.unwrap_err().to_string().contains("real time"));
     let doc = room.studio.doc.as_mut().unwrap();
-    doc.tracks[0].frozen = Some(brotools_engine::Frozen {
+    doc.tracks[1].frozen = Some(brotools_engine::Frozen {
         made: 1,
-        inserts: doc.tracks[0].inserts.len(),
+        inserts: doc.tracks[1].inserts.len(),
         lead: 0,
         shift: 0,
         clips: vec![],
@@ -3316,7 +3316,7 @@ fn equipment_in_an_insert_is_heard_in_time() -> Result<()> {
     assert!(doc.hardware_used().is_empty());
     assert!(!room.studio.needs_real_time());
     let doc = room.studio.doc.as_mut().unwrap();
-    doc.tracks[0].frozen = None;
+    doc.tracks[1].frozen = None;
     doc.tracks[0].inserts.push(Insert::to_hardware("Comp"));
     doc.outputs = vec![output_at("Phones", 2)];
     let words = room.studio.gear_words().join("\n");
