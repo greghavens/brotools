@@ -86,7 +86,10 @@ impl Studio {
     pub(super) fn rolled(&self) -> std::ops::Range<u64> {
         // An empty one stays behind when the cursor moves.
         let range = self.timeline_range();
-        range.unwrap_or(self.cursor..self.cursor)
+        // Apart from the Edit selection a point is where playback comes back to.
+        let at = self.began.filter(|_| self.split.is_some());
+        let at = at.unwrap_or(self.cursor);
+        range.unwrap_or(at..at)
     }
     /// Sets the pre-roll or the post-roll from the cursor.
     pub(super) fn point_rolls(&mut self) {
