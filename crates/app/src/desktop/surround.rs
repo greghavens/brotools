@@ -52,6 +52,9 @@ impl Grip {
         rides: &mut Vec<Axis>,
     ) {
         let delta = mouse - self.start;
+        if keys.shift && self.horizontal.is_none() && delta == egui::Vec2::ZERO {
+            return;
+        }
         let point = if keys.command {
             self.origin + delta * 0.1
         } else {
@@ -95,6 +98,9 @@ fn fine_rear_motion_locks_height_and_leaves_depth_alone() {
     };
     let mut rides = Vec::new();
     let keys = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+    grip.move_to(View::Rear, start, keys, &mut at, &mut rides);
+    assert!(rides.is_empty());
+    assert_eq!(grip.horizontal, None);
     grip.move_to(View::Rear, vec2(0.51, 1.), keys, &mut at, &mut rides);
     assert_eq!(rides, [Axis::Height]);
     assert_eq!(
