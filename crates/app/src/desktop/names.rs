@@ -89,12 +89,16 @@ fn optional(ui: &mut egui::Ui, name: &str, text: &mut Option<String>) {
     let edit = TextEdit::singleline(text.as_mut().unwrap_or(&mut none));
     ui.add_enabled_ui(on, |ui| ui.add_sized(WIDE, edit));
 }
+pub(super) type Rule = (BatchRename, Option<bool>);
+pub(super) type Slots = [Option<Rule>; 8];
 /// The same dialog for tracks and for clips. Those have an `order` to be numbered in: that of
 /// the timeline, or of the list.
 pub(super) fn batch(
     ui: &mut egui::Ui,
     how: &mut BatchRename,
-    order: Option<&mut bool>,
+    mut order: Option<&mut bool>,
+    slots: &Slots,
+    save: &mut Option<(usize, Rule)>,
     ok: &mut bool,
     done: &mut bool,
 ) {
@@ -112,6 +116,35 @@ pub(super) fn batch(
     if order.is_none() {
         ui.heading("Batch Track Rename");
     }
+    ui.horizontal(|ui| {
+        ui.menu_button("Load Preset", |ui| {
+            for (i, slot) in slots.iter().enumerate() {
+                if ui
+                    .add_enabled(
+                        slot.is_some(),
+                        egui::Button::new(format!("Preset {}", i + 1)),
+                    )
+                    .clicked()
+                    && let Some((rule, timeline)) = slot
+                {
+                    how.clone_from(rule);
+                    if let (Some(to), Some(from)) = (order.as_deref_mut(), timeline) {
+                        *to = *from;
+                    }
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button("Save Preset", |ui| {
+            for (i, slot) in slots.iter().enumerate() {
+                let verb = if slot.is_some() { "Replace" } else { "Save" };
+                if ui.button(format!("{verb} Preset {}", i + 1)).clicked() {
+                    *save = Some((i, (how.clone(), order.as_deref().copied())));
+                    ui.close();
+                }
+            }
+        });
+    });
     let r = &mut how.replace;
     ui.checkbox(&mut r.on, "Replace");
     ui.add_enabled_ui(r.on, |ui| {
