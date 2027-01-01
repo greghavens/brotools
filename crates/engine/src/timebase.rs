@@ -10,8 +10,9 @@ use super::*;
 use elastic::Bend;
 use midi::{Clock, Event, Score};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     ops::Range,
+    sync::atomic::AtomicBool,
 };
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,6 +376,44 @@ impl Session {
     ) -> Result<()> {
         self.settle_by(before, Some((project, pool)))
     }
+    /// The recordings of all clips that are stretched once the tempo changes.
+    fn to_stretch(&self) -> BTreeMap<&Path, Option<&str>> {
+        let own = |t: &usize| {
+            let free = self.tracks[*t].frozen.is_none();
+            self.elastic(*t).0.is_some() && self.by_ticks(*t) && free
+        };
+        let clips = (0..self.tracks.len()).filter(own);
+        let clips = clips.flat_map(|t| &self.tracks[t].clips);
+        fn files(clip: &Clip) -> Vec<(&Path, Option<&str>)> {
+            match &clip.props.warp {
+                Some(warp) => warp.files().chain(warp.cut_files()).collect(),
+                None => clip.files().collect(),
+            }
+        }
+        clips.flat_map(files).collect()
+    }
+    /// Whether a change of tempo has all that it needs of the recordings.
+    pub fn stretch_ready(&self, project: &Path, pool: &MediaPool) -> bool {
+        let known = |path: &&Path| pool.is_searched(&parent(project).join(path), self.sample_rate);
+        self.to_stretch().keys().all(known)
+    }
+    /// Reads and searches them, which is nothing for a window. `stop` ends it.
+    pub fn prepare_stretch(
+        &self,
+        project: &Path,
+        pool: &mut MediaPool,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        for (path, hash) in self.to_stretch() {
+            let full = parent(project).join(path);
+            let full = full
+                .canonicalize()
+                .map_err(|e| format!("{}: {e}", full.display()))?;
+            let audio = pool.open(full, self.sample_rate, hash, true)?;
+            pool.begins(&audio, self.sample_rate, stop)?;
+        }
+        Ok(())
+    }
     /// Clips of tracks by ticks that wait for `process_clips` to write their files.
     pub fn to_render(&self) -> Vec<(usize, usize)> {
         let waits = |t: &usize| {
@@ -491,7 +530,7 @@ impl Session {
         }
     }
     /// Whether the tempo is written in both in the very same way.
-    fn says_tempo(&self, other: &Self) -> bool {
+    pub fn says_tempo(&self, other: &Self) -> bool {
         fn said(doc: &Session) -> impl Iterator<Item = (u64, &[u8])> {
             let song = doc.song.iter().flat_map(|s| &s.events);
             let midi = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
@@ -572,14 +611,21 @@ impl Session {
                 _ => track.each_line(&mut |line| shift_line(line, &go))?,
             }
         }
-        // Once all sides are at home.
+        // Once all sides are at home. Where the tempo changes, before or after, as frames
+        // of each home.
+        let mut ways = BTreeMap::new();
         let mut done = BTreeSet::new();
         for (&(t, _), (_, tempo)) in homes.iter().filter(|h| h.0.1 == Part::Stretched) {
             for c in 0..self.tracks[t].clips.len() {
-                if **tempo != now && !done.contains(&(t, c)) {
-                    let media = media.as_mut().map(|(path, pool)| (*path, &mut **pool));
-                    done.extend(self.bend((t, c), (&tempo.clock()?, &to), media)?);
+                if **tempo == now || done.contains(&(t, c)) {
+                    continue;
                 }
+                let way = match ways.entry(Arc::as_ptr(tempo)) {
+                    Entry::Occupied(own) => own.into_mut(),
+                    Entry::Vacant(own) => own.insert(Course::new(tempo.clock()?, &to)?),
+                };
+                let media = media.as_mut().map(|(path, pool)| (*path, &mut **pool));
+                done.extend(self.bend((t, c), way, media)?);
             }
         }
         for (&(t, _), (home, _)) in homes.iter().filter(|h| *h.1.1 == now) {
@@ -729,31 +775,21 @@ impl Session {
     fn bend(
         &mut self,
         own: (usize, usize),
-        (from, to): (&Clock, &Clock),
+        way: &Course,
         media: Option<(&Path, &mut MediaPool)>,
     ) -> Result<Vec<(usize, usize)>> {
         let all = self.sides_of(own).unwrap_or_else(|_| vec![own]);
         let clip = &self.tracks[own.0].clips[own.1];
         let named = format!("{} on {}", clip.title(), self.tracks[own.0].name);
-        // Where the tempo changes, before or after.
-        let turns = |clock: &Clock| {
-            let ticks = clock.segments.iter().map(|s| i128::from(s.0) * 2);
-            let frames = ticks.map(|tick| clock.frame_at(tick, 2));
-            frames
-                .filter_map(Result::transpose)
-                .collect::<Result<Vec<_>>>()
-        };
-        let mut bends = turns(from)?;
-        for frame in turns(to)? {
-            bends.push(there(to, from, frame)?);
-        }
+        let go = |frame: u64| there(&way.from, way.to, frame);
         let (start, end) = (clip.start, clip.end());
-        let (new, last) = (there(from, to, start)?, there(from, to, end)?);
-        let mut inside = bends.iter().filter(|b| (start..end).contains(b));
+        let (new, last) = (go(start)?, go(end)?);
+        let inside = &way.turns[way.turns.partition_point(|t| *t < start)..];
+        let inside = &inside[..inside.partition_point(|t| *t < end)];
         let by = new.wrapping_sub(start);
         let same = |frame: u64, to: u64| to.wrapping_sub(frame) == by;
-        let whole =
-            same(end, last) && inside.all(|b| there(from, to, *b).is_ok_and(|t| same(*b, t)));
+        let straight = |b: &u64| go(*b).is_ok_and(|to| same(*b, to));
+        let whole = same(end, last) && inside.iter().all(straight);
         if whole {
             for (t, c) in &all {
                 self.tracks[*t].clips[*c].start = new;
@@ -764,26 +800,49 @@ impl Session {
         // As places of its file, from where the session begins.
         let file = clip.offset as i64;
         let zero = file - start as i64;
-        let ahead = there(from, to, 0)? as i64;
+        let ahead = go(0)? as i64;
         let goes = |at: i64| {
             let to = match u64::try_from(at - zero) {
-                Ok(frame) => there(from, to, frame).map_or(i64::MAX / 4, |f| f as i64),
+                Ok(frame) => go(frame).map_or(i64::MAX / 4, |f| f as i64),
                 Err(_) => ahead + at - zero,
             };
             to - new as i64 + file
         };
-        let mut bends = bends.iter().map(|b| *b as i64 + zero).collect::<Vec<_>>();
-        bends.push(zero);
-        bends.sort_unstable();
         let bend = Bend {
             start: new,
             goes: &goes,
-            turns: &bends,
+            zero,
+            turns: &way.turns,
             sounds: &[],
         };
         let bent = self.bend_clip(project, pool, own, bend);
         bent.map_err(|e| format!("{named} cannot follow the tempo: {e}"))?;
         Ok(all)
+    }
+}
+/// From the clock of a home to that of now, with the frames of the home where either of
+/// them changes its tempo, in order.
+struct Course<'a> {
+    from: Clock,
+    to: &'a Clock,
+    turns: Vec<u64>,
+}
+impl<'a> Course<'a> {
+    fn new(from: Clock, to: &'a Clock) -> Result<Self> {
+        let frames = |clock: &Clock| {
+            let ticks = clock.segments.iter().map(|s| i128::from(s.0) * 2);
+            let frames = ticks.map(|tick| clock.frame_at(tick, 2));
+            frames
+                .filter_map(Result::transpose)
+                .collect::<Result<Vec<_>>>()
+        };
+        let mut turns = frames(&from)?;
+        for frame in frames(to)? {
+            turns.push(there(to, &from, frame)?);
+        }
+        turns.sort_unstable();
+        turns.dedup();
+        Ok(Self { from, to, turns })
     }
 }
 /// No two points may come to one frame that were apart.
