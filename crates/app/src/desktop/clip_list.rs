@@ -143,6 +143,8 @@ pub(super) enum Dialog {
         left: Vec<(Row, String)>,
         named: Vec<(Row, String)>,
     },
+    /// How, and whether numbers go by the timeline.
+    Batch(Box<(brotools_engine::BatchRename, bool)>),
     Spot {
         held: Held,
         onto: Option<usize>,
@@ -160,6 +162,7 @@ pub(super) enum Do {
     Offline,
     Clear,
     Rename,
+    Batch,
 }
 impl Bin {
     /// Another session has other clips. How the list shows them stays.
@@ -382,6 +385,7 @@ impl Bin {
         ui.separator();
         item(ui, any, "Clear…", Do::Clear);
         item(ui, any, "Rename…", Do::Rename);
+        item(ui, any, "Batch Rename…", Do::Batch);
         let rest = [
             "Auto Rename…",
             "Time Stamp…",
@@ -741,16 +745,17 @@ impl Studio {
                     if !on {
                         bin.chosen = BTreeSet::from([shown.row.clone()]);
                     }
-                    for (name, what) in [("Clear…", Do::Clear), ("Rename…", Do::Rename)] {
+                    for (name, what) in [
+                        ("Clear…", Do::Clear),
+                        ("Rename…", Do::Rename),
+                        ("Batch Rename…", Do::Batch),
+                    ] {
                         if ui.button(name).clicked() {
                             ui.close();
                             act = Some(what);
                         }
                     }
-                    menus::later(
-                        ui,
-                        &["Batch Rename…", "Time Stamp…", "Spot to Edit Insertion"],
-                    );
+                    menus::later(ui, &["Time Stamp…", "Spot to Edit Insertion"]);
                     menus::later(ui, &["Compact…", "Export Clip Definitions…"]);
                     menus::later(ui, &["Export Clips as Files…"]);
                 });
@@ -901,6 +906,10 @@ impl Studio {
             Do::ClearFind => bin.find.clear(),
             Do::Clear => bin.dialog = Some(Dialog::Clear(false)),
             Do::Rename if rows.is_empty() => {}
+            Do::Batch if rows.is_empty() => {
+                self.status = "Error · select clips in the Clip List first".into();
+            }
+            Do::Batch => bin.dialog = Some(Dialog::Batch(Box::new((Default::default(), true)))),
             Do::Rename => {
                 let left = rows.into_iter().rev();
                 let left = left.map(|row| (row.clone(), row.name));
@@ -982,6 +991,26 @@ impl Studio {
         self.clip_list.chosen = chosen;
         Ok(())
     }
+    /// Files on the disk keep their names.
+    fn batch_listed(&mut self, how: &brotools_engine::BatchRename, timeline: bool) -> Result<()> {
+        let rows = self.listed_rows();
+        let shown = self.clip_list.rows.iter();
+        let mut shown = shown.filter(|s| rows.contains(&s.row)).collect::<Vec<_>>();
+        if timeline {
+            // Those on no track come last, as they stand in the list.
+            shown.sort_by_key(|s| {
+                let doc = self.doc.as_ref();
+                let place =
+                    |&(t, c): &(usize, usize)| Some((doc?.tracks.get(t)?.clips.get(c)?.start, t));
+                let first = s.spots.iter().filter_map(place).min();
+                (first.is_none(), first)
+            });
+        }
+        let names = shown.iter().map(|s| s.row.name.as_str());
+        let names = how.run(&names.collect::<Vec<_>>())?;
+        let named = shown.iter().map(|s| s.row.clone()).zip(names).collect();
+        self.rename_listed(named)
+    }
     pub(super) fn clip_list_dialog(&mut self, ctx: &egui::Context) {
         use edit_dialogs::{at, first, label, press, sized};
         let Some(mut dialog) = self.clip_list.dialog.take() else {
@@ -993,6 +1022,7 @@ impl Studio {
             Dialog::Find(_) => "Find Clips",
             Dialog::Clear(_) => "Clear Clips",
             Dialog::Rename { .. } => "Name",
+            Dialog::Batch(_) => "Batch Clip Rename",
             Dialog::Spot { .. } => "Spot Dialog",
         };
         let (rows, units) = (self.listed_rows().len(), self.units);
@@ -1059,6 +1089,14 @@ impl Studio {
                     done |= press(ui, at(ui, 126., 140., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 126., 225., 17., 78.), "OK", true);
                 }),
+                Dialog::Batch(how) => {
+                    let inner = egui::Frame::NONE.inner_margin(12);
+                    inner.show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        let (how, timeline) = &mut **how;
+                        names::batch(ui, how, Some(timeline), &mut ok, &mut done);
+                    });
+                }
                 Dialog::Spot { typed, .. } => sized(ui, 96., 302., |ui| {
                     let scale = match units {
                         rulers::Units::Bars => "Bars|Beats",
@@ -1089,6 +1127,13 @@ impl Studio {
                 Ok(())
             }
             Dialog::Clear(all) => self.clear_listed(all),
+            Dialog::Batch(how) => {
+                let done = self.batch_listed(&how.0, how.1);
+                if done.is_err() {
+                    self.clip_list.dialog = Some(Dialog::Batch(how));
+                }
+                done
+            }
             Dialog::Rename {
                 mut left,
                 mut named,
