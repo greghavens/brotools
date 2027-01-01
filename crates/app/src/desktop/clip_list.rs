@@ -1504,7 +1504,60 @@ impl Studio {
             return;
         }
         let onto = first.map(|r| r.0);
-        self.plan_outline(onto, to.1);
+        let keys = zooming::clicked_with(ui.ctx());
+        let aligned = !self.held_clips.files && start::is_held(keys) && !keys.alt && !keys.shift;
+        let refuse = |ui: &egui::Ui, studio: &mut Studio, why: &str| {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+            if ui.input(zooming::released).is_some() {
+                studio.held_clips.clear();
+                studio.status = format!("Error · {why}");
+            }
+        };
+        let landing = if aligned {
+            let cursor = self.insertion();
+            let selection = self.time_range().unwrap_or(cursor..cursor);
+            if keys.command {
+                let clips = &self.held_clips.clips;
+                let mut lengths = clips.iter().map(|(c, _)| c.frames);
+                let duration = if self.clip_list.in_a_row {
+                    if onto.is_none() {
+                        // New tracks group clips by width before laying them left to right.
+                        let total = |wide| {
+                            clips
+                                .iter()
+                                .filter(|c| c.1 == wide)
+                                .try_fold(0_u64, |n, c| n.checked_add(c.0.frames))
+                        };
+                        total(false).zip(total(true)).map(|(a, b)| a.max(b))
+                    } else {
+                        lengths.try_fold(0_u64, u64::checked_add)
+                    }
+                } else {
+                    lengths.max()
+                };
+                let Some(start) = duration.and_then(|n| selection.end.checked_sub(n)) else {
+                    return refuse(ui, self, "The aligned clips would start before the session");
+                };
+                start
+            } else {
+                selection.start
+            }
+        } else {
+            to.1
+        };
+        self.plan_outline(onto, landing);
+        if aligned
+            && self.mode == tools::Mode::Shuffle
+            && let Some((_, Ok(seats))) = &self.held_clips.outline
+            && (seats.first().is_some_and(|s| s.at != landing)
+                || (!self.clip_list.in_a_row && seats.iter().any(|s| s.at != landing)))
+        {
+            return refuse(
+                ui,
+                self,
+                "Shuffle would move these clips away from the insertion. Choose Slip to align them.",
+            );
+        }
         let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
         let p = ui.painter().with_clip_rect(lanes);
         let draw = |row: Rect, start: u64, frames: u64, ink: C| {
@@ -1534,7 +1587,7 @@ impl Studio {
             Some(Err(_)) => {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
                 if let (Some((_, row)), Some((clip, _))) = (first, self.held_clips.clips.first()) {
-                    draw(*row, to.1, clip.frames, C::from_rgb(220, 70, 60));
+                    draw(*row, landing, clip.frames, C::from_rgb(220, 70, 60));
                 }
             }
             None => {}
@@ -1543,7 +1596,7 @@ impl Studio {
             return;
         }
         let held = self.put_down(ui.ctx());
-        self.let_go_of(held, onto, to.1);
+        self.let_go_of(held, onto, landing);
     }
     /// Escape gives up a drag, and so does an edit that took place meanwhile.
     fn check_held(&mut self, ctx: &egui::Context) {
