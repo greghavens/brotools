@@ -181,6 +181,14 @@ fn flags_are_dragged_in_the_ruler_alone_or_together() -> Result<()> {
     let to = ruler(&other, 0.2);
     let (_, range, _) = pull(ruler(&other, 0.1), to, Modifiers::NONE);
     assert!(range.start.abs_diff(4800) < 60 && range.end.abs_diff(9600) < 60);
+    let length = range.end - range.start;
+    let (_, slide, cursor) = pull(ruler(&other, 0.2), ruler(&other, 0.5), Modifiers::ALT);
+    assert_eq!((slide.end - slide.start, cursor), (length, slide.start));
+    assert!(slide.start.abs_diff(19200) < 100, "{slide:?}");
+    let (_, resized, cursor) = pull(ruler(&other, 0.4), ruler(&other, 0.3), Modifiers::NONE);
+    assert_eq!((resized.end, cursor), (slide.end, resized.start));
+    assert!(resized.start.abs_diff(14400) < 60);
+    assert_eq!(w.studio.time_range(), Some(resized));
     Ok(())
 }
 #[test]
