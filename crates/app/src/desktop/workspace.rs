@@ -565,7 +565,7 @@ impl Workspace {
             }
             let count = self.rows.len();
             ui.label(
-                RichText::new(format!("{count} items"))
+                RichText::new(audio_io::counted(count, "item"))
                     .size(11.)
                     .color(LABEL),
             );
