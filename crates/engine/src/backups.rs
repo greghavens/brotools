@@ -129,6 +129,9 @@ pub struct Revision {
     entry: Made,
 }
 impl Revision {
+    pub fn is_named_version(&self) -> bool {
+        self.entry.file.starts_with("brotools-backup-version-")
+    }
     pub fn label(&self) -> &str {
         self.entry.label.as_deref().unwrap_or_default()
     }
@@ -210,6 +213,54 @@ impl Revision {
     }
 }
 impl super::Session {
+    /// Snapshot the last saved native document. Only automatic backups go
+    /// into LIST, which alone grants permission to prune files.
+    pub fn name_saved_version(project: &Path, name: &str) -> Result<Revision> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_control) || name.chars().count() > 128 {
+            return Err("Enter a version name of up to 128 printable characters".into());
+        }
+        let _lock = turn(project)?;
+        if !project.symlink_metadata()?.is_file() {
+            return Err("Choose a saved native session".into());
+        }
+        let bytes = std::fs::read(project)?;
+        let saved: Self = serde_json::from_slice(&bytes)?;
+        if saved.version != 1 {
+            return Err("Unsupported session version".into());
+        }
+        let mut all = Self::revisions(project)?
+            .into_iter()
+            .rev()
+            .map(|r| r.entry)
+            .collect::<Vec<_>>();
+        if all
+            .iter()
+            .filter_map(|e| e.label.as_ref())
+            .any(|s| s.eq_ignore_ascii_case(name))
+        {
+            return Err("That version name is already in use".into());
+        }
+        let home = parent(project);
+        let mut temp = tempfile::Builder::new()
+            .prefix("brotools-backup-version-")
+            .suffix(".json")
+            .tempfile_in(home)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        let path = temp.into_temp_path();
+        let mut entry = Made::new(&path, &bytes).ok_or("Cannot index this version")?;
+        entry.label = Some(name.to_owned());
+        all.push(entry.clone());
+        write(&index(project, HISTORY)?, &all)?;
+        path.keep()?;
+        Ok(Revision {
+            project: project.to_owned(),
+            home: home.to_owned(),
+            entry,
+        })
+    }
+
     pub fn revisions(project: &Path) -> Result<Vec<Revision>> {
         let home = parent(project);
         let list = index(project, HISTORY)?;
