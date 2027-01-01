@@ -131,7 +131,7 @@ impl Command {
     fn takes_audio(&self) -> bool {
         match self {
             Self::Consolidate | Self::Smooth(_) | Self::Fade(_) | Self::Crossfade => true,
-            Self::ClearGain | Self::Gain(_) | Self::GainOf(..) => true,
+            Self::ClearGain | Self::Gain(_) => true,
             Self::Strip(..) | Self::Conform(_) => true,
             Self::ToMain => true,
             Self::Loop(_, fade) => fade.is_some(),
@@ -277,7 +277,7 @@ pub(super) struct Area {
     hidden: bool,
 }
 /// Whether clips or the groups they are in lie on hidden tracks.
-fn hidden(doc: &Session, clips: &Clips) -> Result<bool> {
+pub(super) fn hidden(doc: &Session, clips: &Clips) -> Result<bool> {
     if clips.is_empty() {
         return Ok(false);
     }
