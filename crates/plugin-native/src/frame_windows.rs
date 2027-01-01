@@ -207,7 +207,7 @@ impl Frame {
                     self.size = size;
                     return Some(Event::Size(size));
                 }
-                Event::Close => return Some(Event::Close),
+                other => return Some(other),
             }
         }
     }
