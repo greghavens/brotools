@@ -671,6 +671,7 @@ impl<'a> Import<'a> {
                     ppq,
                     events: vec![],
                     spread: vec![],
+                    was: vec![],
                 }));
             }
             let score = Score::compile(&probe)?;
