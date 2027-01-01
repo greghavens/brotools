@@ -448,7 +448,7 @@ pub(super) enum Change {
     /// The patterns of the drum machine.
     Steps(usize, Box<Sequence>),
 }
-fn automation_keys(keys: egui::Modifiers) -> Option<bool> {
+pub(super) fn automation_keys(keys: egui::Modifiers) -> Option<bool> {
     let view = egui::Modifiers::COMMAND | start::START;
     if start::exact(keys, view) {
         Some(false)
@@ -458,7 +458,7 @@ fn automation_keys(keys: egui::Modifiers) -> Option<bool> {
         None
     }
 }
-fn automation_click(ui: &egui::Ui) -> Option<bool> {
+pub(super) fn automation_click(ui: &egui::Ui) -> Option<bool> {
     if !ui.is_enabled() {
         return None;
     }
@@ -926,9 +926,11 @@ impl Studio {
                         }
                         (_, _, Some(insert)) if insert.foreign.is_some() => {
                             if look.rack.own.sliders {
-                                hosts::sliders(ui, insert, plugs.as_ref());
+                                hosts::slider_controls(ui, insert, plugs.as_ref(), true)
+                                    .map(|(id, enable)| Wish::Parameter(id, enable))
+                            } else {
+                                None
                             }
-                            None
                         }
                         (_, _, insert) => {
                             words(ui, insert.as_deref());
