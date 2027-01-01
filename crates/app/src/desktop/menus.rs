@@ -323,6 +323,18 @@ impl Studio {
                     self.editors.properties = instrument;
                     ui.close();
                 }
+                if ui
+                    .add_enabled(
+                        instrument.is_some(),
+                        egui::Button::new("MIDI Playback Values…"),
+                    )
+                    .clicked()
+                {
+                    if let Some(track) = instrument {
+                        self.preview_midi(track);
+                    }
+                    ui.close();
+                }
                 ui.menu_button("MIDI Operations", |ui| {
                     let mut item = |ui: &mut egui::Ui, name, keys, page| {
                         let button = key_table::button(ui, name, keys);
