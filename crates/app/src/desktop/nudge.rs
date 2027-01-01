@@ -52,9 +52,14 @@ impl Value {
     /// Where a place goes, or nothing ahead of the session. What it is off a
     /// line of the scale it stays off.
     pub fn from(self, at: u64, later: bool, bars: &Bars) -> Option<u64> {
-        let move_by = |by: u64| match later {
-            true => at.checked_add(by),
-            false => at.checked_sub(by),
+        u64::try_from(self.reach(at, later, bars)?).ok()
+    }
+    /// The same, and ahead of the session it goes on as its first bar is.
+    pub fn reach(self, at: u64, later: bool, bars: &Bars) -> Option<i128> {
+        let now = i128::from(at);
+        let move_by = |by: u64| {
+            let by = i128::from(by);
+            Some(if later { now + by } else { now - by })
         };
         let rate = u64::from(bars.rate().max(1));
         match self {
@@ -64,7 +69,9 @@ impl Value {
                 let (code, hz) = (bars.code, bars.rate().max(1));
                 if n % 100 == 0 {
                     let by = i64::from(n / 100);
-                    return code.step(at, if later { by } else { -by }, hz);
+                    let to = code.step(at, if later { by } else { -by }, hz);
+                    let ahead = || now - i128::from(code.rate.sample_of(u64::from(n / 100), hz));
+                    return Some(to.map_or_else(|| ahead().min(-1), i128::from));
                 }
                 // The length of a second of frames is exact enough for parts.
                 let many = u64::from(code.rate.count());
@@ -73,7 +80,7 @@ impl Value {
             }
             Self::Bars(n) => {
                 let away = bars.bars_away(at, n, later);
-                bars.along(at, away, later)
+                bars.reach(at, away, later)
             }
             Self::Note(part, feel) => {
                 let (times, parts) = match feel {
@@ -82,7 +89,7 @@ impl Value {
                     Feel::Triplet => (2, 3),
                 };
                 let ticks = 4 * bars.ppq() * times;
-                bars.along(at, (ticks, part * parts), later)
+                bars.reach(at, (ticks, part * parts), later)
             }
         }
     }
