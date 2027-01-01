@@ -407,6 +407,8 @@ pub(super) struct Surfaces {
     pub(super) ids: Vec<u64>,
     next: u64,
     held: Vec<(usize, Target)>,
+    /// Hands on master faders, with the track that each of them took, if there was one.
+    mains: Vec<(usize, Option<u64>)>,
     /// When a knob without a touch sensor last turned.
     turned: Option<Instant>,
     pub(super) wide: std::collections::BTreeMap<u64, Wide>,
@@ -435,11 +437,16 @@ impl Surfaces {
     }
     /// A hand is on a control, so its edit is not finished.
     pub fn holding(&self) -> bool {
-        !self.held.is_empty() || self.turned.is_some_and(|t| t.elapsed() < REST)
+        let main = self.mains.iter().any(|m| m.1.is_some());
+        main || !self.held.is_empty() || self.turned.is_some_and(|t| t.elapsed() < REST)
     }
     /// This fader tells when it is touched and let go, and is touched now.
     pub fn feels(&self, desk: usize, id: u64) -> bool {
         self.holds(desk, Target::Track(id))
+    }
+    /// The same for the master fader, while it has this track.
+    pub fn leads(&self, desk: usize, id: u64) -> bool {
+        self.mains.contains(&(desk, Some(id)))
     }
     /// Whether a hand is on the fader that has this.
     pub fn holds(&self, desk: usize, on: Target) -> bool {
@@ -671,29 +678,33 @@ impl Studio {
             // Even behind a dialog, or a later Play would record.
             self.tape.ready = false;
         }
-        // The master fader of a desk is that of the stereo master, if that has one.
-        let master = self.doc.as_ref();
-        let master = master.and_then(|d| d.master_of(&brotools_engine::MasterPath::Main));
-        let master = master.and_then(|i| self.surfaces.ids.get(i).copied());
-        let event = match (event, master.map(Target::Track)) {
-            (
-                Event::Touch {
-                    on: Target::Master,
-                    held,
-                },
-                Some(on),
-            ) => Event::Touch { on, held },
-            (
-                Event::Fader {
-                    on: Target::Master,
-                    position,
-                },
-                Some(on),
-            ) => Event::Fader { on, position },
-            (event, _) => event,
-        };
         // Holds are followed in every state, or one could last for ever.
         match event {
+            // A hand stays on the track that it took, whichever has the stereo master by
+            // the time it lets go.
+            Event::Touch {
+                on: Target::Master,
+                held,
+            } => {
+                if let Some(n) = self.surfaces.mains.iter().position(|m| m.0 == desk)
+                    && let (_, Some(id)) = self.surfaces.mains.remove(n)
+                {
+                    self.let_go(|own, _| own == Hand::Main(desk, id));
+                }
+                if held {
+                    let id = self.main_track();
+                    self.surfaces.mains.push((desk, id));
+                    if free
+                        && let Some((id, i)) =
+                            id.and_then(|id| Some((id, self.surfaces.track(id)?)))
+                    {
+                        self.by(Hand::Main(desk, id), |studio| {
+                            studio.touch(i, riding::What::Volume)
+                        });
+                    }
+                }
+                return;
+            }
             Event::Touch { on, held } => {
                 self.surfaces.held.retain(|h| *h != (desk, on));
                 let hand = match on {
@@ -756,6 +767,15 @@ impl Studio {
             _ if !free => return,
             _ => {}
         }
+        // Whatever way a desk asks for a control, the track has to have it.
+        let asks = match event {
+            Event::Strip { track, key } | Event::Set { track, key, .. } => Some((track, key)),
+            Event::Pan { track, .. } | Event::PanTo { track, .. } => Some((track, StripKey::Pot)),
+            _ => None,
+        };
+        if asks.is_some_and(|(id, key)| !self.has_key(id, key)) {
+            return;
+        }
         if self.heed_knobs(desk, event) {
             return;
         }
@@ -766,6 +786,17 @@ impl Studio {
             } => self.by(Hand::Desk(desk, id), |studio| {
                 studio.turn(id, |t| t.gain = mix::gain_at(position));
             }),
+            Event::Fader {
+                on: Target::Master,
+                position,
+            } => {
+                let held = self.surfaces.mains.iter().find(|m| m.0 == desk);
+                if let Some(id) = held.map_or_else(|| self.main_track(), |m| m.1) {
+                    self.by(Hand::Main(desk, id), |studio| {
+                        studio.turn(id, |t| t.gain = mix::gain_at(position));
+                    });
+                }
+            }
             Event::Pan { track, ticks } => {
                 self.surfaces.turned = Some(Instant::now());
                 self.surfaces.wide.remove(&track);
@@ -810,6 +841,23 @@ impl Studio {
             }
             _ => {}
         }
+    }
+    /// The number of the Master Fader of the stereo master.
+    fn main_track(&self) -> Option<u64> {
+        let main = brotools_engine::MasterPath::Main;
+        let i = self.doc.as_ref()?.master_of(&main)?;
+        self.surfaces.ids.get(i).copied()
+    }
+    /// Whether this track has what such a button or knob is for.
+    fn has_key(&self, id: u64, key: StripKey) -> bool {
+        let track = self.surfaces.track(id);
+        let track = self
+            .doc
+            .as_ref()
+            .zip(track)
+            .and_then(|(d, i)| d.tracks.get(i));
+        !track.is_some_and(Track::is_master)
+            || matches!(key, StripKey::Select | StripKey::Insert | StripKey::Auto)
     }
     /// Does this with that hand in place of the one in the window.
     fn by(&mut self, hand: Hand, work: impl FnOnce(&mut Self)) {
@@ -888,12 +936,7 @@ impl Studio {
         let Some(i) = self.surfaces.track(id) else {
             return;
         };
-        let doc = self.doc.as_ref();
-        let master = doc
-            .and_then(|d| d.tracks.get(i))
-            .is_some_and(Track::is_master);
         match key {
-            StripKey::Mute | StripKey::Solo | StripKey::Arm | StripKey::Pot if master => {}
             StripKey::Mute => self.turn(id, |t| t.mute = !t.mute),
             StripKey::Solo => self.answer(i, tracks::Ask::Solo(solo::Press::Toggle)),
             StripKey::Select => {
@@ -1268,10 +1311,15 @@ impl Studio {
         if let Some(n) = remove {
             self.surfaces.desks.remove(n);
             self.surfaces.held.clear();
+            self.surfaces.mains.clear();
             self.surfaces.reach.clear();
             let own = |hand| match hand {
                 Hand::Window | Hand::Send(_) | Hand::Plugin(_) | Hand::Own(..) => false,
-                Hand::Desk(..) | Hand::Knob(..) | Hand::Fader(..) | Hand::Turn(..) => true,
+                Hand::Main(..)
+                | Hand::Desk(..)
+                | Hand::Knob(..)
+                | Hand::Fader(..)
+                | Hand::Turn(..) => true,
             };
             self.let_go(|hand, _| own(hand));
             self.surfaces.winding = None;
