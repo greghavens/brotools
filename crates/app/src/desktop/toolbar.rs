@@ -129,6 +129,18 @@ impl Studio {
                 }
                 Part::Meters => self.output_meter(ui, o + vec2(0., 17.), false),
                 Part::Sync => {
+                    let word = |ui: &mut egui::Ui, place: Rect, look: Key<'_>| {
+                        let press = key(ui, place, look);
+                        text(
+                            ui,
+                            place.center(),
+                            Align2::CENTER_CENTER,
+                            10.,
+                            LABEL,
+                            look.name,
+                        );
+                        press
+                    };
                     let help = self.online_words();
                     let lit = self.sync.online && (self.follows_code() || arm::blink(ui));
                     let look = Key::new("Online", &help)
