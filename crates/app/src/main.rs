@@ -756,6 +756,11 @@ impl Renderer {
                 // rendering the same timeline for exactly the outgoing ramp.
                 old.retiring = true;
                 old.ctrl.left.store(old.player.position() + 1, Relaxed);
+            } else if self.edit {
+                // The old renderer enters its ordinary stop ramp. Match it
+                // with a fade from zero when transport commands supersede
+                // the aligned handoff. No live input is fed to the old one.
+                self.change();
             }
         }
     }
