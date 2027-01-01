@@ -39,7 +39,7 @@ pub enum Kind {
     Control,
     /// Control at the rate of audio, which stays at zero here.
     Voltage,
-    /// Events, with so much room. None ever come. Without room it is left alone.
+    /// Events, with so much room. Only places in the session come. Without room it is left alone.
     Events(usize),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +56,8 @@ pub struct Port {
     pub aside: bool,
     /// It says how late the plug-in is.
     pub latency: bool,
+    /// Its events can say where the session is.
+    pub place: bool,
     pub least: f64,
     pub most: f64,
     pub start: f64,
@@ -378,9 +380,16 @@ fn ports(facts: &Facts, of: &Term, names: &mut Room) -> Result<Vec<Port>> {
             return Err(format!("two of its ports are called {symbol}").into());
         }
         let optional = is("connectionOptional");
+        let position = named(
+            "http://lv2plug.in/ns/ext/atom#supports",
+            "http://lv2plug.in/ns/ext/time#Position",
+        );
+        let wanted = position && input && room <= EVENTS;
         let kind = match kind {
             // It is left alone, wherever it leads.
-            None | Some(Kind::Events(_)) if optional => Kind::Events(0),
+            None | Some(Kind::Events(_)) if optional && !(wanted && kind.is_some()) => {
+                Kind::Events(0)
+            }
             Some(Kind::Events(room)) if room > EVENTS => {
                 return Err(format!("its port {symbol} asks for {room} bytes").into());
             }
@@ -421,6 +430,7 @@ fn ports(facts: &Facts, of: &Term, names: &mut Room) -> Result<Vec<Port>> {
                 .take(LONG)
                 .collect(),
             aside: is("isSideChain") || aside,
+            place: position,
             latency: is("reportsLatency") || for_host("latency"),
             least,
             most,

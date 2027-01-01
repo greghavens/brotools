@@ -3,9 +3,10 @@
 use super::{
     Frame,
     keep::{Status, seconds},
+    told::Tale,
     wire::{BLOCK, Block},
 };
-use brotools_engine::plugins::Outside;
+use brotools_engine::plugins::{Now, Outside};
 use rtrb::{Consumer, Producer};
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
@@ -52,6 +53,7 @@ pub struct Far {
     /// The block that is being filled, and how far it is.
     fill: Block,
     at: usize,
+    tale: Tale,
     /// The number of the first block since the last jump.
     first: u64,
     /// What came back, by the end of its number.
@@ -87,6 +89,7 @@ impl Far {
                 ..Block::default()
             },
             at: 0,
+            tale: Tale::default(),
             first: 0,
             back: vec![Back::default(); ROOM].into(),
             heard: None,
@@ -146,6 +149,7 @@ impl Outside for Far {
             if self.at == 0 {
                 self.turn_over();
             }
+            self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;
             let dry = self.dry.step(*frame);
             *frame = match &self.heard {
@@ -168,6 +172,9 @@ impl Outside for Far {
                 self.fill.number += 1;
             }
         }
+    }
+    fn tell(&mut self, now: Option<&Now>) {
+        self.tale.tell(now, self.at, &mut self.fill.places);
     }
     fn ready(&self) -> bool {
         self.status.is_ready()

@@ -3,7 +3,7 @@
 use super::{
     Frame, Result,
     helper::News,
-    wire::{BLOCK, Kind, Knob, STATE, Saved},
+    wire::{BLOCK, Kind, Knob, Places, STATE, Saved},
 };
 use std::{
     collections::VecDeque,
@@ -30,6 +30,8 @@ pub trait Unit: Send {
     }
     /// Sets one of them, from the next block on. Called just ahead of one.
     fn set(&mut self, _id: u32, _value: f64) {}
+    /// Where the next block lies in the session. Called ahead of each.
+    fn place(&mut self, _: &Places) {}
     /// An error is the end of it. If only this block has failed, it is no number.
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()>;
     fn reset(&mut self) {}

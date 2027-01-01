@@ -147,7 +147,13 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{
+            AtomicU64,
+            Ordering::{self, Relaxed},
+        },
+    },
 };
 mod writing;
 pub use wav::{
@@ -637,7 +643,7 @@ impl Session {
         if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
             let beats = self.beats(&score, end)?;
             graph.attach(&parts, &plugins::beats(&beats));
-            if self.follows_tempo() {
+            if self.follows_tempo() || self.hosts_others() {
                 graph.attach_tempo(&Arc::new(score.tempo_map(self)));
             }
             for (i, t) in self.tracks.iter().enumerate() {
@@ -672,6 +678,7 @@ impl Session {
             end,
             pos: 0,
             playing: false,
+            records: Arc::default(),
             rate: self.sample_rate,
             fed: false,
             live: false,
@@ -717,6 +724,11 @@ impl Session {
     fn follows_tempo(&self) -> bool {
         let mut all = self.tracks.iter().flat_map(|t| &t.inserts);
         all.any(plugins::Insert::follows_tempo)
+    }
+    /// Whether any plug-in of others plays in it.
+    fn hosts_others(&self) -> bool {
+        let mut all = self.tracks.iter().flat_map(|t| &t.inserts);
+        all.any(|i| i.outside.is_some())
     }
     /// What clicks follow, where there are any.
     fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
@@ -988,6 +1000,25 @@ struct Region {
     /// Plays this channel of the recording on both sides.
     channel: Option<usize>,
 }
+/// The frames of the session that a take records, which can change while it plays.
+#[derive(Default)]
+pub struct TakeSpan(AtomicU64, AtomicU64);
+impl TakeSpan {
+    /// From this frame on.
+    pub fn begin(&self, from: u64) {
+        // None are between the two.
+        self.0.store(from, Ordering::Relaxed);
+        self.1.store(u64::MAX, Ordering::Release);
+    }
+    /// Up to this frame.
+    pub fn end(&self, to: u64) {
+        self.1.store(to, Ordering::Release);
+    }
+    fn now(&self) -> (u64, u64) {
+        let to = self.1.load(Ordering::Acquire);
+        (self.0.load(Ordering::Relaxed), to)
+    }
+}
 /// Frames of the session one after the other, which go round in a loop.
 #[derive(Clone, Copy, Debug)]
 pub struct Rolling {
@@ -1020,6 +1051,8 @@ pub struct Player {
     end: u64,
     pos: u64,
     playing: bool,
+    /// What is recorded to it, for plug-ins that want to know.
+    records: Arc<TakeSpan>,
     rate: u32,
     /// Audio has entered the plug-ins since they were last silenced.
     fed: bool,
@@ -1625,6 +1658,17 @@ impl Player {
         self.seek(self.pos);
         Ok(())
     }
+    /// A take records these frames of the session. Call it ahead of playback.
+    pub fn record(&mut self, what: &Arc<TakeSpan>) {
+        self.records = what.clone();
+        if let Some(keys) = &mut self.keys {
+            keys.player_mut().records = what.clone();
+        }
+    }
+    /// The first frame that is recorded by now, and the one behind the last.
+    pub fn records(&self) -> (u64, u64) {
+        self.records.now()
+    }
     /// Continue from the current position. Echoes in flight carry on.
     pub fn play(&mut self) {
         let at = self.locate(self.pos);
@@ -1893,6 +1937,10 @@ impl Player {
         if let Some(graph) = &mut self.graph {
             self.fed |= graph.processed;
             graph.clear(master.len());
+            // A player for a file never rolls.
+            let plays = self.playing || !self.live;
+            let cycle = self.repeat.as_ref().map(|r| (r.start, r.end));
+            graph.stand(plays, self.records.now(), cycle, self.pos);
         }
         let out = &mut *master;
         let next = self.pos + out.len() as u64;

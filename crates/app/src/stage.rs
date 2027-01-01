@@ -719,6 +719,7 @@ impl Stage {
                 .as_ref()
                 .filter(|p| p.wait == 0 && !p.retiring && !p.aside);
             let rolls = on.and_then(|p| p.player.rolls());
+            let records = on.map_or((0, 0), |p| p.player.records());
             let plays = on.filter(|p| p.playing);
             let plays = plays.map(|p| (p.player.latency(), p.player.end()));
             let coder = self.coder.as_mut().and_then(|c| c.1.as_mut());
@@ -744,7 +745,7 @@ impl Stage {
             let voices = [(&mut self.voice, true), (&mut self.before, false)];
             for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
                 if let Some(voice) = voice {
-                    voice.strips.rolls = rolls;
+                    (voice.strips.rolls, voice.strips.records) = (rolls, records);
                     let spare = [&mut one[..count], &mut two[..count]];
                     voice
                         .strips

@@ -6,6 +6,7 @@
 //! What can be long, as the state of a plug-in, comes in parts. Others may come
 //! between two of them, so that audio never waits for it.
 use super::{Frame, Result};
+pub use brotools_engine::plugins::Spot;
 use std::{
     collections::BTreeSet,
     io::{Read, Write},
@@ -13,7 +14,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -23,6 +24,12 @@ pub const TEXT: usize = 1024;
 /// Longest delay a plug-in may have, in frames.
 pub const LATEST: u32 = 1 << 20;
 const AUDIO: usize = 12 + BLOCK * 8;
+/// A place in the session: where in the block it counts from, and all that is told of it.
+const SPOT: usize = 72;
+/// So many can be told of in one block. Of more the last ones count.
+pub const SPOTS: usize = 4;
+/// What plug-ins are told of the session, behind the audio.
+const PLACES: usize = 1 + SPOTS * SPOT;
 /// The most controls a plug-in may have.
 pub const KNOBS: usize = 8192;
 /// The longest name of one, in bytes. Longer ones are only shown shorter.
@@ -207,6 +214,47 @@ pub struct Block {
     /// Counts the jumps of playback. Nothing sounds across one.
     pub turn: u32,
     pub audio: [Frame; BLOCK],
+    pub places: Places,
+}
+/// Where the samples of a block lie in the session. Each place counts from its sample up
+/// to the next one. Without any they lie nowhere.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Places {
+    all: [(u8, Spot); SPOTS],
+    count: u8,
+}
+impl Places {
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+    pub fn note(&mut self, at: usize, spot: Spot) {
+        let same = self.all().last().is_some_and(|l| usize::from(l.0) == at);
+        match usize::from(self.count) {
+            _ if same => {}
+            SPOTS => self.all.rotate_left(1),
+            _ => self.count += 1,
+        }
+        self.all[usize::from(self.count) - 1] = (at as u8, spot);
+    }
+    pub fn all(&self) -> &[(u8, Spot)] {
+        &self.all[..self.count.into()]
+    }
+    /// The block in pieces that each go on from one place, as samples from and to.
+    pub fn pieces(&self) -> impl Iterator<Item = (std::ops::Range<usize>, Option<Spot>)> + use<> {
+        let own = *self;
+        let first = own.all().first().map_or(BLOCK, |p| p.0.into());
+        let ahead = (first > 0).then_some((0..first, None));
+        let count = usize::from(own.count);
+        ahead.into_iter().chain((0..count).map(move |n| {
+            let (at, spot) = own.all[n];
+            let next = if n + 1 < count {
+                own.all[n + 1].0.into()
+            } else {
+                BLOCK
+            };
+            (usize::from(at)..next, Some(spot))
+        }))
+    }
 }
 impl Default for Block {
     fn default() -> Self {
@@ -214,6 +262,7 @@ impl Default for Block {
             number: u64::MAX,
             turn: 0,
             audio: [[0.; 2]; BLOCK],
+            places: Places::default(),
         }
     }
 }
@@ -283,7 +332,7 @@ pub enum Answer {
 
 /// Writes a message at once, through a buffer that is used again.
 fn send(to: &mut impl Write, kind: u8, fill: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
-    let mut all = Vec::with_capacity(5 + AUDIO.max(HEAD + PART));
+    let mut all = Vec::with_capacity(5 + (AUDIO + PLACES).max(HEAD + PART));
     all.extend([kind, 0, 0, 0, 0]);
     fill(&mut all);
     let length = u32::try_from(all.len() - 5)?;
@@ -296,6 +345,28 @@ fn put_audio(all: &mut Vec<u8>, block: &Block) {
     all.extend(block.turn.to_le_bytes());
     let samples = block.audio.iter().flatten();
     all.extend(samples.flat_map(|x| x.to_le_bytes()));
+}
+/// Always as long, whatever of it counts.
+fn put_places(all: &mut Vec<u8>, places: &Places) {
+    let end = all.len() + PLACES;
+    all.push(places.count);
+    for (at, spot) in places.all() {
+        let turns = [spot.plays, spot.records, spot.cycle.is_some()];
+        all.push(*at);
+        all.extend(spot.frame.to_le_bytes());
+        for x in [spot.quarter, spot.tempo, spot.bar] {
+            all.extend(x.to_le_bytes());
+        }
+        all.extend((spot.bars as i32).to_le_bytes());
+        all.push(spot.count);
+        all.push(spot.unit.trailing_zeros() as u8);
+        all.push((0..3).map(|n| u8::from(turns[n]) << n).sum());
+        for (frame, quarter) in spot.cycle.unwrap_or_default() {
+            all.extend(frame.to_le_bytes());
+            all.extend(quarter.to_le_bytes());
+        }
+    }
+    all.resize(end, 0);
 }
 /// For whoever reads what went wrong, and only that.
 fn short(text: &str) -> &[u8] {
@@ -346,6 +417,50 @@ impl Body {
             }
         }
         Ok(block)
+    }
+    fn places(&self) -> Result<Places> {
+        let [count] = self.part(AUDIO)?;
+        if usize::from(count) > SPOTS {
+            return Err("a block has too many places".into());
+        }
+        let mut own = Places {
+            count,
+            ..Places::default()
+        };
+        for (n, (place, spot)) in own.all[..count.into()].iter_mut().enumerate() {
+            let from = AUDIO + 1 + n * SPOT;
+            let whole = |at: usize| self.part(from + at).map(i64::from_le_bytes);
+            let real = |at: usize| match self.part(from + at).map(f64::from_le_bytes) {
+                Ok(x) if !x.is_finite() => Err("a place is no number".into()),
+                other => other,
+            };
+            let [at, own] = [0, 39].map(|n| self.part::<1>(from + n).map(|b| b[0]));
+            let [count, unit] = self.part(from + 37)?;
+            let (at, own) = (at?, own?);
+            if usize::from(at) >= BLOCK || unit > 16 {
+                return Err("a place makes no sense".into());
+            }
+            *place = at;
+            *spot = Spot {
+                frame: whole(1)?,
+                quarter: real(9)?,
+                tempo: real(17)?,
+                bar: real(25)?,
+                bars: i32::from_le_bytes(self.part(from + 33)?).into(),
+                count,
+                unit: 1 << unit,
+                plays: own & 1 != 0,
+                records: own & 2 != 0,
+                cycle: match own & 4 {
+                    0 => None,
+                    _ => Some([(whole(40)?, real(48)?), (whole(56)?, real(64)?)]),
+                },
+            };
+        }
+        match own.all().is_sorted_by(|a, b| a.0 < b.0) {
+            true => Ok(own),
+            false => Err("the places of a block are out of order".into()),
+        }
     }
     fn text(&self, at: usize) -> Result<String> {
         let text = self.0.get(at..).ok_or("a message is cut short")?;
@@ -493,7 +608,10 @@ impl Ask {
                     values.iter().for_each(|v| put_value(all, *v));
                 })
             }
-            Self::Audio(block) => send(to, 2, |all| put_audio(all, block)),
+            Self::Audio(block) => send(to, 2, |all| {
+                put_audio(all, block);
+                put_places(all, &block.places);
+            }),
             Self::Set(id, value, edit) => send(to, 3, |all| {
                 put_value(all, (*id, *value));
                 all.extend(edit.to_le_bytes());
@@ -505,7 +623,7 @@ impl Ask {
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
             1 => (10..=14 + TEXT + STATE + KNOBS * SET).contains(&length),
-            2 => length == AUDIO,
+            2 => length == AUDIO + PLACES,
             3 => length == EDIT,
             4 => length == 8,
             5 => length == 0,
@@ -530,7 +648,10 @@ impl Ask {
                     values: values.map(|at| body.value(at)).collect::<Result<_>>()?,
                 }
             }
-            2 => Self::Audio(body.audio()?),
+            2 => Self::Audio(Block {
+                places: body.places()?,
+                ..body.audio()?
+            }),
             4 => Self::Save(u64::from_le_bytes(body.part(0)?)),
             5 => Self::End,
             _ => {

@@ -7,7 +7,7 @@
 use brotools_hosting::{
     Frame, Result,
     clap::MOST,
-    wire::{BLOCK, KNOBS, STATE},
+    wire::{BLOCK, KNOBS, STATE, Spot},
 };
 use std::{
     ffi::{CStr, CString, c_char, c_void},
@@ -17,7 +17,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Mutex, PoisonError,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -41,6 +41,7 @@ const LATENCY: u32 = 12;
 const MOST_FRAMES: u32 = 14;
 const TAIL: u32 = 20;
 const CALLBACK: u32 = 23;
+const HOST: u32 = 27;
 const PRESET: u32 = 36;
 /// What a unit can tell that has changed.
 pub const FIGURES: u32 = 1;
@@ -57,6 +58,7 @@ const NO_PROPERTY: Status = -10879;
 const NO_CONNECTION: Status = -10876;
 const TOO_MANY: Status = -10874;
 const WRONG: Status = -50;
+const NOT_NOW: Status = -10863;
 /// Flags and kinds of a control.
 const CF_RELEASE: u32 = 1 << 4;
 const EXPERT: u32 = 1 << 26;
@@ -462,12 +464,160 @@ pub struct Control {
     pub hidden: bool,
     pub shows: bool,
 }
+/// Where the session is, for a unit that asks. It can do so from any thread, but only what
+/// it hears while it renders has to fit together.
+#[derive(Default)]
+struct Here {
+    /// Whether it is anywhere, plays, records, goes around, and has jumped or turned.
+    flags: AtomicU32,
+    meter: AtomicU32,
+    /// The frame, the quarter note, the tempo, the bar, and both ends of the loop.
+    all: [AtomicU64; 6],
+    /// Samples to the next quarter note.
+    next: AtomicU32,
+}
+const THERE: u32 = 1;
+const PLAYS: u32 = 2;
+const RECORDS: u32 = 4;
+const LOOPS: u32 = 8;
+const TURNS: u32 = 16;
+impl Here {
+    fn set(&self, spot: Option<&Spot>, rate: u32, goes_on: bool) {
+        let Some(spot) = spot else {
+            return self.flags.store(0, Relaxed);
+        };
+        let was = self.flags.load(Relaxed);
+        let bits = [
+            (spot.plays, PLAYS),
+            (spot.records, RECORDS),
+            (spot.cycle.is_some(), LOOPS),
+        ];
+        let bits = bits.iter().filter(|b| b.0).fold(THERE, |all, b| all | b.1);
+        let turns = !goes_on || (was ^ bits) & (THERE | PLAYS | RECORDS) != 0;
+        let [from, to] = spot.cycle.unwrap_or_default();
+        let all = [
+            spot.frame as f64,
+            spot.quarter,
+            spot.tempo,
+            spot.bar,
+            from.1,
+            to.1,
+        ];
+        for (own, x) in self.all.iter().zip(all) {
+            own.store(x.to_bits(), Relaxed);
+        }
+        let left = (spot.quarter.ceil() - spot.quarter) * 60. / spot.tempo * f64::from(rate);
+        self.next.store(left.round() as u32, Relaxed);
+        self.meter
+            .store(u32::from(spot.count) << 24 | spot.unit, Relaxed);
+        self.flags
+            .store(bits | if turns { TURNS } else { 0 }, Relaxed);
+    }
+    fn get(&self, n: usize) -> f64 {
+        f64::from_bits(self.all[n].load(Relaxed))
+    }
+}
+// SAFETY: a unit gives a place of its own for what it wants, or null.
+#[allow(unsafe_code)]
+unsafe fn say<T>(to: *mut T, what: T) {
+    if !to.is_null() {
+        unsafe { to.write(what) };
+    }
+}
+// SAFETY of these four: the unit calls them with the `Here` that it was given, which lives
+// longer than it, and with places as `say` wants them.
+#[allow(unsafe_code)]
+unsafe extern "C" fn beat(own: *mut c_void, beat: *mut f64, tempo: *mut f64) -> Status {
+    let own = unsafe { &*own.cast::<Here>() };
+    if own.flags.load(Relaxed) & THERE == 0 {
+        return NOT_NOW;
+    }
+    unsafe {
+        say(beat, own.get(1));
+        say(tempo, own.get(2));
+    }
+    0
+}
+#[allow(unsafe_code)]
+unsafe extern "C" fn bar(
+    own: *mut c_void,
+    next: *mut u32,
+    count: *mut f32,
+    unit: *mut u32,
+    start: *mut f64,
+) -> Status {
+    let own = unsafe { &*own.cast::<Here>() };
+    if own.flags.load(Relaxed) & THERE == 0 {
+        return NOT_NOW;
+    }
+    let meter = own.meter.load(Relaxed);
+    unsafe {
+        say(next, own.next.load(Relaxed));
+        say(count, (meter >> 24) as f32);
+        say(unit, meter & 0xff_ffff);
+        say(start, own.get(3));
+    }
+    0
+}
+#[allow(unsafe_code)]
+unsafe extern "C" fn state(
+    own: *mut c_void,
+    plays: *mut u8,
+    turns: *mut u8,
+    frame: *mut f64,
+    loops: *mut u8,
+    from: *mut f64,
+    to: *mut f64,
+) -> Status {
+    unsafe { both(own, plays, null_mut(), turns, frame, loops, from, to) }
+}
+#[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn both(
+    own: *mut c_void,
+    plays: *mut u8,
+    records: *mut u8,
+    turns: *mut u8,
+    frame: *mut f64,
+    loops: *mut u8,
+    from: *mut f64,
+    to: *mut f64,
+) -> Status {
+    let own = unsafe { &*own.cast::<Here>() };
+    let flags = own.flags.load(Relaxed);
+    if flags & THERE == 0 {
+        return NOT_NOW;
+    }
+    let is = |flag| u8::from(flags & flag != 0);
+    unsafe {
+        say(plays, is(PLAYS));
+        say(records, is(RECORDS));
+        say(turns, is(TURNS));
+        say(frame, own.get(0));
+        say(loops, is(LOOPS));
+        say(from, own.get(4));
+        say(to, own.get(5));
+    }
+    0
+}
+type Flag = *mut u8;
+type Real = *mut f64;
+/// What a unit can ask of its host.
+#[repr(C)]
+struct Asks {
+    own: *mut c_void,
+    beat: unsafe extern "C" fn(*mut c_void, Real, Real) -> Status,
+    bar: unsafe extern "C" fn(*mut c_void, *mut u32, *mut f32, *mut u32, Real) -> Status,
+    state: unsafe extern "C" fn(*mut c_void, Flag, Flag, Real, Flag, Real, Real) -> Status,
+    both: unsafe extern "C" fn(*mut c_void, Flag, Flag, Flag, Real, Flag, Real, Real) -> Status,
+}
 /// A unit. It has to be ended by `end`.
 pub struct Instance {
     unit: Handle,
     /// Both lie at their places until the unit has ended, which has their addresses.
     input: *mut Input,
     heard: *mut AtomicU32,
+    here: *mut Here,
     /// The next frame. Whoever has it renders.
     frame: Mutex<f64>,
 }
@@ -560,6 +710,7 @@ impl Instance {
                 start: 0.,
             })),
             heard: Box::into_raw(Box::new(AtomicU32::new(0))),
+            here: Box::into_raw(Box::new(Here::default())),
             frame: Mutex::new(0.),
         };
         for (id, _) in HEARD {
@@ -570,6 +721,19 @@ impl Instance {
                 AudioUnitAddPropertyListener(unit, id, hear, own.heard.cast());
             }
         }
+        let asks = Asks {
+            own: own.here.cast(),
+            beat,
+            bar,
+            state,
+            both,
+        };
+        // SAFETY: these are the functions that the headers say, and `here` lives until the
+        // unit has ended. Many do not take it, as they ask for nothing.
+        #[allow(unsafe_code)]
+        unsafe {
+            own.put(HOST, GLOBAL, &asks)
+        };
         Ok(own)
     }
     /// Ends it. Nothing else may use it any more.
@@ -588,6 +752,7 @@ impl Instance {
             AudioComponentInstanceDispose(unit);
             drop(Box::from_raw(self.input));
             drop(Box::from_raw(self.heard));
+            drop(Box::from_raw(self.here));
         }
         OPEN.fetch_sub(1, Relaxed);
     }
@@ -819,11 +984,19 @@ impl Instance {
         good(status, "it does not take back its state")
     }
 
-    /// Plays one block, with as many channels in and out as it was started with.
-    pub fn render(&self, audio: &mut [Frame; BLOCK], channels: [u32; 2]) -> Result<()> {
+    /// The next samples lie here in the session, and go on from the last ones or not.
+    pub fn place(&self, spot: Option<&Spot>, rate: u32, goes_on: bool) {
+        // SAFETY: it lives until `end`, which takes the instance for itself.
+        #[allow(unsafe_code)]
+        unsafe { &*self.here }.set(spot, rate, goes_on);
+    }
+    /// Plays a block or a part of one, with as many channels in and out as it was started
+    /// with.
+    pub fn render(&self, audio: &mut [Frame], channels: [u32; 2]) -> Result<()> {
+        let count = audio.len().min(BLOCK);
         let mut frame = self.frame.lock().unwrap_or_else(PoisonError::into_inner);
         let mut samples = Samples([[0.; BLOCK]; 2]);
-        for (n, own) in audio.iter().enumerate() {
+        for (n, own) in audio.iter().take(count).enumerate() {
             let [left, right] = *own;
             match channels[0] {
                 1 => samples.0[0][n] = (left + right) / 2.,
@@ -843,8 +1016,8 @@ impl Instance {
             flags: 1,
             none: 0,
         };
-        *frame += BLOCK as f64;
-        let long = BLOCK * 4;
+        *frame += count as f64;
+        let long = count * 4;
         let mut out = Samples([[0.; BLOCK]; 2]);
         let [left, right] = &mut out.0;
         let mut list = List {
@@ -864,7 +1037,7 @@ impl Instance {
         #[allow(unsafe_code)]
         unsafe {
             self.input.write(input);
-            let block = BLOCK as u32;
+            let block = count as u32;
             let status = AudioUnitRender(self.unit, &mut flags, &time, 0, block, &mut list);
             good(status, "it does not play")?;
             if list.count != channels[1] {
@@ -881,7 +1054,7 @@ impl Instance {
         if channels[1] == 1 {
             heard[1] = heard[0];
         }
-        for (n, own) in audio.iter_mut().enumerate() {
+        for (n, own) in audio.iter_mut().take(count).enumerate() {
             *own = [heard[0][n], heard[1][n]];
         }
         Ok(())
