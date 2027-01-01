@@ -102,6 +102,10 @@ fn beat_clock_tracks_tempo_loops_and_transport_without_notes() -> Result<()> {
     assert_eq!(port.got(), [vec![0xf8]]);
     heart.turn(Some((line(2, 2000, None), 100.)))?;
     assert_eq!(port.got(), [vec![0xfc], vec![0xfa], vec![0xf8]]);
+    heart.turn(Some((line(2, 2000, None), 5100.)))?;
+    assert_eq!(port.got(), vec![vec![0xf8]; 5]);
+    heart.turn(Some((line(2, 1000, None), 100.)))?;
+    assert_eq!(port.got(), [vec![0xfc], vec![0xfa], vec![0xf8]]);
     heart.turn(None)?;
     heart.turn(None)?;
     assert_eq!(port.got(), [vec![0xfc]]);
