@@ -61,6 +61,10 @@ const OVERLAPS: &str = "overlaps without a crossfade, where one clip ends and th
 const SIDES: &str = "clips with one channel of a stereo recording, which are left out";
 const WIDE: &str = "stereo clips on a mono track, which are left out";
 const EMPTY: &str = "clips that are silent behind a fade, which are left out";
+const RIGHTS: &str = "right sides of clips on a mono track, where they are not heard";
+const TURNED: &str = "clips with inverted polarity, which is not inverted there";
+const LOUD: &str = "clips above +36 dB, which are as loud as that there";
+const QUIET: &str = "clips below −100 dB, which are silent there";
 const LINES: &str = "clip gain lines, whose clips stay at the average level";
 const GAINS: &str = "clips with another gain than the rest, which have the same there";
 const NAMES: &str = "names of clips";
@@ -133,9 +137,9 @@ impl Piece {
     fn end(&self) -> u64 {
         self.clip.start + self.clip.frames
     }
-    /// What is heard where it overlaps with others.
-    fn rank(&self) -> (bool, i32) {
-        (!self.clip.muted, self.clip.props.layer)
+    /// Clips of one layer are heard together, so a silent one can give way.
+    fn sounds(&self) -> bool {
+        !self.clip.muted && self.clip.gain != 0.
     }
     /// The part between these, without the fades that are not whole in there.
     fn part(&self, from: u64, to: u64) -> Option<Self> {
@@ -166,7 +170,8 @@ impl Piece {
     }
 }
 
-/// A playlist of the format plays one clip at a time, and two in a crossfade.
+/// A playlist of the format plays one clip at a time, and two in a crossfade. What lies
+/// under higher layers is gone already.
 fn apart(all: Vec<Piece>, lost: &mut Losses) -> Vec<Piece> {
     // The longer one of two that start together is the first.
     let mut next = BTreeMap::new();
@@ -190,7 +195,7 @@ fn apart(all: Vec<Piece>, lost: &mut Losses) -> Vec<Piece> {
         }
         lost.add(OVERLAPS);
         let inside = last.end() > clip.end() || last.start() == clip.start();
-        let at = match last.rank().cmp(&clip.rank()) {
+        let at = match last.sounds().cmp(&clip.sounds()) {
             Ordering::Greater => last.end(),
             Ordering::Equal if !inside => clip.start() + shared / 2,
             _ => clip.start(),
@@ -209,24 +214,51 @@ fn apart(all: Vec<Piece>, lost: &mut Losses) -> Vec<Piece> {
     out
 }
 
-/// The average of a line over a clip.
+/// The average of a line over the frames of a clip, from the sum of each of its pieces.
 fn average(clip: &Clip) -> f32 {
     let (from, to) = (clip.offset, clip.offset + clip.frames);
     let line = &clip.props.line;
-    let level = |at: u64| {
-        let n = line.partition_point(|p| p.frame <= at);
-        let (Some(a), b) = (n.checked_sub(1).map(|n| &line[n]), line.get(n)) else {
-            return f64::from(line[0].gain);
+    let mut sum = 0.;
+    for n in 0..=line.len() {
+        // Ahead of the first point and behind the last one it stays as it is there.
+        let a = &line[n.saturating_sub(1)];
+        let b = line.get(n);
+        let begin = if n == 0 { 0 } else { a.frame }.max(from);
+        let end = b.map_or(u64::MAX, |b| b.frame).min(to);
+        if begin >= end {
+            continue;
+        }
+        let level = |at: u64| match b.filter(|_| n > 0 && !a.step) {
+            Some(b) => {
+                let part = (at - a.frame) as f64 / (b.frame - a.frame) as f64;
+                f64::from(a.gain) + f64::from(b.gain - a.gain) * part
+            }
+            None => a.gain.into(),
         };
-        let Some(b) = b.filter(|_| !a.step) else {
-            return a.gain.into();
-        };
-        let part = (at - a.frame) as f64 / (b.frame - a.frame) as f64;
-        f64::from(a.gain) + f64::from(b.gain - a.gain) * part
-    };
-    const STEPS: u64 = 1_000;
-    let all = (0..STEPS).map(|n| level(from + (to - from) * n / STEPS));
-    (all.sum::<f64>() / STEPS as f64) as f32
+        sum += (level(begin) + level(end - 1)) / 2. * (end - begin) as f64;
+    }
+    (sum / clip.frames as f64) as f32
+}
+
+/// The gain that the file can have. Zero is silence, and there is no other way to say that.
+fn level(clip: &mut Clip, lost: &mut Losses) {
+    if clip.gain < 0. {
+        clip.gain = -clip.gain;
+        lost.add(TURNED);
+    }
+    if clip.gain > MAX_CLIP_GAIN {
+        // Some of these are only 36 dB with their rounding.
+        if clip.gain > MAX_CLIP_GAIN * 1.0001 {
+            lost.add(LOUD);
+        }
+        clip.gain = MAX_CLIP_GAIN;
+    }
+    if levels::kept(clip.gain).is_none() {
+        if clip.gain > 0. {
+            lost.add(QUIET);
+        }
+        (clip.gain, clip.muted) = (1., true);
+    }
 }
 
 /// The clips as the file can have them. Files take no new clip gain lines, and some take
@@ -235,7 +267,8 @@ pub(super) fn clips(track: &mut Track, home: &Path, refusals: u8) -> Vec<String>
     let mut lost = Losses::default();
     let wide = track.pan.is_some_and(|p| p.right.is_some());
     let mut all = Vec::new();
-    for mut clip in std::mem::take(&mut track.clips) {
+    let parts = track.audible_parts();
+    for (mut clip, parts) in std::mem::take(&mut track.clips).into_iter().zip(parts) {
         if clip.props.channel.is_some() && two(&clip, home) {
             lost.add(SIDES);
             continue;
@@ -243,7 +276,9 @@ pub(super) fn clips(track: &mut Track, home: &Path, refusals: u8) -> Vec<String>
         clip.props.channel = None;
         if !wide {
             // Only the left input of such a track is heard.
-            clip.right = None;
+            if clip.right.take().is_some() {
+                lost.add(RIGHTS);
+            }
             if two(&clip, home) {
                 lost.add(WIDE);
                 continue;
@@ -265,19 +300,25 @@ pub(super) fn clips(track: &mut Track, home: &Path, refusals: u8) -> Vec<String>
                 lost.add(what);
             }
         }
+        if parts.iter().map(|p| p.end - p.start).sum::<u64>() < clip.frames {
+            lost.add(OVERLAPS);
+        }
+        for part in parts {
+            let mut clip = clip.clone();
+            clip.offset += part.start - clip.start;
+            (clip.start, clip.frames) = (part.start, part.end - part.start);
+            all.extend(Piece::of(clip, &mut lost));
+        }
+    }
+    let mut all = apart(all, &mut lost);
+    for clip in all.iter_mut().map(|p| &mut p.clip) {
         if refusals > 0 && !clip.props.line.is_empty() {
-            clip.gain *= average(&clip);
+            clip.gain *= average(clip);
             clip.props.line = Default::default();
             lost.add(LINES);
         }
-        clip.gain = clip.gain.min(MAX_CLIP_GAIN);
-        if levels::kept(clip.gain).is_none() {
-            // It is as quiet as silence.
-            (clip.gain, clip.muted) = (1., true);
-        }
-        all.extend(Piece::of(clip, &mut lost));
+        level(clip, &mut lost);
     }
-    let mut all = apart(all, &mut lost);
     if refusals > 1 {
         // The fader takes the gain that is heard for the longest time.
         let mut times = BTreeMap::<u32, u64>::new();
