@@ -68,6 +68,8 @@ pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 pub use outputs::{HardwareOutput, MOST_OUTPUTS};
 mod groove;
 mod pan;
+mod places;
+pub use places::{Configuration, Enabled, General, MOST_CONFIGURATIONS, Zoom};
 mod printing;
 pub use printing::{Device, Pace, Printing};
 mod performance;
@@ -218,7 +220,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<Box<Video>>,
 }
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub number: u32,
@@ -228,6 +230,9 @@ pub struct Location {
     pub end: Option<u64>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    /// What it recalls beside its place.
+    #[serde(default, skip_serializing_if = "General::is_plain")]
+    pub general: Box<General>,
 }
 
 impl Location {
@@ -238,6 +243,7 @@ impl Location {
                 || !numbers.insert(loc.number)
                 || loc.name.trim().is_empty()
                 || loc.end.is_some_and(|end| end <= loc.start)
+                || !loc.general.valid()
             {
                 return Err(format!("invalid or duplicate memory location {}", loc.number).into());
             }
