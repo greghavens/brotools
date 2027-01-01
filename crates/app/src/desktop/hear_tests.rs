@@ -3305,14 +3305,14 @@ fn equipment_in_an_insert_is_heard_in_time() -> Result<()> {
     );
     assert!(made.unwrap_err().to_string().contains("real time"));
     let doc = room.studio.doc.as_mut().unwrap();
-    doc.tracks[1].frozen = Some(brotools_engine::Frozen {
+    doc.tracks[1].frozen = Some(Box::new(brotools_engine::Frozen {
         made: 1,
         inserts: doc.tracks[1].inserts.len(),
         lead: 0,
         shift: 0,
         clips: vec![],
         more: vec![],
-    });
+    }));
     assert!(doc.hardware_used().is_empty());
     assert!(!room.studio.needs_real_time());
     let doc = room.studio.doc.as_mut().unwrap();
