@@ -350,6 +350,8 @@ fn enter_adds_a_location_or_plays() -> Result<()> {
     naming.press("E");
     assert!(naming.room.studio.memory.dialog.is_some());
     let captured = naming.room.studio.playback.as_ref().unwrap().ctrl.cursor();
+    naming.room.step(8);
+    assert!(naming.room.studio.playback.as_ref().unwrap().ctrl.cursor() > captured);
     naming.frame(vec![]);
     naming.press("E");
     assert_eq!(naming.locations(), 2);
