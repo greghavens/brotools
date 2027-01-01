@@ -179,6 +179,14 @@ impl What {
     pub fn on(self, lead: &Track, track: &Track) -> Option<Self> {
         self.playlist().on(lead, track).map(Self::from)
     }
+    /// The one that a hand on this moves there. Insert Bypass goes by the slot, as the
+    /// attributes of a group have it, and as it does while nothing plays.
+    fn led(self, lead: &Track, track: &Track) -> Option<Self> {
+        match self {
+            Self::Plugin(_, plugs::BYPASSED) => Some(self),
+            _ => self.on(lead, track),
+        }
+    }
     /// Where the plug-in in this slot is on a track that follows this one.
     pub fn slot_on(slot: usize, lead: &Track, track: &Track) -> Option<usize> {
         let own = Self::Plugin(slot.try_into().ok()?, plugs::BYPASSED).on(lead, track)?;
@@ -1529,7 +1537,7 @@ impl Studio {
         };
         let mut began = false;
         for n in doc.followers(i, what.attribute()) {
-            let Some(what) = what.on(&doc.tracks[i], &doc.tracks[n]) else {
+            let Some(what) = what.led(&doc.tracks[i], &doc.tracks[n]) else {
                 continue;
             };
             if !self.riding.may_write(doc, n, what) || !fits(&doc.tracks[n]) {
