@@ -844,6 +844,7 @@ fn groups_masters_and_folders_find_each_other() -> Result<()> {
 fn a_frozen_track_comes_in_unfrozen() -> Result<()> {
     let mut frozen = track("Pad", vec![clip("A.wav", 0, 0, 50)]);
     frozen.frozen = Some(Box::new(brotools_engine::Frozen {
+        more: vec![],
         made: 1,
         lead: 0,
         shift: 0,
