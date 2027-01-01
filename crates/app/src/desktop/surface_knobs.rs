@@ -625,24 +625,22 @@ impl Studio {
                 self.show_strip(doc, reach, shown);
             }
         }
-        if self.is_hui(desk) {
-            if insert.is_some_and(|i| i.1.bypass) {
-                lit.push(Button::ParameterBypass);
+        if insert.is_some_and(|i| i.1.bypass) {
+            lit.push(Button::ParameterBypass);
+        }
+        if self.is_hui(desk) && reach.edits {
+            lit.push(Button::Parameter);
+            let dials = self.dials(desk, PARAMETERS, PARAMETERS);
+            state.parameters = [(Pot::Off, On::Nothing); PARAMETERS];
+            for (own, dial) in state.parameters.iter_mut().zip(&dials) {
+                *own = (dial.pot, dial.on);
             }
-            if reach.edits {
-                lit.push(Button::Parameter);
-                let dials = self.dials(desk, PARAMETERS, PARAMETERS);
-                state.parameters = [(Pot::Off, On::Nothing); PARAMETERS];
-                for (own, dial) in state.parameters.iter_mut().zip(&dials) {
-                    *own = (dial.pot, dial.on);
-                }
-                // Each has a quarter of the line.
-                let cell = |text: &str| format!("{text:<9.9} ");
-                state.message = [
-                    dials.iter().map(|d| cell(&d.name)).collect(),
-                    dials.iter().map(|d| cell(&d.value)).collect(),
-                ];
-            }
+            // Each has a quarter of the line.
+            let cell = |text: &str| format!("{text:<9.9} ");
+            state.message = [
+                dials.iter().map(|d| cell(&d.name)).collect(),
+                dials.iter().map(|d| cell(&d.value)).collect(),
+            ];
         }
         state.lights.extend(lit);
     }
