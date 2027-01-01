@@ -131,6 +131,8 @@ pub(super) struct Live {
     lanes: Vec<Lane>,
     /// The tracks that record keyboards.
     pub keys: KeyLanes,
+    /// The same as plug-ins are told of it.
+    records: Arc<brotools_engine::TakeSpan>,
     /// Each pass is a take of its own.
     pub loop_record: bool,
     pub start: u64,
@@ -225,8 +227,14 @@ impl Live {
                 lane.punches.press(Mark { at, taken })?;
             }
         }
+        let was = self.records_now();
         self.keys.set(&keys);
         self.button = Some(down);
+        match (was, self.records_now()) {
+            (false, true) => self.records.begin(at),
+            (true, false) => self.records.end(at),
+            _ => {}
+        }
         Ok(())
     }
     /// The tracks of a pass in which each one can be punched by itself.
@@ -960,6 +968,14 @@ impl Studio {
             player => player?,
         };
         player.set_loop(range.filter(|_| looped))?;
+        let records = Arc::new(brotools_engine::TakeSpan::default());
+        if at_once || !quick {
+            records.begin(start);
+        }
+        if !quick {
+            records.end(end);
+        }
+        player.record(&records);
         if rolled && !looped && length.is_some() {
             player.end_at(end.saturating_add(after));
         }
@@ -1042,6 +1058,7 @@ impl Studio {
             thru: self.inputs.thru.clone(),
             lanes: lanes.collect(),
             keys,
+            records,
             loop_record: self.tape.mode == Mode::Loop,
             start,
             until,
