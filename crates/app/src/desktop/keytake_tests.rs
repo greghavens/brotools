@@ -118,6 +118,8 @@ fn filtered_input_skips_capture_and_preserves_wait_timing() {
     room.play("Left", -75, &[0x90, 60, 80]);
     room.play("Left", -20, &[0x80, 60, 0]);
     assert_eq!(room.write(&mut doc, &[0], Some(-100)).written.notes, 1);
+    // The controller from the timing case remains held on that keyboard.
+    let mut room = Room::new();
     let value = serde_json::json!([
         "All Except",
         [true, false, false, false, false, false],
