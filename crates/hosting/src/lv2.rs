@@ -37,7 +37,7 @@ pub enum Kind {
     Control,
     /// Control at the rate of audio, which stays at zero here.
     Voltage,
-    /// Events, with so much room. None ever come. Without room it is left alone.
+    /// Events, with so much room. Only places in the session come. Without room it is left alone.
     Events(usize),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +54,8 @@ pub struct Port {
     pub aside: bool,
     /// It says how late the plug-in is.
     pub latency: bool,
+    /// Its events can say where the session is.
+    pub place: bool,
     pub least: f64,
     pub most: f64,
     pub start: f64,
@@ -345,6 +347,10 @@ fn ports(facts: &Facts, of: &Term) -> Result<Vec<Port>> {
                 .take(LONG)
                 .collect(),
             aside: is("isSideChain") || aside,
+            place: named(
+                "http://lv2plug.in/ns/ext/atom#supports",
+                "http://lv2plug.in/ns/ext/time#Position",
+            ),
             latency: is("reportsLatency") || for_host("latency"),
             least,
             most,
