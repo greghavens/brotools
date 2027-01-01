@@ -208,7 +208,11 @@ impl Studio {
                 let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
                 let tracks = match all {
                     true => (0..count).collect(),
-                    false => self.chosen(),
+                    false => self
+                        .doc
+                        .as_ref()
+                        .map(|doc| doc.edit_tracks(&self.chosen()))
+                        .unwrap_or_default(),
                 };
                 let turn = |i| self.do_lanes(i, auto_lanes::Do::LastView);
                 return tracks.into_iter().for_each(turn);
