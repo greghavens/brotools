@@ -183,11 +183,23 @@ fn compact_makes_new_media_and_keeps_the_original_and_undo() -> Result<()> {
     );
     assert_eq!(failed, old);
     assert_eq!(std::fs::read_dir(home.join("Audio Files"))?.count(), 0);
+    let mut stereo = before.clone();
+    stereo.loose[1].offset = 123;
+    stereo.loose[1].frames = 500;
+    let selected = [stereo.loose[1].row()].into();
+    stereo.compact_listed(&w.studio.path, &selected, &Default::default())?;
+    let mut copied = hound::WavReader::open(home.join(&stereo.loose[1].media))?;
+    assert_eq!(copied.duration(), 500);
+    assert_eq!(
+        copied.samples::<i16>().collect::<hound::Result<Vec<_>>>()?,
+        [4000, 9000].repeat(500)
+    );
     w.studio.compact_rows([row].into())?;
+    let ctx = egui::Context::default();
     let until = Instant::now() + Duration::from_secs(20);
     while w.studio.is_exporting() {
         assert!(Instant::now() < until);
-        w.frame(vec![]);
+        let _ = ctx.run(Default::default(), |ctx| w.studio.export_window(ctx));
         std::thread::sleep(Duration::from_millis(2));
     }
     let part = &doc(&w).loose[0];
