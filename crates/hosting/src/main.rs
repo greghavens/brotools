@@ -81,7 +81,7 @@ fn run() -> Result<()> {
     if let [_, what, file] = &args[..]
         && what == "--list"
     {
-        return helper::tell(to, || list(file));
+        return helper::tell(to, || list(file).map(brotools_hosting::clap::Told::Found));
     }
     // It ends with Bro Tools, even while a plug-in hangs.
     let gone = || std::process::exit(0);
