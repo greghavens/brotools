@@ -20,6 +20,8 @@ pub struct Hit {
     /// Ticks behind its line, or ahead of it.
     pub offset: i32,
     pub velocity: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,7 +89,11 @@ impl Groove {
             && self.hits.len() <= MOST
             && self.hits.len() as u64 * u64::from(self.step) == long
             && long > 0;
-        let hit = |h: &Hit| h.offset.unsigned_abs() <= self.step && (1..128).contains(&h.velocity);
+        let hit = |h: &Hit| {
+            h.duration != Some(0)
+                && h.offset.unsigned_abs() <= self.step
+                && (1..128).contains(&h.velocity)
+        };
         if !fits || !self.hits.iter().all(hit) || self.comment.chars().count() > COMMENT {
             return Err("it is damaged".into());
         }
@@ -100,11 +106,11 @@ impl Groove {
     }
     /// Where something at this tick of the session goes, and how loud. The template
     /// begins with the song and comes again and again.
-    fn target(&self, at: f64) -> (f64, u8) {
+    fn target(&self, at: f64) -> (f64, u8, Option<u64>) {
         let step = f64::from(self.step);
         let n = (at / step).round();
         let hit = self.hits[n.rem_euclid(self.hits.len() as f64) as usize];
-        (n * step + f64::from(hit.offset), hit.velocity)
+        (n * step + f64::from(hit.offset), hit.velocity, hit.duration)
     }
     /// The template of beats that were found: the frame, tick of the line and level
     /// of each. Lines without a beat go by those of their kind.
@@ -112,6 +118,7 @@ impl Groove {
         passage: &Passage,
         meter: song::Meter,
         beats: &[(u64, f64, f32)],
+        attacks: &[Attack],
         comment: &str,
     ) -> Result<Self> {
         let ([start, end], [bar, beat, step]) = (passage.ends(), passage.grid());
@@ -123,6 +130,7 @@ impl Groove {
             return Err("these bars have no whole number of the notes in Contains".into());
         }
         let count = (long / step) as usize;
+        let mut lengths = vec![None; count];
         let mut found = vec![None::<(f64, f64)>; count];
         for &(at, line, level) in beats {
             let n = ((line - start.1) / step).round();
@@ -133,6 +141,10 @@ impl Groove {
             let off = passage.exact(at) - start.1 - n * step;
             if off.abs() <= step && own.is_none_or(|o| off.abs() < o.0.abs()) {
                 *own = Some((off, f64::from(level) * 127.));
+                lengths[n as usize] = attacks
+                    .binary_search_by_key(&at, |a| a.at)
+                    .ok()
+                    .map(|i| attacks[i].ticks);
             }
         }
         if found.iter().all(Option::is_none) {
@@ -172,6 +184,7 @@ impl Groove {
             let velocity = own.map(|o| o.1).filter(|v| *v > 0.);
             let velocity = velocity.or_else(|| near(n, 1));
             Hit {
+                duration: lengths[n],
                 offset: offset.unwrap_or(0.).round() as i32,
                 velocity: velocity.unwrap_or(100.).round().clamp(1., 127.) as u8,
             }
@@ -295,13 +308,15 @@ impl Session {
             for &n in all {
                 let note = &mut sheet.notes[n];
                 let place = note.start as f64 / ticks;
-                let (to, level) = groove.target(feel.first(place));
+                let (to, level, duration) = groove.target(feel.first(place));
                 let long = note.stop - note.start;
                 // Audio tells no lengths, so each is half of a line's.
-                let half = f64::from(groove.step) / 2.;
+                let target_length = duration.map_or(f64::from(groove.step) / 2., |n| n as f64);
                 let long = match feel.duration {
                     None | Some(0) => long,
-                    Some(p) => toward(long as f64, half * ticks, p).round().max(1.) as u64,
+                    Some(p) => toward(long as f64, target_length * ticks, p)
+                        .round()
+                        .max(1.) as u64,
                 };
                 // No note begins ahead of the song.
                 note.start = (feel.moved(place, to).max(0.) * ticks).round() as u64;
