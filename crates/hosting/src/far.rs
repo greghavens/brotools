@@ -73,6 +73,8 @@ pub struct Far {
     helper: u64,
     /// The sound for its key input goes along.
     pub keyed: bool,
+    /// Its helper is still open as it was before its key input changed.
+    pub old: bool,
 }
 impl Far {
     /// `lead` is in blocks, and `late` all of the delay in frames.
@@ -111,6 +113,7 @@ impl Far {
             drive: Drive::default(),
             helper: 0,
             keyed: false,
+            old: false,
         }
     }
     /// Goes on with the helper that another has played, if there are these from that.
@@ -235,7 +238,10 @@ impl Outside for Far {
     }
     fn fault(&self) -> Option<&str> {
         let late = self.status.missed() > 0;
-        late.then_some("a plug-in did not answer in time")
+        match self.old {
+            true => Some("a plug-in is still open as it was before its key input changed"),
+            false => late.then_some("a plug-in did not answer in time"),
+        }
     }
     fn failed(&self) -> Option<String> {
         // It leaves out what is late, which no file may.
