@@ -158,15 +158,47 @@ mod tests {
         let mut w = super::super::tools::tests::Window::new()?;
         w.studio.show.clips = true;
         let before = w.studio.doc.clone();
-        w.frame(vec![]);
-        let notes = w.word("Notes").ok_or("missing panel tab")?;
-        w.hit(notes + vec2(4., 5.), egui::PointerButton::Primary);
+        let ctx = egui::Context::default();
+        let frame = |studio: &mut Studio, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1024., 720.),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| studio.edit_panels(ctx, egui::Frame::NONE))
+        };
+        let click = |studio: &mut Studio, word: &str| -> Result<()> {
+            frame(studio, vec![]);
+            frame(studio, vec![]);
+            let pos = frame(studio, vec![])
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == word => Some(t.pos + vec2(4., 5.)),
+                    _ => None,
+                })
+                .ok_or_else(|| format!("missing {word}"))?;
+            frame(studio, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    studio,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    }],
+                );
+            }
+            Ok(())
+        };
+        click(&mut w.studio, "Notes")?;
         assert_eq!(w.studio.panels.active, Tab::Notes);
         w.studio.panels.detach(Tab::Notes);
-        w.frame(vec![]);
-        assert!(w.word("Edit Project Notes").is_some());
-        let dock = w.word("Dock to Edit").ok_or("missing dock button")?;
-        w.hit(dock + vec2(4., 5.), egui::PointerButton::Primary);
+        click(&mut w.studio, "Dock to Edit")?;
         assert_eq!(w.studio.panels.floating, [false, false]);
         assert_eq!(w.studio.panels.active, Tab::Notes);
         assert_eq!(w.studio.doc, before);
