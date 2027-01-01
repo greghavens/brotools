@@ -378,8 +378,8 @@ struct Studio {
     split: Option<linking::Split>,
     /// What is typed over a field of the Timeline selection.
     timing: Option<linking::Typed>,
-    /// The Edit selection that plays by itself, whatever the Timeline selection is.
-    alone: Option<std::ops::Range<u64>>,
+    /// The selection that plays by itself, whatever the transport would play.
+    alone: Option<linking::Alone>,
     dynamic: dynamic::Dynamic,
     cursor: u64,
     end: u64,
@@ -1413,6 +1413,7 @@ impl Studio {
         let alone = self.alone.clone();
         let free = alone.is_some() || !self.dynamic.on;
         let part = alone
+            .map(|a| a.part())
             .or_else(|| self.loopable())
             .filter(|_| looped.is_none() && fresh && free);
         let part = part.filter(|r| r.start == self.cursor);
@@ -1460,7 +1461,7 @@ impl Studio {
     fn settle_pause(&mut self) -> bool {
         let moved = self.aside && self.halt != Some(self.cursor);
         if moved {
-            (self.part, self.began) = (None, Some(self.cursor));
+            (self.part, self.alone, self.began) = (None, None, Some(self.cursor));
             self.halt = Some(self.cursor);
         }
         moved
@@ -2151,7 +2152,10 @@ impl Studio {
     }
     fn setup(&self) -> Prepared {
         (
-            self.cycle.active().filter(|_| self.alone.is_none()),
+            match &self.alone {
+                Some(alone) => alone.looped(),
+                None => self.cycle.active(),
+            },
             self.io.output.clone(),
             self.io.block,
             self.io.output_pick,
@@ -2226,10 +2230,11 @@ impl Studio {
         }
         self.settle_pause();
         let held = self.finish_pass();
-        (self.part, self.alone) = (None, None);
+        self.part = None;
+        let back = self.alone.take().is_some_and(|a| a.back);
         match self.began.take() {
             // The marker goes along with the insertion.
-            Some(_) if self.preferences.follows => self.dynamic.at = self.cursor,
+            Some(_) if self.preferences.follows && !back => self.dynamic.at = self.cursor,
             Some(began) => {
                 self.cursor = began.min(self.end);
                 self.settle_point();
@@ -2260,8 +2265,9 @@ impl Studio {
                 meddle();
             }
         }
+        let back = self.alone.as_ref().is_some_and(|a| a.back);
         self.end_playback(reason);
-        if let Some(ctrl) = ctrl.filter(|_| self.preferences.follows) {
+        if let Some(ctrl) = ctrl.filter(|_| self.preferences.follows && !back) {
             self.landing = Some((ctrl, self.cursor));
         }
     }
@@ -4064,7 +4070,7 @@ impl Studio {
         }
         if let Some(tools::Drag::Time(pull, _)) = &self.drag {
             if let (Some(at), Some(split)) = (pointer, &mut self.split) {
-                split.range = pull.to(pointer_frame(at.x.clamp(left, r.right())), self.end);
+                split.range = pull.to(pointer_frame(at.x.clamp(left, r.right())));
             }
             if !ui.input(|i| i.pointer.primary_down()) {
                 self.drag = None;
