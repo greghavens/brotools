@@ -27,9 +27,11 @@ fn floating<T>(ctx: &egui::Context, with: impl FnOnce(&mut Floating) -> T) -> T 
     let id = egui::Id::new("floating windows");
     ctx.data_mut(|d| with(d.get_temp_mut_or_default(id)))
 }
-/// Before the windows of a picture.
-pub(super) fn begin(ctx: &egui::Context) {
+/// Before the windows of a picture. They show again if a command asked for one of them.
+/// Returns whether they are hidden.
+pub(super) fn begin(ctx: &egui::Context, asked_for: bool) -> bool {
     floating(ctx, |f| {
+        f.hides &= !asked_for;
         let asked = std::mem::take(&mut f.asked);
         match f.hides {
             // One that was closed meanwhile shows when it is opened again.
@@ -37,7 +39,8 @@ pub(super) fn begin(ctx: &egui::Context) {
             false => f.known = asked,
         }
         f.hides &= !f.known.is_empty();
-    });
+        f.hides
+    })
 }
 pub(super) fn hides(ctx: &egui::Context) -> bool {
     floating(ctx, |f| f.hides)
