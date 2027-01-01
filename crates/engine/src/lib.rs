@@ -88,7 +88,7 @@ mod render;
 mod resample;
 pub use render::{Cancelled, Depth, NewFile, Noted, Watch, base as file_base, discard};
 pub use resample::{Converted, Quality, Resampler, convert_file, frames_at};
-pub use speak::{MOST_OUTLETS, Outlet, Program, Pulses, Spoken};
+pub use speak::{MOST_OUTLETS, Outlet, Program, Spoken, What};
 mod routing;
 pub use routing::{Routing, Send};
 mod restore;
@@ -1396,6 +1396,10 @@ impl Player {
         if let Some(keys) = &mut self.keys {
             keys.player_mut().settle();
         }
+    }
+    /// The loop that it plays.
+    pub fn repeats(&self) -> Option<std::ops::Range<u64>> {
+        self.repeat.clone()
     }
     /// How often the loop has come round since the player was made.
     pub fn turns(&self) -> u64 {
