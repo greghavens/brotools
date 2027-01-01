@@ -79,7 +79,7 @@ impl Session {
         if sources.iter().any(|&i| i >= self.tracks.len()) {
             return Err("unknown key track".into());
         }
-        let stamp = pool.stamp();
+        let stamp = pool.sources();
         let own = self.hosted(pool, pool.how);
         let files = assets::listed(&own)?;
         let mut doc = own.heard()?.played()?.into_owned();
@@ -129,7 +129,7 @@ impl Session {
         let pads = sources.iter().map(late).collect();
         own.tap = Some(Feed::new(&doc.tracks, sources, most));
         // Of two the older one counts, or nobody would look again.
-        if own.stamp != player.stamp && pool.stamp() == player.stamp {
+        if own.stamp != player.stamp && pool.sources() == player.stamp {
             player.stamp = own.stamp;
         }
         player.keys = Some(Box::new(Keys {
