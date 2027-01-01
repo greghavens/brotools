@@ -755,6 +755,127 @@ fn events(doc: &Session) -> impl Iterator<Item = &Event> {
     own.chain(sequences.flat_map(|m| m.events.iter()))
 }
 
+/// A key signature or a concert-pitch chord label at a MIDI tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Harmony {
+    Key { sharps: i8, minor: bool },
+    Chord(String),
+}
+const CHORD: &[u8] = b"Bro Tools chord: ";
+impl Harmony {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Chord(text) => text.clone(),
+            Self::Key { sharps, minor } => {
+                let major = [
+                    "Cb", "Gb", "Db", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#",
+                    "C#",
+                ];
+                let minor_names = [
+                    "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E", "B", "F#", "C#", "G#", "D#",
+                    "A#",
+                ];
+                let n = usize::try_from(i16::from(*sharps) + 7).unwrap_or(15);
+                let (names, mode) = if *minor {
+                    (&minor_names, "minor")
+                } else {
+                    (&major, "major")
+                };
+                format!("{} {mode}", names.get(n).unwrap_or(&"?"))
+            }
+        }
+    }
+    fn read(e: &Event) -> Option<Self> {
+        match (e.meta, e.data.as_slice()) {
+            (Some(0x59), [n, m]) if (-7..=7).contains(&(*n as i8)) && *m <= 1 => Some(Self::Key {
+                sharps: *n as i8,
+                minor: *m == 1,
+            }),
+            (Some(1), data) => {
+                let name = std::str::from_utf8(data.strip_prefix(CHORD)?).ok()?;
+                Self::valid(name).then(|| Self::Chord(name.to_string()))
+            }
+            _ => None,
+        }
+    }
+    fn valid(name: &str) -> bool {
+        name.len() <= 128
+            && !name.trim().is_empty()
+            && name.chars().count() <= 32
+            && !name.chars().any(char::is_control)
+    }
+}
+impl Session {
+    /// The last track at a tick takes precedence, as in the scale used for playback.
+    pub fn harmony(&self, chords: bool) -> BTreeMap<u64, Harmony> {
+        events(self)
+            .filter_map(|e| {
+                let item = Harmony::read(e)?;
+                (matches!(item, Harmony::Chord(_)) == chords).then_some((e.tick, item))
+            })
+            .collect()
+    }
+    /// Changes are kept on the existing MIDI track, or the first MIDI track for new entries.
+    pub fn set_harmony(&mut self, tick: u64, chords: bool, change: Option<Harmony>) -> Result<()> {
+        let data = match change {
+            None => None,
+            Some(Harmony::Key { sharps, minor }) if !chords && (-7..=7).contains(&sharps) => {
+                Some((0x59, vec![sharps as u8, u8::from(minor)]))
+            }
+            Some(Harmony::Chord(name)) if chords && Harmony::valid(&name) => {
+                Some((1, [CHORD, name.trim().as_bytes()].concat()))
+            }
+            _ => return Err("choose a key or enter a chord of 1 to 32 characters".into()),
+        };
+        let here = |e: &Event| {
+            e.tick == tick
+                && Harmony::read(e).is_some_and(|h| matches!(h, Harmony::Chord(_)) == chords)
+        };
+        let tracks = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(t, track)| Some((t, track.midi.as_ref()?)));
+        let mut at = None;
+        let mut first = None;
+        for (t, midi) in tracks {
+            first.get_or_insert(t);
+            for e in midi.events.iter().filter(|e| e.tick == tick) {
+                if !chords && e.meta == Some(0x59) && !here(e) {
+                    return Err("an unknown key signature is already there".into());
+                }
+                if here(e) && at.replace(t).is_some() {
+                    return Err(
+                        "more than one change is at this tick. Resolve it in the MIDI tracks first"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if at.is_none() && data.is_none() {
+            return Err("no change at this tick".into());
+        }
+        let i = at.or(first).ok_or("create a MIDI track first")?;
+        self.tracks[i].thawed()?;
+        let mut next = self.clone();
+        let midi = next.tracks[i].midi.as_mut().ok_or("no MIDI track")?;
+        let rows = Arc::make_mut(&mut midi.events);
+        rows.retain(|e| !here(e));
+        if let Some((kind, data)) = data {
+            let end = rows
+                .last_mut()
+                .filter(|e| e.meta == Some(0x2f))
+                .ok_or("MIDI end event missing")?;
+            end.tick = end.tick.max(tick);
+            let pos = rows.partition_point(|e| e.tick < tick);
+            rows.insert(pos, super::song::sign(tick, kind, data));
+        }
+        Score::compile(&next)?;
+        self.check_frozen(&next)?;
+        *self = next;
+        Ok(())
+    }
+}
 /// Shape in beats per minute as a function of musical position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TempoShape {
