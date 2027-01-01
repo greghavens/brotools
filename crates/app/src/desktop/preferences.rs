@@ -169,6 +169,10 @@ impl Preferences {
     /// Writes one setting, or those named of a group. The others stay as another running Bro Tools may
     /// have saved them. Leaves a file alone that is there and cannot be read.
     fn save(&self, page: &str, name: &str, value: Value) -> Result<()> {
+        self.change(|_| serde_json::json!({ page: { name: value } }))
+    }
+    /// The same for whatever is made of the newest file, in one go.
+    fn change(&self, make: impl FnOnce(&Value) -> Value) -> Result<()> {
         let file: &Path = self.file.as_deref().ok_or("no settings folder")?;
         std::fs::create_dir_all(file.parent().ok_or("no settings folder")?)?;
         // Another one that saves right now comes first.
@@ -179,7 +183,7 @@ impl Preferences {
             read => read.unwrap_or_default(),
         };
         let saved = std::str::from_utf8(&saved).unwrap_or_default();
-        surfaces::write(file, put(saved, &[page, name], &value)?.as_bytes())
+        surfaces::write(file, put(saved, &[], &make(&known(saved, 3)))?.as_bytes())
     }
 }
 impl Studio {
@@ -190,14 +194,25 @@ impl Studio {
     }
     /// Keeps what the user has changed about the devices, and nothing else.
     pub(super) fn keep_devices(&mut self) {
-        for (name, value) in self
-            .io
-            .changes()
-            .iter()
-            .flat_map(|v| v.as_object())
-            .flatten()
-        {
-            self.keep_preference(DEVICES, name, value.clone());
+        let Some(mut new) = self.io.changes() else {
+            return;
+        };
+        let chosen = [("input", &self.io.input), ("output", &self.io.output)];
+        let kept = self.preferences.change(|saved| {
+            for (way, id) in chosen {
+                // Channels alone belong to the device that they were chosen for.
+                let same = saved[DEVICES][way]["device"].as_str() == id.as_deref();
+                if let Some(all) = new.as_object_mut()
+                    && !same
+                    && all.get(way).is_some_and(|own| own.get("device").is_none())
+                {
+                    all.remove(way);
+                }
+            }
+            serde_json::json!({ DEVICES: new })
+        });
+        if let Err(e) = kept {
+            self.status = format!("Error · the devices are not saved for the next start: {e}");
         }
     }
     /// Whether the cursor stays where playback stops.
