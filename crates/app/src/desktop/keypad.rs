@@ -96,11 +96,21 @@ pub(super) enum Mode {
 impl Mode {
     pub const ALL: [(Self, &str); 2] = [(Self::Classic, "classic"), (Self::Transport, "transport")];
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Choices {
     pub mode: Mode,
     /// Enter plays and 0 stops.
     pub apart: bool,
+    pub lock_percent: u16,
+}
+impl Default for Choices {
+    fn default() -> Self {
+        Self {
+            mode: Mode::default(),
+            apart: false,
+            lock_percent: 800,
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Keypad {
@@ -762,8 +772,22 @@ pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
     }
     ui.add_enabled_ui(own.mode == Mode::Transport, |ui| {
         let name = "Use Separate Play and Stop Keys";
-        preferences::check(ui, at(124., 14., 400.), &mut own.apart, name);
+        preferences::check(ui, at(124., 14., 235.), &mut own.apart, name);
     });
+    let name = "Custom Shuttle Lock Speed";
+    skin::text(
+        ui,
+        at(124., 260., 170.).left_center(),
+        Align2::LEFT_CENTER,
+        11.,
+        ink,
+        name,
+    );
+    let speed = egui::DragValue::new(&mut own.lock_percent)
+        .range(50..=800)
+        .suffix("%");
+    ui.put(at(124., 435., 78.), speed)
+        .on_hover_text("Shuttle Lock speed for keypad 9");
 }
 
 #[cfg(test)]
