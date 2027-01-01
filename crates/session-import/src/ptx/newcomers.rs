@@ -181,12 +181,18 @@ fn prepared(
             lost.push(format!("{}: balance", track.name));
         }
         lost.extend(simple::clips(track, home, refusals));
+        if track.gain < 0. {
+            track.gain = -track.gain;
+            lost.push(format!("{}: inverted polarity", track.name));
+        }
         if save::tenths(track.gain).is_none() {
             let loud = track.gain > 1.;
             track.gain = if loud { desk::level(save::LOUDEST) } else { 0. };
-            if loud {
-                lost.push(format!("{}: volume above 12 dB", track.name));
-            }
+            let what = match loud {
+                true => "volume above 12 dB",
+                false => "volume below −144 dB, which is silence there",
+            };
+            lost.push(format!("{}: {what}", track.name));
         }
         let name = simple::name(&track.name, names::LONGEST, &mut taken);
         if name != track.name {
