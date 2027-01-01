@@ -79,6 +79,28 @@ pub struct NoteClip {
     carried: Option<(i128, i128)>,
 }
 impl NoteClip {
+    /// The timeline ticks this clip covers, independent of mute and layers.
+    pub fn window_ticks(&self) -> Range<u64> {
+        self.tick..self.tick.saturating_add(self.ticks)
+    }
+
+    /// Events starting inside this clip's window with their paired releases.
+    /// Their ticks include the clip's move and trim. Other layers have no effect.
+    pub fn window_events(&self) -> impl Iterator<Item = Result<(Event, Option<Event>)>> + '_ {
+        let window = self.window_ticks();
+        let ticks = i128::from(window.start)..i128::from(window.end);
+        self.items
+            .iter()
+            .filter(move |item| ticks.contains(&self.on_timeline(item)))
+            .map(|item| {
+                if !item.valid() {
+                    return Err("invalid MIDI clip event".into());
+                }
+                let moved = item.moved(self.shift())?;
+                Ok((moved.event, moved.release))
+            })
+    }
+
     /// Without the frames that its ticks were worked out from.
     pub(super) fn unseen(&mut self) {
         self.seen = (0, 0, 0);
