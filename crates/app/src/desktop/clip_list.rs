@@ -912,6 +912,18 @@ impl Studio {
         }
     }
     /// Select a row, and go to its clip.
+    pub(super) fn search_clip(&mut self, row: &Row) {
+        self.sync_list();
+        if !self.clip_list.rows.iter().any(|s| s.row == *row) {
+            let bin = &mut self.clip_list;
+            bin.find.clear();
+            bin.hide_whole = false;
+            bin.hide_parts = false;
+            bin.hide_audio = false;
+            bin.hide_notes = false;
+        }
+        self.click_listed(row);
+    }
     pub(super) fn click_listed(&mut self, row: &Row) {
         self.sync_list();
         let rows = self.clip_list.rows.clone();
