@@ -83,7 +83,13 @@ fn copy_mix_to_send_preserves_routing_and_refuses_partial_batches() -> Result<()
         automation: true,
     };
     w.studio.span = Some(tools::Span::over(0..=1, &(1000..2000)));
+    let mut pending = before.clone();
+    pending.tracks[0].gain = 0.25;
+    w.studio.mix_before = Some(pending.clone());
+    let count = w.studio.history.done();
     assert!(w.studio.copy_mix(options).is_err());
+    assert_eq!(w.studio.mix_before.as_ref(), Some(&pending));
+    assert_eq!(w.studio.history.done(), count);
     assert_eq!(w.studio.doc.as_ref(), Some(&before));
     w.studio.span = Some(tools::Span::over(0..=0, &(1000..2000)));
     w.studio.copy_mix(options)?;
