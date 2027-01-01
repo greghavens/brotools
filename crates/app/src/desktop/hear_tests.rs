@@ -2476,15 +2476,14 @@ fn a_stop_of_a_pause_without_a_stream_waits_for_the_output_too() -> Result<()> {
 }
 #[test]
 fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
-    for start in [0, 47_000] {
+    for past in [false, true] {
         let mut room = Room::new()?;
-        room.studio.run(Action::Seek(start))?;
-        let end = room.studio.doc.as_ref().unwrap().end()?;
+        let end = room.studio.end;
         room.press(1, arm::Press::Record);
         room.studio.preferences.follows = true;
         room.studio.tape.mode = live::Mode::Quick;
         room.play()?;
-        room.step(12);
+        room.step(if past { end as usize / BLOCK + 32 } else { 12 });
         let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
         room.studio.run(Action::Stop)?;
         let command = ctrl.command.swap(0, SeqCst);
@@ -2498,8 +2497,8 @@ fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
             room.step(1);
             thread::sleep(Duration::from_millis(1));
         }
-        if start > 0 {
-            assert!(ctrl.reached() > end);
+        if past {
+            assert!(ctrl.reached() > end, "reached {} end {end}", ctrl.reached());
         } else {
             assert!(ctrl.reached() < end);
         }
