@@ -336,9 +336,7 @@ pub(super) fn clips(track: &mut Track, home: &Path, refusals: u8) -> Vec<String>
     }
     track.clips = all.into_iter().map(Piece::done).collect();
     let lines = lost.0.into_iter();
-    lines
-        .map(|(what, n)| format!("{}: {what} ({n})", track.name))
-        .collect()
+    lines.map(|(what, n)| format!("{what} ({n})")).collect()
 }
 
 /// A name that the file can have and no other track does.
