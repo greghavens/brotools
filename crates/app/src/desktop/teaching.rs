@@ -102,7 +102,8 @@ impl Desk {
             Ok(Err(e)) => (pairs, Some(e)),
             Err(_) => (pairs, None),
         };
-        let wrong = wrong.or_else(|| clash(&pairs, others, false));
+        let way = profile.as_ref().map_or(Way::Midi, Way::of);
+        let wrong = wrong.or_else(|| clash(&pairs, others, way));
         let worker = match (wrong, profile) {
             (Some(e), _) => Err(e),
             (None, Err(e)) => {
@@ -113,6 +114,7 @@ impl Desk {
         };
         Self {
             profile: name,
+            way,
             own: Some(own),
             hui: false,
             main: 0,
@@ -680,6 +682,7 @@ mod tests {
         studio.add_midi(None)?;
         let text = empty.to_toml()?;
         studio.surfaces.desks.push(Desk {
+            way: super::Way::Midi,
             profile: "Box".into(),
             own: Some(text),
             hui: false,
