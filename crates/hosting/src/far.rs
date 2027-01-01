@@ -65,6 +65,8 @@ pub struct Far {
     fade: f32,
     rate: u32,
     rests: bool,
+    /// The plug-in may have missed where its controls are.
+    forgot: bool,
 }
 impl Far {
     /// `lead` is in blocks, and `late` all of the delay in frames.
@@ -99,6 +101,7 @@ impl Far {
             fade: 0.,
             rate,
             rests: false,
+            forgot: false,
         }
     }
     /// What was begun is not sent, and what is on its way not heard.
@@ -106,6 +109,7 @@ impl Far {
         self.fill.turn = self.fill.turn.wrapping_add(1);
         self.fill.number += 1;
         self.first = self.fill.number;
+        self.fill.rides.hasten();
         (self.at, self.heard) = (0, None);
         (self.apart, self.fade) = ([0.; 2], 0.);
     }
@@ -128,6 +132,7 @@ impl Far {
         });
         if due.is_some() && self.heard.is_none() {
             self.status.miss();
+            self.forgot = true;
         }
         // The very first follows silence, which it does not have to come out of.
         let follows = due.is_some_and(|n| n > self.first);
@@ -165,9 +170,16 @@ impl Outside for Far {
                 self.at = 0;
                 // Without room it counts as late when its time comes.
                 let _ = self.to.push(self.fill);
+                self.fill.rides.clear();
                 self.fill.number += 1;
             }
         }
+    }
+    fn ride(&mut self, id: u32, spot: f32) -> bool {
+        self.fill.rides.add(id, self.at, spot)
+    }
+    fn forgot(&mut self) -> bool {
+        std::mem::take(&mut self.forgot)
     }
     fn ready(&self) -> bool {
         self.status.is_ready()
