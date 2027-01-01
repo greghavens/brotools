@@ -212,6 +212,7 @@ pub(super) struct Editor {
     pub pencil: BTreeSet<usize>,
     pub hand: Hand,
     pub kit: Kit,
+    scrub: Option<Vec<roll::Id>>,
     pub shape: Shape,
     pub mode: Mode,
     pub grid: Value,
@@ -273,6 +274,7 @@ impl Editor {
             pencil: BTreeSet::from([track]),
             hand: Hand::default(),
             kit: Kit::Smart,
+            scrub: None,
             shape: Shape::Free,
             mode: Mode::Grid,
             grid: Value::new(16),
@@ -697,6 +699,7 @@ impl Studio {
                 (Kit::Trim, Key::F6),
                 (Kit::Select, Key::F7),
                 (Kit::Grab, Key::F8),
+                (Kit::Scrub, Key::F9),
                 (Kit::Pencil, Key::F10),
             ] {
                 // The same key goes through the shapes.
@@ -1218,7 +1221,48 @@ impl Studio {
         };
         let press = ui.interact(notes, ui.id().with("notes"), egui::Sense::click_and_drag());
         pane.paint(&p, &ed.hand, &tint, &label);
-        did.extend(ed.hand.touch(ui, &press, &pane, ed.mode == Mode::Spot));
+        let mut audition = None;
+        if ed.kit == Kit::Scrub {
+            if press.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if press.is_pointer_button_down_on()
+                && ui.input(|i| i.pointer.primary_down() && i.focused)
+                && !tools::escaped(ui.ctx())
+                && let Some(pos) = press
+                    .interact_pointer_pos()
+                    .filter(|pos| notes.contains(*pos))
+            {
+                let at = tick(pos.x);
+                let mut active = Vec::new();
+                for &t in &shown {
+                    if doc.tracks[t].mute || !doc.is_active(t) {
+                        continue;
+                    }
+                    let events = roll::events(doc, t);
+                    let sounding = self.score.notes.get(t).into_iter().flatten().filter(|n| {
+                        events[n.on].tick <= at && n.off.is_some_and(|end| at < events[end].tick)
+                    });
+                    active.extend(sounding.map(|n| (t, n.on)).take(64 - active.len()));
+                    if active.len() == 64 {
+                        break;
+                    }
+                }
+                if ed.scrub.as_ref() != Some(&active) {
+                    ed.scrub = Some(active.clone());
+                    audition = Some(active);
+                }
+                let line = Stroke::new(1., C::from_rgb(254, 60, 60));
+                ui.painter_at(notes).vline(pos.x, notes.y_range(), line);
+            } else if ed.scrub.take().is_some() {
+                audition = Some(vec![]);
+            }
+        } else {
+            if ed.scrub.take().is_some() {
+                audition = Some(vec![]);
+            }
+            did.extend(ed.hand.touch(ui, &press, &pane, ed.mode == Mode::Spot));
+        }
         let play = x(self.editors.insertion(self.shown_place(), &bars));
         let line = Stroke::new(1_f32, C::WHITE);
         ui.painter_at(below).vline(play, below.y_range(), line);
@@ -1393,6 +1437,9 @@ impl Studio {
         }
         if let Some(range) = timed {
             self.set_time(range, true);
+        }
+        if let Some(ids) = audition {
+            self.scrub_notes(&ids);
         }
         let back = self.obey(&mut ed.hand, Some(ed.id), did);
         for did in back {
@@ -1865,6 +1912,14 @@ impl Studio {
                 30.,
             ),
             (
+                Kit::Scrub,
+                "Scrubber",
+                "tool-scrubber",
+                "F9 · Drag across notes to hear chords",
+                146.,
+                31.,
+            ),
+            (
                 Kit::Pencil,
                 "Pencil",
                 "tool-pencil",
@@ -1898,13 +1953,6 @@ impl Studio {
                     egui::Popup::context_menu(&press).show(|ui| shapes(ui, ed));
                 }
             }
-            let place = at(o, 8., 146., 23., 30.);
-            key(
-                ui,
-                place,
-                Key::new("Scrubber", "Scrubbing is not available yet").enabled(false),
-            );
-            icons::mark(ui, place, "tool-scrubber", LABEL.gamma_multiply(0.4));
         } else {
             settings = 47.;
             let art = all
@@ -2279,6 +2327,7 @@ fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked:
             (Kit::Trim, "Trim"),
             (Kit::Select, "Selector"),
             (Kit::Grab, "Grabber"),
+            (Kit::Scrub, "Scrubber"),
             (Kit::Pencil, "Pencil"),
             (Kit::Smart, "Smart"),
         ] {
@@ -2287,7 +2336,7 @@ fn notes_menu(ui: &mut egui::Ui, ed: &mut Editor, any: bool, holds: bool, asked:
                 ui.close();
             }
         }
-        ui.add_enabled(false, egui::Button::new("Scrubber"));
+
         ui.menu_button("Pencil Tools", |ui| shapes(ui, ed));
     });
     ui.add_enabled(false, egui::Button::new("Insert"));
