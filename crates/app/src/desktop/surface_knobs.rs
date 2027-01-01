@@ -535,10 +535,7 @@ impl Studio {
             Button::F8,
         ];
         if let Some(n) = keys.iter().position(|k| *k == button) {
-            // Nothing says what those of a HUI are for.
-            if !self.is_hui(desk) {
-                self.recall_number(&(n + 1).to_string(), true);
-            }
+            self.recall_number(&(n + 1).to_string(), true);
             return true;
         }
         let doc = self.doc.as_ref();

@@ -1550,6 +1550,59 @@ mod tests {
         studio.refresh(doc, path, MediaPool::default()).unwrap();
         studio
     }
+    #[test]
+    fn hui_function_keys_recall_only_on_a_free_press() {
+        let mut studio = studio();
+        studio.surfaces.desks.push(Desk {
+            profile: "HUI".into(),
+            hui: true,
+            way: Way::Midi,
+            own: None,
+            main: 0,
+            pairs: vec![],
+            worker: Err("offline".into()),
+        });
+        let doc = studio.doc.as_mut().unwrap();
+        studio.end = 48_000;
+        doc.locations = (1..=8)
+            .map(|number| brotools_engine::Location {
+                number,
+                name: format!("Place {number}"),
+                start: u64::from(number) * 1000,
+                end: None,
+                comments: String::new(),
+                general: Default::default(),
+            })
+            .collect();
+        for (n, button) in [
+            Button::F1,
+            Button::F2,
+            Button::F3,
+            Button::F4,
+            Button::F5,
+            Button::F6,
+            Button::F7,
+            Button::F8,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let down = Event::Button { button, down: true };
+            let at = studio.cursor;
+            studio.heed(0, down, false);
+            studio.heed(
+                0,
+                Event::Button {
+                    button,
+                    down: false,
+                },
+                true,
+            );
+            assert_eq!(studio.cursor, at);
+            studio.heed(0, down, true);
+            assert_eq!(studio.cursor, (n as u64 + 1) * 1000);
+        }
+    }
     fn vox(studio: &Studio) -> &Track {
         &studio.doc.as_ref().unwrap().tracks[1]
     }

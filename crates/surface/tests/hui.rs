@@ -46,6 +46,36 @@ fn release(zone: u8, port: u8) -> [u8; 6] {
 }
 
 #[test]
+fn function_keys_report_press_and_release_in_order() {
+    let mut s = ready(&tracks(1));
+    for (port, button) in [
+        Button::F1,
+        Button::F2,
+        Button::F3,
+        Button::F4,
+        Button::F5,
+        Button::F6,
+        Button::F7,
+        Button::F8,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.receive(0, &press(27, port as u8), ms(10));
+        s.receive(0, &release(27, port as u8), ms(11));
+        assert_eq!(
+            s.events(),
+            [
+                Event::Button { button, down: true },
+                Event::Button {
+                    button,
+                    down: false
+                }
+            ]
+        );
+    }
+}
+#[test]
 fn pings_every_second_and_draws_after_the_first_reply() {
     let state = tracks(1);
     let mut s = new(1);
