@@ -114,6 +114,7 @@ pub(super) enum Press {
     Delete,
     All,
     Insert(bool),
+    Message(event_rows::Kind),
     Go,
     Filter,
     Close,
