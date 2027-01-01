@@ -516,6 +516,25 @@ enum Wish {
 }
 
 impl Studio {
+    pub(super) fn rack_at(&self, track: usize, slot: usize) -> Option<u64> {
+        self.rack
+            .open
+            .iter()
+            .find(|r| (r.track, r.slot) == (track, slot))
+            .map(|r| r.id)
+    }
+    pub(super) fn toggle_rack_at(&mut self, track: usize, slot: usize) {
+        if self.rack.asks() || self.rack.holding() {
+            return;
+        }
+        if let Some(id) = self.rack_at(track, slot) {
+            if !self.reveals() {
+                self.rack.close(id);
+            }
+        } else {
+            self.open_rack_at(track, slot)
+        }
+    }
     pub(super) fn open_rack_at(&mut self, track: usize, slot: usize) {
         let here = |r: &Rack| (r.track, r.slot) == (track, slot);
         if self.reveals() && self.rack.open.iter().any(here) {
