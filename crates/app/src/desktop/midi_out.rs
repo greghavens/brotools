@@ -644,7 +644,8 @@ impl Studio {
         let clock = self.midi_out.last.clone().map(|ctrl| clock_of(ctrl, hz));
         let hears = self.played_tracks().into_iter().filter_map(|(i, listen)| {
             let doc = self.doc.as_ref()?;
-            Some((listen, doc.tracks.get(i)?.props.mark.id()?))
+            let props = &doc.tracks.get(i)?.props;
+            Some((listen, props.mark.id()?, props.midi_properties.into()))
         });
         let hears = hears.collect::<Vec<_>>();
         let heard = |i: usize| {

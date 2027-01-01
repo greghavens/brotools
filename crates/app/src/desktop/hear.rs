@@ -1141,6 +1141,13 @@ impl Studio {
             live: s.live.clone(),
             kept: s.kept.clone(),
         });
+        let tracks = tracks
+            .into_iter()
+            .filter_map(|(i, listen)| {
+                let properties = self.doc.as_ref()?.tracks.get(i)?.props.midi_properties;
+                Some((i, listen, properties.into()))
+            })
+            .collect();
         self.inputs.thru.turn(strips, tracks, self.cursor)
     }
     /// Keyboards play on nothing until the next poll, and what they held ends.

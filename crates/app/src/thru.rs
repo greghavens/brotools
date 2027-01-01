@@ -8,7 +8,7 @@
 //! a track let go is counted as well, so it never waits for what is queued.
 use super::*;
 use brotools_engine::{
-    Handle, Strips,
+    Handle, MidiProperties, Strips,
     midi_heard::{Listen, Played},
 };
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -25,6 +25,39 @@ const BLOCK: usize = 512;
 /// Notes that messages may be work for in each frame of a block. The timeline
 /// has as many at most.
 const WORK: usize = 16;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Monitor {
+    transpose: i16,
+    velocity: i16,
+}
+
+impl From<MidiProperties> for Monitor {
+    fn from(p: MidiProperties) -> Self {
+        Self {
+            transpose: p.transpose,
+            velocity: p.velocity,
+        }
+    }
+}
+impl Monitor {
+    pub(crate) fn apply(self, [status, key, value]: [u8; 3]) -> Option<[u8; 3]> {
+        let kind = status >> 4;
+        if !matches!(kind, 8..=10) {
+            return Some([status, key, value]);
+        }
+        let pitch = self.transpose.saturating_add(i16::from(key));
+        if !(0..=127).contains(&pitch) {
+            return None;
+        }
+        let value = if kind == 9 && value != 0 {
+            self.velocity.saturating_add(i16::from(value)).clamp(1, 127) as u8
+        } else {
+            value
+        };
+        Some([status, pitch as u8, value])
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Item {
@@ -64,7 +97,7 @@ struct Desk {
     ports: Vec<Arc<str>>,
     set: u64,
     live: Option<Handle>,
-    tracks: Vec<(usize, Listen)>,
+    tracks: Vec<(usize, Listen, Monitor)>,
 }
 impl Desk {
     fn send(&mut self, track: usize, port: u16, bytes: Option<[u8; 3]>) {
@@ -83,7 +116,7 @@ impl Desk {
         }
     }
     /// The tracks that are not to go `on` let go of everything.
-    fn cut(&self, on: impl Fn(&(usize, Listen)) -> bool) {
+    fn cut(&self, on: impl Fn(&(usize, Listen, Monitor)) -> bool) {
         let Some(live) = &self.live else { return };
         for track in self.tracks.iter().filter(|t| !on(t)) {
             if let Some(cut) = live.cuts.get(track.0) {
@@ -127,8 +160,10 @@ impl Thru {
             bytes,
         };
         for i in 0..desk.tracks.len() {
-            let (track, listen) = &desk.tracks[i];
-            if listen.takes(&played) {
+            let (track, listen, monitor) = &desk.tracks[i];
+            if listen.takes(&played)
+                && let Some(bytes) = monitor.apply(bytes)
+            {
                 let track = *track;
                 desk.send(track, n, Some(bytes));
             }
@@ -147,7 +182,7 @@ impl Thru {
     pub fn turn(
         &self,
         strips: Option<Through>,
-        tracks: Vec<(usize, Listen)>,
+        tracks: Vec<(usize, Listen, Monitor)>,
         at: u64,
     ) -> (Instant, Vec<Listen>) {
         let mut desk = self.desk();
@@ -163,7 +198,7 @@ impl Thru {
         let same = |t: usize| desk.set == set || desk.set == last && kept.contains(&t);
         desk.cut(|t| same(t.0) && tracks.contains(t));
         let mut gone = std::mem::take(&mut desk.tracks);
-        gone.retain(|t| !tracks.contains(t));
+        gone.retain(|t| !tracks.iter().any(|x| (x.0, &x.1) == (t.0, &t.1)));
         (desk.set, desk.live, desk.tracks) = (set, live, tracks);
         (Instant::now(), gone.into_iter().map(|t| t.1).collect())
     }
@@ -301,7 +336,7 @@ mod tests {
         let (wire, hands) = wire();
         let thru = Thru::default();
         thru.connect(Some(wire));
-        let all = (0..strips.count()).map(|t| (t, Listen::default()));
+        let all = (0..strips.count()).map(|t| (t, Listen::default(), Monitor::default()));
         thru.turn(through(strips), all.collect(), 0);
         (thru, hands, "Keys".into())
     }
@@ -310,6 +345,47 @@ mod tests {
         Some(Through { set: 0, live, kept })
     }
     const DOWN: Option<[u8; 3]> = Some([0x90, 60, 100]);
+    #[test]
+    fn monitor_maps_each_track_and_releases_keys_before_changing_pitch() -> Result<()> {
+        let strips = strips(2)?;
+        let (thru, mut hands, port) = desk(&strips);
+        let turn = |transpose| {
+            thru.turn(
+                through(&strips),
+                vec![
+                    (
+                        0,
+                        Listen::default(),
+                        Monitor {
+                            transpose,
+                            velocity: 40,
+                        },
+                    ),
+                    (1, Listen::default(), Monitor::default()),
+                ],
+                0,
+            )
+        };
+        turn(12);
+        let cut = strips.handle().cuts[0].load(Relaxed);
+        for (raw, mapped) in [
+            ([0x91, 60, 100], [0x91, 72, 127]),
+            ([0xa1, 60, 12], [0xa1, 72, 12]),
+            ([0x91, 60, 0], [0x91, 72, 0]),
+            ([0x81, 60, 70], [0x81, 72, 70]),
+            ([0xb1, 64, 127], [0xb1, 64, 127]),
+        ] {
+            thru.play(&port, Some(raw));
+            assert_eq!(hands.queue.pop().unwrap().bytes, Some(mapped));
+            assert_eq!(hands.queue.pop().unwrap().bytes, Some(raw));
+        }
+        thru.play(&port, Some([0x90, 120, 50]));
+        assert_eq!(hands.queue.pop().unwrap().track, 1);
+        assert!(hands.queue.pop().is_err());
+        assert!(turn(-12).1.is_empty());
+        assert_ne!(cut, strips.handle().cuts[0].load(Relaxed));
+        Ok(())
+    }
     #[test]
     fn a_keyboard_that_goes_takes_no_more_work_than_there_is_time_for() -> Result<()> {
         for hushed in [false, true] {
@@ -356,7 +432,11 @@ mod tests {
                 port: Some(ports[n].to_string()),
                 channel: None,
             });
-            let tracks = listens.into_iter().enumerate().collect();
+            let tracks = listens
+                .into_iter()
+                .enumerate()
+                .map(|(t, l)| (t, l, Monitor::default()))
+                .collect();
             let (live, kept) = (live.clone(), Default::default());
             thru.turn(Some(Through { set: 0, live, kept }), tracks, 0);
         };
@@ -420,7 +500,7 @@ mod tests {
         for (set, strips, kept) in [(1, &next, [0, 1]), (2, &last, [0, 2])] {
             let (live, kept) = (strips.handle(), (set - 1, kept.into()));
             // The track of the highest number is first in the queue.
-            let tracks = [2, 1, 0].map(|t| (t, Listen::default()));
+            let tracks = [2, 1, 0].map(|t| (t, Listen::default(), Monitor::default()));
             thru.turn(Some(Through { set, live, kept }), tracks.into(), 0);
             thru.play(&port, Some([0x90, 60 + set as u8, 100]));
         }
@@ -456,7 +536,9 @@ mod tests {
         next.keep(&[0].into(), &old.handle(), 0);
         let turn = |tracks: &[usize]| {
             let (live, kept) = (next.handle(), (0, [0].into()));
-            let tracks = tracks.iter().map(|t| (*t, Listen::default()));
+            let tracks = tracks
+                .iter()
+                .map(|t| (*t, Listen::default(), Monitor::default()));
             thru.turn(Some(Through { set: 1, live, kept }), tracks.collect(), 0);
         };
         // One more than there is room for, though the queue itself never fills.

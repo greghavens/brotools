@@ -125,7 +125,7 @@ fn notes_reach_a_port_in_time_and_none_hangs() -> Result<()> {
                 on,
                 later: 480,
             }],
-            hears: vec![(Listen::default(), 1)],
+            hears: vec![(Listen::default(), 1, Default::default())],
             echo: vec!["Module".into()],
             hz: 48_000,
             beat: None,
@@ -199,6 +199,25 @@ fn notes_reach_a_port_in_time_and_none_hangs() -> Result<()> {
             messages.contains(&up) && messages.iter().any(|b| b.starts_with(&[0x85, 70])),
             "{messages:?}"
         );
+    }
+    {
+        let (port, mut heart) = (Port::default(), Heart::new("Module"));
+        let mut lane = view(&doc, true)?;
+        lane.hears[0].2 = brotools_engine::MidiProperties {
+            transpose: -12,
+            velocity: -90,
+            ..Default::default()
+        }
+        .into();
+        heart.take(lane)?;
+        heart.open(port.sink(), None)?;
+        port.got();
+        let keys = Arc::from("Keys");
+        heart.play(&keys, Some([0x90, 70, 80]))?;
+        assert_eq!(port.got(), [vec![0x95, 58, 1]]);
+        heart.take(view(&doc, true)?)?;
+        heart.play(&keys, Some([0x80, 70, 9]))?;
+        assert!(port.got().contains(&vec![0x85, 58, 9]));
     }
     // Pulled out while it sounds: the end is owed, and goes first once the port is back.
     port.pull(true);
