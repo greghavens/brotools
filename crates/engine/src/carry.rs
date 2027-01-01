@@ -166,6 +166,13 @@ impl Session {
             && let Some((&t, &to)) = from.first().zip(targets.first())
         {
             let room = place(t, &block)?;
+            let grouped = |c: (usize, usize)| !was.tracks[t].clips[c.1].props.groups.is_empty();
+            if noted(t) && own(t).any(grouped) && room.end - room.start != block.end - block.start {
+                // Where such a group ends is known only once it is there.
+                const WHY: &str = "Shuffle cannot take a group of MIDI clips to another tempo. \
+                                   Ungroup it or use another edit mode.";
+                return Err(WHY.into());
+            }
             let (on, frames) = (BTreeSet::from([to]), room.end.max(end) - room.start);
             if how.follow {
                 self.open_along(&on, room.start, frames)?;
