@@ -196,6 +196,18 @@ fn keys_go_by_the_table() -> Result<()> {
     keys.give(find("Redo")?, None);
     assert!(keys.fate(redo, false) == Fate::Nothing);
     assert!(reached(chord("Ctrl+Shift+J")?) == Some(find("Video Track Online")?));
+    let mut search = Window::new()?;
+    let held = chord("Win+Shift+S")?.modifiers();
+    let mut events = vec![press(held, Key::S, true), press(held, Key::S, false)];
+    translate(&search.ctx, egui::ViewportId::ROOT, &mut events);
+    search.frame(events);
+    assert!(search.studio.search.is_some());
+    search.frame(vec![]);
+    search.frame(vec![Event::Text("window big counter".into())]);
+    let before = search.studio.floats.counter;
+    search.frame(vec![press(Modifiers::NONE, Key::Enter, true)]);
+    assert!(search.studio.search.is_none());
+    assert_ne!(search.studio.floats.counter, before);
     let twice = serde_json::json!([["File/Save", "F13"], ["File/Save", "F14"]]);
     assert!(Own::read(twice).is_err());
     Ok(())
