@@ -28,11 +28,13 @@ def audio(stream, size):
         end = stream.tell() + length + length % 2
         require(end <= size, "truncated WAV chunk")
         if tag == b"fmt ":
-            require(spec is None and length >= 16, "invalid WAV format")
+            require(spec is None and length in (16, 18), "invalid WAV format")
             code, channels, rate, speed, block, bits = struct.unpack("<HHIIHH", stream.read(16))
             require((code, bits) in {(1, 16), (1, 24), (3, 32)}, "unsupported WAV encoding")
             require(channels in (1, 2) and rate and block == channels * bits // 8
                     and speed == rate * block, "expected mono or stereo WAV")
+            if length == 18:
+                require(stream.read(2) == bytes(2), "unexpected WAV extension")
             spec = channels, rate
         elif tag == b"data":
             require(spec and frames is None and length and length % block == 0, "invalid WAV data")
@@ -56,6 +58,8 @@ def unique(name, names):
 def pack(dest, paths):
     require(0 < len(paths) <= MAX_TRACKS, "choose 1 to 512 stems")
     require(dest.suffix.lower() == ".dawproject", "select a .dawproject output")
+    if os.path.lexists(dest):
+        raise FileExistsError(dest)
     root = ET.Element("Project", version="1.0")
     ET.SubElement(root, "Application", name="Bro Tools", version="1")
     tracks = ET.SubElement(root, "Structure")
@@ -128,7 +132,8 @@ def unpack(src, dest):
         entries.remove("project.xml")
         require(node(root, "Project", "version")["version"] == "1.0", "expected version 1.0")
         application, structure, arrangement = root
-        node(application, "Application", "name version")
+        app = node(application, "Application", "name version")
+        require(app["name"].strip() and app["version"].strip(), "missing application details")
         require(not len(application), "unexpected application data")
         node(structure, "Structure")
         node(arrangement, "Arrangement", "id")
@@ -176,17 +181,10 @@ def unpack(src, dest):
                 files.append(path)
             require(not entries, "unexpected media or data")
             dest.mkdir()
-            published = []
-            try:
-                for path in files:
-                    os.link(path, dest / path.name)
-                    published.append(path)
-            except OSError:
-                for path in published:
-                    if path.samefile(dest / path.name):
-                        (dest / path.name).unlink()
-                dest.rmdir()
-                raise
+            # Never delete a published path. A failed link can leave complete
+            # files in the new directory, but cannot replace an existing file.
+            for path in files:
+                os.link(path, dest / path.name)
             return [dest / path.name for path in files]
 
 
