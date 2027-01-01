@@ -4,7 +4,7 @@ use super::{
     Frame, Result,
     helper::News,
     table::{Stamp, Table},
-    wire::{BLOCK, Kind, Knob, Places, STATE, Saved},
+    wire::{BLOCK, HandMove, Kind, Knob, Pane, Places, STATE, Saved, Show},
 };
 use std::{
     collections::VecDeque,
@@ -45,6 +45,12 @@ pub trait Unit: Send {
     /// An error is the end of it. If only this block has failed, it is no number.
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()>;
     fn reset(&mut self) {}
+    /// Opens its own window, or brings it to the front. `news` tells what comes of it. False
+    /// if there never is one.
+    fn show(&mut self, _: &Show) -> bool {
+        false
+    }
+    fn hide(&mut self) {}
     /// Begins to say what it wants to be given back. `saved` has it later.
     fn save(&mut self) {}
     fn saved(&mut self) -> Option<Saved> {
@@ -54,6 +60,7 @@ pub trait Unit: Send {
     fn news(&mut self, _to: &mut Vec<News>) {}
 }
 /// What happens at a block, counted from zero.
+#[derive(Clone, Copy, PartialEq)]
 enum At {
     Nothing,
     Crash,
@@ -73,6 +80,8 @@ enum At {
     Move,
     /// It fails for good.
     Fail,
+    /// It has a window of its own.
+    Window,
 }
 /// Halves the level, and fails as it is told to.
 pub(crate) struct Test {
@@ -93,6 +102,8 @@ pub(crate) struct Test {
     /// How long it takes to say its state, and since when it does.
     slow: Duration,
     since: Option<Instant>,
+    /// The block at which a hand came into its window.
+    hand: Option<u64>,
 }
 /// The only control of a plug-in for tests.
 pub const LEVEL: u32 = 5;
@@ -141,7 +152,7 @@ impl Unit for Test {
         }
         if self.count == self.when {
             match self.at {
-                At::Nothing | At::Drag(_) => {}
+                At::Nothing | At::Drag(_) | At::Window => {}
                 At::Crash => std::process::abort(),
                 At::Hang => loop {
                     thread::sleep(Duration::from_secs(1));
@@ -175,6 +186,16 @@ impl Unit for Test {
                 }
             }
         }
+        // Half a second after it was opened, and for a fifth of a second.
+        match self.hand.map(|from| self.count.saturating_sub(from)) {
+            Some(200) => self.news.push(News::Hand(HandMove::On(LEVEL))),
+            Some(n @ 201..280) => {
+                self.level = 0.5 + 0.25 * (n - 200) as f64 / 79.;
+                self.news.push(News::Hand(HandMove::To(LEVEL, self.level)));
+            }
+            Some(280) => self.news.push(News::Hand(HandMove::Off(LEVEL))),
+            _ => {}
+        }
         self.count += 1;
         for (n, frame) in audio.iter_mut().enumerate() {
             while let Some(ride) = self.rides.pop_front_if(|r| r.0 <= n) {
@@ -184,6 +205,19 @@ impl Unit for Test {
             *frame = self.late.pop_front().unwrap_or_default();
         }
         Ok(())
+    }
+    /// In its window a hand turns the control up bit by bit, and lets go of it.
+    fn show(&mut self, _: &Show) -> bool {
+        let has = self.at == At::Window;
+        if has {
+            self.news.push(News::Window(Pane::Open));
+            self.hand = Some(self.count);
+        }
+        has
+    }
+    fn hide(&mut self) {
+        self.hand = None;
+        self.news.push(News::Window(Pane::Closed));
     }
     fn reset(&mut self) {
         self.late.iter_mut().for_each(|f| *f = [0.; 2]);
@@ -242,6 +276,7 @@ pub(crate) fn open(id: &str) -> Result<Box<Test>> {
         "large" | "ring" | "heavy" => {}
         "moves" => at = At::Move,
         "fail" => at = At::Fail,
+        "window" => at = At::Window,
         // Late by 64 frames from then on, and takes this many milliseconds to say
         // what it has learnt.
         "slowshift" => at = At::Shift(64),
@@ -285,5 +320,6 @@ pub(crate) fn open(id: &str) -> Result<Box<Test>> {
             _ => 0,
         }),
         since: None,
+        hand: None,
     }))
 }
