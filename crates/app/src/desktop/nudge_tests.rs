@@ -311,6 +311,7 @@ fn notes_keep_their_length_at_any_resolution() -> Result<()> {
         start,
         events: vec![tempo(0, 500_000), tempo(24, 1_000_000)],
         spread: vec![],
+        was: vec![],
     };
     doc.song = Some(std::sync::Arc::new(song(0)));
     score = brotools_engine::midi::Score::compile(&doc)?;
