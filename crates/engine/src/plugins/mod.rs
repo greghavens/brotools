@@ -27,6 +27,9 @@ pub(crate) use beats::sequenced;
 pub use beats::{CHOICE, PATTERNS, Row, STEPS, Sequence};
 use catalog::PLAIN;
 pub use catalog::{CATALOG, Param, Role, Spec, for_identity, spec};
+/// Four-byte manufacturer codes in PTX plug-in records. Both cases occur on disk.
+pub const PTX_MAKER: &str = str::from_utf8(&0x4156_4944_u32.to_be_bytes()).unwrap();
+pub const PTX_MAKER_MIXED: &str = str::from_utf8(&0x4176_6964_u32.to_be_bytes()).unwrap();
 pub use channels::{Act, BEND, Channels, Key, MIDDLE, PRESSURE, SET};
 pub use feed::RELEASE;
 pub(super) use feed::{Both, Cues, beats, cues};
