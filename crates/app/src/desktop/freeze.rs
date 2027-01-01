@@ -569,11 +569,12 @@ impl Studio {
         self.settle_mix();
         let result = match self.doc.as_ref() == Some(&job.before) {
             true => {
+                let said = self.warps.said.take().unwrap_or_default();
                 let done = match job.title {
-                    elastic::NAME => "Warped",
-                    _ => "Frozen",
+                    elastic::NAME => format!("Warped{said}"),
+                    _ => "Frozen".into(),
                 };
-                self.rendered(job.before.clone(), doc, made.pool, (made.tracks, done))
+                self.rendered(job.before.clone(), doc, made.pool, (made.tracks, &done))
             }
             false => Err("the session changed during the render".into()),
         };
