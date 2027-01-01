@@ -3,15 +3,17 @@ use super::{
     Result, Unit,
     clap::{Found, Told},
     table::{Stamp, Table},
-    units,
-    wire::{Answer, Ask, GREETING, HandMove, KNOBS, Long, Pane, Rides, Saved, VERSION, accepted},
+    units::{self, Door},
+    wire::{
+        Answer, Ask, GREETING, HandMove, KNOBS, Long, Pane, Rides, Saved, Show, VERSION, accepted,
+    },
 };
 use brotools_engine::plugins::value_at;
 use std::{
     collections::{HashMap, VecDeque},
     io::{Read, Write},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel},
     },
     thread,
@@ -21,6 +23,8 @@ use std::{
 /// How often it looks whether the plug-in changed, and has said its state.
 const LOOK: Duration = Duration::from_millis(50);
 const SOON: Duration = Duration::from_millis(2);
+/// The same while a hand can move something.
+const MOVES: Duration = Duration::from_millis(10);
 /// A plug-in that changes all the time says its state this often.
 const REST: Duration = Duration::from_secs(1);
 /// How long the last state is waited for. Bro Tools waits a little longer before
@@ -40,7 +44,7 @@ pub enum News {
     /// Its controls are others.
     Knobs(Arc<Table>),
     /// Its own window has come or gone.
-    Window(Pane),
+    Window(u64, Pane),
     /// A hand has moved something in there.
     Hand(HandMove),
 }
@@ -82,6 +86,15 @@ impl Driven {
         self.knobs = knobs;
         for (id, aim) in &mut self.all {
             Self::note(&mut self.again, *id, aim);
+        }
+    }
+    /// Whoever moved them is gone, so each goes to where the session has it.
+    fn leave(&mut self, unit: &mut dyn Unit, hands: &Hands) {
+        self.again.clear();
+        for (id, _) in self.all.drain() {
+            if let Some(value) = hands.kept.get(&id) {
+                unit.set(id, *value);
+            }
         }
     }
     fn near(&self, place: usize) -> f64 {
@@ -201,65 +214,88 @@ pub fn tell(mut to: impl Read + Write, look: impl FnOnce() -> Result<Vec<Found>>
     let told = look().map_or_else(|e| Told::Refused(e.to_string()), Told::Found);
     Answer::Told(serde_json::to_vec(&told)?.into()).write(&mut to)
 }
-/// A control that a hand is on in the window of the plug-in, or was a moment ago. What
-/// comes from Bro Tools for it is older than what the hand does, until it has heard of that.
+/// A control that a hand is on in the window of the plug-in, or was a moment ago.
+#[derive(Default)]
 struct Held {
-    id: u32,
+    /// Since when nobody is on it any more.
+    off: Option<Instant>,
     /// Where the hand had it last.
     to: Option<f64>,
-    off: Option<Instant>,
 }
-/// How long that may take.
+/// How long Bro Tools may take to answer what a hand did.
 const ECHO: Duration = Duration::from_millis(400);
-#[derive(Default)]
-struct Hands(Vec<Held>);
+/// What comes from Bro Tools for a control that a hand is on is held back. It is older than
+/// what the hand does, until Bro Tools has answered with the same value. If that does not
+/// come in time, as the edit was refused, the plug-in gets what was held back. So in the end
+/// it always stands where the session has it.
+struct Hands {
+    held: HashMap<u32, Held>,
+    /// Where the session has every control, without automation.
+    kept: HashMap<u32, f64>,
+}
 impl Hands {
-    fn heed(&mut self, hand: HandMove) {
-        let now = Some(Instant::now());
-        let own = |id: u32, all: &mut Vec<Held>| match all.iter().position(|h| h.id == id) {
-            Some(n) => n,
-            None => {
-                all.push(Held {
-                    id,
-                    to: None,
-                    // One that is only told of where it is has nobody on it.
-                    off: now,
-                });
-                all.len() - 1
-            }
+    fn new(knobs: &Table) -> Self {
+        // Nothing more is needed in the midst of the audio.
+        let mut own = Self {
+            held: HashMap::with_capacity(KNOBS),
+            kept: HashMap::with_capacity(KNOBS),
         };
-        match hand {
-            HandMove::On(id) => {
-                let n = own(id, &mut self.0);
-                self.0[n].off = None;
-            }
-            HandMove::To(id, value) => {
-                let n = own(id, &mut self.0);
-                let held = &mut self.0[n];
-                held.to = Some(value);
-                held.off = held.off.and(now);
-            }
-            HandMove::Off(id) => {
-                let n = own(id, &mut self.0);
-                self.0[n].off = now;
-            }
-            HandMove::AllOff => self.0.iter_mut().for_each(|h| h.off = h.off.or(now)),
+        own.renew(knobs);
+        own
+    }
+    /// It has these by now.
+    fn renew(&mut self, knobs: &Table) {
+        for (place, knob) in (0..).map_while(|n| Some((n, knobs.get(n)?))) {
+            self.keep(knob.id, knobs.now(place));
         }
     }
-    /// Whether this is not to be set there now, as a hand has it somewhere else. `near` is
-    /// how far off still is the same.
+    fn keep(&mut self, id: u32, value: f64) {
+        if self.kept.len() < KNOBS || self.kept.contains_key(&id) {
+            self.kept.insert(id, value);
+        }
+    }
+    fn heed(&mut self, hand: HandMove) {
+        let now = Some(Instant::now());
+        match hand {
+            HandMove::On(id) | HandMove::To(id, _) | HandMove::Off(id) => {
+                if self.held.len() >= KNOBS && !self.held.contains_key(&id) {
+                    return;
+                }
+                let fresh = !self.held.contains_key(&id);
+                let own = self.held.entry(id).or_default();
+                match hand {
+                    HandMove::On(_) => own.off = None,
+                    HandMove::To(_, to) => {
+                        own.to = Some(to);
+                        // One that is only told of where it is has nobody on it.
+                        if fresh || own.off.is_some() {
+                            own.off = now;
+                        }
+                    }
+                    _ => own.off = now,
+                }
+            }
+            HandMove::AllOff => self.held.values_mut().for_each(|h| h.off = h.off.or(now)),
+        }
+    }
+    /// Whether this is not to be set there now. `near` is how far off still is the same.
     fn keeps(&mut self, id: u32, value: f64, near: f64) -> bool {
-        let Some(n) = self.0.iter().position(|h| h.id == id) else {
+        let Some(own) = self.held.get(&id) else {
             return false;
         };
-        let held = &self.0[n];
-        let Some(off) = held.off else { return true };
-        let heard = held.to.is_none_or(|to| (to - value).abs() <= near);
-        if heard || off.elapsed() > ECHO {
-            self.0.swap_remove(n);
+        let answers = own.to.is_none_or(|to| (to - value).abs() <= near);
+        if own.off.is_some() && answers {
+            self.held.remove(&id);
             return false;
         }
         true
+    }
+    /// One that has waited for an answer for too long, which is over with that.
+    fn late(&mut self) -> Option<u32> {
+        let late = |h: &Held| h.off.is_some_and(|t| t.elapsed() > ECHO);
+        let id = *self.held.iter().find(|h| late(h.1))?.0;
+        self.held.remove(&id);
+        Some(id)
     }
 }
 /// What is on its way to Bro Tools beside the audio, and is never waited for by it.
@@ -279,6 +315,8 @@ struct Desk {
     /// Where automation has its controls.
     driven: Driven,
     hands: Hands,
+    /// The plug-in has its window open.
+    open: bool,
     /// Used again for each look.
     news: Vec<News>,
 }
@@ -307,7 +345,10 @@ impl Desk {
             match news {
                 News::State => self.changed = true,
                 News::Tail(tail) => Answer::Tail(tail).write(to)?,
-                News::Window(pane) => Answer::Window(pane).write(to)?,
+                News::Window(number, pane) => {
+                    self.open = pane == Pane::Open;
+                    Answer::Window(number, pane).write(to)?;
+                }
                 News::Hand(hand) => {
                     self.changed |= matches!(hand, HandMove::To(..));
                     self.hands.heed(hand);
@@ -317,6 +358,7 @@ impl Desk {
                 News::Moved(id, value) if self.driven.holds(id, value) => {}
                 News::Moved(id, value) => {
                     self.changed = true;
+                    self.hands.keep(id, value);
                     Answer::Moved(id, value, self.edit).write(to)?;
                 }
                 News::Knobs(knobs) => {
@@ -324,11 +366,21 @@ impl Desk {
                         Some(body) => self.long.push_back(Long::listed(body.clone())),
                         None => eprintln!("brotools helper: the controls make no sense"),
                     }
+                    self.hands.renew(&knobs);
                     self.driven.renew(knobs);
                 }
             }
         }
         self.news = all;
+        while let Some(id) = self.hands.late() {
+            self.changed = true;
+            match self.hands.kept.get(&id) {
+                // The next block has it follow its automation again.
+                _ if self.driven.all.contains_key(&id) => self.driven.was_set(id),
+                Some(value) => unit.set(id, *value),
+                None => {}
+            }
+        }
         Ok(())
     }
     /// Takes what is there, and asks for what is due.
@@ -410,9 +462,33 @@ pub fn serve(
     to.flush()?;
     // Bro Tools has only so many blocks on their way.
     let (ask, asks) = sync_channel(256);
+    let doors = Arc::new(Mutex::new(None::<Door>));
+    let way = doors.clone();
     thread::Builder::new().name("asks".into()).spawn(move || {
         loop {
-            let next = Ask::read(&mut from);
+            let mut next = Ask::read(&mut from);
+            // Neither the audio nor the plug-in waits for what that takes. All that the
+            // other thread needs of it is its number.
+            if let Ok(Ask::Show(_) | Ask::Hide(_)) = &next {
+                let mut door = way.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(door) = &mut *door {
+                    let (number, show) = match &next {
+                        Ok(Ask::Show(s)) => (s.number, true),
+                        Ok(Ask::Hide(n)) => (*n, false),
+                        _ => (0, false),
+                    };
+                    let short = match show {
+                        true => Ask::Show(Show {
+                            number,
+                            ..Show::default()
+                        }),
+                        false => Ask::Hide(number),
+                    };
+                    if let Ok(whole) = std::mem::replace(&mut next, Ok(short)) {
+                        door(whole);
+                    }
+                }
+            }
             let end = next.is_err();
             if ask.send(next).is_err() || end {
                 break;
@@ -421,7 +497,7 @@ pub fn serve(
         gone();
     })?;
     // The plug-in is gone behind this.
-    let end = play(&asks, &mut to, open);
+    let end = play(&asks, &mut to, open, &doors);
     // Stays until Bro Tools has read the last word and cut the line. Windows can throw
     // away what was not read yet when the one who said it ends.
     let until = Instant::now() + Duration::from_secs(1);
@@ -432,6 +508,7 @@ fn play(
     asks: &Receiver<Result<Ask>>,
     to: &mut impl Write,
     open: impl FnOnce(Opening) -> Result<Box<dyn Unit>>,
+    doors: &Mutex<Option<Door>>,
 ) -> Result<()> {
     let Ask::Open {
         version,
@@ -466,6 +543,9 @@ fn play(
         Err(e) => return refuse(to, e.to_string()),
     };
     drop(state);
+    let own = unit.door();
+    let door = own.is_some();
+    *doors.lock().unwrap_or_else(PoisonError::into_inner) = own;
     let (latency, mut tail) = (unit.latency(), unit.tail());
     Answer::Ready {
         version,
@@ -476,6 +556,7 @@ fn play(
     }
     .write(to)?;
     let mut last = None;
+    let table = Arc::new(Table::new(unit.knobs(), 0, Stamp::default()));
     let mut desk = Desk {
         asked: None,
         next: None,
@@ -485,12 +566,16 @@ fn play(
         long: VecDeque::with_capacity(64),
         blocks: 0,
         edit: 0,
-        driven: Driven::new(Arc::new(Table::new(unit.knobs(), 0, Stamp::default()))),
-        hands: Hands::default(),
+        hands: Hands::new(&table),
+        driven: Driven::new(table),
+        open: false,
         news: Vec::with_capacity(KNOBS),
     };
     let mut played = false;
     loop {
+        if let Err(e) = unit.check() {
+            return refuse(to, e.to_string());
+        }
         // Before it plays Bro Tools does not listen, but it can ask.
         if played || desk.asked.is_some() {
             desk.look(&mut *unit, to, REST)?;
@@ -509,7 +594,11 @@ fn play(
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         } else {
-            let wait = if desk.asked.is_some() { SOON } else { LOOK };
+            let wait = match desk.asked.is_some() {
+                true => SOON,
+                false if desk.open || !desk.hands.held.is_empty() => MOVES,
+                false => LOOK,
+            };
             match asks.recv_timeout(wait) {
                 Ok(next) => next,
                 Err(RecvTimeoutError::Timeout) => continue,
@@ -519,6 +608,7 @@ fn play(
         let mut block = match next? {
             Ask::Audio(block) => block,
             Ask::Set(id, value, edit) => {
+                desk.hands.keep(id, value);
                 let near = desk.driven.knobs.place(id);
                 let near = near.map_or(0., |n| desk.driven.near(n));
                 if !desk.hands.keeps(id, value, near) {
@@ -533,14 +623,22 @@ fn play(
                 continue;
             }
             Ask::Show(show) => {
-                if !unit.show(&show) {
+                // Bro Tools listens to it from now on, whether it plays or not.
+                played = true;
+                if !door && !unit.show(&show) {
                     let why = "the plug-in has no window of its own here";
-                    Answer::Window(Pane::None(why.into())).write(to)?;
+                    Answer::Window(show.number, Pane::None(why.into())).write(to)?;
                 }
                 continue;
             }
-            Ask::Hide => {
-                unit.hide();
+            Ask::Hide(number) => {
+                if !door {
+                    unit.hide(number);
+                }
+                continue;
+            }
+            Ask::Anew => {
+                desk.driven.leave(&mut *unit, &desk.hands);
                 continue;
             }
             Ask::End => return desk.close(&mut *unit, asks, to),
