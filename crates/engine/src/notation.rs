@@ -81,7 +81,7 @@ impl Look {
         for key in keys.filter(|k| *k < 128) {
             present[usize::from(key)] = true
         }
-        let mut previous = None;
+        let mut previous = None::<u8>;
         let mut best = (0, 0);
         for high in (0..128u8).filter(|k| present[usize::from(*k)]) {
             if let Some(low) = previous {
@@ -757,8 +757,6 @@ pub fn music_xml_with_chords<'a>(
 mod tests {
     use super::*;
 
-    /// A bar of notes gets its values, rests, ties, accidentals and beams, and the next
-    /// one goes on with what was tied.
     #[test]
     fn notation_options_are_optional_and_preserve_manual_choices() {
         let plain: Look = serde_json::from_str(r#"{"split":55}"#).unwrap();
