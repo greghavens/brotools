@@ -637,7 +637,7 @@ fn a_saved_arrangement_comes_back() {
             true, false, true, true, true, true, true, false, false, false, false, false
         ]
     );
-    assert_eq!(back.midi.order, [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(back.midi.order, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
     // A file that is no arrangement is as good as none.
     for bad in ["", "{", "[]", "7", "null", r#"{"edit": 3, "midi": []}"#] {
         std::fs::write(&file, bad).unwrap();
@@ -861,7 +861,7 @@ fn two_running_programs_keep_what_the_other_saved() {
             true, false, true, true, true, true, true, false, false, false, false, false
         ]
     );
-    assert_eq!(both.midi.order, [1, 0, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(both.midi.order, [1, 0, 2, 3, 4, 5, 6, 7, 8]);
     // What a newer version saved beside them stays there too.
     std::fs::write(&file, r#"{"score": 5}"#).unwrap();
     b.save(Window::Midi).unwrap();
