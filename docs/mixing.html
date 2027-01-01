@@ -286,9 +286,17 @@
   <li>Choose a track and click <strong>Place It</strong>. Drag the point to move it left and right, front and rear. <strong>Height</strong> raises it, <strong>Width</strong> spreads the sides of a stereo track, <strong>Center %</strong> says how much the center speaker plays, and <strong>LFE</strong> adds it to the low-frequency channel. The usual pan of the track rests meanwhile.</li>
   <li>To move a track over time, click <strong>Set Point</strong> at one place, go on, and move it again. It travels in a straight line from point to point.</li>
   <li>If your interface has fewer channels, you hear the mix folded down to two. The LFE is left out then.</li>
-  <li>Tracks without a place, and sends into the path, play on the front pair.</li>
+  <li>Sends into the path are in the same list as the tracks and have a place of their own.</li>
+  <li>Tracks and sends without a place play on the front pair.</li>
 </ul>
-<p><strong>Bounce Mix</strong> writes the path to one file with all channels, or to a file for each with <strong>Multiple Mono</strong>.</p>
+<p>A bus can be in surround too. Choose its format when you make an auxiliary or a routing folder with <strong>Track → New…</strong>, or later on the <strong>Bus</strong> page of <strong>Setup → I/O…</strong>. Place tracks and sends in it as you do in an output.</p>
+<ul>
+  <li>One fader, mute and solo work on all channels of the bus. Its meters are in the Surround window.</li>
+  <li>It goes on to a surround path with its channels in their places. Where the path has fewer speakers, the nearest ones play the others, 3 dB softer. Into a stereo path or the master it is folded down.</li>
+  <li>EQs, compressors, limiters, gates and other plug-ins that treat each channel by itself work on every channel. Compressors, limiters and gates listen to all channels at once, so the image stays in place. Plug-ins that mix channels, such as reverbs, and those of other makers are turned away with a message.</li>
+  <li>A surround bus cannot be frozen or committed, and no key input can listen to it.</li>
+</ul>
+<p><strong>Bounce Mix</strong> writes the path or the bus to one file with all channels, or to a file for each with <strong>Multiple Mono</strong>. Stems of it have all channels as well.</p>
 <p>Turn on <strong>Object</strong> for a track to keep its position in the file. <strong>Export ADM BWF…</strong> writes the bed, then every object with its way through the room, as ITU-R BS.2076 describes it, in 24 bits. Bro Tools has no renderer for objects and is not certified by any vendor, so check the file in the tools that will take it.</p>
 <h2 id="deliver-mixes-and-stems">Deliver mixes and stems</h2>
 <p>Choose <strong>File → Bounce Mix…</strong> or press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> to write the mix to a file.</p>
