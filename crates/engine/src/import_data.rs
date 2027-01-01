@@ -747,9 +747,9 @@ impl<'a> Import<'a> {
             let Some(sheet) = track.midi.as_ref() else {
                 continue;
             };
-            for e in sheet.events.iter().filter(|e| e.meta == Some(0x59)) {
+            for e in sheet.events.iter().filter(|e| midi::Harmony::tagged(e)) {
                 if midi::Harmony::read(e).is_none() {
-                    return Err("the destination contains an unknown key signature".into());
+                    return Err("the destination contains an unknown key signature or chord".into());
                 }
             }
             if sheet
@@ -758,7 +758,7 @@ impl<'a> Import<'a> {
                 .any(|e| midi::Harmony::read(e).is_some())
             {
                 track.thawed()?;
-                let sheet = track.midi.as_mut().unwrap();
+                let sheet = track.midi.as_mut().ok_or("missing MIDI sheet")?;
                 Arc::make_mut(&mut sheet.events).retain(|e| midi::Harmony::read(e).is_none());
             }
             if track.frozen.is_none() {
@@ -767,7 +767,10 @@ impl<'a> Import<'a> {
         }
         let index =
             first.ok_or("create or import an unfrozen MIDI track for the key and chord map")?;
-        let sheet = self.doc.tracks[index].midi.as_mut().unwrap();
+        let sheet = self.doc.tracks[index]
+            .midi
+            .as_mut()
+            .ok_or("missing destination MIDI sheet")?;
         let rows = Arc::make_mut(&mut sheet.events);
         let mut end = rows.pop().ok_or("missing MIDI track end")?;
         rows.extend(changes);
@@ -881,8 +884,8 @@ impl<'a> Import<'a> {
             let mut seen = BTreeSet::new();
             for event in source {
                 if midi::Harmony::read(event).is_none() {
-                    if event.meta == Some(0x59) {
-                        return Err("the source contains an unknown key signature".into());
+                    if midi::Harmony::tagged(event) {
+                        return Err("the source contains an unknown key signature or chord".into());
                     }
                     continue;
                 }
