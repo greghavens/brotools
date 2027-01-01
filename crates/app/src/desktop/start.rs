@@ -54,6 +54,19 @@ fn clip_of(own: &str, code: KeyCode) -> Option<&'static Clip> {
 fn marker(down: bool) -> [f32; 2] {
     [-0., if down { -0. } else { 0. }]
 }
+/// Comes ahead of a press that may cut, copy or paste, as what egui makes of those does not say
+/// what was held. This does.
+const CLIPPED: [f32; 2] = [0., -0.];
+pub(super) fn clipped(event: &egui::Event) -> Option<Modifiers> {
+    match event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta,
+            modifiers,
+        } if [delta.x, delta.y].map(f32::to_bits) == CLIPPED.map(f32::to_bits) => Some(*modifiers),
+        _ => None,
+    }
+}
 /// What a window was told of so far: whether the Start key is held, and what was held as
 /// the mouse button went down.
 #[derive(Clone, Copy, Default)]
@@ -194,6 +207,11 @@ fn place(code: KeyCode) -> PhysicalKey {
 struct Marked<A>(A, HashMap<WindowId, ModifiersState>);
 impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<A> {
     fn window_event(&mut self, on: &ActiveEventLoop, id: WindowId, mut event: WindowEvent) {
+        let wheel = |[x, y]: [f32; 2]| WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(x, y),
+            phase: TouchPhase::Moved,
+        };
         // After what it tells of, as what was held before belongs to that.
         let mut turned = None;
         match &event {
@@ -233,15 +251,20 @@ impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Marked<
                 event.physical_key = PhysicalKey::Code(clip.1);
             }
         }
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && let (Key::Character(own), true) = (&event.logical_key, event.state.is_pressed())
+            && let PhysicalKey::Code(code) = event.physical_key
+            && clip_of(own, code).is_some()
+            && self
+                .1
+                .get(&id)
+                .is_some_and(|m| m.control_key() || m.super_key())
+        {
+            self.0.window_event(on, id, wheel(CLIPPED));
+        }
         self.0.window_event(on, id, event);
         if let Some(down) = turned {
-            let [x, y] = marker(down);
-            let event = WindowEvent::MouseWheel {
-                device_id: DeviceId::dummy(),
-                delta: MouseScrollDelta::LineDelta(x, y),
-                phase: TouchPhase::Moved,
-            };
-            self.0.window_event(on, id, event);
+            self.0.window_event(on, id, wheel(marker(down)));
         }
     }
     fn new_events(&mut self, on: &ActiveEventLoop, cause: StartCause) {
