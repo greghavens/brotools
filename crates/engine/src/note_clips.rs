@@ -59,6 +59,9 @@ impl Item {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NoteClip {
+    /// None inherits the track. An explicit neutral value bypasses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub properties: Option<MidiProperties>,
     /// Where the window begins on the timeline, and how long it is.
     tick: u64,
     ticks: u64,
@@ -171,7 +174,8 @@ impl NoteClip {
         let ends = i64::try_from(self.ticks).ok();
         let ends = ends.and_then(|n| self.skip.checked_add(n));
         let ends = ends.is_some() && self.tick.checked_add(self.ticks).is_some();
-        ends && self.items.iter().all(Item::valid)
+        ends && self.properties.is_none_or(|p| p.check().is_ok())
+            && self.items.iter().all(Item::valid)
     }
 }
 /// The place of a MIDI clip on its track, and ticks where it is heard.
@@ -279,7 +283,7 @@ fn project(score: &Score, clips: &[Clip], plays: bool) -> Result<Vec<Shown>> {
     Ok(out)
 }
 /// The ticks where each of these clips is heard, from the first to the last.
-fn heard_ticks(score: &Score, clips: &[Clip]) -> Result<Vec<(usize, Range<u64>)>> {
+pub(super) fn heard_ticks(score: &Score, clips: &[Clip]) -> Result<Vec<(usize, Range<u64>)>> {
     let layers = Layers::new(clips);
     let mut out = Vec::new();
     for (c, clip) in clips.iter().enumerate() {
@@ -310,7 +314,7 @@ pub(super) fn mends(a: &Clip, b: &Clip) -> bool {
         (Some(x), Some(y)) => {
             let next = i128::from(x.skip) + i128::from(x.ticks);
             let one = x.made != 0 && x.made == y.made || x.holds_the_same(y);
-            a.end() == b.start && next == i128::from(y.skip) && one
+            a.end() == b.start && next == i128::from(y.skip) && one && x.properties == y.properties
         }
         _ => false,
     }
@@ -847,9 +851,9 @@ impl Session {
                 Arc::make_mut(&mut midi.events).retain(|_| !omit.next().unwrap_or(false));
             }
         }
-        if doc.has_midi_properties() {
+        if self.has_midi_properties() {
             doc = doc.without_note_clips();
-            doc.project_midi_properties()?;
+            doc.project_midi_properties(self)?;
         }
         doc.minimum_frames = Some(self.end()?);
         Ok(Cow::Owned(doc))
@@ -990,6 +994,7 @@ impl Clip {
             props: Box::new(ClipProps {
                 name: Some(format!("{track}-{number:02}")),
                 notes: Some(Box::new(NoteClip {
+                    properties: None,
                     tick: ticks.start,
                     ticks: ticks.end - ticks.start,
                     skip: i64::try_from(ticks.start)?,
