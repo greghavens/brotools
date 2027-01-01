@@ -117,8 +117,10 @@ impl Warps {
             b.props.real_time && a.clips != b.clips
         };
         let mut all = old.tracks.iter().zip(&new.tracks);
-        *carry |=
-            (old.song != new.song || old.manual_tempo() != new.manual_tempo()) && all.any(bent);
+        *carry |= (old.song != new.song
+            || old.manual_tempo() != new.manual_tempo()
+            || old.grouping.tempo_links != new.grouping.tempo_links)
+            && all.any(bent);
         if !old.says_tempo(new) {
             let known = voices(old).into_values().collect::<BTreeSet<_>>();
             let new = voices(new).into_values().filter(|v| !known.contains(v));

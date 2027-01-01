@@ -234,6 +234,9 @@ pub struct Grouping {
     pub film: crate::timecode::Film,
     #[serde(skip_serializing_if = "crate::midi::ManualTempo::is_plain")]
     pub manual_tempo: crate::midi::ManualTempo,
+    /// Tick pairs of consecutive tempo events joined by linear BPM.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tempo_links: Vec<[u64; 2]>,
 }
 /// What colors a track that was given none by hand.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -288,6 +291,7 @@ impl Default for Grouping {
             project_notes: Default::default(),
             film: Default::default(),
             manual_tempo: Default::default(),
+            tempo_links: vec![],
             configurations: vec![],
         }
     }

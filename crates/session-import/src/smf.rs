@@ -210,6 +210,9 @@ pub fn export_midi(doc: &Session, to: &Path) -> Result<()> {
         );
     }
     Score::compile(doc)?;
+    if !doc.grouping.tempo_links.is_empty() {
+        return Err("A MIDI file cannot store continuous tempo interpolation. Save the native session or replace the ramps with stepped events first.".into());
+    }
     // A MIDI file has one active map. Supply a fixed event only if it
     // displaces no original tempo changes.
     let mut fixed;

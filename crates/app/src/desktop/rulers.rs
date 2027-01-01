@@ -153,6 +153,9 @@ impl<'a> Bars<'a> {
     /// also ahead of the session. The first tempo also holds before the
     /// first bar. All of it is exact until the last rounding.
     pub fn reach(&self, at: u64, (many, parts): (u64, u32), later: bool) -> Option<i128> {
+        if self.score.interpolates() {
+            return self.score.curve_reach(at, many, parts, later);
+        }
         let tempos = self.score.tempo_events();
         let own =
             |to: &dyn Fn(&(u64, u128, u32)) -> bool| tempos[tempos.partition_point(to).max(1) - 1];
@@ -348,6 +351,9 @@ impl<'a> Bars<'a> {
     /// Whether tempo and meter stay the same between two frames. Tempos that
     /// were rounded to fit bars count as the same.
     pub fn even(&self, range: &std::ops::Range<u64>) -> bool {
+        if self.score.changing_in(range) {
+            return false;
+        }
         let within = |tick: u64| {
             let at = self.frame(tick);
             range.start < at && at < range.end

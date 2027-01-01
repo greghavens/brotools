@@ -185,6 +185,85 @@ fn notes_follow_the_bars_and_the_map_leaves_the_tracks() -> Result<()> {
     Ok(())
 }
 #[test]
+fn continuous_bpm_uses_the_integral_between_events() -> Result<()> {
+    use brotools_engine::midi::TempoShape::*;
+    for rate in RATES {
+        let mut doc = session(rate);
+        doc.continuous_tempo(0, 3840, [60., 120.], Linear, 1)?;
+        let score = Score::compile(&doc)?;
+        let phase = score.beat_clock(rate);
+        assert_eq!(score.tempo_events().len(), 2);
+        assert_eq!(score.tempo_at_tick(1920), 666_667);
+        for tick in [0, 1, 240, 719, 960, 1440, 1920, 2879, 3839, 3840] {
+            let frame = score.frame_at_tick(tick)?;
+            let expected = (4. * (tick as f64 / 3840.).ln_1p() * f64::from(rate)).round() as u64;
+            assert_eq!(frame, expected);
+            assert_eq!(score.tick_at_frame(frame)?, tick);
+            assert!((phase.phase(frame) - tick as f64 / 40.).abs() < 0.001);
+            if tick % 960 == 0 {
+                assert_eq!(
+                    score.grid_line(tick / 960, rate, Grid::Quarter),
+                    Some(frame)
+                );
+                assert_eq!(score.snap(frame + 1, rate, Grid::Quarter), frame);
+            }
+        }
+        let mid = score.frame_at_tick(1920)?;
+        assert_eq!(score.curve_reach(0, 1920, 1, true), Some(mid.into()));
+        // The nearest sample at 90 BPM can be up to 0.75 samples
+        // from the original place after moving it back to 60 BPM.
+        assert!(score.curve_reach(mid, 1920, 1, false).unwrap().abs() <= 1);
+        let kept: Session = serde_json::from_slice(&serde_json::to_vec(&doc)?)?;
+        assert_eq!(Score::compile(&kept)?.frame_at_tick(1920)?, mid);
+        doc.set_manual_tempo(Some(400_000))?;
+        assert!(!Score::compile(&doc)?.interpolates());
+        doc.set_manual_tempo(None)?;
+        assert_eq!(Score::compile(&doc)?.frame_at_tick(1920)?, mid);
+        doc.set_tempo(1920, Some(600_000))?;
+        assert_eq!(doc.grouping.tempo_links, [[0, 1920], [1920, 3840]]);
+        doc.set_tempo(1920, Some(550_000))?;
+        assert_eq!(doc.grouping.tempo_links, [[0, 1920], [1920, 3840]]);
+        for links in [
+            vec![[1920, 3840], [0, 1920]],
+            vec![[0, 1920], [0, 1920]],
+            vec![[1, 1920]],
+            vec![[0, 3840]],
+        ] {
+            let mut invalid = doc.clone();
+            invalid.grouping.tempo_links = links;
+            assert!(Score::compile(&invalid).is_err());
+        }
+        let mut removed = doc.clone();
+        removed.set_tempo(1920, None)?;
+        assert!(removed.grouping.tempo_links.is_empty());
+        for count in [0, 4097] {
+            assert!(
+                doc.continuous_tempo(0, 3840, [60., 120.], Linear, count)
+                    .is_err()
+            );
+        }
+        doc.tempo_ramp(0, 3840, [60., 120.], Linear, 1)?;
+        assert!(doc.grouping.tempo_links.is_empty());
+        assert_eq!(
+            Score::compile(&doc)?.frame_at_tick(1920)?,
+            u64::from(rate) * 2
+        );
+    }
+    for shape in [Linear, SCurve, Exponential, Logarithmic] {
+        let mut doc = session(48000);
+        doc.continuous_tempo(960, 4800, [240., 60.], shape, 8)?;
+        let score = Score::compile(&doc)?;
+        assert!(score.tempo_at_tick(1200) > score.tempo_at_tick(960));
+        assert!(score.tempo_at_tick(1200) < score.tempo_at_tick(1440));
+        for tick in [900, 960, 961, 1200, 1440, 3000, 4799, 4800, 4900] {
+            assert_eq!(score.tick_at_frame(score.frame_at_tick(tick)?)?, tick);
+        }
+        doc.grouping.tempo_links.push([960, 4800]);
+        assert!(Score::compile(&doc).is_err());
+    }
+    Ok(())
+}
+#[test]
 fn tempo_curves_replace_only_the_requested_interval() -> Result<()> {
     use brotools_engine::midi::TempoShape::*;
     for shape in [Linear, SCurve, Exponential, Logarithmic] {

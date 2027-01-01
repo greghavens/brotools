@@ -66,6 +66,31 @@ fn heard(doc: &Session, t: usize) -> Result<Vec<u64>> {
 }
 
 #[test]
+fn continuous_tempo_schedules_notes_after_native_reload() -> Result<()> {
+    let mut doc: Session =
+        serde_json::from_str(r#"{"version":1,"sample_rate":48000,"tracks":[]}"#)?;
+    doc.tracks.push(keys("Piano"));
+    doc.continuous_tempo(
+        0,
+        1920,
+        [60., 120.],
+        brotools_engine::midi::TempoShape::Linear,
+        1,
+    )?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ramp.brotools");
+    doc.save_new(&path)?;
+    let mut loaded = Session::load(&path)?;
+    assert_eq!(
+        heard(&loaded, 0)?[2],
+        ((967_f64 / 1920.).ln_1p() * 192000.).round() as u64
+    );
+    loaded.connect_tempo(0, false)?;
+    assert_eq!(heard(&loaded, 0)?[2], 96700);
+    Ok(())
+}
+
+#[test]
 fn manual_tempo_leaves_the_conductor_map_ready_to_resume() -> Result<()> {
     use brotools_engine::midi::TempoShape;
     let mut doc: Session =
@@ -323,6 +348,28 @@ fn elastic_audio_by_ticks_stays_on_the_beat() -> Result<()> {
     doc.settle(None)?;
     doc.group_clips(&[0, 1].into(), 2 * BEAT..10 * BEAT, None)?;
     let start = doc.clone();
+    let mut curved = start.clone();
+    curved.continuous_tempo(
+        0,
+        4800,
+        [120., 90.],
+        brotools_engine::midi::TempoShape::Linear,
+        1,
+    )?;
+    let mut pool = MediaPool::default();
+    curved.settle_in(Some(&start), &path, &mut pool)?;
+    let score = Score::compile(&curved)?;
+    let mut player = curved.audition(&path, &mut pool)?;
+    player.play();
+    let mut out = vec![[0.; 2]; score.frame_at_tick(4800)? as usize];
+    out.chunks_mut(512).for_each(|block| player.render(block));
+    for n in 3..10 {
+        let at = score.frame_at_tick(n * 480)? as usize;
+        assert!(
+            out[at - 80..at + 80].iter().any(|x| x[0].abs() > 0.3),
+            "missing beat {n}"
+        );
+    }
     for live in [true, false] {
         let mut doc = start.clone();
         doc.stretch_live(&[0, 1].into(), live)?;

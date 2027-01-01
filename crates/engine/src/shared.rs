@@ -165,6 +165,8 @@ pub struct Version {
 enum Thing {
     Tempo {
         song: Song,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<[u64; 2]>,
         bar_offset: i64,
     },
     Markers(Vec<Location>),
@@ -895,9 +897,13 @@ impl Thing {
     /// There is nothing of it yet.
     fn is_plain(&self) -> bool {
         match self {
-            Self::Tempo { song, bar_offset } => {
+            Self::Tempo {
+                song,
+                bar_offset,
+                links,
+            } => {
                 let plain = song.events.iter().all(tracks::defaults);
-                plain && (song.start, *bar_offset) == (0, 0)
+                links.is_empty() && plain && (song.start, *bar_offset) == (0, 0)
             }
             Self::Markers(all) => all.is_empty(),
             Self::Groups { groups, .. } => groups.is_empty(),
@@ -905,8 +911,24 @@ impl Thing {
     }
     fn valid(&self) -> bool {
         match self {
-            Self::Tempo { song, bar_offset } => {
-                song.was.is_empty() && song.validate().is_ok() && bar_offset.abs() < 1 << 32
+            Self::Tempo {
+                song,
+                bar_offset,
+                links,
+            } => {
+                if !song.was.is_empty()
+                    || song.validate().is_err()
+                    || bar_offset.unsigned_abs() >= 1 << 32
+                {
+                    return false;
+                }
+                if links.is_empty() {
+                    return true;
+                }
+                let mut check = blank(48_000);
+                check.song = Some(Arc::new(song.clone()));
+                check.grouping.tempo_links.clone_from(links);
+                crate::midi::Score::compile(&check).is_ok()
             }
             Self::Markers(all) => Location::validate(all).is_ok(),
             Self::Groups {
@@ -1046,6 +1068,7 @@ impl Session {
                 song.was.clear();
                 Thing::Tempo {
                     song,
+                    links: self.grouping.tempo_links.clone(),
                     bar_offset: self.bar_offset,
                 }
             }
@@ -1508,7 +1531,14 @@ impl Session {
             return Err(Refused::Later(why));
         }
         match thing {
-            Thing::Tempo { song, bar_offset } => {
+            Thing::Tempo {
+                song,
+                bar_offset,
+                links,
+            } => {
+                if let Err(e) = self.require_conductor() {
+                    return Err(Refused::Later(e.to_string()));
+                }
                 let odd = |t: &Track| t.midi.as_ref().is_some_and(|m| m.ppq != song.ppq);
                 if self.tracks.iter().any(odd) {
                     let why = "it counts its ticks in another way than this session";
@@ -1517,6 +1547,7 @@ impl Session {
                 let mut song = song.clone();
                 song.was = self.gathered().was;
                 self.bar_offset = *bar_offset;
+                self.grouping.tempo_links.clone_from(links);
                 let put = self.put_song(song);
                 put.map_err(|e| Refused::Never(e.to_string()))
             }

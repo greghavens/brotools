@@ -128,6 +128,16 @@ fn a_session_becomes_a_new_ptx_session() {
     assert_eq!(fixed.manual_tempo(), Some(600_000));
     fixed.set_manual_tempo(None).unwrap();
     assert_eq!(fixed.song.as_ref().unwrap().events.len(), 1);
+    let mut curve = now.clone();
+    curve.set_tempo(960, Some(400_000)).unwrap();
+    curve.connect_tempo(0, true).unwrap();
+    let trial = as_built(|| export(&curve, (&project, &MediaPool::default()), &to)).unwrap();
+    assert_eq!(trial.missing.len(), 1);
+    assert_eq!(trial.missing[0].1.len(), 1);
+    assert!(trial.missing[0].1[0].contains("continuous tempo interpolation"));
+    drop(trial);
+    assert_eq!(curve.grouping.tempo_links, [[0, 960]]);
+    assert!(!to.exists());
     let path = save.finish().unwrap();
     let reopened = open(&path, &Choices::default()).unwrap().session;
     let score = brotools_engine::midi::Score::compile(&reopened).unwrap();

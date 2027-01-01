@@ -15,7 +15,7 @@ pub struct Meter {
     pub unit: u8,
     pub number: u32,
 }
-/// From this tick on tempo and meter stay the same.
+/// From this tick on the meter and tempo rule stay the same.
 #[derive(Clone, Copy, Debug)]
 pub struct Stretch {
     pub tick: u64,
@@ -24,6 +24,7 @@ pub struct Stretch {
     /// Microseconds in a quarter note.
     pub tempo: u32,
     pub meter: Meter,
+    pub(crate) curve: Option<crate::midi::Curve>,
 }
 /// All stretches of a session, in order and at least one.
 #[derive(Clone, Debug)]
@@ -47,6 +48,7 @@ impl PartialEq for Map {
                 && tick(x.meter.tick, y.meter.tick)
                 && x.base * b == y.base * a
                 && x.tempo == y.tempo
+                && x.curve == y.curve
                 && bar(&x.meter) == bar(&y.meter)
         };
         (self.start, self.rate, self.all.len()) == (other.start, other.rate, other.all.len())
@@ -78,7 +80,27 @@ impl Map {
     }
     /// Where this frame is, if each of the next lies so many frames further on.
     pub fn place(&self, frame: i64, step: i64) -> Place {
-        let on = self.all[self.stretch(frame)];
+        let mut on = self.all[self.stretch(frame)];
+        if let Some(curve) = on.curve {
+            let bend = Bend {
+                curve,
+                rate: self.rate.max(1),
+                elapsed: self.past(frame) - curve.base as i128 * i128::from(self.rate),
+                step: self.frame() * i128::from(step),
+            };
+            let (tick, micros) = bend.at(0);
+            on.tempo = micros.round() as u32;
+            let past = i128::from(curve.tick) - i128::from(on.meter.tick);
+            let quarter = i128::from(self.ppq) * PARTS;
+            return Place {
+                on,
+                at: past * PARTS + tick,
+                quarter,
+                step: (bend.step as f64 * PARTS as f64 / f64::from(bend.rate) / micros).round()
+                    as i128,
+                bend: Some(bend),
+            };
+        }
         let tick = i128::from(on.tempo) * i128::from(self.rate);
         let ticks = i128::from(on.tick - on.meter.tick) * tick;
         Place {
@@ -86,6 +108,7 @@ impl Map {
             at: ticks + self.past(frame) - self.begins(&on),
             quarter: i128::from(self.ppq) * tick,
             step: self.frame() * i128::from(step),
+            bend: None,
         }
     }
     /// The same map for what counts its frames from this one on.
@@ -101,10 +124,36 @@ impl Map {
         (1..self.all.len()).filter_map(|n| self.first(n))
     }
 }
+// A fixed unit lets a synchronized oscillator resume at exactly the
+// same phase regardless of how the host divides the audio into blocks.
+const PARTS: i128 = 1 << 32;
+#[derive(Clone, Copy, Debug)]
+struct Bend {
+    curve: crate::midi::Curve,
+    elapsed: i128,
+    rate: u32,
+    step: i128,
+}
+impl Bend {
+    fn at(self, after: u32) -> (i128, f64) {
+        let elapsed = self.elapsed + self.step * i128::from(after);
+        let time = elapsed as f64 / f64::from(self.rate);
+        let tick = if elapsed < 0 {
+            time / self.curve.micros(0.)
+        } else {
+            self.curve.ticks(time)
+        };
+        (
+            (tick * PARTS as f64).round() as i128,
+            self.curve.micros(tick),
+        )
+    }
+}
 /// A frame in its stretch, in parts of a tick behind the beginning of its meter.
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
     pub on: Stretch,
+    bend: Option<Bend>,
     at: i128,
     quarter: i128,
     step: i128,
@@ -182,7 +231,8 @@ impl Now {
         let (a, b) = (&self.place.on, &next.place.on);
         let beside = if self.hand && next.hand { HAND } else { 0 };
         self.later(after).abs_diff(next.frame) <= beside
-            && (a.tick, a.tempo, a.meter) == (b.tick, b.tempo, b.meter)
+            && (a.tick, a.curve, a.meter) == (b.tick, b.curve, b.meter)
+            && (a.curve.is_some() || a.tempo == b.tempo)
             && (self.plays, self.records, self.cycle) == (next.plays, next.records, next.cycle)
     }
     fn later(&self, after: u32) -> i64 {
@@ -193,14 +243,15 @@ impl Now {
         let (on, place) = (&self.place.on, &self.place);
         let meter = &on.meter;
         let whole = place.quarter * 4;
-        let at = (place.at + place.step * i128::from(after)) << meter.unit;
+        let (at, micros) = place.position(after);
+        let at = at << meter.unit;
         let bars = at.div_euclid(whole * i128::from(meter.count));
         let long = 4. * f64::from(meter.count) / f64::from(1u32 << meter.unit);
         let begins = meter.tick as f64 / f64::from(self.ppq);
         Spot {
             frame: self.later(after),
             quarter: place.quarters(self.ppq, after),
-            tempo: 60e6 / f64::from(on.tempo),
+            tempo: 60e6 / micros,
             bar: begins + bars as f64 * long,
             bars: meter.bars as i64 + bars as i64,
             count: meter.count,
@@ -216,6 +267,7 @@ impl Now {
 pub struct Wave {
     /// How often, and how far since.
     pub cycle: i128,
+    bend: Option<(Bend, i128, i128)>,
     at: i128,
     length: i128,
     step: i128,
@@ -230,6 +282,12 @@ impl Wave {
         self.step.unsigned_abs() as f64 / self.length as f64
     }
     pub fn go_on(&mut self) {
+        if let Some((bend, share, last)) = &mut self.bend {
+            bend.elapsed += bend.step;
+            let (tick, _) = bend.at(0);
+            self.step = (tick - *last) * *share;
+            *last = tick;
+        }
         self.at += self.step;
         if !(0..self.length).contains(&self.at) {
             self.cycle += self.at.div_euclid(self.length);
@@ -238,8 +296,19 @@ impl Wave {
     }
 }
 impl Place {
+    fn position(&self, after: u32) -> (i128, f64) {
+        if let Some(bend) = self.bend {
+            let (tick, tempo) = bend.at(after);
+            let past = i128::from(bend.curve.tick) - i128::from(self.on.meter.tick);
+            return (past * PARTS + tick, tempo);
+        }
+        (
+            self.at + self.step * i128::from(after),
+            f64::from(self.on.tempo),
+        )
+    }
     fn quarters(&self, ppq: u16, after: u32) -> f64 {
-        let at = self.at + self.step * i128::from(after);
+        let (at, _) = self.position(after);
         self.on.meter.tick as f64 / f64::from(ppq) + at as f64 / self.quarter as f64
     }
     pub fn wave(&self, unit: Unit) -> Wave {
@@ -261,6 +330,7 @@ impl Place {
         };
         Wave {
             cycle: at.div_euclid(length),
+            bend: self.bend.map(|b| (b, share, b.at(0).0)),
             at: at.rem_euclid(length),
             length,
             step: self.step * share,

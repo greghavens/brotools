@@ -866,6 +866,24 @@ fn what_follows_the_tempo_is_where_the_session_is() -> Result<()> {
     ] {
         near(place(whole[at]), wanted, 0.005);
     }
+    let mut curved = doc.clone();
+    curved.connect_tempo(0, true)?;
+    let played = play(&curved, &path, 0, 20_000, 512)?;
+    let tiled = play(&curved, &path, 0, 20_000, 67)?;
+    assert_eq!(played, tiled);
+    for frame in [9000, 12_000, 15_000, 16_634, 16_635, 16_636, 16_637, 18_000] {
+        // 120 to 60 BPM over half a quarter note.
+        let edge = 24_000. * std::f32::consts::LN_2;
+        let expected = if (frame as f32) < edge {
+            1. - (-2. * frame as f32 / 48_000.).exp()
+        } else {
+            0.5 + (frame as f32 - edge) / 48_000.
+        };
+        // The first sample of a seek precedes the pan control's
+        // one-millisecond smoothing on subsequent samples.
+        let sought = play(&curved, &path, frame as u64, 1, 67)?;
+        near(place(sought[0]), expected, 0.00001);
+    }
     let late = play(&doc, &path, 24_000, 2_000, 300)?;
     near(place(late[0]), 0.75, 0.001);
     near(place(late[1_900]), place(whole[25_900]), 0.001);

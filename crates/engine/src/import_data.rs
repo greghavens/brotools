@@ -848,6 +848,26 @@ impl<'a> Import<'a> {
             for tick in &mut song.spread {
                 *tick = scaled(*tick)?;
             }
+            // A valid pair can still acquire another BPM if an unrelated
+            // event lands on its endpoint before the last-change pass.
+            if ppq < from && !self.src.grouping.tempo_links.is_empty() {
+                let endpoints: BTreeSet<_> = self
+                    .src
+                    .grouping
+                    .tempo_links
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                for pair in before.tempo_events().windows(2) {
+                    let (a, b) = (pair[0].0, pair[1].0);
+                    if scaled(a)? == scaled(b)?
+                        && (endpoints.contains(&a) || endpoints.contains(&b))
+                    {
+                        return Err("The destination tick resolution would merge a continuous tempo endpoint with another tempo event".into());
+                    }
+                }
+            }
             // Of changes that fall together the last one counts.
             let all = std::mem::take(&mut song.events);
             for event in all {
@@ -857,10 +877,20 @@ impl<'a> Import<'a> {
             }
             song.ppq = ppq;
             self.doc.bar_offset = self.src.bar_offset;
+            self.doc.grouping.tempo_links = self
+                .src
+                .grouping
+                .tempo_links
+                .iter()
+                .map(|&[from, to]| Ok([scaled(from)?, scaled(to)?]))
+                .collect::<Result<Vec<_>>>()?;
             self.doc.put_song(song)?;
             0
         } else {
-            if !leaves && before.tempos() != Score::compile(self.doc)?.tempos() {
+            if !leaves
+                && (before.tempos() != Score::compile(self.doc)?.tempos()
+                    || self.doc.grouping.tempo_links != self.src.grouping.tempo_links)
+            {
                 self.notes.push(
                     "The tempos differ: notes follow the bars of this session, and audio and automation keep their times"
                         .into(),

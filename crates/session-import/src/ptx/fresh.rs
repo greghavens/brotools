@@ -27,6 +27,9 @@ pub(super) type Tempos = Vec<(u64, u32)>;
 /// The tempos of a session, or why the format cannot have them.
 pub(super) fn tempos(session: &Session) -> std::result::Result<Tempos, &'static str> {
     let score = Score::compile(session).map_err(|_| "as it cannot be read")?;
+    if score.interpolates() {
+        return Err("as continuous tempo interpolation cannot be represented by stepped events");
+    }
     let all = score.tempo_events();
     let steady = matches!(all[..], [(0, _, 500_000)]);
     if session.sample_rate != RATE {
