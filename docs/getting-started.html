@@ -14,7 +14,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="icon.png?v=4" type="image/png" sizes="256x256">
   <link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="style.css?v=eb85b842">
+  <link rel="stylesheet" href="style.css?v=ebf27946">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
@@ -119,7 +119,7 @@
   <li>Choose <strong>Track → New…</strong> (<kbd>Ctrl+Shift+N</kbd>). Click <strong>+</strong> for another row, and give each instrument a row with its name.</li>
   <li>Microphones and basses are <strong>Mono</strong>. The two overheads are one <strong>Stereo</strong> track. The keyboard is a stereo <strong>Instrument Track</strong>. Click <strong>Create</strong>.
 <figure class="shot"><img src="img/band-tracks-1520.webp" srcset="img/band-tracks-1000.webp 1000w, img/band-tracks-1520.webp 1520w" sizes="(max-width: 860px) 92vw, 720px" width="1520" height="506" alt="The New Tracks window with a row for each instrument: kick, snare, stereo overheads, bass, two guitars, lead vocal, and keys on a stereo instrument track." loading="lazy"></figure></li>
-  <li>In the <strong>I/O</strong> column of each track click <strong>no input</strong> and choose where its cable is plugged in: <strong>In 1</strong> for the kick, <strong>In 2</strong> for the snare, <strong>In 3–4</strong> for the overheads, and so on.</li>
+  <li>In the <strong>I/O</strong> column of each audio track click <strong>no input</strong> and choose where its cable is plugged in: <strong>In 1</strong> for the kick, <strong>In 2</strong> for the snare, <strong>In 3–4</strong> for the overheads, and so on. The Keys track waits for <a href="#quickstart-keys">step 8</a>.</li>
 </ol>
 <p>More: <a href="recording.html#record-a-take">Record a take</a>.</p>
 <h3 id="quickstart-board">3. Connect a control board</h3>
@@ -141,7 +141,7 @@
 <p>The master fader of a board does nothing yet, as Bro Tools has no fader for the whole mix.</p>
 <h3 id="quickstart-headphones">4. Let everybody hear themselves</h3>
 <ol>
-  <li>Click <strong>Record Enable</strong>, the red dot, on each track. <kbd>Alt</kbd>-click one to arm them all. Play, and see that every meter moves and none of them reaches the top. Set the level at your interface, not with the fader.</li>
+  <li>Click <strong>Record Enable</strong>, the red dot, on each track with a microphone or a cable. Let everybody play, and see that every one of these meters moves and none of them reaches the top. Set the level at your interface, not with the fader.</li>
   <li>You hear armed tracks through Bro Tools. If your interface plays the inputs back by itself, use only one of the two.</li>
   <li>If the singer wants a mix of her own and your interface has more than two outputs, choose <strong>Setup → I/O…</strong>, click <strong>New Path</strong> on the <strong>Output</strong> page and give it the outputs of her headphones. Then send each track to that path.</li>
 </ol>
@@ -155,7 +155,7 @@
 <h3 id="quickstart-take">6. Record the band</h3>
 <ol>
   <li>Press <kbd>Home</kbd> to go to the start.</li>
-  <li>Press <strong>Record</strong> and then <strong>Play</strong>, or <kbd>F12</kbd>. All armed tracks record at once, each into a file of its own.
+  <li>Press <strong>Record</strong> and then <strong>Play</strong>, or <kbd>F12</kbd>. All armed audio tracks record at once, each into a file of its own.
 <figure class="shot"><img src="img/band-take-2000.webp" srcset="img/band-take-1000.webp 1000w, img/band-take-2000.webp 2000w" sizes="(max-width: 860px) 92vw, 720px" width="2072" height="1716" alt="The band recording: the takes of seven tracks grow in red, each from its own input, with the Record button lit." loading="lazy"></figure></li>
   <li><kbd>Space</kbd> ends the take. If it was not the one, press <kbd>Ctrl+Z</kbd> and play it again. Save with <kbd>Ctrl+S</kbd>.</li>
 </ol>
@@ -163,8 +163,8 @@
 <h3 id="quickstart-vocal">7. Overdub, and get the vocal right</h3>
 <ol>
   <li>To add a part, arm only its track and record again. The others play along. To repair one place, use <a href="recording.html#quickpunch">QuickPunch</a>.</li>
-  <li>For the vocal, let a verse go round. Drag over it on the track, turn on <strong>Options → Loop Record</strong> and record. Every round is a new take. Press <kbd>Space</kbd> when the singer is happy.</li>
-  <li>The last take is on the track. The earlier ones are in muted lanes at the end of the track list. Select the best phrase in one of them and press <kbd>Alt+Shift+Up</kbd>. It goes to the vocal track.
+  <li>For the vocal, let a verse go round. Drag over it on the track, turn on <strong>Options → Loop Record</strong> and record. Every round is a new take. Press <kbd>Space</kbd> when the singer is happy, best after the end of a round.</li>
+  <li>The last take is on the track, as long as you stopped in the second half of its round or later. The other ones are in muted lanes at the end of the track list. Select the best phrase in one of them and press <kbd>Alt+Shift+Up</kbd>. It goes to the vocal track.
 <figure class="shot"><img src="img/band-comp-1820.webp" srcset="img/band-comp-1000.webp 1000w, img/band-comp-1820.webp 1820w" sizes="(max-width: 860px) 92vw, 720px" width="1820" height="980" alt="The vocal track put together from phrases of three takes, with two of the takes in muted lanes below." loading="lazy"></figure></li>
 </ol>
 <p>More: <a href="recording.html#loop-record">Loop record</a>, <a href="recording.html#takes-and-comping">Takes and comping</a>, <a href="editing.html#crossfades">Crossfades</a>.</p>
@@ -172,7 +172,8 @@
 <ol>
   <li>Choose <strong>Setup → MIDI → Input Devices…</strong> and tick your keyboard.</li>
   <li>On the <strong>Keys</strong> track click the first empty field under <strong>INSERTS</strong> and choose an instrument: <a href="plugins.html#bro-grand">Bro Grand</a> is a piano, <a href="plugins.html#bro-organ">Bro Organ</a> an organ and <a href="plugins.html#bro-solo">Bro Solo</a> a synthesizer.</li>
-  <li>Arm the track, play, and record as before. The notes can be changed afterwards.
+  <li>Turn <strong>Options → Loop Record</strong> off again and click <strong>Record Enable</strong> on the vocal, so that it is not armed any more. Click into the track where the part begins.</li>
+  <li>Arm only the Keys track, play, and record as before. The notes can be changed afterwards.
 <figure class="shot"><img src="img/band-keys-1700.webp" srcset="img/band-keys-1000.webp 1000w, img/band-keys-1700.webp 1700w" sizes="(max-width: 860px) 92vw, 720px" width="1700" height="900" alt="The Keys track with its notes and the window of Bro Grand." loading="lazy"></figure></li>
   <li>No drummer? Make another instrument track with <a href="plugins.html#bro-drums">Bro Drums</a>. Its <strong>Steps</strong> page plays a pattern.</li>
 </ol>
