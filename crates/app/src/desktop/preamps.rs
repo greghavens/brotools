@@ -1,5 +1,6 @@
 //! Operator-initiated MOTU AVB control. No settings are loaded from sessions.
 use brotools_surface::motu::{Change, Input, Settings};
+use eframe::egui;
 use std::{
     net::{IpAddr, SocketAddr},
     thread::JoinHandle,
