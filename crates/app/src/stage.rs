@@ -364,6 +364,9 @@ pub struct Stage {
     held: [u64; 2],
     block: u64,
     hands: thru::Hands,
+    codes: Slot<Box<Option<ltc::Coder>>>,
+    /// Makes the timecode for one of the channels.
+    coder: Option<Box<Option<ltc::Coder>>>,
     line: Arc<Line>,
     channels: usize,
     /// First of the picked outputs.
@@ -578,6 +581,11 @@ impl Stage {
         {
             self.inputs.give_back(old);
         }
+        if let Some(new) = self.codes.next()
+            && let Some(old) = self.coder.replace(new)
+        {
+            self.codes.give_back(old);
+        }
         let seen = self.look();
         #[cfg(test)]
         if let Some(meddle) = self.after.take() {
@@ -650,6 +658,21 @@ impl Stage {
                 .as_ref()
                 .filter(|p| p.wait == 0 && !p.retiring && !p.aside);
             let rolls = on.and_then(|p| p.player.rolls());
+            let late = on.map_or(0, |p| p.player.latency());
+            let coder = self.coder.as_deref_mut().and_then(Option::as_mut);
+            let coder = coder.filter(|c| c.channel < self.channels);
+            // Nothing else is heard there, and no bounce comes this way.
+            let encode = |chunk: &mut [T]| {
+                let Some(coder) = coder else { return };
+                let own = chunk.iter_mut().skip(coder.channel).step_by(self.channels);
+                for (n, x) in own.enumerate() {
+                    let level = rolls.as_ref().map_or(0., |r| {
+                        // Plug-ins hold back what is heard.
+                        coder.level(r.frame(n) as i64 - late as i64)
+                    });
+                    *x = T::from_sample(level);
+                }
+            };
             let (keys, cue) = match &mut self.now {
                 Some(p) => p.beside(count),
                 None => (None, None),
@@ -696,6 +719,7 @@ impl Stage {
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
             let plain = players.clone().all(|p| p.placed().next().is_none());
             if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
+                encode(chunk);
                 continue;
             }
             let wide = &mut self.wide[..chunk.len()];
@@ -723,6 +747,7 @@ impl Stage {
                 audio_io::add(wide, self.channels, pick(to), own);
             }
             audio_io::send(chunk, wide);
+            encode(chunk);
         }
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
             p.end(count, time);
@@ -750,6 +775,9 @@ pub struct Out {
     pub set: u64,
     /// For the keyboards, until they take it.
     pub wire: Option<thru::Wire>,
+    codes: Feed<Box<Option<ltc::Coder>>>,
+    /// The channel and the clock of the timecode that it generates.
+    pub coded: Option<(u16, brotools_engine::timecode::Timecode, u32)>,
 }
 impl Out {
     /// Opens and starts the device, silent until something plays.
@@ -795,6 +823,7 @@ impl Out {
         let (curves, turning) = slot_for(CURVES, PLAYERS);
         let (voices, voice) = slot();
         let (wire, hands) = thru::wire();
+        let (codes, code) = slot();
         let stage = Stage {
             programs: next,
             now: None,
@@ -811,6 +840,8 @@ impl Out {
             held: [0; 2],
             block: 0,
             hands,
+            codes: code,
+            coder: None,
             line: line.clone(),
             channels,
             first,
@@ -834,6 +865,8 @@ impl Out {
             voices,
             set: 0,
             wire: Some(wire),
+            codes,
+            coded: None,
         };
         (out, stage)
     }
@@ -961,6 +994,18 @@ impl Out {
         self.set += 1;
         Ok(())
     }
+    /// Generates timecode on one channel from now on, or none.
+    pub fn encode(
+        &mut self,
+        what: Option<(u16, brotools_engine::timecode::Timecode, u32)>,
+    ) -> Result<()> {
+        if self.coded != what {
+            let coder = what.map(|(channel, code, hz)| ltc::Coder::new(channel, code, hz));
+            self.codes.send(Box::new(coder))?;
+            self.coded = what;
+        }
+        Ok(())
+    }
     /// Whether the device has taken on enough of the last inputs and strips for
     /// more to be sent.
     pub fn keeps_up(&self) -> [bool; 2] {
@@ -991,6 +1036,7 @@ impl Out {
         self.curves.sweep();
         self.inputs.sweep();
         self.voices.sweep();
+        self.codes.sweep();
     }
     #[cfg(test)]
     pub fn changes(&self) -> u64 {
