@@ -209,10 +209,10 @@
 <figure class="shot"><img src="img/desks-1280.webp" srcset="img/desks-1000.webp 1000w, img/desks-1280.webp 1280w" sizes="(max-width: 860px) 92vw, 720px" width="1280" height="640" alt="The MIDI Controllers page of Peripherals with a Digidesign D-Command through a bridge." loading="lazy"></figure>
 <ul>
   <li><strong>Command 8</strong> works by itself over USB, or in its stand-alone mode.</li>
-  <li><strong>003</strong> works by itself in its MIDI mode: faders, knobs, mute, solo and transport. That mode moves no faders and lights nothing.</li>
+  <li><strong>Digi 002</strong> and <strong>003</strong> work by themselves on Linux, with faders that move, displays and lights. Choose the port that ends with “console (direct)”. Their audio and MIDI ports work wherever your system has a driver.</li>
+  <li><strong>003</strong> also works by itself in its MIDI mode, on every system: faders, knobs, mute, solo and transport. That mode moves no faders and lights nothing.</li>
   <li><strong>Control 24</strong>, <strong>C24</strong>, <strong>ProControl</strong> and <strong>D-Command</strong> have a network protocol of their own, which Bro Tools does not speak. You need V-Control Pro by Neyrinck, a separate program for Mac and Windows. Set it to Mackie Control, start it first, and choose your desk with “through a bridge”. The units of that entry and their ports are then set at once. For a ProControl with Fader Packs, raise <strong>Units</strong> by one for each pack, up to four units in all. If a port is missing, start V-Control Pro and click <strong>Refresh</strong>.</li>
   <li><strong>D-Control</strong> works through V-Control Pro with Pro Tools only, and so does a second Fader Module of a D-Command.</li>
-  <li><strong>Digi 002</strong> cannot be used as a controller. Its guide describes no MIDI mode, only a stand-alone mixer. Its audio and MIDI ports work wherever your system has a driver.</li>
 </ul>
 <h2 id="takes-and-comping">Takes and comping</h2>
 <p>Open a host snapshot to bring in alternate playlists. Each alternate opens muted beside its main track. Stereo audio can be a matching pair of mono files with .L.wav and .R.wav endings. Check the mapping in Import.json.</p>
