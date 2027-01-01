@@ -40,5 +40,5 @@ pub use model::{Bond, Counter, Event, Knob, On, Pot, State, StripKey, Target, Tr
 pub use osc::Map;
 pub use profile::{Profile, Protocol, Status, built_in};
 pub use surface::Surface;
-pub use tcp::Tcp;
+pub use tcp::{Question, Tcp};
 pub use udp::Udp;
