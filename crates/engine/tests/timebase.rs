@@ -315,7 +315,8 @@ fn reclock_matches_picture_without_moving_it_or_the_source() -> Result<()> {
         frame: 48000,
         gain: 1.,
         step: false,
-    }];
+    }]
+    .into();
     for (i, left) in [-1., 1.].into_iter().enumerate() {
         doc.tracks[i].pan = Some(brotools_engine::Pan {
             left,
@@ -327,7 +328,7 @@ fn reclock_matches_picture_without_moving_it_or_the_source() -> Result<()> {
     doc.set_timebase(&[1].into(), Timebase::Ticks)?;
     doc.show_note_clips(2, true)?;
     doc.settle(None)?;
-    doc.video = Some(Video {
+    doc.video = Some(Box::new(Video {
         name: "Picture".into(),
         clips: vec![Shot {
             media: "reference.mov".into(),
@@ -339,7 +340,7 @@ fn reclock_matches_picture_without_moving_it_or_the_source() -> Result<()> {
             muted: false,
         }],
         ..Default::default()
-    });
+    }));
     let mut pool = MediaPool::default();
     let before = doc.clone();
     assert!(doc.reclock(2001, &path, &mut pool).is_err());
