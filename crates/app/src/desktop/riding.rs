@@ -31,6 +31,9 @@ pub(super) enum Hand {
     Desk(usize, u64),
     /// The same on its knob, which never tells.
     Knob(usize, u64),
+    /// On a fader of a control surface that has this, and on a knob that does.
+    Fader(usize, brotools_surface::Bond),
+    Turn(usize, brotools_surface::Bond),
     /// In the plug-in window with this number.
     Plugin(u64),
 }
@@ -1478,7 +1481,12 @@ impl Studio {
             Hand::Desk(desk, id) if !self.surfaces.feels(desk, id) => {
                 Some(Instant::now() + surfaces::REST)
             }
-            Hand::Knob(..) => Some(Instant::now() + surfaces::REST),
+            Hand::Fader(desk, bond) => {
+                let on = brotools_surface::Target::Bond(bond);
+                let rests = !self.surfaces.holds(desk, on);
+                rests.then(|| Instant::now() + surfaces::REST)
+            }
+            Hand::Knob(..) | Hand::Turn(..) => Some(Instant::now() + surfaces::REST),
             _ => None,
         };
         let mut began = false;

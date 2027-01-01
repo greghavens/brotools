@@ -343,6 +343,11 @@ impl Codec for Hui {
                 sent.put_meter(slot, &[0xa0, n, side << 4 | peak], peak == 0, now, out);
             }
         }
+        // The rings of the parameter knobs follow those of the strips.
+        for (n, pot) in (0u8..).zip(face.parameters) {
+            let slot = Slot::Control(usize::from(n));
+            sent.put(slot, &[0xb0, 0x18 + n, ring(pot)], now, out);
+        }
         // Right to left, with 16 added for a decimal point.
         let mut counter = vec![0x11];
         counter.extend(face.counter.digits(false).iter().rev().map(|(c, dot)| {

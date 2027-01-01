@@ -107,6 +107,7 @@ impl Desk {
         Self {
             profile: name,
             own: Some(own),
+            hui: false,
             main: 0,
             pairs,
             worker,
@@ -663,6 +664,7 @@ mod tests {
         studio.surfaces.desks.push(Desk {
             profile: "Box".into(),
             own: Some(text),
+            hui: false,
             main: 0,
             pairs,
             worker: Ok(worker),
