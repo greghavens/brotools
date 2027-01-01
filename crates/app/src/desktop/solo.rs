@@ -52,6 +52,9 @@ impl Solo {
             && !self.safe(i, track)
     }
     pub fn press(&mut self, doc: &Session, i: usize, how: Press) {
+        self.press_with(doc, i, how, false);
+    }
+    pub fn press_with(&mut self, doc: &Session, i: usize, how: Press, isolated: bool) {
         let Some(track) = doc.tracks.get(i).filter(|t| !t.is_master()) else {
             return;
         };
@@ -59,7 +62,11 @@ impl Solo {
         // can share their solos.
         let mut both = doc.linked([i]);
         both.insert(i);
-        let all = doc.followers(i, Attribute::Solo);
+        let all = if isolated {
+            both.clone()
+        } else {
+            doc.followers(i, Attribute::Solo)
+        };
         let on = self.has(i);
         match how {
             // With a path of their own solos hide nobody.
