@@ -72,10 +72,10 @@ impl<'a> Tracks<'a> {
 const TITLE: u8 = 3;
 /// Faders move in tenths of a decibel and stop here.
 const SILENT: i32 = -1440;
-const LOUDEST: i32 = 120;
+pub(super) const LOUDEST: i32 = 120;
 
 /// None for a level the original faders cannot reach.
-fn tenths(gain: f32) -> Option<i32> {
+pub(super) fn tenths(gain: f32) -> Option<i32> {
     if gain == 0. {
         return Some(SILENT);
     }
