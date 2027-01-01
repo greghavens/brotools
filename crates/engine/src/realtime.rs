@@ -62,6 +62,26 @@ impl MidiLength {
         }
     }
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidiPitch {
+    #[default]
+    By,
+    To(u8),
+    InKey(i8),
+}
+impl MidiPitch {
+    pub fn apply(self, key: u8, by: i16, tonic: i32) -> Option<u8> {
+        let mapped = match self {
+            Self::By => i32::from(key) + i32::from(by),
+            Self::To(note) => i32::from(note),
+            Self::InKey(steps) => {
+                super::performance::stepped(i32::from(key), tonic.rem_euclid(12), i32::from(steps))
+            }
+        };
+        u8::try_from(mapped).ok().filter(|&k| k <= 127)
+    }
+}
 /// Grid is a note denominator (zero disables it). Delay uses 960 ticks per quarter.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -85,6 +105,7 @@ pub struct MidiProperties {
     pub dynamics: MidiDynamics,
     pub velocity: i16,
     pub transpose: i16,
+    pub pitch: MidiPitch,
 }
 
 impl Default for MidiProperties {
@@ -107,6 +128,7 @@ impl Default for MidiProperties {
             dynamics: MidiDynamics::default(),
             velocity: 0,
             transpose: 0,
+            pitch: MidiPitch::By,
         }
     }
 }
@@ -140,6 +162,8 @@ impl MidiProperties {
             || (self.length_mode == MidiLength::Set && self.length_ticks == 0)
             || self.delay.unsigned_abs() > 38400
             || self.transpose.unsigned_abs() > 127
+            || matches!(self.pitch, MidiPitch::To(128..))
+            || (self.pitch != MidiPitch::By && self.transpose != 0)
             || !self.dynamics.valid()
             || self.velocity.unsigned_abs() > 127
         {
@@ -312,6 +336,7 @@ impl Session {
                 if controls.is_plain() {
                     continue;
                 }
+                let original_tick = note.start;
                 if let Some(groove) = &controls.groove {
                     groove.project_note(note, ticks, &groove.playback_feel())?;
                 }
@@ -336,11 +361,14 @@ impl Session {
                     .map_err(|_| "MIDI delay goes outside the timeline")?;
                 note.stop = u64::try_from(tick + delay + length)
                     .map_err(|_| "MIDI duration exceeds the timeline")?;
-                let key = i16::from(note.key.1) + controls.transpose;
-                if !(0..=127).contains(&key) {
-                    return Err("transposed MIDI note is out of range".into());
-                }
-                note.key.1 = key as u8;
+                note.key.1 = controls
+                    .pitch
+                    .apply(
+                        note.key.1,
+                        controls.transpose,
+                        score.tonic_at(original_tick),
+                    )
+                    .ok_or("transposed MIDI note is out of range")?;
                 note.velocity = controls.dynamics.apply(note.velocity, controls.velocity);
             }
             let next =
