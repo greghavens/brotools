@@ -4,7 +4,7 @@ use super::{riding::Hand, *};
 use brotools_engine::{PanSide, Track};
 use brotools_surface::{
     Button, Counter, Driver, Event, Midi, Names, Pair, Ports, Pot, Profile, Protocol, State,
-    StripKey, Target, Udp, Wheel, built_in,
+    StripKey, Target, Tcp, Udp, Wheel, built_in,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -246,6 +246,9 @@ fn connect(name: &str, main: u8, pairs: &[Pair], ctx: &egui::Context) -> Result<
 }
 fn begin(profile: Profile, pairs: &[Pair], ctx: &egui::Context) -> Result<Worker> {
     let (pairs, ctx) = (pairs.to_vec(), ctx.clone());
+    if let Some(port) = profile.tcp {
+        return Worker::start(Tcp::new(port), &profile, pairs, ctx);
+    }
     if profile.protocol != Protocol::Osc {
         return Worker::start(Midi::default(), &profile, pairs, ctx);
     }
@@ -1109,6 +1112,7 @@ impl Studio {
                 }
                 let profile = panel.profiles.get(panel.picked);
                 let network = profile.is_some_and(|p| p.protocol == Protocol::Osc);
+                let called = profile.is_some_and(|p| p.tcp.is_some());
                 if let Some(note) = profile.map(|p| &p.note).filter(|n| !n.is_empty()) {
                     ui.label(note);
                 }
@@ -1116,7 +1120,7 @@ impl Studio {
                 if own && let Err(e) = teaching::import(ui, &mut panel.profiles) {
                     panel.error = e;
                 }
-                if !network && !own {
+                if !network && !own && !called {
                     ui.horizontal(|ui| {
                         let mut units = panel.pairs.len();
                         let before = units;
@@ -1142,6 +1146,11 @@ impl Studio {
                                 ui.add(edit(&mut pair.input).desired_width(150.));
                                 ui.label("Device address and port");
                                 ui.add(edit(&mut pair.output).desired_width(150.));
+                            } else if called {
+                                ui.label("Address of the mixer");
+                                let text = egui::TextEdit::singleline(&mut pair.output);
+                                ui.add(text.desired_width(150.).hint_text("192.168.1.60"));
+                                pair.input = pair.output.trim().to_owned();
                             } else {
                                 ui.label(format!("Unit {}", n + 1));
                                 port(ui, "Receive from", &mut pair.input, &panel.names.inputs);
