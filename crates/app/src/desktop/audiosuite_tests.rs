@@ -17,6 +17,16 @@ impl Studio {
         self.suites.open.insert(0, own);
         done
     }
+    /// As the button of the wait does.
+    pub(in crate::desktop) fn cancel_suite(&self) {
+        let work = self.suites.work.iter();
+        work.for_each(|w| w.progress.cancel());
+    }
+    /// A plug-in of others in the first window, at this level.
+    pub(in crate::desktop) fn set_first(&mut self, id: u32, value: f64) {
+        let own = self.suites.open[0].job.insert.foreign.as_mut();
+        own.unwrap().values.insert(id, value);
+    }
     /// Render with the first window, and maybe change one's mind.
     pub(in crate::desktop) fn render_first(&mut self, cancel: bool) -> Result<()> {
         let id = self.suites.open[0].id;
@@ -287,7 +297,7 @@ fn a_cancel_that_comes_late_still_counts() {
         rig.studio.action(Action::Stop);
         let mut own = rig.studio.suites.open.remove(0);
         if preview {
-            own.load("verb");
+            own.load(spec("verb").unwrap().into());
             own.job.reverse = true;
         }
         rig.studio.begin_audiosuite(&own, preview).unwrap();

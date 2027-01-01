@@ -4,15 +4,80 @@ use super::*;
 use brotools_engine::Track;
 use brotools_engine::{
     audiosuite::{AudioSuite, Files, Handles, MAX_HANDLE, Pass, Progress, Target, rings, suits},
-    plugins::{CATALOG, Insert, Spec, spec},
+    plugins::{CATALOG, Foreign, Hosted, Hosts as _, Insert, Place, Spec, Use, spec},
 };
+use brotools_hosting::Plugs;
 use egui::Pos2;
 use skin::*;
-use std::collections::BTreeMap;
 
 const WIDE: f32 = 453.;
 const HEAD: f32 = 84.;
 const FOOT: f32 = 33.;
+/// How high the controls of one of others are at first.
+const OTHERS: f32 = 360.;
+/// What was chosen in a menu: one of ours, or one of others.
+pub(super) enum Choice {
+    Own(&'static Spec),
+    Other(Box<Insert>),
+}
+impl From<&'static Spec> for Choice {
+    fn from(s: &'static Spec) -> Self {
+        Self::Own(s)
+    }
+}
+impl Choice {
+    fn insert(self) -> Insert {
+        match self {
+            Self::Own(s) => Insert::fresh(s.id),
+            Self::Other(insert) => *insert,
+        }
+    }
+}
+/// The track that plug-ins of others are on here, as they tell of themselves.
+const TRACK: &str = "AudioSuite";
+/// A session with nothing but these plug-ins of others, each on a track of its own.
+fn bench(rate: u32, all: impl Iterator<Item = Insert>) -> Session {
+    let track = |(n, insert): (usize, Insert)| {
+        let name = if n == 0 {
+            TRACK.into()
+        } else {
+            format!("{TRACK} {}", n + 1)
+        };
+        let mut track = Track::auxiliary(name);
+        track.inserts = vec![insert];
+        track
+    };
+    Session {
+        grouping: Default::default(),
+        timecode: Default::default(),
+        pan_depth: Default::default(),
+        bit_depth: Default::default(),
+        song: None,
+        split_stereo: false,
+        container: Default::default(),
+        outputs: vec![],
+        loose: vec![],
+        video: None,
+        bar_offset: 0,
+        version: 1,
+        locations: vec![],
+        minimum_frames: None,
+        sample_rate: rate,
+        tracks: all.enumerate().map(track).collect(),
+    }
+}
+/// How it is played there. Does not wait.
+fn hosted(plugs: &Plugs, kept: &Foreign, rate: u32, how: Use, progress: &Progress) -> Hosted {
+    plugs.host(
+        kept,
+        &Place {
+            track: TRACK,
+            rate,
+            how,
+            watch: Some(progress.watch()),
+        },
+    )
+}
 /// The controls of a plug-in and the size of a window around them.
 fn sized(s: &brotools_engine::plugins::Spec) -> (faces::Face, egui::Vec2) {
     let face = faces::Face::new(s);
@@ -21,6 +86,13 @@ fn sized(s: &brotools_engine::plugins::Spec) -> (faces::Face, egui::Vec2) {
     (face, size)
 }
 
+/// The size of a window for this, if it is there.
+fn measured(insert: &Insert) -> Option<egui::Vec2> {
+    match insert.foreign {
+        Some(_) => Some(vec2(WIDE, HEAD + OTHERS + FOOT)),
+        None => spec(&insert.plugin).map(|s| sized(s).1),
+    }
+}
 /// Categories in the order of the menu, and the families they hold.
 const CATEGORIES: [(&str, &str); 11] = [
     ("EQ", "eq"),
@@ -35,8 +107,9 @@ const CATEGORIES: [(&str, &str); 11] = [
     ("Instrument", "instruments"),
     ("Other", "utility"),
 ];
-/// Plug-ins by category. Categories without any do not appear.
-pub(super) fn choose(ui: &mut egui::Ui) -> Option<&'static Spec> {
+/// Plug-ins by category, and those of others by their makers. Categories without any do
+/// not appear.
+pub(super) fn choose(ui: &mut egui::Ui) -> Option<Choice> {
     let mut chosen = None;
     for (name, family) in CATEGORIES {
         let mut all: Vec<_> = CATALOG
@@ -50,13 +123,14 @@ pub(super) fn choose(ui: &mut egui::Ui) -> Option<&'static Spec> {
         ui.menu_button(name, |ui| {
             for s in all {
                 if ui.button(s.name).clicked() {
-                    chosen = Some(s);
+                    chosen = Some(Choice::Own(s));
                     ui.close();
                 }
             }
         });
     }
-    chosen
+    let other = hosts::menu(ui).map(|i| Choice::Other(Box::new(i)));
+    other.or(chosen)
 }
 
 #[derive(Default)]
@@ -66,7 +140,9 @@ pub(super) struct Suites {
     work: Option<Work>,
     preview: Option<Preview>,
     /// Settings on their way to another window of the same plug-in.
-    copied: Option<(String, BTreeMap<String, f32>)>,
+    copied: Option<Insert>,
+    /// What runs the plug-ins of others in these windows, apart from those of the session.
+    plugs: Option<Plugs>,
 }
 struct Suite {
     id: u64,
@@ -80,7 +156,7 @@ struct Suite {
     volume: f32,
     bypass: bool,
     /// Settings put aside while the saved ones are compared.
-    aside: Option<BTreeMap<String, f32>>,
+    aside: Option<Insert>,
 }
 /// A render, or a preview that has to be printed first, on its own thread.
 struct Work {
@@ -108,15 +184,18 @@ struct Preview {
 enum Ask {
     Render,
     Preview,
-    Plugin(&'static Spec),
+    Plugin(Choice),
     Target,
 }
 
 impl Suite {
-    fn new(id: u64, plugin: &str) -> Self {
+    fn new(id: u64, plugin: Choice) -> Self {
         Self {
             id,
-            job: AudioSuite::new(plugin),
+            job: AudioSuite {
+                insert: plugin.insert(),
+                ..AudioSuite::new("")
+            },
             target: true,
             whole: false,
             handle: 2.,
@@ -125,10 +204,56 @@ impl Suite {
             aside: None,
         }
     }
-    fn load(&mut self, plugin: &str) {
-        self.job.insert = Insert::fresh(plugin);
-        self.job.reverse &= spec(plugin).is_some_and(rings);
+    fn load(&mut self, plugin: Choice) {
+        self.job.insert = plugin.insert();
+        self.job.reverse &= self.reverses();
         self.aside = None;
+    }
+    /// Nobody knows what kind of effect one of others is, so all of those can.
+    fn reverses(&self) -> bool {
+        let insert = &self.job.insert;
+        insert.foreign.is_some() || spec(&insert.plugin).is_some_and(rings)
+    }
+    fn name(&self) -> String {
+        let insert = &self.job.insert;
+        let own = || spec(&insert.plugin).map_or("", |s| s.name).to_owned();
+        insert.foreign.as_ref().map_or_else(own, |f| f.name.clone())
+    }
+    /// The same plug-in as it comes.
+    fn factory(&self) -> Insert {
+        let own = &self.job.insert;
+        let Some(kept) = &own.foreign else {
+            return Insert {
+                key: own.key.clone(),
+                ..Insert::fresh(&own.plugin)
+            };
+        };
+        let mut new = own.clone();
+        new.foreign = Some(Foreign {
+            instance: 0,
+            values: Default::default(),
+            state: None,
+            ..kept.clone()
+        });
+        new
+    }
+    /// Whether it was set to anything. What one of others keeps besides its controls only
+    /// changes along with these here.
+    fn is_changed(&self) -> bool {
+        let own = &self.job.insert;
+        match &own.foreign {
+            Some(kept) => !kept.values.is_empty(),
+            None => own.params != Insert::fresh(&own.plugin).params,
+        }
+    }
+    /// Takes the settings of the same plug-in. One of others is opened anew with them.
+    fn take(&mut self, from: &Insert) {
+        let own = &mut self.job.insert;
+        own.params.clone_from(&from.params);
+        if let (Some(own), Some(new)) = (&mut own.foreign, &from.foreign) {
+            (own.values, own.state) = (new.values.clone(), new.state.clone());
+            own.instance = 0;
+        }
     }
     fn has_handles(&self) -> bool {
         self.job.handles().is_some()
@@ -234,14 +359,43 @@ impl Drop for Work {
 
 impl Studio {
     /// From the menu: into the targeted window, or into a new one.
-    pub(super) fn open_audiosuite(&mut self, plugin: &'static Spec) {
+    pub(super) fn open_audiosuite(&mut self, plugin: impl Into<Choice>) {
+        let plugin = plugin.into();
         if let Some(own) = self.suites.open.iter_mut().find(|s| s.target) {
-            own.load(plugin.id);
+            own.load(plugin);
             return;
         }
         let id = self.suites.next;
         self.suites.next += 1;
-        self.suites.open.push(Suite::new(id, plugin.id));
+        self.suites.open.push(Suite::new(id, plugin));
+    }
+    /// Keeps the plug-ins of others in these windows open and in step with their
+    /// controls, once a frame.
+    fn tend_suites(&mut self) {
+        let of_others = |s: &&mut Suite| s.job.insert.foreign.is_some();
+        if !self.suites.open.iter_mut().any(|s| of_others(&&mut *s)) {
+            // They end with their windows.
+            self.suites.plugs = None;
+            return;
+        }
+        let Some(plugs) = &mut self.suites.plugs else {
+            self.suites.plugs = self.hosts.plugs().map(Plugs::fresh);
+            return;
+        };
+        let rate = self.doc.as_ref().map_or(48_000, |d| d.sample_rate);
+        let all = self.suites.open.iter_mut().filter(of_others);
+        let mut doc = bench(rate, all.map(|s| s.job.insert.clone()));
+        plugs.settle(&mut doc, None);
+        let all = self.suites.open.iter_mut().filter(of_others);
+        for (own, track) in all.zip(&mut doc.tracks) {
+            own.job.insert = track.inserts.remove(0);
+            if let Some(kept) = &own.job.insert.foreign {
+                // Opens it, if it is not.
+                hosted(plugs, kept, rate, Use::Look, &Progress::default());
+            }
+            track.inserts.push(own.job.insert.clone());
+        }
+        plugs.poll(&doc);
     }
     pub(super) fn quiet_audiosuite(&mut self) {
         if let Some(play) = self.suites.quiet() {
@@ -297,16 +451,31 @@ impl Studio {
             self.rest_rides();
         }
         let before = self.doc.clone().ok_or("open a session")?;
-        let job = own.order(before.sample_rate);
+        let mut job = own.order(before.sample_rate);
         let path = self.path.clone();
+        let rate = before.sample_rate;
+        let other = job.insert.foreign.clone();
+        let plugs = self.suites.plugs.clone().filter(|_| other.is_some());
+        if let Some(kept) = &other {
+            let closed = "The plug-in is not open yet";
+            let plugs = plugs.as_ref().ok_or(closed)?;
+            if plugs.hosting(kept.instance).is_none() {
+                let why = plugs.trouble(kept.instance);
+                return Err(why.unwrap_or_else(|| closed.into()).into());
+            }
+        }
         if preview {
             self.lend_output();
             self.quiet_audiosuite();
             if !job.reverse {
                 let folder = std::path::Path::new("");
                 let quick = Progress::default();
+                let mut live = job.clone();
+                if let (Some(plugs), Some(kept)) = (&plugs, &other) {
+                    live.insert.outside = Some(hosted(plugs, kept, rate, Use::Play, &quick));
+                }
                 let doc =
-                    job.preview_at(&before, &path, &mut self.pool, &target, folder, &quick)?;
+                    live.preview_at(&before, &path, &mut self.pool, &target, folder, &quick)?;
                 return self.play_preview(own.id, job, doc, None);
             }
         }
@@ -318,10 +487,24 @@ impl Studio {
             path.clone(),
         );
         let owner = own.id;
+        // It prints with the sound that the plug-in has by now.
+        let part = bench(
+            rate,
+            other.is_some().then(|| job.insert.clone()).into_iter(),
+        );
+        let capture = self.hosts.capture_of(plugs.as_ref(), &part);
         let thread = thread::Builder::new()
             .name("audiosuite".into())
             .spawn(move || {
                 let run = || -> Result<Done> {
+                    if let Some(plugs) = &plugs {
+                        let mut part = part;
+                        capture.insist(&mut part, Some(told.watch()))?;
+                        job.insert = part.tracks.remove(0).inserts.remove(0);
+                        let kept = job.insert.foreign.as_ref().ok_or("choose a plug-in")?;
+                        let own = hosted(plugs, kept, rate, Use::Print, &told);
+                        job.insert.outside = Some(own);
+                    }
                     if preview {
                         let folder = tempfile::tempdir()?;
                         let at = folder.path().canonicalize()?;
@@ -379,6 +562,7 @@ impl Studio {
     }
     /// Take in what the thread finished, and follow the preview.
     pub(super) fn poll_audiosuite(&mut self, ctx: &egui::Context) {
+        self.tend_suites();
         let seen = (self.history.revision(), &self.path);
         if let Some(p) = &mut self.suites.preview {
             let over = p.play.as_ref().is_some_and(Playback::failed);
@@ -547,10 +731,10 @@ impl Studio {
         free: bool,
         act: &mut Option<Action>,
     ) -> bool {
-        let Some(s) = spec(&own.job.insert.plugin) else {
+        let Some(size) = measured(&own.job.insert) else {
             return false;
         };
-        let (name, size) = (s.name, sized(s).1);
+        let name = own.name();
         let title = format!("AudioSuite: {name}");
         let builder = egui::ViewportBuilder::default()
             .with_title(&title)
@@ -595,17 +779,17 @@ impl Studio {
     }
     /// The whole window.
     fn audiosuite(&mut self, ui: &mut egui::Ui, own: &mut Suite) {
-        let Some(s) = spec(&own.job.insert.plugin) else {
+        let Some(size) = measured(&own.job.insert) else {
             return;
         };
-        let (face, size) = sized(s);
+        let s = spec(&own.job.insert.plugin).filter(|_| own.job.insert.foreign.is_none());
         let (all, _) = ui.allocate_exact_size(
             vec2(size.x, ui.available_height().clamp(HEAD + FOOT, 2_000.)),
             egui::Sense::hover(),
         );
         ui.painter().rect_filled(all, 0., BAR);
         let mut asked = None;
-        self.audiosuite_head(ui, all.min, own, s, &mut asked);
+        self.audiosuite_head(ui, all.min, own, s.is_some_and(|s| s.keyed), &mut asked);
         let foot = pos2(all.left(), all.bottom() - FOOT);
         let error = self.status.starts_with("Error");
         let mut body = Rect::from_min_max(all.min + vec2(0., HEAD), pos2(all.right(), foot.y));
@@ -628,13 +812,16 @@ impl Studio {
         egui::ScrollArea::vertical()
             .id_salt(("audiosuite", own.id))
             .auto_shrink(false)
-            .show(&mut inner, |ui| {
-                settled = face.show(ui, s, &mut own.job.insert, depth, rate);
+            .show(&mut inner, |ui| match s {
+                Some(s) => settled = sized(s).0.show(ui, s, &mut own.job.insert, depth, rate),
+                None => {
+                    hosts::sliders(ui, &mut own.job.insert, self.suites.plugs.as_ref());
+                }
             });
         if let Some((p, value)) = settled {
             own.job.insert.set(p, value);
         }
-        self.audiosuite_foot(ui, foot, own, s, &mut asked);
+        self.audiosuite_foot(ui, foot, own, &mut asked);
         self.follow_preview(own);
         match asked {
             Some(Ask::Render) => {
@@ -653,7 +840,7 @@ impl Studio {
                     }
                 }
             }
-            Some(Ask::Plugin(s)) => own.load(s.id),
+            Some(Ask::Plugin(s)) => own.load(s),
             Some(Ask::Target) => {
                 own.target = !own.target;
                 if own.target {
@@ -673,11 +860,39 @@ impl Studio {
             return;
         }
         let now = own.order(preview.doc.sample_rate);
+        if let (Some(plugs), Some(kept)) = (&self.suites.plugs, &now.insert.foreign)
+            && plugs.is_opening(kept.instance)
+        {
+            // What plays goes on until the one with the other settings is there.
+            return;
+        }
+        // One of others was opened again, as it has another delay by now.
+        let played = preview.doc.tracks.last().and_then(|t| t.inserts.first());
+        let played = played.and_then(|i| i.outside.as_ref());
+        if let (Some(played), Some(plugs), Some(kept)) =
+            (played, &self.suites.plugs, &now.insert.foreign)
+            && plugs.hosting(kept.instance).is_some()
+        {
+            let rate = preview.doc.sample_rate;
+            let there = hosted(plugs, kept, rate, Use::Play, &Progress::default());
+            if there != *played {
+                self.quiet_audiosuite();
+                if let Err(e) = self.begin_audiosuite(own, true) {
+                    self.status = format!("Error · {e}");
+                }
+                return;
+            }
+        }
         if now != preview.job {
             let structural = |a: &Insert, b: &Insert| {
                 let all = spec(&a.plugin).map_or(&[][..], |s| s.params);
                 let mut moved = all.iter().filter(|p| p.structural);
-                a.plugin != b.plugin || a.key != b.key || moved.any(|p| a.value(p) != b.value(p))
+                let kind = |i: &Insert| {
+                    let own = i.foreign.as_ref();
+                    own.map(|f| (f.format.clone(), f.id.clone(), f.instance))
+                };
+                let same = a.plugin == b.plugin && a.key == b.key && kind(a) == kind(b);
+                !same || moved.any(|p| a.value(p) != b.value(p))
             };
             let fresh = structural(&now.insert, &preview.job.insert);
             let same = AudioSuite {
@@ -716,7 +931,7 @@ impl Studio {
         ui: &mut egui::Ui,
         o: Pos2,
         own: &mut Suite,
-        s: &'static Spec,
+        keyed: bool,
         asked: &mut Option<Ask>,
     ) {
         let whole = Rect::from_min_size(o, vec2(WIDE, HEAD));
@@ -734,7 +949,7 @@ impl Studio {
             ui,
             at(o, 20., 4., 17., 125.),
             "Plugin selector",
-            s.name,
+            &own.name(),
             true,
         );
         egui::Popup::menu(&press).show(|ui| {
@@ -813,7 +1028,7 @@ impl Studio {
                 ui.selectable_value(&mut own.job.multi, multi, mode(multi));
             }
         });
-        if s.keyed {
+        if keyed {
             self.audiosuite_key(ui, o, own);
         }
         self.audiosuite_presets(ui, o, own);
@@ -863,33 +1078,39 @@ impl Studio {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Settings Menu")
         });
         icons::mark(ui, place, "menu-round", LABEL);
-        let plugin = own.job.insert.plugin.clone();
         egui::Popup::menu(&menu.on_hover_text("Settings Menu")).show(|ui| {
             for name in ["Save Settings", "Save Settings As…"] {
                 ui.add_enabled(false, egui::Button::new(name));
             }
             ui.separator();
             if ui.button("Copy Settings").clicked() {
-                self.suites.copied = Some((plugin.clone(), own.job.insert.params.clone()));
+                self.suites.copied = Some(own.job.insert.clone());
             }
-            let held = self.suites.copied.as_ref().filter(|c| c.0 == plugin);
+            let kind = |i: &Insert| {
+                let own = i.foreign.as_ref();
+                (
+                    i.plugin.clone(),
+                    own.map(|f| (f.format.clone(), f.id.clone())),
+                )
+            };
+            let held = self.suites.copied.as_ref();
+            let held = held.filter(|c| kind(c) == kind(&own.job.insert));
             let paste = egui::Button::new("Paste Settings");
             if ui.add_enabled(held.is_some(), paste).clicked()
-                && let Some((_, params)) = held
+                && let Some(held) = held
             {
-                own.job.insert.params.clone_from(params);
+                own.take(held);
                 own.aside = None;
             }
             ui.separator();
             ui.add_enabled(false, egui::Button::new("Import Settings…"));
         });
-        let factory = Insert::fresh(&own.job.insert.plugin).params;
-        let changed = own.job.insert.params != factory;
+        let changed = own.is_changed();
         let place = at(o, 20., 304., 17., 121.);
         let press = plate(ui, place, "preset", "<factory default>", changed);
         egui::Popup::menu(&press).show(|ui| {
             if ui.selectable_label(!changed, "<factory default>").clicked() {
-                own.job.insert.params.clone_from(&factory);
+                own.take(&own.factory());
                 own.aside = None;
             }
         });
@@ -909,8 +1130,11 @@ impl Studio {
         let look = Key::new("COMPARE", "").lit(own.aside.is_some(), PICKED);
         if word(ui, at(o, 38., 344., 17., 81.), look.enabled(ready)).clicked() {
             match own.aside.take() {
-                Some(params) => own.job.insert.params = params,
-                None => own.aside = Some(std::mem::replace(&mut own.job.insert.params, factory)),
+                Some(held) => own.take(&held),
+                None => {
+                    own.aside = Some(own.job.insert.clone());
+                    own.take(&own.factory());
+                }
             }
         }
     }
@@ -919,7 +1143,6 @@ impl Studio {
         ui: &mut egui::Ui,
         o: Pos2,
         own: &mut Suite,
-        s: &'static Spec,
         asked: &mut Option<Ask>,
     ) {
         let whole = Rect::from_min_size(o, vec2(WIDE, FOOT));
@@ -970,7 +1193,7 @@ impl Studio {
             let bar = lane.with_max_x(lane.left() + lane.width() * part);
             ui.painter().rect_filled(bar, 0., color);
         }
-        if rings(s) {
+        if own.reverses() {
             let help = "Reverse the selection, process it and reverse it again";
             let look = Key::new("REVERSE", help).lit(own.job.reverse, PICKED);
             if word(ui, at(o, 8., 208., 17., 52.), look).clicked() {

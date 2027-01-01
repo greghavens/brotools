@@ -348,6 +348,12 @@ impl Plugs {
             What::Failed(why) => Some(format!("The plug-in {why}")),
         }
     }
+    /// Whether it is on its way, and nothing of it is there until then.
+    pub fn is_opening(&self, instance: u64) -> bool {
+        let all = lock(&self.0.all);
+        let what = all.get(&instance).map(|e| &e.what);
+        matches!(what, None | Some(What::Opening(None)))
+    }
     /// Notes what the session has, for one that is still being opened.
     fn want(&self, kept: &Foreign, rate: u32) {
         let mut all = lock(&self.0.all);

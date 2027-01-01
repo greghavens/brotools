@@ -257,7 +257,11 @@ impl Hosts {
     }
     /// For this copy of the open session, or for a part of it.
     pub fn capture(&self, doc: &Session) -> Capture {
-        let pins = self.plugs.as_ref().map(|p| p.pin(doc));
+        self.capture_of(self.plugs.as_ref(), doc)
+    }
+    /// The same for plug-ins that are in no session.
+    pub fn capture_of(&self, plugs: Option<&Plugs>, doc: &Session) -> Capture {
+        let pins = plugs.map(|p| p.pin(doc));
         Capture {
             pins: pins.unwrap_or_default(),
             ..self.capture.clone()
