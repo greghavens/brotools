@@ -532,7 +532,24 @@ fn button(pos: Pos2, pressed: bool) -> Event {
 fn a_stroke_ends_when_playback_jumps_the_view() -> Result<()> {
     let wheel = Controller::Number(1);
     let hour = 48_000 * 3_600;
+    let mut rig = Rig::new(&[note(60, 0, 3840)]);
+    rig.ed.scrolling = Scrolling::Follow;
+    rig.studio.scrolling.mode = scrolling::Mode::Center;
+    let middle = (LIST_WIDE + 4. + lanes::HEADER + 1. + 1130. - GUTTER) / 2.;
+    for at in [0, rig.studio.end] {
+        rig.studio.cursor = at;
+        let shapes = rig.frame(vec![]).shapes;
+        let tick = rig.studio.score.tick_at_frame(at)?;
+        assert!((rig.x(tick) - middle).abs() < 0.1);
+        assert!(shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{points,stroke} if stroke.color==C::from_rgb(82,150,255) && (points[0].x-middle).abs()<0.1)));
+    }
+    rig.studio.scrolling.mode = scrolling::Mode::Still;
+    rig.ed.from = 100.;
+    rig.frame(vec![]);
+    assert_eq!(rig.ed.from, 100.);
     for (how, scrolling, plays) in [
+        ("center", Scrolling::Center, true),
+        ("follow page", Scrolling::Follow, true),
         ("page", Scrolling::Page, true),
         ("continuous", Scrolling::Continuous, true),
         ("after", Scrolling::After, false),
