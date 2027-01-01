@@ -728,7 +728,6 @@ fn instrument_tracks_go_along_in_an_export() {
     let made = as_built(|| export(&now, (&project, &MediaPool::default()), &to)).unwrap();
     let lost = [
         "its instrument. It is silent there until you insert one",
-        "its controllers, like the sustain pedal",
         "its muted MIDI clips, which are left out (1)",
         "its release velocities, which do not come back (1)",
     ];
@@ -747,12 +746,13 @@ fn instrument_tracks_go_along_in_an_export() {
     assert_eq!(keys.routing.sends.len(), 1);
     let midi = keys.midi.as_ref().unwrap();
     let notes = midi.events.iter().filter(|e| e.meta.is_none());
-    // Opening has 32,000 ticks to a quarter note.
+    // Opening has 32,000 ticks to a quarter note, and the pedal comes along.
     let notes = notes.map(|e| (e.tick * 480, e.status >> 4, e.data[0], e.data[1]));
     let q = 32_000;
     assert_eq!(
         notes.collect::<Vec<_>>(),
         [
+            (0, 11, 64, 127),
             (480 * q, 9, 90, 90),
             (600 * q, 9, 64, 100),
             (960 * q, 8, 90, 0),
