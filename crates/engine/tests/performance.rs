@@ -292,6 +292,18 @@ fn duration_modes_follow_chords_and_limits() -> Result<()> {
     Ok(())
 }
 #[test]
+fn natural_minor_steps_from_a_follow_the_key_signature() -> Result<()> {
+    let mut minor = event(0, 0xff, &[0, 1]);
+    minor.meta = Some(0x59);
+    let mut doc = session(&[(0, 40, 69, 90), (60, 90, 71, 90)], &[minor]);
+    doc.tracks[0].props.midi_properties.pitch = brotools_engine::MidiPitch::InKey(1);
+    assert_eq!(
+        notes(doc.heard()?.as_ref()),
+        [(0, 40, 71, 90), (60, 90, 72, 90)]
+    );
+    Ok(())
+}
+#[test]
 fn pitch_modes_preserve_the_played_keys_until_write() -> Result<()> {
     use brotools_engine::MidiPitch;
     let mut change = event(100, 0xff, &[1, 0]);
