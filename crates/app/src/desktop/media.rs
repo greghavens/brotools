@@ -1,5 +1,51 @@
 //! Collection works on a document snapshot without holding a UI or audio lock.
 use super::*;
+#[cfg(test)]
+mod candidate_tests {
+    use super::*;
+    #[test]
+    fn name_matches_do_not_authorize_relinking() -> Result<()> {
+        let mut w = super::super::tools::tests::Window::new()?;
+        let mut doc = w.studio.doc.take().unwrap();
+        doc.tracks.truncate(1);
+        doc.tracks[0].clips.truncate(1);
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("Missing.brotools");
+        let folder = dir.path().join("copies");
+        std::fs::create_dir(&folder)?;
+        let original = folder.join("Take.wav");
+        std::fs::write(&original, b"unrelated")?;
+        let clip = &mut doc.tracks[0].clips[0];
+        clip.media = "Take.wav".into();
+        clip.sha256 = Some(brotools_engine::sha256(b"wanted"));
+        let before = doc.clone();
+        let reports = doc.media_candidates(&project, &folder)?;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].by_name.as_ref(), Some(&original));
+        assert!(reports[0].exact.is_empty());
+        let destination = dir.path().join("Collected");
+        assert!(
+            doc.collect_with_pool(&project, &destination, Some(&folder), None)
+                .is_err()
+        );
+        assert!(!destination.exists());
+        for name in ["new.wav", "also.BWF"] {
+            std::fs::write(folder.join(name), b"wanted")?;
+        }
+        let reports = doc.media_candidates(&project, &folder)?;
+        assert_eq!(
+            reports[0].exact,
+            [folder.join("also.BWF"), folder.join("new.wav")]
+        );
+        assert_eq!(doc, before);
+        doc.tracks[0].clips[0].sha256 = None;
+        let reports = doc.media_candidates(&project, &folder)?;
+        assert!(!reports[0].identified && reports[0].exact.is_empty());
+        assert_eq!(std::fs::read(original)?, b"unrelated");
+        Ok(())
+    }
+}
+
 pub(super) type Job = thread::JoinHandle<std::result::Result<PathBuf, String>>;
 
 type Scan = thread::JoinHandle<std::result::Result<Vec<brotools_engine::MediaCandidates>, String>>;
