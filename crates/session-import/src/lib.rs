@@ -12,6 +12,7 @@ mod bridge;
 mod locations;
 mod ptx;
 mod smf;
+mod text_time;
 pub use ptx::{
     PluginRef,
     export::{Export, export as export_ptx},
@@ -169,7 +170,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LIMITS: &str = "Whole-file events or explicit source offsets in samples, static dB clip gain, clip mutes and supported sample markers. No processing, fades, automation, routing, MIDI, musical marker anchors, timecode or plug-in state applied. Full original text retained in Source.txt.";
+const LIMITS: &str = "Whole-file events or explicit source offsets in samples, static dB clip gain, clip mutes and supported sample markers. No processing, fades, automation, routing, MIDI, musical marker anchors or plug-in state applied. Timecode settings are applied only for timecode EDLs. Full original text retained in Source.txt.";
 #[derive(Serialize)]
 struct Event {
     line: usize,
@@ -190,6 +191,7 @@ struct Playlist {
 #[derive(Serialize)]
 struct Report {
     encoding: &'static str,
+    time_base: text_time::Scale,
     limitations: &'static str,
     markers: Vec<brotools_engine::Location>,
     marker_warnings: Vec<String>,
@@ -251,6 +253,8 @@ fn session_text(original: &[u8]) -> Result<(std::borrow::Cow<'_, str>, &'static 
 fn parse(text: &str, encoding: &'static str) -> Result<Report> {
     let mut tracks = Vec::<Playlist>::new();
     let mut rate = None;
+    let mut header = text_time::Header::default();
+    let mut time_base = None;
     let mut declared = None;
     let mut columns = Vec::<String>::new();
     let mut source_map = BTreeMap::<String, String>::new();
@@ -273,7 +277,13 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
         }
         if matches!(
             key.as_str(),
-            "TRACK NAME" | "SESSION NAME" | "SAMPLE RATE" | "# OF AUDIO TRACKS"
+            "TRACK NAME"
+                | "SESSION NAME"
+                | "SAMPLE RATE"
+                | "# OF AUDIO TRACKS"
+                | "TIME FORMAT"
+                | "TIMECODE FORMAT"
+                | "SESSION START TIMECODE"
         ) {
             marker_rows = false;
         }
@@ -293,12 +303,26 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
             continue;
         }
         match key.as_str() {
+            "TIME FORMAT" | "TIMECODE FORMAT" | "SESSION START TIMECODE"
+                if !event_rows && !clip_rows =>
+            {
+                if time_base.is_some() {
+                    return Err(format!("line {number}: late {key} declaration").into());
+                }
+                header
+                    .set(&key, value)
+                    .map_err(|e| format!("line {number}: {e}"))?;
+            }
             "SAMPLE RATE" => {
                 let (integer, decimal) = value.split_once('.').unwrap_or((value, ""));
                 if decimal.chars().any(|c| c != '0') || rate.is_some() {
                     return Err("ambiguous sample rate".into());
                 }
-                rate = Some(integer.parse::<u32>()?);
+                let hz = integer.parse::<u32>()?;
+                if hz == 0 {
+                    return Err("sample rate must be positive".into());
+                }
+                rate = Some(hz);
             }
             "# OF AUDIO TRACKS" => declared = Some(value.parse::<usize>()?),
             "TRACK NAME" => {
@@ -351,16 +375,6 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                     }
                     continue;
                 }
-                let position = |field: &str| -> Result<u64> {
-                    get(&[field]).unwrap_or("").parse().map_err(|_| {
-                        format!("line {number}: {field} requires integer samples").into()
-                    })
-                };
-                let start = position("START TIME")?;
-                let frames = position("DURATION")?;
-                if frames == 0 || start.checked_add(frames) != Some(position("END TIME")?) {
-                    return Err(format!("line {number}: inconsistent event boundaries").into());
-                }
                 let column = |aliases: &[&str]| -> Result<Option<&str>> {
                     let mut matches = columns
                         .iter()
@@ -376,6 +390,41 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                         format!("line {number}: missing {}", aliases[0])
                     })?))
                 };
+                let hz = rate
+                    .ok_or_else(|| format!("line {number}: missing sample rate before events"))?;
+                let required = |field: &str| -> Result<&str> {
+                    column(&[field])?
+                        .ok_or_else(|| format!("line {number}: missing {field}").into())
+                };
+                let scale = match time_base {
+                    Some(scale) => scale,
+                    None => {
+                        let first = required("START TIME")?;
+                        let scale = header
+                            .scale(first, hz)
+                            .map_err(|e| format!("line {number}: {e}"))?;
+                        time_base = Some(scale);
+                        scale
+                    }
+                };
+                let position = |field: &str| -> Result<u64> {
+                    scale
+                        .samples(required(field)?, hz, field == "DURATION")
+                        .map_err(|e| format!("line {number}: {field} {e}").into())
+                };
+                let start = position("START TIME")?;
+                let frames = position("DURATION")?;
+                if frames == 0 || start.checked_add(frames) != Some(position("END TIME")?) {
+                    return Err(format!("line {number}: inconsistent event boundaries").into());
+                }
+                if !matches!(scale, text_time::Scale::Samples)
+                    && column(&["SOURCE OFFSET"])?.is_some()
+                {
+                    return Err(format!(
+                        "line {number}: use SOURCE OFFSET (SAMPLES) to identify the offset unit"
+                    )
+                    .into());
+                }
                 let muted = match label(column(&["STATE", "CLIP STATE"])?.unwrap_or("")).as_str() {
                     "MUTE" | "MUTED" => true,
                     "" | "UNMUTED" | "ACTIVE" | "PLAY" => false,
@@ -444,13 +493,17 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
     for event in tracks.iter_mut().flat_map(|t| &mut t.events) {
         event.source = source_map.get(&event.clip).unwrap_or(&event.clip).clone();
     }
-    let (markers, marker_warnings) = locations::parse(text);
+    let sample_rate = rate.ok_or("missing sample rate")?;
+    let time_base = time_base.ok_or("missing event time scale")?;
+    let (markers, marker_warnings) =
+        locations::parse_positions(text, |v| time_base.samples(v, sample_rate, false).ok());
     Ok(Report {
         encoding,
+        time_base,
         markers,
         marker_warnings,
         limitations: LIMITS,
-        sample_rate: rate.ok_or("missing sample rate")?,
+        sample_rate,
         tracks,
         media: BTreeMap::new(),
     })
@@ -548,8 +601,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
         .is_some_and(|v| v.eq_ignore_ascii_case("ptx") || v.eq_ignore_ascii_case("ptf"))
     {
         return Err(
-            "choose an AAF audio composition or Session Info as Text export with sample EDLs"
-                .into(),
+            "choose an AAF audio composition or Session Info as Text export with track EDLs".into(),
         );
     }
     let original = fs::read(info)?;
@@ -581,7 +633,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
     }
     let mut session = Session {
         grouping: Default::default(),
-        timecode: Default::default(),
+        timecode: report.time_base.clock(),
         pan_depth: Default::default(),
         bit_depth: Default::default(),
         song: None,
