@@ -311,6 +311,7 @@ pub(super) enum Wire {
     Send(usize, String),
     /// A new auxiliary, and the track that sends to it.
     Bus(usize),
+    NewAux(usize, Option<usize>, Option<String>),
     Change(usize, usize, BusSend),
     Unsend(usize, usize),
     Insert(usize, &'static str),
@@ -327,6 +328,7 @@ impl Wire {
             Self::Output(_, bus) => Self::Output(i, bus),
             Self::Send(_, bus) => Self::Send(i, bus),
             Self::Bus(_) => Self::Bus(i),
+            Self::NewAux(_, slot, name) => Self::NewAux(i, slot, name),
             Self::Change(_, n, send) => Self::Change(i, n, send),
             Self::Unsend(_, n) => Self::Unsend(i, n),
             Self::Insert(_, id) => Self::Insert(i, id),
@@ -759,6 +761,7 @@ impl Studio {
                 self.sends.beside(i, slot);
             }
             Ask::Routes => self.open_routes(routes::Page::Bus),
+            Ask::Wire(Wire::NewAux(_, slot, None)) => self.ask_send_track(i, slot),
             Ask::Wire(wire) => {
                 if let Err(e) = self.rewire(wire.on(i)) {
                     self.status = format!("Error · {e}");
@@ -881,7 +884,9 @@ impl Studio {
         // The slot that is filled, which is the next free one.
         let filled = match &wire {
             Wire::Insert(i, _) | Wire::Found(i, _) => Some((true, next.tracks[*i].inserts.len())),
-            Wire::Send(i, _) | Wire::Bus(i) => Some((false, next.tracks[*i].routing.sends.len())),
+            Wire::Send(i, _) | Wire::Bus(i) | Wire::NewAux(i, None, _) => {
+                Some((false, next.tracks[*i].routing.sends.len()))
+            }
             _ => None,
         };
         match wire {
@@ -894,6 +899,42 @@ impl Studio {
             Wire::Send(i, bus) => {
                 let send = usual.send(&next.tracks[i], next.pan_depth, bus);
                 next.tracks[i].routing.sends.push(send);
+            }
+            Wire::NewAux(i, slot, name) => {
+                let name = name.ok_or("name the new auxiliary")?;
+                let name = name.trim();
+                if name.is_empty()
+                    || name.chars().any(char::is_control)
+                    || next
+                        .outputs
+                        .iter()
+                        .any(|o| o.name.eq_ignore_ascii_case(name))
+                    || next
+                        .tracks
+                        .iter()
+                        .any(|t| t.name.eq_ignore_ascii_case(name))
+                {
+                    return Err("choose a new, unused track name".into());
+                }
+                let source = next.tracks.get(i).ok_or("the source track is gone")?;
+                if source.frozen.is_some() {
+                    return Err("unfreeze the source track first".into());
+                }
+                if let Some(slot) = slot {
+                    let send = next.tracks[i]
+                        .routing
+                        .sends
+                        .get_mut(slot)
+                        .ok_or("the send is gone")?;
+                    if send.surround.is_some() {
+                        return Err("a surround send needs a matching destination".into());
+                    }
+                    send.bus = name.into();
+                } else {
+                    let send = usual.send(source, next.pan_depth, name.into());
+                    next.tracks[i].routing.sends.push(send);
+                }
+                next.tracks.push(Track::auxiliary(name.into()));
             }
             Wire::Bus(i) => {
                 let taken = |name: &String| {
