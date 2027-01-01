@@ -1057,7 +1057,9 @@ impl Session {
                 t.mute_points = Default::default();
                 let open = t.inserts.iter_mut().skip(held);
                 open.for_each(|i| i.moves.clear());
+                t.props.surround.iter_mut().for_each(|s| s.rest());
                 for send in &mut t.routing.sends {
+                    send.surround.iter_mut().for_each(|s| s.rest());
                     send.gain_points = Default::default();
                     send.pan_points = Default::default();
                     send.mute_points = Default::default();
