@@ -47,6 +47,8 @@ struct Line {
     error: Option<String>,
 }
 
+/// Calls what it is given, or does not.
+pub type Gate<'a> = &'a dyn Fn(&mut dyn FnMut());
 /// A surface with its ports. Times are measured from any fixed start.
 pub struct Driver<P> {
     ports: P,
@@ -115,7 +117,7 @@ impl<P: Ports> Driver<P> {
         for unit in 0..self.lines.len() {
             self.surface.disconnect(unit);
         }
-        let events = self.take(now, Some(&mut heard));
+        let events = self.take(now, Some(&mut heard), &|heed| heed());
         ((self.changes == before).then_some(heard), events)
     }
     /// Goes on with what the units were taught. Their ports stay open.
@@ -137,9 +139,14 @@ impl<P: Ports> Driver<P> {
     }
     /// Opens missing ports and collects what the units have done.
     pub fn poll(&mut self, now: Duration) -> Vec<Event> {
-        self.take(now, None)
+        self.take(now, None, &|heed| heed())
     }
-    fn take(&mut self, now: Duration, mut heard: Option<&mut Vec<u8>>) -> Vec<Event> {
+    /// The same, but `gate` is asked about each batch right before that does anything, and
+    /// calls what it is given if it may.
+    pub fn poll_through(&mut self, now: Duration, gate: Gate) -> Vec<Event> {
+        self.take(now, None, gate)
+    }
+    fn take(&mut self, now: Duration, mut heard: Option<&mut Vec<u8>>, gate: Gate) -> Vec<Event> {
         for unit in 0..self.lines.len() {
             let line = &mut self.lines[unit];
             if line.port.is_none() && now >= line.next {
@@ -167,7 +174,7 @@ impl<P: Ports> Driver<P> {
             // What arrived before a fault still counts.
             match &mut heard {
                 Some(heard) => heard.extend(&bytes),
-                None => self.surface.receive(unit, &bytes, now),
+                None => gate(&mut || self.surface.receive(unit, &bytes, now)),
             }
             if self.surface.answered(unit) {
                 line.answered = now;

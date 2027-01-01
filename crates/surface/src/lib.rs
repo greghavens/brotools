@@ -28,7 +28,7 @@ mod udp;
 mod wire;
 
 pub use button::Button;
-pub use driver::{Driver, Names, Pair, Port, Ports};
+pub use driver::{Driver, Gate, Names, Pair, Port, Ports};
 pub use generic::{Action, Control, Kind, Learn, Mode};
 pub use midi::{Midi, MidiKeys};
 pub use model::{Counter, Event, Pot, State, StripKey, Target, Track, Wheel};
