@@ -1743,11 +1743,23 @@ fn a_pass_can_begin_with_the_armed_tracks_punched() -> Result<()> {
     desk.studio.run(Action::Play)?;
     desk.step(10);
     assert!(!desk.studio.tape.live.as_ref().unwrap().records_now());
+    assert_eq!(
+        desk.studio.cursor,
+        desk.studio.tape.live.as_ref().unwrap().at
+    );
+    assert_eq!(
+        desk.studio.midi_playhead_ink(),
+        egui::Color32::from_rgb(82, 150, 255)
+    );
     // A button does nothing by itself then.
     desk.arm(&[1, 1]);
     assert!(!desk.studio.tape.live.as_ref().unwrap().records_now());
     desk.studio.run(Action::Record)?;
     assert!(desk.studio.tape.live.as_ref().unwrap().records_now());
+    assert_eq!(
+        desk.studio.midi_playhead_ink(),
+        egui::Color32::from_rgb(254, 60, 60)
+    );
     desk.studio.run(Action::Cancel)?;
     desk.land();
     assert_eq!((desk.clips(1), desk.clips(2)), (&[kick][..], &[snare][..]));
