@@ -499,6 +499,27 @@ impl Studio {
             &read(self.cursor),
         );
         let hover = self.hover.map(read).unwrap_or_default();
+        if self.doc.is_some() {
+            self.time_delays();
+            if let Some(doc) = self.doc.as_ref() {
+                let (ink, status) = self.delays.indicator(doc.is_compensated());
+                let place = at(o, 38., 14., 13., 32.);
+                text(ui, place.center(), Align2::CENTER_CENTER, 9., ink, "DLY");
+                let info = ui.interact(place, ui.id().with("delay status"), egui::Sense::hover());
+                info.on_hover_ui(|ui| {
+                    ui.label(status);
+                    if self.delays.now.tracks.len() == doc.tracks.len() && !doc.tracks.is_empty() {
+                        let ms = self.preferences.delay_ms;
+                        let unit = if ms { "ms" } else { "samples" };
+                        let shown = self
+                            .delays
+                            .view(doc, 0, ms)
+                            .written(self.delays.now.system as f64);
+                        ui.label(format!("System delay · {shown} {unit}"));
+                    }
+                });
+            }
+        }
         for (n, name) in linking::FIELDS.into_iter().enumerate() {
             let y = 14. + 12. * n as f32;
             text(
