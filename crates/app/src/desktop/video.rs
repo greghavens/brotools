@@ -384,6 +384,9 @@ impl Studio {
                         "{} · {wide} × {high} · {pace:.3} frames per second",
                         name.to_string_lossy()
                     ));
+                    if movie.timing.is_some() {
+                        ui.label("Variable frame rate · using individual picture times");
+                    }
                     if !movie.is_own() && movie::ffmpeg().is_none() {
                         ui.colored_label(C::LIGHT_RED, movie::MISSING);
                     }
@@ -492,6 +495,7 @@ impl Studio {
             count: movie.count,
             whole: movie.count,
             pace: movie.pace,
+            timing: movie.timing.clone(),
             muted: false,
         }))?;
         if let Some(sound) = sound {
@@ -518,7 +522,11 @@ impl Studio {
     /// What is wrong with the pace of the video, if so.
     fn uneven_words(&self) -> Option<String> {
         let doc = self.doc.as_ref()?;
-        let [up, down] = doc.uneven_video()?.pace.map(f64::from);
+        let shot = doc.uneven_video()?;
+        if shot.timing.is_some() {
+            return Some("Variable frame rate · using individual picture times".into());
+        }
+        let [up, down] = shot.pace.map(f64::from);
         Some(format!(
             "The video runs at {:.3} frames per second and the session counts at {}",
             up / down,
