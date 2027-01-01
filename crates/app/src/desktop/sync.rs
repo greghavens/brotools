@@ -1134,7 +1134,7 @@ impl Studio {
         self.sync.range = None;
         let at = if insertion {
             // It waits until the code comes there.
-            let range = self.time_range().filter(|_| !self.tape.mode.punches());
+            let range = self.timeline_range().filter(|_| !self.tape.mode.punches());
             let at = range.as_ref().map_or(self.cursor, |r| r.start);
             self.sync.range = range;
             if away(at) < LEAST.as_secs_f64() {
