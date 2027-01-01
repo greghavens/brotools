@@ -4026,15 +4026,9 @@ impl Studio {
                     let zone = match self.tool {
                         tools::Tool::Trim
                             if self.warps.scrub_trim
-                                && hit.is_some()
                                 && touch.drag_started_by(egui::PointerButton::Primary) =>
                         {
-                            let left = hit.is_some_and(|(_, r)| from.x < r.center().x);
-                            trim_from = Some(if left ^ start::pressed_with(ui.ctx()).alt {
-                                tools::Zone::TrimStart
-                            } else {
-                                tools::Zone::TrimEnd
-                            });
+                            trim_from = Some(start::pressed_with(ui.ctx()).alt);
                             tools::Zone::Scrub
                         }
                         tools::Tool::Select if start => tools::Zone::Scrub,
@@ -4666,7 +4660,7 @@ impl Studio {
             let span = self.span.as_ref().filter(|_| trim_from.is_none());
             let own = scrub::under(&rows, i, from, span, Some(at));
             let result = match trim_from {
-                Some(zone) => self.begin_scrub_trim(own, from.x, at, zone, 1. / scale),
+                Some(flip) => self.begin_scrub_trim(own, from.x, at, flip, 1. / scale),
                 None => self.begin_scrub(own, from.x, at),
             };
             match result {
