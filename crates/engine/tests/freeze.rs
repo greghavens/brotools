@@ -1891,17 +1891,24 @@ fn heard_in_loop(b: &Bench) -> Result<Vec<Frame>> {
 
 #[test]
 fn committed_bus_keeps_the_common_delay_of_later_clips() -> Result<()> {
-    for (a, b_delay, bus) in [
-        (100, 100, 0),
-        (-100, -100, 0),
-        (-100, -100, 500),
-        (100, 100, -50),
-        (100, 0, 0),
+    for (a, b_delay, bus, moving) in [
+        (100, 100, 0, false),
+        (-100, -100, 0, false),
+        (-100, -100, 500, false),
+        (100, 100, -50, false),
+        (100, 0, 0, false),
+        (100, 100, 0, true),
     ] {
         let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
         for (t, start) in b.doc.tracks.iter_mut().zip([4000, 5000]) {
             t.clips[0].start = start;
             t.routing.output = Some("Bus".into());
+        }
+        if moving {
+            let mut input = send("Bus", 0.5, false);
+            input.gain_points = line(&[(0, 0.3), (46_000, 1.)]);
+            b.doc.tracks[0].routing.output = None;
+            b.doc.tracks[0].routing.sends.push(input);
         }
         b.doc.tracks.push(Track::auxiliary("Bus".into()));
         for (i, offset) in [a, b_delay, bus].into_iter().enumerate() {
@@ -1928,7 +1935,7 @@ fn committed_bus_keeps_the_common_delay_of_later_clips() -> Result<()> {
         )?;
         alike(&whole, &b.play(1.2)?);
         let t = &b.doc.tracks[3];
-        if a == b_delay {
+        if a == b_delay && !moving {
             assert_eq!(t.props.delay.offset, bus + a);
             assert_eq!(t.clips[0].start, 4000);
             alike(&live, &heard_in_loop(&b)?);
