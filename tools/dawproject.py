@@ -154,7 +154,7 @@ def unpack(src, dest):
                 require(not len(link) and entry in entries, "expected unique embedded WAVs")
                 entries.remove(entry)
                 name = t["name"]
-                require(not any(x in name for x in '<>:"/\|?*') and len(name.encode()) <= 200,
+                require(not any(x in name for x in r'<>:"/\|?*') and len(name.encode()) <= 200,
                         "track needs a portable file name")
                 path = Path(work) / (name + ".wav")
                 require(not getattr(os.path, "isreserved", lambda _: False)(path.name),
