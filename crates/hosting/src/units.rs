@@ -99,6 +99,7 @@ impl Unit for Test {
                 automated: true,
                 ..Kind::default()
             },
+            words: Default::default(),
         }]
     }
     fn set(&mut self, id: u32, value: f64) {
