@@ -6,28 +6,28 @@ use super::*;
 use commit::Format;
 use mixdown::{MixSource, Mixdown};
 use render::{NewFile, Watch};
-use std::{
-    fmt::Write as _,
-    io::{BufReader, Read, Write as _},
-    ops::Range,
-};
+use std::{fmt::Write as _, io::Write as _, ops::Range};
 use surround::{Layout, Position, Speaker, Surround};
 
 /// Most channels in one file.
 const MOST: usize = 128;
 
-/// Which side of which stereo reel is a channel.
-pub(super) type Pick = (usize, usize);
+/// Which side of a stereo reel to deliver or how to combine its sides.
+#[derive(Clone, Copy)]
+pub(super) enum Pick {
+    Side(usize, usize),
+    Sum,
+    Mean,
+}
 /// What such a file is like.
-pub(super) struct Shape {
+pub(super) struct Shape<'a> {
     pub rate: u32,
     pub depth: Depth,
     /// The speakers of its channels, if they are nothing else.
     pub mask: Option<u32>,
-    /// Intermediate WAVs for the FLAC encoder must fit the RIFF reader.
-    pub allow_rf64: bool,
-    /// Expected frame count for headerless stereo float reels.
-    pub raw_frames: Option<u64>,
+    /// Encode straight to FLAC, using the final path for its title.
+    pub flac: Option<&'a Path>,
+    pub frames: u64,
     /// Chunks ahead of the audio.
     pub chunks: Vec<([u8; 4], Vec<u8>)>,
 }
@@ -38,7 +38,6 @@ fn wave_header(
     chunks: &[u8],
     bytes: u64,
     frames: u64,
-    allow_rf64: bool,
 ) -> Result<()> {
     let whole = bytes
         .checked_add(bytes % 2)
@@ -51,11 +50,6 @@ fn wave_header(
         out.write_all(b"WAVE")?;
         u32::try_from(bytes)?
     } else {
-        if !allow_rf64 {
-            return Err(
-                "the surround mix is too long for FLAC conversion. Choose WAV for RF64".into(),
-            );
-        }
         let total = whole.checked_add(36).ok_or("RF64 length overflow")?;
         out.write_all(b"RF64")?;
         out.write_all(&u32::MAX.to_le_bytes())?;
@@ -77,7 +71,7 @@ fn rf64_includes_chunk_sizes_and_odd_audio_padding() -> Result<()> {
     let chunks = b"fmt \0\0\0\0axml\x01\0\0\0x\0";
     let fits = u64::from(u32::MAX) - 1 - 12 - chunks.len() as u64;
     let mut out = Vec::new();
-    wave_header(&mut out, chunks, fits, fits / 2, true)?;
+    wave_header(&mut out, chunks, fits, fits / 2)?;
     assert_eq!(&out[..4], b"RIFF");
     assert_eq!(&out[4..8], &(u32::MAX - 1).to_le_bytes());
     assert_eq!(&out[8..12], b"WAVE");
@@ -85,9 +79,7 @@ fn rf64_includes_chunk_sizes_and_odd_audio_padding() -> Result<()> {
     assert_eq!(&out[out.len() - 4..], &(fits as u32).to_le_bytes());
     for bytes in [fits + 1, 1 << 33] {
         out.clear();
-        assert!(wave_header(&mut out, chunks, bytes, bytes / 3, false).is_err());
-        assert!(out.is_empty());
-        wave_header(&mut out, chunks, bytes, bytes / 3, true)?;
+        wave_header(&mut out, chunks, bytes, bytes / 3)?;
         assert_eq!(&out[..4], b"RF64");
         assert_eq!(&out[4..8], &[255; 4]);
         assert_eq!(&out[8..16], b"WAVEds64");
@@ -103,65 +95,85 @@ fn rf64_includes_chunk_sizes_and_odd_audio_padding() -> Result<()> {
     }
     Ok(())
 }
-enum ReelInput {
-    Raw(BufReader<File>),
-    Wave(hound::WavIntoSamples<BufReader<File>, f32>),
-}
-impl ReelInput {
-    fn stereo(&mut self) -> Result<Frame> {
-        match self {
-            Self::Raw(file) => {
-                let mut pair = [[0u8; 4]; 2];
-                file.read_exact(pair.as_flattened_mut())?;
-                Ok(pair.map(f32::from_le_bytes))
-            }
-            Self::Wave(reel) => {
-                let mut next = || reel.next().ok_or("odd render")?.map_err(Error::from);
-                Ok([next()?, next()?])
-            }
-        }
-    }
-}
 /// Puts these channels into one file, each a side of a reel in float.
 pub(super) fn combine(
     folder: &Path,
     reels: &[tempfile::TempPath],
     picks: &[Pick],
-    shape: &Shape,
+    shape: &Shape<'_>,
     watch: &Watch,
 ) -> Result<tempfile::NamedTempFile> {
-    let mut all = Vec::new();
-    let mut expected = shape.raw_frames;
-    for reel in reels {
-        if let Some(frames) = shape.raw_frames {
-            let file = File::open(reel)?;
-            if frames.checked_mul(8) != Some(file.metadata()?.len()) {
-                return Err("wrong length for a stereo render".into());
-            }
-            all.push(ReelInput::Raw(BufReader::new(file)));
-        } else {
-            let reader = hound::WavReader::open(reel)?;
-            let frames = u64::from(reader.duration());
-            if reader.spec().channels != 2 || *expected.get_or_insert(frames) != frames {
-                return Err("unequal stereo renders".into());
-            }
-            all.push(ReelInput::Wave(reader.into_samples()));
-        }
-    }
-    let frames = expected.ok_or("no reels to combine")?;
+    let frames = shape.frames;
+    let mut all = reels
+        .iter()
+        .map(|path| mixdown::ReelInput::new(path, frames))
+        .collect::<Result<Vec<_>>>()?;
     let size = u64::from(shape.depth.bytes());
     if picks.is_empty() || picks.len() > MOST {
         return Err(format!("a WAV file takes between 1 and {MOST} channels").into());
     }
-    let bytes = frames
-        .checked_mul(size * picks.len() as u64)
-        .ok_or("WAV length overflow")?;
+    let file = tempfile::NamedTempFile::new_in(folder)?;
+    let mut out = BufWriter::new(file.as_file());
+    let mut interleave = |put: &mut dyn FnMut(f32) -> Result<()>| -> Result<()> {
+        let mut now = vec![[0f32; 2]; all.len()];
+        for n in 0..frames {
+            if n.is_multiple_of(1 << 14) {
+                watch.go_on()?;
+            }
+            for (now, reel) in now.iter_mut().zip(&mut all) {
+                *now = reel.stereo()?;
+            }
+            for pick in picks {
+                put(match *pick {
+                    Pick::Side(reel, side) => now[reel][side],
+                    Pick::Sum => (now[0][0] + now[0][1]) * std::f32::consts::FRAC_1_SQRT_2,
+                    Pick::Mean => (now[0][0] + now[0][1]) * 0.5,
+                })?;
+            }
+        }
+        Ok(())
+    };
+    let channels = picks.len() as u16;
+    if let Some(path) = shape.flac {
+        if frames >= 1 << 36 {
+            return Err("too many frames for FLAC".into());
+        }
+        let title = path.file_stem().unwrap_or_default().to_string_lossy();
+        let mut encoder = FlacTake::new(&mut out, channels, shape.rate, shape.depth, &title)?;
+        interleave(&mut |x| encoder.write_sample(x))?;
+        encoder.finalize()?;
+    } else {
+        let bytes = frames
+            .checked_mul(size * u64::from(channels))
+            .ok_or("WAV length overflow")?;
+        wave_format(&mut out, shape, channels, bytes)?;
+        interleave(&mut |x| {
+            let bits = shape.depth.whole(x).map_or(x.to_bits(), |n| n as u32);
+            out.write_all(&bits.to_le_bytes()[..size as usize])?;
+            Ok(())
+        })?;
+        if !bytes.is_multiple_of(2) {
+            out.write_all(&[0])?;
+        }
+    }
+    out.flush()?;
+    drop(out);
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+fn wave_format(
+    out: &mut impl std::io::Write,
+    shape: &Shape<'_>,
+    channels: u16,
+    bytes: u64,
+) -> Result<()> {
+    let size = shape.depth.bytes();
     let float = shape.depth == Depth::Float;
-    let align = picks.len() as u16 * size as u16;
+    let align = channels * size as u16;
     let mut format = Vec::new();
     let plain: u16 = if float { 3 } else { 1 };
     format.extend(shape.mask.map_or(plain, |_| 0xfffe).to_le_bytes());
-    format.extend((picks.len() as u16).to_le_bytes());
+    format.extend(channels.to_le_bytes());
     format.extend(shape.rate.to_le_bytes());
     format.extend(
         shape
@@ -188,32 +200,8 @@ pub(super) fn combine(
         head.extend(body);
         head.resize(head.len().next_multiple_of(2), 0);
     }
-    let file = tempfile::NamedTempFile::new_in(folder)?;
-    let mut out = BufWriter::new(file.as_file());
-    wave_header(&mut out, &head, bytes, frames, shape.allow_rf64)?;
-    let mut now = vec![[0f32; 2]; all.len()];
-    for n in 0..frames {
-        if n.is_multiple_of(1 << 14) {
-            watch.go_on()?;
-        }
-        for (now, reel) in now.iter_mut().zip(&mut all) {
-            *now = reel.stereo()?;
-        }
-        for (reel, side) in picks {
-            let x = now[*reel][*side];
-            let bits = shape.depth.whole(x).map_or(x.to_bits(), |n| n as u32);
-            out.write_all(&bits.to_le_bytes()[..size as usize])?;
-        }
-    }
-    if !bytes.is_multiple_of(2) {
-        out.write_all(&[0])?;
-    }
-    out.flush()?;
-    drop(out);
-    file.as_file().sync_all()?;
-    Ok(file)
+    wave_header(out, &head, bytes, shape.frames)
 }
-type Error = Box<dyn std::error::Error>;
 /// The channels of a layout in the order of a WAV file, and their mask.
 pub(super) fn wave_order(layout: Layout) -> (Vec<usize>, u32) {
     let all = layout.speakers();
@@ -512,7 +500,7 @@ impl Session {
             .map(|k| Some(output + (k + 1) * surround::PAIRS))
             .collect::<Vec<_>>();
         let mut picks = (0..layout.speakers().len())
-            .map(|n| (n / 2, n % 2))
+            .map(|n| Pick::Side(n / 2, n % 2))
             .collect::<Vec<_>>();
         let mut objects = Vec::new();
         for (t, track) in self.tracks.iter().enumerate() {
@@ -537,7 +525,7 @@ impl Session {
                 &[-1., 1.]
             };
             for (n, side) in sides.iter().enumerate() {
-                picks.push((froms.len(), n));
+                picks.push(Pick::Side(froms.len(), n));
                 objects.push(Object {
                     name: match side {
                         s if *s < 0. => format!("{} L", track.name),
@@ -558,7 +546,7 @@ impl Session {
             project,
             pool,
             &froms,
-            (range, &options.folder, true),
+            (range, &options.folder),
             (watch, None),
         )?;
         let rate = self.sample_rate;
@@ -574,8 +562,8 @@ impl Session {
             rate,
             depth: Depth::Int24,
             mask: None,
-            allow_rf64: true,
-            raw_frames: Some(range.end - range.start),
+            flac: None,
+            frames: range.end - range.start,
             chunks: vec![(*b"axml", text.into_bytes()), (*b"chna", table)],
         };
         let file = combine(&options.folder, &reels, &picks, &shape, watch)?;
