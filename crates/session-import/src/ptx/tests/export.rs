@@ -1294,14 +1294,20 @@ fn instrument_tracks_go_along_in_an_export() {
     now.bind_media(&project).unwrap();
     // The file can keep the wheel after a pedal clip. They cannot share
     // a chunk, even when only a final pedal-up would land beside the wheel.
-    for (label, split, held) in [
-        ("Separate controllers", true, false),
-        ("One controller list", false, false),
-        ("Held pedal", true, true),
+    for (label, split, held, rings) in [
+        ("Separate controllers", true, false, false),
+        ("One controller list", false, false, false),
+        ("Held pedal", true, true, false),
+        ("Joined controllers", true, false, true),
     ] {
         let mut both = now.clone();
         let events = Arc::make_mut(&mut both.tracks[0].midi.as_mut().unwrap().events);
         events.insert(7, event(2400, 0xb0, &[1, 32]));
+        if rings {
+            let mut off = events.remove(5);
+            off.tick = 2160;
+            events.insert(6, off);
+        }
         if held {
             events.remove(4);
         }
@@ -1319,7 +1325,13 @@ fn instrument_tracks_go_along_in_an_export() {
         let selected = dir.path().join(label);
         let made = export(&both, (&project, &MediaPool::default()), &selected).unwrap();
         let warnings = made.missing.iter().flat_map(|(_, messages)| messages);
-        let wheel = split && !held;
+        let wheel = split && !held && !rings;
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("edges between MIDI clips")),
+            rings
+        );
         assert_eq!(
             warnings
                 .clone()
