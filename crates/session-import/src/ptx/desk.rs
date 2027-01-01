@@ -691,15 +691,21 @@ pub(super) fn build(
         missing: BTreeMap::new(),
         unread: BTreeMap::new(),
     };
+    for strip in &mixer.strips {
+        if let Some(why) = strip.look.unread {
+            warnings.push(json!({"track":strip.name,"comments_unread":why}));
+        }
+    }
+    if mixer.unfolded {
+        let all = mixer.strips.iter().filter(|s| s.kind == Kind::Folder);
+        let all = all.map(|s| &s.name).collect::<Vec<_>>();
+        warnings.push(json!({"folders_unread":all}));
+    }
     // Buses need their names before anything can point at them.
     let mut sources = sources.iter();
     let mut rows = Vec::new();
     let folder = |n: usize| mixer.folders.iter().any(|f| f.0 == n);
-    // The same in every file that has the folder, wherever it is.
-    let number = |n: usize| {
-        let id = u64::from_le_bytes(mixer.strips[n].id);
-        (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) as u32 + 1
-    };
+    let number = |n: usize| mixer.numbers[&mixer.strips[n].id];
     for (place, strip) in mixer.strips.iter().enumerate() {
         let source = match strip.kind {
             Kind::Folder if folder(place) => None,
