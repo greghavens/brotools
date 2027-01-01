@@ -101,6 +101,22 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
             backup["URLString"].value = "file:///Backup/" + quote(NAME)
             slot.segment.mob.descriptor["Locator"].append(backup)
 
+        if issue in ("chain", "multiple"):
+            extra = f.create.CompositionMob("Rushes")
+            f.content.mobs.append(extra)
+            extra.create_picture_slot(24)
+            if issue == "multiple":
+                extra.create_sound_slot(48000).segment = master.create_source_clip(slot.slot_id)
+        if issue in ("chain", "chain_range", "cycle"):
+            child = f.create.MasterMob("Selected")
+            f.content.mobs.append(child)
+            nested = child.create_timeline_slot(48000)
+            trim = 3 if issue == "chain_range" else 1
+            nested.segment = master.create_source_clip(slot.slot_id, start=trim, length=5)
+            if issue == "cycle":
+                nested.segment = child.create_source_clip(nested.slot_id, start=0, length=5)
+            master, slot = child, nested
+
         def clip(start, length):
             return master.create_source_clip(slot_id=slot.slot_id, start=start, length=length)
 
@@ -158,7 +174,8 @@ class RoundTrip(unittest.TestCase):
                             self.verify(Path(directory), linked, channels, width)
 
     def verify(self, root, linked, channels, width, riff=False):
-        media, source = fixture(root, linked, channels, width, riff=riff)
+        chain = channels == 2 and width == 3
+        media, source = fixture(root, linked, channels, width, "chain" if chain else None, riff)
         original = source.read_bytes()
         audio = media.read_bytes()
         dest = root / "portable"
@@ -178,26 +195,32 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(report["timeline"], doc)
         self.assertEqual(len(report["assets"]), 1)
         self.assertIn("Video", str(report["warnings"]))
+        if chain:
+            self.assertEqual(report["composition"], "Test")
+            self.assertIn("Omitted non-audio composition Rushes", report["warnings"])
         if channels == 1:
             self.assertIn("Chœur (physical track 2)", str(report["warnings"]))
             self.assertIn("split stereo", str(report["warnings"]))
         self.assertEqual([t["name"] for t in doc["tracks"]], ["Chœur", "Double"])
         self.assertEqual([(c["start"], c["offset"], c["frames"])
-                          for c in doc["tracks"][0]["clips"]], [(3, 2, 3), (6, 1, 1)])
+                          for c in doc["tracks"][0]["clips"]], [(3, 2 + int(chain), 3), (6, 1 + int(chain), 1)])
         output = root / "render.wav"
         result = run("render", project, output)
         self.assertEqual(result.returncode, 0, result.stderr)
         data = output.read_bytes()
         offset = data.index(b"data") + 8
         samples = list(struct.iter_unpack("<ff", data[offset:]))
+        expected = [3, 4, 5, 10, 5, 6, 3, 0, 0] if chain else [2, 3, 4, 8, 4, 5, 2, 0, 0]
         self.assertEqual(samples, [(v / 16, (v if channels == 1 else -v) / 16)
-                                   for v in [2, 3, 4, 8, 4, 5, 2, 0, 0]])
+                                   for v in expected])
 
     def test_invalid_edits_and_media(self):
         for issue, message in [
             ("align", "descriptor"), ("byte_rate", "descriptor"),
             ("channels", "channel selection"), ("collision", "ambiguous original"),
             ("range", "exceeds source slot"), ("duration", "duration mismatch"),
+            ("multiple", "multiple AAF audio compositions"),
+            ("chain_range", "exceeds source slot"), ("cycle", "cyclic AAF source"),
             ("fade", "clip fades"), ("rate", "mixed AAF edit rates"),
             ("missing", "missing or ambiguous"), ("truncated", "descriptor"),
         ]:
