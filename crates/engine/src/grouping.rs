@@ -230,6 +230,8 @@ pub struct Grouping {
     /// Position and pace of the Feet+Frames ruler.
     #[serde(skip_serializing_if = "crate::timecode::Film::is_plain")]
     pub film: crate::timecode::Film,
+    #[serde(skip_serializing_if = "crate::midi::ManualTempo::is_plain")]
+    pub manual_tempo: crate::midi::ManualTempo,
 }
 /// What colors a track that was given none by hand.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -283,6 +285,7 @@ impl Default for Grouping {
             beat_collection: None,
             project_notes: Default::default(),
             film: Default::default(),
+            manual_tempo: Default::default(),
             configurations: vec![],
         }
     }
@@ -303,6 +306,7 @@ impl Grouping {
         if let Some(saved) = &self.beat_collection {
             saved.validate()?;
         }
+        self.manual_tempo.validate()?;
         if self.film.rate.drops() {
             return Err("Feet+Frames needs a continuous count of film frames".into());
         }
