@@ -381,6 +381,23 @@ mod tests {
 
     #[test]
     fn a_row_goes_on_from_the_tick_its_first_note_was_given() {
+        let lane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100., 100.));
+        for keys in [[0, 127], [0, 0], [127, 127], [60, 65]] {
+            let rows = |steps| {
+                fit(
+                    keys.into_iter(),
+                    lane,
+                    zooming::Notes { tight: true, steps },
+                )
+            };
+            let fitted = rows(0);
+            for key in keys {
+                assert_eq!(fitted.key(fitted.y(key).unwrap() + fitted.high / 2.), key);
+            }
+            assert_eq!(rows(-14).keys.len(), 128);
+            assert_eq!(rows(14).keys.len(), 1);
+        }
+
         let mut studio = Studio::default();
         studio.add_midi(None).unwrap();
         let mut doc = studio.doc.take().unwrap();
