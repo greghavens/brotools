@@ -3198,6 +3198,7 @@ impl Studio {
             );
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
             for (n, (at, text)) in marks.iter().enumerate() {
+                let song_flag = name == "Tempo" && *at == doc.song.as_ref().map_or(0, |s| s.start);
                 let at = x(*at);
                 p.vline(at, row.y_range(), Stroke::new(1_f32, ink));
                 // What began ahead of the view would only show its last digit.
@@ -3207,7 +3208,7 @@ impl Studio {
                 let text = p.layout_no_wrap(text.clone(), FontId::proportional(10.), ink);
                 let wide = text.size().x;
                 // The flags that would stand on it move it aside, if there is room.
-                let mut to = at + 3.;
+                let mut to = at + if song_flag { 13. } else { 3. };
                 for flag in flags.iter().map(|f| f.2).filter(|_| first && still) {
                     if flag.left() < to + wide && flag.right() > to {
                         to = flag.right() + 2.;
