@@ -574,7 +574,7 @@ impl Studio {
 pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
     let at =
         |top: f32, left: f32, w: f32| Rect::from_min_size(all.min + vec2(left, top), vec2(w, 20.));
-    let head = at(98., 14., 200.).left_center();
+    let head = at(104., 14., 200.).left_center();
     let ink = C::from_gray(225);
     skin::text(
         ui,
@@ -592,7 +592,7 @@ pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
     .into_iter()
     .enumerate()
     {
-        let place = at(98., 150. + n as f32 * 100., 96.);
+        let place = at(104., 150. + n as f32 * 100., 96.);
         ui.put(place, |ui: &mut egui::Ui| {
             let on = mode == Some(own.mode);
             let press = ui.add_enabled(mode.is_some(), egui::RadioButton::new(on, name));
@@ -604,7 +604,7 @@ pub(super) fn page(ui: &mut egui::Ui, all: Rect, own: &mut Choices) {
     }
     ui.add_enabled_ui(own.mode == Mode::Transport, |ui| {
         let name = "Use Separate Play and Stop Keys";
-        preferences::check(ui, at(122., 14., 400.), &mut own.apart, name);
+        preferences::check(ui, at(124., 14., 400.), &mut own.apart, name);
     });
 }
 

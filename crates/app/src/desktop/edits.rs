@@ -27,6 +27,7 @@ pub(super) enum Command {
     Depth(PanDepth),
     /// Delay Compensation, on or off.
     Compensate(bool),
+    Coding(brotools_engine::Coding),
     /// What the video track shows.
     Video(brotools_engine::Cut),
     /// What a track does about its delay.
@@ -142,6 +143,7 @@ impl Command {
             | Self::Clock(..)
             | Self::Depth(_)
             | Self::Compensate(_)
+            | Self::Coding(_)
             | Self::Video(_)
             | Self::Delay(..)
             | Self::Special(_)
@@ -1039,6 +1041,10 @@ impl Studio {
                 doc.compensate(on);
                 let on = if on { "on" } else { "off" };
                 format!("Delay Compensation is {on}").as_str().into()
+            }
+            &Command::Coding(to) => {
+                doc.grouping.coding = to;
+                "Color coding changed".into()
             }
             &Command::Delay(track, to) => {
                 doc.set_delay(track, to)?;

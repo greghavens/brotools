@@ -213,6 +213,41 @@ pub struct Grouping {
     /// What the pages of the score say, and how large they are.
     #[serde(skip_serializing_if = "notation::ScoreSetup::is_plain")]
     pub score: notation::ScoreSetup,
+    /// What gives tracks and clips their colors.
+    #[serde(skip_serializing_if = "Coding::is_plain")]
+    pub coding: Coding,
+}
+/// What colors a track that was given none by hand.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackCoding {
+    None,
+    #[default]
+    Tracks,
+    Groups,
+    Kind,
+}
+/// The same for a clip.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipCoding {
+    None,
+    Tracks,
+    Groups,
+    /// As its track, also where that was given a color by hand.
+    #[default]
+    Track,
+}
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Coding {
+    pub tracks: TrackCoding,
+    pub clips: ClipCoding,
+}
+impl Coding {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
 }
 fn is_unused(listen: &Listen) -> bool {
     *listen == Listen::default()
@@ -229,12 +264,20 @@ impl Default for Grouping {
             uncompensated: false,
             shared: None,
             score: Default::default(),
+            coding: Coding::default(),
         }
     }
 }
 impl Grouping {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
+    }
+    /// Without what only colors tracks and clips.
+    pub fn uncolored(&self) -> Self {
+        Self {
+            coding: Coding::default(),
+            ..self.clone()
+        }
     }
     pub(super) fn validate(&self) -> Result<()> {
         let ordered = self.groups.windows(2).all(|w| w[0].id < w[1].id);

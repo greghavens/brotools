@@ -1,7 +1,7 @@
 //! What stands to the left of every track, and the lists at the window's sides.
 use super::*;
 use brotools_engine::{
-    AutomationMode, Kind, Pan, Part, Track,
+    AutomationMode, ClipCoding, Kind, Pan, Part, Track, TrackCoding,
     plugins::{Insert, spec},
 };
 use skin::*;
@@ -1084,28 +1084,55 @@ pub(super) fn row(ui: &mut egui::Ui, n: impl std::hash::Hash, on: bool) -> (Rect
     }
     (r, press)
 }
-/// A clip's own colour, or that of its track.
+/// A clip's own colour, or the one that the session gives to such clips.
 pub(super) fn clip_color(doc: &Session, i: usize, j: usize) -> C {
     let clip = doc.tracks.get(i).and_then(|t| t.sounding().get(j));
-    let own = clip.and_then(|c| c.props.color);
-    own.map_or_else(|| color(doc, i), palette::paint)
+    if let Some(own) = clip.and_then(|c| c.props.color) {
+        return palette::paint(own);
+    }
+    match doc.grouping.coding.clips {
+        ClipCoding::None => C::from_gray(190),
+        ClipCoding::Tracks => coded(doc, i, TrackCoding::Tracks),
+        ClipCoding::Groups => coded(doc, i, TrackCoding::Groups),
+        ClipCoding::Track => color(doc, i),
+    }
 }
-/// Colours by kind of track, a little apart from their neighbours.
+/// A track's own colour, or the one that the session gives to such tracks.
 pub(super) fn color(doc: &Session, i: usize) -> C {
+    match doc.tracks.get(i).and_then(|t| t.props.color) {
+        Some(chosen) => palette::paint(chosen),
+        None => coded(doc, i, doc.grouping.coding.tracks),
+    }
+}
+fn coded(doc: &Session, i: usize, how: TrackCoding) -> C {
+    const PLAIN: C = C::from_gray(128);
     const AUDIO: [C; 4] = [
         C::from_rgb(91, 141, 196),
         C::from_rgb(86, 160, 170),
         C::from_rgb(112, 124, 200),
         C::from_rgb(92, 168, 138),
     ];
-    if let Some(chosen) = doc.tracks.get(i).and_then(|t| t.props.color) {
-        return palette::paint(chosen);
+    match how {
+        TrackCoding::None => return PLAIN,
+        TrackCoding::Groups => {
+            let own = doc.tracks.get(i).filter(|_| !doc.grouping.suspended);
+            let first = own.into_iter().flat_map(|t| &t.props.groups);
+            let first = first.copied().find(|&id| id > 0 && doc.group(id).is_some());
+            // Neighbours in the alphabet are far apart.
+            let hue = |id: u8| (f32::from(id) * 0.618_034).fract();
+            return first.map_or(PLAIN, |id| {
+                egui::ecolor::Hsva::new(hue(id), 0.5, 0.5, 1.).into()
+            });
+        }
+        TrackCoding::Tracks | TrackCoding::Kind => {}
     }
+    // By kind of track, a little apart from their neighbours.
     match doc.tracks.get(i).map(art) {
         Some("track-aux") => C::from_rgb(110, 160, 84),
         Some("track-instrument") => C::from_rgb(168, 112, 190),
         Some("track-folder" | "track-routing-folder") => C::from_rgb(184, 156, 92),
         Some("track-vca") => C::from_rgb(196, 104, 104),
+        _ if how == TrackCoding::Kind => AUDIO[0],
         // Playlists that are not showing change no colour of the tracks below.
         _ => AUDIO[doc.rows().take_while(|&n| n < i).count() % AUDIO.len()],
     }

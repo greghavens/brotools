@@ -284,21 +284,7 @@ impl Rows {
 pub(super) fn black(key: u8) -> bool {
     matches!(key % 12, 1 | 3 | 6 | 8 | 10)
 }
-/// The name of a key, middle C being C3.
-pub(super) fn key_name(key: u8, flats: bool) -> String {
-    const SHARP: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    const FLAT: [&str; 12] = [
-        "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B",
-    ];
-    let names = if flats { FLAT } else { SHARP };
-    format!(
-        "{}{}",
-        names[usize::from(key % 12)],
-        i16::from(key / 12) - 2
-    )
-}
+pub(super) use brotools_engine::key_name;
 
 /// Everything a pane needs to know to place notes and to read the mouse.
 pub(super) struct Pane<'a> {
