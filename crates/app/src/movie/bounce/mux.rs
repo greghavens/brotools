@@ -81,15 +81,15 @@ impl Mux {
         self.file.write_all(&png)?;
         self.length = self.length.checked_add(duration).ok_or("movie too long")?;
         let scaled = u64::from(self.length) * u64::from(self.rate);
-        let next = u32::try_from((scaled + u64::from(self.clock) / 2) / u64::from(self.clock))?;
+        let next = u32::try_from(scaled.div_ceil(u64::from(self.clock)))?;
         let count = next - self.frames;
         self.frames = next;
-        let mut pcm = Vec::with_capacity(count as usize * 6);
+        let mut pcm = BufWriter::new(&mut self.file);
         for _ in 0..count * 2 {
             let sample = audio.next().ok_or("the mix ended early")??;
-            pcm.extend_from_slice(&sample.to_be_bytes()[1..]);
+            pcm.write_all(&sample.to_be_bytes()[1..])?;
         }
-        self.file.write_all(&pcm)?;
+        pcm.flush()?;
         self.samples.push(Sample {
             place,
             bytes,
