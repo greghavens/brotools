@@ -44,7 +44,7 @@ impl Kind {
             "flac" => Self::Audio("FLAC File"),
             "mp3" => Self::Audio("MP3 File"),
             "brotools" => Self::Session("Bro Tools Session"),
-            "ptx" => Self::Session("Pro Tools Session"),
+            "ptx" => Self::Session("PTX Session"),
             "aaf" => Self::Session("AAF Sequence"),
             end if end == templates::SUFFIX => Self::Session("Session Template"),
             _ => return None,
