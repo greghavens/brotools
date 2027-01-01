@@ -183,7 +183,7 @@ pub(super) fn listed(doc: &Session) -> Result<BTreeMap<PathBuf, Option<String>>>
 /// Every media reference of a session with its identity.
 pub(super) fn sources(doc: &Session) -> impl Iterator<Item = (&Path, Option<&str>)> {
     let tracks = doc.tracks.iter().flat_map(|t| {
-        let clips = t.recordings().flat_map(|c| c.sources());
+        let clips = t.recordings().chain(t.at_home()).flat_map(|c| c.sources());
         let sounds = t.inserts.iter().filter_map(|i| i.impulse.as_ref());
         clips.chain(sounds.map(|i| (i.media.as_path(), i.sha256.as_deref())))
     });
@@ -195,7 +195,8 @@ pub(super) fn references(
 ) -> impl Iterator<Item = (&mut PathBuf, &mut Option<String>)> {
     let tracks = doc.tracks.iter_mut().flat_map(|t| {
         let frozen = t.frozen.iter_mut().flat_map(|f| f.every_mut());
-        let clips = t.clips.iter_mut().chain(frozen);
+        let home = t.props.clips_home.iter_mut().flat_map(|h| h.clips_mut());
+        let clips = t.clips.iter_mut().chain(frozen).chain(home);
         let clips = clips.flat_map(|c| c.sources_mut());
         let sounds = t.inserts.iter_mut().filter_map(|i| i.impulse.as_mut());
         clips.chain(sounds.map(|i| (&mut i.media, &mut i.sha256)))

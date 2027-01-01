@@ -596,6 +596,65 @@ fn a_scan_outlives_what_it_finds() -> Result<()> {
     assert_eq!(kept, before);
     Ok(())
 }
+/// A session can be there before the first search has ended.
+#[test]
+fn what_is_found_later_opens_by_itself() -> Result<()> {
+    use brotools_engine::{MediaPool, Session, plugins::Insert};
+    let dir = tempfile::tempdir()?;
+    let (folder, file) = (dir.path().join("plug-ins"), dir.path().join("a.wav"));
+    std::fs::create_dir(&folder)?;
+    std::fs::copy(plugin(), folder.join("a.clap"))?;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav = hound::WavWriter::create(&file, spec)?;
+    wav.write_sample(0_i16)?;
+    wav.finalize()?;
+    let helper = Helper::new(HELPER);
+    let list = Scan {
+        helper: &helper,
+        folders: std::slice::from_ref(&folder),
+        store: &dir.path().join("list.json"),
+        limit: Duration::from_secs(5),
+    }
+    .run(Which::New, |_, _, _| true)?;
+    let path = dir.path().join("Song.brotools");
+    // The search ends once that is told, or while the plug-in is still looked for.
+    for waits in [true, false] {
+        let mut doc = Session::stems(&path, std::slice::from_ref(&file)).unwrap();
+        doc.tracks[0].inserts = vec![Insert {
+            foreign: Some(Foreign {
+                format: "clap".into(),
+                id: ID.into(),
+                ..Foreign::default()
+            }),
+            ..Insert::default()
+        }];
+        let plugs = Plugs::new(helper.clone(), List::default());
+        plugs.settle(&mut doc, None);
+        let mut pool = MediaPool::default();
+        pool.hosts = Some(std::sync::Arc::new(plugs.clone()));
+        doc.audition(&path, &mut pool).unwrap();
+        let own = doc.tracks[0].inserts[0].foreign.as_ref().unwrap().instance;
+        let since = Instant::now();
+        let until = |done: &dyn Fn() -> bool| {
+            while !done() {
+                assert!(since.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        if waits {
+            until(&|| !plugs.is_opening(own));
+            assert!(plugs.trouble(own).unwrap().contains("not on this computer"));
+        }
+        plugs.set_list(list.clone());
+        until(&|| plugs.hosting(own).is_some());
+    }
+    Ok(())
+}
 #[test]
 fn a_file_has_the_real_plug_in_in_it_or_is_not_written() -> Result<()> {
     use brotools_engine::{MediaPool, Session, plugins::Insert};
