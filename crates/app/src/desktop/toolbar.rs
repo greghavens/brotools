@@ -222,16 +222,17 @@ impl Studio {
         for part in [Part::Midi, Part::Sync, Part::Meters, Part::Input] {
             changed |= bar.choice(ui, part);
         }
-        menus::later(
-            ui,
-            &[
-                "Ableton Link",
-                "Learn",
-                "EUCON",
-                "Renderer",
-                "Expanded Transport",
-            ],
-        );
+        menus::later(ui, &["Ableton Link", "Learn", "EUCON", "Renderer"]);
+        let mut expanded = !self.preferences.compact_transport;
+        if ui
+            .add_enabled(
+                bar.shows(Part::Transport),
+                egui::Checkbox::new(&mut expanded, "Expanded Transport"),
+            )
+            .changed()
+        {
+            self.set_expanded_transport(expanded);
+        }
         ui.checkbox(&mut self.universe.open, "Universe");
         ui.checkbox(&mut self.show.tracks, "Track List");
         ui.checkbox(&mut self.show.clips, "Clip List");
@@ -729,9 +730,12 @@ impl Studio {
     }
     pub(super) fn transport(&mut self, ui: &mut egui::Ui, o: egui::Pos2, form: Form) {
         self.catch_up();
-        self.readouts(ui, o, form);
+        let compact = form == Form::Bar && self.preferences.compact_transport;
+        if !compact {
+            self.readouts(ui, o, form);
+        }
         let (top, start, high, wide) = match form {
-            Form::Bar => (58., 10., 20., 31.),
+            Form::Bar => (if compact { 32. } else { 58. }, 10., 20., 31.),
             Form::Full => (10., 9., 33., 33.),
             Form::Short => (8., 9., 33., 33.),
         };
@@ -1018,7 +1022,7 @@ impl Studio {
         .enumerate()
         {
             let place = match form {
-                Form::Bar => at(o, 58. + 10. * n as f32, 300., 10., 14.),
+                Form::Bar => at(o, top + 10. * n as f32, 300., 10., 14.),
                 _ => at(o, top + 3. + 15. * n as f32, 304., 14., 14.),
             };
             let ink = if any[n] {
