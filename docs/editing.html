@@ -156,7 +156,7 @@
   <li><strong>Select</strong> picks all clips, those that no track has, the same without whole files, or those whose files are missing.</li>
   <li><strong>Find…</strong> shows only names with the text you type. <strong>Clear Find</strong> shows all again.</li>
   <li><strong>Show</strong> hides whole files or parts of files, and <strong>Sort by</strong> sets the order.</li>
-  <li><strong>Clear…</strong> removes the selected clips from the list. Clips on tracks stay, and so do all audio files on the disk. Undo brings the clips back.</li>
+  <li><strong>Clear…</strong> removes the selected clips from the list. Clips on tracks stay, and so do all audio files on the disk. Undo brings the clips back. <strong>Delete</strong> in its window is for <a href="#elastic-audio">rendered Elastic Audio</a> files that nothing uses any more.</li>
   <li><strong>Rename…</strong> asks for a new name for each selected clip. Clips on tracks change along with the list.</li>
 </ul>
 <h2 id="keyboard-focus">Keyboard Focus</h2>
@@ -273,7 +273,17 @@
 <p>Select one or more clips and choose <strong>Clip &gt; Elastic Properties…</strong>. <strong>Pitch Shift</strong> goes up or down by 24 semitones and cents, and the clips keep their place and length. <strong>TCE Factor</strong> sets the length in percent of what was recorded. A clip shows its pitch shift in semitones at its lower right corner, which <strong>View &gt; Clip &gt; Processing State</strong> turns on and off.</p>
 <p>With audio clips and no notes selected, <strong>Transpose by</strong> (<kbd>Alt</kbd>+<kbd>T</kbd>) shifts their pitch as well.</p>
 <p>With <strong>Varispeed</strong>, the pitch cannot be set by itself: it follows the length. With both back at 0 and 100%, and no warp markers moved, a clip plays its recording again.</p>
-<p>Each change is made ahead of playback, in a new file beside the recording, and a window shows the progress. The recording itself is never changed, and one <strong>Undo</strong> takes a change back. Both sides of a stereo track move together. With <strong>None</strong>, the clips stay as you hear them, and their warp markers go.</p>
+<p>The recording itself is never changed, and one <strong>Undo</strong> takes a change back. Both sides of a stereo track move together. With <strong>None</strong>, the clips stay as you hear them, and their warp markers go.</p>
+<h3>Real-Time and Rendered Processing</h3>
+<p>The <strong>Elastic Audio</strong> menu of a track also says how it is processed:</p>
+<ul>
+<li><strong>Rendered Processing</strong> writes each change into a new file beside the recording, and a window shows the progress. This takes the least work while you play.</li>
+<li><strong>Real-Time Processing</strong> writes no file. Move a warp marker while the session plays, and you hear the change at once. Loops, scrubbing, bounces, Freeze and Commit play it as well.</li>
+</ul>
+<p>Both sound the same, and you can go from one to the other at any time. To save a track into a Pro Tools session (.ptx), choose <strong>Rendered Processing</strong> first.</p>
+<p>Files from earlier changes stay on the disk, as Undo needs them. Their clips stay in the <a href="#clip-list">Clip List</a>. To delete those that nothing uses any more, save the session, choose <strong>Clear…</strong> in the menu of the list, tick <strong>Automatically select all unused clips</strong> and click <strong>Delete</strong>. Recordings and all other files stay. This cannot be undone and clears the undo history, and older copies of the session can still need these files.</p>
+<h3>Quantize sounds within clips</h3>
+<p>Select clips or a range on tracks with Elastic Audio, choose <strong>Event &gt; MIDI Operations &gt; Quantize…</strong> and turn on <strong>Elastic Audio Events</strong>. The sound or warp marker nearest to each line of the grid goes there and becomes a warp marker, and the audio between them is stretched. Sounds that are not the nearest to a line move along with what lies around them. All options of the grid and the groove templates work as for notes, and selected notes are quantized in the same step. To take a groove from these sounds, use <a href="#beat-detective">Beat Detective</a>.</p>
 <h2 id="playlists">Playlists</h2>
 <p>A track can hold any number of playlists. Each one has its own clips and fades. The fader, plug-ins, sends and automation belong to the track and stay as they are when you change the playlist.</p>
 <p>Click the <strong>Playlist selector</strong>, the arrow on an audio track in the Edit window. It is blue once a track has several playlists.</p>
