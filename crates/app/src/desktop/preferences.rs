@@ -106,6 +106,7 @@ pub(super) struct Preferences {
     pub jump: bool,
     pub filter: input_filter::Filter,
     pub rename: names::Slots,
+    pub bounce: [Option<freeze::Preset>; 5],
     pub dynamic: bool,
     pub tool_lock: bool,
     pub compact_transport: bool,
@@ -161,6 +162,9 @@ impl Preferences {
         let marker = &saved["operation"][MARKER];
         self.stays = !marker.as_bool().unwrap_or(!self.stays);
         let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
+        for (i, slot) in self.bounce.iter_mut().enumerate() {
+            *slot = serde_json::from_value(saved["bounce"][&(i + 1).to_string()].clone()).ok();
+        }
         for (i, slot) in self.rename.iter_mut().enumerate() {
             let value = &saved["batch_rename"][&(i + 1).to_string()];
             *slot = serde_json::from_value::<names::Rule>(value.clone())
@@ -235,7 +239,7 @@ impl Preferences {
     }
 }
 impl Studio {
-    fn keep_preference(&mut self, page: &str, name: &str, value: Value) {
+    pub(super) fn keep_preference(&mut self, page: &str, name: &str, value: Value) {
         if let Err(e) = self.preferences.save(page, name, value) {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
         }
