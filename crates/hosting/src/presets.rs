@@ -3,13 +3,14 @@
 use super::{
     Helper, Result,
     clap::{LONG, Told},
+    plist,
     scan::{Looked, look},
     wire::{KNOBS, STATE},
 };
 pub use brotools_engine::plugins::State;
 use brotools_engine::plugins::Values;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 /// Settings that a plug-in brings itself. One that is opened anew with these has them.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -70,43 +71,38 @@ const HEADER: usize = 48;
 const ENTRY: usize = 20;
 /// The state in a `.vstpreset`, which has to be for this class.
 pub fn read_vst(file: &[u8], class: &str) -> Result<Vec<u8>> {
-    let damaged = "the file is no VST3 preset, or is damaged";
-    let number = |at: usize| -> Option<usize> {
-        let own = file.get(at..)?.first_chunk::<8>()?;
-        usize::try_from(i64::from_le_bytes(*own)).ok()
-    };
-    let list = number(40)
-        .filter(|_| file.starts_with(VST))
-        .ok_or(damaged)?;
-    let own = file.get(8..40).ok_or(damaged)?;
-    if !own.eq_ignore_ascii_case(class.as_bytes()) {
+    let parts = vst_table(file).ok_or("the file is no VST3 preset, or is damaged")?;
+    if !file[8..40].eq_ignore_ascii_case(class.as_bytes()) {
         return Err("the preset is for another plug-in".into());
     }
-    let entries = file.get(list..).and_then(|l| l.strip_prefix(b"List"));
-    let (count, entries) = entries
-        .and_then(|l| l.split_first_chunk::<4>())
-        .ok_or(damaged)?;
-    let count = u32::from_le_bytes(*count) as usize;
-    let part = |name: &[u8; 4]| -> Result<&[u8]> {
-        let mut all = entries
-            .as_chunks::<ENTRY>()
-            .0
-            .iter()
-            .take(count)
-            .enumerate();
-        let Some((n, _)) = all.find(|(_, e)| e.starts_with(name)) else {
-            return Ok(&[]);
-        };
-        let at = list + 8 + n * ENTRY + 4;
-        let place = number(at).zip(number(at + 8));
-        let place = place.and_then(|(from, long)| file.get(from..from.checked_add(long)?));
-        place.ok_or_else(|| damaged.into())
-    };
-    let (own, more) = (part(b"Comp")?, part(b"Cont")?);
-    if own.is_empty() && more.is_empty() {
-        return Err(damaged.into());
-    }
+    let own = parts.get(b"Comp").ok_or("the preset has no settings")?;
+    // Not every plug-in has one of these.
+    let more = parts.get(b"Cont").copied().unwrap_or_default();
     Ok(vst_state(own, more))
+}
+/// All parts by their names. None if anything of the table makes no sense.
+fn vst_table(file: &[u8]) -> Option<BTreeMap<[u8; 4], &[u8]>> {
+    let number = |own: &[u8]| -> Option<usize> {
+        usize::try_from(i64::from_le_bytes(own.try_into().ok()?)).ok()
+    };
+    file.strip_prefix(VST)?.strip_prefix(&1i32.to_le_bytes())?;
+    let (ahead, list) = file.split_at_checked(number(file.get(40..HEADER)?)?)?;
+    let (count, list) = list.strip_prefix(b"List")?.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_le_bytes(*count)).ok()?;
+    let mut parts = BTreeMap::new();
+    for entry in list
+        .get(..count.checked_mul(ENTRY)?)?
+        .as_chunks::<ENTRY>()
+        .0
+    {
+        let (from, long) = (number(&entry[4..12])?, number(&entry[12..])?);
+        let part = ahead.get(from..from.checked_add(long)?);
+        let part = part.filter(|_| from >= HEADER)?;
+        if parts.insert(*entry.first_chunk()?, part).is_some() {
+            return None;
+        }
+    }
+    Some(parts)
 }
 pub fn write_vst(state: &[u8], class: &str) -> Result<Vec<u8>> {
     let (own, more) = vst_parts(state).ok_or("these are no settings of a VST3 plug-in")?;
@@ -137,26 +133,26 @@ pub fn write_vst(state: &[u8], class: &str) -> Result<Vec<u8>> {
 pub const AU: &[u8; 4] = b"AU\0\x01";
 /// The same for one of the presets that a unit brings, by its number.
 pub const AU_OWN: &[u8; 4] = b"AU\0\x02";
-/// The state in an `.aupreset`. One that is text has to name this unit, and of any other the
-/// unit itself knows whether it is its own.
+/// The state in an `.aupreset`, which has to be for this unit.
 pub fn read_au(file: &[u8], id: &str) -> Result<Vec<u8>> {
-    if !file.starts_with(b"bplist") {
-        let text = std::str::from_utf8(file).map_err(|_| "the file is no Audio Unit preset")?;
-        let codes = id.as_bytes();
-        for (key, from) in [("type", 0), ("subtype", 5), ("manufacturer", 10)] {
-            let own = text.split_once(&format!("<key>{key}</key>"));
-            let own = own.and_then(|o| o.1.trim_start().strip_prefix("<integer>"));
-            let own = own.and_then(|o| o.split_once('<')?.0.trim().parse::<i64>().ok());
-            let own = own.ok_or("the file is no Audio Unit preset")?;
-            let wanted = codes.get(from..).and_then(|c| c.first_chunk::<4>());
-            if wanted.map(|w| u32::from_be_bytes(*w)) != Some(own as u32) {
-                return Err("the preset is for another plug-in".into());
-            }
+    let all = plist::numbers(file, ["type", "subtype", "manufacturer"]);
+    let all = all.ok_or("the file is no Audio Unit preset, or is damaged")?;
+    let code = |from: usize| id.as_bytes().get(from..)?.first_chunk::<4>();
+    for (own, from) in all.into_iter().zip([0, 5, 10]) {
+        // Some write them with a sign.
+        let own = u32::try_from(own).or_else(|_| i32::try_from(own).map(i32::cast_unsigned));
+        if own
+            .ok()
+            .zip(code(from))
+            .is_none_or(|(o, c)| o.to_be_bytes() != *c)
+        {
+            return Err("the preset is for another plug-in".into());
         }
     }
     Ok([&AU[..], file].concat())
 }
-pub fn write_au(state: &[u8]) -> Result<Vec<u8>> {
+pub fn write_au(state: &[u8], id: &str) -> Result<Vec<u8>> {
     let own = state.strip_prefix(AU);
-    Ok(own.ok_or("these are no settings of an Audio Unit")?.into())
+    let own = own.ok_or("these are no settings of an Audio Unit")?;
+    read_au(own, id).map(|_| own.into())
 }
