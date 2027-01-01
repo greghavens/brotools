@@ -295,7 +295,7 @@ impl Live {
     }
     /// The same, on a track whose recording would play otherwise.
     pub fn punched(&self, track: usize) -> bool {
-        self.button.is_some() && self.takes_over(track)
+        self.button.is_some() && (self.takes_over(track) || self.keys.open(track))
     }
     /// Whether the input of the track is heard in place of its recording.
     pub fn takes_over(&self, track: usize) -> bool {
