@@ -1,5 +1,5 @@
-//! The dialog and the import, from generated Bro Tools and Pro Tools sessions.
-use super::super::{hear::tests::Room, protools::tests::document};
+//! The dialog and the import, from generated Bro Tools and PTX sessions.
+use super::super::{hear::tests::Room, ptx::tests::document};
 use super::*;
 use brotools_engine::{Take, Track, inspect_wav, midi::MidiTrack};
 
@@ -30,7 +30,7 @@ fn native(folder: &Path, change: impl FnOnce(&mut Session)) -> Result<PathBuf> {
     doc.save_new(&path)?;
     Ok(path)
 }
-/// A Pro Tools session with one clip on one track.
+/// A PTX session with one clip on one track.
 fn foreign(folder: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(folder.join("Audio Files"))?;
     wav(&folder.join("Audio Files/Tone.wav"), 48_000, 1000)?;
@@ -274,7 +274,7 @@ fn what_stands_in_the_way_is_told_before_anything_changes() -> Result<()> {
 }
 
 #[test]
-fn a_pro_tools_file_takes_an_import_and_names_what_it_cannot_hold() -> Result<()> {
+fn a_ptx_file_takes_an_import_and_names_what_it_cannot_hold() -> Result<()> {
     let mut b = Bench::new()?;
     let own = foreign(&b.at("Mine"))?;
     b.studio = Studio::default();
