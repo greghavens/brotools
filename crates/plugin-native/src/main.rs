@@ -10,6 +10,7 @@ mod au;
 #[cfg(target_os = "macos")]
 mod auc;
 mod audio;
+mod clap_presets;
 mod com;
 #[cfg_attr(windows, path = "frame_windows.rs")]
 #[cfg_attr(target_os = "macos", path = "frame_mac.rs")]
@@ -73,12 +74,13 @@ fn run() -> Result<()> {
                     vst3::presets(id, file)?
                 } else if let Some((id, file)) = of(LV2) {
                     brotools_hosting::lv2::presets(file, id)?
+                } else if let Some((id, file)) = of(brotools_hosting::clap::CLAP) {
+                    clap_presets::of(file, id)?
                 } else {
                     #[cfg(target_os = "macos")]
                     if let Some((id, _)) = of(AU) {
                         return Ok(Told::Presets(au::presets(id)?));
                     }
-                    // CLAP has another way for them, which is not there yet.
                     vec![]
                 };
                 Ok(Told::Presets(all))
