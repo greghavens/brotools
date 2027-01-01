@@ -447,14 +447,32 @@ impl Track {
                 // Of the recording.
                 let place = |at: u64| (at - clip.start).saturating_add(clip.offset);
                 let (first, last) = (place(part.start), place(part.end));
+                for &at in clip.props.events.range(first..last) {
+                    out.push((
+                        part.start,
+                        Transient {
+                            at: part.start + (at - first),
+                            strength: 1.,
+                        },
+                    ));
+                }
                 let (from, to) = (clip.searched(first), clip.searched(last));
                 for all in sides {
                     let all = all.as_ref();
                     let ahead = all.partition_point(|t| t.at < from);
                     let all = all[ahead..].iter().take_while(|t| t.at < to);
-                    out.extend(all.map(|t| {
-                        let at = clip.found(t.at).clamp(first, last) - first + part.start;
-                        (part.start, Transient { at, ..*t })
+                    out.extend(all.filter_map(|t| {
+                        let at = clip.found(t.at).clamp(first, last);
+                        if clip.props.events.contains(&at) {
+                            return None;
+                        }
+                        Some((
+                            part.start,
+                            Transient {
+                                at: at - first + part.start,
+                                ..*t
+                            },
+                        ))
                     }));
                 }
             }
@@ -819,6 +837,15 @@ mod tests {
             .map(|t| t.at)
             .collect::<Vec<_>>();
         assert_eq!(at, [1_050, 1_105]);
+        track.clips[0]
+            .props
+            .events
+            .extend([120, 175, 200, 300, 400]);
+        let marked = track.transients(&all);
+        assert_eq!(
+            marked.iter().map(|e| e.at).collect::<Vec<_>>(),
+            [1025, 1050, 1105]
+        );
     }
     fn test_clip() -> Clip {
         serde_json::from_str(r#"{"media":"a.wav","start":0,"offset":0,"frames":1,"gain":1}"#)
