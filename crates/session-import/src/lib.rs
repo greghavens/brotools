@@ -684,11 +684,28 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
                 ))
                 .into());
             }
-            let offset=match event.source.offset{
-                Some(offset) if offset.checked_add(event.frames).is_some_and(|end|end<=length)=>offset,
-                Some(_)=>return Err(Trouble::Audio(format!("line {}: source trim exceeds the recording for {}",event.line,event.clip)).into()),
-                None if length==event.frames=>0,
-                None=>return Err(Trouble::Audio(format!("line {}: {} has {} samples, but the event uses {}. Supply SOURCE OFFSET (SAMPLES) or a matching whole-file print",event.line,event.source.file,length,event.frames)).into()),
+            let offset = match event.source.offset {
+                Some(offset)
+                    if offset
+                        .checked_add(event.frames)
+                        .is_some_and(|end| end <= length) =>
+                {
+                    offset
+                }
+                Some(_) => {
+                    return Err(Trouble::Audio(format!(
+                        "line {}: source trim exceeds the recording for {}",
+                        event.line, event.clip
+                    ))
+                    .into());
+                }
+                None if length == event.frames => 0,
+                None => {
+                    return Err(Trouble::Audio(format!(
+                        "line {}: {} has {} samples, but the event uses {}. Supply SOURCE OFFSET (SAMPLES) or a matching whole-file print",
+                        event.line, event.source.file, length, event.frames
+                    )).into());
+                }
             };
             let channel = event.source.channel(spec.channels, event.line)?;
             let next = sources.len() + 1;
