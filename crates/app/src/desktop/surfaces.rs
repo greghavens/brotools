@@ -15,6 +15,8 @@ use std::sync::{
 };
 
 const MOST: usize = 8;
+/// Of a gesture that waits for the window.
+const MOST_BYTES: usize = 1 << 14;
 /// A knob has no touch sensor. Its moves join into one edit until it rests.
 pub(super) const REST: Duration = Duration::from_millis(600);
 /// How long a winding button is down before it goes on, like on the screen.
@@ -31,9 +33,13 @@ struct Board {
     applied: u64,
     state: Arc<State>,
     errors: Vec<Option<String>>,
-    /// The user teaches it, so it controls nothing. What it has sent since is for that.
-    learns: bool,
-    bytes: Vec<u8>,
+    /// Goes up with every way into and out of teaching, so it is odd meanwhile. The unit
+    /// controls nothing then.
+    turn: u64,
+    /// The gesture that is waited for, or zero. What the unit sends is for that alone.
+    gesture: u64,
+    /// None if that is not whole.
+    bytes: Option<Vec<u8>>,
     /// What it was taught, to go on with.
     fresh: Option<Profile>,
 }
@@ -74,7 +80,16 @@ impl Worker {
     fn hear(&mut self) -> Vec<Event> {
         let batches: Vec<_> = self.events.try_iter().collect();
         self.heard += batches.len() as u64;
-        batches.into_iter().flatten().collect()
+        let all = batches.into_iter().flatten();
+        // What was on its way as teaching began does nothing any more.
+        let learns = open(&self.board).turn % 2 == 1;
+        let ends = |e: &Event| {
+            matches!(
+                e,
+                Event::Touch { held: false, .. } | Event::Button { down: false, .. }
+            )
+        };
+        all.filter(|e| !learns || ends(e)).collect()
     }
 }
 impl Drop for Worker {
@@ -92,22 +107,35 @@ fn run<P: Ports>(
 ) {
     let start = Instant::now();
     let (mut sent, mut level) = (0, Duration::ZERO);
+    let mut last = (0, 0);
     while !stop.load(Relaxed) {
         let now = start.elapsed();
-        let (learns, fresh) = {
+        let (is, fresh) = {
             let mut board = open(board);
-            (board.learns, board.fresh.take())
+            ((board.turn, board.gesture), board.fresh.take())
         };
+        let mut events = vec![];
+        if std::mem::replace(&mut last, is) != is {
+            // What waits belongs to what was before. Only what was held ends.
+            events = driver.listen(now).1;
+        }
         if let Some(Err(e)) = fresh.map(|p| driver.take_up(&p, now)) {
             eprintln!("Control surface: {e}");
         }
-        let (bytes, events) = match learns {
-            true => driver.listen(now),
-            false => (vec![], driver.poll(now)),
-        };
-        if !bytes.is_empty() {
-            open(board).bytes.extend(bytes);
-            ctx.request_repaint();
+        let learns = is.0 % 2 == 1;
+        if learns {
+            let (bytes, ends) = driver.listen(now);
+            events.extend(ends);
+            let mut board = open(board);
+            let whole = bytes.as_ref().is_none_or(|b| !b.is_empty());
+            if is.1 > 0 && board.gesture == is.1 && whole {
+                let all = board.bytes.take().zip(bytes);
+                let all = all.map(|(all, new)| [all, new].concat());
+                board.bytes = all.filter(|all| all.len() <= MOST_BYTES);
+                ctx.request_repaint();
+            }
+        } else {
+            events.extend(driver.poll(now));
         }
         if !events.is_empty() {
             sent += 1;

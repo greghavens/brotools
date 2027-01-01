@@ -4,8 +4,10 @@ use super::*;
 use brotools_surface::{Action, Control, Kind, Learn, Mode};
 
 const NAME: &str = "My own controller";
-/// A control that has sent nothing for this long is done moving.
+/// A control that has sent nothing for this long is done moving, and after the longest
+/// time it is in any case.
 const STILL: Duration = Duration::from_millis(400);
+const LONGEST: Duration = Duration::from_secs(5);
 /// So many moves tell a knob or a fader from a touch.
 const MOVES: usize = 3;
 const MOST_STRIPS: u8 = 16;
@@ -65,13 +67,15 @@ pub(super) fn import(
 }
 fn read(path: &Path) -> std::result::Result<Profile, String> {
     let profile = Profile::load(path)?;
-    match profile.protocol == Protocol::Midi && profile.units == 1 {
-        true => Ok(profile),
-        false => Err(format!(
-            "{}: this is no controller that can be taught",
-            path.display()
-        )),
+    teachable(profile).map_err(|e| format!("{}: {e}", path.display()))
+}
+/// The one check of what comes from a file, from the settings, or to the page.
+fn teachable(profile: Profile) -> std::result::Result<Profile, String> {
+    if profile.protocol != Protocol::Midi || profile.units != 1 {
+        return Err("this is no controller that can be taught".into());
     }
+    // It has to fit into a file again.
+    profile.to_toml().map(|_| profile)
 }
 /// The button that teaches a desk, if it is one for that.
 pub(super) fn offer(ui: &mut egui::Ui, n: usize, desk: &Desk, lesson: &mut Option<Lesson>) {
@@ -90,7 +94,7 @@ impl Desk {
         others: &[Desk],
         ctx: &egui::Context,
     ) -> Self {
-        let profile = Profile::parse(&own);
+        let profile = Profile::parse(&own).and_then(teachable);
         let worker = match (clash(&pairs, others, false), profile) {
             (Some(e), _) => Err(e),
             (None, Err(e)) => {
@@ -172,25 +176,29 @@ pub(super) struct Lesson {
     chosen: Option<Action>,
     waits: bool,
     learn: Learn,
-    moved: Instant,
+    /// Since when it waits, or the control moves that it is.
+    since: Instant,
+    /// The control of this gesture, how often it has moved, and when it did last.
+    found: Option<(Control, usize, Instant)>,
+    /// Nobody knows yet how this one counts.
+    asks: Option<Control>,
+    /// Said that it still waits.
+    warned: bool,
     said: String,
 }
 impl Drop for Lesson {
     fn drop(&mut self) {
         let mut board = open(&self.board);
-        (board.learns, board.fresh) = (false, Some(self.kept.clone()));
-        board.bytes.clear();
+        board.turn += 1;
+        (board.gesture, board.bytes) = (0, None);
+        board.fresh = Some(self.kept.clone());
     }
 }
 impl Lesson {
     pub fn new(desk: usize, of: &Desk) -> Option<Self> {
-        let kept = Profile::parse(of.own.as_ref()?).ok()?;
+        let kept = teachable(Profile::parse(of.own.as_ref()?).ok()?).ok()?;
         let board = of.worker.as_ref().ok()?.board.clone();
-        {
-            let mut board = open(&board);
-            board.learns = true;
-            board.bytes.clear();
-        }
+        open(&board).turn += 1;
         Some(Self {
             desk,
             board,
@@ -199,7 +207,10 @@ impl Lesson {
             chosen: None,
             waits: false,
             learn: Learn::default(),
-            moved: Instant::now(),
+            since: Instant::now(),
+            found: None,
+            asks: None,
+            warned: false,
             said: String::new(),
         })
     }
@@ -213,24 +224,38 @@ impl Lesson {
         self.draft.controls.retain(|c| !same(c));
     }
     fn choose(&mut self, does: Action) {
-        (self.chosen, self.waits) = (Some(does), true);
-        self.learn = Learn::default();
+        self.chosen = Some(does);
         self.said.clear();
+        self.begin();
     }
-    /// What was moved for the chosen one, if that is clear.
-    fn caught(&self) -> Option<Control> {
+    /// A new gesture. Nothing of the one before counts.
+    fn begin(&mut self) {
+        self.stop();
+        (self.waits, self.since) = (true, Instant::now());
+        // Each has a number of its own, in every lesson.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut board = open(&self.board);
+        (board.gesture, board.bytes) = (NEXT.fetch_add(1, Relaxed), Some(vec![]));
+    }
+    fn stop(&mut self) {
+        (self.waits, self.warned) = (false, false);
+        (self.found, self.asks, self.learn) = (None, None, Learn::default());
+        let mut board = open(&self.board);
+        (board.gesture, board.bytes) = (0, None);
+    }
+    /// The control that moves for the chosen one.
+    fn moving(&self) -> Option<Control> {
         let does = self.chosen?;
-        let (found, least) = match does {
-            Action::Pan(_) | Action::Jog => {
-                let mode = self.learn.guess();
-                let knob = self.learn.finish(Action::Pan(1), Mode::Absolute)?;
-                (turned(Control { does, ..knob }, mode), MOVES)
-            }
-            Action::Fader(_) => (self.learn.finish(does, Mode::Absolute)?, MOVES),
-            _ => (self.learn.finish(does, Mode::Absolute)?, 1),
+        let knob = matches!(does, Action::Pan(_) | Action::Jog);
+        let like = if knob { Action::Pan(1) } else { does };
+        let found = self.learn.finish(like, Mode::Absolute)?;
+        let least = match knob || matches!(does, Action::Fader(_)) {
+            true => MOVES,
+            false => 1,
         };
-        let wheel = does != Action::Jog || found.mode != Mode::Absolute;
-        (wheel && self.learn.moves(&found) >= least).then_some(found)
+        let fits = does != Action::Jog || found.kind == Kind::Cc;
+        let found = Control { does, ..found };
+        (fits && self.learn.moves(&found) >= least).then_some(found)
     }
     fn teach(&mut self, control: Control) {
         let does = turned(control, Mode::Absolute).does;
@@ -242,25 +267,84 @@ impl Lesson {
             format!("{} had this before, and has nothing now.", called(c.does))
         });
     }
-    /// Takes what has come. A control is known once it rests.
+    /// Takes what has come. The first control that moves enough is the one, and is known
+    /// once it rests, whatever else sends.
     fn hear(&mut self) {
-        let bytes = std::mem::take(&mut open(&self.board).bytes);
-        if !bytes.is_empty() {
-            self.learn.feed(&bytes);
-            self.moved = Instant::now();
+        if !self.waits {
+            return;
         }
-        if self.waits
-            && self.moved.elapsed() >= STILL
-            && let Some(control) = self.caught()
-        {
-            self.teach(control);
-            self.waits = false;
+        let bytes = {
+            let mut board = open(&self.board);
+            board.bytes.replace(vec![])
+        };
+        let Some(bytes) = bytes else {
+            self.begin();
+            self.said = "The port was lost or sent too much. Move it again.".into();
+            return;
+        };
+        self.learn.feed(&bytes);
+        let now = Instant::now();
+        if self.found.is_none() {
+            self.found = self.moving().map(|c| (c, 0, now));
+            if self.found.is_some() {
+                self.since = now;
+            }
         }
+        let over = self.since.elapsed() >= LONGEST;
+        match &mut self.found {
+            Some((control, moves, last)) => {
+                let count = self.learn.moves(control);
+                if std::mem::replace(moves, count) != count {
+                    *last = now;
+                }
+                if over || last.elapsed() >= STILL {
+                    self.conclude();
+                }
+            }
+            None if over => (self.learn, self.since) = (Learn::default(), now),
+            None => {}
+        }
+    }
+    fn conclude(&mut self) {
+        let Some((control, ..)) = self.found else {
+            return;
+        };
+        let mode = match control.does {
+            Action::Pan(_) => self.learn.guess(&control),
+            Action::Jog => self.learn.guess(&control).filter(|m| *m != Mode::Absolute),
+            _ => Some(Mode::Absolute),
+        };
+        self.stop();
+        match mode {
+            Some(mode) => self.teach(turned(control, mode)),
+            None => self.asks = Some(control),
+        }
+    }
+    /// What is there to be kept. None if something still waits, which is said once.
+    fn finished(&mut self) -> Option<Profile> {
+        self.hear();
+        self.conclude();
+        if (self.waits || self.asks.is_some()) && !self.warned {
+            let name = self.chosen.map(called).unwrap_or_default();
+            self.said = match self.waits {
+                true => format!("{name} still waits to be moved. Click again to leave it."),
+                false => format!("Choose how {name} turns first, or click again to leave it."),
+            };
+            self.warned = true;
+            return None;
+        }
+        self.stop();
+        let mut all = self.draft.clone();
+        let count = all.strips.unwrap_or(8);
+        let there = |c: &Control| c.strip().is_none_or(|n| n <= count);
+        all.controls.retain(there);
+        Some(all)
     }
     fn cell(&mut self, ui: &mut egui::Ui, does: Action) {
         let chosen = self.chosen == Some(does);
         let words = match self.at(does) {
             _ if chosen && self.waits => "Move it…".into(),
+            _ if chosen && self.asks.is_some() => "Choose how…".into(),
             Some(c) => told(c),
             None => "–".into(),
         };
@@ -316,45 +400,97 @@ impl Lesson {
             }
         });
         ui.horizontal(|ui| {
-            let Some(own) = self.at(does).copied() else {
-                return;
-            };
-            ui.label(told(&own));
-            let all = ways(&own);
-            if let Some((_, now)) = all.iter().find(|w| w.0 == own.mode) {
-                let mut mode = own.mode;
-                egui::ComboBox::from_id_salt("way")
-                    .width(180.)
-                    .selected_text(*now)
-                    .show_ui(ui, |ui| {
-                        for (way, name) in all {
-                            ui.selectable_value(&mut mode, *way, *name);
-                        }
-                    });
-                if mode != own.mode {
+            if let Some(own) = self.asks {
+                ui.label(format!("{}. How does it turn?", told(&own)));
+                if let Some(mode) = choose_way(ui, 0, &own, "Choose…") {
+                    self.stop();
                     self.teach(turned(own, mode));
-                    self.waits = false;
                 }
             }
-            if ui.button("Clear").clicked() {
-                self.clear(does);
-                self.waits = false;
-            }
         });
+        // There can be several from a file.
+        let same = |c: &Control| turned(*c, Mode::Absolute).does == does;
+        for n in 0..self.draft.controls.len() {
+            let Some(own) = self.draft.controls.get(n).copied().filter(same) else {
+                continue;
+            };
+            ui.horizontal(|ui| {
+                ui.label(told(&own));
+                let now = ways(&own).iter().find(|w| w.0 == own.mode);
+                let now = now.map_or("", |w| w.1);
+                if let Some(mode) = choose_way(ui, n + 1, &own, now) {
+                    self.stop();
+                    self.draft.controls[n] = turned(own, mode);
+                }
+                if ui.button("Clear").clicked() {
+                    self.stop();
+                    self.draft.controls.remove(n);
+                }
+            });
+        }
+        if let Action::Button(button) = does
+            && let Some(other) = self.draft.remap.get(&button).filter(|b| **b != button)
+        {
+            let other = called(Action::Button(*other));
+            ui.weak(format!(
+                "The file it came from makes this {other}. Clear All ends that."
+            ));
+        }
     }
-    fn export(&self) -> Result<()> {
-        let text = self.draft.to_toml()?;
-        let name = self.draft.name.replace(['/', '\\', ':'], "_");
-        let Some(path) = FileDialog::new()
-            .set_title("Export this controller")
-            .add_filter("Controller", &["toml"])
-            .set_file_name(format!("{name}.toml"))
-            .save_file()
-        else {
-            return Ok(());
-        };
-        write(&path.with_extension("toml"), text.as_bytes())
+    fn export(&self, all: &Profile) -> Result<()> {
+        let text = all.to_toml()?;
+        let mut name = format!("{}.toml", all.name.replace(['/', '\\', ':'], "_"));
+        let mut folder = None::<PathBuf>;
+        loop {
+            let mut files = FileDialog::new()
+                .set_title("Export this controller")
+                .add_filter("Controller", &["toml"])
+                .set_file_name(&name);
+            if let Some(folder) = &folder {
+                files = files.set_directory(folder);
+            }
+            let Some(path) = files.save_file() else {
+                return Ok(());
+            };
+            let ends = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+            if ends {
+                return write(&path, text.as_bytes());
+            }
+            // The question about replacing was about another name, so it is asked again.
+            let mut whole = path.clone().into_os_string();
+            whole.push(".toml");
+            let whole = PathBuf::from(whole);
+            if !whole.try_exists()? {
+                return write(&whole, text.as_bytes());
+            }
+            name = whole
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            folder = whole.parent().map(Path::to_owned);
+        }
     }
+}
+/// The menu of the ways to read a control, if there are several.
+fn choose_way(ui: &mut egui::Ui, n: usize, own: &Control, now: &str) -> Option<Mode> {
+    let all = ways(own);
+    let mut chosen = None;
+    if !all.is_empty() {
+        egui::ComboBox::from_id_salt(("way", n))
+            .width(180.)
+            .selected_text(now)
+            .show_ui(ui, |ui| {
+                for (way, name) in all {
+                    if ui.selectable_label(*name == now, *name).clicked() {
+                        chosen = Some(*way);
+                    }
+                }
+            });
+    }
+    chosen
 }
 impl Surfaces {
     /// The page on which a controller is taught.
@@ -374,10 +510,16 @@ impl Surfaces {
             let mut count = lesson.draft.strips.unwrap_or(8);
             let most = count.max(MOST_STRIPS);
             ui.add(egui::DragValue::new(&mut count).range(1..=most));
-            if lesson.draft.strips != Some(count) {
-                lesson.draft.strips = Some(count);
-                let there = |c: &Control| c.strip().is_none_or(|n| n <= count);
-                lesson.draft.controls.retain(there);
+            lesson.draft.strips = Some(count);
+            // What is beyond goes with Done, so that a count can be corrected.
+            let there = |does: &Action| {
+                PARTS
+                    .iter()
+                    .all(|p| (count + 1..=most).all(|n| p.1(n) != *does))
+            };
+            if lesson.chosen.is_some_and(|does| !there(&does)) {
+                lesson.stop();
+                lesson.chosen = None;
             }
         });
         ui.label("While this page is open, the controller controls nothing.");
@@ -409,19 +551,23 @@ impl Surfaces {
             done = ui.button("Done").clicked();
             cancel = ui.button("Cancel").clicked();
             if ui.button("Clear All").clicked() {
+                lesson.stop();
+                lesson.chosen = None;
                 lesson.draft.controls.clear();
-                (lesson.chosen, lesson.waits) = (None, false);
+                lesson.draft.remap.clear();
+                lesson.draft.mmc = false;
             }
             if ui.button("Export…").clicked()
-                && let Err(e) = lesson.export()
+                && let Some(all) = lesson.finished()
+                && let Err(e) = lesson.export(&all)
             {
                 lesson.said = e.to_string();
             }
         });
-        if done {
-            match lesson.draft.to_toml() {
+        if done && let Some(all) = lesson.finished() {
+            match all.to_toml() {
                 Ok(text) => {
-                    self.keep_lesson(&mut lesson, text);
+                    self.keep_lesson(&mut lesson, all, text);
                     if let Err(e) = self.save() {
                         panel.error = format!("This setup will not be remembered: {e}");
                     }
@@ -434,11 +580,11 @@ impl Surfaces {
             panel.lesson = Some(lesson);
         }
     }
-    fn keep_lesson(&mut self, lesson: &mut Lesson, text: String) {
-        lesson.kept = lesson.draft.clone();
+    fn keep_lesson(&mut self, lesson: &mut Lesson, all: Profile, text: String) {
         if let Some(desk) = self.desks.get_mut(lesson.desk) {
-            (desk.profile, desk.own) = (lesson.draft.name.clone(), Some(text));
+            (desk.profile, desk.own) = (all.name.clone(), Some(text));
         }
+        lesson.kept = all;
     }
 }
 
@@ -506,7 +652,6 @@ mod tests {
                 vec![1, 1, 1, 127, 127],
                 Mode::TwosComplement,
             ),
-            (Action::Pan(2), vec![65, 65, 65, 63, 63], Mode::Offset),
             (Action::Pan(3), vec![1, 1, 65, 65], Mode::SignBit),
             (Action::Pan(4), vec![40, 41, 43, 46], Mode::Absolute),
             (Action::Mute(1), vec![127, 0], Mode::Absolute),
@@ -514,10 +659,11 @@ mod tests {
         for (n, (does, values, mode)) in turns.into_iter().enumerate() {
             lesson.choose(does);
             let number = 20 + n as u8;
+            send(&mut studio, &[]);
             let bytes = values.iter().flat_map(|v| [0xb1, number, *v]);
             send(&mut studio, &bytes.collect::<Vec<_>>());
             lesson.hear();
-            lesson.moved -= STILL;
+            std::thread::sleep(STILL);
             lesson.hear();
             let own = lesson.at(does).unwrap();
             assert_eq!((own.channel, own.number), (2, number));
@@ -526,8 +672,15 @@ mod tests {
         // Nothing of that was for the mix.
         assert_eq!(gain(&studio), before);
         assert!(!studio.doc.as_ref().unwrap().tracks[0].mute);
-        let text = lesson.draft.to_toml()?;
-        studio.surfaces.keep_lesson(&mut lesson, text.clone());
+        // Small steps around the middle can be of either kind, so that is asked.
+        lesson.choose(Action::Pan(2));
+        send(&mut studio, &[]);
+        send(&mut studio, &[0xb1, 40, 65, 0xb1, 40, 65, 0xb1, 40, 63]);
+        assert!(lesson.finished().is_none() && lesson.asks.is_some());
+        assert!(lesson.at(Action::Pan(2)).is_none());
+        let all = lesson.finished().unwrap();
+        let text = all.to_toml()?;
+        studio.surfaces.keep_lesson(&mut lesson, all, text.clone());
         drop(lesson);
         // It comes back with the settings, and a damaged file is refused by its name.
         let kept = understood(&studio.surfaces.written());
@@ -538,12 +691,13 @@ mod tests {
         assert_eq!(read(&file)?.to_toml()?, text);
         write(&file, &text.as_bytes()[..text.len() / 2])?;
         assert!(read(&file).unwrap_err().contains("Box.toml"));
+        send(&mut studio, &[]);
         // The fader does nothing until it meets the level, and then takes it along.
         send(&mut studio, &[0xb1, 20, 1]);
         assert_eq!(gain(&studio), before);
         send(&mut studio, &[0xb1, 20, 127, 0xb1, 20, 30]);
         assert!(gain(&studio) < before && gain(&studio) > 0.);
-        send(&mut studio, &[0xb1, 25, 127, 0xb1, 25, 0]);
+        send(&mut studio, &[0xb1, 24, 127, 0xb1, 24, 0]);
         assert!(studio.doc.as_ref().unwrap().tracks[0].mute);
         Ok(())
     }
