@@ -380,6 +380,7 @@ impl Session {
     pub(super) fn tempo_now(&self) -> Result<Tempo> {
         let mut lone = shared::blank(self.sample_rate);
         lone.song = Some(Arc::new(self.gathered()));
+        lone.grouping.manual_tempo = self.grouping.manual_tempo;
         Ok(Tempo::of(&Score::compile(&lone)?, self.sample_rate))
     }
     fn known(&self) -> Result<BTreeMap<u64, Arc<Tempo>>> {
@@ -499,6 +500,7 @@ impl Session {
             let mut song = self.gathered();
             song.ppq = self.ppq().unwrap_or(from.ppq);
             song.was = old.song.iter().flat_map(|s| s.was.clone()).collect();
+            new.grouping.manual_tempo = self.grouping.manual_tempo;
             new.put_song(song)?;
             new.settle_in(Some(&old), project, pool)?;
             was = new.song.iter().flat_map(|s| s.was.clone()).collect();
@@ -664,6 +666,7 @@ impl Session {
         let Some(before) = before else {
             return self.settle_note_clips(None);
         };
+        self.check_manual_map(before)?;
         // Those have other bars by now than at home.
         let mut placed = BTreeSet::new();
         for (t, track) in self.tracks.iter_mut().enumerate() {
@@ -762,7 +765,29 @@ impl Session {
             all.map(|e| (e.tick, &e.data[..]))
         }
         let start = |doc: &Self| doc.song.as_ref().map(|s| (s.start, s.ppq));
-        start(self) == start(other) && said(self).eq(said(other))
+        self.manual_tempo() == other.manual_tempo()
+            && start(self) == start(other)
+            && said(self).eq(said(other))
+    }
+    /// Meter edits may consolidate track events into the song. Check the
+    /// resulting tempo map so that other edits cannot rewrite it unnoticed.
+    pub(super) fn check_manual_map(&self, before: &Session) -> Result<()> {
+        if self.manual_tempo().is_some()
+            && before.manual_tempo().is_some()
+            && !self.says_tempo(before)
+        {
+            let tempos = |doc: &Session| {
+                doc.conductor()
+                    .into_iter()
+                    .filter(|((kind, _), _)| *kind == 0x51)
+                    .map(|((_, tick), v)| (doc.ppq(), tick, v.to_vec()))
+                    .collect::<Vec<_>>()
+            };
+            if tempos(self) != tempos(before) {
+                return self.require_conductor();
+            }
+        }
+        Ok(())
     }
     /// Takes all tracks from one tempo to another.
     fn retime(
@@ -791,7 +816,22 @@ impl Session {
         }
         // Tracks may hold the tempo in events of their own, which do not go along with it.
         if self.song.is_none() && !parts.is_empty() {
-            self.put_song(self.gathered())?;
+            if self.manual_tempo().is_some() || before.manual_tempo().is_some() {
+                // The song stores retiming history. Leave all MIDI events,
+                // including simultaneous tempos, on their original tracks.
+                self.song = Some(Arc::new(Song {
+                    ppq: self.ppq().unwrap_or(960),
+                    start: 0,
+                    events: vec![],
+                    spread: vec![],
+                    was: vec![],
+                }));
+                for midi in self.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
+                    midi.format = 1;
+                }
+            } else {
+                self.put_song(self.gathered())?;
+            }
         }
         let around = |doc: &Self| -> Around {
             let one = |c: &Clip| (c.corners(), c.start..c.end());
