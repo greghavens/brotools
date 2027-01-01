@@ -681,8 +681,9 @@ impl Session {
         let edits = edits.iter().map(|(own, e)| (*own, Change::Edit(*e)));
         self.warp_all(project, pool, &edits.collect::<Vec<_>>(), (reserved, watch))
     }
-    /// Makes what these tracks have in a range last that many frames from its start on. All
-    /// clips keep their places within it. What lay where it is longer now gives way.
+    /// Makes the audio that these tracks have in a range last that many frames from its start
+    /// on. All clips keep their places within it, and who covers whom. What lay where it is
+    /// longer now gives way. Other tracks stay as they are.
     pub fn fit_range(
         &mut self,
         project: &Path,
@@ -699,7 +700,14 @@ impl Session {
         let last = last.ok_or("the selection would leave the session")?;
         let mut files = vec![];
         self.staged(|doc| {
-            let tracks = doc.linked(tracks.iter().copied());
+            let mut tracks = doc.linked(tracks.iter().copied());
+            tracks.retain(|&t| {
+                let track = &doc.tracks[t];
+                track.kind() == Kind::Audio && track.clips.iter().any(|c| c.overlaps(&range))
+            });
+            if tracks.is_empty() {
+                return Err("select audio clips first".into());
+            }
             if tracks.iter().any(|&t| doc.elastic(t).0.is_some()) {
                 return Err("tracks with Elastic Audio are warped instead".into());
             }
@@ -712,29 +720,31 @@ impl Session {
                 let by = (by + u128::from(length) / 2) / u128::from(length);
                 range.start + by as u64
             };
-            let (mut moves, mut edits) = (ClipMoves::new(), vec![]);
+            let (mut layers, mut edits) = (vec![], vec![]);
             for &t in &tracks {
                 let upper = doc.linked([t]).first() == Some(&t);
-                for (c, clip) in doc.tracks[t].clips.iter().enumerate() {
+                for (c, clip) in doc.tracks[t].clips.iter_mut().enumerate() {
                     let end = clip.start + clip.frames;
-                    if clip.start < range.start || end > range.end || clip.holds_notes() {
+                    if clip.start < range.start || end > range.end {
                         continue;
                     }
                     if !clip.props.groups.is_empty() {
                         return Err("ungroup the clips first".into());
                     }
-                    let by = to(clip.start) as i64 - clip.start as i64;
-                    moves.insert((t, c), by);
+                    if to(clip.start) != clip.start {
+                        clip.movable()?;
+                    }
+                    clip.start = to(clip.start);
+                    layers.push(((t, c), clip.props.layer));
                     if upper {
                         edits.push(((t, c), WarpEdit::Stretch(false, to(end))));
                     }
                 }
             }
-            if edits.is_empty() {
-                return Err("select audio clips first".into());
-            }
-            doc.displace(&moves)?;
             files = doc.warp_clips(project, pool, &edits, reserved, watch)?;
+            for ((t, c), layer) in layers {
+                doc.tracks[t].clips[c].props.layer = layer;
+            }
             Ok(())
         })?;
         Ok(files)
