@@ -6,7 +6,7 @@ mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;
 pub mod audiosuite;
-pub use assets::{file_sha256, publish_folder, sha256};
+pub use assets::{MediaCandidates, file_sha256, publish_folder, sha256};
 mod automation;
 mod backups;
 pub use automation::{Curves, Delays, GainPoint, MutePoint, PanPoint, Points};
