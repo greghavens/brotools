@@ -78,6 +78,9 @@ pub struct TrackProps {
     /// Its places before the tempo changed, until an edit gives it others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home: Option<Box<timebase::Home>>,
+    /// The same for its clips of audio, which go along with them to another playlist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clips_home: Option<Box<timebase::Home>>,
     /// An edit of time has put it where it belongs, so it does not go along with the tempo
     /// once more. Only until the edit is settled.
     #[serde(skip)]
