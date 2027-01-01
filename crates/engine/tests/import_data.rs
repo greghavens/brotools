@@ -288,7 +288,7 @@ fn copies_stay_beside_files_of_the_same_name_and_are_made_once() -> Result<()> {
     spans.tracks[0].clips[1].props.events.insert(3971);
     let what = every(&spans);
     let (from, to) = (two.path(false), two.path(true));
-    let folder = to.with_file_name("Trimmed");
+    let folder = two.dir.path().join("Trimmed");
     std::fs::create_dir(&folder)?;
     let kept = History::default().reserved(&to, &two.here);
     let watch = Watch::default();
