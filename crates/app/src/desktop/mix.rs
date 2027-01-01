@@ -739,7 +739,7 @@ impl Studio {
                 }
             }
             Ask::Solo(how) => {
-                self.solo.press(doc, i, how);
+                self.solo.press_with(doc, i, how, self.riding.isolated);
                 self.mix();
             }
             Ask::Arm(how) => self.arm(i, how),
