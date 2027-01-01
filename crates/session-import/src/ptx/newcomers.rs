@@ -9,7 +9,9 @@ use super::{
     desk,
     links::STRAY,
     mixer::{Kind, Strip},
-    names, numbers,
+    names,
+    notice::{Notice, What},
+    numbers,
     original::Rewritten,
     recordings::{self, Budget},
     save::{self, Origin, origin},
@@ -127,7 +129,7 @@ fn prepared(
     wants: &[Want],
     bare: &BTreeMap<usize, u8>,
     project: &Path,
-) -> Result<(Session, Vec<String>)> {
+) -> Result<(Session, Vec<Notice>)> {
     let home = project.parent().unwrap_or(Path::new(""));
     let mut out = now.clone();
     settle_paths(&mut out, project);
@@ -164,7 +166,8 @@ fn prepared(
                         None => true,
                         Some(why) => {
                             let title = clip.title();
-                            lost.push(format!("{}: its clip {title}, {why}", track.name));
+                            let what = format!("clip {title}, {why}");
+                            lost.push(Notice::detail(at, &track.name, what));
                             false
                         }
                     },
@@ -178,12 +181,13 @@ fn prepared(
             track.clips = all;
         }
         if simple::place(track, home, now.pan_depth.decibels()) {
-            lost.push(format!("{}: balance", track.name));
+            lost.push(Notice::detail(at, &track.name, "balance"));
         }
-        lost.extend(simple::clips(track, home, refusals));
+        let less = simple::clips(track, home, refusals).into_iter();
+        lost.extend(less.map(|what| Notice::detail(at, &track.name, what)));
         if track.gain < 0. {
             track.gain = -track.gain;
-            lost.push(format!("{}: inverted polarity", track.name));
+            lost.push(Notice::detail(at, &track.name, "inverted polarity"));
         }
         if save::tenths(track.gain).is_none() {
             let loud = track.gain > 1.;
@@ -192,11 +196,12 @@ fn prepared(
                 true => "volume above 12 dB",
                 false => "volume below −144 dB, which is silence there",
             };
-            lost.push(format!("{}: {what}", track.name));
+            lost.push(Notice::detail(at, &track.name, what));
         }
         let name = simple::name(&track.name, names::LONGEST, &mut taken);
         if name != track.name {
-            lost.push(format!("{}: its name, which is {name} there", track.name));
+            let what = format!("name, which is {name} there");
+            lost.push(Notice::detail(at, &track.name, what));
             track.name = name;
         }
     }
@@ -335,7 +340,7 @@ fn longer(
 }
 /// The session with these new tracks at their places, and what they have that a first
 /// save leaves out. The others have no place.
-fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<String>) {
+fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<Notice>) {
     let mut user = now.clone();
     let mut left = Vec::new();
     user.tracks
@@ -353,7 +358,7 @@ fn at_places(now: &Session, made: &[Made]) -> (Session, Vec<String>) {
             ("sends", !track.routing.sends.is_empty()),
         ] {
             if has {
-                left.push(format!("{}: {what}", track.name));
+                left.push(Notice::detail(one.at, &track.name, what));
             }
         }
         track.gain_points = Default::default();
@@ -388,6 +393,18 @@ fn last_at_places(last: &Session, made: &[Made]) -> Session {
 
 /// The document `raw` with the edits in `now`, and any it could not take.
 pub(crate) fn save_all(
+    raw: &[u8],
+    folder: &Path,
+    chosen: bool,
+    project: &Path,
+    now: &Session,
+    earlier: Earlier,
+) -> Result<Rewritten> {
+    let mut out = save_each(raw, folder, chosen, project, now, earlier)?;
+    out.missing = out.notices.iter().map(Notice::to_string).collect();
+    Ok(out)
+}
+fn save_each(
     raw: &[u8],
     folder: &Path,
     chosen: bool,
@@ -523,16 +540,22 @@ pub(crate) fn save_all(
         }
         out.numbers = made.iter().map(|m| (m.at, number(m.of, 0))).collect();
         out.next = next;
-        let reasons = out.missing.split_off(out.edits);
-        out.missing.extend(less);
-        out.missing.extend(left);
-        out.edits = out.missing.len();
-        out.missing.extend(reasons);
-        for (at, why) in &refused {
-            let name = &now.tracks[*at].name;
-            out.missing
-                .push(format!("{name} is not added, because {why}"));
+        let places = made
+            .iter()
+            .flat_map(|m| m.pairs().into_iter().map(|p| (p.0, m.at)));
+        let places = places.collect::<BTreeMap<_, _>>();
+        for owner in out.notices.iter_mut().filter_map(|n| n.owner.as_mut()) {
+            owner.at = owner.origin.and_then(|o| places.get(&o).copied());
         }
+        let reasons = out.notices.split_off(out.edits);
+        out.notices.extend(less);
+        out.notices.extend(left);
+        out.edits = out.notices.len();
+        out.notices.extend(reasons);
+        out.notices.extend(refused.iter().map(|(at, why)| {
+            let why = What::Refused((*why).into());
+            Notice::of(*at, &now.tracks[*at].name, why)
+        }));
         return Ok(out);
     }
     Err("the new tracks need too many attempts".into())
