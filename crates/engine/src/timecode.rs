@@ -190,6 +190,98 @@ impl From<Rate> for String {
     }
 }
 
+/// The 35 mm four-perforation counter counts 16 frames per foot. The
+/// offset is the signed position of sample zero, in film frames. Neither
+/// this offset nor the projector rate changes the session timecode.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Film {
+    pub rate: Rate,
+    pub offset: i64,
+}
+
+impl Default for Film {
+    fn default() -> Self {
+        Self {
+            rate: rate(24, false, false),
+            offset: 0,
+        }
+    }
+}
+
+impl Film {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The film frame visible here, possibly before the reel zero.
+    pub fn at(self, sample: u64, hz: u32) -> i128 {
+        i128::from(self.rate.frame_at(sample, hz)) + i128::from(self.offset)
+    }
+
+    pub fn spot(self, frame: i128, hz: u32) -> Option<u64> {
+        let n = u64::try_from(frame.checked_sub(i128::from(self.offset))?).ok()?;
+        let sample = self.rate.sample_of(n, hz);
+        (self.rate.frame_at(sample, hz) == n).then_some(sample)
+    }
+
+    /// Reach a whole number of film frames away, keeping the position
+    /// within the frame. Reel zero has no bearing on a length.
+    pub fn step(self, sample: u64, by: i64, hz: u32) -> Option<u64> {
+        Timecode {
+            rate: self.rate,
+            start: 0,
+        }
+        .step(sample, by, hz)
+    }
+
+    /// Snap a position for the redefine dialog, breaking ties forward.
+    pub fn nearest(self, sample: u64, hz: u32) -> u64 {
+        let n = self.rate.frame_at(sample, hz);
+        let from = self.rate.sample_of(n, hz);
+        let to = self.rate.sample_of(n.saturating_add(1), hz);
+        if sample - from < to.saturating_sub(sample) {
+            from
+        } else {
+            to
+        }
+    }
+
+    pub fn redefined(self, sample: u64, hz: u32, desired: i128) -> Option<Self> {
+        let frame = self.rate.frame_at(self.nearest(sample, hz), hz);
+        let offset = i64::try_from(desired.checked_sub(i128::from(frame))?).ok()?;
+        Some(Self { offset, ..self })
+    }
+
+    pub fn label(frame: i128) -> String {
+        let sign = if frame < 0 { "-" } else { "" };
+        let n = frame.unsigned_abs();
+        format!("{sign}{}+{:02}", n / 16, n % 16)
+    }
+
+    /// A sign applies to the entire length, including the frames.
+    pub fn read(text: &str) -> Option<i128> {
+        let text = text.trim();
+        let negative = text.starts_with('-');
+        let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let (feet, frames) = digits.split_once('+').unwrap_or((digits, "0"));
+        let number = |part: &str| {
+            let part = part.trim();
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()
+        };
+        let feet = i128::from(number(feet)?);
+        let frames = number(frames)?;
+        if frames >= 16 {
+            return None;
+        }
+        let value = feet * 16 + i128::from(frames);
+        Some(if negative { -value } else { value })
+    }
+}
+
 /// How a session counts frames.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -650,6 +742,46 @@ mod tests {
         };
         let to = score.snap(61 * 48_048, 48_000, Grid::Second(code));
         assert_eq!(code.show(to, 48_000), "00:01:01;00");
+    }
+
+    #[test]
+    fn feet_redefine_a_reel_without_changing_its_pace() {
+        let film = Film::default();
+        assert_eq!(film.at(31999, 48000), 15);
+        assert_eq!(film.at(32000, 48000), 16);
+        assert_eq!(film.nearest(32999, 48000), 32000);
+        let shifted = film.redefined(33000, 48000, 0).unwrap();
+        assert_eq!(shifted.offset, -17);
+        assert_eq!(Film::label(shifted.at(0, 48000)), "-1+01");
+        assert_eq!(shifted.spot(-18, 48000), None);
+        assert_eq!(shifted.spot(-1, 48000), Some(32000));
+        assert_eq!(shifted.step(32117, 1, 48000), Some(34117));
+        assert_eq!(Film::read(" +2+03 "), Some(35));
+        assert_eq!(Film::read("-0+01"), Some(-1));
+        for bad in [
+            "",
+            "-",
+            "1+16",
+            "1+-1",
+            "2++2",
+            "2+3+4",
+            "0+",
+            "1000000000000000000000",
+        ] {
+            assert_eq!(Film::read(bad), None, "{bad}");
+        }
+        for (rate, _) in Rate::ALL.into_iter().filter(|(r, _)| !r.drops()) {
+            let film = Film { rate, offset: -140 };
+            for hz in [44100, 48000, 192000] {
+                for sample in [0, 1, 1000, 40829, 123456789, u64::MAX] {
+                    let pos = film.at(sample, hz);
+                    assert_eq!(Film::read(&Film::label(pos)), Some(pos));
+                    let here = film.spot(pos, hz).unwrap();
+                    assert!(here <= sample);
+                    assert_eq!(film.at(here, hz), pos);
+                }
+            }
+        }
     }
 
     #[test]
