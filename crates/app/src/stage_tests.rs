@@ -1445,6 +1445,39 @@ fn compensated_insert_changes_do_not_repeat_or_skip_audio() -> Result<()> {
     Ok(())
 }
 #[test]
+fn compensated_insert_warmup_feeds_live_buses_once_and_stops_both_players() -> Result<()> {
+    for stop in [true, false] {
+        let (mut desk, mut doc) = bused()?;
+        desk.rig.late[1] = 0;
+        let path = desk.dir.path().join("Live.brotools");
+        doc.tracks[0].mute = true;
+        desk.constant = Some(0.5);
+        desk.steps(24);
+        let mut pool = MediaPool::default();
+        let mut prior = desk.out.play(doc.metered(&path, &mut pool)?, None)?;
+        desk.steps(12);
+        let mut gate = brotools_engine::plugins::Insert::new("gate");
+        gate.params
+            .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+        doc.tracks[1].inserts = vec![gate; 3];
+        let player = doc.metered(&path, &mut pool)?;
+        assert_eq!(player.latency(), 288);
+        let next = desk.out.following(player, &mut prior, true)?;
+        let mut heard = desk.steps(2);
+        assert!(!next.ctrl.begun.load(Acquire));
+        if stop {
+            next.ctrl.end();
+        }
+        heard.extend(desk.steps(16));
+        for (n, x) in heard.into_iter().enumerate() {
+            assert!((x - 0.5).abs() < 1e-4, "{stop} {n}: {x}");
+        }
+        assert!(prior.ctrl.done.load(Acquire));
+        assert_eq!(next.ctrl.done.load(Acquire), stop);
+    }
+    Ok(())
+}
+#[test]
 fn compensated_insert_warmup_keeps_alignment_when_resumed() -> Result<()> {
     let mut desk = Desk::new(2, 0, 32, &[])?;
     drop(backing(desk.dir.path(), 48_000, 48_000)?);
