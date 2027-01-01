@@ -84,6 +84,7 @@ mod ranges;
 pub use pan::{Pan, PanDepth};
 mod render;
 pub use render::{Cancelled, Depth, NewFile, Noted, Watch, base as file_base, discard};
+pub use speak::{MOST_OUTLETS, Outlet, Program, Pulses, Spoken};
 mod routing;
 pub use routing::{Routing, Send};
 mod restore;
@@ -98,6 +99,7 @@ pub use silence::{Naming, Quiet, Silence, Strip};
 mod smooth;
 mod sound;
 pub use sound::Sound;
+mod speak;
 mod start;
 pub use start::Along;
 mod stems;
@@ -849,7 +851,11 @@ impl Session {
         if inserts.iter().any(plugins::Insert::plays) {
             return Ok((vec![], plugins::cues(self, track, &notes, score, later)?));
         }
-        Ok((notes, Default::default()))
+        // The equipment plays them in place of the plain tones.
+        match self.tracks[track].speaks_alone() {
+            true => Ok(Default::default()),
+            false => Ok((notes, Default::default())),
+        }
     }
     /// After edits that take something away. That can ask for more as well, but
     /// a session that was too much already may only get lighter.
