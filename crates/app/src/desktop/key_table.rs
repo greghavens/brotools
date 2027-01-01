@@ -1191,6 +1191,7 @@ impl Studio {
             }
         });
         if let Some(n) = gets {
+            self.keys.lists.tag = self.preferences.keys.tag(n).to_owned();
             self.keys.told.clear();
             (self.keys.picked, self.keys.gets, self.keys.by_key) = (Some(n), Some(n), false);
         }
