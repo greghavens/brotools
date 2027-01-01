@@ -6,6 +6,8 @@ use egui::Key;
 enum Target {
     Run(fn(&mut Studio)),
     Action(Box<Action>),
+    Edit(Box<edit_menus::Do>),
+    Board(board::Do),
     Track(usize),
     Clip(Box<Row>),
     Location(u32),
@@ -41,6 +43,28 @@ fn entries(studio: &Studio, ctx: &egui::Context) -> Vec<Entry> {
         }
     }
     if let Some(doc) = &studio.doc {
+        let name_for = |held: egui::Modifiers, key| {
+            let chord = key_table::Chord::new(
+                egui::Modifiers {
+                    mac_cmd: held.command && held.ctrl,
+                    ..held
+                },
+                key,
+            );
+            key_table::ALL.iter().find(|r| {
+                r.chord == Some(chord) && r.run.is_none() && !r.name.ends_with("second key")
+            })
+        };
+        for (m, k, act, _) in board::track_keys() {
+            if let Some(r) = name_for(m, k) {
+                add(r.place, r.name, Target::Board(act));
+            }
+        }
+        for (m, k, act) in edit_menus::edit_keys().0 {
+            if let Some(r) = name_for(m, k) {
+                add(r.place, r.name, Target::Edit(Box::new(act)));
+            }
+        }
         for (name, act) in [
             ("Undo", Action::Undo(false)),
             ("Redo", Action::Undo(true)),
@@ -160,6 +184,8 @@ impl Studio {
         };
         match rows.swap_remove(at).target {
             Target::Run(run) => run(self),
+            Target::Edit(act) => self.perform(*act),
+            Target::Board(act) => self.track_do(act),
             Target::Action(act) => self.action(*act),
             Target::Track(i) => {
                 self.choose([i].into());
