@@ -488,7 +488,7 @@ mod tests {
         let doc = w.studio.doc.as_ref().ok_or("a session")?;
         assert_eq!(doc.tracks[0].clips[0].start, 24_000, "{}", w.studio.status);
         let mut w = tools::tests::Window::new()?;
-        let doc = w.studio.doc.as_mut().unwrap();
+        let mut doc = w.studio.doc.clone().unwrap();
         doc.move_to_new_folder(&[0].into(), "Outer", false, false)?;
         doc.move_to_new_folder(&[1].into(), "Inner", false, false)?;
         doc.locations.push(brotools_engine::Location {
@@ -502,10 +502,12 @@ mod tests {
                 ..Default::default()
             }),
         });
+        w.studio
+            .refresh(doc, w.studio.path.clone(), w.studio.pool.clone())?;
+        let ink = egui::Color32::from_rgba_unmultiplied(232, 196, 60, 155);
         let lines = |w: &mut tools::tests::Window| {
-            w.shapes(vec![]).iter().filter(|shape| {
-            matches!(shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == egui::Color32::from_rgba_unmultiplied(232,196,60,155))
-        }).count()
+            let own = |s: &&egui::Shape| matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == ink);
+            w.shapes(vec![]).iter().filter(own).count()
         };
         press(&mut w, Key::R, all | alt);
         assert!(w.studio.show.ruler_lines);
