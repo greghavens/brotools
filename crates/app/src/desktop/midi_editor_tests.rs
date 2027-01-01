@@ -282,7 +282,19 @@ fn arrows_go_through_notes_and_change_them() {
     assert_eq!(rig.notes(0), [(60, 480, 120, 90), (64, 960, 240, 90)]);
     assert_eq!(rig.steps(), 2);
     rig.studio.run(Action::Undo(false)).unwrap();
-    assert_eq!(rig.notes(0)[0].1, 0);
+    assert_eq!(rig.notes(0), [(60, 0, 120, 90), (64, 480, 240, 90)]);
+    rig.key(Key::A, Modifiers::COMMAND);
+    for _ in 0..2 {
+        rig.frame(vec![Event::Key {
+            key: Key::Plus,
+            physical_key: Some(Key::Plus),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        rig.frame(vec![]);
+    }
+    assert_eq!(rig.notes(0), [(60, 960, 120, 90), (64, 1440, 240, 90)]);
 }
 #[test]
 fn time_on_the_ruler_copies_notes_with_controllers() {
