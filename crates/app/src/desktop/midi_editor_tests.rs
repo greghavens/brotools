@@ -757,6 +757,69 @@ fn mute_and_solo_reach_every_shown_track() {
     assert!(!rig.studio.solo.any());
 }
 #[test]
+fn shrinking_the_dock_releases_focus_and_preserves_the_editor() {
+    let mut rig = Rig::new(&[note(60, 0, 960)]);
+    rig.studio.dock_midi([0].into());
+    let id = rig.studio.editors.open[0].id;
+    for size in [vec2(1130., 720.), vec2(270., 130.), vec2(1130., 720.)] {
+        rig.studio.editors.open[0].dock_focus = true;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = rig.ctx.run(input, |ctx| rig.studio.dock_panel(ctx, true));
+        assert_eq!(rig.studio.editors.open[0].id, id);
+        assert_eq!(rig.studio.editors.open[0].shown, [0].into());
+        if size.x < 340. {
+            assert!(!rig.studio.dock_focused());
+        }
+    }
+}
+
+#[test]
+fn the_notes_menu_toggles_notation_only_in_a_roll() {
+    let mut rig = Rig::new(&[note(60, 0, 960)]);
+    let menu = |rig: &mut Rig, pos| {
+        rig.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            rig.time -= 0.45;
+            rig.frame(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        rig.frame(vec![])
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+                _ => None,
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let pos = rig.at(480, 60);
+    let wide = rig.ed.wide;
+    rig.studio.open_score_editor(1);
+    let words = menu(&mut rig, pos);
+    rig.click(words["Display Notation"] + vec2(5., 5.));
+    assert_eq!(rig.ed.roll_width, Some(wide));
+    assert!(rig.ed.sheet.is_some());
+    let words = menu(&mut rig, pos2(510., 280.));
+    rig.click(words["Display Notation"] + vec2(5., 5.));
+    assert!(rig.ed.sheet.is_none());
+    assert_eq!(rig.ed.wide, wide);
+    rig.ed = rig.studio.editors.open.remove(0);
+    assert!(rig.ed.score && rig.ed.sheet.is_some());
+    rig.frame(vec![]);
+    let words = menu(&mut rig, pos2(510., 280.));
+    assert!(words.contains_key("Open In MIDI Event List"));
+    assert!(!words.contains_key("Display Notation"));
+    assert_eq!(rig.ed.shown, [1].into());
+}
+
+#[test]
 fn windows_open_once_and_close_with_their_session() {
     let mut rig = Rig::new(&[note(60, 0, 960)]);
     rig.studio.open_midi_editor(0);
