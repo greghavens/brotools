@@ -46,19 +46,21 @@ fn bars() -> [(&'static str, Set); 3] {
 fn capture_all_can_remember_read_but_normal_punch_cannot_write_it() -> Result<()> {
     let mut room = Room::new()?;
     mode(&mut room, 0, AutomationMode::Read);
-    room.studio.recall(Recall::Capture, egui::Modifiers::ALT);
+    room.studio
+        .recall_automation(Recall::Capture, egui::Modifiers::ALT);
     assert!(room.studio.riding.memory.captured());
     let before = doc(&room).tracks[0].clone();
     room.studio
-        .recall(Recall::PunchCapture, egui::Modifiers::NONE);
+        .recall_automation(Recall::PunchCapture, egui::Modifiers::NONE);
     assert_eq!(doc(&room).tracks[0], before);
     mode(&mut room, 0, AutomationMode::Touch);
-    room.studio.recall(Recall::Preview, egui::Modifiers::NONE);
+    room.studio
+        .recall_automation(Recall::Preview, egui::Modifiers::NONE);
     pull(&mut room, 0, 0.5);
     release(&mut room);
     near(shown(&room, 0), 0.5);
     room.studio
-        .recall(Recall::PunchCapture, egui::Modifiers::NONE);
+        .recall_automation(Recall::PunchCapture, egui::Modifiers::NONE);
     near(shown(&room, 0), 1.);
     Ok(())
 }
@@ -68,12 +70,12 @@ fn barring_a_control_cancels_audition_and_blocks_recall() -> Result<()> {
         let mut room = Room::new()?;
         mode(&mut room, 0, AutomationMode::Latch);
         let none = egui::Modifiers::NONE;
-        room.studio.recall(Recall::Preview, none);
+        room.studio.recall_automation(Recall::Preview, none);
         pull(&mut room, 0, 0.5);
         release(&mut room);
-        room.studio.recall(Recall::Capture, none);
+        room.studio.recall_automation(Recall::Capture, none);
         bar(&mut room.studio, true);
-        room.studio.recall(Recall::PunchCapture, none);
+        room.studio.recall_automation(Recall::PunchCapture, none);
         assert!(!room.studio.riding.memory.previewed());
         bar(&mut room.studio, false);
         near(shown(&room, 0), 1.);
@@ -88,24 +90,24 @@ fn preview_keeps_the_session_until_punch() -> Result<()> {
         mode(&mut room, 0, AutomationMode::Touch);
         let before = doc(&room).clone();
         let undo = steps(&room);
-        room.studio.recall(Recall::Preview, none);
+        room.studio.recall_automation(Recall::Preview, none);
         pull(&mut room, 0, 0.5);
         release(&mut room);
         near(shown(&room, 0), 0.5);
-        room.studio.recall(Recall::Capture, none);
+        room.studio.recall_automation(Recall::Capture, none);
         pull(&mut room, 0, 0.25);
         release(&mut room);
         near(shown(&room, 0), 0.25);
         room.studio
-            .recall(Recall::Preview, egui::Modifiers::COMMAND);
+            .recall_automation(Recall::Preview, egui::Modifiers::COMMAND);
         near(shown(&room, 0), 1.);
-        room.studio.recall(Recall::PunchCapture, none);
+        room.studio.recall_automation(Recall::PunchCapture, none);
         near(shown(&room, 0), 0.5);
         assert_eq!(doc(&room), &before);
         assert_eq!(steps(&room), undo);
         if primed {
-            room.studio.recall(Recall::Preview, none);
-            room.studio.recall(Recall::PunchCapture, none);
+            room.studio.recall_automation(Recall::Preview, none);
+            room.studio.recall_automation(Recall::PunchCapture, none);
         }
         room.play()?;
         room.step(10);
@@ -116,7 +118,7 @@ fn preview_keeps_the_session_until_punch() -> Result<()> {
         if !primed {
             assert_eq!(doc(&room), &before);
             assert!(!room.studio.riding.writes_now(|_| true));
-            room.studio.recall(Recall::PunchPreview, none);
+            room.studio.recall_automation(Recall::PunchPreview, none);
         }
         room.step(20);
         let last = room.studio.cursor;
@@ -508,7 +510,7 @@ fn click(window: &mut Window, at: egui::Pos2, modifiers: egui::Modifiers) {
                     let now = studio.riding.writing;
                     let next = face(ui, all, now, [false; Type::ALL.len()]);
                     if let Some((act, keys)) = recall_buttons(ui, all, &studio.riding.memory) {
-                        studio.recall(act, keys);
+                        studio.recall_automation(act, keys);
                     }
                     if let Some(manual) = join_button(ui, all, studio.riding.auto_join) {
                         studio.auto_join(manual);
