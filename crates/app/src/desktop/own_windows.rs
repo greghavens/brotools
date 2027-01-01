@@ -73,7 +73,9 @@ impl Studio {
     pub(super) fn poll_owns(&mut self, ctx: &egui::Context) {
         let plugs = self.hosts.plugs().cloned();
         let mut wanted = vec![];
-        for rack in &mut self.rack.open {
+        // They go with ours, also while those are hidden.
+        let all = self.rack.open.iter_mut();
+        for rack in all.filter(|_| !window::hides(ctx)) {
             let track = self.doc.as_ref().and_then(|d| d.tracks.get(rack.track));
             let insert = track.and_then(|t| t.inserts.get(rack.slot));
             let Some((track, own)) = track.zip(insert.and_then(|i| i.foreign.as_ref())) else {
