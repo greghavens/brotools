@@ -1307,8 +1307,13 @@ fn instrument_tracks_go_along_in_an_export() {
         }
         if split {
             both.show_note_clips(0, true).unwrap();
-            both.settle_note_clips(None).unwrap();
+            both.settle(None).unwrap();
+            let before = both.clone();
             both.split(0, 0, 96_000).unwrap();
+            both.settle(Some(&before)).unwrap();
+            let (_, ranges) = both.as_played().unwrap();
+            assert_eq!(ranges[0][0].1.end, 1920);
+            assert_eq!(ranges[0][1].1.start, 1920);
         }
         let original = both.clone();
         let selected = dir.path().join(label);
