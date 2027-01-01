@@ -871,9 +871,14 @@ fn what_follows_the_tempo_is_where_the_session_is() -> Result<()> {
     let played = play(&curved, &path, 0, 20_000, 512)?;
     let tiled = play(&curved, &path, 0, 20_000, 67)?;
     assert_eq!(played, tiled);
-    for frame in [9000, 12_000, 15_000] {
+    for frame in [9000, 12_000, 15_000, 16_634, 16_635, 16_636, 16_637, 18_000] {
         // 120 to 60 BPM over half a quarter note.
-        let expected = 1. - (-2. * frame as f32 / 48_000.).exp();
+        let edge = 24_000. * std::f32::consts::LN_2;
+        let expected = if (frame as f32) < edge {
+            1. - (-2. * frame as f32 / 48_000.).exp()
+        } else {
+            0.5 + (frame as f32 - edge) / 48_000.
+        };
         // The first sample of a seek precedes the pan control's
         // one-millisecond smoothing on subsequent samples.
         let sought = play(&curved, &path, frame as u64, 1, 67)?;
