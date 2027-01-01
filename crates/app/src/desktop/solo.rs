@@ -205,6 +205,14 @@ impl Solo {
 }
 
 impl Studio {
+    pub(super) fn poll_solo(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| !i.focused || !i.pointer.primary_down())
+            && let Some(doc) = self.doc.as_ref()
+            && self.solo.release(doc)
+        {
+            self.mix();
+        }
+    }
     /// The modes of the Solo button. Only the first one works without a path.
     pub(super) fn solo_modes(&mut self, ui: &mut egui::Ui) {
         let Some(doc) = &self.doc else { return };
