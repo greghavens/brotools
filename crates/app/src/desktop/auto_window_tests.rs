@@ -562,8 +562,27 @@ fn what_is_written_goes_on_to_the_start_and_the_next_point_and_over_a_selection(
     }
     assert_eq!(heard.pan_points, first.tracks[0].pan_points);
     room.studio.run(Action::Undo(false))?;
+    change(&mut room, |doc| {
+        doc.tracks[0].mute_points = vec![brotools_engine::MutePoint {
+            frame: 14000,
+            mute: true,
+        }]
+        .into();
+        doc.tracks[0].set_place(pan(0.2));
+    })?;
+    let old = doc(&room).clone();
+    room.studio.mark(tools::Span::over(0..=0, &range))?;
     room.studio.snapshot(Shot::Trim, Which::Enabled);
     let heard = read(&room)?;
+    assert_eq!(heard.mute_points, old.tracks[0].mute_points);
+    let source = |frame| first.tracks[0].place_at(frame).unwrap().left;
+    let delta = 0.2 - source(range.start);
+    for frame in [9999, 10000, 13500, 19999, 20000] {
+        near(
+            heard.place_at(frame).unwrap().left,
+            source(frame) + if range.contains(&frame) { delta } else { 0. },
+        );
+    }
     let scale = 0.1 / first.tracks[0].level_at(range.start);
     for frame in [9999, 10000, 13500, 19999, 20000, 21000] {
         let original = first.tracks[0].level_at(frame);
@@ -584,5 +603,20 @@ fn what_is_written_goes_on_to_the_start_and_the_next_point_and_over_a_selection(
     // It stays there up to the next point.
     near(heard.level_at(39_999), 0.1);
     near(heard.level_at(40_000), 0.5);
+    room.studio.run(Action::Undo(false))?;
+    change(&mut room, |doc| {
+        doc.tracks[1].gain_points = points(&[(0, 0., false)]);
+        doc.set_automation(1, AutomationMode::Off, 0).unwrap();
+        doc.tracks[1].set_level(0.5);
+    })?;
+    room.studio.mark(tools::Span::over(0..=1, &range))?;
+    let before = doc(&room).clone();
+    room.studio.snapshot(Shot::Trim, Which::Enabled);
+    assert!(
+        room.studio.status.contains("silence"),
+        "{}",
+        room.studio.status
+    );
+    assert_eq!(doc(&room), &before);
     Ok(())
 }
