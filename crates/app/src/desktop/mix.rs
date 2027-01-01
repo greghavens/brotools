@@ -742,9 +742,18 @@ impl Studio {
             Ask::Track(what) => self.track_do_on(i, what),
             Ask::Take(kind) => self.action(kind(i)),
             Ask::Rack(slot) => self.open_rack_at(i, slot),
-            Ask::Another(slot) => self.rack.beside(i, slot),
-            Ask::SendWindow(slot) => self.sends.show(i, slot),
-            Ask::AnotherSend(slot) => self.sends.beside(i, slot),
+            Ask::Another(slot) => {
+                self.reveals();
+                self.rack.beside(i, slot);
+            }
+            Ask::SendWindow(slot) => {
+                self.reveals();
+                self.sends.show(i, slot);
+            }
+            Ask::AnotherSend(slot) => {
+                self.reveals();
+                self.sends.beside(i, slot);
+            }
             Ask::Routes => self.open_routes(routes::Page::Bus),
             Ask::Wire(wire) => {
                 if let Err(e) = self.rewire(wire.on(i)) {

@@ -566,6 +566,7 @@ impl Studio {
                 return open;
             }
             start::tell_window(ctx);
+            window::float_keys(ctx);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(LIST))
                 .show(ctx, |ui| {

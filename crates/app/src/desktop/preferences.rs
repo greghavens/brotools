@@ -245,6 +245,10 @@ impl Studio {
         self.keep_preference("metering", SENDS, on.into());
     }
     pub(super) fn open_preferences(&mut self) {
+        // What was changed there and not confirmed stays.
+        if self.preferences.open.is_some() && self.reveals() {
+            return;
+        }
         let now = Draft {
             follows: self.preferences.follows,
             marker: !self.preferences.stays,

@@ -2453,6 +2453,7 @@ impl Studio {
                 || self.dynamic_keys(ctx)
                 || self.render_keys(ctx)
                 || self.tab_keys(ctx)
+                || window::float_keys(ctx)
                 || self.focus_keys(ctx)
                 || self.nudge_keys(ctx)
                 || self.zoom_keys(ctx)
@@ -2510,7 +2511,7 @@ impl Studio {
                 return self.scroll_to_track();
             }
             if pressed(all, Key::Num2) && self.doc.is_some() {
-                self.setup.open ^= true;
+                self.setup.open = self.turned(self.setup.open);
                 return;
             }
             if pressed(Modifiers::ALT, Key::Num7) {
@@ -3874,7 +3875,12 @@ impl Studio {
                         clip: j,
                         zone,
                     }) if t == i => {
-                        let to = pointer_frame(at.max(left));
+                        let mut to = pointer_frame(at.max(left));
+                        // With Start no further than the next clip.
+                        let trims = matches!(zone, tools::Zone::TrimStart | tools::Zone::TrimEnd);
+                        if trims && start::is_held(zooming::clicked_with(ui.ctx())) {
+                            to = edits::up_to_next(doc, (i, j), zone, to);
+                        }
                         let files = (&self.pool, self.path.as_path());
                         // A drop tells what stands in the way.
                         let made = match stretches {
@@ -4324,6 +4330,8 @@ impl eframe::App for Studio {
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_window(frame);
+        let asked = std::mem::take(&mut self.floats.asked);
+        self.floats.hidden = window::begin(ctx, asked);
         self.mark_blocked();
         // Before anything is polled, which can end what holds the session.
         self.note_pads(ctx);

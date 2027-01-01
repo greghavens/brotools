@@ -946,7 +946,7 @@ impl Studio {
             }
             Dialog::Group(draft) => draft.show(ui, doc, &mut ok, &mut done),
             Dialog::Name(naming) => naming.show(ui, doc, &mut ok, &mut done),
-            Dialog::Batch(how) => names::batch(ui, how, &mut ok, &mut done),
+            Dialog::Batch(how) => names::batch(ui, how, None, &mut ok, &mut done),
             Dialog::Playlist(naming) => naming.show(ui, &mut ok, &mut done),
             Dialog::Unused(unused) => unused.show(ui, &mut ok, &mut done),
             Dialog::Either(e) => {
