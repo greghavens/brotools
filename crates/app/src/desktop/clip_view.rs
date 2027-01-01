@@ -772,6 +772,23 @@ mod tests {
         assert_eq!(out.shapes.iter().filter(shade).count(), 1);
     }
     #[test]
+    fn rating_display_is_independent_of_the_name() {
+        let mut clip = clip();
+        clip.props.rating = Some(4);
+        for rating in [false, true] {
+            let show = Shows {
+                name: false,
+                rating,
+                ..Default::default()
+            };
+            let shapes = drawn(&clip, show, 95., 1);
+            let printed = shapes
+                .iter()
+                .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text()=="4/5"));
+            assert_eq!(printed, rating);
+        }
+    }
+    #[test]
     fn labels_make_room_for_the_name_of_a_group() {
         let mut clip = clip();
         let group = serde_json::json!({"id": 1, "name": "Ab", "start": 0, "frames": 100});
