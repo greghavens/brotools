@@ -147,6 +147,29 @@ impl Rig {
 
 #[test]
 fn dragging_a_note_moves_it_in_one_step() {
+    let mut audition = Rig::new(&[note(60, 480, 480), note(64, 480, 480), note(67, 960, 480)]);
+    let original = audition.studio.doc.clone();
+    let first = audition.at(700, 60);
+    let second = audition.at(1100, 60);
+    audition.key(Key::F9, Modifiers::NONE);
+    assert_eq!(audition.ed.kit, Kit::Scrub);
+    audition.frame(vec![Event::PointerMoved(first)]);
+    audition.button(first, true);
+    assert_eq!(
+        audition.studio.editors.heard, 2,
+        "{}",
+        audition.studio.status
+    );
+    audition.frame(vec![Event::PointerMoved(first + vec2(2., 0.))]);
+    assert_eq!(audition.studio.editors.heard, 2);
+    audition.frame(vec![Event::PointerMoved(second)]);
+    assert_eq!(audition.studio.editors.heard, 3);
+    audition.frame(vec![Event::PointerMoved(first)]);
+    assert_eq!(audition.studio.editors.heard, 5);
+    audition.button(first, false);
+    assert!(audition.ed.scrub.is_none());
+    assert_eq!(audition.studio.doc, original);
+    assert_eq!(audition.steps(), 0);
     let mut rig = Rig::new(&[note(60, 480, 480), note(64, 480, 480)]);
     let from = rig.at(700, 60);
     let to = rig.at(700 + 250, 62);
