@@ -303,7 +303,12 @@ impl Window {
     fn options(&mut self, ui: &mut egui::Ui, doc: &Session) {
         cluster(ui, "Session Data", |ui| {
             ui.checkbox(&mut self.what.tempo, "Tempo/Meter Map");
-            unchecked(ui, "Key Signature/Chord Map");
+            ui.add_enabled_ui(!self.source.foreign, |ui| {
+                ui.checkbox(&mut self.what.harmony, "Key Signature/Chord Map")
+                    .on_hover_text(
+                        "Replace all key signatures and chord symbols using a MIDI track",
+                    );
+            });
             ui.checkbox(&mut self.what.memory, "Memory Locations (Non-Markers)");
             ui.checkbox(&mut self.what.windows, "Window Configurations");
             unchecked(ui, "Mic Pre Settings");
