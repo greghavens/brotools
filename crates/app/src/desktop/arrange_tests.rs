@@ -491,6 +491,19 @@ fn the_menu_hides_and_shows_groups() {
     bar.click(place(&shown, "Zoom Controls"));
     assert!(bar.studio.toolbars.edit.shows(Part::Zoom));
     assert_eq!(bar.order(), PLAIN);
+    bar.mods = Modifiers::CTRL | Modifiers::COMMAND | Modifiers::MAC_CMD | Modifiers::ALT;
+    for on in [false, true] {
+        let shown = bar.frame(vec![]);
+        bar.click(place(&shown, "Zoom Controls"));
+        for group in &GROUPS {
+            assert_eq!(
+                bar.studio.toolbars.edit.shows(group.part),
+                on || group.choice.is_none(),
+                "{}",
+                group.id
+            );
+        }
+    }
     // What cannot be hidden is not in the menu.
     for name in ["Edit Modes", "Edit Tools", "Counters", "Grid"] {
         assert!(!shown.iter().any(|w| w.0 == name && w.1.y > HIGH));
