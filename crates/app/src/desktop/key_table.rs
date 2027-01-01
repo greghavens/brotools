@@ -106,7 +106,23 @@ impl Chord {
         if !(alt || start || command) && self.key < Key::F1 {
             return Some("single keys and typing");
         }
-        named(LOCAL, self)
+        self.local().or_else(|| named(LOCAL, self))
+    }
+    /// What windows ask for that do not mind some of what is held, just as they ask.
+    fn local(self) -> Option<&'static str> {
+        let [alt, shift, start, command] = self.held;
+        let (all, alone) = (command && !start, alt && !command && !start);
+        let digit = (Key::Num0..=Key::Num8).contains(&self.key) || self.key == Key::Period;
+        Some(match self.key {
+            Key::OpenBracket | Key::CloseBracket if all => "the MIDI Editor",
+            Key::S if all && (alt || shift) => "the MIDI Editor and the windows of plug-ins",
+            Key::Z if command && (alt || start) => "Undo in other windows",
+            Key::G | Key::N if all && !shift => "the MIDI Event List",
+            Key::M | Key::F if all && !shift && !alt => "the MIDI Event List",
+            Key::Equals if alone => "the MIDI Event List",
+            _ if alone && digit => "Step Input",
+            _ => return None,
+        })
     }
     /// The same for whatever a command cannot be given.
     fn holder(self) -> Option<&'static str> {
@@ -138,21 +154,6 @@ fn named(list: Held, chord: Chord) -> Option<&'static str> {
 /// What windows do with these on their own, which is not what the session does with them.
 const LOCAL: Held = &[
     (
-        "the MIDI Event List",
-        &[
-            "Ctrl+G",
-            "Ctrl+Alt+G",
-            "Ctrl+N",
-            "Ctrl+Alt+N",
-            "Ctrl+M",
-            "Ctrl+F",
-        ],
-    ),
-    (
-        "the windows of plug-ins",
-        &["Ctrl+Shift+S", "Ctrl+Alt+Shift+S"],
-    ),
-    (
         "the Workspace",
         &[
             "Alt+I",
@@ -165,7 +166,6 @@ const LOCAL: Held = &[
         ],
     ),
     ("Batch Rename", &["Ctrl+R", "Ctrl+T"]),
-    ("Video", &["Ctrl+Shift+J"]),
 ];
 /// What is done with these where a command has them as well, or none yet.
 const HELD: Held = &[
@@ -175,6 +175,7 @@ const HELD: Held = &[
             "Ctrl+A",
             "Ctrl+Alt+A",
             "Ctrl+Shift+A",
+            "Ctrl+Alt+Shift+A",
             "Ctrl+Z",
             "Ctrl+Shift+Z",
             "Ctrl+Y",
@@ -203,6 +204,7 @@ const LOOSE: &[&str] = &[
     "Ctrl+=",
     "Ctrl+.",
     "Ctrl+Alt+Space",
+    "Ctrl+Shift+J",
     "Ctrl+J",
     "Alt+Space",
     "Ctrl+9",
@@ -336,7 +338,6 @@ const TABLE: &[(&str, Names)] = &[
             ("Write to All Enabled", "Ctrl+Alt+/"),
             ("Glide to Current", "Alt+/"),
             ("Glide to All Enabled", "Alt+Shift+/"),
-            ("Glide Pan Only", "Win+Shift+/"),
             ("Insert Silence", "Ctrl+Win+Shift+E"),
             ("Duplicate", "Ctrl+D"),
             ("Repeat", "Alt+R"),
@@ -431,6 +432,7 @@ const TABLE: &[(&str, Names)] = &[
             ("Clip Gain Earlier", "Win+Shift+M"),
             ("Clip Gain Earlier, second key", "Win+Shift+,"),
             ("Clip Gain Later", "Win+Shift+."),
+            ("Clip Gain Later, second key", "Win+Shift+/"),
         ],
     ),
     (
@@ -488,6 +490,7 @@ const TABLE: &[(&str, Names)] = &[
             ("Cancel Recording", "Ctrl+."),
             ("Wait for Note", "F11"),
             ("Online", "Ctrl+J"),
+            ("Video Track Online", "Ctrl+Shift+J"),
             ("Online, second key", "Alt+Space"),
             ("Online Record", "Ctrl+Alt+Space"),
             ("Go to End", "Ctrl+Enter"),
@@ -614,6 +617,9 @@ const RUNS: &[(&str, &str, &str, Run)] = &[
     }),
     ("Edit", "Thin", THIN, |s| {
         s.within(|s| s.snapshot(Shot::Thin, Which::Current));
+    }),
+    ("Edit", "Glide Pan Only", "", |s| {
+        s.within(|s| s.snapshot(Shot::Glide, Which::Pans));
     }),
     ("Edit", "Thin All", "", |s| {
         s.does(Command::Special(Special::Thin));
@@ -824,10 +830,15 @@ pub(super) fn translate(ctx: &egui::Context, window: egui::ViewportId, events: &
     let root = window == egui::ViewportId::ROOT;
     let mut runs = vec![];
     shared(ctx, |s| {
-        let mut listens = s.listens == Some(window);
+        let listens = s.listens == Some(window);
+        let mut clipped = Modifiers::COMMAND;
         // What a press writes goes with it.
         let mut mute = listens;
         events.retain_mut(|event| {
+            if let Some(held) = start::clipped(event) {
+                clipped = held;
+                return false;
+            }
             let (key, physical_key, pressed, modifiers) = match event {
                 Event::WindowFocused(_) => {
                     s.down.retain(|d| d.0 != window);
@@ -835,8 +846,12 @@ pub(super) fn translate(ctx: &egui::Context, window: egui::ViewportId, events: &
                 }
                 Event::Text(_) => return !mute,
                 Event::Copy | Event::Cut | Event::Paste(_) if listens => {
-                    s.caught = Some((Chord::new(Modifiers::COMMAND, Key::C), false));
-                    listens = false;
+                    let key = match event {
+                        Event::Copy => Key::C,
+                        Event::Cut => Key::X,
+                        _ => Key::V,
+                    };
+                    s.caught.get_or_insert((Chord::new(clipped, key), false));
                     return false;
                 }
                 Event::Key {
@@ -848,7 +863,9 @@ pub(super) fn translate(ctx: &egui::Context, window: egui::ViewportId, events: &
                 } => (key, physical_key, pressed, modifiers),
                 _ => return true,
             };
-            let place = physical_key.unwrap_or(*key);
+            // Without a place a key and its other sign are one.
+            let sign = SIGNS.iter().find(|s| s.0 == *key).map_or(*key, |s| s.1);
+            let place = physical_key.unwrap_or(sign);
             let at = s.down.iter().position(|d| (d.0, d.1) == (window, place));
             let fate = match at {
                 Some(at) if *pressed => s.down[at].2,
@@ -858,8 +875,7 @@ pub(super) fn translate(ctx: &egui::Context, window: egui::ViewportId, events: &
                     let chord = Chord::new(*modifiers, *key);
                     let pad = is_of_keypad(*physical_key);
                     let fate = if listens {
-                        s.caught = Some((chord, pad));
-                        listens = false;
+                        s.caught.get_or_insert((chord, pad));
                         Fate::Nothing
                     } else if pad {
                         Fate::Same
