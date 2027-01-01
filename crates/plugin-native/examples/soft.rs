@@ -202,7 +202,10 @@ unsafe extern "C" fn run(this: This, frames: u32) {
                 while next < end && list.add(next).cast::<i64>().read_unaligned() <= n.into() {
                     if *list.add(next + 3) == (*own).midi {
                         let bytes = list.add(next + 4).cast::<[u8; 3]>();
-                        (*own).keys.midi(bytes.read());
+                        assert!(
+                            (*own).keys.midi(bytes.read()),
+                            "a note ends that has not begun"
+                        );
                     }
                     next += 4 + (*list.add(next + 2) as usize).div_ceil(8) * 2;
                 }

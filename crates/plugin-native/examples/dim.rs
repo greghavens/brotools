@@ -262,6 +262,10 @@ unsafe extern "system" fn control(
     controller: i16,
     to: *mut u32,
 ) -> i32 {
+    // As most, it has no place for the modes of a channel.
+    if (120..128).contains(&controller) {
+        return NO;
+    }
     unsafe { to.write(WHEELS + channel as u32 * MANY + controller as u32) };
     OK
 }
@@ -316,7 +320,7 @@ unsafe fn play(own: &Sound, data: &Data) -> i32 {
         let out = *(*data.buses[1]).all.cast::<[*mut f32; 2]>();
         for n in 0..data.frames {
             while let Some((_, bytes)) = all.next_if(|e| e.0 <= n) {
-                keys.midi(bytes);
+                assert!(keys.midi(bytes), "a note ends that has not begun");
             }
             line.push([keys.level(); 2]);
             for (to, x) in out.into_iter().zip(line.remove(0)) {

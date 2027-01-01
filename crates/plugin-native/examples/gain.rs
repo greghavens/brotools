@@ -523,7 +523,7 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
             let mut out = [[0f32; 2]; 128];
             for (n, out) in out.iter_mut().enumerate() {
                 while let Some((_, bytes)) = all.next_if(|e| e.0 as usize <= n) {
-                    self.keys.midi(bytes);
+                    assert!(self.keys.midi(bytes), "a note ends that has not begun");
                 }
                 self.line.push_back([self.keys.level(); 2]);
                 *out = self.line.pop_front().unwrap_or_default();
