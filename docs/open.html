@@ -89,9 +89,11 @@
 <h2 id="export-pro-tools">Export a Pro Tools session</h2>
 <p><strong>File → Export → Pro Tools Session</strong> writes the open session into a new folder, as a new .ptx with its <code>Audio Files</code> beside it. Audio tracks go along with their name, clips, fades, volume, pan and mute. Your own session stays as it is.</p>
 <p>A list names everything the new session will not have, before the folder appears. All tracks play into the main output. A mono track that never had a pan gets one in the center and a fader that is about 3 dB higher, so that it sounds the same. The clip list of the new session also holds two short silent clips.</p>
+<figure class="shot"><img src="img/export-pro-tools-1500.webp" srcset="img/export-pro-tools-1000.webp 1000w, img/export-pro-tools-1500.webp 1500w" sizes="(max-width: 860px) 92vw, 720px" width="1500" height="1000" alt="The list before an export: an instrument track, aux inputs, balance, markers and colors will be missing or different. Export and Cancel are below." loading="lazy"></figure>
 <p>Exported files have not been opened in Pro Tools itself yet.</p>
 <h2 id="import-session-data">Import session data</h2>
 <p><strong>File → Import → Session Data</strong> (Shift+Alt+I) brings tracks of another Bro Tools or Pro Tools session into the open one. The other session is only read.</p>
+<figure class="shot"><img src="img/import-menu-1000.webp" srcset="img/import-menu-1000.webp 1000w" sizes="(max-width: 860px) 92vw, 720px" width="1000" height="760" alt="File → Import with Audio, Audio at Original Time, Session Data and Video." loading="lazy"></figure>
 <ol>
   <li>Pick the session. The <strong>Tracks</strong> tab lists its tracks.</li>
   <li>Click a track to bring it in as a <strong>New Track</strong>, or choose a track that is already here under <strong>Destination</strong>. Only tracks of the same kind and width are offered. <strong>Match All</strong> finds tracks by name: green has exactly the same name, orange a similar one, and blue is new.
@@ -129,6 +131,8 @@ python tools/capture_session.py --saved Song.ptx --audio-folder &quot;Audio File
       <p>On this page</p>
       <a href="#open-a-session">Open a session</a>
       <a href="#pro-tools-sessions">Pro Tools sessions</a>
+      <a href="#export-pro-tools">Export a Pro Tools session</a>
+      <a href="#import-session-data">Import session data</a>
       <a href="#aaf-session-text-and-aiff">AAF, session text and AIFF</a>
       <a href="#host-snapshots">Host snapshots</a>
     </nav>
