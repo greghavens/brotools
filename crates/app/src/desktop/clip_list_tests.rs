@@ -454,6 +454,29 @@ fn a_clip_lands_by_the_edit_mode() -> Result<()> {
     let mut w = listed()?;
     let before = doc(&w).clone();
     let to = at(&w, 0.6, 0);
+    for (keys, expected) in [
+        (start::START, 36000),
+        (
+            start::START | Modifiers::COMMAND | Modifiers::MAC_CMD,
+            12000,
+        ),
+    ] {
+        w.studio.put_insertion(36000);
+        take(&mut w, "Anna", to)?;
+        w.frame(button(to, false, keys));
+        assert_eq!(w.clips(0), [(expected, 0, 24000)]);
+        w.studio.run(Action::Undo(false))?;
+        assert_eq!(doc(&w), &before);
+    }
+    w.studio.put_insertion(1000);
+    take(&mut w, "Anna", to)?;
+    w.frame(button(
+        to,
+        false,
+        start::START | Modifiers::COMMAND | Modifiers::MAC_CMD,
+    ));
+    assert_eq!(doc(&w), &before);
+    assert!(w.studio.held_clips.is_empty());
     drag(&mut w, "Anna", to)?;
     near(w.clips(0)[0].0, 28_800);
     assert_eq!(w.clips(0)[0].2, 24_000);
