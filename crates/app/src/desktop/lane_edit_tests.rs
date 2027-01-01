@@ -789,7 +789,7 @@ fn for_clips() -> Vec<Action> {
     use edits::{Command, Cut, Paint};
     let crossfade = Action::Crossfade {
         batch: true,
-        linear: false,
+        shape: brotools_engine::FadeShape::EqualPower,
     };
     let quantize = midi_ops::Change::Transpose(brotools_engine::Pitch::By(1));
     let mut all = vec![
