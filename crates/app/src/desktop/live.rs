@@ -854,7 +854,8 @@ impl Studio {
     pub(super) fn place(&self) -> Place {
         if self.sync.takes {
             // From where the code is, whatever is selected.
-            return (self.cursor, None, false);
+            let range = self.sync.range.clone();
+            return (self.cursor, range, false);
         }
         let range = self.time_range();
         let range = range.filter(|_| !self.tape.mode.punches());
@@ -935,8 +936,8 @@ impl Studio {
             let end = if length.is_some() { end } else { rest.end()? };
             keylive::silence(&mut rest, self.arm.keys(), start..end.max(start))?;
         }
-        // The loop may reach past the last clip, and so may the click.
-        let clicks = !click::clicking(&doc).is_empty();
+        // The loop may reach past the last clip, and so may the click and timecode.
+        let clicks = !click::clicking(&doc).is_empty() || self.sync.code_output().is_some();
         let least = rest.minimum_frames;
         let own = rest.end()?;
         if looped || clicks {
