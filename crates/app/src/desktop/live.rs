@@ -714,7 +714,15 @@ fn fade(
 /// The key that gives up a running take.
 pub(super) fn cancel_key(i: &mut egui::InputState) -> bool {
     use egui::{Key, KeyboardShortcut, Modifiers};
-    i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Period))
+    // With Shift it ends notes, and no take.
+    let hushes = window::struck(i, Key::Period).is_some_and(|m| m.shift);
+    !hushes && i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Period))
+}
+/// The one for All MIDI Notes Off.
+pub(super) fn hush_key(i: &mut egui::InputState) -> bool {
+    use egui::{Key, KeyboardShortcut, Modifiers};
+    let held = Modifiers::COMMAND | Modifiers::SHIFT;
+    i.consume_shortcut(&KeyboardShortcut::new(held, Key::Period))
 }
 /// The keys that record at once, and stop a running take.
 pub(super) fn record_key(i: &mut egui::InputState) -> bool {
