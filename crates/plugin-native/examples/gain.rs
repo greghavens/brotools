@@ -1,9 +1,11 @@
 //! A plug-in for the tests: half the level, and whatever `BROTOOLS_TEST_PLUGIN`
 //! asks for. It checks that it is called as CLAP demands.
 use clack_extensions::{
-    audio_ports::*, latency::*, note_ports::*, params::*, state::*, tail::*, thread_check::*,
+    audio_ports::*, latency::*, note_ports::*, params::*, preset_discovery::prelude::*, state::*,
+    tail::*, thread_check::*,
 };
 use clack_plugin::{
+    entry::{EntryFactories, EntryLoadError},
     events::event_types::{
         MidiEvent, NoteOffEvent, NoteOnEvent, ParamGestureBeginEvent, ParamGestureEndEvent,
         ParamValueEvent, TransportEvent, TransportFlags,
@@ -14,6 +16,7 @@ use clack_plugin::{
 };
 use std::{
     collections::VecDeque,
+    ffi::CStr,
     io::{Read, Write},
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
@@ -330,6 +333,7 @@ impl Plugin for Gain {
         all.register::<PluginLatency>()
             .register::<PluginAudioPorts>()
             .register::<PluginParams>()
+            .register::<PluginPresetLoad>()
             .register::<PluginTail>();
         if tells::plays() {
             all.register::<PluginNotePorts>();
@@ -605,4 +609,97 @@ fn process_frames(all: &[ChannelPair<f32>]) -> usize {
         _ => 0,
     }
 }
-clack_export_entry!(SinglePluginEntry<Gain>);
+
+impl PluginPresetLoadImpl for Main<'_> {
+    fn load_from_location(
+        &self,
+        location: Location,
+        key: Option<&CStr>,
+    ) -> Result<(), PluginError> {
+        if !matches!(location, Location::Plugin) || !self.0.is_on(true) {
+            return Err(PluginError::Message("unexpected preset request"));
+        }
+        let level = match key {
+            Some(k) if k == c"quiet" => 16_384,
+            Some(k) if k == c"loud" => 131_072,
+            _ => return Err(PluginError::Message("missing preset")),
+        };
+        self.0.level.store(level, Relaxed);
+        Ok(())
+    }
+}
+struct Embedded;
+impl ProviderImpl<'_> for Embedded {
+    fn get_metadata(
+        &mut self,
+        location: Location,
+        receiver: &mut MetadataReceiver,
+    ) -> Result<(), PluginError> {
+        if !matches!(location, Location::Plugin) {
+            return Err(PluginError::Message("unexpected location"));
+        }
+        let gain = UniversalPluginId::clap(c"org.brotools.test.gain");
+        for (name, key, id) in [
+            (
+                c"Unrelated",
+                c"quiet",
+                UniversalPluginId::clap(c"org.example.other"),
+            ),
+            (c"Quiet", c"quiet", gain),
+            (c"Unavailable", c"unknown", gain),
+            (c"Loud", c"loud", gain),
+        ] {
+            receiver
+                .begin_preset(Some(name), Some(key))
+                .map_err(|_| PluginError::Message("preset rejected"))?
+                .add_plugin_id(id);
+        }
+        Ok(())
+    }
+}
+struct Factory(ProviderDescriptor);
+impl PresetDiscoveryFactoryImpl for Factory {
+    fn provider_count(&self) -> u32 {
+        1
+    }
+    fn provider_descriptor(&self, index: u32) -> Option<&ProviderDescriptor> {
+        (index == 0).then_some(&self.0)
+    }
+    fn create_provider<'a>(
+        &'a self,
+        host_info: IndexerInfo<'a>,
+        provider_id: &CStr,
+    ) -> Option<ProviderInstance<'a>> {
+        if self.0.id() != Some(provider_id) {
+            return None;
+        }
+        Some(ProviderInstance::new(host_info, &self.0, |mut indexer| {
+            indexer
+                .declare_location(LocationInfo {
+                    name: c"Built in",
+                    flags: Flags::empty(),
+                    location: Location::Plugin,
+                })
+                .map_err(|_| PluginError::Message("location rejected"))?;
+            Ok(Embedded)
+        }))
+    }
+}
+struct TestEntry {
+    base: SinglePluginEntry<Gain>,
+    presets: PresetDiscoveryFactoryWrapper<Factory>,
+}
+impl Entry for TestEntry {
+    fn new(path: Option<&CStr>) -> Result<Self, EntryLoadError> {
+        let descriptor = ProviderDescriptor::new("org.brotools.test.presets", "Gain presets");
+        Ok(Self {
+            base: SinglePluginEntry::new(path)?,
+            presets: PresetDiscoveryFactoryWrapper::new(Factory(descriptor)),
+        })
+    }
+    fn declare_factories<'a>(&'a self, builder: &mut EntryFactories<'a>) {
+        self.base.declare_factories(builder);
+        builder.register_factory(&self.presets);
+    }
+}
+clack_export_entry!(TestEntry);

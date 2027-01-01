@@ -46,7 +46,7 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         "-p",
         "brotools-plugin-native",
     ]);
-    cargo.args(["--example", "dim", "--example", "soft"]);
+    cargo.args(["--example", "dim", "--example", "soft", "--example", "gain"]);
     let root = built.parent().ok_or("no folder")?;
     assert!(cargo.arg("--target-dir").arg(root).status()?.success());
     let (first, last) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
@@ -64,6 +64,7 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         _ => "Dim.vst3/Contents/x86_64-linux/Dim.so",
     };
     put("dim", dim)?;
+    put("gain", "Gain.clap")?;
     let soft = format!("{first}soft{last}");
     put("soft", &format!("Soft.lv2/{soft}"))?;
     std::fs::write(
@@ -87,6 +88,18 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         name: format.into(),
         ..Foreign::default()
     };
+    let mut gain = new("clap", "org.brotools.test.gain");
+    let embedded = hosts.presets(&list, &gain)?;
+    assert_eq!(
+        embedded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        ["Quiet", "Loud"]
+    );
+    for (preset, level) in embedded.into_iter().zip([16_384u32, 131_072]) {
+        let state = preset.state.ok_or("missing CLAP state")?;
+        assert_eq!(&state.0[4..8], &level.to_le_bytes());
+        gain.state = Some(state.clone());
+        assert_eq!(hosts.whole(&gain, 48_000, false)?, state);
+    }
     let all = list.found().map(|f| f.0);
     let dim = all.into_iter().find(|f| f.name == "Test Dim");
     let mut dim = new("vst3", &dim.ok_or("no VST3 plug-in")?.id);
