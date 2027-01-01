@@ -135,15 +135,16 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, view: &View, own: DelayProps) 
         ui.interact(place, ui.id().with(name), egui::Sense::click())
     };
     // Control and Start, which are Command and Control on a Mac.
-    let bypasses = |ui: &egui::Ui, press: &egui::Response| {
-        press.clicked() && ui.input(|i| i.modifiers.mac_cmd && i.modifiers.ctrl)
+    let bypasses = |press: &egui::Response| {
+        let held = window::click_keys(press);
+        press.clicked() && held.mac_cmd && held.ctrl
     };
     let ink = match view.longest {
         true => ORANGE,
         false => NUMBER,
     };
     let press = number(ui, 0, "dly", color(own.unreported, ink), view.waits.own);
-    to.unreported ^= bypasses(ui, &press);
+    to.unreported ^= bypasses(&press);
     press.context_menu(|ui| {
         ui.checkbox(&mut to.unreported, "Disable Plug-in Delay");
     });
@@ -179,7 +180,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, view: &View, own: DelayProps) 
     let edit = edit.inner;
     // Only what a hand changed is a draft.
     let drawn = edit.changed().then_some(Ask::Offset(value, edit.id));
-    to.offset_off ^= bypasses(ui, &edit);
+    to.offset_off ^= bypasses(&edit);
     edit.context_menu(|ui| {
         ui.checkbox(&mut to.offset_off, "Bypass User Offset");
     });
