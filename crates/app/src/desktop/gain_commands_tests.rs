@@ -150,14 +150,14 @@ fn keys_and_the_icon_reach_clip_gain() -> Result<()> {
     let mut w = tools::tests::Window::new()?;
     let clip = |w: &tools::tests::Window| w.studio.doc.as_ref().unwrap().tracks[0].clips[0].clone();
     let press = |w: &mut tools::tests::Window, key| {
-        let event = Event::Key {
+        let event = |pressed| Event::Key {
             key,
             physical_key: None,
-            pressed: true,
+            pressed,
             repeat: false,
             modifiers: start::START | Modifiers::SHIFT,
         };
-        w.frame(vec![event]);
+        w.frame(vec![event(true), event(false)]);
     };
     w.studio.preferences.usual.gain_step = 13;
     w.studio.pick_clip(0, 0);
