@@ -75,9 +75,10 @@ pub(super) enum Field {
     Depth,
     Channels,
     Date,
+    Tags,
 }
 /// The columns behind the name, and how wide they are.
-const FIELDS: [(Field, &str, f32); 7] = [
+const FIELDS: [(Field, &str, f32); 8] = [
     (Field::Name, "Name", 0.),
     (Field::Kind, "Kind", 104.),
     (Field::Length, "Length", 58.),
@@ -85,6 +86,7 @@ const FIELDS: [(Field, &str, f32); 7] = [
     (Field::Depth, "Bit Depth", 54.),
     (Field::Channels, "Channels", 52.),
     (Field::Date, "Date Modified", 100.),
+    (Field::Tags, "Tags", 90.),
 ];
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub(super) enum How {
@@ -113,6 +115,7 @@ struct Entry {
     changed: Option<SystemTime>,
     /// None for all but audio that can be read.
     facts: Option<Facts>,
+    tags: String,
 }
 /// Minutes and seconds.
 fn length(seconds: f64) -> String {
@@ -136,6 +139,7 @@ impl Entry {
             date: date.unwrap_or_default(),
             changed,
             facts: None,
+            tags: String::new(),
             path,
         }
     }
@@ -148,12 +152,13 @@ impl Entry {
             Field::Depth if self.kind == Kind::Audio("MP3 File") => return None,
             Field::Depth => facts.bits.into(),
             Field::Channels => facts.channels.into(),
-            Field::Name | Field::Kind | Field::Date => return None,
+            Field::Name | Field::Kind | Field::Date | Field::Tags => return None,
         })
     }
     fn text(&self, field: Field) -> String {
         match (field, self.number(field)) {
             (Field::Name, _) => self.name.clone(),
+            (Field::Tags, _) => self.tags.clone(),
             (Field::Kind, _) => self.kind.name().into(),
             (Field::Date, _) => self.date.clone(),
             (Field::Length, Some(n)) => length(n),
@@ -164,6 +169,7 @@ impl Entry {
     fn order(&self, other: &Self, field: Field) -> Ordering {
         match field {
             Field::Name => Ordering::Equal,
+            Field::Tags => self.tags.cmp(&other.tags),
             Field::Kind => self.kind.name().cmp(other.kind.name()),
             Field::Date => self.changed.cmp(&other.changed),
             _ => {
@@ -206,7 +212,7 @@ impl Sought {
         let own = match self.field {
             // A day or a month is enough.
             Field::Date => text.get(..word.len()).map(|own| own.cmp(word)),
-            Field::Name | Field::Kind => Some(text.as_str().cmp(word)),
+            Field::Name | Field::Kind | Field::Tags => Some(text.as_str().cmp(word)),
             field => {
                 let whole = |n: f64| if field == Field::Length { n.floor() } else { n };
                 let both = entry.number(field).zip(self.number());
@@ -252,7 +258,12 @@ impl Search {
     }
     /// Whether it is out already by what needs no look into the file.
     fn rules_out(&self, entry: &Entry) -> bool {
-        let early = |s: &&Sought| matches!(s.field, Field::Name | Field::Kind | Field::Date);
+        let early = |s: &&Sought| {
+            matches!(
+                s.field,
+                Field::Name | Field::Kind | Field::Date | Field::Tags
+            )
+        };
         match self.any {
             true => self.lines.iter().all(|l| early(&l) && !l.holds(entry)),
             false => self.lines.iter().filter(early).any(|l| !l.holds(entry)),
@@ -266,7 +277,13 @@ enum Found {
 }
 /// Lists a folder, or looks for files in it and below it. Links to folders are not
 /// followed below it, so nothing goes in circles.
-fn scan(folder: PathBuf, sought: Option<Search>, stop: &AtomicBool, out: &mpsc::Sender<Found>) {
+fn scan(
+    tags: &SoundTags,
+    folder: PathBuf,
+    sought: Option<Search>,
+    stop: &AtomicBool,
+    out: &mpsc::Sender<Found>,
+) {
     let (mut found, mut count, mut visits) = (Vec::new(), 0, 0);
     let mut sent = Instant::now();
     let mut told = String::new();
@@ -316,6 +333,11 @@ fn scan(folder: PathBuf, sought: Option<Search>, stop: &AtomicBool, out: &mpsc::
                 },
             };
             let mut entry = Entry::new(path, kind, &meta);
+            if matches!(kind, Kind::Audio(_))
+                && let Some(value) = tags.get(&entry.path)
+            {
+                entry.tags.clone_from(value);
+            }
             if sought.as_ref().is_some_and(|s| s.rules_out(&entry)) {
                 continue;
             }
@@ -520,6 +542,7 @@ fn bring(
         Err(e) => Err(discard(&made.files, e)),
     }
 }
+type SoundTags = std::sync::Arc<std::collections::BTreeMap<PathBuf, String>>;
 enum LibraryChange {
     Add(String, PathBuf),
     Rename(usize, String),
@@ -527,6 +550,37 @@ enum LibraryChange {
     Remove(usize),
 }
 impl Studio {
+    fn tag_audio(&mut self, paths: Vec<PathBuf>, text: &str) -> Result<()> {
+        let mut tags = self.preferences.sound_tags.clone();
+        let clean = text
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if clean.len() > 512 || paths.is_empty() {
+            return Err("Select audio and enter up to 512 bytes of tags".into());
+        }
+        let map = std::sync::Arc::make_mut(&mut tags);
+        for path in paths {
+            if !matches!(Kind::of(&path), Some(Kind::Audio(_))) || !path.is_absolute() {
+                return Err("Select audio files only".into());
+            }
+            if clean.is_empty() {
+                map.remove(&path);
+            } else {
+                map.insert(path, clean.clone());
+            }
+        }
+        self.preferences
+            .save("workspace", "tags", serde_json::to_value(map)?)?;
+        self.preferences.sound_tags = tags.clone();
+        for browser in &mut self.workspace.all {
+            browser.tags = tags.clone();
+            browser.search();
+        }
+        Ok(())
+    }
     fn change_library(&mut self, action: LibraryChange) -> Result<()> {
         let mut entries = self.preferences.libraries.clone();
         match action {
@@ -594,6 +648,8 @@ pub(super) struct Workspace {
 /// One window.
 #[derive(Default)]
 struct Browser {
+    tags: SoundTags,
+    pending_tags: String,
     id: u64,
     folder: PathBuf,
     lines: Vec<Line>,
@@ -689,10 +745,11 @@ impl Workspace {
         }
         ctx.request_repaint();
     }
-    fn add(&mut self, folder: PathBuf) {
+    fn add(&mut self, folder: PathBuf, tags: SoundTags) {
         self.count += 1;
         let mut new = Browser {
             id: self.count,
+            tags,
             lines: vec![Line::default()],
             ..Browser::default()
         };
@@ -739,7 +796,8 @@ impl Browser {
         self.told.clear();
         let (folder, sought) = (self.folder.clone(), self.sought.clone());
         // The old one ends with this.
-        let job = Job::new(move |stop, out| scan(folder, sought, stop, out));
+        let tags = self.tags.clone();
+        let job = Job::new(move |stop, out| scan(&tags, folder, sought, stop, out));
         self.scan = job.map_err(|e| self.told = e.to_string()).ok();
     }
     /// Takes in what the threads found.
@@ -1270,7 +1328,8 @@ impl Studio {
         let own = self.path.parent().filter(|p| p.is_absolute());
         let home = || std::env::home_dir().unwrap_or_default();
         let folder = folder.unwrap_or_else(|| own.map_or_else(home, Path::to_owned));
-        self.workspace.add(folder);
+        self.workspace
+            .add(folder, self.preferences.sound_tags.clone());
     }
     /// The keys of the browsers, most of them for the one in front. In a field that is
     /// typed in only a few count. Returns whether there was one.
@@ -1458,6 +1517,7 @@ impl Studio {
         } = &mut self.workspace;
         let mut change = None;
         let libraries = &self.preferences.libraries;
+        let mut tagging = None;
         let (mut closed, mut asked) = (None, None);
         let was = preview.gain;
         let looped = preview.looping;
@@ -1493,6 +1553,43 @@ impl Studio {
                             if let Some(action) = own.libraries(ui, libraries, library_name) {
                                 change = Some(action);
                             }
+                            ui.menu_button("Audio Tags", |ui| {
+                                ui.label("Replace tags on selected audio");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut own.pending_tags)
+                                        .hint_text("Drums, bright"),
+                                );
+                                if ui.button("Load from selection").clicked()
+                                    && let Some(path) = own.chosen.iter().min()
+                                {
+                                    own.pending_tags =
+                                        own.tags.get(path).cloned().unwrap_or_default();
+                                }
+                                let clear = ui.button("Clear tags").clicked();
+                                if clear
+                                    || (!own.pending_tags.trim().is_empty()
+                                        && ui.button("Apply tags").clicked())
+                                {
+                                    let paths = own
+                                        .rows
+                                        .iter()
+                                        .filter(|e| {
+                                            matches!(e.kind, Kind::Audio(_))
+                                                && own.chosen.contains(&e.path)
+                                        })
+                                        .map(|e| e.path.clone())
+                                        .collect();
+                                    tagging = Some((
+                                        paths,
+                                        if clear {
+                                            String::new()
+                                        } else {
+                                            own.pending_tags.clone()
+                                        },
+                                    ));
+                                    ui.close();
+                                }
+                            });
                             let new = own.locations(ui, session.as_deref(), places, libraries);
                             ask = new.or(ask.take());
                         });
@@ -1533,6 +1630,11 @@ impl Studio {
             if own.last == Some(id) {
                 own.lead(None);
             }
+        }
+        if let Some((paths, tags)) = tagging
+            && let Err(error) = self.tag_audio(paths, &tags)
+        {
+            self.status = format!("Audio Tags · {error}");
         }
         if let Some(action) = change {
             if let Err(error) = self.change_library(action) {
