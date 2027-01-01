@@ -2586,33 +2586,10 @@ impl Studio {
             }
             // egui-winit translates system clipboard shortcuts to semantic
             // events. The desktop clipboard receives only an opaque label.
-            let whole = ctx.input(|i| {
-                let held = start::is_held(i.modifiers);
-                let cut = i.events.iter().find_map(|event| match event {
-                    egui::Event::Copy => Some(false),
-                    egui::Event::Cut => Some(true),
-                    _ => None,
-                });
-                cut.filter(|_| held).map(|cut| (cut, i.modifiers.alt))
-            });
-            if let Some((cut, alt)) = whole {
-                // With Alt as well they are for clip effects.
-                if !alt {
-                    self.copy_whole(cut);
-                    self.show_copied(ctx);
-                }
-                return;
-            }
             let transfer = ctx.input(|i| {
                 i.events.iter().find_map(|event| match event {
                     egui::Event::Copy => Some(Action::Copy(false)),
                     egui::Event::Cut => Some(Action::Copy(true)),
-                    // With the guide's Start key it goes into the lane that is
-                    // selected.
-                    egui::Event::Paste(_) if start::is_held(i.modifiers) => {
-                        let how = special::Special::ToCurrent;
-                        Some(edits::Command::Special(how).into())
-                    }
                     egui::Event::Paste(_) => Some(Action::Paste),
                     _ => None,
                 })
@@ -3593,7 +3570,7 @@ impl Studio {
                 {
                     let hit = find(from);
                     // The Selector is the Scrubber while the Start key is held.
-                    let start = start::is_held(now);
+                    let start = start::is_held(start::pressed_with(ui.ctx()));
                     let zone = match self.tool {
                         tools::Tool::Select if start => tools::Zone::Scrub,
                         tool => tools::zone(tool, hit.map(|h| h.1), from),
@@ -4340,8 +4317,8 @@ pub(crate) fn blank() -> Session {
     }
 }
 impl eframe::App for Studio {
-    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
-        start::tell(input);
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        start::tell(ctx, input);
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_window(frame);
