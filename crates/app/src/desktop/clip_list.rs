@@ -421,22 +421,17 @@ impl Bin {
 fn definitions_to(project: &Path, rate: u32, clips: &[Clip], path: &Path) -> Result<()> {
     let parent = path.parent().ok_or("choose a folder")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    #[derive(serde::Serialize)]
-    struct Definitions<'a> {
-        version: u8,
-        sample_rate: u32,
-        media_root: &'a Path,
-        clips: &'a [Clip],
-    }
-    serde_json::to_writer_pretty(
-        &mut temp,
-        &Definitions {
-            version: 1,
-            sample_rate: rate,
-            media_root: folder_of(project),
-            clips,
-        },
-    )?;
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(temp.as_file_mut());
+    out.write_all(br#"{"version":1,"sample_rate":"#)?;
+    serde_json::to_writer(&mut out, &rate)?;
+    out.write_all(br#","media_root":"#)?;
+    serde_json::to_writer(&mut out, folder_of(project))?;
+    out.write_all(br#","clips":"#)?;
+    serde_json::to_writer_pretty(&mut out, clips)?;
+    out.write_all(b"}")?;
+    out.flush()?;
+    drop(out);
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path)?;
     Ok(())
