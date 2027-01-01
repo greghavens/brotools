@@ -19,6 +19,8 @@ pub(super) struct KeyTake {
     ears: Ears,
     pub filter: input_filter::Filter,
     recording_filter: input_filter::Filter,
+    wait_from: Option<Instant>,
+    excluded_trigger: Option<Instant>,
     /// MIDI Merge. Without it a take replaces what is there.
     pub merge: bool,
     pub release: Merge,
@@ -86,12 +88,26 @@ impl KeyTake {
                 bytes,
             }
         });
-        self.ears.hear(all);
+        self.ears.hear_if(all, |p| {
+            let keep = self.recording_filter.accepts(p.bytes);
+            if !keep && self.wait_from.is_some_and(|from| p.at >= from) && wait::begins(&p.bytes) {
+                self.excluded_trigger =
+                    Some(self.excluded_trigger.map_or(p.at, |old| old.min(p.at)));
+            }
+            keep
+        });
     }
     /// A take begins, or the wait for the first note of one.
     pub fn begin(&mut self) {
         self.recording_filter = self.filter;
-        self.ears.begin();
+        self.wait_from = None;
+        self.excluded_trigger = None;
+        self.ears
+            .begin_if(|p| self.recording_filter.accepts(p.bytes));
+    }
+    pub fn wait_from(&mut self, from: Instant) {
+        self.wait_from = Some(from);
+        self.excluded_trigger = None;
     }
     #[cfg(test)]
     pub fn kept(&mut self) -> usize {
@@ -118,7 +134,7 @@ impl KeyTake {
         way: &Way,
         clock: impl Fn(Instant) -> i64,
     ) -> Result<Told> {
-        let (mut take, full) = match self.ears.finish() {
+        let (take, full) = match self.ears.finish() {
             Ok(take) => (take, false),
             Err(take) => (take, true),
         };
@@ -129,10 +145,10 @@ impl KeyTake {
         // Only now is everything here, in the order it was played.
         let first = way.first.as_ref().and_then(|(from, _)| {
             let mut could = take.iter().filter(|p| p.at >= *from);
-            could.find(|p| wait::begins(&p.bytes)).map(|p| p.at)
+            let accepted = could.find(|p| wait::begins(&p.bytes)).map(|p| p.at);
+            let excluded = self.excluded_trigger.filter(|at| at >= from);
+            accepted.into_iter().chain(excluded).min()
         });
-        // A filtered event can still be the one that started the transport.
-        take.retain(|p| self.recording_filter.accepts(p.bytes));
         let bar = Score::compile(doc)?.frame_at_tick(0)?;
         let how = Overdub::Merge(way.release);
         for (i, lane) in lanes {
