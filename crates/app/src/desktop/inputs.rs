@@ -31,6 +31,7 @@ struct Panel {
 #[derive(Default)]
 pub(super) struct Inputs {
     keys: Option<Keyboards>,
+    latest: Option<brotools_surface::keys::Message>,
     on: Vec<String>,
     panel: Option<Panel>,
     /// A list that was asked for. One at a time, also if the window closes.
@@ -109,8 +110,32 @@ impl Inputs {
         let played = self.keys.as_ref().map(Keyboards::hear).unwrap_or_default();
         #[cfg(test)]
         let played = [std::mem::take(&mut self.fake), played].concat();
+        if let Some(last) = played.last() {
+            self.latest = Some(last.clone());
+        }
         self.take.hear(&played);
         played
+    }
+    pub fn display(&self) -> Option<(&str, String)> {
+        let last = self.latest.as_ref()?;
+        let bytes = last.bytes();
+        let (channel, a, b) = (
+            1 + (bytes[0] & 15),
+            bytes[1],
+            bytes.get(2).copied().unwrap_or_default(),
+        );
+        let message = match bytes[0] >> 4 {
+            8 => format!("Off {a} · {b}"),
+            9 if b == 0 => format!("Off {a} · 0"),
+            9 => format!("On {a} · {b}"),
+            10 => format!("Key {a} · {b}"),
+            11 => format!("CC {a} · {b}"),
+            12 => format!("Program {a}"),
+            13 => format!("Pressure {a}"),
+            14 => format!("Bend {}", i32::from(a) + 128 * i32::from(b) - 8192),
+            _ => return None,
+        };
+        Some((&last.port, format!("Ch {channel}   {message}")))
     }
     fn look(&mut self, panel: &mut Panel, ctx: &egui::Context) {
         match self.asked.as_ref().map(Receiver::try_recv) {
@@ -424,6 +449,24 @@ mod tests {
             heard = rig.studio.inputs.hear();
         }
         assert_eq!(heard[0].bytes(), [0x90, 60, 100]);
+        assert_eq!(
+            rig.studio.inputs.display(),
+            Some(("Upper", "Ch 1   On 60 · 100".into()))
+        );
+        for (bytes, expected) in [
+            (&[0xcf, 7][..], "Ch 16   Program 7"),
+            (&[0xe2, 0, 64][..], "Ch 3   Bend 0"),
+            (&[0x90, 60, 0][..], "Ch 1   Off 60 · 0"),
+        ] {
+            rig.studio.inputs.fake.push(
+                brotools_surface::keys::Message::new("Upper", Instant::now(), bytes).unwrap(),
+            );
+            assert_eq!(rig.studio.inputs.hear()[0].bytes(), bytes);
+            assert_eq!(
+                rig.studio.inputs.display(),
+                Some(("Upper", expected.into()))
+            );
+        }
         // Cancel keeps things as they were.
         rig.click("Lower");
         rig.click("Upper");
