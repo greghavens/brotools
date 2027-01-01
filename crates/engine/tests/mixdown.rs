@@ -250,6 +250,14 @@ fn master_faders_set_the_level_of_their_paths_ahead_of_their_plug_ins() -> Resul
         assert_eq!(data["source_track_indices"], serde_json::json!(indices));
         assert_eq!(data["path"], label);
         assert_eq!(data["start_frame"], 100);
+        assert_eq!(data["stems"][0]["label"], printed.tracks[0].name);
+        if label == "Cans" {
+            // Room contributes its upstream mix once, beside a direct send.
+            near(
+                &play(&printed, &file, 1200, 100)?[0],
+                &frames(&whole[1])[100..1300],
+            );
+        }
         assert!(
             doc.print_path_stems(&path, &dir, source, None, &mut MediaPool::default())
                 .is_err()
@@ -287,6 +295,17 @@ fn stems_of_any_path_add_up_to_it() -> Result<()> {
     let mut stems = options(dir.path(), "Stem", sources);
     stems.stems = true;
     let parts = bounce(&doc, &path, &stems)?;
+    let mut twins = doc.clone();
+    twins.tracks[1].name = twins.tracks[0].name.clone();
+    let printed = twins.print_path_stems(
+        &path,
+        &dir.path().join("Twins"),
+        MixSource::Bus(2),
+        None,
+        &mut MediaPool::default(),
+    )?;
+    let tracks = Session::load(&printed)?.tracks;
+    assert_ne!(tracks[0].name, tracks[1].name);
     let names = [
         "Master_T2_1",
         "Master_Room_2",
