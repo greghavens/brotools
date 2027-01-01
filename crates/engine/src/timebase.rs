@@ -1085,7 +1085,7 @@ impl<'a> Course<'a> {
     }
 }
 /// No two points may come to one frame that were apart.
-fn shift_line(line: &[u64], go: &impl Fn(u64) -> Result<u64>) -> Result<Vec<u64>> {
+pub(super) fn shift_line(line: &[u64], go: &impl Fn(u64) -> Result<u64>) -> Result<Vec<u64>> {
     let mut out = Vec::<u64>::with_capacity(line.len());
     for (n, &frame) in line.iter().enumerate() {
         let least = n.checked_sub(1).map_or(0, |last| {
