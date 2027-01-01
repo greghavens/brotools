@@ -197,8 +197,11 @@ impl Studio {
     /// What passes before the session plays from `at`.
     pub(super) fn count_in(&mut self, doc: &Session, at: u64) -> stage::Count {
         if self.sync.takes {
-            // The code is not kept waiting.
-            return Default::default();
+            // Its first frame comes exactly where the code has it.
+            return stage::Count {
+                due: self.sync.due,
+                ..Default::default()
+            };
         }
         let bars = Bars::new(doc, &self.score);
         let (beats, frames) = self.count.beats(at, self.click.records, &bars);
