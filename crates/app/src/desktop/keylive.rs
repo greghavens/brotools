@@ -60,7 +60,7 @@ impl Plan {
     /// Frames between the start of the take and what is heard now, below zero
     /// ahead of it.
     fn heard(&self) -> i64 {
-        let ahead = self.clock.rolls[0] as i64;
+        let ahead = self.clock.before() as i64;
         let given = (self.clock.asked() as i64).saturating_sub(ahead);
         let heard = self.clock.place().map_or(-ahead, |place| place(now()));
         heard.max(-ahead).min(given)
@@ -68,7 +68,7 @@ impl Plan {
     /// Where it ended, counted in the same way.
     fn end(&self) -> i64 {
         let all = self.clock.span().min(self.clock.asked());
-        (all as i64).saturating_sub(self.clock.rolls[0] as i64)
+        (all as i64).saturating_sub(self.clock.before() as i64)
     }
 }
 
@@ -221,7 +221,7 @@ impl Solo {
         let Ok(on) = u64::try_from(heard) else {
             // The timeline stands still during the count-off.
             let clock = &self.plan.clock;
-            let roll = clock.rolls[0].saturating_sub(clock.counted);
+            let roll = clock.before().saturating_sub(clock.held());
             return (start - heard.unsigned_abs().min(roll), Some((1, 1)));
         };
         match length.filter(|&n| n > 0) {
@@ -241,7 +241,7 @@ impl Solo {
         let clock = &self.plan.clock;
         let planned = self.plan.length.filter(|_| !self.plan.looped);
         // As it was planned for the output.
-        let whole = |n: u64| clock.rolls[0].saturating_add(n).saturating_add(self.after);
+        let whole = |n: u64| clock.before().saturating_add(n).saturating_add(self.after);
         let whole = planned.map(whole);
         let gone = clock.left() || clock.lost();
         let Some(end) = gone.then(|| clock.span()).or(whole) else {
@@ -254,7 +254,7 @@ impl Solo {
         self.ended.set(Some(since));
         // What a keyboard sent by then may still be on its way.
         let way = i64::from(clock.rate() / 50);
-        let end = i64::try_from(end.saturating_sub(clock.rolls[0])).unwrap_or(i64::MAX);
+        let end = i64::try_from(end.saturating_sub(clock.before())).unwrap_or(i64::MAX);
         let end = end.saturating_add(way);
         since.elapsed() >= LATE || clock.place().is_none_or(|place| place(now()) >= end)
     }
@@ -290,7 +290,7 @@ impl Reel {
             Self::Audio(take) => take.early(),
             Self::Keys(take) => {
                 let end = take.plan.end().min(take.plan.heard());
-                take.plan.clock.rolls[0] > 0 && end <= 0
+                take.plan.clock.before() > 0 && end <= 0
             }
         }
     }
@@ -306,8 +306,8 @@ impl Reel {
             Self::Audio(take) => take.counting(),
             Self::Keys(take) => {
                 let clock = &take.plan.clock;
-                let played = take.plan.heard() + clock.rolls[0] as i64;
-                played < clock.counted as i64
+                let played = take.plan.heard() + clock.before() as i64;
+                played < clock.held() as i64
             }
         }
     }
