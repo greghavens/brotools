@@ -39,6 +39,29 @@ impl MidiDynamics {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MidiLength {
+    #[default]
+    Scale,
+    Set,
+    Add,
+    Subtract,
+    Gap,
+    Overlap,
+}
+impl MidiLength {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scale => "Scale",
+            Self::Set => "Set",
+            Self::Add => "Add",
+            Self::Subtract => "Subtract",
+            Self::Gap => "Legato gap",
+            Self::Overlap => "Legato overlap",
+        }
+    }
+}
 /// Grid is a note denominator (zero disables it). Delay uses 960 ticks per quarter.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -53,6 +76,10 @@ pub struct MidiProperties {
     pub include: Option<u8>,
     pub random: u8,
     pub duration: u16,
+    pub length_mode: MidiLength,
+    pub length_ticks: u32,
+    pub minimum_ticks: Option<u32>,
+    pub maximum_ticks: Option<u32>,
     pub delay: i32,
     #[serde(skip_serializing_if = "MidiDynamics::plain")]
     pub dynamics: MidiDynamics,
@@ -72,6 +99,10 @@ impl Default for MidiProperties {
             include: None,
             random: 0,
             duration: 100,
+            length_mode: MidiLength::Scale,
+            length_ticks: 240,
+            minimum_ticks: None,
+            maximum_ticks: None,
             delay: 0,
             dynamics: MidiDynamics::default(),
             velocity: 0,
@@ -100,6 +131,13 @@ impl MidiProperties {
                 .tuplet
                 .is_some_and(|(notes, beats)| notes == 0 || beats == 0)
             || !(1..=400).contains(&self.duration)
+            || self.minimum_ticks == Some(0)
+            || self.maximum_ticks == Some(0)
+            || self
+                .minimum_ticks
+                .zip(self.maximum_ticks)
+                .is_some_and(|(a, b)| a > b)
+            || (self.length_mode == MidiLength::Set && self.length_ticks == 0)
             || self.delay.unsigned_abs() > 38400
             || self.transpose.unsigned_abs() > 127
             || !self.dynamics.valid()
@@ -260,7 +298,10 @@ impl Session {
         }
         self.perform_on(&notes, |_, ppq, sheet, selected| {
             let ticks = f64::from(ppq) / 960.;
+            let resolution = ppq;
             let ppq = i128::from(ppq);
+            let mut lengths = Vec::new();
+            let mut needs_next = false;
             for &i in selected {
                 let note = &mut sheet.notes[i];
                 let index = overrides.partition_point(|(r, _)| r.end <= note.start);
@@ -289,8 +330,8 @@ impl Session {
                     tick = (cell * beat + grid / 2) / grid;
                 }
                 let length = i128::from(note.stop - note.start);
-                let scaled = (length * i128::from(controls.duration) + 50) / 100;
-                let length = if length > 0 { scaled.max(1) } else { 0 };
+                needs_next |= matches!(controls.length_mode, MidiLength::Gap | MidiLength::Overlap);
+                lengths.push((i, controls));
                 note.start = u64::try_from(tick + delay)
                     .map_err(|_| "MIDI delay goes outside the timeline")?;
                 note.stop = u64::try_from(tick + delay + length)
@@ -301,6 +342,39 @@ impl Session {
                 }
                 note.key.1 = key as u8;
                 note.velocity = controls.dynamics.apply(note.velocity, controls.velocity);
+            }
+            let next =
+                needs_next.then(|| super::performance::legato(sheet, selected, 0, resolution));
+            let own = |ticks: u32| (i128::from(ticks) * ppq + 480) / 960;
+            for (i, p) in lengths {
+                let note = &mut sheet.notes[i];
+                let length = i128::from(note.stop - note.start);
+                let amount = own(p.length_ticks);
+                let projected = match p.length_mode {
+                    MidiLength::Scale => (length * i128::from(p.duration) + 50) / 100,
+                    MidiLength::Set => amount,
+                    MidiLength::Add => length + amount,
+                    MidiLength::Subtract => length - amount,
+                    MidiLength::Gap | MidiLength::Overlap => next
+                        .as_ref()
+                        .and_then(|ends| ends.get(&i))
+                        .map_or(length, |end| {
+                            let distance = i128::from(*end - note.start);
+                            if p.length_mode == MidiLength::Gap {
+                                distance - amount
+                            } else {
+                                distance + amount
+                            }
+                        }),
+                };
+                let low = p.minimum_ticks.map_or(0, own);
+                let high = p.maximum_ticks.map_or(i128::MAX, own);
+                let least = i128::from(
+                    length > 0 || p.minimum_ticks.is_some() || p.length_mode != MidiLength::Scale,
+                );
+                let length = projected.clamp(low, high).max(least);
+                note.stop = u64::try_from(i128::from(note.start) + length)
+                    .map_err(|_| "MIDI duration exceeds the timeline")?;
             }
             Ok(())
         })
