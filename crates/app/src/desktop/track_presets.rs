@@ -187,6 +187,37 @@ pub(super) fn check_bundle(studio: &mut Studio, root: &Path) -> Result<()> {
     let together = folders.extract(grouped, [folder].into(), None)?;
     assert_eq!(together.tracks.len(), 2);
     assert_eq!(together.members(0), [1].into());
+    let mut performance = original.clone();
+    let midi = performance.tracks[1].midi.as_mut().unwrap();
+    let events = Arc::make_mut(&mut midi.events);
+    let on = events[1].clone();
+    let off = events[2].clone();
+    events.truncate(1);
+    for tick in [0, 480, 960] {
+        events.push(brotools_engine::midi::Event { tick, ..on.clone() });
+        events.push(brotools_engine::midi::Event {
+            tick: tick + 120,
+            ..off.clone()
+        });
+    }
+    events.push(brotools_engine::midi::Event {
+        tick: 1440,
+        status: 0xff,
+        meta: Some(0x2f),
+        data: vec![],
+        was: None,
+    });
+    let clock = brotools_engine::midi::Score::compile(&performance)?;
+    let selection = clock.frame_at_tick(480)?..clock.frame_at_tick(960)?;
+    let part = Presets {
+        midi: true,
+        range: true,
+        ..Default::default()
+    }
+    .extract(performance, [1].into(), Some(selection.clone()))?;
+    let score = brotools_engine::midi::Score::compile(&part)?;
+    assert_eq!(score.notes[0].len(), 1);
+    assert_eq!(score.notes[0][0].start, selection.start);
     let path = w.destination(root)?;
     let cut = w.extract(original.clone(), [0].into(), Some(240..480))?;
     assert_eq!(cut.tracks.len(), 1);
