@@ -272,9 +272,21 @@ fn a_session_becomes_a_new_ptx_session() {
             opened.session.sample_rate,
             480,
         );
-        opened.session.tracks[0]
-            .clips
-            .push(clip(&name, 960, 0, 480));
+        let mut cut = clip(&name, 960, 0, 480);
+        if channels == 1 {
+            let right = file.with_file_name("Right.wav");
+            take(
+                &right,
+                (1, bits, hound::SampleFormat::Int),
+                opened.session.sample_rate,
+                480,
+            );
+            cut.right = Some(brotools_engine::Side {
+                media: "Audio Files/Right.wav".into(),
+                sha256: None,
+            });
+        }
+        opened.session.tracks[0].clips.push(cut);
         opened.session.bind_media(&opened.project).unwrap();
         let out = opened.original.unwrap().rewrite(&opened.session).unwrap();
         if fits {
@@ -295,7 +307,14 @@ fn a_session_becomes_a_new_ptx_session() {
         }
         assert!(fs::read(path).unwrap() == raw);
     };
-    record(&empty_path, 1, 24, false);
+    // The no-track export has a bus. Give this one an empty audio track.
+    let mut blank = now.clone();
+    blank.tracks = vec![now.tracks[1].clone()];
+    blank.tracks[0].clips.clear();
+    let blank_path = dir.path().join("Armed");
+    let made = as_built(|| export(&blank, (&project, &MediaPool::default()), &blank_path)).unwrap();
+    assert_eq!(made.missing, []);
+    record(&made.finish().unwrap(), 2, 24, false);
 
     // A real recording can have the same name and length as an old template.
     for (folder, silent) in [("Short", false), ("Silent", true)] {
