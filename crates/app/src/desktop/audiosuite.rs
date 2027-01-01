@@ -808,6 +808,9 @@ impl Studio {
             .with_max_inner_size(vec2(size.x, 2_000.))
             .with_always_on_top();
         let id = egui::ViewportId::from_hash_of(("audiosuite", own.id));
+        let Some(builder) = window::placed(ctx, id.0, size, builder) else {
+            return true;
+        };
         ctx.show_viewport_immediate(id, builder, |ctx, class| {
             if class == egui::ViewportClass::Embedded {
                 let mut open = true;
@@ -821,6 +824,8 @@ impl Studio {
                 return open;
             }
             start::tell_window(ctx);
+            window::note_place(ctx, id.0, size);
+            window::float_keys(ctx);
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(BAR))
                 .show(ctx, |ui| {
