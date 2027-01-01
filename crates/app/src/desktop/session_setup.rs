@@ -375,6 +375,64 @@ mod tests {
     }
 
     #[test]
+    fn film_can_have_its_own_rate_and_zero() -> Result<()> {
+        use edit_dialogs::Dialog;
+        let (mut studio, _dir) = studio()?;
+        let ctx = egui::Context::default();
+        click(&ctx, &mut studio, "24 fps");
+        click(&ctx, &mut studio, "23.976 fps");
+        assert_eq!(
+            studio.doc.as_ref().unwrap().grouping.film.rate.name(),
+            "23.976"
+        );
+        studio.setup.open = false;
+        studio.cursor = 200;
+        studio.span = Some(tools::Span::over(0..=0, &(3500..8000)));
+        studio.ask_film_position();
+        let submit = |studio: &mut Studio, key| {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![event],
+                    ..Default::default()
+                },
+                |ctx| studio.edit_dialog(ctx),
+            );
+        };
+        let Some(Dialog::FilmPosition { sample, text }) = &mut studio.editing.dialog else {
+            panic!()
+        };
+        assert_eq!((*sample, text.as_str()), (4004, "0+02"));
+        *text = "0+16".into();
+        submit(&mut studio, egui::Key::Enter);
+        assert_eq!(studio.doc.as_ref().unwrap().grouping.film.offset, 0);
+        let Some(Dialog::FilmPosition { text, .. }) = &mut studio.editing.dialog else {
+            panic!()
+        };
+        *text = "-0+01".into();
+        submit(&mut studio, egui::Key::Enter);
+        let doc = studio.doc.as_ref().unwrap();
+        assert_eq!(doc.grouping.film.offset, -3);
+        let restored: Session = serde_json::from_slice(&serde_json::to_vec(doc)?)?;
+        assert_eq!(restored.grouping.film, doc.grouping.film);
+        assert_eq!(doc.tracks[0].clips[0].start, 0);
+        assert_eq!(code(&studio), "30 00:00:00:00");
+        assert_eq!(studio.cursor, 200);
+        assert_eq!(studio.timeline_range(), Some(3500..8000));
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.doc.as_ref().unwrap().grouping.film.offset, 0);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.doc.as_ref().unwrap().grouping.film, Film::default());
+        Ok(())
+    }
+
+    #[test]
     fn the_rate_and_the_start_change_and_undo_takes_them_back() -> Result<()> {
         let (mut studio, _dir) = studio()?;
         let ctx = egui::Context::default();
