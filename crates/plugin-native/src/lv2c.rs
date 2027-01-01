@@ -440,8 +440,9 @@ unsafe extern "C" fn retrieve(
 /// of each can wait. What does not fit is refused, and the plug-in is told so.
 const LONG: usize = 8 << 10;
 const MANY: usize = 64;
-/// How many answers a block gives back. The rest comes with the next one. For a file this
-/// also counts the questions, and how many can come out of one another.
+/// How many answers a block gives back. The rest comes with the next one. For a file all
+/// come back at once: so many questions and answers fit into a block, and so many questions
+/// can come out of one another. More than that is the end of the file.
 const ANSWERS: u32 = 16;
 const OFFLINE: u32 = 1024;
 const DEEP: u32 = 8;
@@ -535,6 +536,8 @@ struct Ahead {
     asked: Cell<u64>,
     left: Cell<u32>,
     deep: Cell<u32>,
+    /// Something of a block for a file did not fit.
+    spent: Cell<bool>,
 }
 // SAFETY: two never have `audio` at once: `schedule` refuses everybody but the thread that
 // is in `run` or `restore`, and `lv2.rs` keeps to one of these at a time. What it leads to
@@ -547,7 +550,8 @@ unsafe impl Sync for Work {}
 impl Work {
     fn new(plugin: NonNull<c_void>, table: &'static WorkerInterface, offline: bool) -> Self {
         let (ask, asked) = RingBuffer::new(MANY);
-        let (answer, answers) = RingBuffer::new(MANY);
+        let room = if offline { OFFLINE as usize } else { MANY };
+        let (answer, answers) = RingBuffer::new(room);
         Self {
             plugin,
             table,
@@ -557,6 +561,7 @@ impl Work {
                 asked: Cell::new(0),
                 left: Cell::new(0),
                 deep: Cell::new(0),
+                spent: Cell::new(false),
             },
             behind: Mutex::new((asked, answer)),
             worker: OnceLock::new(),
@@ -599,15 +604,27 @@ impl Work {
             }
         }
     }
-    /// Gives back what is answered by now, as far as this block may.
+    /// Counts a question or an answer for a file, if it still fits into the block.
+    fn spend(&self) -> bool {
+        let left = self.audio.left.get().checked_sub(1);
+        self.audio.left.set(left.unwrap_or(0));
+        self.audio
+            .spent
+            .set(self.audio.spent.get() || left.is_none());
+        left.is_some()
+    }
+    /// Gives back what is answered by now, as far as this block may. For a file all of it
+    /// has counted already.
     fn answer(&self) {
         let Some(response) = self.table.response else {
             return;
         };
-        while let Some(left) = self.audio.left.get().checked_sub(1) {
+        while self.offline || self.audio.left.get() > 0 {
             let next = self.audio.ways.borrow_mut().1.pop();
             let Ok(next) = next else { break };
-            self.audio.left.set(left);
+            if !self.offline {
+                self.audio.left.update(|n| n - 1);
+            }
             // SAFETY: the same.
             #[allow(unsafe_code)]
             unsafe {
@@ -655,6 +672,10 @@ unsafe extern "C" fn respond(this: This, size: u32, data: *const c_void) -> i32 
         return why;
     }
     let (own, next) = unsafe { (&*own, Parcel::copy(size, data)) };
+    // Here the thread of the audio does the work.
+    if own.offline && !own.spend() {
+        return FULL;
+    }
     let sent = lock(&own.behind).1.push(next);
     sent.map_or(FULL, |()| DONE)
 }
@@ -684,11 +705,13 @@ unsafe extern "C" fn schedule(this: This, size: u32, data: *const c_void) -> i32
         return FULL;
     }
     if own.offline {
-        let (left, deep) = (audio.left.get(), audio.deep.get());
-        if left == 0 || deep == DEEP {
+        let deep = audio.deep.get();
+        if deep == DEEP {
+            audio.spent.set(true);
+        }
+        if deep == DEEP || !own.spend() {
             return FULL;
         }
-        audio.left.set(left - 1);
         audio.deep.set(deep + 1);
         let done = own.work(size, data);
         own.answer();
@@ -812,12 +835,17 @@ impl Instance {
     pub fn deactivate(&self) {
         call!(self, deactivate);
     }
-    /// An error if its work does not come to an end.
+    /// An error if its work does not come to an end, or not all of it got into a file.
     pub fn run(&self, frames: usize) -> Result<()> {
         let run = || call!(self, run, frames as u32);
         match &self.work {
             Some(work) if work.hangs() => return Err("its work does not end".into()),
-            Some(work) if work.offline => work.around(In::Run, OFFLINE, run),
+            Some(work) if work.offline => {
+                work.around(In::Run, OFFLINE, run);
+                if work.audio.spent.take() {
+                    return Err("its work asks for too much more work at once".into());
+                }
+            }
             Some(work) => work.around(In::Run, ANSWERS, run),
             None => run(),
         }
@@ -892,7 +920,10 @@ impl Instance {
             return Err("there are too many names".into());
         }
         let from = (&raw const back).cast_mut().cast();
-        let _stay = self.work.as_ref().map(|w| Stay::new(w, In::Restore));
+        let _stay = self.work.as_ref().map(|w| {
+            w.audio.left.set(OFFLINE);
+            Stay::new(w, In::Restore)
+        });
         // SAFETY: `back` is there for longer than the call.
         #[allow(unsafe_code)]
         let done = unsafe { restore(self.this.as_ptr(), retrieve, from, 0, self.given.as_ptr()) };
