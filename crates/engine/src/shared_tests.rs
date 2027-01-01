@@ -381,3 +381,111 @@ fn a_shared_session_has_one_tempo_and_the_same_folders_and_groups() -> Result<()
     assert_eq!(board.said.len(), 1);
     Ok(())
 }
+
+#[test]
+fn shared_video_follows_content_and_keeps_local_changes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("Share");
+    create(&folder, "Session", 48000)?;
+    let (source, mut ann) = begin(dir.path(), "Ann", &folder)?;
+    let (target, mut ben) = begin(dir.path(), "Ben", &folder)?;
+    let mut reader = Reader::default();
+    let local = parent(&source).join("Private movie.MOV");
+    fs::write(&local, b"synthetic movie bytes")?;
+    let mut shot = Video {
+        name: "Scene".into(),
+        clips: vec![],
+        offline: false,
+        pictures: true,
+    };
+    let timing = video::Timing {
+        clock: 25,
+        boundaries: vec![0, 1, 3, 4],
+    };
+    shot.clips.push(Shot {
+        media: local.clone(),
+        start: 500,
+        first: 0,
+        count: 3,
+        whole: 3,
+        pace: [25, 1],
+        timing: Some(Arc::new(timing)),
+        muted: false,
+    });
+    let mut mask = shot.clips[0].clone();
+    mask.start = 2200;
+    mask.count = 1;
+    mask.muted = true;
+    shot.clips.push(mask);
+    ann.video = Some(Box::new(shot));
+    let stake = ann.post_video(&source, None, &mut reader)?;
+    ann.set_thing(stake.clone())?;
+    let first = stake.base.unwrap();
+    let board = reader.read(&folder)?;
+    let version = board.version(&first).unwrap().clone();
+    assert_eq!(version.media.len(), 1);
+    assert!(!serde_json::to_string(&version)?.contains("Private movie"));
+    let mut wrong = version.clone();
+    if let Some(Thing::Video(Some(track))) = &mut wrong.thing {
+        track.clips[0].media = "../other.mov".into();
+    }
+    assert!(wrong.local_video().is_err());
+    let media = folder.join(MEDIA).join(version.media[0].file());
+    let mut pool = MediaPool::default();
+    fs::write(&media, b"altered movie bytes")?;
+    assert!(ben.fetch_track(&target, &version, &mut pool).is_err());
+    fs::copy(&local, &media)?;
+    let tracks = ben
+        .fetch_track(&target, &version, &mut pool)
+        .map_err(|e| e.why().to_owned())?;
+    let incoming = Arrived {
+        id: first.clone(),
+        version,
+        tracks,
+        from: None,
+        apart: false,
+        over: None,
+    };
+    assert!(
+        ben.load_tracks(vec![incoming], &target, &mut pool)
+            .is_empty()
+    );
+    let imported = ben.video.as_ref().unwrap();
+    assert_eq!(imported.clips.len(), 2);
+    assert_eq!(imported.at(2300, 48000), None);
+    assert_eq!(
+        imported.clips[0].timing,
+        ann.video.as_ref().unwrap().clips[0].timing
+    );
+    let copy = video::movie_file(&imported.clips[0].media, &target);
+    assert!(copy.starts_with(parent(&target)));
+    assert_eq!(fs::read(&local)?, fs::read(&copy)?);
+    assert!(!ben.is_thing_unposted(VIDEO));
+    ann.video = None;
+    let next = ann
+        .post_video(&source, Some(first.clone()), &mut reader)?
+        .base
+        .unwrap();
+    let board = reader.read(&folder)?;
+    let version = board.version(&next).unwrap().clone();
+    ben.video.as_mut().unwrap().clips[0].start += 1;
+    let load = |over| Arrived {
+        id: next.clone(),
+        version: version.clone(),
+        tracks: vec![],
+        from: Some(first.clone()),
+        apart: false,
+        over,
+    };
+    assert_eq!(
+        ben.load_tracks(vec![load(None)], &target, &mut pool).len(),
+        1
+    );
+    let over = ben.seen_digest(VIDEO)?;
+    assert!(
+        ben.load_tracks(vec![load(Some(over))], &target, &mut pool)
+            .is_empty()
+    );
+    assert!(ben.video.is_none() && copy.is_file() && media.is_file());
+    Ok(())
+}
