@@ -144,6 +144,30 @@ pub(super) struct Clock {
     pub segments: Vec<(u64, u128, u32)>,
 }
 
+/// An immutable tempo map for MIDI clock workers, without note or cue data.
+#[derive(Clone, PartialEq)]
+pub struct BeatClock(Clock);
+impl Score {
+    pub fn beat_clock(&self, rate: u32) -> BeatClock {
+        BeatClock(self.timing(rate))
+    }
+}
+impl BeatClock {
+    /// MIDI timing clocks since the first tick, including fractional clocks.
+    /// Extend the opening tempo backwards through any lead-in.
+    pub fn phase(&self, frame: u64) -> f64 {
+        let c = &self.0;
+        let elapsed = (i128::from(frame) - i128::from(c.start)) * i128::from(c.ppq) * 1_000_000;
+        let rate = u128::from(c.rate.max(1));
+        let i = c
+            .segments
+            .partition_point(|s| s.1.saturating_mul(rate) <= elapsed.max(0) as u128);
+        let (tick, base, tempo) = c.segments[i.saturating_sub(1)];
+        let since = elapsed - (base * rate) as i128;
+        let ticks = tick as f64 + since as f64 / (rate as f64 * f64::from(tempo.max(1)));
+        ticks * 24. / f64::from(c.ppq.max(1))
+    }
+}
 impl Clock {
     fn new(doc: &Session) -> Result<Option<Self>> {
         let mut division = None;
