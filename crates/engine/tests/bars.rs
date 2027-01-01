@@ -409,6 +409,35 @@ fn at(bar: u64, beat: u32) -> Place {
     Place { bar, beat, tick }
 }
 #[test]
+fn mixed_clip_groups_keep_their_edges_when_time_changes() -> Result<()> {
+    let mut doc = session(48000);
+    doc.show_note_clips(1, true)?;
+    doc.settle(None)?;
+    let before = doc.clone();
+    doc.group_clips(&[0, 1].into(), 0..32 * 24000, Some("Band"))?;
+    doc.settle(Some(&before))?;
+    let check = |s: &Session, expected: u64| {
+        for track in &s.tracks {
+            for clip in &track.clips {
+                assert_eq!(clip.props.groups.len(), 2);
+                assert_eq!(clip.span(), 0..expected, "{} at {}", track.name, clip.start);
+            }
+        }
+    };
+    check(&doc, 32 * 24000);
+    let mut slower = doc.clone();
+    slower.set_tempo(0, Some(750000))?;
+    slower.settle(Some(&doc))?;
+    check(&slower, 32 * 36000);
+    let mut cut = doc.clone();
+    cut.cut_time(at(3, 1), at(5, 1), ALL)?;
+    cut.settle(Some(&doc))?;
+    check(&cut, 24 * 24000);
+    assert_eq!(notes(&cut).len(), 24);
+    Ok(())
+}
+
+#[test]
 fn time_goes_in_and_comes_out_again() -> Result<()> {
     for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
         let was = session(rate);
