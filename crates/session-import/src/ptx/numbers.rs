@@ -288,6 +288,40 @@ impl Numbers {
             false => Err(unknown()),
         }
     }
+    /// A playlist without an owner obscures row offsets only within its own
+    /// table. Keep the stricter all-table validation for writes and repairs.
+    pub fn for_playlists(c: &Container, doc: &Document) -> Result<Self> {
+        let mut numbers = Self::find(c, doc)?;
+        if !numbers.right() || numbers.beyond {
+            return Err(unknown());
+        }
+        if !numbers.owned {
+            let mixer = doc
+                .mixer
+                .as_ref()
+                .ok()
+                .and_then(|m| m.as_ref())
+                .ok_or_else(unknown)?;
+            for (of, kind, count) in [
+                (Of::Audio, Kind::Audio, doc.tracks.len()),
+                (Of::Midi, Kind::Instrument, doc.midi_playlists.len()),
+            ] {
+                let rows = numbers
+                    .all
+                    .iter()
+                    .filter(|n| n.of == of)
+                    .map(|n| n.found)
+                    .collect::<BTreeSet<_>>();
+                if rows.len() != count {
+                    numbers
+                        .others
+                        .retain(|strip, _| mixer.strips[*strip].kind != kind);
+                }
+            }
+        }
+        Ok(numbers)
+    }
+
     /// Rows of the playlists that this strip has beside the one that shows.
     pub fn others(&self, strip: usize) -> Vec<usize> {
         self.others.get(&strip).cloned().unwrap_or_default()
