@@ -513,22 +513,22 @@ impl Ptr<Processor> {
     pub fn processing(&self, on: bool) {
         call!(self, processing, on.into());
     }
-    /// Zero frames only pass on the changes.
+    /// So many frames from this one of the buses on. Zero only pass on the changes.
     pub fn process(
         &self,
-        frames: usize,
+        (from, frames): (usize, usize),
         buses: [&mut Buses; 2],
         changes: [&Ours<Changes>; 2],
         context: &mut Context,
     ) -> bool {
         let [i, o] = buses;
-        assert!(frames <= i.frames && frames <= o.frames);
+        assert!(from + frames <= i.frames.min(o.frames));
         let mut data = Data {
             mode: 0,
             sample: 0,
             frames: frames as i32,
             counts: [i.table.len() as i32, o.table.len() as i32],
-            buses: [i.table(), o.table()],
+            buses: [i.table(from), o.table(from)],
             changes: changes.map(Ours::this),
             events: [null_mut(); 2],
             context,
@@ -608,12 +608,12 @@ impl Buses {
             all: null_mut(),
         }
     }
-    /// All of it anew, as a plug-in may write into it.
-    fn table(&mut self) -> *mut Channels {
+    /// All of it from this frame on and anew, as a plug-in may write into it.
+    fn table(&mut self, from: usize) -> *mut Channels {
         let all = self.all.iter_mut().zip(&mut self.places);
         for ((bus, places), own) in all.zip(&mut self.table) {
             for (samples, place) in bus.iter_mut().zip(&mut *places) {
-                *place = samples.as_mut_ptr();
+                *place = samples[from..].as_mut_ptr();
             }
             (own.count, own.silent) = (places.len() as i32, 0);
             own.all = places.as_mut_ptr();

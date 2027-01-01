@@ -38,6 +38,8 @@ pub struct Strips {
     pub now: u64,
     /// Where the next frames lie there, if it plays. To be told ahead of each `render`.
     pub rolls: Option<super::Rolling>,
+    /// See `Player::records`.
+    pub records: (u64, u64),
     /// Where plug-ins that follow the tempo go on while nothing plays, and the place of
     /// the timeline that they began at.
     rests: Option<[u64; 2]>,
@@ -126,7 +128,7 @@ impl Session {
         // So do plug-ins that go by the tempo and the meter.
         let timed = |i: &usize| {
             let track = self.tracks.get(*i).filter(|t| t.frozen.is_none());
-            track.is_some_and(|t| t.inserts.iter().any(plugins::Insert::follows_tempo))
+            track.is_some_and(|t| t.inserts.iter().any(|i| i.follows_tempo() || i.is_told()))
         };
         let keys = heard.iter().any(tuned) || reached.iter().any(timed);
         let strip = |(i, track): (usize, &Track)| {
@@ -259,6 +261,7 @@ impl Session {
             scales,
             now: 0,
             rolls: None,
+            records: (0, 0),
             rests: None,
             since: vec![None; self.tracks.len()].into(),
             shapes: shapes.unwrap_or_default().into(),
@@ -635,6 +638,8 @@ impl Strips {
                     .unwrap_or([self.now; 2]),
             ),
         };
+        let cycle = self.rolls.and_then(|r| r.wraps);
+        graph.stand(self.rolls.is_some(), self.records, cycle, self.now);
         let tiles = out.chunks_mut(TILE).zip(buses.chunks_mut(TILE));
         for (n, (tile, bus)) in tiles.enumerate() {
             let count = tile.len();

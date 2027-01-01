@@ -318,16 +318,16 @@ mod tests {
         let ctx = egui::Context::default();
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("Song.pdf");
-        use rfd::MessageDialogResult::{No, Yes};
+        let (yes, no) = (rfd::MessageDialogResult::Yes, rfd::MessageDialogResult::No);
         // The second one meets the first, which is to stay, and the third replaces it.
-        for (answer, told) in [(No, "Saved"), (No, "not saved"), (Yes, "Saved")] {
+        for (answer, told) in [(&no, "Saved"), (&no, "not saved"), (&yes, "Saved")] {
             picker::FOLDER.set(Some(Some(path.with_extension(""))));
             _ = ctx.run(Default::default(), |ctx| {
                 let all = egui::CentralPanel::default();
                 all.show(ctx, |ui| s.midi_editor(ui, &mut ed));
             });
             let sheet = ed.sheet.as_ref().ok_or("no pages")?;
-            picker::ANSWER.set(Some(answer));
+            picker::ANSWER.set(Some(answer.clone()));
             s.save_score(&ctx, sheet.pages.clone());
             while s.editors.printing.is_some() {
                 std::thread::sleep(Duration::from_millis(2));

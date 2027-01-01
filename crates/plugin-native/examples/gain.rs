@@ -2,7 +2,7 @@
 //! asks for. It checks that it is called as CLAP demands.
 use clack_extensions::{audio_ports::*, latency::*, params::*, state::*, tail::*, thread_check::*};
 use clack_plugin::{
-    events::event_types::ParamValueEvent,
+    events::event_types::{ParamValueEvent, TransportEvent, TransportFlags},
     prelude::*,
     stream::{InputStream, OutputStream},
     utils::Cookie,
@@ -12,6 +12,9 @@ use std::{
     io::{Read, Write},
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
+
+#[path = "../tests/tells/mod.rs"]
+mod tells;
 
 fn asked(what: &str) -> bool {
     std::env::var("BROTOOLS_TEST_PLUGIN").is_ok_and(|all| all.split(',').any(|w| w == what))
@@ -254,6 +257,27 @@ impl DefaultPluginFactory for Gain {
         Ok(Main(shared, host))
     }
 }
+/// What CLAP says, if it says all of it.
+fn heard(event: &TransportEvent) -> Option<tells::Heard> {
+    use TransportFlags as F;
+    let all = F::HAS_TEMPO | F::HAS_BEATS_TIMELINE | F::HAS_SECONDS_TIMELINE;
+    let is = |flag| event.flags.contains(flag);
+    let cycle = [event.loop_start_beats, event.loop_end_beats].map(|b| b.to_float());
+    is(all | F::HAS_TIME_SIGNATURE).then(|| tells::Heard {
+        frame: (event.song_pos_seconds.to_float() * 48_000.).round() as i64,
+        quarter: event.song_pos_beats.to_float(),
+        tempo: event.tempo,
+        bar: event.bar_start.to_float(),
+        bars: event.bar_number.into(),
+        meter: [
+            event.time_signature_numerator.into(),
+            event.time_signature_denominator.into(),
+        ],
+        plays: is(F::IS_PLAYING),
+        records: is(F::IS_RECORDING),
+        cycle: is(F::IS_LOOP_ACTIVE).then_some(cycle),
+    })
+}
 struct Audible<'a> {
     shared: &'a Shared<'a>,
     count: u64,
@@ -336,6 +360,13 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
             return Err(PluginError::Message("it has failed"));
         }
         // Nobody has called it on the main thread by now.
+        let tells = tells::asked();
+        let first = process.transport.and_then(heard).map(|h| (0, h));
+        let later = events.input.iter().filter_map(|e| {
+            let event = e.as_event::<TransportEvent>()?;
+            Some((event.header.time() as usize, heard(event)?))
+        });
+        let told = first.into_iter().chain(later).collect::<Vec<_>>();
         let lost = self.count > 400 && !self.shared.called.load(Relaxed);
         for (n, mut pair) in audio.port_pairs().enumerate() {
             let Some(channels) = pair.channels()?.into_f32() else {
@@ -355,6 +386,11 @@ impl<'a> PluginAudioProcessor<'a, Shared<'a>, Main<'a>> for Audible<'a> {
                     } else {
                         9. * input[i]
                     };
+                }
+                if tells {
+                    let now = told.iter().rfind(|t| t.0 <= i);
+                    let after = now.map_or(0, |t| i - t.0) as i64;
+                    frame = [tells::said(now.map(|t| &t.1), after); 2];
                 }
                 if n == 1 {
                     self.line.push_back(frame);

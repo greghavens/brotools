@@ -657,6 +657,7 @@ impl Score {
             rate: clock.rate,
             ppq: clock.ppq,
             all,
+            zero: 0,
         }
     }
 }

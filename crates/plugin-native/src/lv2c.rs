@@ -7,6 +7,7 @@
 use brotools_hosting::{
     Result,
     lv2::{FIXED, KEPT, OPTIONS, URID_MAP, URID_UNMAP, WORKER},
+    wire::Spot,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
@@ -270,6 +271,8 @@ impl Memory {
     }
     /// For a list of events, which a plug-in reads or writes.
     pub fn events(bytes: usize, input: bool) -> Self {
+        // Nothing is looked up while it plays.
+        words();
         let mut own = Self::new(bytes);
         let kind = if input { "Sequence" } else { "Chunk" };
         let kind = number_of(&format!("http://lv2plug.in/ns/ext/atom#{kind}"));
@@ -313,6 +316,98 @@ impl Memory {
         if let [first, second, ..] = self.places() {
             (*first, *second) = (head, 0);
         }
+    }
+}
+
+/// The numbers of all that is said of a place.
+struct Words {
+    object: u32,
+    position: u32,
+    long: u32,
+    int: u32,
+    float: u32,
+    double: u32,
+    frame: u32,
+    speed: u32,
+    bar: u32,
+    bar_beat: u32,
+    beat: u32,
+    unit: u32,
+    count: u32,
+    tempo: u32,
+    rate: u32,
+}
+fn words() -> &'static Words {
+    static WORDS: OnceLock<Words> = OnceLock::new();
+    WORDS.get_or_init(|| {
+        let atom = |name: &str| number_of(&format!("http://lv2plug.in/ns/ext/atom#{name}"));
+        let time = |name: &str| number_of(&format!("http://lv2plug.in/ns/ext/time#{name}"));
+        Words {
+            object: atom("Object"),
+            position: time("Position"),
+            long: atom("Long"),
+            int: atom("Int"),
+            float: atom("Float"),
+            double: atom("Double"),
+            frame: time("frame"),
+            speed: time("speed"),
+            bar: time("bar"),
+            bar_beat: time("barBeat"),
+            beat: time("beat"),
+            unit: time("beatUnit"),
+            count: time("beatsPerBar"),
+            tempo: time("beatsPerMinute"),
+            rate: time("framesPerSecond"),
+        }
+    })
+}
+/// Two numbers in one place, in the order in which they lie there.
+fn pair(a: u32, b: u32) -> u64 {
+    let ([a, b, c, d], [e, f, g, h]) = (a.to_ne_bytes(), b.to_ne_bytes());
+    u64::from_ne_bytes([a, b, c, d, e, f, g, h])
+}
+impl Memory {
+    /// Adds to a list of events that the session is here from this sample on. Call it in
+    /// the order of these. What has no room is left out.
+    pub fn place(&mut self, at: u32, spot: &Spot, rate: f32) {
+        let w = words();
+        let float = |x: f64| (4, w.float, pair((x as f32).to_bits(), 0));
+        // LV2 counts in the beats of the meter.
+        let beats = f64::from(spot.unit) / 4.;
+        let all = [
+            (w.frame, (8, w.long, spot.frame as u64)),
+            (w.speed, float(if spot.plays { 1. } else { 0. })),
+            (w.bar, (8, w.long, spot.bars as u64)),
+            (w.bar_beat, float((spot.quarter - spot.bar) * beats)),
+            (w.beat, (8, w.double, (spot.quarter * beats).to_bits())),
+            (w.unit, (4, w.int, pair(spot.unit, 0))),
+            (w.count, float(spot.count.into())),
+            (w.tempo, float(spot.tempo * beats)),
+            (w.rate, float(rate.into())),
+        ];
+        // Its time, its head, and three places for each property.
+        let long = 8 + all.len() * 24;
+        let places = self.places();
+        let Some(used) = places.first().map(|head| {
+            let [a, b, c, d, ..] = head.to_ne_bytes();
+            u32::from_ne_bytes([a, b, c, d]) as usize
+        }) else {
+            return;
+        };
+        let from = 1 + used.div_ceil(8);
+        let Some(room) = places.get_mut(from..from + 2 + long / 8) else {
+            return;
+        };
+        let said = all
+            .into_iter()
+            .flat_map(|(key, (size, kind, value))| [pair(key, 0), pair(size, kind), value]);
+        let head = [at.into(), pair(long as u32, w.object), pair(0, w.position)];
+        for (to, x) in room.iter_mut().zip(head.into_iter().chain(said)) {
+            *to = x;
+        }
+        let kind = (self.2.to_ne_bytes()).split_at(4).1.try_into();
+        let kind = kind.map_or(0, u32::from_ne_bytes);
+        self.places()[0] = pair((used + 16 + long) as u32, kind);
     }
 }
 

@@ -1,6 +1,6 @@
 //! Plug-ins that run elsewhere, as in a process of their own. The engine only
 //! knows how late they are and hands them audio.
-use super::{Foreign, Frame, PLAIN, Process, Spec};
+use super::{Foreign, Frame, Now, PLAIN, Process, Spec};
 use crate::{MediaPool, Result, Session, Watch};
 use std::{borrow::Cow, fmt, sync::Arc};
 
@@ -8,6 +8,9 @@ use std::{borrow::Cow, fmt, sync::Arc};
 pub trait Outside: Send {
     /// Replaces the audio with what was made of it, as late as `Host::latency`.
     fn run(&mut self, audio: &mut [Frame]);
+    /// Where the samples of the next `run` lie in the session, one after the other in the
+    /// same tempo. Nothing if they come from nowhere in it.
+    fn tell(&mut self, _: Option<&Now>) {}
     /// Playback jumped, and nothing from before may be heard.
     fn reset(&mut self);
     /// Why what it returned cannot go into a file, if so. Only asked where nobody
@@ -229,6 +232,9 @@ impl Process for Far {
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         self.own.run(audio);
         0.
+    }
+    fn tell(&mut self, now: Option<&Now>) {
+        self.own.tell(now);
     }
     fn reset(&mut self) {
         self.own.reset();

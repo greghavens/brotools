@@ -5,11 +5,12 @@ use super::{
     keep::{Ear, Line, Ready, seconds, start},
     plugs::Finder,
     settings::{Base, lock},
+    told::Tale,
     wire::{Answer, Ask, BLOCK, Block, Saved},
 };
 use brotools_engine::{
     Watch,
-    plugins::{Absent, Foreign, Host, Hosted, Outside, Place},
+    plugins::{Absent, Foreign, Host, Hosted, Now, Outside, Place},
 };
 use std::{
     sync::{
@@ -139,6 +140,7 @@ impl Print {
                 ..Block::default()
             },
             at: 0,
+            tale: Tale::default(),
             made: [[0.; 2]; BLOCK],
             failed: None,
         })
@@ -203,6 +205,7 @@ struct Near {
     known: u32,
     fill: Block,
     at: usize,
+    tale: Tale,
     /// What came back for the block before.
     made: [Frame; BLOCK],
     failed: Option<String>,
@@ -251,6 +254,7 @@ impl Near {
 impl Outside for Near {
     fn run(&mut self, audio: &mut [Frame]) {
         for frame in audio {
+            self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;
             *frame = self.made[self.at];
             self.at += 1;
@@ -267,6 +271,9 @@ impl Outside for Near {
             }
             self.fill.number += 1;
         }
+    }
+    fn tell(&mut self, now: Option<&Now>) {
+        self.tale.tell(now, self.at, &mut self.fill.places);
     }
     fn reset(&mut self) {
         self.fill.turn = self.fill.turn.wrapping_add(1);

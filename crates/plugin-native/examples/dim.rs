@@ -3,6 +3,8 @@
 #[path = "../src/com.rs"]
 #[allow(dead_code, unused_unsafe)]
 mod com;
+#[path = "../tests/tells/mod.rs"]
+mod tells;
 use com::*;
 use std::{
     ffi::c_void,
@@ -242,11 +244,36 @@ unsafe extern "system" fn process(this: This, data: *mut Data) -> i32 {
             own.level.store(value.to_bits(), Relaxed);
         }
         let level = f64::from_bits(own.level.load(Relaxed)) as f32;
+        let tells = tells::asked();
+        let level = if tells { 1. } else { level };
+        // All that is valid of the place, or nothing.
+        let now = data
+            .context
+            .as_ref()
+            .filter(|c| c.state >> 9 & 0b10111 == 0b10111);
+        let now = now.map(|c| tells::Heard {
+            frame: c.frame,
+            quarter: c.music[0],
+            tempo: c.tempo,
+            bar: c.music[1],
+            // It has no word for them.
+            bars: match c.music[1] < 4. {
+                true => 0,
+                false => 1 + ((c.music[1] - 4.) / 1.5).round() as i64,
+            },
+            meter: c.meter.map(f64::from),
+            plays: c.state & 2 != 0,
+            records: c.state & 8 != 0,
+            cycle: (c.state & 4 != 0).then_some([c.music[2], c.music[3]]),
+        });
         let mut line = own.line.lock().unwrap();
         for n in 0..data.frames as usize {
             let [i, o] = data.buses.map(|b| *(*b).all.cast::<[*mut f32; 2]>());
             let old = line.remove(0);
-            line.push(i.map(|c| *c.add(n)));
+            line.push(match tells {
+                true => [tells::said(now.as_ref(), n as i64); 2],
+                false => i.map(|c| *c.add(n)),
+            });
             for (to, x) in o.into_iter().zip(old) {
                 *to.add(n) = x * level;
             }

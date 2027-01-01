@@ -131,6 +131,8 @@ pub(super) struct Live {
     lanes: Vec<Lane>,
     /// The tracks that record keyboards.
     pub keys: KeyLanes,
+    /// The same as plug-ins are told of it.
+    records: Arc<brotools_engine::TakeSpan>,
     /// Each pass is a take of its own.
     pub loop_record: bool,
     pub start: u64,
@@ -214,6 +216,7 @@ impl Live {
             return Ok(());
         }
         self.follow();
+        let was = self.records_now();
         let (at, taken) = (self.at, self.taken);
         let wanted = |l: &Lane| down && armed.contains(&l.track);
         let lanes = &mut self.lanes;
@@ -227,6 +230,11 @@ impl Live {
         }
         self.keys.set(&keys);
         self.button = Some(down);
+        match (was, self.records_now()) {
+            (false, true) => self.records.begin(at),
+            (true, false) => self.records.end(at),
+            _ => {}
+        }
         Ok(())
     }
     /// The tracks of a pass in which each one can be punched by itself.
@@ -960,6 +968,8 @@ impl Studio {
             player => player?,
         };
         player.set_loop(range.filter(|_| looped))?;
+        let records = Arc::new(brotools_engine::TakeSpan::default());
+        player.record(&records);
         if rolled && !looped && length.is_some() {
             player.end_at(end.saturating_add(after));
         }
@@ -984,6 +994,13 @@ impl Studio {
         } else {
             BTreeSet::new()
         };
+        // A pass can begin with Record down and no track that is armed.
+        if !quick || at_once && !(open.is_empty() && self.arm.keys().is_empty()) {
+            records.begin(start);
+        }
+        if !quick {
+            records.end(end);
+        }
         if quick {
             // Before the first block, as `mix` leaves them later.
             for &i in &open {
@@ -1042,6 +1059,7 @@ impl Studio {
             thru: self.inputs.thru.clone(),
             lanes: lanes.collect(),
             keys,
+            records,
             loop_record: self.tape.mode == Mode::Loop,
             start,
             until,

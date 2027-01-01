@@ -6,6 +6,9 @@ use std::{
     ptr::null,
 };
 
+#[path = "../tests/tells/mod.rs"]
+mod tells;
+
 type This = *mut c_void;
 #[repr(C)]
 struct Feature {
@@ -55,6 +58,10 @@ struct Soft {
     line: Vec<f32>,
     times: f32,
     names: [u32; 2],
+    /// Those of what is said of a place.
+    place: [u32; 8],
+    /// The last place that it was told, and the samples since.
+    told: Option<(tells::Heard, i64)>,
     schedule: *const Schedule,
     /// Blocks that have asked, and the last that was answered.
     asked: u32,
@@ -74,6 +81,7 @@ unsafe extern "C" fn make(
         );
         let mut schedule = null();
         let mut names = None;
+        let mut place = [0; 8];
         while !(*all).is_null() {
             let one = &**all;
             if CStr::from_ptr(one.uri) == c"http://lv2plug.in/ns/ext/worker#schedule" {
@@ -88,6 +96,17 @@ unsafe extern "C" fn make(
                 ];
                 assert_eq!(own[1], name(c"http://lv2plug.in/ns/ext/atom#Float"));
                 names = Some(own);
+                let time = [
+                    c"http://lv2plug.in/ns/ext/time#Position",
+                    c"http://lv2plug.in/ns/ext/time#frame",
+                    c"http://lv2plug.in/ns/ext/time#speed",
+                    c"http://lv2plug.in/ns/ext/time#bar",
+                    c"http://lv2plug.in/ns/ext/time#barBeat",
+                    c"http://lv2plug.in/ns/ext/time#beatUnit",
+                    c"http://lv2plug.in/ns/ext/time#beatsPerBar",
+                    c"http://lv2plug.in/ns/ext/time#beatsPerMinute",
+                ];
+                place = time.map(name);
             }
             all = all.add(1);
         }
@@ -99,6 +118,8 @@ unsafe extern "C" fn make(
             line: vec![0.; LATE],
             times: 1.,
             names,
+            place,
+            told: None,
             schedule,
             asked: 0,
             heard: 0,
@@ -114,6 +135,47 @@ unsafe extern "C" fn connect(this: This, port: u32, to: *mut f32) {
 unsafe extern "C" fn activate(this: This) {
     unsafe { (&mut *this.cast::<Soft>()).line.fill(0.) };
 }
+/// The place that one event tells of. Its bar counts up from where the last meter began, so
+/// the quarter notes up to there are known from the one session that this is for.
+#[allow(unsafe_code)]
+unsafe fn place(names: &[u32; 8], event: *const u32) -> Option<tells::Heard> {
+    unsafe {
+        let (long, kind) = (*event.add(2), *event.add(5));
+        if kind != names[0] {
+            return None;
+        }
+        let mut own = [0f64; 8];
+        let mut at = event.add(6);
+        let end = event.add(4 + long as usize / 4);
+        while at < end {
+            let value = at.add(4);
+            let which = names.iter().position(|n| n == &*at).unwrap_or(0);
+            own[which] = match which {
+                1 | 3 => value.cast::<i64>().read_unaligned() as f64,
+                5 => f64::from(*value),
+                _ => f64::from(*value.cast::<f32>()),
+            };
+            at = value.add(2);
+        }
+        let [_, frame, speed, bars, beat, unit, count, tempo] = own;
+        let bar = if bars < 1. {
+            0.
+        } else {
+            4. + (bars - 1.) * 1.5
+        };
+        Some(tells::Heard {
+            frame: frame as i64,
+            quarter: bar + beat * 4. / unit,
+            tempo: tempo * 4. / unit,
+            bar,
+            bars: bars as i64,
+            meter: [count, unit],
+            plays: speed == 1.,
+            records: false,
+            cycle: None,
+        })
+    }
+}
 #[allow(unsafe_code)]
 unsafe extern "C" fn run(this: This, frames: u32) {
     unsafe {
@@ -124,6 +186,26 @@ unsafe extern "C" fn run(this: This, frames: u32) {
         (to.schedule)(to.own, 12, wanted.as_ptr().cast());
         let [input, output, level, late, events] = (*own).ports;
         *late = LATE as f32;
+        let list = events.cast::<u32>();
+        if tells::asked() {
+            let end = (*list as usize + 8) / 4;
+            let mut next = 4;
+            for n in 0..frames {
+                while next < end && list.add(next).cast::<i64>().read_unaligned() <= n.into() {
+                    (*own).told = place(&(*own).place, list.add(next)).map(|p| (p, 0));
+                    next += 4 + (*list.add(next + 2) as usize).div_ceil(8) * 2;
+                }
+                let told = &(*own).told;
+                let told = told.as_ref();
+                let said = tells::said(told.map(|t| &t.0), told.map_or(0, |t| t.1));
+                (*own).line.push(said);
+                *output.add(n as usize) = (*own).line.remove(0);
+                if let Some((_, after)) = &mut (*own).told {
+                    *after += 1;
+                }
+            }
+            return;
+        }
         let heard = match (*own).asked - (*own).heard {
             0 => 1.,
             1..16 => 0.5,

@@ -1266,6 +1266,11 @@ impl Graph {
     pub fn attach_tempo(&mut self, map: &Arc<plugins::Map>) {
         self.racks.iter_mut().for_each(|r| r.attach_tempo(map));
     }
+    /// See `Rack::stand`.
+    pub fn stand(&mut self, plays: bool, records: (u64, u64), cycle: Option<(u64, u64)>, at: u64) {
+        let racks = self.racks.iter_mut();
+        racks.for_each(|r| r.stand(plays, records, cycle, at));
+    }
     /// See `Rack::place`.
     pub fn place(&mut self, frames: impl Iterator<Item = i64> + Clone) {
         let racks = self.racks.iter_mut();
