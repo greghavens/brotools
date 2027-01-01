@@ -1,8 +1,8 @@
-//! Files at another sample rate than that of the session: what Import Audio offers for them,
-//! and the work of converting, which the window only watches. The files themselves stay as
+//! Files at another sample rate than that of the session, and those that are packed as FLAC or
+//! MP3: what Import Audio offers for them, and the work of converting, which the window only watches. The files themselves stay as
 //! they are. What the session gets is a copy in its Audio Files folder.
 use super::*;
-use brotools_engine::{Converted, Quality, Watch, convert_file, discard, inspect_wav};
+use brotools_engine::{Converted, Packing, Quality, Watch, convert_file, discard, inspect_wav};
 
 type Made = std::result::Result<Vec<Option<Converted>>, String>;
 /// Files that were chosen with Import Audio, some of them at another rate.
@@ -38,21 +38,28 @@ impl Rates {
 fn rate_of(file: &Path) -> Option<u32> {
     inspect_wav(file).ok().map(|f| f.0.sample_rate)
 }
+/// One that is packed becomes another file at any rate.
+pub(super) fn is_packed(file: &Path) -> bool {
+    matches!(Packing::of(file), Ok(Some(_)))
+}
 impl Studio {
     /// The Audio Files folder of the session, which has to be there.
     pub(super) fn audio_files(&self) -> Result<PathBuf> {
         let home = self.path.parent().filter(|p| p.is_absolute());
         Ok(home.ok_or("save the session first")?.join("Audio Files"))
     }
-    /// Whether the session is at another rate than one of these.
+    /// Whether the session is at another rate than one of these, or cannot have it as it is.
     pub(super) fn other_rate(&self, files: &[PathBuf]) -> Option<u32> {
         let own = self.doc.as_ref()?.sample_rate;
-        let other = |f: &PathBuf| rate_of(f).is_some_and(|hz| hz != own);
+        let other = |f: &PathBuf| rate_of(f).is_some_and(|hz| hz != own || is_packed(f));
         files.iter().any(other).then_some(own)
     }
     /// What was chosen in the file dialog.
     pub(super) fn offer_files(&mut self, files: Vec<PathBuf>, spot: bool) {
-        let Some(own) = self.other_rate(&files) else {
+        let own = self.other_rate(&files);
+        // Nobody has to choose how a file is unpacked.
+        let asks = |own: u32| files.iter().any(|f| rate_of(f).is_some_and(|hz| hz != own));
+        let Some(own) = own.filter(|own| asks(*own)) else {
             return self.action(Action::Import(files, spot));
         };
         let known = files.into_iter().map(|f| {
@@ -79,7 +86,7 @@ impl Studio {
         let job = move || -> Made {
             let mut out = vec![];
             for (n, file) in all.iter().enumerate() {
-                if rate_of(file).is_none_or(|hz| hz == rate) {
+                if rate_of(file).is_none_or(|hz| hz == rate && !is_packed(file)) {
                     out.push(None);
                     continue;
                 }
@@ -135,7 +142,7 @@ impl Studio {
             egui::Modal::new("sample rate".into()).show(ctx, |ui| {
                 ui.set_width(360.);
                 ui.heading("Import Audio");
-                ui.label("Converting the files to the sample rate of the session");
+                ui.label("Converting the files for the session");
                 ui.add(egui::ProgressBar::new(own.watch.share()));
                 let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
                 if ui.button("Cancel").clicked() || escape {

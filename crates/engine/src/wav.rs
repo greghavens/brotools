@@ -21,6 +21,10 @@ pub(super) fn stream(mut f: impl Read + Seek + 'static) -> Result<Reader> {
         let audio = super::aiff::stream(f)?;
         return Ok(hound::WavReader::new(BufReader::new(audio))?);
     }
+    if !riff(&mut f)? {
+        let audio = super::packed::stream(f)?.ok_or("this is no WAV, AIFF, FLAC or MP3 file")?;
+        return Ok(hound::WavReader::new(BufReader::new(audio))?);
+    }
     let mut chunks = Chunks::new(&mut f)?;
     let mut fmt = None;
     while let Some((tag, len)) = chunks.next(&mut f)? {
@@ -74,7 +78,7 @@ pub(super) struct Layout {
 }
 /// None for whatever has to be read from its beginning on.
 pub(super) fn layout(mut f: impl Read + Seek + 'static) -> Result<Option<Layout>> {
-    if aiff(&mut f)? {
+    if aiff(&mut f)? || !riff(&mut f)? {
         return Ok(None);
     }
     let mut chunks = Chunks::new(&mut f)?;
@@ -115,6 +119,15 @@ fn aiff(file: &mut (impl Read + Seek)) -> Result<bool> {
     file.take(12).read_to_end(&mut head)?;
     file.seek(SeekFrom::Start(0))?;
     Ok(head.try_into().is_ok_and(|h| super::aiff::begins(&h)))
+}
+
+/// Whether it begins as a WAV does. One that is too short is left to its reader.
+fn riff(file: &mut (impl Read + Seek)) -> Result<bool> {
+    let mut head = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.take(4).read_to_end(&mut head)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(head.len() < 4 || head == b"RIFF")
 }
 
 /// Whether a file is an AIFF, whatever it is called.

@@ -32,6 +32,8 @@ pub struct Mixdown {
     pub folder: PathBuf,
     pub format: Format,
     pub depth: Depth,
+    /// As FLAC, in 16 or 24 bits.
+    pub flac: bool,
     /// A file for each track that plays into a source, in place of one for all.
     pub stems: bool,
     /// The sample rate of the files, if that is not the one of the session.
@@ -257,6 +259,13 @@ impl Session {
         if jobs.is_empty() {
             return Err("no track plays into these sources".into());
         }
+        if options.flac {
+            let wide = wides.iter().any(|_| options.format == Format::Interleaved);
+            if wide || options.depth == Depth::Float {
+                return Err("FLAC takes mono and stereo in 16 or 24 bits".into());
+            }
+            packed::free(jobs.iter().flat_map(|j| &j.2))?;
+        }
         let count = jobs.len();
         let froms = jobs.iter().map(|j| j.0).collect::<Vec<_>>();
         let range = (options.range.clone(), &*options.folder);
@@ -338,6 +347,9 @@ impl Session {
             }
         }
         watch.reach(1.)?;
+        if options.flac {
+            ready = packed::pack(ready, &options.folder, options.depth, watch)?;
+        }
         render::publish_all(ready, watch)
     }
     /// A strip whose sound is noted under this number, and its name.

@@ -204,8 +204,8 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
     )
 }
 
-/// Audio that a session can use as it is.
-const AUDIO: [&str; 5] = ["wav", "bwf", "aif", "aiff", "aifc"];
+/// Audio that can be imported. The last two are packed and get copies that are not.
+const AUDIO: [&str; 7] = ["wav", "bwf", "aif", "aiff", "aifc", "flac", "mp3"];
 fn openable() -> Vec<&'static str> {
     let mut all = vec![
         "brotools",
@@ -1651,7 +1651,7 @@ impl Studio {
                 if brotools_session_import::is_midi(&p) {
                     return self.add_midi(Some(p));
                 }
-                let wav = ["wav", "bwf"]
+                let wav = ["wav", "bwf", "flac", "mp3"]
                     .iter()
                     .any(|w| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(w)));
                 // One opened by itself makes a session with its markers.
@@ -2834,6 +2834,11 @@ impl Studio {
     ) -> Result<()> {
         if files.is_empty() {
             return Ok(());
+        }
+        let has = |n: usize| made.get(n).is_some_and(Option::is_some);
+        if (0..files.len()).any(|n| !has(n) && rates::is_packed(&files[n])) {
+            let why = "save a session first. What is in FLAC and MP3 files goes into its Audio Files folder";
+            return Err(why.into());
         }
         let path = if self.path.as_os_str().is_empty() {
             std::env::current_dir()?.join("Untitled.brotools")

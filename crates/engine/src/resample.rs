@@ -245,10 +245,19 @@ pub fn convert_file(
         true => Container::Aiff,
         false => Container::Wav,
     };
+    let packed = Packing::of(from)?;
     let whole = spec.sample_format == hound::SampleFormat::Int && spec.bits_per_sample <= 24;
+    // What was lost in an MP3 is more than that rounds.
+    let whole = whole || packed == Some(Packing::Mp3);
+    let same = spec.sample_rate == rate && spec.bits_per_sample <= 16;
     let mut made = None;
-    for depth in [Depth::Int24, Depth::Float] {
-        if made.is_none() && (whole || depth == Depth::Float) {
+    for depth in [Depth::Int16, Depth::Int24, Depth::Float] {
+        let fits = match depth {
+            Depth::Int16 => same,
+            Depth::Int24 => whole && !same,
+            Depth::Float => true,
+        };
+        if made.is_none() && fits {
             let file = tempfile::NamedTempFile::new_in(&folder)?;
             let frames = write_at(
                 from,
@@ -261,13 +270,10 @@ pub fn convert_file(
         }
     }
     let (file, frames) = made.ok_or("the audio cannot be converted")?;
-    notes::carry(
-        from,
-        file.as_file(),
-        (spec.sample_rate, rate),
-        frames,
-        watch,
-    )?;
+    if packed.is_none() {
+        let rates = (spec.sample_rate, rate);
+        notes::carry(from, file.as_file(), rates, frames, watch)?;
+    }
     if seen(from)? != before {
         return Err(format!("{} changed while it was converted", from.display()).into());
     }
@@ -319,7 +325,17 @@ pub(super) fn write_at(
             Box::new(reader.samples::<i32>().map(move |x| Ok(x? as f32 * scale)))
         }
     };
-    let mut turn = Resampler::new(spec.sample_rate, rate, channels, quality, watch)?;
+    let mut turn = match spec.sample_rate == rate {
+        true => None,
+        false => Some(Resampler::new(
+            spec.sample_rate,
+            rate,
+            channels,
+            quality,
+            watch,
+        )?),
+    };
+    let mut read = 0;
     let mut out = WavTake::within(container, to, spec.channels, rate, depth)?;
     let (mut held, mut ready) = (Vec::with_capacity(BLOCK * channels), Vec::new());
     loop {
@@ -331,9 +347,15 @@ pub(super) fn write_at(
             return Err("non-finite sample".into());
         }
         let last = held.len() < BLOCK * channels;
-        turn.push(&held, &mut ready);
-        if last {
-            turn.finish(&mut ready);
+        read += (held.len() / channels) as u64;
+        match &mut turn {
+            None => ready.extend_from_slice(&held),
+            Some(turn) => {
+                turn.push(&held, &mut ready);
+                if last {
+                    turn.finish(&mut ready);
+                }
+            }
         }
         for x in ready.drain(..) {
             if depth != Depth::Float && x.abs() > 1. {
@@ -341,13 +363,13 @@ pub(super) fn write_at(
             }
             out.write_sample(x)?;
         }
-        watch.reach(begin + (end - begin) * (turn.read as f32 / frames as f32).min(1.))?;
+        watch.reach(begin + (end - begin) * (read as f32 / frames as f32).min(1.))?;
         if last {
             break;
         }
     }
     out.finalize()?;
-    Ok(Some(turn.made))
+    Ok(Some(turn.map_or(read, |t| t.made)))
 }
 
 /// What a file says about places in it.

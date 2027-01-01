@@ -53,7 +53,9 @@ impl Session {
                 let full = editor::whole(&parent(from).join(media));
                 let identity = known.get(media).cloned().flatten();
                 let form = wav::open(&full).map(|r| r.spec().sample_rate).ok();
-                let other = form.filter(|hz| *hz != self.sample_rate);
+                // What is packed becomes a file that plays as it is, at any rate.
+                let packed = matches!(Packing::of(&full), Ok(Some(_)));
+                let other = form.filter(|hz| packed || *hz != self.sample_rate);
                 let fits = |known: Option<u32>| known.is_none_or(|k| form == Some(k));
                 let quality = convert
                     .filter(|c| other.is_some() && fits(c.0))

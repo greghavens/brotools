@@ -41,6 +41,8 @@ impl Kind {
         Some(match end.as_str() {
             "wav" | "bwf" => Self::Audio("WAV File"),
             "aif" | "aiff" | "aifc" => Self::Audio("AIFF File"),
+            "flac" => Self::Audio("FLAC File"),
+            "mp3" => Self::Audio("MP3 File"),
             "brotools" => Self::Session("Bro Tools Session"),
             "ptx" => Self::Session("Pro Tools Session"),
             "aaf" => Self::Session("AAF Sequence"),
@@ -456,8 +458,9 @@ fn bring(
     let wanted = one.loose.iter().map(|c| c.media.clone());
     // The others can stay where they are.
     let other = |media: &PathBuf| {
-        let form = brotools_engine::inspect_wav(&path.with_file_name(media));
-        form.is_ok_and(|f| f.0.sample_rate != one.sample_rate)
+        let file = path.with_file_name(media);
+        let form = brotools_engine::inspect_wav(&file);
+        form.is_ok_and(|f| f.0.sample_rate != one.sample_rate) || rates::is_packed(&file)
     };
     let wanted = wanted.filter(|m| copies || other(m)).collect();
     let reserved = History::resolved(needed);
@@ -1459,7 +1462,7 @@ impl Studio {
             let new = Session::stems(&self.path, std::slice::from_ref(file))?;
             for mut clip in new.tracks.into_iter().flat_map(|t| t.clips) {
                 // As long as its copy will be.
-                converts |= new.sample_rate != doc.sample_rate;
+                converts |= new.sample_rate != doc.sample_rate || rates::is_packed(file);
                 clip.frames = frames_at(clip.frames, new.sample_rate, doc.sample_rate);
                 clips.push(clip);
             }
@@ -1517,7 +1520,7 @@ impl Studio {
                 ui.set_width(360.);
                 ui.heading("Import");
                 ui.label(match own.held.converts {
-                    true => "Converting the files to the sample rate of the session",
+                    true => "Converting the files for the session",
                     false => "Copying the files into the Audio Files folder of the session",
                 });
                 ui.add(egui::ProgressBar::new(own.watch.share()));

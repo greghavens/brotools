@@ -67,7 +67,7 @@ mod outputs;
 mod packed;
 pub use naming::{BatchRename, Extend, Numbers, Replace, Shorten, SortBy, Spot};
 pub use outputs::{HardwareOutput, MOST_OUTPUTS};
-pub use packed::{FlacTake, Form as PackedForm, Packing, Unpacked};
+pub use packed::{FlacTake, Packing};
 mod groove;
 mod pan;
 mod printing;

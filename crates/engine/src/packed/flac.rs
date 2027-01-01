@@ -30,13 +30,13 @@ pub(super) fn eight(old: u8, byte: u8) -> u8 {
     })
 }
 /// Bits from the first of each byte on, with the checksum of what went by.
-struct Bits {
-    file: BufReader<File>,
+struct Bits<R> {
+    file: BufReader<R>,
     held: u64,
     count: u32,
     sum: u16,
 }
-impl Bits {
+impl<R: Read> Bits<R> {
     fn byte(&mut self) -> Result<u8> {
         let mut one = [0];
         self.file.read_exact(&mut one).map_err(|_| DAMAGED)?;
@@ -84,8 +84,8 @@ impl Bits {
         if empty { Ok(()) } else { Err(DAMAGED.into()) }
     }
 }
-pub struct Flac {
-    bits: Bits,
+pub struct Flac<R> {
+    bits: Bits<R>,
     form: Form,
     depth: u32,
     /// What the digest of the audio should come to, if the file says so.
@@ -93,8 +93,8 @@ pub struct Flac {
     done: u64,
     sides: Vec<Vec<i64>>,
 }
-impl Flac {
-    pub fn new(mut file: File) -> Result<Self> {
+impl<R: Read + Seek> Flac<R> {
+    pub fn new(mut file: R) -> Result<Self> {
         skip_tag(&mut file)?;
         let mut file = BufReader::with_capacity(1 << 16, file);
         let mut head = [0; 4];
@@ -126,10 +126,9 @@ impl Flac {
         }
         let digest = <[u8; 16]>::try_from(&info[18..])?;
         let form = Form {
-            packing: Packing::Flac,
             rate,
             channels,
-            bits: Some(depth as u16),
+            bits: Some(depth),
             frames: Some(frames).filter(|f| *f > 0),
         };
         Ok(Self {
@@ -146,11 +145,15 @@ impl Flac {
             sides: vec![vec![]; channels.into()],
         })
     }
+    /// The file was gone through, and has so many frames of audio.
+    pub fn counted(&mut self, frames: u64) {
+        self.form.frames = Some(frames);
+    }
     /// The header of a frame behind its first byte. Returns how many frames of audio it
     /// has, and the number for what its sides are.
     fn head(&mut self, first: u8) -> Result<(usize, u32)> {
         let mut sum = eight(0, first);
-        let mut next = |bits: &mut Bits| -> Result<u32> {
+        let mut next = |bits: &mut Bits<R>| -> Result<u32> {
             let one = bits.take(8)?;
             sum = eight(sum, one as u8);
             Ok(one)
@@ -201,7 +204,7 @@ impl Flac {
         Ok((long as usize, sides))
     }
     /// One side of the audio, in whole numbers of so many bits.
-    fn side(bits: &mut Bits, out: &mut Vec<i64>, long: usize, depth: u32) -> Result<()> {
+    fn side(bits: &mut Bits<R>, out: &mut Vec<i64>, long: usize, depth: u32) -> Result<()> {
         out.clear();
         let head = bits.take(8)?;
         let spare = if head & 1 == 1 { bits.zeros()? + 1 } else { 0 };
@@ -261,7 +264,7 @@ impl Flac {
         Ok(())
     }
     /// How far the audio is from what was foretold.
-    fn residual(bits: &mut Bits, out: &mut Vec<i64>, long: usize, order: usize) -> Result<()> {
+    fn residual(bits: &mut Bits<R>, out: &mut Vec<i64>, long: usize, order: usize) -> Result<()> {
         let wide = match bits.take(2)? {
             0 => 4,
             1 => 5,
@@ -294,7 +297,7 @@ impl Flac {
         Ok(())
     }
 }
-impl Unpacks for Flac {
+impl<R: Read + Seek> Unpacks for Flac<R> {
     fn form(&self) -> &Form {
         &self.form
     }
@@ -356,7 +359,7 @@ impl Unpacks for Flac {
         Ok(true)
     }
 }
-impl Flac {
+impl<R: Read + Seek> Flac<R> {
     fn end(&mut self) -> Result<bool> {
         let whole = self
             .sum

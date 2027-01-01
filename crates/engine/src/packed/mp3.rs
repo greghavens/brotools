@@ -10,7 +10,7 @@ use std::{f64::consts::PI, ops::Range, sync::OnceLock};
 const LINES: usize = 576;
 /// No frame is longer, at any rate that has a name or has none.
 const MOST: usize = 1 << 13;
-/// So many bytes that are no frame may lie between two.
+/// More than this between two frames is the end.
 const STRAY: u64 = 1 << 20;
 /// Frames of audio that a decoder is behind.
 const LATE: u64 = 529;
@@ -94,8 +94,8 @@ impl Head {
     }
 }
 /// The frames of a file, one after the other.
-struct Frames {
-    file: File,
+struct Frames<R> {
+    file: R,
     held: Vec<u8>,
     at: usize,
     over: bool,
@@ -104,9 +104,11 @@ struct Frames {
     free: Option<usize>,
     /// The last frame ended here.
     sure: bool,
+    /// So many bytes that are no frame may lie between two.
+    most: u64,
 }
-impl Frames {
-    fn new(mut file: File) -> Result<Self> {
+impl<R: Read + Seek> Frames<R> {
+    fn new(mut file: R) -> Result<Self> {
         skip_tag(&mut file)?;
         Ok(Self {
             file,
@@ -116,6 +118,7 @@ impl Frames {
             first: None,
             free: None,
             sure: false,
+            most: STRAY,
         })
     }
     /// Has so many bytes from here on, unless the file ends before.
@@ -173,7 +176,7 @@ impl Frames {
             }
             stray += 1;
             self.sure = false;
-            if self.fill(1)?.is_empty() || stray > STRAY {
+            if self.fill(1)?.is_empty() || stray > self.most {
                 return Ok(None);
             }
             self.at += 1;
@@ -364,8 +367,8 @@ struct Past {
     turns: Vec<f32>,
     at: usize,
 }
-pub struct Mp3 {
-    frames: Frames,
+pub struct Mp3<R> {
+    frames: Frames<R>,
     form: Form,
     /// Bytes of audio that the frames before this one had room for.
     room: Vec<u8>,
@@ -377,10 +380,16 @@ pub struct Mp3 {
     /// The first frame is no audio, but tells about the file.
     told: bool,
 }
-impl Mp3 {
-    pub fn new(file: File) -> Result<Self> {
+/// Whether frames begin here, not far behind whatever else there is.
+pub fn begins(file: &mut (impl Read + Seek)) -> Result<bool> {
+    let mut frames = Frames::new(file)?;
+    frames.most = 1 << 12;
+    Ok(frames.next()?.is_some())
+}
+impl<R: Read + Seek> Mp3<R> {
+    pub fn new(mut file: R) -> Result<Self> {
         // All of it is looked through first, to know how long it is.
-        let mut frames = Frames::new(file.try_clone()?)?;
+        let mut frames = Frames::new(&mut file)?;
         let (mut count, mut notes) = (0u64, None);
         while let Some((head, bytes)) = frames.next()? {
             if count == 0 {
@@ -406,6 +415,7 @@ impl Mp3 {
         if left == 0 {
             return Err("the MP3 file has no audio".into());
         }
+        let (first, free) = (frames.first, frames.free);
         let past = || Past {
             over: [[0.; 18]; 32],
             turns: vec![0.; 1024],
@@ -414,12 +424,11 @@ impl Mp3 {
         let channels = if head.mono { 1 } else { 2 };
         Ok(Self {
             frames: Frames {
-                first: frames.first,
-                free: frames.free,
+                first,
+                free,
                 ..Frames::new(file)?
             },
             form: Form {
-                packing: Packing::Mp3,
                 rate: head.hertz(),
                 channels,
                 bits: None,
@@ -890,7 +899,7 @@ impl Past {
         }
     }
 }
-impl Unpacks for Mp3 {
+impl<R: Read + Seek> Unpacks for Mp3<R> {
     fn form(&self) -> &Form {
         &self.form
     }

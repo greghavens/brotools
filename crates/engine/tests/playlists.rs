@@ -982,6 +982,7 @@ fn key_inputs_never_hear_a_playlist_aside() -> Result<()> {
             folder: b.dir.path().into(),
             format: Default::default(),
             depth: Default::default(),
+            flac: false,
         };
         let made = doc.bounce_tracks(&b.path, &mut b.pool, &bounce, &none, &watch)?;
         Ok(std::fs::read(&*made[0])?)
