@@ -219,7 +219,7 @@ impl Session {
             doc.put_song(all)?;
             let to = at.checked_add(length).ok_or(FAR)?;
             let from = Score::compile(doc)?.frame_at_tick(at)?;
-            let heard = doc.lasting(&(at..at))?;
+            let heard = doc.lasting(&(at..at), &BTreeSet::new())?;
             let tracks = doc.framed(true, samples);
             doc.slide_ticks(at..at, by(at, to), &tracks, true)?;
             doc.put_song(song)?;
@@ -241,8 +241,8 @@ impl Session {
             doc.put_song(all)?;
             let score = Score::compile(doc)?;
             let frames = score.frame_at_tick(range.start)?..score.frame_at_tick(range.end)?;
-            let heard = doc.lasting(&range)?;
             let tracks = doc.framed(true, samples);
+            let heard = doc.lasting(&range, &tracks)?;
             doc.slide_ticks(range.clone(), by(range.end, range.start), &tracks, true)?;
             doc.put_song(song)?;
             doc.sounds(&heard)?;
@@ -268,7 +268,7 @@ impl Session {
                 let score = Score::compile(doc)?;
                 let rate = doc.sample_rate;
                 let at = score.tick_at_frame(range.start)?;
-                let heard = doc.lasting(&(at..at))?;
+                let heard = doc.lasting(&(at..at), &BTreeSet::new())?;
                 if !shifts.rulers {
                     // Every note goes to where it is heard that much later,
                     // but never into the time a cut would take out again.
@@ -334,8 +334,7 @@ impl Session {
                 };
                 let ticks = score.tick_at_frame(range.start)?..end;
                 // Notes that stay where they are are not cut.
-                let gone = if notes { ticks.clone() } else { 0..0 };
-                let heard = doc.lasting(&gone)?;
+                let heard = doc.lasting(&ticks, &tracks)?;
                 if ticks.is_empty() && lead == 0 {
                     return Err(SHORT.into());
                 }
@@ -363,7 +362,7 @@ impl Session {
     /// Refuse an edit after which one of the notes heard before is silent.
     /// Edits keep the order of the notes of a track.
     pub(super) fn sounds(&self, before: &[Vec<bool>]) -> Result<()> {
-        let after = self.lasting(&(0..0))?;
+        let after = self.lasting(&(0..0), &BTreeSet::new())?;
         let kept = |(old, new): (&Vec<bool>, &Vec<bool>)| {
             old.len() == new.len() && old.iter().zip(new).all(|(old, new)| *new || !old)
         };
