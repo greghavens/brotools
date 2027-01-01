@@ -12,7 +12,7 @@ use brotools_hosting::{
     Frame, Result, Unit,
     clap::{AU, Found, LONG, parts_of},
     helper::{News, Opening},
-    table::{Stamp, Table},
+    table::Table,
     wire::{BLOCK, KNOBS, Kind, Knob, LATEST, MOVES, Places, STATE, Saved, accepted},
 };
 use rtrb::Consumer;
@@ -252,8 +252,6 @@ fn knob(own: auc::Control) -> Knob {
     knob
 }
 
-/// The controls, and how many are left out.
-type Controls = (Vec<Knob>, u32);
 /// The audio of one unit.
 struct Audio {
     /// None only once it ends, which it does on the main thread.
@@ -281,8 +279,6 @@ struct Audio {
     broken: Option<String>,
     news: Vec<News>,
     saved: Option<Receiver<Saved>>,
-    /// What comes of a state that it takes back, with its controls by then.
-    laying: Option<Receiver<Result<Controls>>>,
 }
 /// Opens one, for the thread of the audio.
 pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
@@ -357,7 +353,6 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         broken: None,
         news: Vec::with_capacity(KNOBS),
         saved: None,
-        laying: None,
     }))
 }
 impl Audio {
@@ -487,32 +482,6 @@ impl Unit for Audio {
         };
         self.saved = None;
         Some(saved)
-    }
-    fn lay(&mut self, state: Arc<[u8]>) {
-        self.moves.clear();
-        let (answer, answered) = sync_channel(1);
-        let core = self.core();
-        // Audio Units take that from the main thread while they play.
-        let call = move || _ = answer.send(core.load(&state).map(|()| core.knobs()));
-        // If it has ended, `laid` tells.
-        let _ = self.main.send(Word::Call(Box::new(call)));
-        self.laying = Some(answered);
-    }
-    fn laid(&mut self) -> Option<Result<()>> {
-        let knobs = match self.laying.as_ref()?.try_recv() {
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err(ENDED.into()),
-            Ok(knobs) => knobs,
-        };
-        self.laying = None;
-        Some(knobs.map(|(knobs, omitted)| {
-            let stamp = Stamp {
-                number: self.table.stamp.number,
-                seen: self.edit,
-            };
-            self.table = Arc::new(Table::new(knobs, omitted, stamp));
-            self.news.push(News::Knobs(self.table.clone()));
-        }))
     }
     fn news(&mut self, to: &mut Vec<News>) {
         while let Ok(table) = self.tables.pop() {
