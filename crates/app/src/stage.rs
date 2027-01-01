@@ -508,9 +508,17 @@ impl Stage {
                 self.programs.give_back(old);
             }
             self.leaving = self.now.replace(new);
+            let inputs = self.voice.is_some() || self.before.is_some() || self.fresh.is_some();
             if let (Some(new), Some(old)) = (&mut self.now, &mut self.leaving) {
                 new.take_over(old);
-                old.ctrl.retire.store(true, Relaxed);
+                // What is on its way through the plug-ins would be missing.
+                let plain = new.clock.is_none() && old.clock.is_none() && new.wait == 0;
+                let plays = new.follows.is_some() && old.playing && !old.retiring;
+                old.stays = plain && plays && !inputs && new.player.latency() > 0;
+                match old.stays {
+                    true => new.behind = new.player.latency() as u64,
+                    false => old.ctrl.retire.store(true, Relaxed),
+                }
             }
         }
         if !self.holds_voice()
@@ -656,7 +664,12 @@ impl Stage {
             meddle();
         }
         let count = out.len() / self.channels;
+        let mut hushed = false;
         for p in [&mut self.now, &mut self.leaving].into_iter().flatten() {
+            if p.stays && !hushed {
+                p.stays = false;
+                p.ctrl.retire.store(true, Relaxed);
+            }
             let line = &self.line;
             let settled = || seen.is_some_and(|s| line.settled(s));
             let mut all = self.turning.iter_mut();
@@ -674,6 +687,7 @@ impl Stage {
                     p.begin_if(count, time, now, settled, None);
                 }
             }
+            hushed = p.hushed;
         }
         // A jump has been made by now, so notes go by where this block plays.
         // One that ends has gone back to the start, and what is tried has a
