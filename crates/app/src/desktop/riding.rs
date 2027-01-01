@@ -36,6 +36,8 @@ pub(super) enum Hand {
     Turn(usize, brotools_surface::Bond),
     /// In the plug-in window with this number.
     Plugin(u64),
+    /// On this control in the window that the plug-in with this number has itself.
+    Own(u64, u32),
 }
 /// The hands on one control. Those that cannot tell when they let go do so by
 /// themselves.
