@@ -24,7 +24,7 @@ pub(in crate::desktop) struct Preset {
     format: String,
     depth: Depth,
     flac: bool,
-    stems: bool,
+    pub(super) stems: bool,
     rate: Option<(u32, Quality)>,
     import: bool,
     offline: bool,
@@ -34,7 +34,7 @@ pub(in crate::desktop) struct Preset {
 }
 
 impl Freezer {
-    fn preset(&self) -> Preset {
+    pub(super) fn preset(&self) -> Preset {
         let mix = &self.mix;
         let format = match mix.format {
             Format::Interleaved => "interleaved",
