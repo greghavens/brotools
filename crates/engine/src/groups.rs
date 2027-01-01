@@ -577,6 +577,21 @@ impl Session {
         Numbers::new(self).renew(clips)
     }
 
+    /// The same for several copies, each of which gets its own. Refuses more clips than
+    /// one command may make, ahead of everything.
+    pub fn copies(&self, clips: &[Vec<Clip>], times: usize) -> Result<Vec<Vec<Vec<Clip>>>> {
+        let count = clips.iter().map(Vec::len).sum::<usize>().checked_mul(times);
+        if count.is_none_or(|n| n as u64 > MAX_COPIES) {
+            return Err("too many repeats".into());
+        }
+        let mut numbers = Numbers::new(self);
+        let passes = (0..times).map(|_| {
+            let mut pass = clips.to_vec();
+            numbers.renew(pass.iter_mut().flatten())?;
+            Ok(pass)
+        });
+        passes.collect()
+    }
     /// Group everything in this range, cutting clips at its ends. Several
     /// tracks also get a group each inside the common one.
     pub fn group_clips(
