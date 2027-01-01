@@ -87,6 +87,8 @@ pub(super) struct Warps {
     pub said: Option<String>,
     /// The Trim tool stretches clips.
     pub tce: bool,
+    /// Audition the proposed trim point while dragging.
+    pub scrub_trim: bool,
 }
 /// Those of a clip that can be seen, on the timeline.
 fn marks(clip: &brotools_engine::Clip) -> Vec<u64> {
