@@ -1,7 +1,9 @@
 //! Session-local clipboard. Save As can rebase paths, so only keep references
 //! inside the document whose root supplied them.
 use super::*;
-use brotools_engine::{Automation, Beats, Clip, Clips, Close, Kind, Missing, Moves, Paste, Phrase};
+use brotools_engine::{
+    Automation, Beats, Clip, Clips, Close, Kind, Missing, Moves, NoteRange, Paste, Phrase,
+};
 use std::{collections::BTreeSet, ops::Range};
 
 pub(super) enum Audio {
@@ -17,6 +19,8 @@ pub(super) enum Audio {
         curves: Vec<Curves>,
         /// The musical positions, for notes without audio.
         beats: Option<Beats>,
+        /// How long it is for MIDI clips, if it has any.
+        ticks: Option<NoteRange>,
     },
     /// Automation without its clips.
     Curves(special::Curves),
@@ -248,6 +252,18 @@ pub(super) fn repeat(
     follow: bool,
 ) -> Result<Range<u64>> {
     let audio = Holds::Audio.reach(doc, span.tracks());
+    if let Ok(held) = Audio::range(doc, span, follow)
+        && held.is_musical()
+    {
+        return held.repeat(
+            doc,
+            *span.tracks().start(),
+            span.range().end,
+            times,
+            shuffle,
+            follow,
+        );
+    }
     let all = &tuned(doc, span, !audio.is_empty())? | &audio;
     let range = span.range();
     if follow && !audio.is_empty() {
@@ -430,8 +446,15 @@ impl Audio {
             let from = doc.tracks[i].props.mark.id();
             Ok((from, doc.copy_notes(i, range.clone())?))
         });
-        let alone = follow && tracks.is_empty();
+        let alone = follow && tracks.iter().all(|&i| doc.tracks[i].midi.is_some());
+        let clips = tracks.iter().flat_map(|&i| {
+            let notes = doc.tracks[i].clips.iter().filter(|c| c.holds_notes());
+            notes.map(|c| (c.start, c.start + c.frames))
+        });
+        let clips = clips.filter(|c| c.0 < range.end && range.start < c.1);
+        let first = clips.map(|c| c.0.max(range.start)).min();
         Ok(Self::Range {
+            ticks: first.map(|at| doc.note_range(&range, at)).transpose()?,
             beats: alone.then(|| doc.beats_of(&range)).transpose()?,
             frames: range.end - range.start,
             lanes: lanes.collect::<Result<_>>()?,
@@ -475,7 +498,12 @@ impl Audio {
             own.collect::<Result<Curves>>()
         };
         let curves = area.tracks.iter().filter(|_| follow).map(pieces);
+        let notes = area.clips.iter().map(|c| &doc.tracks[c.0].clips[c.1]);
+        let first = notes.filter(|c| c.holds_notes()).map(|c| c.start).min();
         Ok(Self::Range {
+            ticks: first
+                .map(|at| doc.note_range(&area.range, at))
+                .transpose()?,
             beats: None,
             frames: area.range.end - area.range.start,
             lanes: lanes.collect(),
@@ -549,6 +577,7 @@ impl Audio {
             tunes,
             curves,
             beats,
+            ticks,
         } = self
         else {
             return Err("copy a range first".into());
@@ -564,7 +593,13 @@ impl Audio {
         // they take the place of what is in its range, and none is left out.
         let range = match notes.first() {
             Some((_, new)) if lanes.is_empty() => doc.phrase_range(at, new)?,
-            _ => at..at.checked_add(*frames).ok_or("paste exceeds timeline")?,
+            _ => {
+                let long = match ticks.as_ref().filter(|_| self.is_musical()) {
+                    Some(own) => doc.notes_last(own, at)?.0,
+                    None => *frames,
+                };
+                at..at.checked_add(long).ok_or("paste exceeds timeline")?
+            }
         };
         let audio = targets.iter().copied().collect::<BTreeSet<_>>();
         let own = notes.iter().map(|n| n.0).collect::<BTreeSet<_>>();
@@ -600,6 +635,45 @@ impl Audio {
             clips,
             missing,
         })
+    }
+    /// Whether it holds MIDI clips and nothing else, so that it lasts as long as they do.
+    pub fn is_musical(&self) -> bool {
+        let Self::Range { lanes, tunes, .. } = self else {
+            return false;
+        };
+        let mut clips = lanes.iter().flat_map(|l| &l.clips).peekable();
+        tunes.rows.is_empty() && clips.peek().is_some() && clips.all(Clip::holds_notes)
+    }
+    /// Copies of MIDI clips from this place on, each where the one ahead of it ends at the
+    /// tempo there. Returns where they are.
+    pub fn repeat(
+        &self,
+        doc: &mut Session,
+        track: usize,
+        from: u64,
+        times: u32,
+        shuffle: bool,
+        follow: bool,
+    ) -> Result<Range<u64>> {
+        const MOST: u32 = 10_000;
+        let Self::Range {
+            ticks: Some(own), ..
+        } = self
+        else {
+            return Err("copy MIDI clips first".into());
+        };
+        if times == 0 || times > MOST {
+            return Err("choose how often to repeat".into());
+        }
+        let mut at = from;
+        for _ in 0..times {
+            let long = doc.notes_last(own, at)?.0;
+            self.replace(doc, track, at..at, shuffle, follow)?;
+            at = at
+                .checked_add(long)
+                .ok_or("the copies exceed the timeline")?;
+        }
+        Ok(from..at)
     }
     /// Refuses more copies of the automation than one edit may make.
     pub fn fits(&self, times: u32) -> Result<()> {
@@ -638,18 +712,37 @@ impl Audio {
     }
     /// The same on tracks that are known to fit.
     pub fn put(&self, doc: &mut Session, targets: &[usize], at: u64) -> Result<Clips> {
-        let Self::Range { frames, lanes, .. } = self else {
+        let Self::Range {
+            frames,
+            lanes,
+            ticks,
+            ..
+        } = self
+        else {
             return Err("copy a range first".into());
         };
-        let end = at.checked_add(*frames).ok_or("paste exceeds timeline")?;
-        let all = targets.iter().copied().collect::<BTreeSet<_>>();
-        doc.clear_range(&all, at..end, false)?;
+        // MIDI clips take as many ticks as they did, whatever audio is beside them.
+        let (long, later) = match ticks {
+            Some(own) => doc.notes_last(own, at)?,
+            None => (*frames, 0),
+        };
+        let notes = |i: &usize| doc.tracks[*i].midi.is_some();
+        let (notes, audio) = targets.iter().partition::<BTreeSet<usize>, _>(|i| notes(i));
+        for (all, long) in [(&notes, long), (&audio, *frames)] {
+            let end = at.checked_add(long).ok_or("paste exceeds timeline")?;
+            if !all.is_empty() && end > at {
+                doc.clear_range(all, at..end, false)?;
+            }
+        }
         let mut copies = lanes.iter().map(|l| l.clips.clone()).collect::<Vec<_>>();
         doc.renew_groups(copies.iter_mut().flatten())?;
         let mut made = Clips::new();
         for (&i, clips) in targets.iter().zip(copies) {
             for mut new in clips {
                 new.start += at;
+                if notes.contains(&i) {
+                    new.start = new.start.saturating_add_signed(later);
+                }
                 // A copy is not the clip that it was made of.
                 new.props.mark = Default::default();
                 doc.tracks[i].clips.push(new);
