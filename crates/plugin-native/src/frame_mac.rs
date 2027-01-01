@@ -1,5 +1,5 @@
 //! A plain window on the Mac, which plug-ins put their view into.
-use super::pane::Size;
+use super::pane::{Event, Size};
 use brotools_hosting::{Result, wire::Show};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
@@ -8,10 +8,6 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
-pub enum Event {
-    Close,
-    Size(Size),
-}
 pub struct Frame {
     program: Retained<NSApplication>,
     own: Retained<NSWindow>,
@@ -68,6 +64,14 @@ impl Frame {
     /// What the plug-in has put into it shows by itself.
     #[allow(clippy::unused_self)]
     pub const fn reveal(&self) {}
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+    /// The system does that by itself.
+    #[allow(clippy::unused_self)]
+    pub const fn scale(&self) -> Option<f32> {
+        None
+    }
     /// How large the view in it is.
     pub fn inside(&self) -> Option<Size> {
         let first = self.view.subviews().firstObject()?;
