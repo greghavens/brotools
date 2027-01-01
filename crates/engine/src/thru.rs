@@ -2,7 +2,7 @@
 //! Whatever is lost on the way, no note is left behind: `hush` ends them all.
 use super::*;
 use midi::{Instrument, Note, Voice};
-use plugins::{Act, Insert, TOGETHER, Touch};
+use plugins::{Act, Insert, RELEASE, TOGETHER, Touch};
 
 /// A key that was struck, and the notes the effects made of it.
 #[derive(Clone, Copy)]
@@ -52,6 +52,8 @@ pub(super) struct Hand {
     count: u32,
     next: u32,
     own: Option<Own>,
+    /// The instrument is one of somebody else, which gets the pedal and all else as it comes.
+    whole: bool,
     /// Notes begun, ended and gone through by effects, ever.
     pub work: usize,
     /// See `Cuts`.
@@ -88,6 +90,7 @@ impl Hand {
             count: 0,
             next: 0,
             own,
+            whole: (t.inserts.iter().find(|i| i.plays())).is_some_and(|i| i.foreign.is_some()),
             work: 0,
             cut: 0,
         }
@@ -111,11 +114,12 @@ impl Hand {
                 let Some(i) = self.keys.iter().position(same) else {
                     return;
                 };
-                if self.pedal(channel) {
+                if self.pedal(channel) && !self.whole {
                     self.keys[i].up = true;
                 } else {
                     let key = self.keys.remove(i);
-                    self.end(key, &mut to);
+                    let release = if status >> 4 == 8 { value } else { RELEASE };
+                    self.end(key, release, &mut to);
                 }
             }
             11 => match key {
@@ -125,24 +129,42 @@ impl Hand {
                     if !self.pedals.contains(&down) && self.pedals.len() < TOGETHER {
                         self.pedals.push(down);
                     }
+                    if self.whole {
+                        to(Act::Control(channel, 64, value));
+                    }
                 }
-                64 => self.lift(port, channel, &mut to),
+                64 => {
+                    self.lift(port, channel, &mut to);
+                    if self.whole && value > 0 && !self.pedal(channel) {
+                        to(Act::Control(channel, 64, value));
+                    }
+                }
                 // All sound off, and all notes off. A change of mode is one too.
                 120 | 123..=127 => {
-                    let held = key != 120 && self.pedal(channel);
+                    let held = key != 120 && self.pedal(channel) && !self.whole;
                     for k in &mut self.keys {
                         k.up |= held && (k.port, k.channel) == (port, channel);
                     }
                     if !held {
                         self.end_if(|k| (k.port, k.channel) == (port, channel), &mut to);
                     }
+                    if self.whole && key == 120 {
+                        to(Act::Control(channel, 120, 0));
+                    }
                 }
                 121 => {
                     self.lift(port, channel, &mut to);
                     self.give_back(port, channel, &mut to);
+                    if self.whole {
+                        to(Act::Control(channel, 121, 0));
+                    }
                 }
+                _ if self.whole => to(Act::Control(channel, key, value)),
                 _ => {}
             },
+            10 if self.whole => to(Act::Press(channel, Some(key), value)),
+            12 if self.whole => to(Act::Program(channel, key)),
+            13 if self.whole => to(Act::Press(channel, None, key)),
             14 => {
                 let at = i32::from(value) * 128 + i32::from(key) - 8192;
                 let at = (at as f32 / 8191.).max(-1.);
@@ -181,15 +203,16 @@ impl Hand {
         let first = self.next;
         for (n, note) in notes.iter().enumerate() {
             let id = first.wrapping_add(n as u32);
-            match &mut self.own {
-                Some(own) => own.strike(id, note),
-                None => to(Act::On {
-                    id,
-                    channel: note.channel,
-                    key: note.key,
-                    velocity: note.velocity,
-                }),
+            if let Some(own) = &mut self.own {
+                own.strike(id, note);
             }
+            // An effect can go by them beside that.
+            to(Act::On {
+                id,
+                channel: note.channel,
+                key: note.key,
+                velocity: note.velocity,
+            });
         }
         self.next = first.wrapping_add(many);
         self.count += many;
@@ -240,17 +263,20 @@ impl Hand {
         self.pedals.retain(|p| *p != (port, channel));
         if !self.pedal(channel) {
             self.end_if(|k| k.up && k.channel == channel, to);
+            if self.whole {
+                to(Act::Control(channel, 64, 0));
+            }
         }
     }
-    fn end(&mut self, key: Key, to: &mut impl FnMut(Act)) {
+    fn end(&mut self, key: Key, release: u8, to: &mut impl FnMut(Act)) {
         self.count -= key.notes;
         self.work += key.notes as usize;
         for n in 0..key.notes {
             let id = key.first.wrapping_add(n);
-            match &mut self.own {
-                Some(own) => own.end(id),
-                None => to(Act::Off { id }),
+            if let Some(own) = &mut self.own {
+                own.end(id);
             }
+            to(Act::Off { id, release });
         }
     }
     fn end_if(&mut self, which: impl Fn(&Key) -> bool, to: &mut impl FnMut(Act)) {
@@ -258,7 +284,7 @@ impl Hand {
         while let Some(key) = self.keys.get(i).copied() {
             if which(&key) {
                 self.keys.remove(i);
-                self.end(key, to);
+                self.end(key, RELEASE, to);
             } else {
                 i += 1;
             }
@@ -272,6 +298,9 @@ impl Hand {
         }
         for channel in 0..16 {
             self.give_back(port, channel, &mut to);
+            if self.whole {
+                to(Act::Press(channel, None, 0));
+            }
         }
     }
     /// Lets go of everything. The instrument has to be told as well.
@@ -412,7 +441,7 @@ mod tests {
             assert_eq!(size(&hand), before);
             for port in 9..41 {
                 hand.leave(port, |act| {
-                    if let Act::Off { id } = act {
+                    if let Act::Off { id, .. } = act {
                         assert!(sounding.remove(&id));
                     }
                 });
@@ -430,7 +459,7 @@ mod tests {
                 };
                 let act = |act| match act {
                     Act::On { id, .. } => assert!(sounding.insert(id)),
-                    Act::Off { id } => assert!(sounding.remove(&id)),
+                    Act::Off { id, .. } => assert!(sounding.remove(&id)),
                     _ => {}
                 };
                 if a == 255 {
@@ -444,7 +473,7 @@ mod tests {
             assert_eq!(size(&hand), before);
             for port in 0..4 {
                 hand.leave(port, |act| {
-                    if let Act::Off { id } = act {
+                    if let Act::Off { id, .. } = act {
                         assert!(sounding.remove(&id));
                     }
                 });
