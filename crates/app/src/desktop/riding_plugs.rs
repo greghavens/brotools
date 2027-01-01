@@ -469,7 +469,9 @@ impl Riding {
                 })
             })
         };
-        self.holds.iter().any(held) || doc.tracks.iter().zip(&self.made).any(differs)
+        self.memory.sounds()
+            || self.holds.iter().any(held)
+            || doc.tracks.iter().zip(&self.made).any(differs)
     }
     /// A plug-in as the player should have it now. Controls whose points it does
     /// not know stand where they are at this frame.
@@ -492,7 +494,10 @@ impl Riding {
             let known = made
                 .and_then(|m| m.get(id))
                 .is_some_and(|m| *m == line.points);
-            let spot = match self.open(i, what).map(|h| h.level) {
+            let spot = match self
+                .audition(doc, i, what)
+                .or_else(|| self.open(i, what).map(|h| h.level))
+            {
                 Some(At::Spot(spot)) => spot,
                 _ if known || track.is_automation_off() || what.suspended(track) => continue,
                 _ => line.at(at),
