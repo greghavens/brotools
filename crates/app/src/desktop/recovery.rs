@@ -318,6 +318,13 @@ mod tests {
         for i in 0..=HISTORY {
             let from = dir.path().join(format!("take{i}.brotools"));
             let copy = Snapshot::write(dir.path(), studio.doc.as_ref().unwrap(), &from, None)?;
+            if i == HISTORY {
+                state.job = Some(thread::spawn(|| Err("transient failure".into())));
+                assert!(state.finish().is_err());
+                state.retry_cleanup();
+                assert_eq!(state.recent.len(), HISTORY);
+                assert!(paths.iter().all(|p: &PathBuf| p.exists()));
+            }
             paths.push(copy.path.clone());
             state.job = Some(thread::spawn(move || Ok(copy)));
             state.finish()?;
