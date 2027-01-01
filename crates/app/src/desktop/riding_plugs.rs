@@ -112,8 +112,8 @@ pub(in crate::desktop) fn turned(track: &Track, slot: usize, next: &Insert) -> V
     let all = all.filter_map(|(what, ..)| {
         let mut other = track.clone();
         other.inserts[slot] = next.clone();
-        let (a, b) = (what.plug_rest(track)?, what.plug_rest(&other)?);
-        (a != b).then_some((what, b))
+        let to = what.plug_rest(&other)?;
+        (what.plug_rest(track) != Some(to)).then_some((what, to))
     });
     all.collect()
 }
@@ -216,8 +216,10 @@ impl What {
         }
         let (insert, p) = self.plug(track)?;
         let points = insert.moves.get(&p.id())?.clone();
+        // Nobody may know yet where it rests, and its points are there all the same.
+        let first = points.first().map_or(0.5, |p| p.gain);
         Some(Line::Spot(Spots {
-            rest: self.plug_rest(track)?,
+            rest: self.plug_rest(track).unwrap_or(first),
             points,
             switch: p.is_switch(),
         }))
@@ -452,7 +454,6 @@ impl Studio {
         self.commit_pending_mix();
         let mut next = self.doc.clone().ok_or("open a session")?;
         let track = &mut next.tracks[i];
-        let mut left = vec![];
         for what in all {
             let What::Plugin(slot, place) = *what else {
                 continue;
@@ -465,8 +466,7 @@ impl Studio {
             };
             if let Some(own) = insert.foreign.as_mut().filter(|_| place != BYPASSED) {
                 if !on {
-                    let rest = own.values.get(place);
-                    left.extend(rest.map(|value| (own.instance, place, value)));
+                    // What plays is made anew with this, and begins where it rests.
                     own.automated.remove(&place);
                 } else if !own.automated.contains_key(&place) {
                     let plugs = self.hosts.plugs().ok_or("the plug-in is not here")?;
@@ -506,15 +506,7 @@ impl Studio {
                 false => _ = moves.remove(&id),
             }
         }
-        let changed = self.put_curves(next)?;
-        for (instance, id, value) in left {
-            // Its points may have left it anywhere.
-            let hosting = self.hosts.plugs().and_then(|p| p.hosting(instance));
-            if let Some(hosting) = hosting {
-                hosting.set(id, value).map_err(|e| e.to_string())?;
-            }
-        }
-        if changed {
+        if self.put_curves(next)? {
             let how = if on { "enabled" } else { "disabled" };
             self.status = format!("Plug-in automation {how}");
         }
@@ -552,8 +544,10 @@ impl Studio {
             // In the order in which they were set, which counts for them.
             let set = std::mem::replace(&mut rest.values, own.values.clone());
             for &(id, value) in set.all() {
-                let known = own.automated.contains_key(&id);
-                if !known && own.values.get(id) != Some(value) {
+                // A hand can tell where one rests of which nobody knew that.
+                let there = own.values.get(id);
+                let known = own.automated.contains_key(&id) && there.is_some();
+                if !known && there != Some(value) {
                     rest.values.insert(id, value);
                 }
             }
