@@ -451,6 +451,8 @@ fn the_window_changes_what_was_changed_in_it() -> Result<()> {
         at(124., 14.),
         at(22., 74.),
         at(202., 14.),
+        at(160., 276.),
+        at(160., 298.),
         at(502., SIZE.y - 23.),
     ] {
         for pressed in [true, false] {
@@ -477,7 +479,10 @@ fn the_window_changes_what_was_changed_in_it() -> Result<()> {
             assert_eq!(page, Page::Operation);
         }
     }
-    assert_eq!((now, page), (draft(true), Page::Editing));
+    let mut expected = draft(true);
+    expected.locations.auto = !expected.locations.auto;
+    expected.locations.marker = !expected.locations.marker;
+    assert_eq!((now, page), (expected, Page::Editing));
     assert_eq!(answers, [true]);
     Ok(())
 }
