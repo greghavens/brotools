@@ -5,10 +5,6 @@ use super::*;
 /// The generated track list, with the short list and the second set of rows
 /// that real sessions have.
 fn listed(strips: &[Strip]) -> Vec<Vec<u8>> {
-    listed_as(strips, false)
-}
-/// The same with Aux Inputs marked as such, like in real ones.
-fn listed_as(strips: &[Strip], marked: bool) -> Vec<Vec<u8>> {
     let mut all = tables(strips);
     let mut rows = Vec::new();
     let mut short = vec![0; 16];
@@ -19,14 +15,9 @@ fn listed_as(strips: &[Strip], marked: bool) -> Vec<Vec<u8>> {
         let mark = [&TAG[..], &id(n)].concat();
         let entry =
             |ahead: &[u8], gap: usize| [ahead, &text(s.name), &vec![0; gap][..], &mark].concat();
-        let aux = marked && s.kind == 0x261e;
-        short.extend(entry(if aux { &[2, 0] } else { &[0, 2] }, 6));
+        short.extend(entry(&[0, 2], 6));
         short.extend([n, 0, 0]);
-        let row = [
-            entry(&[if aux { 2 } else { 0 }, 0], 6),
-            u32::from(n).to_le_bytes().to_vec(),
-        ]
-        .concat();
+        let row = [entry(&[0, 0], 6), u32::from(n).to_le_bytes().to_vec()].concat();
         rows.extend(block(0x251a, 1, &row));
         every.extend(block(0x210b, 1, &entry(&[0, 0, 0, 2], 4)));
     }
@@ -40,21 +31,6 @@ pub(in super::super) fn four() -> Vec<Vec<u8>> {
     let hall = aux("Hall", ("Hall", 103), vec![PLAIN_FEED]);
     let [mono, wide, keys] = sources(vec![PLAIN_FEED], vec![PLAIN_FEED]);
     listed(&[mono, wide, hall, keys])
-}
-/// Tables of a mono and a stereo track and an Aux Input that play into the main output,
-/// and nothing else.
-pub(in super::super) fn three(names: [&str; 3]) -> Vec<Vec<u8>> {
-    let mono = Feed {
-        pans: &[0],
-        ..PLAIN_FEED
-    };
-    let [mut mono, mut wide, _] = sources(vec![mono], vec![PLAIN_FEED]);
-    [mono.name, wide.name, _] = names;
-    let bus = strip(0x261e, names[2], vec![PLAIN_FEED]);
-    let mut all = listed_as(&[mono, wide, bus], true);
-    all[0] = list(0x2603, &[path("Main", 100, &[1, 2], true)]);
-    all[1] = list(0x1018, &[]);
-    all
 }
 fn desk(strips: &[Strip]) -> Desk {
     desk_of(listed(strips))
