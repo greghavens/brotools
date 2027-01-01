@@ -26,6 +26,7 @@ pub(in crate::desktop) enum Shot {
     Write,
     /// On the way there, from where its automation is at the start.
     Glide,
+    Trim,
     Thin,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,6 +296,52 @@ impl Studio {
                     next.thin_curve(i, what.playlist(), &range, degree)?;
                 }
             }
+            Shot::Trim => {
+                let others = BTreeSet::new();
+                for &(i, what) in &rows {
+                    let track = &doc.tracks[i];
+                    let (Some(line), Some(to)) = (what.line(track), what.at(track, self.cursor))
+                    else {
+                        continue;
+                    };
+                    if line.steps() {
+                        if which == Which::Current {
+                            return Err("switches cannot be trimmed".into());
+                        }
+                        left += 1;
+                        continue;
+                    }
+                    let Some(at) = line.at(range.start) else {
+                        continue;
+                    };
+                    let (was, to) = (at.number(), to.number());
+                    if was == to {
+                        continue;
+                    }
+                    let by = if what.is_level() {
+                        if was <= 0. {
+                            return Err("cannot trim a level up from silence".into());
+                        }
+                        to / was
+                    } else {
+                        to - was
+                    };
+                    if !by.is_finite() {
+                        return Err("trim exceeds control range".into());
+                    }
+                    let edit = brotools_engine::PointEdit::Trim {
+                        range: range.clone(),
+                        by,
+                        anchors: true,
+                    };
+                    if what.is_spot() {
+                        what.edit_plugs(&mut next, i, &others, &edit)?;
+                    } else {
+                        let knob = what.knob().ok_or("this control cannot be trimmed")?;
+                        next.edit_points(i, &others, knob, &edit)?;
+                    }
+                }
+            }
             Shot::Write | Shot::Glide => {
                 for &(i, what) in &rows {
                     let track = &doc.tracks[i];
@@ -319,6 +366,7 @@ impl Studio {
         }
         let done = match how {
             Shot::Write => "Automation written",
+            Shot::Trim => "Automation trimmed",
             Shot::Glide => "Automation glides",
             Shot::Thin => "Thinned automation",
         };
