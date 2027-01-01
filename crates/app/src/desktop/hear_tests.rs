@@ -622,48 +622,29 @@ fn an_input_and_an_output_that_are_missing_are_both_named() -> Result<()> {
     doc.outputs = vec![output_at("Phones", 2)];
     room.press(2, arm::Press::Input);
     room.step(10);
-    room.studio.tell_silent_outputs();
-    let status = std::mem::take(&mut room.studio.status);
-    for part in ["Keys is not heard", "Phones is not heard"] {
-        assert!(status.contains(part), "{status}");
-    }
-    // Said once.
-    room.step(5);
-    room.studio.open_out(RATE)?;
-    room.studio.tell_silent_outputs();
-    assert!(room.studio.status.is_empty());
+    assert!(room.studio.status.contains("Keys is not heard"));
+    let told = room.studio.silent_outputs();
+    assert!(told.is_some_and(|t| t.contains("Phones is not heard")));
     Ok(())
 }
 #[test]
 fn a_missing_output_is_told_again_under_its_new_name() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().outputs = vec![output_at("Phones", 2)];
+    assert_eq!(room.studio.silent_outputs(), None);
     room.press(2, arm::Press::Input);
     room.step(10);
-    room.studio.tell_silent_outputs();
-    assert!(room.studio.status.contains("Phones is not heard"));
-    // The input stays open, and the older words do not stay beside the new ones.
     let opened = room.opened();
-    room.studio.doc.as_mut().unwrap().outputs = vec![output_at("Cans", 2)];
-    room.step(5);
-    room.studio.tell_silent_outputs();
-    let status = &room.studio.status;
-    assert!(status.contains("Cans is not heard") && !status.contains("Phones"));
+    // The input stays open. Whatever the status says stays as it is.
+    room.studio.status = "Error · something else".into();
+    for name in ["Phones", "Cans"] {
+        room.studio.doc.as_mut().unwrap().outputs = vec![output_at(name, 2)];
+        room.step(5);
+        let told = room.studio.silent_outputs().unwrap();
+        assert!(told.starts_with(&format!("{name} is not heard")), "{told}");
+    }
+    assert_eq!(room.studio.status, "Error · something else");
     assert_eq!(room.opened(), opened);
-    // An input that is missing as well is named beside it, also in the same words again.
-    room.studio.doc.as_mut().unwrap().tracks[2].input = Some(Input {
-        first: 8,
-        stereo: false,
-    });
-    room.step(5);
-    room.studio.tell_silent_outputs();
-    assert!(room.studio.status.contains("Keys is not heard"));
-    room.studio.ears.told.clear();
-    room.studio.doc.as_mut().unwrap().outputs = vec![output_at("Desk", 2)];
-    room.step(5);
-    room.studio.tell_silent_outputs();
-    let status = &room.studio.status;
-    assert!(status.contains("Keys is not heard") && status.contains("Desk is not heard"));
     Ok(())
 }
 #[test]
@@ -2970,10 +2951,9 @@ fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
     let mut opened = |outputs: &[(&str, u16)]| -> Result<(usize, String)> {
         let all = outputs.iter().map(|(name, first)| output_at(name, *first));
         room.studio.doc.as_mut().unwrap().outputs = all.collect();
-        room.studio.status.clear();
         room.studio.open_out(RATE)?;
-        room.studio.tell_silent_outputs();
-        Ok((room.opened()[0], room.studio.status.clone()))
+        let told = room.studio.silent_outputs().unwrap_or_default();
+        Ok((room.opened()[0], told))
     };
     assert_eq!(opened(&[])?, (1, String::new()));
     assert_eq!(opened(&[])?, (1, String::new()));
@@ -2982,12 +2962,12 @@ fn a_device_opens_again_only_for_channels_it_was_not_asked_for() -> Result<()> {
     assert_eq!(count, 2);
     assert!(told.contains("Cans is not heard") && told.contains("no output 3–4"));
     assert!(!told.contains("Desk"));
-    // Asked for already, or fewer. Another name is still told, but only once.
+    // Asked for already, or fewer. Another name is still told, for as long as it is so.
     let (count, told) = opened(&[("Phones", 2)])?;
     assert_eq!(count, 2);
     assert!(told.contains("Phones is not heard") && !told.contains("Cans"));
-    assert_eq!(opened(&[("Phones", 2)])?, (2, String::new()));
-    assert_eq!(opened(&[])?.0, 2);
+    assert!(opened(&[("Phones", 2)])?.1.contains("Phones"));
+    assert_eq!(opened(&[])?, (2, String::new()));
     assert_eq!(opened(&[("Cans", 4)])?.0, 3);
     Ok(())
 }
