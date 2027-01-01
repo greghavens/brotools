@@ -11,7 +11,7 @@ use brotools_hosting::{
     Frame, Result, Unit,
     clap::{AU, Found, LONG, parts_of},
     helper::{News, Opening},
-    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved, accepted},
+    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, Places, STATE, Saved, accepted},
 };
 use std::{
     collections::BTreeSet,
@@ -234,6 +234,9 @@ struct Audio {
     knobs: Vec<Knob>,
     omitted: u32,
     fails: u32,
+    places: Places,
+    /// The frame that follows the last block.
+    next: Option<i64>,
     /// Why it cannot go on.
     broken: Option<String>,
     news: Vec<News>,
@@ -275,6 +278,8 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         knobs,
         omitted,
         fails: 0,
+        places: Places::default(),
+        next: None,
         broken: None,
         news: vec![],
         saved: None,
@@ -340,6 +345,9 @@ impl Unit for Audio {
             knob.into_iter().for_each(|k| k.now = value);
         }
     }
+    fn place(&mut self, places: &Places) {
+        self.places = *places;
+    }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {
             return Err(why.into());
@@ -352,7 +360,16 @@ impl Unit for Audio {
         if heard & CONTROLS != 0 {
             self.renew()?;
         }
-        if let Err(e) = core.unit.render(audio, self.channels) {
+        let mut done = Ok(());
+        // It can only be told of one place at a time.
+        for (part, spot) in self.places.pieces() {
+            let frame = spot.map(|s| s.frame);
+            core.unit
+                .place(spot.as_ref(), core.rate, self.next == frame);
+            self.next = frame.map(|f| f + part.len() as i64);
+            done = done.and(core.unit.render(&mut audio[part], self.channels));
+        }
+        if let Err(e) = done {
             self.fails += 1;
             if self.fails >= FAILS {
                 return Err(format!("it fails all the time: {e}").into());
