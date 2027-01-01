@@ -189,7 +189,7 @@ impl Session {
         if options.range.as_ref().is_some_and(Range::is_empty) {
             return Err("select a range first".into());
         }
-        let taken = (reserved, render::ending(options.flac));
+        let ending = render::ending(options.flac);
         let known = self.mix_sources();
         let mut doc = self.clone();
         // Where each one plays, the master for none, and the files it becomes.
@@ -214,7 +214,9 @@ impl Session {
             let mut spread = |jobs: &mut Vec<_>, from: usize, layout: Layout, name, paths| {
                 if adm::split(options.format)? {
                     for s in layout.speakers() {
-                        render::claim(&options.folder, &format!("{name}.{}", s.name), taken)?;
+                        let [path, ..] =
+                            render::paths(&options.folder, &format!("{name}.{}", s.name), ending);
+                        render::claim(&path, reserved)?;
                     }
                 }
                 wides.push((jobs.len(), layout, name));
@@ -230,7 +232,7 @@ impl Session {
                     let (path, track) = (render::safe(title), render::safe(&track));
                     stems += 1;
                     let name = render::labeled(base, [&path, &track], stems)?;
-                    let paths = render::claim(&options.folder, &name, taken)?;
+                    let paths = render::paths(&options.folder, &name, ending);
                     match wide {
                         Some(layout) => spread(&mut jobs, from, layout, name, paths)?,
                         None => jobs.push((Some(from), mono, paths)),
@@ -250,7 +252,7 @@ impl Session {
                 1 => base.to_owned(),
                 _ => render::labeled(base, [&render::safe(title), ""], n + 1)?,
             };
-            let paths = render::claim(&options.folder, &name, taken)?;
+            let paths = render::paths(&options.folder, &name, ending);
             if let Some((layout, from)) = wide.zip(from) {
                 spread(&mut jobs, from, layout, name, paths)?;
                 continue;
@@ -314,7 +316,8 @@ impl Session {
             };
             let mut done = Vec::new();
             for (name, picks, mask) in files {
-                let [path, ..] = render::claim(&options.folder, &name, taken)?;
+                let [path, ..] = render::paths(&options.folder, &name, ending);
+                render::claim(&path, reserved)?;
                 let file = adm::combine(&options.folder, &own, &picks, &shape(mask), watch)?;
                 done.push((file.into_temp_path(), path, false));
             }
@@ -339,6 +342,7 @@ impl Session {
             };
             let sides = wanted.len();
             for (n, (mode, path)) in wanted.into_iter().enumerate() {
+                render::claim(&path, reserved)?;
                 let halved = sides == 2 && n == 0;
                 let depth = options.depth;
                 let file = piece.copy(&options.folder, rate, mode, depth, watch)?;
