@@ -99,6 +99,39 @@ fn each_track_gets_what_its_keyboard_played() {
     assert!(events.iter().any(|e| e.status == 0xd0 && e.data == [5]));
 }
 #[test]
+fn filtered_input_skips_capture_and_preserves_wait_timing() {
+    let (mut room, mut doc) = (Room::new(), doc());
+    let value = serde_json::json!(["Only", [true, false, false, false, false, false], null]);
+    room.keys.filter = input_filter::Filter::read(&value).unwrap();
+    room.keys.begin();
+    for i in 0..1024 {
+        room.play("Left", i, &[0xb0, 1, 1]);
+    }
+    assert_eq!(room.keys.kept(), 0);
+    room.keys.begin();
+    room.keys.wait_from(room.at(-500));
+    room.play("Left", -300, &[0xc0, 3]);
+    room.keys.wait_from(room.at(-100));
+    room.play("Left", -50, &[0xc0, 4]);
+    room.play("Left", -80, &[0xb0, 1, 7]);
+    assert_eq!(room.keys.excluded_trigger, Some(room.at(-80)));
+    room.play("Left", -75, &[0x90, 60, 80]);
+    room.play("Left", -20, &[0x80, 60, 0]);
+    assert_eq!(room.write(&mut doc, &[0], Some(-100)).written.notes, 1);
+    let value = serde_json::json!([
+        "All Except",
+        [true, false, false, false, false, false],
+        null
+    ]);
+    room.keys.filter = input_filter::Filter::read(&value).unwrap();
+    room.keys.begin();
+    room.play("Left", 10, &[0x90, 66, 90]);
+    assert_eq!(room.keys.kept(), 0);
+    room.keys.filter = Default::default();
+    room.keys.begin();
+    assert_eq!(room.keys.kept(), 1);
+}
+#[test]
 fn input_filter_is_fixed_for_the_take_and_filters_held_keys() {
     let (mut room, mut doc) = (Room::new(), doc());
     let filter = serde_json::json!(["Only", [false, false, true, false, false, false], 64]);
