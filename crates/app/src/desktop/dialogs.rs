@@ -380,7 +380,7 @@ impl Studio {
         self.commit_pending_mix();
         let in_lane = self.in_lane() || self.lost_lane();
         let known = if self.original.is_some() {
-            self.reopen_pro_tools()?
+            self.reopen_ptx()?
         } else {
             let mut doc = Session::load(&self.path)?;
             // The tracks are the saved ones, whatever they are called now. If
