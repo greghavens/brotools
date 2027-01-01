@@ -26,6 +26,7 @@ mod save;
 pub(crate) mod seconds;
 mod seen;
 mod settings;
+mod simple;
 pub(crate) mod stale;
 #[cfg(test)]
 use stale::Stale;
