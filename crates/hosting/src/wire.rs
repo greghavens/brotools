@@ -1214,9 +1214,10 @@ mod tests {
         let mut all = vec![];
         ready(vec![knob(1), knob(2)]).write(&mut all).unwrap();
         // Behind the numbers and the name of the key input.
-        let first = 5 + 14 + 2 + "Side Chain".len();
+        let flag = 5 + 14;
+        let first = flag + 1 + 2 + "Side Chain".len();
         let second = first + (all.len() - first) / 2;
-        for (at, byte) in [(second, 1), (first, 255), (first + 4, 16)] {
+        for (at, byte) in [(flag, 2), (second, 1), (first, 255), (first + 4, 16)] {
             let mut all = all.clone();
             all[at] = byte;
             if byte == 255 {
