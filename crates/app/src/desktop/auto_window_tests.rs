@@ -674,6 +674,27 @@ fn trim_write_to_extends_the_factor_over_the_original_curve_exactly_once() -> Re
     Ok(())
 }
 #[test]
+fn direct_trim_rejects_invalid_values_and_respects_open_ranges() -> Result<()> {
+    use brotools_engine::lay_trim;
+    let mut track = Track::auxiliary("Trim".into());
+    let empty = points(&[]);
+    track.set_trim_points(lay_trim(&empty, (10..30, false), 0.5)?);
+    near(track.trim_at(0), 1.);
+    near(track.trim_at(15), 0.5);
+    near(track.trim_at(31), 1.);
+    let old = points(&[(0, 1., false), (100, 0.75, false)]);
+    track.set_trim_points(lay_trim(&old, (10..30, true), 0.5)?);
+    for at in [10, 20, 30, 100, 1000] {
+        near(track.trim_at(at), 0.5);
+    }
+    assert!(lay_trim(&empty, (5..5, false), 0.5).is_err());
+    for value in [f32::NAN, -0.1, f32::INFINITY] {
+        assert!(lay_trim(&empty, (0..8, true), value).is_err());
+        assert!(lay_trim(&points(&[(0, value, false)]), (0..8, true), 1.).is_err());
+    }
+    Ok(())
+}
+#[test]
 fn trim_write_all_on_stop_stays_within_the_selection() -> Result<()> {
     use riding::to::To;
     let mut room = Room::new()?;
