@@ -785,7 +785,7 @@ impl Harmony {
             }
         }
     }
-    fn read(e: &Event) -> Option<Self> {
+    pub(crate) fn read(e: &Event) -> Option<Self> {
         match (e.meta, e.data.as_slice()) {
             (Some(0x59), [n, m]) if (-7..=7).contains(&(*n as i8)) && *m <= 1 => Some(Self::Key {
                 sharps: *n as i8,
