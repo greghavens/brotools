@@ -47,17 +47,47 @@ Root: HKA; Subkey: "Software\Classes\.brotools"; ValueType: string; ValueData: "
 Root: HKA; Subkey: "Software\Classes\.brotools\OpenWithProgids"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.brotools\OpenWithProgids"; ValueType: string; ValueName: "BroTools.Session"; Flags: uninsdeletevalue
 ; Offer to open PTX sessions, but leave the default program alone.
-Root: HKA; Subkey: "Software\Classes\BroTools.PtxSession"; ValueType: string; ValueData: "PTX session"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\BroTools.PtxSession\DefaultIcon"; ValueType: string; ValueData: "{app}\Bro Tools.exe,0"
-Root: HKA; Subkey: "Software\Classes\BroTools.PtxSession\shell\open\command"; ValueType: string; ValueData: """{app}\Bro Tools.exe"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\{code:PtxId}"; ValueType: string; ValueData: "PTX session"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\{code:PtxId}\DefaultIcon"; ValueType: string; ValueData: "{app}\Bro Tools.exe,0"
+Root: HKA; Subkey: "Software\Classes\{code:PtxId}\shell\open\command"; ValueType: string; ValueData: """{app}\Bro Tools.exe"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\.ptx"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.ptx\OpenWithProgids"; Flags: uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.ptx\OpenWithProgids"; ValueType: string; ValueName: "BroTools.PtxSession"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.ptx\OpenWithProgids"; ValueType: string; ValueName: "{code:PtxId}"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\Bro Tools.exe"; Description: "Open Bro Tools"; Flags: nowait postinstall skipifsilent
 
 [Code]
+{ Reuse the installed PTX association on upgrade. Windows may remember its
+  identifier as the user's choice. Never change another program's entry. }
+var
+  PtxRegistration: String;
+
+function PtxId(Param: String): String;
+var
+  Names: TArrayOfString;
+  I: Integer;
+  Candidate, Command, Expected: String;
+begin
+  if PtxRegistration = '' then begin
+    PtxRegistration := 'BroTools.PtxSession';
+    Expected := ExpandConstant('"{app}\Bro Tools.exe" "%1"');
+    if RegGetValueNames(HKA, 'Software\Classes\.ptx\OpenWithProgids', Names) then
+      for I := 0 to GetArrayLength(Names) - 1 do begin
+        Candidate := Names[I];
+        if (Length(Candidate) > 16) and (Pos('BroTools.', Candidate) = 1) and
+           (Copy(Candidate, Length(Candidate) - 6, 7) = 'Session') and
+           (Pos('\', Candidate) = 0) and
+           RegQueryStringValue(HKA, 'Software\Classes\' + Candidate + '\shell\open\command', '', Command) and
+           (CompareText(Command, Expected) = 0) then begin
+          PtxRegistration := Candidate;
+          Break;
+        end;
+      end;
+  end;
+  Result := PtxRegistration;
+end;
+
 { Windows cannot replace or remove a program while it runs. }
 function Running: Boolean;
 var
