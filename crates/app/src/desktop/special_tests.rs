@@ -77,6 +77,56 @@ fn do_(how: Special) -> Action {
 }
 
 #[test]
+fn merge_markers_only_adds_copied_points_and_undo_restores_all() -> Result<()> {
+    use brotools_engine::Location;
+    let mut w = window()?;
+    let before = set(&mut w, |d| {
+        let marker = |number, start, end| Location {
+            number,
+            start,
+            end,
+            name: format!("M{number}"),
+            comments: "cue".into(),
+            ..Default::default()
+        };
+        d.locations = vec![
+            marker(1, 1000, None),
+            marker(3, 1100, Some(1200)),
+            marker(4, 1200, None),
+            marker(5, 2000, None),
+            marker(6, 4000, None),
+        ];
+    })?;
+    w.mark(1000..2000, (0, 0));
+    w.studio.run(Action::Copy(false))?;
+    w.mark(4000..5000, (0, 0));
+    w.studio.run(do_(Special::Markers))?;
+    let after = w.now();
+    let found = after
+        .locations
+        .iter()
+        .map(|m| (m.start, m.number))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        found,
+        [
+            (1000, 1),
+            (1100, 3),
+            (1200, 4),
+            (2000, 5),
+            (4000, 2),
+            (4000, 6),
+            (4200, 7)
+        ]
+    );
+    assert_eq!(after.locations[6].name, "M4");
+    assert_eq!(after.locations[6].comments, "cue");
+    assert_eq!(after.tracks, before.tracks);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(w.now(), before);
+    Ok(())
+}
+#[test]
 fn automation_is_cut_and_pasted_without_its_clips() -> Result<()> {
     let mut w = window()?;
     let before = w.now();
