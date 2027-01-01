@@ -452,6 +452,7 @@ dependencies = [
  "log",
  "rfd",
  "rtrb",
+ "serde",
  "serde_json",
  "sysinfo",
  "tempfile",
