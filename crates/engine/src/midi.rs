@@ -852,7 +852,16 @@ impl Session {
             *events = both;
         };
         if let Some(song) = next.song.as_mut().map(Arc::make_mut) {
-            song.spread.retain(|t| !range.contains(t));
+            if !song.spread.is_empty() {
+                let touched = song
+                    .events
+                    .iter()
+                    .filter(|e| replaced(e))
+                    .chain(changes)
+                    .map(|e| e.tick)
+                    .collect::<std::collections::BTreeSet<_>>();
+                song.spread.retain(|t| !touched.contains(t));
+            }
             song.events.retain(|e| !replaced(e));
             insert(&mut song.events);
         }
