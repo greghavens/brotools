@@ -59,11 +59,16 @@ impl Parts {
         ]
     }
     pub fn choices(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.counters, "Counters");
-        ui.checkbox(&mut self.midi, "MIDI Controls");
+        menus::checks(
+            ui,
+            &mut [
+                (&mut self.counters, "Counters"),
+                (&mut self.midi, "MIDI Controls"),
+                (&mut self.meters, "Output Meters"),
+                (&mut self.expanded, "Expanded"),
+            ],
+        );
         later(ui, &["Synchronization"]);
-        ui.checkbox(&mut self.meters, "Output Meters");
-        ui.checkbox(&mut self.expanded, "Expanded");
     }
 }
 
