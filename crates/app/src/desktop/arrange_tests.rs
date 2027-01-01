@@ -434,6 +434,22 @@ fn the_menu_hides_and_shows_groups() {
     let off = bar.studio.delays.indicator(false);
     assert_ne!(before.0, off.0);
     assert_eq!(off.1, "Delay Compensation off");
+    let indicator = place(&words, "DLY");
+    let delays = &mut bar.studio.delays;
+    delays.unavailable = true;
+    assert!(delays.indicator(true).1.contains("unavailable"));
+    delays.unavailable = false;
+    delays.over = true;
+    assert!(delays.indicator(true).1.contains("exceeds"));
+    delays.over = false;
+    delays.now.system = 123;
+    bar.frame(vec![Event::PointerMoved(indicator)]);
+    let mut seen = false;
+    for _ in 0..20 {
+        let words = bar.frame(vec![]);
+        seen |= words.iter().any(|(s, _)| s == "System delay · 123 samples");
+    }
+    assert!(seen, "cached system delay should appear on hover");
     let shown = bar.click(pos2(1920. - 7., 8.));
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("preferences.json");
