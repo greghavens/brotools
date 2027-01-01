@@ -153,11 +153,17 @@ fn describe(v: &Value) -> String {
         )
     } else if v.get("omitted_controllers").is_some() {
         let all = v["omitted_controllers"].as_array().into_iter().flatten();
-        let all = all.map(|n| match n.as_u64() {
-            Some(n) => n.to_string(),
-            None => "of an unknown kind".into(),
+        let all = all.map(|clip| {
+            let kinds = clip["controllers"].as_array().into_iter().flatten();
+            let kinds = kinds.map(|n| match n.as_u64() {
+                Some(n) => n.to_string(),
+                None => "of an unknown kind".into(),
+            });
+            let kinds = kinds.collect::<Vec<_>>().join(", ");
+            let name = clip["clip"].as_str().unwrap_or_default();
+            format!("{kinds} in {name} at quarter note {}", clip["quarter"])
         });
-        let all = all.collect::<Vec<_>>().join(", ");
+        let all = all.collect::<Vec<_>>().join("; ");
         format!("{}: controllers left out: {all}", text("midi_track"))
     } else if v.get("clip_edge_slivers").is_some() {
         format!(
@@ -865,7 +871,7 @@ fn midi(
     let mut dropped = 0u64;
     let mut slivers = 0u64;
     let mut lengthened = 0u64;
-    let mut unread = BTreeSet::<Option<u32>>::new();
+    let mut unread = Vec::new();
     let mut moves = Vec::new();
     let mut held = Vec::<(u64, u64, u8, u8)>::new();
     for placed in &list.events {
@@ -880,7 +886,10 @@ fn midi(
             .ok_or("MIDI clip overflow")?;
         // A clip exposes attacks inside its window and cuts held notes.
         let all = &doc.controls[clip.chunk];
-        unread.extend(&all.odd);
+        if !all.odd.is_empty() {
+            let quarter = at.div_euclid(TICKS_PER_QUARTER as i64) + 1;
+            unread.push(json!({"clip":clip.name,"quarter":quarter,"controllers":all.odd}));
+        }
         let from = all.moves.partition_point(|c| c.at < clip.offset);
         let to = all.moves.partition_point(|c| c.at < end).max(from);
         spend(budget, to - from)?;
@@ -1365,6 +1374,7 @@ fn write_edits(
         bytes,
         notices,
         missing: vec![],
+        returning: vec![],
         edits,
         strips,
         seconds: Default::default(),
