@@ -394,6 +394,10 @@ macro_rules! controls {
             pub fn trim_at(&self, frame: u64) -> f32 {
                 Curve::new(self.trim_points(), frame).sample()
             }
+            /// Merge only this fader's Trim, keeping other pending levels.
+            pub fn coalesce_level_trim(&mut self) -> Result<()> {
+                self.merge_trim(&mut crate::automation::Products::default())
+            }
             pub(super) fn merge_trim(&mut self, made: &mut crate::automation::Products) -> Result<()> {
                 if self.trim_points().is_empty() {
                     return Ok(());
