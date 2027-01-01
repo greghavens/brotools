@@ -401,11 +401,6 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
             };
             let skip = if lies == Lies::default() { 0. } else { skip };
             let (skip, count, timing) = if variable {
-                if composition.is_some_and(|all| big(all, 4).is_ok_and(|n| n > 1)) {
-                    return Err(
-                        "uneven frames with reordered pictures require an optimized movie".into(),
-                    );
-                }
                 room.spend((parts.len() as u64 + 1) * 8)?;
                 let mut boundaries = Vec::with_capacity(parts.len() + 1);
                 boundaries.push(0u64);
@@ -413,6 +408,46 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
                     for _ in 0..repeat {
                         let ticks = boundaries.last().copied().unwrap_or(0) + u64::from(duration);
                         boundaries.push(ticks);
+                    }
+                }
+                // Repeated composition runs can describe the same offset. Honor
+                // all of them, and reject only a non-monotonic presentation order.
+                if let Some(all) = composition
+                    && big(all, 4)? > 0
+                {
+                    if all[0] > 1 {
+                        return Err(EDITS.into());
+                    }
+                    let signed = |value: u32| {
+                        if all[0] == 1 {
+                            i64::from(value as i32)
+                        } else {
+                            i64::from(value)
+                        }
+                    };
+                    let origin = signed(big(all, 12)?);
+                    let mut at = 0usize;
+                    let mut delta = 0;
+                    for row in table(all, 4, 8, room)? {
+                        let n = big(row, 0)? as usize;
+                        if n == 0 || n > parts.len() - at {
+                            return Err(EDITS.into());
+                        }
+                        delta = signed(big(row, 4)?) - origin;
+                        for tick in &mut boundaries[at..at + n] {
+                            *tick = tick.checked_add_signed(delta).ok_or(EDITS)?;
+                        }
+                        at += n;
+                    }
+                    if at != parts.len() {
+                        return Err(EDITS.into());
+                    }
+                    boundaries[at] = boundaries[at].checked_add_signed(delta).ok_or(EDITS)?;
+                    if boundaries.windows(2).any(|p| p[0] >= p[1]) {
+                        return Err(
+                            "uneven frames with reordered pictures require an optimized movie"
+                                .into(),
+                        );
                     }
                 }
                 let tick = (skip / speed * f64::from(clock)).round();
