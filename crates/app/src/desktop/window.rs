@@ -168,8 +168,9 @@ fn reachable(
     let screens = start::screens().into_iter().map(|s| s / scale);
     let screens = screens.filter(|s| s.width() >= 1. && s.height() >= 1.);
     let screens = screens.collect::<Vec<_>>();
-    let title = Rect::from_min_size(at, vec2(size.x, GRIP.y));
     let shows = |s: &&Rect| {
+        let size = size.clamp(least, s.size().max(least));
+        let title = Rect::from_min_size(at, vec2(size.x, GRIP.y));
         let both = s.intersect(title);
         both.width() >= GRIP.x.min(size.x) && both.height() >= GRIP.y / 2. && at.y >= s.top() - 1.
     };
