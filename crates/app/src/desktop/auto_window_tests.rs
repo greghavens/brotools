@@ -114,7 +114,11 @@ fn preview_keeps_the_session_until_punch() -> Result<()> {
         room.studio.meters.clear();
         room.step(5);
         let [start, end] = room.level(0);
-        near(shown(&room, 0), 0.5);
+        assert!(
+            (shown(&room, 0) - 0.5).abs() < 0.01,
+            "primed={primed} previewed={} input={start:?} output={end:?}",
+            room.studio.riding.memory.previewed()
+        );
         let staged = room.studio.riding.staged(doc(&room));
         near(staged.tracks[0].level_at(room.studio.cursor), 0.5);
         assert!(
