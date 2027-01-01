@@ -29,6 +29,8 @@ pub(super) enum Hand {
     Send(u64),
     /// On the strip of this track on a control surface.
     Desk(usize, u64),
+    /// On the master fader of one, which has this track.
+    Main(usize, u64),
     /// The same on its knob, which never tells.
     Knob(usize, u64),
     /// On a fader of a control surface that has this, and on a knob that does.
@@ -1554,6 +1556,7 @@ impl Studio {
         let hand = self.riding.hand;
         let until = match hand {
             Hand::Desk(desk, id) if !self.surfaces.feels(desk, id) => Some(self.riding.rest()),
+            Hand::Main(desk, id) if !self.surfaces.leads(desk, id) => Some(self.riding.rest()),
             Hand::Fader(desk, bond) => {
                 let on = brotools_surface::Target::Bond(bond);
                 let rests = !self.surfaces.holds(desk, on);
