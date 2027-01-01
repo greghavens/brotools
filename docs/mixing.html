@@ -118,6 +118,17 @@
 <figure class="shot"><img src="img/routing-1800.webp" srcset="img/routing-900.webp 900w, img/routing-1800.webp 1800w" sizes="(max-width: 860px) 92vw, 720px" width="1800" height="1311" alt="The Bus page of I/O Setup with vocal sends to reverb and echo, and the drums feeding a drum bus." loading="lazy"></figure>
 <p>Name a bus and choose <strong>+ Auxiliary</strong>. Use each strip's Output to feed the bus or Master. Use <strong>+ Send</strong> for a parallel path.</p>
 <p>Set its linear gain above zero to hear it. Pre sends bypass the source fader, balance and automation. Mute silences the output and the post sends. Pre sends go on when their track is muted or another one is soloed, so a headphone mix keeps playing.</p>
+<h3 id="master-faders">Master Faders</h3>
+<p>A Master Fader sets the level of a whole path: the stereo master, an output such as a headphone mix, or a bus. Choose <strong>Track → New…</strong>, then <strong>Master Fader</strong> and its format. The first stereo one takes the path Master. For another path click <strong>Output</strong> in its strip. The list has every path with as many channels, and those that have a Master Fader already are gray. Each path can have one.</p>
+<ul>
+  <li>All that plays or sends into the path goes through the fader. Its plug-ins come behind the fader, so a limiter or dither hears the fader move. Its meter shows the level behind both.</li>
+  <li>It has no sends, pan, mute, solo or record button, and no solo silences it. Put it into mix groups or under a VCA Master as you like, and write automation for its volume and its plug-ins.</li>
+  <li>A session without Master Faders plays as before: Master, outputs and buses pass on what gets there at its full level. An inactive Master Fader, or one without a path, changes nothing.</li>
+  <li>On a bus it trims what goes into the auxiliary track, ahead of that track's plug-ins.</li>
+  <li><strong>Bounce Mix</strong> has it in the file of its path, and so has <strong>Track → Bounce…</strong> on the Master Fader itself. Stems are taken ahead of the Master Fader of the path that they are made from. Freeze and Commit leave Master Faders alone.</li>
+  <li>The master fader of a control board moves the Master Fader of Master.</li>
+  <li>A copy of a Master Fader begins without a path. An export to Pro Tools leaves Master Faders out and says so. Those of a .ptx still open as auxiliary tracks.</li>
+</ul>
 <h3 id="send-window">The Send window</h3>
 <p>Click a send to open its window, with a fader, pan, mute, automation mode and <a href="#automation-window">Automation Safe</a> of its own. It stays open beside your mix while you work and play.</p>
 <figure class="shot"><img src="img/send-window-1000.webp" srcset="img/send-window-1000.webp 1000w" sizes="(max-width: 860px) 92vw, 720px" width="1000" height="740" alt="The Send window of a vocal track over the Edit window, with its fader, pan, mute, Pre and FMP buttons." loading="lazy"></figure>
@@ -338,7 +349,7 @@
 <ul>
   <li><strong>Mix Source</strong> is what the file is made of: Master, an output such as a headphone mix, or a bus. Click <strong>+</strong> to bounce up to 16 of them at once, each to files of its own.</li>
   <li>A bus is written as it arrives, ahead of the plug-ins and the fader of its auxiliary track.</li>
-  <li>With <strong>Stems: One File per Track</strong> on, each track that plays or sends into a source gets a file of its own instead, for the master, an output or a bus. The names say the path and the track. Together the files of a path sound like the path itself. Up to 200 are written at once.
+  <li>With <strong>Stems: One File per Track</strong> on, each track that plays or sends into a source gets a file of its own instead, for the master, an output or a bus. The names say the path and the track. Together the files of a path sound like the path itself without its <a href="#master-faders">Master Fader</a>. Up to 200 are written at once.
 <figure class="shot"><img src="img/bounce-stems-830.webp" srcset="img/bounce-stems-830.webp 830w" sizes="(max-width: 860px) 92vw, 720px" width="830" height="359" alt="The lower part of the Bounce Mix window with Stems: One File per Track on." loading="lazy"></figure></li>
   <li><strong>File Format</strong> is one stereo file, a file for each side, or both sides summed to mono. An output with one channel always gives one mono file.</li>
   <li><strong>Range</strong> shows what is bounced. With a time range selected, that is exactly this range, with the echoes of what comes before it. Otherwise it is all of the session, until its last echo has faded. If you <a href="editing.html#timeline-selection">select what plays and what you edit apart</a>, what plays is bounced.</li>
