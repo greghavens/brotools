@@ -3,7 +3,7 @@ use super::{
     Result,
     clap::{LONG, MOST, is_here},
     turtle::{Facts, Term},
-    wire::Words,
+    wire::{Room, STEP, Words},
 };
 use std::{
     collections::BTreeSet,
@@ -29,8 +29,6 @@ pub const KEPT: [&str; 4] = [
 const BYTES: u64 = 16 << 20;
 const FILES: usize = 256;
 const PORTS: usize = 4096;
-/// The most names that the steps of a control have.
-const STEPS: usize = 1024;
 /// The most room for events that a port can ask for, and all of them, in bytes.
 const EVENTS: usize = 1 << 20;
 const ROOM: usize = 16 << 20;
@@ -204,10 +202,13 @@ pub fn read(folder: &Path) -> Result<Vec<Plugin>> {
             }
         }
     }
-    let known = all.iter().take(MOST).filter_map(|p| plugin(&own, p));
+    // All of them share it, as the same steps can belong to many ports.
+    let mut room = Room::default();
+    let known = all.iter().take(MOST);
+    let known = known.filter_map(|p| plugin(&own, p, &mut room));
     Ok(known.collect())
 }
-fn plugin(own: &Bundle, of: &Term) -> Option<Plugin> {
+fn plugin(own: &Bundle, of: &Term, room: &mut Room) -> Option<Plugin> {
     let Term::Name(uri) = of else { return None };
     let facts = &own.facts;
     let text = |of: &Term, what: &str| -> Option<String> {
@@ -226,7 +227,7 @@ fn plugin(own: &Bundle, of: &Term) -> Option<Plugin> {
         all.flatten().find_map(|m| text(&m, name))
     };
     let number = |what: &str| text(of, &core(what)).unwrap_or_else(|| "0".into());
-    let ports = ports(facts, of);
+    let ports = ports(facts, of, room);
     let needs = core("requiredFeature");
     let needs = facts.of(of, &needs).filter_map(|t| match t {
         Term::Name(name) => Some(&**name),
@@ -271,9 +272,14 @@ fn plugin(own: &Bundle, of: &Term) -> Option<Plugin> {
     Some(made)
 }
 /// The unit of a port and what its steps are called.
-fn words(facts: &Facts, port: &Term) -> Words {
+fn words(facts: &Facts, port: &Term, room: &mut Room) -> Words {
     let label = "http://www.w3.org/2000/01/rdf-schema#label";
-    let plain = |s: String| s.chars().filter(|c| !c.is_control()).take(LONG).collect();
+    let plain = |s: String| -> String {
+        let mut s = s.replace(char::is_control, "");
+        s.truncate(s.floor_char_boundary(STEP));
+        s.shrink_to_fit();
+        s
+    };
     let units = "http://lv2plug.in/ns/extensions/units#";
     let unit = facts.of(port, &format!("{units}unit")).next().cloned();
     let unit = unit.and_then(|own| {
@@ -287,13 +293,15 @@ fn words(facts: &Facts, port: &Term) -> Words {
         known.or_else(|| facts.text(&own, &format!("{units}symbol")))
     });
     let point = core("scalePoint");
-    let names = facts.of(port, &point).filter_map(|p| {
+    // Also those that are of no use count, as they take time.
+    let all = facts.of(port, &point).take_while(|_| room.takes(STEP));
+    let names = all.filter_map(|p| {
         let value = facts.text(p, "http://www.w3.org/1999/02/22-rdf-syntax-ns#value")?;
         let value = value.parse::<f64>().ok().filter(|x| x.is_finite())?;
         Some((value, plain(facts.text(p, label)?)))
     });
     Words {
-        names: names.take(STEPS).collect(),
+        names: names.collect(),
         unit: unit.map(plain).unwrap_or_default(),
     }
 }
@@ -326,7 +334,7 @@ const UNITS: [(&str, &str); 26] = [
     ("volts", "V"),
     ("dbfs", "dBFS"),
 ];
-fn ports(facts: &Facts, of: &Term) -> Result<Vec<Port>> {
+fn ports(facts: &Facts, of: &Term, names: &mut Room) -> Result<Vec<Port>> {
     let what = core("port");
     let all = facts.of(of, &what).collect::<Vec<_>>();
     if all.len() > PORTS {
@@ -421,7 +429,10 @@ fn ports(facts: &Facts, of: &Term) -> Result<Vec<Port>> {
             // What is counted out needs not be whole.
             steps: steps[0] || steps[1],
             hidden: named(&property, props) || for_host("enabled") || for_host("freeWheeling"),
-            words: words(facts, port),
+            words: match kind == Kind::Control && input {
+                true => words(facts, port, names),
+                false => Words::default(),
+            },
         });
     }
     if rooms > ROOM {
