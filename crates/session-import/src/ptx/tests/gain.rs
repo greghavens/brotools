@@ -1665,18 +1665,29 @@ fn a_line_is_found_quickly_among_many() {
     }
     // A whole save takes too long, and never the same, to show what this costs.
     let doc = Document::decode(&song.raw).unwrap();
-    let (gain, line) = doc.sounds(entry).unwrap();
-    let clock = std::time::Instant::now();
-    let mut entries = Entries::of(&doc);
-    for _ in 0..MANY {
-        // Each is a copy, so that it is told by what is in it.
-        let own = (gain, line[..].into());
-        let place = (0, u64::from(PART.0));
-        assert_eq!(entries.find(place, Some(NONE), &own), Some(entry));
+    let all = (0..MANY).map(|n| doc.sounds(n).unwrap());
+    let all = all.collect::<Vec<_>>();
+    // Going through them from either end takes 450 million steps, and more than a second.
+    // A busy computer can hold up one try, and not all three.
+    let mut took = vec![];
+    while took
+        .last()
+        .is_none_or(|t: &std::time::Duration| t.as_secs() > 0)
+    {
+        assert!(took.len() < 3, "{took:?}");
+        let clock = std::time::Instant::now();
+        let mut entries = Entries::of(&doc);
+        for (gain, line) in &all {
+            // Each is a copy, so that it is told by what is in it.
+            let own = (*gain, line[..].into());
+            let place = (0, u64::from(PART.0));
+            let found = entries.find(place, Some(NONE), &own).unwrap();
+            // Some next to each other are the same once they are read.
+            assert!(all[found as usize] == own);
+        }
+        took.push(clock.elapsed());
     }
-    println!("{:?}", clock.elapsed());
-    // Going through them all takes 900 million steps.
-    assert!(clock.elapsed().as_secs() < 5, "{:?}", clock.elapsed());
+    println!("{took:?}");
 }
 /// This clip row on a channel of another recording.
 fn on(mut row: Vec<u8>, media: u8, channel: u8) -> Vec<u8> {

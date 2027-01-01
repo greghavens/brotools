@@ -128,9 +128,11 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
 <p><strong>Limit to</strong> keeps the results in a range. <strong>Randomize</strong> varies them: 50% goes up to a quarter above and below. If a note would leave the MIDI range or end another note of its key, nothing changes and the status line says why.</p>
 <h2 id="input-quantize">Quantizing while you record</h2>
 <p>Choose <strong>Event → MIDI Operations → Input Quantize…</strong> and turn on <strong>Enable Input Quantize</strong>. Every take you record from a keyboard is then quantized when it ends. The options are those of <strong>Quantize</strong>, with values of their own. Only the new notes move, not their pedals and other controllers, and not what the take left on the track. What a take <a href="recording.html">replaces or adds to</a> does not depend on Input Quantize. The <strong>Input Quantize</strong> button beside the grid, in the Edit window and in every MIDI Editor, turns it on and off. Right-click the button for the options.</p>
+<figure class="shot"><img src="img/input-quantize-720.webp" srcset="img/input-quantize-720.webp 720w" sizes="(max-width: 860px) 92vw, 720px" width="720" height="670" alt="Input Quantize is on, with a grid of sixteenth notes and the other options of Quantize." loading="lazy"></figure>
 <p><strong>Restore Performance</strong> brings the notes of the take back to how you played them, but not what the take replaced. A note that has no room on the grid stays as you played it: another note of its key is in the way, or it would be too short to hear. The status line says how many.</p>
 <h2 id="step-input">Entering notes step by step</h2>
 <p>Switch your keyboard on in <strong>Setup → MIDI → Input Devices…</strong>. Then place the cursor, choose <strong>Event → MIDI Operations → Step Input…</strong> and turn on <strong>Enable</strong>. Playback has to be stopped, and the window has to stay open.</p>
+<figure class="shot"><img src="img/step-input-980.webp" srcset="img/step-input-980.webp 980w" sizes="(max-width: 860px) 92vw, 720px" width="980" height="640" alt="The Step Input page with Synth Arp as the destination and eighth notes as the step." loading="lazy"></figure>
 <ol>
 <li>Choose the track under <strong>Destination</strong>, and how far each step goes under <strong>Step Increment</strong>.</li>
 <li>Play a note or a chord and let go. It is written at the cursor, which moves on by one step. Keys pressed before all the others are up belong to one chord.</li>
@@ -156,9 +158,11 @@ brotools export-midi Song.brotools Revised.mid</code></pre>
     <nav class="toc" aria-label="On this page">
       <p>On this page</p>
       <a href="#midi-sequence-editing">MIDI sequence editing</a>
+      <a href="#midi-clips">MIDI clips</a>
       <a href="#score-editor">Notes as a score</a>
       <a href="#midi-event-list">Notes as a list</a>
       <a href="#midi-operations">Changing many notes</a>
+      <a href="#input-quantize">Quantizing while you record</a>
       <a href="#step-input">Entering notes step by step</a>
       <a href="#tempo-changes">Tempo changes</a>
     </nav>

@@ -43,11 +43,15 @@ impl Studio {
             let mut editor = Editor::new(doc.clone(), page);
             editor.usual = self.preferences.usual;
             self.routes = Some(editor);
-            // A scan may open devices, which no recording should notice.
-            let quiet = self.tape.live.is_none();
-            if page == Page::Output && quiet && self.io.width(false).is_none() {
-                self.io.scan();
-            }
+            self.count_channels(page);
+        }
+    }
+    /// Looks for the channels of the interface for the page with the outputs.
+    fn count_channels(&mut self, page: Page) {
+        // A scan may open devices, which no recording should notice.
+        let quiet = self.tape.live.is_none();
+        if page == Page::Output && quiet && self.io.width(false).is_none() {
+            self.io.scan();
         }
     }
     pub(super) fn routes_changed(&self) -> bool {
@@ -61,6 +65,7 @@ impl Studio {
         };
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut apply = false;
+        let before = editor.page;
         let main = self.io.output_pick.unwrap_or(audio_io::Pick::MAIN);
         let wide = self.io.width(false);
         egui::Modal::new("mix-routing".into()).show(ctx, |ui| {
@@ -120,6 +125,9 @@ impl Studio {
         });
         if cancel {
             return;
+        }
+        if editor.page != before {
+            self.count_channels(editor.page);
         }
         if apply && editor.settle() {
             if self.doc.as_ref() == Some(&editor.draft) {

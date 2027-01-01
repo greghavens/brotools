@@ -126,6 +126,15 @@ impl Clip {
         let own = self.props.name.clone();
         own.unwrap_or_else(|| file().into_owned())
     }
+    /// What files that are made from this recording of it begin with. One that came from a
+    /// shared session is called by its hash, so the clip says what it is.
+    pub fn stem_of(&self, media: &Path) -> String {
+        let stem = media.file_stem().unwrap_or_default().to_string_lossy();
+        match shared::is_hash(&stem) {
+            true => render::safe(&self.title()),
+            false => stem.into_owned(),
+        }
+    }
     /// Where the sync point plays, while the clip shows it.
     pub fn sync_point(&self) -> Option<u64> {
         let into = self.props.sync?.checked_sub(self.offset)?;
