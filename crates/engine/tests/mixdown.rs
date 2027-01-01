@@ -210,6 +210,23 @@ fn master_faders_set_the_level_of_their_paths_ahead_of_their_plug_ins() -> Resul
     let all = hound::WavReader::open(dir.path().join("own/Own.wav"))?.into_samples::<f32>();
     let all = all.collect::<std::result::Result<Vec<_>, _>>()?;
     near(&frames(&all), &expected);
+    // Stems are what the Master Fader gets, and it is none of them.
+    let mut stems = options(dir.path(), "Stem", vec![MixSource::Master]);
+    stems.stems = true;
+    let parts = bounce(&doc, &path, &stems)?;
+    assert_eq!(parts.len(), 2);
+    let sum = (0..4_800).map(|n| [0, 1].map(|ch| parts[0][2 * n + ch] + parts[1][2 * n + ch]));
+    near(&sum.collect::<Vec<_>>(), &plain[0]);
+    // It goes with its output through an edit, and the one of the other output ends.
+    let mut doc = doc;
+    for (i, name) in [(5, "Desk"), (6, "Cans")] {
+        doc.tracks.push(Track::master_fader(name, false, None));
+        doc.set_master_path(i, MasterPath::To(name.into()))?;
+    }
+    doc.set_outputs(vec![(Some(1), output("Desk", 2))])?;
+    assert_eq!(doc.master_of(&MasterPath::To("Desk".into())), Some(6));
+    let path = &doc.tracks[5].routing.master.as_ref().unwrap().path;
+    assert_eq!(*path, MasterPath::Nothing);
     Ok(())
 }
 #[test]
