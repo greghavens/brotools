@@ -11,6 +11,7 @@ use super::{
     tree::{self, Node, Part as Piece},
 };
 use brotools_engine::{HeardClip, Result, Session, midi::Score, sha256};
+use std::collections::BTreeMap;
 
 /// A note as it plays, in ticks of the format.
 #[derive(Clone)]
@@ -93,7 +94,8 @@ pub(super) fn part(
     // What is in no clip, which is all of a track without any.
     if !left.is_empty() {
         let first = left.iter().map(|n| n.1.at).min().unwrap_or(0);
-        let from = if parts.is_empty() { 0 } else { first };
+        let clips = t.clips.iter().any(|c| c.holds_notes());
+        let from = if clips { first } else { 0 };
         all.push(phrase(None, (from, from), left));
     }
     all.sort_by_key(|p| p.at);
@@ -165,28 +167,32 @@ fn counts(all: &[(usize, &str)]) -> Vec<String> {
 /// What of these notes does not come back from the file as it was played.
 pub(super) fn differences(opened: &Session, track: usize, part: &Part) -> Result<Vec<String>> {
     let (there, _) = heard(opened, &Score::compile(opened)?, track)?;
-    // As fine as opening has them.
-    let sorted = |notes: Vec<Note>| -> Result<Vec<[u64; 6]>> {
-        let all = notes.into_iter().map(|n| {
+    // Places are as fine as opening has them, and tell which notes are the same.
+    let sorted = |notes: Vec<Note>| -> Result<BTreeMap<_, Vec<_>>> {
+        let mut all = BTreeMap::<_, Vec<_>>::new();
+        for n in notes {
             let [at, end] = [n.at, n.end].map(|t| super::reduce(t as i64));
-            let rest = [n.velocity, n.release, n.channel].map(u64::from);
-            Ok([at?, n.key.into(), end?, rest[0], rest[1], rest[2]])
-        });
-        let mut all = all.collect::<Result<Vec<_>>>()?;
-        all.sort_unstable();
+            let rest = [n.velocity, n.release, n.channel];
+            all.entry((at?, n.key, end?)).or_default().push(rest);
+        }
+        all.values_mut().for_each(|all| all.sort_unstable());
         Ok(all)
     };
     let own = sorted(part.played.clone())?;
-    let there = sorted(there.into_iter().map(|n| n.1).collect())?;
-    let differ = |n: usize| own.iter().zip(&there).filter(|(a, b)| a[n] != b[n]).count();
+    let mut there = sorted(there.into_iter().map(|n| n.1).collect())?;
+    let (mut missing, mut differ) = (0, [0; 3]);
+    for (place, own) in own {
+        let back = there.remove(&place).unwrap_or_default();
+        missing += own.len().saturating_sub(back.len());
+        for (a, b) in own.iter().zip(back) {
+            (0..3).for_each(|n| differ[n] += usize::from(a[n] != b[n]));
+        }
+    }
     Ok(counts(&[
-        (own.len().abs_diff(there.len()), "number of notes"),
-        (differ(0), "notes at another place"),
-        (differ(1), "notes of another pitch"),
-        (differ(2), "notes with another end"),
-        (differ(3), "notes with another velocity"),
-        (differ(4), "release velocities, which do not come back"),
-        (differ(5), "MIDI channels"),
+        (missing, "notes, which are missing or end elsewhere there"),
+        (differ[0], "notes with another velocity"),
+        (differ[1], "release velocities, which do not come back"),
+        (differ[2], "MIDI channels"),
     ]))
 }
 
