@@ -75,6 +75,7 @@ mod midi_editor;
 mod midi_heart;
 mod midi_ops;
 mod midi_out;
+mod midi_projection;
 mod midi_properties;
 mod midi_track;
 mod mix;
@@ -5405,6 +5406,7 @@ impl eframe::App for Studio {
             self.times_window(ctx);
             self.midi_ops_window(ctx);
             self.properties_window(ctx);
+            self.projected_window(ctx);
             self.track_presets_window(ctx);
             if self.doc.is_some() {
                 self.dashboard_window(ctx);
