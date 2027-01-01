@@ -151,7 +151,8 @@ impl NoteClip {
 pub struct NoteRange {
     tick: u64,
     ticks: u64,
-    /// How long these ticks were, and the range itself.
+    /// Where these ticks began, how long they were, and the range itself.
+    from: u64,
     whole: u64,
     frames: u64,
 }
@@ -159,11 +160,35 @@ pub struct NoteRange {
 #[derive(Clone, Copy, Debug)]
 pub struct NotePass {
     tick: u64,
+    end: u64,
     pub at: u64,
     /// How many frames the MIDI clips take there.
     pub notes: u64,
     /// Where the next copy begins.
     pub next: u64,
+}
+impl NotePass {
+    pub(super) fn ticks(&self) -> Range<u64> {
+        self.tick..self.end
+    }
+    /// Where a part of the range is in this copy of it, which began so many frames into it.
+    pub fn part(
+        &self,
+        score: &Score,
+        of: &NoteRange,
+        part: &NoteRange,
+        into: u64,
+    ) -> Result<Range<u64>> {
+        let tick = self.tick + part.tick.saturating_sub(of.tick);
+        let [here, from, end] =
+            [self.tick, tick, tick + part.ticks].map(|t| score.frame_at_tick(t));
+        let (from, end) = (from?, end?);
+        // What is no whole tick stays as long as it is.
+        let rest = (into + of.from).saturating_sub(part.from);
+        let start = self.at + (from - here?) + rest;
+        let long = (part.frames + (end - from)).saturating_sub(part.whole);
+        Ok(start..start + long.max(1))
+    }
 }
 /// What plays on a track, each note with its release.
 fn read(score: &Score, doc: &Session, t: usize) -> Vec<Item> {
@@ -787,6 +812,7 @@ impl Session {
             let next = at.checked_add(long).ok_or(FAR)?;
             out.push(NotePass {
                 tick,
+                end,
                 at,
                 notes,
                 next,
@@ -803,6 +829,7 @@ impl Session {
         Ok(NoteRange {
             tick,
             ticks: end - tick,
+            from: score.frame_at_tick(tick)?,
             whole: score.frame_at_tick(end)? - score.frame_at_tick(tick)?,
             frames: range.end - range.start,
         })
