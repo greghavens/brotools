@@ -26,9 +26,9 @@ pub(super) fn settings(data: &[u8]) -> Vec<u8> {
     block(0x1038, 1, &framed(&[first, chunk(b"", &[7; 5])].concat()))
 }
 
-pub(super) const SURFACE: &str = "Tracks cannot be moved or removed in this Pro Tools file, because its \
+pub(super) const SURFACE: &str = "Tracks cannot be moved or removed in this PTX file, because its \
                        layout for a control surface has places of tracks";
-const OTHER: &str = "Tracks cannot be moved or removed in this Pro Tools file, because windows \
+const OTHER: &str = "Tracks cannot be moved or removed in this PTX file, because windows \
                      or plug-ins in it have an unknown layout";
 
 /// A real session with its layout for a control surface as empty as that of others.
@@ -44,7 +44,7 @@ pub(super) fn bare(raw: &[u8]) -> Vec<u8> {
     assert!(!check::order::tracks(&out).surface && check::indexed(&out).is_ok());
     out
 }
-const UNKNOWN_PATHS: &str = "Tracks cannot be moved or removed in this Pro Tools file, because \
+const UNKNOWN_PATHS: &str = "Tracks cannot be moved or removed in this PTX file, because \
                              its paths have an unknown layout";
 /// Paths that belong to the track with this identifier.
 pub(super) fn paths(id: &[u8], change: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
