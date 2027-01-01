@@ -572,6 +572,37 @@ fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn vca_input_limits_alt_to_its_audio_members_in_both_windows() -> Result<()> {
+    for view in [mix::View::Edit, mix::View::Mix] {
+        let mut w = Window::new(view)?;
+        let mut doc = w.studio.doc.clone().unwrap();
+        let vca = doc.add_vca("Drums", 0)?;
+        assert_eq!(vca, 0);
+        doc.put_group(
+            brotools_engine::Group::new(1, "Kit"),
+            &[1, 2].into(),
+            None,
+            false,
+        )?;
+        doc.assign_vca(vca, Some(1), false)?;
+        w.studio
+            .refresh(doc, w.studio.path.clone(), w.studio.pool.clone())?;
+        w.studio.arm.on.insert(1);
+        w.studio.preferences.usual.direct_style = true;
+        w.press("Input Monitor", 0, Modifiers::NONE);
+        assert_eq!(w.studio.arm.only(), &[1].into());
+        let words = w.words();
+        assert!(words.iter().any(|(s, _)| s == "D"));
+        assert!(words.iter().any(|(s, _)| s == "P"));
+        w.press("Input Monitor", 0, Modifiers::ALT);
+        assert_eq!(w.studio.arm.only(), &[1, 2].into());
+        w.press("Input Monitor", 0, Modifiers::NONE);
+        assert_eq!(w.studio.arm.only(), &[2].into());
+        assert_eq!(w.armed(), [1]);
+    }
+    Ok(())
+}
+#[test]
 fn a_mix_group_can_share_the_buttons() -> Result<()> {
     use brotools_engine::Group;
     let mut w = Window::new(mix::View::Edit)?;
