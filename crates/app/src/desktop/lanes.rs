@@ -206,7 +206,7 @@ pub(super) fn show(ui: &mut egui::Ui, area: Rect, lane: &mut Lane, sight: &Sight
     if beyond {
         lane.pull = None;
     }
-    let start = m.ctrl && !m.command;
+    let start = start::is_held(m) && !m.command;
     let kit = if sight.kit == Kit::Smart && start {
         Kit::Pencil
     } else {
