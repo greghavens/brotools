@@ -181,6 +181,7 @@ pub(super) enum Select {
     Down,
     ExtendUp,
     ExtendDown,
+    SameKind { down: bool, extend: bool },
     RemoveTop,
     RemoveBottom,
 }
@@ -1808,7 +1809,8 @@ impl Studio {
         }
         let moves = matches!(
             how,
-            Select::Up
+            Select::SameKind { .. }
+                | Select::Up
                 | Select::Down
                 | Select::ExtendUp
                 | Select::ExtendDown
@@ -1853,6 +1855,45 @@ impl Studio {
                 let end = range.end.checked_add(length).ok_or(far)?;
                 (range.end..end, first, last)
             }
+            Select::SameKind { down, extend } => {
+                let edge = if down { last } else { first };
+                let kind = doc.tracks.get(edge).ok_or(far)?.kind();
+                let same = |i: &usize| board::seen(doc, *i) && doc.tracks[*i].kind() == kind;
+                let next = if down {
+                    (edge + 1..tracks).find(same)
+                } else {
+                    (0..edge).rev().find(same)
+                }
+                .ok_or("no further visible track of this kind")?;
+                // A span is contiguous. Keep its visible height on a move and
+                // the opposite boundary on an extension.
+                let height = (first..=last)
+                    .filter(|&i| board::seen(doc, i))
+                    .count()
+                    .saturating_sub(1);
+                if down {
+                    let top = if extend {
+                        first
+                    } else {
+                        (0..=next)
+                            .rev()
+                            .filter(|&i| board::seen(doc, i))
+                            .nth(height)
+                            .ok_or(far)?
+                    };
+                    (range, top, next)
+                } else {
+                    let bottom = if extend {
+                        last
+                    } else {
+                        (next..tracks)
+                            .filter(|&i| board::seen(doc, i))
+                            .nth(height)
+                            .ok_or(far)?
+                    };
+                    (range, next, bottom)
+                }
+            }
             Select::Up => {
                 let up = above(first).ok_or("there is no track above")?;
                 (range, up, above(last).unwrap_or(up))
@@ -1882,11 +1923,16 @@ impl Studio {
                 span = span.leave_lane(self.end);
             }
         }
-        self.reveal = Some(if how == Select::ExtendDown {
-            last
-        } else {
-            first
-        });
+        self.reveal = Some(
+            if matches!(
+                how,
+                Select::ExtendDown | Select::SameKind { down: true, .. }
+            ) {
+                last
+            } else {
+                first
+            },
+        );
         // What starts from picked clips or an edit's range was not drawn either.
         self.editing.made = derived.then(|| span.clone());
         self.mark(span)
