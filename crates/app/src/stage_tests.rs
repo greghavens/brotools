@@ -813,6 +813,28 @@ fn bused() -> Result<(Desk, Session)> {
     Ok((desk, doc))
 }
 #[test]
+fn a_live_bus_is_heard_once_during_insert_handoffs() -> Result<()> {
+    for command in [0, PAUSE, 501] {
+        let (mut desk, mut doc) = bused()?;
+        let project = desk.dir.path().join("Chain.brotools");
+        doc.tracks[0].mute = true;
+        desk.rig.late[1] = 0;
+        desk.constant = Some(0.5);
+        desk.steps(20);
+        let mut pool = MediaPool::default();
+        let mut old = desk.out.play(doc.metered(&project, &mut pool)?, None)?;
+        desk.steps(15);
+        let next = desk
+            .out
+            .following(doc.metered(&project, &mut pool)?, &mut old, true)?;
+        next.ctrl.command.store(command, SeqCst);
+        for x in desk.steps(12) {
+            assert!((x - 0.5).abs() < 1e-4, "{command} {x}");
+        }
+    }
+    Ok(())
+}
+#[test]
 fn a_live_bus_keeps_its_level_through_any_change_of_players() -> Result<()> {
     let (mut desk, mut doc) = bused()?;
     let project = desk.dir.path().join("Bused.brotools");
@@ -1366,6 +1388,32 @@ fn each_output_plays_on_its_own_channels() -> Result<()> {
         // The meter is that of the master.
         assert_eq!(desk.out.take_peak(), [1.; 2]);
         drop(playing);
+    }
+    Ok(())
+}
+#[test]
+fn insert_changes_fade_both_running_programs_on_every_output() -> Result<()> {
+    for block in [32, 64, 480] {
+        let mut desk = Desk::new(4, 0, block, &[])?;
+        let mut doc = sent(desk.dir.path(), &[(output("Cans", 2, true), 0.5)])?;
+        let path = desk.dir.path().join("Steady.brotools");
+        let mut last = desk.out.play(doc.prepare(&path)?, None)?;
+        desk.steps(10);
+        let at = last.ctrl.reached();
+        doc.tracks[0].gain = 0.25;
+        let next = desk.out.following(doc.prepare(&path)?, &mut last, true)?;
+        let heard = desk.steps(12);
+        for (n, frame) in heard.chunks_exact(4).enumerate() {
+            let gain = 1. - 0.75 * ((n + 1) as f32 / 240.).min(1.);
+            for (&got, want) in frame.iter().zip([gain, gain, 0.5 * gain, 0.5 * gain]) {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "block {block} frame {n}: {got} vs {want}"
+                );
+            }
+        }
+        assert_eq!(next.ctrl.reached(), at + (heard.len() / 4) as u64);
+        assert_eq!(last.ctrl.reached(), at);
     }
     Ok(())
 }

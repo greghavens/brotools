@@ -928,8 +928,10 @@ impl Studio {
         count: stage::Count,
     ) -> Result<Playback> {
         self.open_made(player.sample_rate())?;
+        let edit = self.rack.editing_chain;
         let out = self.open_out(player.sample_rate())?;
         match last {
+            Some(last) if edit => out.following(player, last, true),
             Some(last) => out.follow(player, last),
             None => out.play_cued(player, None, None, count),
         }

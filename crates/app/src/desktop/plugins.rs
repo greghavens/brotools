@@ -1,5 +1,5 @@
 //! Plug-in windows. Knob moves reach a running player directly. Changes to the
-//! chain itself prepare the session again, which stops playback.
+//! chain itself prepare the session again and can overlap the running player.
 use super::*;
 use brotools_engine::plugins::{
     CATALOG, Foreign, Impulse, Insert, MAX_INSERTS, Param, Sequence, Spec, spec,
@@ -27,6 +27,8 @@ pub(super) struct Racks {
     pub owns: own_windows::Owns,
     /// Where the next change puts things, when that is known.
     pub plan: Option<Trail>,
+    /// Only for a structural edit to an already playing chain.
+    pub editing_chain: bool,
     /// Copied settings of a plug-in of somebody else.
     pub hosted: Option<Foreign>,
     /// One that is asked for its settings.
@@ -560,14 +562,35 @@ impl Studio {
             self.publish_inserts();
         }
     }
+    pub(super) fn native_chain(doc: &Session) -> bool {
+        doc.tracks.iter().flat_map(|t| &t.inserts).all(|i| {
+            i.foreign.is_none()
+                && i.outside.is_none()
+                && i.hardware.is_none()
+                && spec(&i.plugin).is_some()
+        })
+    }
     /// Change the chain as one operation. Returns whether there was a change.
     pub(super) fn change_chain(&mut self, track: usize, mut change: Change) -> Result<bool> {
         if let Change::Found(_, new) = &mut change {
             host_presets::begin(self.rack.shelf.root(), new)?;
         }
-        // Another pattern is heard at once.
-        self.editing.carry = matches!(change, Change::Steps(..));
+        let edit = matches!(
+            change,
+            Change::Add(_) | Change::Remove(_) | Change::Replace(..) | Change::Swap(..)
+        );
+        self.rack.editing_chain = edit
+            && !self.paused
+            && !self.aside
+            && self.tape.live.is_none()
+            && self
+                .playback
+                .as_ref()
+                .is_some_and(|p| p.latency == 0 && p.clock().is_none())
+            && self.doc.as_ref().is_some_and(Self::native_chain);
+        self.editing.carry = self.rack.editing_chain || matches!(change, Change::Steps(..));
         let before = self.reshape(track, change);
+        self.rack.editing_chain = false;
         self.editing.carry = false;
         let before = before?;
         let changed = before.is_some();
@@ -1977,6 +2000,56 @@ mod tests {
         for s in CATALOG {
             assert!(icons::panel_bytes(s.family).is_some(), "{}", s.id);
         }
+    }
+    #[test]
+    fn paused_chain_edits_keep_one_live_input_and_do_not_follow() -> Result<()> {
+        use super::super::hear::tests::Room;
+        let mut room = Room::new()?;
+        room.press(1, arm::Press::Record);
+        room.play()?;
+        room.step(4);
+        room.studio.run(Action::Pause)?;
+        room.step(12);
+        room.studio.change_chain(0, Change::Add("trim"))?;
+        assert!(room.studio.playback.is_none());
+        for _ in 0..8 {
+            assert!(room.step(1).iter().all(|x| (*x - 0.1).abs() < 1e-5));
+        }
+        let doc = room.studio.doc.as_mut().unwrap();
+        assert!(Studio::native_chain(doc));
+        doc.tracks[0].inserts[0].hardware = Some("Desk".into());
+        assert!(!Studio::native_chain(doc));
+        Ok(())
+    }
+    #[test]
+    fn a_running_native_chain_keeps_its_place_and_audio() -> Result<()> {
+        use super::super::hear::tests::Room;
+        let mut room = Room::new()?;
+        let mut reference = Room::new()?;
+        room.play()?;
+        reference.play()?;
+        room.step(4);
+        reference.step(4);
+        let heard = |room: &Room| room.studio.playback.as_ref().unwrap().ctrl.reached();
+        for change in [
+            Change::Add("trim"),
+            Change::Add("eq7"),
+            Change::Swap(0, 1),
+            Change::Replace(0, "trim"),
+            Change::Remove(1),
+        ] {
+            let at = heard(&room);
+            assert!(room.studio.change_chain(0, change)?);
+            let moved = room.step(1);
+            let plain = reference.step(1);
+            assert_eq!(heard(&room), at + (moved.len() / 2) as u64);
+            if room.studio.doc.as_ref().unwrap().tracks[0].inserts.len() == 1 {
+                assert!(moved.iter().zip(plain).all(|(a, b)| (a - b).abs() < 1e-5));
+            }
+            room.step(3);
+            reference.step(3);
+        }
+        Ok(())
     }
     #[test]
     fn chain_changes_undo_and_refuse_bad_keys() -> Result<()> {

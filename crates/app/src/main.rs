@@ -640,6 +640,9 @@ struct Renderer {
     clock: Option<Arc<overdub::Clock>>,
     /// It goes on from where this one is when it starts.
     follows: Option<Arc<Control>>,
+    /// A running insert edit can hand over while both timelines advance.
+    edit: bool,
+    blend: Option<monitor::Blend>,
     drain_until: Option<cpal::StreamInstant>,
     transition: monitor::Transition,
     beside: monitor::Beside,
@@ -694,6 +697,8 @@ impl Renderer {
             ctrl,
             clock,
             follows: None,
+            edit: false,
+            blend: None,
             drain_until: None,
             transition: monitor::Transition::default(),
             beside,
@@ -731,6 +736,32 @@ impl Renderer {
         let goes_on = |last: &Arc<Control>| Arc::ptr_eq(last, &old.ctrl);
         if self.follows.as_ref().is_some_and(goes_on) {
             std::mem::swap(&mut self.clicks, &mut old.clicks);
+            if self.edit
+                && old.playing
+                && !old.retiring
+                && old.wait == 0
+                && old.clock.is_none()
+                && old.transition.finished()
+                && old.player.latency() == 0
+                && self.player.latency() == 0
+                && self.player.position() == old.player.position()
+                && self.ctrl.pending_seek() == Ok(None)
+                && self.ctrl.command.load(Relaxed) == 0
+                && !self.ctrl.halt.load(Relaxed)
+            {
+                let [into, out] = monitor::Blend::pair(self.player.sample_rate());
+                self.blend = Some(into);
+                old.blend = Some(out);
+                // The new player owns the transport now. The old one keeps
+                // rendering the same timeline for exactly the outgoing ramp.
+                old.retiring = true;
+                old.ctrl.left.store(old.player.position() + 1, Relaxed);
+            } else if self.edit {
+                // The old renderer enters its ordinary stop ramp. Match it
+                // with a fade from zero when transport commands supersede
+                // the aligned handoff. No live input is fed to the old one.
+                self.change();
+            }
         }
     }
     /// Between two blocks, before its first one.
@@ -766,7 +797,7 @@ impl Renderer {
     }
     /// Asked to end, and silent by now.
     fn faded(&self) -> bool {
-        self.retiring && self.transition.finished()
+        self.retiring && self.transition.finished() && self.blend.is_none_or(|b| b.left == 0)
     }
     /// The device skipped or changed since the last block.
     fn trouble(&self, kind: cpal::ErrorKind, count: u64) {
@@ -891,13 +922,15 @@ impl Renderer {
         }
         // Past the end the inputs go back to their own buses.
         let goes_on = self.playing && !self.retiring && !self.player.finished();
-        if self.fed && !goes_on {
+        let outgoing = self.blend.is_some_and(|b| b.outgoing);
+        if self.fed && !goes_on && !outgoing {
             if commands == [0; 2] {
                 self.change();
             }
             self.fed = false;
         }
-        self.carries = goes_on && self.wait == 0 && self.takes_live();
+        self.carries =
+            (goes_on || outgoing && !self.faded()) && self.wait == 0 && self.takes_live();
         cut
     }
     /// Whether the buses of the live inputs are in it too. What is only tried has
@@ -939,7 +972,7 @@ impl Renderer {
             let level = if self.carries { level(n) } else { 0. };
             let old = self.transition.left(n);
             self.share[0] = self.share[1] * old + level * (1. - old);
-            *taken += self.share[0];
+            *taken += self.share[0] * self.blend.map_or(1., |b| b.gain(n));
         }
     }
     fn fill(&mut self, frames: &mut [[f32; 2]], live: &[&brotools_engine::Feed]) {
@@ -959,6 +992,11 @@ impl Renderer {
             self.carries = self.wait == 0 && self.takes_live();
             return;
         }
+        if self.blend.is_some_and(|b| b.outgoing && b.left == 0) {
+            frames.fill([0.; 2]);
+            self.player.rest_outputs(frames.len());
+            return;
+        }
         let live = if self.carries { live } else { &[] };
         self.fed |= !live.is_empty();
         let at = self.player.position();
@@ -972,6 +1010,16 @@ impl Renderer {
         }
         self.transition.apply(frames);
         self.beside.apply(&mut self.player);
+        if let Some(blend) = &mut self.blend {
+            blend.apply(frames);
+            for side in self.player.placed_mut() {
+                blend.apply(side);
+            }
+            blend.left = blend.left.saturating_sub(frames.len());
+            if blend.left == 0 && !blend.outgoing {
+                self.blend = None;
+            }
+        }
         self.click(frames);
     }
     /// What it plays into outputs beside the master, and from which frame on.
@@ -1013,6 +1061,7 @@ impl Renderer {
         let ended = self.clock.is_none() && self.playing && self.player.finished();
         if (self.retiring || ended && !self.fed)
             && self.transition.finished()
+            && self.blend.is_none_or(|b| b.left == 0)
             && self.drain_until.is_none()
         {
             self.drain_until = time.playback.checked_add(Duration::from_secs_f64(

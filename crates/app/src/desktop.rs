@@ -1166,7 +1166,10 @@ impl Studio {
         });
         // The plug-ins have followed the edited session, and now go back.
         let (end, score, peaks) = made.inspect_err(|_| self.hosts.follow(self.doc.as_ref()))?;
-        let carry = carry && !self.paused && self.playback.is_some();
+        let carry = carry
+            && !self.paused
+            && self.playback.is_some()
+            && (!self.rack.editing_chain || Self::native_chain(&doc));
         // Nothing can fail from here on.
         self.hosts.install(plugs);
         match replaces {
@@ -1303,6 +1306,9 @@ impl Studio {
         self.edits += 1;
         // The old one plays on meanwhile.
         let next = carry.then(|| self.successor(&doc));
+        let next = next.filter(|next| {
+            !self.rack.editing_chain || next.as_ref().is_ok_and(|(p, _)| p.latency() == 0)
+        });
         // Once it is over it moves no more, so where it got to is read after.
         let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
         let rolls = self.playback.as_ref().is_some_and(rolling);

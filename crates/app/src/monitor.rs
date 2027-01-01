@@ -58,6 +58,35 @@ impl Beside {
     }
 }
 
+/// Complementary linear envelopes for aligned programs. Applying them to the
+/// same signal is transparent, including when a block straddles the end.
+#[derive(Clone, Copy)]
+pub(crate) struct Blend {
+    length: usize,
+    pub left: usize,
+    pub outgoing: bool,
+}
+impl Blend {
+    pub fn pair(rate: u32) -> [Self; 2] {
+        let length = (rate / 200).max(1) as usize;
+        [false, true].map(|outgoing| Self {
+            length,
+            left: length,
+            outgoing,
+        })
+    }
+    pub fn gain(self, n: usize) -> f32 {
+        let old = self.left.saturating_sub(n + 1) as f32 / self.length as f32;
+        if self.outgoing { old } else { 1. - old }
+    }
+    pub fn apply(self, frames: &mut [[f32; 2]]) {
+        for (n, frame) in frames.iter_mut().enumerate() {
+            let gain = self.gain(n);
+            *frame = frame.map(|x| x * gain);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
