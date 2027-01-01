@@ -16,12 +16,15 @@ pub(super) struct Dynamic {
     plays: bool,
     /// The marker was moved in a pause. Playback goes on from there.
     pub sought: bool,
+    /// It has unlinked the selections, and links them again in the end.
+    pub links: bool,
 }
 impl Dynamic {
     /// Another session, whose insertion is here.
     pub fn reset(&mut self, at: u64) {
         *self = Self {
             on: self.on,
+            links: self.links,
             at,
             ..Self::default()
         };
@@ -66,10 +69,12 @@ impl Studio {
         self.dynamic.on ^= true;
         self.dynamic.sought = false;
         if self.dynamic.on {
+            self.dynamic.links = self.split.is_none();
+            self.unlink();
             // While it plays the insertion is where it goes back to.
             let own = self.began.filter(|_| self.is_under_way());
             self.dynamic.at = own.unwrap_or(self.cursor);
-            self.dynamic.seen = self.time_range();
+            self.dynamic.seen = self.timeline_range();
             match self.loopable() {
                 Some(range) => self.cycle.recall(Some(range)),
                 // Without a selection all of the session would play again and again.
@@ -79,6 +84,9 @@ impl Studio {
                 }
             }
         }
+        if !self.dynamic.on && std::mem::take(&mut self.dynamic.links) && self.split.is_some() {
+            self.turn_link();
+        }
         self.take_loop();
     }
     /// It plays, or is in a pause.
@@ -87,7 +95,7 @@ impl Studio {
     }
     /// Has what plays go on with the loop as it is now, and not end with a selection that
     /// was played by itself.
-    fn take_loop(&mut self) {
+    pub(super) fn take_loop(&mut self) {
         let part = self.part.take();
         if self.paused || self.aside {
             // It is prepared anew once it goes on.
@@ -108,7 +116,7 @@ impl Studio {
     /// The loop for playback from here. The marker can be behind it, and then it plays on.
     pub(super) fn looped(&self, from: u64) -> Option<Range<u64>> {
         let own = self.cycle.active();
-        let own = own.filter(|_| !self.sync.leads());
+        let own = own.filter(|_| !self.sync.leads() && self.alone.is_none());
         own.filter(|r| !self.dynamic.on || from < r.end)
     }
     /// Puts the insertion there. Playback goes on, and comes back to that.
@@ -205,7 +213,7 @@ impl Studio {
         if !self.dynamic.on || self.drag.is_some() || self.tape.live.is_some() {
             return;
         }
-        let range = self.time_range();
+        let range = self.timeline_range();
         if range == self.dynamic.seen {
             return;
         }
@@ -227,7 +235,7 @@ impl Studio {
         if !self.dynamic.on || !self.keypad.pointed(ctx.input(|i| i.time)) {
             return false;
         }
-        let range = self.time_range();
+        let range = self.timeline_range();
         let insertion = self.began.unwrap_or(self.cursor);
         let start = range.as_ref().map_or(insertion, |r| r.start);
         let end = range.as_ref().map_or(insertion, |r| r.end);
