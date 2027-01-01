@@ -8,7 +8,7 @@ use routing::TILE;
 use std::{
     collections::BTreeSet,
     ops::Range,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
 /// Longest handle, in seconds.
@@ -36,6 +36,7 @@ pub enum Handles {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioSuite {
+    /// One of others has what plays it in `outside`, which for a render is made for a file.
     pub insert: Insert,
     pub files: Files,
     pub pass: Pass,
@@ -56,7 +57,7 @@ pub struct Target {
 #[derive(Default)]
 pub struct Progress {
     done: AtomicU32,
-    cancel: AtomicBool,
+    watch: Arc<Watch>,
 }
 impl Progress {
     /// From nothing to one.
@@ -64,10 +65,14 @@ impl Progress {
         f32::from_bits(self.done.load(Relaxed))
     }
     pub fn cancel(&self) {
-        self.cancel.store(true, Relaxed);
+        self.watch.cancel();
     }
     pub fn cancelled(&self) -> bool {
-        self.cancel.load(Relaxed)
+        self.watch.go_on().is_err()
+    }
+    /// For plug-ins of others, which give up with it at once.
+    pub fn watch(&self) -> &Arc<Watch> {
+        &self.watch
     }
 }
 /// The part of a job that is running now.
@@ -155,6 +160,8 @@ struct Work<'a> {
     /// The tempo and the meter of the session, if it goes by them, and one to ask how
     /// long it rings where.
     map: Option<(Arc<plugins::Map>, std::cell::RefCell<Rack>)>,
+    /// One of others takes a while to open, so it is used again for all that it prints.
+    rack: std::cell::RefCell<Option<Rack>>,
 }
 
 impl AudioSuite {
@@ -177,14 +184,15 @@ impl AudioSuite {
         }
     }
     fn check(&self, rate: u32) -> Result<&'static Spec> {
-        let spec = plugins::spec(&self.insert.plugin).ok_or("choose a plug-in")?;
+        let spec = self.insert.spec().ok_or("choose a plug-in")?;
         if !suits(spec) {
             return Err(format!("{} does not work in AudioSuite", spec.name).into());
         }
         let mut lone = self.insert.clone();
         lone.bypass = false;
         Plan::new(&[lone], "AudioSuite", rate, &mut 0)?;
-        if self.reverse && !rings(spec) {
+        // Nobody knows what kind of effect one of others is.
+        if self.reverse && !rings(spec) && self.insert.outside.is_none() {
             return Err(format!("{} cannot be printed in reverse", spec.name).into());
         }
         Ok(spec)
@@ -354,6 +362,8 @@ impl AudioSuite {
             }
             insert.bypass = true;
         }
+        // The print has it in it already.
+        let heard = !self.reverse || insert.outside.is_none();
         for (n, &(_, side)) in sides.iter().enumerate() {
             let mut t = part(format!("Part {}", n + 1), side, input(n).collect());
             if self.reverse {
@@ -375,7 +385,7 @@ impl AudioSuite {
         } else {
             insert.key = None;
         }
-        bus.inserts = vec![insert];
+        bus.inserts = heard.then_some(insert).into_iter().collect();
         list.extend(behind);
         // Whoever plays it finds the plug-in at the end.
         list.push(bus);
@@ -497,7 +507,7 @@ fn louder(bus: &mut Track, gain: f32, points: Arc<[GainPoint]>) -> Vec<Track> {
 
 /// The tempo and the meter, if the plug-in goes by them.
 fn tempo_of(doc: &Session, insert: &Insert) -> Result<Option<Arc<plugins::Map>>> {
-    if !insert.follows_tempo() {
+    if !insert.follows_tempo() && !insert.is_told() {
         return Ok(None);
     }
     let map = super::midi::Score::compile(doc)?.tempo_map(doc);
@@ -559,11 +569,18 @@ impl<'a> Work<'a> {
         let mut insert = job.insert.clone();
         insert.bypass = false;
         let map = tempo_of(doc, &insert)?.map(|map| {
-            let (mut rack, _) = Rack::build(&[insert], doc.sample_rate, &mut 0, 0);
-            rack.attach_tempo(&map);
+            let mut rack = Rack::default();
+            if insert.outside.is_none() {
+                (rack, _) = Rack::build(&[insert], doc.sample_rate, &mut 0, 0);
+                rack.attach_tempo(&map);
+            }
             (map, std::cell::RefCell::new(rack))
         });
         let mut ring = 0;
+        if let Some(outside) = &job.insert.outside {
+            let tail = outside.0.tail().clamp(0., plugins::MAX_TAIL);
+            ring = (tail * f64::from(doc.sample_rate)).ceil() as u64;
+        }
         if rings(spec) && map.is_none() {
             let mut lone = job.insert.clone();
             lone.bypass = false;
@@ -579,15 +596,17 @@ impl<'a> Work<'a> {
             only: target.clip,
             ring,
             map,
+            rack: Default::default(),
         })
     }
     /// How long it rings on, in frames, behind input that ends at this frame of the
     /// session, or begins there if it goes in backwards.
     fn rings_at(&self, edge: i128) -> u64 {
-        let Some((_, rack)) = self.map.as_ref().filter(|_| {
-            let spec = plugins::spec(&self.job.insert.plugin);
-            spec.is_some_and(rings)
-        }) else {
+        let Some((_, rack)) = self
+            .map
+            .as_ref()
+            .filter(|_| self.job.insert.spec().is_some_and(rings))
+        else {
             return self.ring;
         };
         let (hz, edge) = (self.doc.sample_rate, edge as i64);
@@ -1150,7 +1169,9 @@ impl<'a> Work<'a> {
         insert.bypass = false;
         let rate = self.doc.sample_rate;
         let late = Plan::new(std::slice::from_ref(&insert), "AudioSuite", rate, &mut 0)?.latency;
-        let (mut rack, _) = Rack::build(&[insert], rate, &mut 0, 0);
+        let others = insert.outside.is_some();
+        let old = self.rack.take();
+        let mut rack = old.unwrap_or_else(|| Rack::build(&[insert], rate, &mut 0, 0).0);
         if let Some((map, _)) = &self.map {
             rack.attach_tempo(map);
         }
@@ -1177,7 +1198,11 @@ impl<'a> Work<'a> {
                 }
             }
             at += count;
+            if let Some(why) = rack.failed() {
+                return Err(why.into());
+            }
         }
+        self.rack.replace(others.then_some(rack));
         Ok(())
     }
     /// Under the first free name after the clip and the plug-in.
@@ -1217,8 +1242,10 @@ impl<'a> Work<'a> {
         }
         writer.finalize()?;
         temp.as_file().sync_all()?;
-        let spec = plugins::spec(&self.job.insert.plugin).ok_or("choose a plug-in")?;
-        let code = spec.name.chars().filter(|c| c.is_alphanumeric());
+        let insert = &self.job.insert;
+        let spec = insert.spec().ok_or("choose a plug-in")?;
+        let name = insert.foreign.as_ref().map_or(spec.name, |f| &f.name);
+        let code = name.chars().take(60).filter(|c| c.is_alphanumeric());
         let code = code.collect::<String>();
         let stem = clip.stem_of(&clip.media);
         let stem = stem.chars().take(100).collect::<String>();
