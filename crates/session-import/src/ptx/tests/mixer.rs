@@ -331,7 +331,7 @@ fn tables(strips: &[Strip]) -> Vec<Vec<u8>> {
                 plugin("Mystery", b"Abcdmystmono"),
                 plugin("Black Op Distortion", b"DigiBkOpmono"),
                 plugin("De-Esser Dyn 3", b"Digidn3dmono"),
-                plugin("Pro Compressor", b"AVIDPrCmmono"),
+                plugin("Pro Compressor", b"\x41\x56\x49\x44PrCmmono"),
             ],
         ),
         block(0x2519, 1, &names),
