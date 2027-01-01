@@ -188,6 +188,22 @@ fn a_render_is_one_step_and_leaves_the_source() {
     rig.studio.action(Action::Undo(true));
     let clips = &rig.studio.doc.as_ref().unwrap().tracks[0].clips;
     assert_eq!(clips[1].media, PathBuf::from("Voice-BroTrim_01.wav"));
+    let mut rig = Rig::new("trim");
+    rig.studio.selection = Some((0, 1));
+    let before = rig.studio.doc.clone().unwrap();
+    rig.click(pos2(245., 29.));
+    assert!(!rig.own().playlist);
+    rig.render();
+    let next = rig.studio.doc.as_ref().unwrap();
+    assert_eq!(next.tracks, before.tracks);
+    assert_eq!(next.loose.len(), before.loose.len() + 1);
+    assert_eq!(
+        next.loose.last().unwrap().media,
+        PathBuf::from("Voice-BroTrim_01.wav")
+    );
+    assert_eq!(rig.studio.selection, Some((0, 1)));
+    rig.studio.action(Action::Undo(false));
+    assert_eq!(rig.studio.doc.as_ref(), Some(&before));
 }
 #[test]
 fn the_popups_choose_one_long_file() {
