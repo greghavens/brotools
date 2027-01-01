@@ -1530,6 +1530,9 @@ impl Changes {
             queue.add(at, value);
         }
     }
+    pub fn is_empty(&self) -> bool {
+        self.count.load(Relaxed) == 0
+    }
     fn nth(&self, n: usize) -> Option<&Ours<Queue>> {
         let used = self.used[..self.count.load(Relaxed)].get(n)?;
         self.all.get(used.load(Relaxed))
