@@ -9,7 +9,7 @@ use serde::Serialize;
 
 /// Musical positions set this bit and count from TICK_ORIGIN.
 const MUSICAL: u64 = 1 << 62;
-const TICK_ORIGIN: u64 = 1_000_000_000_000;
+pub(super) const TICK_ORIGIN: u64 = 1_000_000_000_000;
 pub(super) const TICKS_PER_QUARTER: u64 = 960_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
