@@ -1,7 +1,7 @@
 //! The documents that an export begins with. Every block is laid out as the newer of five
 //! real sessions have it. Names and identities are our own.
 use super::super::{
-    buses::{Bus, Way, aux, feed, listed, path},
+    buses::{Bus, Way, aux, feed, listed, numbered, path},
     container::Container,
     export::BLANK_DATE,
     recordings::filed,
@@ -284,6 +284,17 @@ fn rows(kind: u16, version: u8, rows: &[Vec<u8>], behind: &[u8]) -> Vec<u8> {
     block(kind, version, &all)
 }
 
+/// Blocks that are the same in all five real sessions, which four people made: lists of
+/// nothing, names that the program gives, and switches that none of them touched.
+const FIRST: &str = "<1006v2>[00000000 <103av1>[00000000]]
+    <104dv3>[000000000000000000010000000000000000000000000000e03f000000000000e03f]
+    <207ev3>[00010100] <2047v2>[0001000000000001] <2073v2>[000000000000000000000000]
+    <2511v1>[30000000 {snaps}] <2632v1>[00000000]";
+const LAST: &str = "<208fv3>[01000000000100000000010000000001000000000100000000]
+    <230av1>[{count} 00 {customs}] <2305v1>[00000000]
+    <242ev1>[<1058v1>[00000000]] <2430v1>[<1055v1>[00000000]]
+    <2516v24>[0000000000000000000000000000000000000000000000000000000000000000]";
+
 /// A mono and a stereo audio track and an Aux Input with these names, and nothing else.
 pub(super) fn start(names: [&str; 3], files: &[(String, u16, u16)], frames: u32) -> Vec<u8> {
     let [mono, wide, bus] = names;
@@ -350,7 +361,7 @@ pub(super) fn start(names: [&str; 3], files: &[(String, u16, u16)], frames: u32)
     ];
     let kind = 2 + text(&main.name).len() + 4 + 4 + 2;
     output.head(kind + 2).unwrap()[kind + 1] = 1;
-    let listed = raw(listed(&main.name, &main.id, 1));
+    let listed = listed(&main.name, &main.id, 1);
     let group = real(
         "<202av5>[{name} 02 ffffffff 0000 {count} 0000 0100 0200
             feff 1080 010000000000 ffff <258ev5>[0101000000000000 01 {53}]]",
@@ -360,6 +371,12 @@ pub(super) fn start(names: [&str; 3], files: &[(String, u16, u16)], frames: u32)
             ("53", &[0; 53]),
         ],
     );
+    let snaps = (1..=48)
+        .map(|n| text(&format!("Snap{n}")))
+        .collect::<Vec<_>>();
+    let customs = (1..=48).map(|n| text(&format!("Custom {n}")));
+    let customs = customs.map(|name| block(0x230b, 1, &[name, vec![0; 2]].concat()));
+    let customs = customs.collect::<Vec<_>>();
     let [long, every] = track_lists(&[(mono, 0), (wide, 0), (bus, 2)]);
     let [records, clips] = recordings(files, frames);
     let blocks = [
@@ -369,16 +386,21 @@ pub(super) fn start(names: [&str; 3], files: &[(String, u16, u16)], frames: u32)
             &[],
         ),
         records,
+        real(FIRST, &[("snaps", &snaps.concat())]),
         clips,
+        real("<2721v1>[00000000] <2504v1>[00000000]", &[]),
         rows(0x2630, 1, &[], &[]),
+        rows(0x262e, 1, &[], &[]),
         rows(0x1018, 1, &[], &[]),
         rows(0x2603, 2, &[raw(output)], &[]),
-        block(
-            0x1022,
-            3,
-            &[&count(1)[..], &listed, &count(1), &listed].concat(),
-        ),
+        raw(numbered(vec![listed]).unwrap()),
         super::tempo(&[(0, 120.)]),
+        // No meter, so there are four quarters to the bar.
+        real(
+            "<2029v1>[4d65746572 0200 0c000000 00000000 0010a5d4e8000000]",
+            &[],
+        ),
+        rows(0x2437, 1, &[], &[]),
         rows(
             0x1054,
             2,
@@ -386,6 +408,7 @@ pub(super) fn start(names: [&str; 3], files: &[(String, u16, u16)], frames: u32)
             &real("<4828v2>[00000000]", &[]),
         ),
         rows(0x1015, 2, &tracks, &real("<4829v2>[00000000]", &[])),
+        rows(0x1055, 1, &[], &[]),
         rows(0x210c, 1, &[], &[]),
         every,
         rows(0x2624, 1, &strips, &[]),
@@ -394,7 +417,9 @@ pub(super) fn start(names: [&str; 3], files: &[(String, u16, u16)], frames: u32)
             4,
             &[&count(1)[..], &group, &count(1), &group, &[0; 2]].concat(),
         ),
+        real("<4300v1>[0202] <2595v1>[01] <242fv1>[00000000]", &[]),
         rows(0x2030, 5, &[], &[0; 8]),
+        real(LAST, &[("count", &[48]), ("customs", &customs.concat())]),
     ];
     let mut raw = b"\x030010111100101011\0\x05\xc5".to_vec();
     raw.extend(block(0, 1, &[0; 2]));
@@ -488,7 +513,12 @@ fn index(raw: &mut Vec<u8>) {
                     all.push(entry(&levels, &[vec![rack]]));
                 }
             }
+            0x1055 => all.push(entry(&[top(Some(0))], &[vec![own]])),
             _ => all.push(entry(&[top(None)], &[vec![own]])),
+        }
+        if let (0x242e | 0x2430, [b]) = (kind, &*super::check::blocks(raw, table.1)) {
+            let levels = [top(None), (b.0, Some(own), Some(0))];
+            all.push(entry(&levels, &[vec![start(b)]]));
         }
     }
     let at = raw.len();
