@@ -543,6 +543,13 @@ fn a_stroke_ends_when_playback_jumps_the_view() -> Result<()> {
         assert!((rig.x(tick) - middle).abs() < 0.1);
         assert!(shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{points,stroke} if stroke.color==C::from_rgb(82,150,255) && (points[0].x-middle).abs()<0.1)));
     }
+    rig.studio.cursor = 0;
+    rig.ed.kit = Kit::Pencil;
+    rig.ed.lanes = vec![Lane::new(What::Values(0, wheel, 0))];
+    rig.frame(vec![]);
+    rig.click(rig.at(0, 64) - vec2(50., 0.));
+    rig.click(pos2(middle - 50., rig.value(0.5)));
+    assert_eq!(rig.steps(), 0);
     rig.studio.scrolling.mode = scrolling::Mode::Still;
     rig.ed.from = 100.;
     rig.frame(vec![]);
