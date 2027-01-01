@@ -19,7 +19,7 @@ const DEFAULT: &str = "user-default.json";
 const HOSTED: &str = "Hosted";
 
 /// What a sound is made of.
-pub(super) type Sound = (Values, Option<State>);
+type Sound = (Values, Option<State>);
 fn sound(own: &Foreign) -> Sound {
     (own.values.clone(), own.state.clone())
 }
@@ -68,6 +68,19 @@ pub(super) enum Ask {
     /// Yes to going on with the last known sound.
     GoOn,
 }
+impl Ask {
+    /// Whether the plug-in gets other settings by that.
+    fn changes(&self) -> bool {
+        use Ask::*;
+        matches!(self, Take(_) | Bring(..) | Step(_) | Paste | Compare)
+    }
+}
+impl Wanted {
+    /// Whether this one is about to get other settings.
+    pub fn changes(&self, instance: u64) -> bool {
+        self.of == instance && self.ask.changes()
+    }
+}
 /// What waits for that yes, as a plug-in did not answer.
 #[derive(Clone)]
 pub(super) struct Stale {
@@ -89,13 +102,6 @@ pub(super) struct Wanted {
     of: u64,
     values: Values,
     ask: Ask,
-}
-/// Finds out whether a plug-in can go on in a take with other settings.
-pub(super) struct Trial {
-    worker: thread::JoinHandle<std::result::Result<(), String>>,
-    rack: u64,
-    new: Sound,
-    stale: Stale,
 }
 /// What one brings along, or why nobody knows that.
 pub(super) type Named = std::result::Result<Vec<Preset>, String>;
@@ -416,17 +422,11 @@ impl Studio {
         if !fits(&new) {
             return Err("these settings are damaged".into());
         }
+        self.end_hands(|of| of == now.instance);
+        self.commit_pending_mix();
         let gone = "this plug-in is gone";
         let at = hosted(self.doc.as_ref(), now.instance).map(|o| (o.0, o.1));
         let (track, slot) = at.ok_or(gone)?;
-        // A take goes on, so there it has to be known first that the plug-in does as well.
-        let takes = self.tape.live.is_some() || self.recording.is_some();
-        if takes && self.rack.tried.take().as_ref() != Some(&new) {
-            self.rack.untried = Some(new);
-            return Err("it is not known yet whether the take can go on with that".into());
-        }
-        self.end_hands(|of| of == now.instance);
-        self.commit_pending_mix();
         let doc = self.doc.as_mut().ok_or(gone)?;
         let insert = &mut doc.tracks[track].inserts[slot];
         insert.foreign = Some(now.clone());
@@ -435,8 +435,6 @@ impl Studio {
         foreign.instance = 0;
         (foreign.values, foreign.state) = new;
         self.change_chain(track, Change::Hosted(slot, Box::new(own)))?;
-        // Whatever was to come after a take is over with that.
-        self.rack.later.remove(&now.instance);
         let own = self.doc.as_ref().and_then(|d| d.tracks.get(track));
         let own = own.and_then(|t| t.inserts.get(slot)?.foreign.as_ref());
         Ok(own.ok_or(gone)?.instance)
@@ -444,7 +442,7 @@ impl Studio {
     /// Begins what was asked for in this window. What needs the sound of the plug-in
     /// waits for its answer, and the window goes on.
     pub(super) fn answer_hosted(&mut self, rack: &mut Rack, ask: Ask) -> Result<()> {
-        if self.rack.wanted.is_some() || self.rack.trial.is_some() {
+        if self.rack.wanted.is_some() {
             return Err("the plug-in is still being asked for its settings".into());
         }
         let root = self.rack.shelf.root().to_owned();
@@ -453,7 +451,7 @@ impl Studio {
         }
         if matches!(ask, Ask::GoOn) {
             return match rack.question.take() {
-                Some(Question::Stale(stale)) => self.try_hosted(rack, *stale),
+                Some(Question::Stale(stale)) => self.do_hosted(rack, *stale),
                 _ => Ok(()),
             };
         }
@@ -551,6 +549,15 @@ impl Studio {
             }
             (ask, _) => ask,
         };
+        // What is done in its window until here is in the answer, and nothing after that.
+        let changes = ask.changes();
+        let waits = self
+            .hosts
+            .plugs()
+            .is_some_and(|p| p.is_laying(own.instance));
+        if changes && !self.takes() {
+            self.rack.owns.close(own.instance);
+        }
         // Nobody but this one is asked.
         let (mut part, mut only) = (doc.clone(), track.clone());
         // It stays in its place, as those in frozen audio come first.
@@ -566,7 +573,8 @@ impl Studio {
         let worker = thread::Builder::new().name("plug-in settings".into());
         self.rack.wanted = Some(Wanted {
             worker: worker.spawn(move || {
-                let known = capture.answers(&mut part);
+                // One that is still to get what the session has could only tell of before.
+                let known = waits || capture.answers(&mut part);
                 let inserts = part.tracks.iter_mut().flat_map(|t| &mut t.inserts);
                 let own = inserts.filter_map(|i| i.foreign.as_mut()).next();
                 let (Some(plugs), Some(own)) = (whole, own) else {
@@ -586,11 +594,10 @@ impl Studio {
     }
     /// Goes on with what waited for a plug-in, once a frame.
     pub(super) fn poll_hosted(&mut self, ctx: &egui::Context) {
-        self.poll_trial(ctx);
         let Some(wanted) = &self.rack.wanted else {
             return;
         };
-        let holds = self.rendering();
+        let holds = self.takes() || self.rendering();
         if !wanted.worker.is_finished() || holds {
             ctx.request_repaint_after(Duration::from_millis(20));
             return;
@@ -610,7 +617,9 @@ impl Studio {
                 _ => self.status = format!("Error · {e}"),
             }
         }
-        self.put_rack(rack);
+        if let Some(old) = self.rack.open.iter_mut().find(|r| r.id == rack.id) {
+            *old = rack;
+        }
     }
     fn finish_hosted(&mut self, rack: &mut Rack, wanted: Wanted) -> Result<()> {
         let done = wanted.worker.join();
@@ -626,88 +635,7 @@ impl Studio {
             rack.question = Some(Question::Stale(Box::new(stale)));
             return Ok(());
         }
-        self.try_hosted(rack, stale)
-    }
-    /// The same, but in a take it is tried first, and waits for its end if need be.
-    fn try_hosted(&mut self, rack: &mut Rack, stale: Stale) -> Result<()> {
-        self.rack.untried = None;
-        let done = self.do_hosted(rack, stale.clone());
-        let Some(new) = self.rack.untried.take() else {
-            return done;
-        };
-        let doc = self.doc.as_ref().ok_or("open a session")?;
-        let (track, slot, now) = hosted(Some(doc), stale.now.instance).ok_or("gone")?;
-        let (rate, now) = (doc.sample_rate, now.clone());
-        let keyed = doc.tracks[track].inserts[slot].key.is_some();
-        let plugs = self
-            .hosts
-            .plugs()
-            .cloned()
-            .ok_or("the plug-in is not here")?;
-        let mut want = now.clone();
-        (want.values, want.state) = new.clone();
-        let worker = thread::Builder::new().name("plug-in settings".into());
-        self.rack.trial = Some(Trial {
-            worker: worker.spawn(move || plugs.tries(&now, &want, rate, keyed))?,
-            rack: rack.id,
-            new,
-            stale,
-        });
-        Ok(())
-    }
-    /// What has come of that, once a frame.
-    fn poll_trial(&mut self, ctx: &egui::Context) {
-        let takes = self.tape.live.is_some() || self.recording.is_some();
-        if !takes
-            && !self.rendering()
-            && let Some((of, new)) = self.rack.later.pop_first()
-        {
-            if let Some(doc) = &mut self.doc {
-                // Undo goes back to what it has by now.
-                self.hosts.note(doc);
-            }
-            let now = hosted(self.doc.as_ref(), of).map(|o| o.2.clone());
-            if let Some(now) = now {
-                self.status = match self.take_hosted(&now, new) {
-                    Ok(_) => format!("{} has the settings that waited for the take", now.name),
-                    Err(e) => format!("Error · {e}"),
-                };
-            }
-        }
-        let Some(trial) = self.rack.trial.take_if(|t| t.worker.is_finished()) else {
-            if self.rack.trial.is_some() || !self.rack.later.is_empty() {
-                ctx.request_repaint_after(Duration::from_millis(50));
-            }
-            return;
-        };
-        ctx.request_repaint();
-        let name = trial.stale.now.name.clone();
-        let done = trial.worker.join();
-        let done = done.unwrap_or_else(|_| Err("it could not be tried".into()));
-        if let Err(why) = done {
-            self.status = format!("{name} gets these settings once the take is over, as {why}");
-            self.rack.later.insert(trial.stale.now.instance, trial.new);
-            return;
-        }
-        // It is heard with them by now, whatever has come of the window since.
-        self.rack.tried = Some(trial.new.clone());
-        let mut all = self.rack.open.iter();
-        let done = match all.find(|r| r.id == trial.rack).cloned() {
-            Some(mut rack) => {
-                let done = self.try_hosted(&mut rack, trial.stale);
-                self.put_rack(rack);
-                done
-            }
-            None => self.take_hosted(&trial.stale.now, trial.new).map(drop),
-        };
-        if let Err(e) = done {
-            self.status = format!("Error · {e}");
-        }
-    }
-    fn put_rack(&mut self, rack: Rack) {
-        if let Some(old) = self.rack.open.iter_mut().find(|r| r.id == rack.id) {
-            *old = rack;
-        }
+        self.do_hosted(rack, stale)
     }
     /// Does what was asked for with the sound that the plug-in has.
     fn do_hosted(&mut self, rack: &mut Rack, wanted: Stale) -> Result<()> {

@@ -31,12 +31,6 @@ pub(super) struct Racks {
     pub hosted: Option<Foreign>,
     /// One that is asked for its settings.
     pub wanted: Option<host_presets::Wanted>,
-    /// In a take: what is being tried, the settings that are still to be tried or have been,
-    /// and what waits for the end of the take, by the numbers of the plug-ins.
-    pub trial: Option<host_presets::Trial>,
-    pub untried: Option<host_presets::Sound>,
-    pub tried: Option<host_presets::Sound>,
-    pub later: std::collections::BTreeMap<u64, host_presets::Sound>,
     /// What those bring along to choose from.
     pub brought: host_presets::Brought,
     /// The operations counted when a held control and when timed listening
@@ -291,8 +285,6 @@ impl Racks {
         (self.gesture, self.audition) = (None, None);
         self.shelf.clear();
         self.owns.forget();
-        (self.trial, self.tried) = (None, None);
-        self.later.clear();
     }
     /// Works out where the inserts go, unless that is known, ahead of `follow`.
     pub fn foresee(&mut self, places: &[Option<usize>], old: &Session, new: &Session) {
