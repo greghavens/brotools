@@ -231,7 +231,8 @@ impl Clap {
         spread(&mut self.input.all[self.input.main], audio);
         let side = self.side.take();
         // The others say that they never change.
-        let key = self.input.key.filter(|_| side.is_some());
+        let key = self.input.key;
+        let key = key.filter(|n| side.is_some() && *n != self.input.main);
         if let Some((n, side)) = key.zip(side) {
             spread(&mut self.input.all[n], &side);
         }
