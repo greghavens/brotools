@@ -76,6 +76,41 @@ fn midi_clips_take_the_commands_of_audio_clips() -> Result<()> {
     let mut span = tools::Span::new(0, 192_000);
     span.extend(0, 288_000);
     (s.selection, s.span) = (None, Some(span));
+    use midi_properties::Batch;
+    let initial = s.doc.clone();
+    s.batch_properties(
+        true,
+        Batch::Apply(brotools_engine::MidiProperties {
+            transpose: 3,
+            ..Default::default()
+        }),
+    )?;
+    assert!(track(&s).clips.iter().all(|c| {
+        c.props
+            .notes
+            .as_ref()
+            .unwrap()
+            .properties
+            .as_ref()
+            .unwrap()
+            .transpose
+            == 3
+    }));
+    s.batch_properties(true, Batch::Clear)?;
+    assert_eq!(s.doc, initial);
+    s.batch_properties(
+        true,
+        Batch::Apply(brotools_engine::MidiProperties {
+            transpose: 3,
+            ..Default::default()
+        }),
+    )?;
+    s.batch_properties(true, Batch::Write)?;
+    assert_eq!(notes(&s), [(192, 63), (216, 64), (240, 65), (264, 66)]);
+    s.run(Action::Undo)?;
+    s.run(Action::Undo)?;
+    assert_eq!(s.doc, initial);
+    (s.selection, s.span) = (None, Some(tools::Span::over(0..=0, &(192_000..288_000))));
     s.run(Action::Command(Command::Heal))?;
     assert_eq!(track(&s).clips.len(), 1);
     // A copy at the start of the session, and the first one deleted.
