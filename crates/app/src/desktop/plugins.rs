@@ -987,14 +987,6 @@ impl Studio {
         ))
     }
     pub(super) fn ask_automation(&mut self, at: usize) -> Result<()> {
-        if self
-            .rack
-            .open
-            .iter()
-            .any(|r| r.track == at && r.question.is_some())
-        {
-            return Err("Finish the open plug-in dialog on this track first".into());
-        }
         let (slot, question) = self.automation_choices(at, None)?;
         self.rack.beside(at, slot);
         let rack = self
@@ -1003,7 +995,11 @@ impl Studio {
             .iter_mut()
             .find(|r| r.track == at && r.slot == slot)
             .ok_or("No plug-in window")?;
-        rack.question = Some(question);
+        match rack.question {
+            None => rack.question = Some(question),
+            Some(Question::Automation(_)) => {}
+            Some(_) => return Err("Finish the open dialog on this insert first".into()),
+        }
         Ok(())
     }
     /// Do what was asked. Returns whether the window stays open.
