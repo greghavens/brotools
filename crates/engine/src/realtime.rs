@@ -195,6 +195,24 @@ impl super::Clip {
     }
 }
 impl super::Track {
+    /// Tick ranges whose events follow clip settings, including neutral overrides.
+    pub fn midi_override_ranges(&self, score: &Score) -> Result<Vec<std::ops::Range<u64>>> {
+        if !self.has_clip_properties() {
+            return Ok(Vec::new());
+        }
+        Ok(super::note_clips::heard_ticks(score, &self.clips)?
+            .into_iter()
+            .filter_map(|(index, range)| {
+                self.clips[index]
+                    .props
+                    .notes
+                    .as_ref()?
+                    .properties
+                    .as_ref()
+                    .map(|_| range)
+            })
+            .collect())
+    }
     pub fn has_clip_properties(&self) -> bool {
         self.clips.iter().any(|c| {
             c.props
