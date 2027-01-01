@@ -1,7 +1,7 @@
 //! The other side: what runs in the helper process.
 use super::{
     Result, Unit,
-    clap::{Found, Told},
+    clap::Told,
     table::{Stamp, Table},
     units::{self, Door},
     wire::{
@@ -210,11 +210,11 @@ fn test_unit(how: Opening) -> Result<Box<dyn Unit>> {
 /// Tells what a file has instead. `look` runs the code of the file, and whatever it
 /// does to this process then is the fault of the file. It begins once the other end has
 /// heard that this one is up, as a crash can take along what is still on its way.
-pub fn tell(mut to: impl Read + Write, look: impl FnOnce() -> Result<Vec<Found>>) -> Result<()> {
+pub fn tell(mut to: impl Read + Write, look: impl FnOnce() -> Result<Told>) -> Result<()> {
     to.write_all(&GREETING)?;
     to.flush()?;
     to.read_exact(&mut [0])?;
-    let told = look().map_or_else(|e| Told::Refused(e.to_string()), Told::Found);
+    let told = look().unwrap_or_else(|e| Told::Refused(e.to_string()));
     Answer::Told(serde_json::to_vec(&told)?.into()).write(&mut to)
 }
 /// A control that a hand is on in the window of the plug-in, or was a moment ago.

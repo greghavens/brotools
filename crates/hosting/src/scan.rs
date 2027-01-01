@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File, TryLockError},
     io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -766,51 +766,12 @@ impl Scan<'_> {
     /// Has a helper look into it. Only what happens once the helper has said that it is
     /// up, and turns to the file, is the fault of the file.
     fn open(&self, file: &Path) -> Result<Outcome> {
-        enum Step {
-            Up,
-            Told(Vec<u8>),
-        }
-        let until = Instant::now() + self.limit;
-        let late = || match Instant::now() < until {
-            true => Ok(()),
-            false => Err("the helper for plug-ins does not start in time".into()),
-        };
         let args = ["--list".as_ref(), file.as_os_str()];
-        let (child, stream) = link::begin(self.helper, &args, &late)?;
-        let line = Line::new(child, stream);
-        let mut from = line.stream()?;
-        let (say, said) = sync_channel(2);
-        // It ends with the way, which is cut below whoever else holds the other end.
-        let reader = thread::Builder::new().name("plug-in scan".into());
-        reader.spawn(move || {
-            if greeted(&mut from).is_err() || say.send(Step::Up).is_err() {
-                return;
-            }
-            // Only now it turns to the file.
-            if from.write_all(&[0]).is_err() {
-                return;
-            }
-            if let Ok(Answer::Told(all)) = Inbox::default().read(&mut from) {
-                let _ = say.send(Step::Told(all.to_vec()));
-            }
-        })?;
-        let mut up = false;
-        let outcome = loop {
-            let left = until.saturating_duration_since(Instant::now());
-            match said.recv_timeout(left) {
-                Ok(Step::Up) => up = true,
-                Ok(Step::Told(all)) => break Self::told(&all),
-                Err(RecvTimeoutError::Timeout) if up => break Outcome::Hung,
-                Err(RecvTimeoutError::Disconnected) if up => break Outcome::Crashed,
-                Err(RecvTimeoutError::Timeout) => late()?,
-                Err(RecvTimeoutError::Disconnected) => {
-                    line.cut();
-                    return Err("the helper for plug-ins does not start".into());
-                }
-            }
-        };
-        line.cut();
-        Ok(outcome)
+        Ok(match look(self.helper, &args, self.limit)? {
+            Looked::Told(all) => Self::told(&all),
+            Looked::Hung => Outcome::Hung,
+            Looked::Crashed => Outcome::Crashed,
+        })
     }
     fn told(all: &[u8]) -> Outcome {
         match serde_json::from_slice(all) {
@@ -821,6 +782,60 @@ impl Scan<'_> {
             _ => Outcome::Refused("what it tells of itself makes no sense".into()),
         }
     }
+}
+
+/// What has come of a helper that was to look into something.
+pub(crate) enum Looked {
+    Told(Vec<u8>),
+    Hung,
+    Crashed,
+}
+/// Has a helper do that, for this long at most.
+pub(crate) fn look(helper: &Helper, args: &[&OsStr], limit: Duration) -> Result<Looked> {
+    enum Step {
+        Up,
+        Told(Vec<u8>),
+    }
+    let until = Instant::now() + limit;
+    let late = || match Instant::now() < until {
+        true => Ok(()),
+        false => Err("the helper for plug-ins does not start in time".into()),
+    };
+    let (child, stream) = link::begin(helper, args, &late)?;
+    let line = Line::new(child, stream);
+    let mut from = line.stream()?;
+    let (say, said) = sync_channel(2);
+    // It ends with the way, which is cut below whoever else holds the other end.
+    let reader = thread::Builder::new().name("plug-in scan".into());
+    reader.spawn(move || {
+        if greeted(&mut from).is_err() || say.send(Step::Up).is_err() {
+            return;
+        }
+        // Only now it turns to the file.
+        if from.write_all(&[0]).is_err() {
+            return;
+        }
+        if let Ok(Answer::Told(all)) = Inbox::default().read(&mut from) {
+            let _ = say.send(Step::Told(all.to_vec()));
+        }
+    })?;
+    let mut up = false;
+    let outcome = loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match said.recv_timeout(left) {
+            Ok(Step::Up) => up = true,
+            Ok(Step::Told(all)) => break Looked::Told(all),
+            Err(RecvTimeoutError::Timeout) if up => break Looked::Hung,
+            Err(RecvTimeoutError::Disconnected) if up => break Looked::Crashed,
+            Err(RecvTimeoutError::Timeout) => late()?,
+            Err(RecvTimeoutError::Disconnected) => {
+                line.cut();
+                return Err("the helper for plug-ins does not start".into());
+            }
+        }
+    };
+    line.cut();
+    Ok(outcome)
 }
 
 #[cfg(test)]

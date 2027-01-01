@@ -257,6 +257,9 @@ unsafe extern "system" fn process(this: This, data: *mut Data) -> i32 {
             let table = *queue.cast::<*const QueueTable>();
             let (mut at, mut value) = (0, 0.);
             ((*table).point)(queue, 0, &mut at, &mut value);
+            if ((*table).id)(queue) == 9 {
+                value = PROGRAMS[program(value)].1;
+            }
             own.level.store(value.to_bits(), Relaxed);
         }
         let level = f64::from_bits(own.level.load(Relaxed)) as f32;
@@ -498,32 +501,49 @@ unsafe extern "system" fn no_state(_: This, _: This) -> i32 {
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn one(_: This) -> i32 {
-    1
+    1 + i32::from(tells::programs())
+}
+/// The second control chooses one of these.
+const PROGRAMS: [(&str, f64); 3] = [("Quiet", 0.125), ("Half", 0.5), ("Loud", 1.)];
+fn program(value: f64) -> usize {
+    (value * 2.).round() as usize % 3
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
-unsafe extern "system" fn info(_: This, _: i32, to: *mut Info) -> i32 {
+unsafe extern "system" fn info(_: This, n: i32, to: *mut Info) -> i32 {
     let mut title = [0; 128];
-    for (to, x) in title.iter_mut().zip("Level".encode_utf16()) {
+    let name = if n == 1 { "Program" } else { "Level" };
+    for (to, x) in title.iter_mut().zip(name.encode_utf16()) {
         *to = x;
     }
     let own = Info {
-        id: 7,
+        id: if n == 1 { 9 } else { 7 },
         title,
         short: title,
         units: [0; 128],
-        steps: 0,
+        steps: 2 * n,
         start: 0.5,
         unit: 0,
-        flags: 1,
+        flags: 1 | n << 15,
     };
     unsafe { to.write(own) };
     OK
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
-unsafe extern "system" fn text(_: This, _: u32, _: f64, _: *mut u16) -> i32 {
-    NO
+unsafe extern "system" fn text(_: This, id: u32, value: f64, to: *mut u16) -> i32 {
+    if id != 9 {
+        return NO;
+    }
+    for (n, x) in PROGRAMS[program(value)]
+        .0
+        .encode_utf16()
+        .chain([0])
+        .enumerate()
+    {
+        unsafe { to.add(n).write(x) };
+    }
+    OK
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
@@ -537,13 +557,21 @@ unsafe extern "system" fn same(_: This, _: u32, value: f64) -> f64 {
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
-unsafe extern "system" fn value(this: This, _: u32) -> f64 {
+unsafe extern "system" fn value(this: This, id: u32) -> f64 {
+    if id == 9 {
+        return 0.5;
+    }
     f64::from_bits(unsafe { own::<Knobs>(this) }.0.load(Relaxed))
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
-unsafe extern "system" fn set(this: This, _: u32, value: f64) -> i32 {
+unsafe extern "system" fn set(this: This, id: u32, value: f64) -> i32 {
     let own = unsafe { own::<Knobs>(this) };
+    let value = if id == 9 {
+        PROGRAMS[program(value)].1
+    } else {
+        value
+    };
     own.0.store(value.to_bits(), Relaxed);
     OK
 }

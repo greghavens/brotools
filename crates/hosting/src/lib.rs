@@ -13,6 +13,7 @@ pub mod link;
 pub mod lv2;
 mod plist;
 mod plugs;
+pub mod presets;
 mod print;
 pub mod scan;
 mod settings;

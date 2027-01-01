@@ -637,6 +637,15 @@ impl Ptr<Controller> {
     pub fn set(&self, id: u32, value: f64) {
         call!(self, set, id, value);
     }
+    /// What a control shows there, from 0 to 1.
+    pub fn reads(&self, id: u32, value: f64) -> Option<String> {
+        let mut own = [0u16; 128];
+        let done = call!(self, text, id, value, own.as_mut_ptr());
+        own[127] = 0;
+        (done == OK)
+            .then(|| wide(&own))
+            .filter(|t| !t.trim().is_empty())
+    }
     pub fn handler(&self, own: Option<&Ours<Handler>>) {
         call!(self, handler, own.map_or(null_mut(), Ours::this));
     }
