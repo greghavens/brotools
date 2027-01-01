@@ -242,6 +242,11 @@ fn crossfaded_guitars_go_along_in_an_export() {
         }),
     );
     left.crossfade(Some(19_000), FadeShape::EqualPower).unwrap();
+    // A silent clip on a higher layer keeps what is under it silent.
+    let mut silent = whole.clone();
+    (silent.start, silent.offset, silent.frames) = (5_000, 5_000, 3_000);
+    (silent.muted, silent.props.layer) = (true, 1);
+    left.clips.push(silent);
     (left.name, left.gain, left.balance) = ("Guitar L".into(), 0.82, -0.72);
     let mut right = left.clone();
     (right.name, right.balance) = ("Guitar R".into(), 0.72);
@@ -251,7 +256,7 @@ fn crossfaded_guitars_go_along_in_an_export() {
     let to = dir.path().join("Song");
     let made = export(&now, (&project, &MediaPool::default()), &to).unwrap();
     let lost = ["Guitar L", "Guitar R"].map(|t| {
-        let overlap = "overlaps without a crossfade, where one clip ends and the next begins (1)";
+        let overlap = "overlaps without a crossfade, where one clip ends and the next begins (2)";
         let curves = "fades with a curve, which are straight there (2)";
         [format!("{t}: {curves}"), format!("{t}: {overlap}")]
     });
@@ -264,13 +269,15 @@ fn crossfaded_guitars_go_along_in_an_export() {
         let clips = track.clips.iter().map(|c| {
             let fades = c.fades.map_or((0, 0), |f| (f.fade_in, f.fade_out));
             assert_eq!(c.start, c.offset);
-            (c.start, c.frames, fades)
+            (c.start, c.frames, c.muted, fades)
         });
         let want = [
-            (0, 20_000, (0, 2_000)),
-            (18_000, 20_000, (2_000, 0)),
-            (40_000, 7_000, (0, 0)),
-            (47_000, 7_000, (0, 0)),
+            (0, 5_000, false, (0, 0)),
+            (5_000, 3_000, true, (0, 0)),
+            (8_000, 12_000, false, (0, 2_000)),
+            (18_000, 20_000, false, (2_000, 0)),
+            (40_000, 7_000, false, (0, 0)),
+            (47_000, 7_000, false, (0, 0)),
         ];
         assert_eq!(clips.collect::<Vec<_>>(), want);
         // Each side is as loud as the balance made it.
