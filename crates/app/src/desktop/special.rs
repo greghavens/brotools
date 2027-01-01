@@ -1,7 +1,7 @@
 //! Cut, Copy, Paste and Clear Special: automation and controllers without the
 //! clips and notes they belong to.
 use super::*;
-use brotools_engine::{Automation, Kind, Missing, Moves, Paste, Phrase, Thin};
+use brotools_engine::{Automation, Kind, Missing, Moves, Paste, Phrase};
 use std::{collections::BTreeSet, ops::Range};
 
 /// What an edit of automation alone does.
@@ -213,7 +213,9 @@ impl Studio {
             }
             Special::Thin => {
                 let (tracks, range) = self.stretch()?;
-                doc.thin_automation(&tracks, range, Moves::All, Thin::default())?;
+                let degree = self.preferences.usual.thin;
+                let degree = degree.ok_or("the Degree of Thinning in the Preferences is None")?;
+                doc.thin_automation(&tracks, range, Moves::All, degree)?;
                 "Thinned automation"
             }
             // It goes through the lanes and never gets here.
