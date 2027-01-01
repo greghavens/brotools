@@ -1187,14 +1187,14 @@ impl Studio {
                         }
                         ui.label("Page Size:");
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut own.a4, false, "Letter");
-                            ui.radio_value(&mut own.a4, true, "A4");
+                            skin::radio_value(ui, &mut own.a4, false, "Letter");
+                            skin::radio_value(ui, &mut own.a4, true, "A4");
                         });
                         ui.end_row();
                         ui.label("Orientation:");
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut own.landscape, false, "Portrait");
-                            ui.radio_value(&mut own.landscape, true, "Landscape");
+                            skin::radio_value(ui, &mut own.landscape, false, "Portrait");
+                            skin::radio_value(ui, &mut own.landscape, true, "Landscape");
                         });
                         ui.end_row();
                     });

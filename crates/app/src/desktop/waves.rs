@@ -161,8 +161,8 @@ impl Wave<'_> {
 
 impl Studio {
     pub(super) fn waves_menu(&mut self, ui: &mut egui::Ui) {
-        ui.radio_value(&mut self.waves.power, false, "Peak");
-        ui.radio_value(&mut self.waves.power, true, "Power");
+        skin::radio_value(ui, &mut self.waves.power, false, "Peak");
+        skin::radio_value(ui, &mut self.waves.power, true, "Power");
         ui.separator();
         ui.checkbox(&mut self.waves.rectified, "Rectified");
         ui.checkbox(&mut self.waves.outlines, "Outlines");

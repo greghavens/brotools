@@ -281,7 +281,7 @@ impl Studio {
                 }
                 ui.menu_button("Edit Window Scrolling", |ui| {
                     for (mode, name) in scrolling::Mode::ALL {
-                        ui.radio_value(&mut self.scrolling.mode, mode, name);
+                        skin::radio_value(ui, &mut self.scrolling.mode, mode, name);
                     }
                     later(ui, &["Center Playhead"]);
                 });

@@ -206,7 +206,7 @@ impl Studio {
             if tool == Tool::Trim {
                 egui::Popup::context_menu(&press).show(|ui| {
                     for (tce, name) in [(false, "Standard"), (true, "TCE")] {
-                        if ui.radio(self.warps.tce == tce, name).clicked() {
+                        if skin::radio(ui, self.warps.tce == tce, name).clicked() {
                             (self.warps.tce, self.tool) = (tce, tool);
                             ui.close();
                         }
@@ -822,7 +822,7 @@ impl Studio {
         if !rolling {
             press.context_menu(|ui| {
                 for (mode, name) in live::Mode::ALL {
-                    if ui.radio(self.tape.mode == mode, name).clicked() {
+                    if skin::radio(ui, self.tape.mode == mode, name).clicked() {
                         self.tape.mode = mode;
                         ui.close();
                     }

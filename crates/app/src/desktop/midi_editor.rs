@@ -2194,10 +2194,10 @@ fn window_menu(ui: &mut egui::Ui, ed: &mut Editor, layout: &mut Layout) -> bool 
             (Scrolling::Page, "Page"),
             (Scrolling::Continuous, "Continuous"),
         ] {
-            ui.radio_value(&mut ed.scrolling, value, name);
+            skin::radio_value(ui, &mut ed.scrolling, value, name);
         }
         for name in ["Center Playhead", "Follow Edit Window"] {
-            ui.add_enabled(false, egui::RadioButton::new(false, name));
+            ui.add_enabled(false, skin::Radio::new(false, name));
         }
     });
     ui.separator();

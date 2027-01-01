@@ -1316,10 +1316,10 @@ impl Look<'_> {
                 ui.menu_button("Set Plug-In Default To", |ui| {
                     let own = self.shelf.uses_own(s.id);
                     let mut now = own == Some(true);
-                    if ui.radio_value(&mut now, false, "Factory Default").clicked() {
+                    if skin::radio_value(ui, &mut now, false, "Factory Default").clicked() {
                         wish = Some(Wish::UseDefault(false));
                     }
-                    let user = egui::RadioButton::new(now, "User Default");
+                    let user = skin::Radio::new(now, "User Default");
                     if ui.add_enabled(own.is_some(), user).clicked() {
                         wish = Some(Wish::UseDefault(true));
                     }
@@ -1327,7 +1327,7 @@ impl Look<'_> {
                 ui.menu_button("Save Plug-In Settings To", |ui| {
                     for (name, there) in [("Session Folder", true), ("Root Settings Folder", false)]
                     {
-                        if ui.radio(self.shelf.in_session == there, name).clicked() {
+                        if skin::radio(ui, self.shelf.in_session == there, name).clicked() {
                             wish = Some(Wish::InSession(there));
                         }
                     }

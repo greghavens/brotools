@@ -253,7 +253,7 @@ impl Studio {
 pub(super) fn form(click: &mut Click, ui: &mut egui::Ui) {
     ui.label("Click");
     for (when, name) in When::ALL {
-        ui.radio_value(&mut click.when, when, name);
+        skin::radio_value(ui, &mut click.when, when, name);
     }
     ui.horizontal(|ui| {
         ui.label("Output:");

@@ -1814,8 +1814,8 @@ impl Studio {
         // What is being entered is written this way until it is done.
         let free = list.typing.is_none() && list.entry.is_none();
         ui.add_enabled_ui(free, |ui| {
-            ui.radio_value(&mut list.ends, false, "Show Note Length");
-            ui.radio_value(&mut list.ends, true, "Show Note End Time");
+            skin::radio_value(ui, &mut list.ends, false, "Show Note Length");
+            skin::radio_value(ui, &mut list.ends, true, "Show Note End Time");
         });
         ui.separator();
         ui.menu_button("Insert", |ui| {
@@ -1835,7 +1835,7 @@ impl Studio {
             item(ui, "Another Note", "Ctrl+M", Press::Insert(true));
         });
         let mut on = true;
-        ui.radio_value(&mut on, true, "Insert At Edit Location");
+        skin::radio_value(ui, &mut on, true, "Insert At Edit Location");
         menus::later(
             ui,
             &[
@@ -2204,9 +2204,9 @@ impl Studio {
     }
 }
 fn filter_choices(ui: &mut egui::Ui, filter: &mut Filter) {
-    ui.radio_value(&mut filter.way, Way::All, "All");
-    ui.radio_value(&mut filter.way, Way::Only, "Only");
-    ui.radio_value(&mut filter.way, Way::Except, "All Except");
+    skin::radio_value(ui, &mut filter.way, Way::All, "All");
+    skin::radio_value(ui, &mut filter.way, Way::Only, "Only");
+    skin::radio_value(ui, &mut filter.way, Way::Except, "All Except");
     ui.separator();
     ui.add_enabled_ui(filter.way != Way::All, |ui| {
         ui.columns(2, |sides| {
