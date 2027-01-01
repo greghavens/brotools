@@ -144,6 +144,8 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
     let (was, mut now) = studio.preferences.open.ok_or("not open")?;
     now.usual = Usual {
         coalesce: usual::Coalesce::Exit,
+        compensate_keys: false,
+        compensate_inputs: false,
         copies: true,
         quality: brotools_engine::Quality::Best,
         tips: false,
