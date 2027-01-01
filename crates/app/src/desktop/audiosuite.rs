@@ -24,10 +24,13 @@ pub(super) enum Choice {
 }
 impl Choice {
     fn is(&self, insert: &Insert) -> bool {
-        let name = |i: &Insert| i.foreign.as_ref().map(|f| f.name.clone());
-        match self {
-            Self::Own(s) => insert.foreign.is_none() && insert.plugin == s.id,
-            Self::Other(own) => own.foreign.is_some() && name(own) == name(insert),
+        match (self, &insert.foreign) {
+            (Self::Own(s), None) => insert.plugin == s.id,
+            (Self::Other(own), Some(is)) => {
+                let own = own.foreign.as_ref();
+                own.is_some_and(|f| (&f.format, &f.id) == (&is.format, &is.id))
+            }
+            _ => false,
         }
     }
 }

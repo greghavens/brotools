@@ -1002,7 +1002,8 @@ impl Studio {
             list.get(row).is_some_and(|l| {
                 let all = l.spots.iter().chain(&l.aside).filter_map(clip);
                 let mut all = all.chain(l.loose.iter().filter_map(|n| doc.loose.get(*n)));
-                all.any(|c| !c.props.groups.is_empty())
+                // The passes of a loop are no clip group.
+                all.any(|c| c.props.groups.iter().any(|g| g.pass.is_none()))
             })
         };
         let shown = self.clip_list.rows.iter();
