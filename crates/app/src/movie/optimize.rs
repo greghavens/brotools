@@ -166,3 +166,25 @@ pub fn prepare(
         destination: destination.to_owned(),
     })
 }
+
+#[test]
+fn refuses_unsafe_destinations_and_cancelled_conversions() -> Result<()> {
+    assert_eq!(kind(Path::new("source.MXF"))?, "mxf");
+    assert_eq!(kind(Path::new("source.mp4"))?, "mov");
+    assert!(kind(Path::new("list.m3u8")).is_err());
+    let folder = tempfile::tempdir()?;
+    let source = folder.path().join("source.mov");
+    std::fs::write(&source, b"original")?;
+    let stop = Arc::<Stop>::default();
+    assert!(
+        matches!(prepare(&source,&source,Size::Original,false,&stop),Err(e) if e.to_string().contains("already exists"))
+    );
+    stop.end();
+    let target = folder.path().join("new.mov");
+    assert!(
+        matches!(prepare(&source,&target,Size::Preview,true,&stop),Err(e) if e.to_string() == "cancelled")
+    );
+    assert!(!target.exists());
+    assert_eq!(std::fs::read(&source)?, b"original");
+    Ok(())
+}
