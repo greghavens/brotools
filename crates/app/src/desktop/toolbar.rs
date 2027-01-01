@@ -326,7 +326,13 @@ impl Studio {
             let on = self.tool == tool || smart && tool != Tool::Zoom;
             let press = key(ui, place, Key::new(name, help(tool)).lit(on, BLUE));
             let tce = tool == Tool::Trim && self.warps.tce;
-            let art = if tce { "tool-trim-tce" } else { art };
+            let art = if tce {
+                "tool-trim-tce"
+            } else if tool == Tool::Trim && self.warps.scrub_trim {
+                "tool-scrubber"
+            } else {
+                art
+            };
             icons::mark(ui, place, art, if on { C::WHITE } else { LABEL });
             if tool == Tool::Grab {
                 egui::Popup::context_menu(&press).show(|ui| {
@@ -340,9 +346,14 @@ impl Studio {
             }
             if tool == Tool::Trim {
                 egui::Popup::context_menu(&press).show(|ui| {
-                    for (tce, name) in [(false, "Standard"), (true, "TCE")] {
-                        if skin::radio(ui, self.warps.tce == tce, name).clicked() {
-                            (self.warps.tce, self.tool) = (tce, tool);
+                    for (tce, scrub, name) in [
+                        (false, false, "Standard"),
+                        (true, false, "TCE"),
+                        (false, true, "Scrub"),
+                    ] {
+                        let on = (self.warps.tce, self.warps.scrub_trim) == (tce, scrub);
+                        if skin::radio(ui, on, name).clicked() {
+                            (self.warps.tce, self.warps.scrub_trim, self.tool) = (tce, scrub, tool);
                             ui.close();
                         }
                     }
