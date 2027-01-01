@@ -3,6 +3,9 @@
 #[path = "../src/com.rs"]
 #[allow(dead_code, unused_unsafe)]
 mod com;
+#[cfg(all(unix, not(target_os = "macos")))]
+#[path = "../tests/face/mod.rs"]
+mod face;
 #[path = "../tests/tells/mod.rs"]
 mod tells;
 use com::*;
@@ -71,7 +74,11 @@ unsafe extern "system" fn make(_: This, id: *const Iid, _: *const Iid, to: *mut 
             let sound = Ours::new(sound);
             Ours::new(Effect { level, sound }).given()
         }
-        KNOBS => Ours::new(Knobs(AtomicU64::new(0.5f64.to_bits()))).given(),
+        KNOBS => Ours::new(Knobs(
+            Arc::new(AtomicU64::new(0.5f64.to_bits())),
+            Mutex::default(),
+        ))
+        .given(),
         _ => return NO,
     };
     unsafe { to.write(own) };
@@ -301,7 +308,167 @@ impl Give for Sound {
     };
 }
 
-struct Knobs(AtomicU64);
+/// The level, and whoever wants to hear of it.
+struct Knobs(Arc<AtomicU64>, Mutex<usize>);
+// SAFETY: only our own host calls it, with pointers as VST3 says.
+#[allow(unsafe_code)]
+unsafe extern "system" fn handler(this: This, to: This) -> i32 {
+    *unsafe { own::<Knobs>(this) }.1.lock().unwrap() = to as usize;
+    OK
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+mod window {
+    use super::*;
+    use std::ffi::c_char;
+    struct View {
+        level: Arc<AtomicU64>,
+        handler: usize,
+        /// The window and what it stands in.
+        own: Mutex<(Option<face::Face>, usize)>,
+        clock: Ours<Clock>,
+    }
+    /// Turns the window that it leads to.
+    struct Clock(Mutex<usize>);
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn due(this: This) {
+        let view = *unsafe { own::<Clock>(this) }.0.lock().unwrap();
+        if view == 0 {
+            return;
+        }
+        let view = unsafe { own::<View>(view as This) };
+        let level = f64::from_bits(view.level.load(Relaxed));
+        let mut all = view.own.lock().unwrap();
+        let Some(face) = &mut all.0 else { return };
+        let to = view.handler as This;
+        unsafe {
+            let table = *to.cast::<*const HandlerTable>();
+            for hand in face.turn(level) {
+                match hand {
+                    face::Hand::On => ((*table).begin)(to, 7),
+                    face::Hand::Off => ((*table).end)(to, 7),
+                    face::Hand::To(x) => {
+                        view.level.store(x.to_bits(), Relaxed);
+                        ((*table).perform)(to, 7, x)
+                    }
+                };
+            }
+        }
+    }
+    impl Give for Clock {
+        type Table = TimerHandler;
+        const TABLE: &'static TimerHandler = &TimerHandler {
+            unknown: unknown::<Self>(),
+            due,
+        };
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn fits(_: This, _: *const c_char) -> i32 {
+        OK
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe fn run_loop(frame: usize, on: Option<&Ours<Clock>>, clock: &Ours<Clock>) {
+        let frame = frame as This;
+        unsafe {
+            let table = *frame.cast::<*const Unknown>();
+            let mut to = std::ptr::null_mut();
+            assert_eq!(((*table).query)(frame, &LoopTable::IID, &mut to), OK);
+            let table = *to.cast::<*const LoopTable>();
+            let done = match on {
+                Some(clock) => ((*table).add_timer)(to, clock.this(), 20),
+                None => ((*table).remove_timer)(to, clock.this()),
+            };
+            assert_eq!(done, OK);
+            ((*table).unknown.release)(to);
+        }
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn attach(this: This, parent: This, _: *const c_char) -> i32 {
+        let view = unsafe { own::<View>(this) };
+        let mut all = view.own.lock().unwrap();
+        all.0 = face::Face::new(parent as usize as u32);
+        *view.clock.0.lock().unwrap() = this as usize;
+        unsafe { run_loop(all.1, Some(&view.clock), &view.clock) };
+        if all.0.is_some() { OK } else { NO }
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn remove(this: This) -> i32 {
+        let view = unsafe { own::<View>(this) };
+        let mut all = view.own.lock().unwrap();
+        unsafe { run_loop(all.1, None, &view.clock) };
+        *view.clock.0.lock().unwrap() = 0;
+        all.0 = None;
+        OK
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn wheel(_: This, _: f32) -> i32 {
+        NO
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn press(_: This, _: u16, _: i16, _: i16) -> i32 {
+        NO
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn size(_: This, to: *mut Area) -> i32 {
+        unsafe { to.write(Area::of(face::SIZE)) };
+        OK
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn resized(_: This, _: *mut Area) -> i32 {
+        OK
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn frame(this: This, to: This) -> i32 {
+        unsafe { own::<View>(this) }.own.lock().unwrap().1 = to as usize;
+        OK
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    unsafe extern "system" fn resizes(_: This) -> i32 {
+        NO
+    }
+    impl Give for View {
+        type Table = Look;
+        const TABLE: &'static Look = &Look {
+            unknown: unknown::<Self>(),
+            fits,
+            attach,
+            remove,
+            wheel,
+            key_down: press,
+            key_up: press,
+            size,
+            resize: resized,
+            focus: switch,
+            frame,
+            resizes,
+            check: resized,
+        };
+    }
+    // SAFETY: only our own host calls it, with pointers as VST3 says.
+    #[allow(unsafe_code)]
+    pub unsafe extern "system" fn view(this: This, _: *const c_char) -> This {
+        let knobs = unsafe { own::<Knobs>(this) };
+        Ours::new(View {
+            level: knobs.0.clone(),
+            handler: *knobs.1.lock().unwrap(),
+            own: Mutex::default(),
+            clock: Ours::new(Clock(Mutex::default())),
+        })
+        .given()
+    }
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+use window::view;
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn hear(this: This, from: This) -> i32 {
@@ -369,6 +536,7 @@ unsafe extern "system" fn set(this: This, _: u32, value: f64) -> i32 {
 }
 // SAFETY: only our own host calls it, with pointers as VST3 says.
 #[allow(unsafe_code)]
+#[cfg(not(all(unix, not(target_os = "macos"))))]
 unsafe extern "system" fn view(_: This, _: *const std::ffi::c_char) -> This {
     std::ptr::null_mut()
 }
@@ -389,7 +557,7 @@ impl Give for Knobs {
         normal: same,
         value,
         set,
-        handler: no_state,
+        handler,
         view,
     };
 }
