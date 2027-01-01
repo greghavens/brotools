@@ -340,6 +340,22 @@ impl Studio {
                 }
             });
             ui.menu_button("Window", |ui| {
+                let hidden = window::hides(ui.ctx());
+                let hide = egui::Button::new("Hide All Floating Windows").selected(hidden);
+                let held = egui::Modifiers::ALT | egui::Modifiers::COMMAND;
+                let held = ui.ctx().format_modifiers(held);
+                let start = if cfg!(target_os = "macos") {
+                    "Ctrl"
+                } else {
+                    "Win"
+                };
+                let hide = hide.shortcut_text(format!("{held}+{start}+W"));
+                let some = hidden || window::any_floats(ui.ctx());
+                if ui.add_enabled(some, hide).clicked() {
+                    ui.close();
+                    window::turn_floats(ui.ctx());
+                }
+                ui.separator();
                 for (view, name) in [(mix::View::Mix, "Mix"), (mix::View::Edit, "Edit")] {
                     let shown = self.view == view;
                     let button = egui::Button::new(name).selected(shown);
