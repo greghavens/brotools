@@ -169,6 +169,8 @@ pub(super) struct Document {
     /// What belongs to the same notes.
     pub controls: Vec<Controls>,
     pub tempos: Vec<Tempo>,
+    /// Original sample of a verified first tempo, even if MIDI starts earlier.
+    pub first_tempo_sample: u64,
     /// Sample of the first bar when the signed musical positions can be rebased.
     pub song_start: u64,
     pub markers: Vec<Marker>,
@@ -212,7 +214,8 @@ impl Document {
         let tracks = rows(&c, 0x1015, 0x1014, track)?;
         let (notes, controls) = notes(&c)?;
         let midi_playlists = rows(&c, 0x1058, 0x1057, |c, b| playlist(c, b, 0x1056))?;
-        let (tempos, mut song_start) = tempos(&c, rate)?;
+        let (tempos, first_tempo_sample) = tempos(&c, rate)?;
+        let mut song_start = first_tempo_sample;
         // Native event ticks cannot be negative. Keep the absolute clock if any
         // playlist starts before bar one, so a pickup stays audible.
         if song_start != 0
@@ -237,6 +240,7 @@ impl Document {
             notes,
             controls,
             tempos,
+            first_tempo_sample,
             song_start,
             markers: markers(&c)?,
             plugins,
