@@ -15,11 +15,12 @@ impl Own {
 }
 const ORDERS: [&str; 5] = ["Original", "Place", "Command", "Key", "Tags"];
 impl Options {
-    pub(super) fn order(&self, own: &Own, found: &mut [usize]) {
+    pub(super) fn order(&self, studio: &Studio, found: &mut [usize]) {
+        let own = &studio.preferences.keys;
         if self.sort != 0 {
             found.sort_by_cached_key(|&n| match self.sort {
                 1 => ALL[n].place.to_lowercase(),
-                2 => ALL[n].name.to_lowercase(),
+                2 => studio.command_label(&ALL[n]).to_lowercase(),
                 3 => own
                     .of(n)
                     .map(Chord::shown)
@@ -50,12 +51,22 @@ fn named_shortcut_sets_and_reports() -> Result<()> {
     studio.keys.lists.sort = 4;
     studio.keys.lists.descending = true;
     assert_eq!(&studio.keys_found()[..2], &[1, 0]);
-    let own = &studio.preferences.keys;
-    assert!(list(own, &[0], "csv").contains(r#"'=test, ""vocal"" <&>"#));
+    assert!(list(&studio, &[0], "csv").contains(r#"'=test, ""vocal"" <&>"#));
     for format in ["xml", "html"] {
-        let body = list(own, &[0], format);
+        let body = list(&studio, &[0], format);
         assert!(body.contains("&lt;&amp;&gt;") && !body.contains("zulu"));
     }
+    studio.preferences.usual.effects_keys = true;
+    studio.keys.search = "Clip Effects Preset".into();
+    let hits = studio.keys_found();
+    assert_eq!(hits.len(), 5);
+    let body = list(&studio, &hits, "csv");
+    assert!(body.contains("Clip Effects Preset 1") && !body.contains("Zoom Preset"));
+    assert!(
+        hits.into_iter()
+            .all(|n| ALL[n].name.starts_with("Zoom Preset "))
+    );
+    studio.keys.search.clear();
     studio.keys.lists.name = "../bad".into();
     assert!(studio.save_keys_as().is_err());
     studio.keys.lists.name = "Mix 1".into();
@@ -81,7 +92,8 @@ fn csv(value: &str) -> String {
     };
     format!("\"{prefix}{}\"", value.replace('"', "\"\""))
 }
-fn list(own: &Own, rows: &[usize], format: &str) -> String {
+fn list(studio: &Studio, rows: &[usize], format: &str) -> String {
+    let own = &studio.preferences.keys;
     let mut out=match format{
         "html"=>"<!doctype html><meta charset=\"utf-8\"><title>Keyboard Shortcuts</title><table><tr><th>Place</th><th>Command</th><th>Key</th><th>Tags</th></tr>\n",
         "xml"=>"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<shortcuts>\n",
@@ -89,7 +101,8 @@ fn list(own: &Own, rows: &[usize], format: &str) -> String {
     }.to_owned();
     for &n in rows {
         let key = own.of(n).map(Chord::shown).unwrap_or_default();
-        let fields = [ALL[n].place, ALL[n].name, key.as_str(), own.tag(n)];
+        let label = studio.command_label(&ALL[n]);
+        let fields = [ALL[n].place, label.as_str(), key.as_str(), own.tag(n)];
         let [place, name, key, tags] = fields.map(escaped);
         out += &match format {
             "html" => {
@@ -237,7 +250,7 @@ impl Studio {
                             .save_file()
                         {
                             path.set_extension(ext);
-                            let body = list(&self.preferences.keys, &self.keys_found(), ext);
+                            let body = list(self, &self.keys_found(), ext);
                             self.keys.told = match save_new(&path, body.as_bytes()) {
                                 Ok(()) => format!("Exported to {}", path.display()),
                                 Err(e) => format!("Error · {e}"),

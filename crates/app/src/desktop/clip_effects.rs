@@ -37,6 +37,14 @@ impl Studio {
         let first = all.next().ok_or("select a whole audio clip")?;
         Ok((first.cloned(), all.any(|fx| fx != first)))
     }
+    pub(super) fn apply_effects_slot(&mut self, n: usize) {
+        let Some(preset) = self.preferences.effects[n].clone() else {
+            self.status = format!("Clip Effects preset {} is empty", n + 1);
+            return;
+        };
+        self.effects.draft = preset;
+        self.action(Action::Command(Edit::Apply.command()));
+    }
     pub(super) fn ask_effects(&mut self) {
         match self.selected_effects() {
             Ok((settings, mixed)) => {

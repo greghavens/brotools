@@ -129,6 +129,8 @@ pub(super) struct Usual {
     pub backups: u16,
     /// Tenths of a decibel that a nudge changes clip gain by.
     pub gain_step: u8,
+    /// Number keys 1 to 5 recall Clip Effects instead of zoom.
+    pub effects_keys: bool,
     /// Files that are dragged into a session are copied to it.
     pub copies: bool,
     /// Of files at another sample rate that are dragged into a session.
@@ -161,6 +163,7 @@ impl Default for Usual {
             thin: Some(Thin::default()),
             backups: 0,
             gain_step: 5,
+            effects_keys: false,
             copies: false,
             quality: Quality::default(),
         }
@@ -216,7 +219,7 @@ pub(super) fn coding(ui: &mut egui::Ui, all: Rect, own: &mut Option<Coding>) {
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 28] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 29] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -228,6 +231,11 @@ impl Usual {
             ),
             ("operation", "pec_direct_style", self.direct_style.into()),
             ("editing", "levels_of_undo", self.undo.into()),
+            (
+                "editing",
+                "number_keys_recall_clip_effects",
+                self.effects_keys.into(),
+            ),
             ("editing", "default_fade_in", shape(0)),
             ("editing", "default_fade_out", shape(1)),
             ("editing", "default_crossfade", shape(2)),
@@ -309,6 +317,7 @@ impl Usual {
             latch,
             direct,
             undo,
+            effects_keys,
             first,
             last,
             cross,
@@ -337,6 +346,7 @@ impl Usual {
         self.coalesce = known(&Coalesce::ALL, coalesce, self.coalesce);
         for (own, value) in [
             (&mut self.tips, tips),
+            (&mut self.effects_keys, effects_keys),
             (&mut self.latch, latch),
             (&mut self.direct_style, direct),
             (&mut self.compensate_keys, keys),
@@ -463,6 +473,25 @@ impl Usual {
                 ui.put(at(360., 262., 18., 70.), value);
             }
             Page::Editing => {
+                let head_at = at(40., 318., 16., 230.).left_center();
+                text(
+                    ui,
+                    head_at,
+                    Align2::LEFT_CENTER,
+                    11.,
+                    HEAD,
+                    "1–5 Number Keys Control",
+                );
+                for (i, word) in ["Zoom Presets", "Clip Effects Presets"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let place = at(64. + 25. * i as f32, 318., 20., 230.);
+                    let button = skin::Radio::new(self.effects_keys == (i == 1), word);
+                    if edit_dialogs::left(ui, place, button).clicked() {
+                        self.effects_keys = i == 1;
+                    }
+                }
                 head(ui, 284., "Default Fade Settings");
                 for (n, own) in self.fades.iter_mut().enumerate() {
                     let left = 14. + 180. * n as f32;
