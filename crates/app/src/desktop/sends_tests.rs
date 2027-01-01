@@ -115,7 +115,15 @@ fn named_send_track_keeps_mix_settings_and_is_one_edit() -> Result<()> {
     let before = w.studio.doc.clone().unwrap();
     let old = sent(&w, 0, 0);
     let make = |slot, name: &str| mix::Wire::NewAux(0, slot, Some(name.into()));
-    assert!(w.studio.rewire(make(None, &old.bus)).is_err());
+    w.studio
+        .answer(0, Ask::Wire(mix::Wire::NewAux(usize::MAX, Some(0), None)));
+    assert!(matches!(
+        w.studio.editing.dialog.take(),
+        Some(edit_dialogs::Dialog::NewAux(0, Some(0), _))
+    ));
+    for bad in [" ", "a\nb", &old.bus, &before.tracks[0].name] {
+        assert!(w.studio.rewire(make(None, bad)).is_err());
+    }
     assert_eq!(w.studio.doc.as_ref(), Some(&before));
     w.studio.rewire(make(Some(0), "Vocal return"))?;
     let mut wanted = old.clone();
