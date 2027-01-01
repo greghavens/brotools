@@ -1,17 +1,25 @@
 //! What plug-ins may ask of Bro Tools, and the main thread that makes them.
-use super::{audio::Clap, load::load};
+use super::{
+    audio::Clap,
+    gui::{self, Chores},
+    load::load,
+    pane::{Pane, Tell, View},
+};
 use brotools_hosting::{
     Result,
     clap::parts,
     helper::Opening,
     table::{Stamp, Table},
-    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved, accepted},
+    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, Pane as Told, STATE, Saved, Show, accepted},
 };
+#[cfg(unix)]
+use clack_extensions::posix_fd::{FdFlags, HostPosixFd, HostPosixFdImpl};
 use clack_extensions::{
     audio_ports::{
         AudioPortFlags, AudioPortInfoBuffer, AudioPortRescanFlags, HostAudioPorts,
         HostAudioPortsImpl, PluginAudioPorts,
     },
+    gui::{GuiSize, HostGui, HostGuiImpl, PluginGui},
     latency::{HostLatency, HostLatencyImpl, PluginLatency},
     log::{HostLog, HostLogImpl, LogSeverity},
     params::{
@@ -20,6 +28,7 @@ use clack_extensions::{
     },
     state::{HostState, HostStateImpl, PluginState},
     thread_check::{HostThreadCheck, HostThreadCheckImpl},
+    timer::{HostTimer, HostTimerImpl, TimerId},
 };
 use clack_host::{
     events::{Pckn, event_types::ParamValueEvent, io::EventBuffer},
@@ -28,6 +37,8 @@ use clack_host::{
     utils::ClapId,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
+#[cfg(unix)]
+use std::os::fd::RawFd;
 use std::{
     collections::BTreeSet,
     ffi::CString,
@@ -66,6 +77,9 @@ pub(super) struct Wishes {
     scan: AtomicBool,
     /// The last edit of a control that it has.
     pub had: Arc<AtomicU64>,
+    /// Its window has closed by itself.
+    pub closed: AtomicBool,
+    pub chores: Chores,
     main: OnceLock<ThreadId>,
     pub audio: OnceLock<ThreadId>,
 }
@@ -164,6 +178,54 @@ impl HostAudioPortsImpl for Own<'_> {
         }
     }
 }
+impl HostGuiImpl for Shared {
+    fn resize_hints_changed(&self) {}
+    fn request_resize(&self, size: GuiSize) -> std::result::Result<(), HostError> {
+        *gui::lock(&self.0.chores.size) = Some(size);
+        Ok(())
+    }
+    // Only a hand opens it, and it is never hidden for long.
+    fn request_show(&self) -> std::result::Result<(), HostError> {
+        Err(HostError::Message("only the user opens it"))
+    }
+    fn request_hide(&self) -> std::result::Result<(), HostError> {
+        self.0.closed.store(true, Relaxed);
+        Ok(())
+    }
+    fn closed(&self, _: bool) {
+        self.0.closed.store(true, Relaxed);
+    }
+}
+impl HostTimerImpl for Own<'_> {
+    fn register_timer(&self, every: u32) -> std::result::Result<TimerId, HostError> {
+        let id = self.0.0.chores.add(every);
+        id.ok_or(HostError::Message("there are too many timers"))
+    }
+    fn unregister_timer(&self, id: TimerId) -> std::result::Result<(), HostError> {
+        match self.0.0.chores.remove(id) {
+            true => Ok(()),
+            false => Err(HostError::Message("there is no such timer")),
+        }
+    }
+}
+#[cfg(unix)]
+impl HostPosixFdImpl for Own<'_> {
+    fn register_fd(&self, file: RawFd, flags: FdFlags) -> std::result::Result<(), HostError> {
+        match self.0.0.chores.watch(file, flags) {
+            true => Ok(()),
+            false => Err(HostError::Message("it cannot be waited for")),
+        }
+    }
+    fn modify_fd(&self, file: RawFd, flags: FdFlags) -> std::result::Result<(), HostError> {
+        self.register_fd(file, flags)
+    }
+    fn unregister_fd(&self, file: RawFd) -> std::result::Result<(), HostError> {
+        match self.0.0.chores.forget(file) {
+            true => Ok(()),
+            false => Err(HostError::Message("nobody waits for it")),
+        }
+    }
+}
 impl HostParamsImplShared for Shared {
     // Every block has its events, so there is no need for one without audio.
     fn request_flush(&self) {}
@@ -185,7 +247,11 @@ impl HostHandlers for Tools {
             .register::<HostLatency>()
             .register::<HostAudioPorts>()
             .register::<HostParams>()
-            .register::<HostState>();
+            .register::<HostState>()
+            .register::<HostGui>()
+            .register::<HostTimer>();
+        #[cfg(unix)]
+        all.register::<HostPosixFd>();
     }
 }
 pub(super) type Stopped = StoppedPluginAudioProcessor<Tools>;
@@ -238,6 +304,8 @@ impl Write for Limited {
         Ok(())
     }
 }
+/// Makes the window of a plug-in, on the main thread.
+type Make = Box<dyn FnOnce() -> Result<Box<dyn View>> + Send>;
 /// The same with what it wishes, and later lists of its controls.
 type Opened = (Ready, Arc<Wishes>, Consumer<Arc<Table>>);
 /// What the audio thread asks of the main one.
@@ -249,6 +317,10 @@ pub(super) enum Word {
     Close(Stopped),
     /// For the other formats, which keep their plug-in themselves.
     Call(Box<dyn FnOnce() + Send>),
+    /// Opens the window of the plug-in, or brings it to the front. Without a view of its own
+    /// that is the one of the CLAP plug-in.
+    Show(Show, Option<Make>, Tell),
+    Hide,
     /// Done again and again, until it returns false.
     Watch(Box<dyn FnMut() -> bool + Send>),
 }
@@ -271,11 +343,56 @@ impl Door {
 }
 /// The main thread of the helper.
 pub(super) struct Main(Receiver<Word>);
-struct One {
-    instance: PluginInstance<Tools>,
-    wishes: Arc<Wishes>,
+pub(super) struct One {
+    pub instance: PluginInstance<Tools>,
+    pub wishes: Arc<Wishes>,
+    /// Its window, and whether that is one by itself.
+    pub view: Option<(PluginGui, bool)>,
     maker: Maker<Table>,
     rate: u32,
+}
+/// The window that is open, with its view if that is not the plug-in itself.
+#[derive(Default)]
+struct Open(Option<Pane>, Option<Box<dyn View>>);
+impl Open {
+    fn show(&mut self, own: &mut Option<One>, show: &Show, make: Option<Make>, tell: Tell) {
+        if let Some(pane) = &mut self.0 {
+            if let Some(view) = view(&mut self.1, own) {
+                pane.raise(view);
+            }
+            return;
+        }
+        self.1 = match make.map(|m| m()).transpose() {
+            Ok(view) => view,
+            Err(e) => return tell(Told::None(e.to_string())),
+        };
+        self.0 = match view(&mut self.1, own) {
+            Some(view) => Pane::open(view, show, tell),
+            None => return tell(Told::None("there is no plug-in".into())),
+        };
+    }
+    fn hide(&mut self, own: &mut Option<One>) {
+        if let Some((mut pane, view)) = self.0.take().zip(view(&mut self.1, own)) {
+            pane.close(view);
+        }
+        self.1 = None;
+    }
+    fn turn(&mut self, own: &mut Option<One>) {
+        if let Some((pane, view)) = self.0.as_mut().zip(view(&mut self.1, own))
+            && !pane.turn(view)
+        {
+            (self.0, self.1) = (None, None);
+        }
+    }
+}
+fn view<'a>(
+    other: &'a mut Option<Box<dyn View>>,
+    own: &'a mut Option<One>,
+) -> Option<&'a mut dyn View> {
+    match other {
+        Some(view) => Some(&mut **view),
+        None => own.as_mut().map(|one| one as &mut dyn View),
+    }
 }
 impl Main {
     pub fn new() -> (Self, Door) {
@@ -286,6 +403,7 @@ impl Main {
     pub fn serve(self) {
         let mut own: Option<One> = None;
         let mut watched = Vec::<Box<dyn FnMut() -> bool + Send>>::new();
+        let mut open = Open::default();
         loop {
             match self.0.recv_timeout(LOOK) {
                 Ok(Word::Open(whole, answer)) => {
@@ -309,13 +427,20 @@ impl Main {
                     let saved = own.as_mut().map_or(Saved::Nothing, One::save);
                     let _ = answer.send(saved);
                 }
+                Ok(Word::Show(show, make, tell)) => open.show(&mut own, &show, make, tell),
+                Ok(Word::Hide) => open.hide(&mut own),
                 Ok(Word::Close(audio)) => {
+                    open.hide(&mut own);
                     if let Some(mut one) = own.take() {
                         one.instance.deactivate(audio);
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => return open.hide(&mut own),
+            }
+            open.turn(&mut own);
+            if let Some(one) = &mut own {
+                one.chores();
             }
             #[cfg(target_os = "macos")]
             super::auc::turn();
@@ -357,6 +482,7 @@ impl One {
         let mut own = Self {
             instance,
             wishes,
+            view: None,
             maker,
             rate: how.rate,
         };

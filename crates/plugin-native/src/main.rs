@@ -11,10 +11,16 @@ mod au;
 mod auc;
 mod audio;
 mod com;
+#[cfg_attr(windows, path = "frame_windows.rs")]
+#[cfg_attr(target_os = "macos", path = "frame_mac.rs")]
+mod frame;
+mod gui;
 mod host;
 mod load;
 mod lv2;
 mod lv2c;
+mod lv2u;
+mod pane;
 mod vst3;
 
 #[cfg(target_os = "macos")]
