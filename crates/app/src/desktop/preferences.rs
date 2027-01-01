@@ -11,6 +11,7 @@ use zoom_toggle::{Choices, SIZE};
 const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
 pub(super) const SEND_METERS: &str = "Show Send Assignment Level Meter";
+const DEVICES: &str = "playback_engine";
 const SENDS: &str = "show_send_assignment_level_meter";
 const KEYPAD: &str = "numeric_keypad_mode";
 const APART: &str = "separate_play_and_stop_keys";
@@ -113,6 +114,14 @@ pub(super) struct Preferences {
     pub file: Option<PathBuf>,
 }
 impl Preferences {
+    /// The devices that an earlier run has chosen. Returns whether there are any.
+    pub fn load_devices(&self, io: &mut audio_io::Setup) -> bool {
+        let Some(Ok(bytes)) = self.file.as_ref().map(std::fs::read) else {
+            return false;
+        };
+        let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
+        io.read(&saved[DEVICES])
+    }
     /// Reads what an earlier run kept. What cannot be read stays as it is.
     pub fn load(&mut self, zoom: &mut Choices, thru_off: &mut bool, keypad: &mut keypad::Choices) {
         self.file = self.file.take().or_else(|| surfaces::settings(FILE).ok());
@@ -170,6 +179,14 @@ impl Studio {
     fn keep_preference(&mut self, page: &str, name: &str, value: Value) {
         if let Err(e) = self.preferences.save(page, name, value) {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
+        }
+    }
+    /// Keeps the devices, channels and buffer that differ from these.
+    pub(super) fn keep_devices(&mut self, before: &[(&'static str, Value); 3]) {
+        for ((name, now), old) in self.io.kept().into_iter().zip(before) {
+            if now != old.1 {
+                self.keep_preference(DEVICES, name, now);
+            }
         }
     }
     /// Whether the cursor stays where playback stops.

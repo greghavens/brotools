@@ -2,6 +2,7 @@ use super::*;
 
 impl Studio {
     pub(super) fn audio_setup(&mut self, ctx: &egui::Context) {
+        let before = self.io.kept();
         let io = &mut self.io;
         egui::Modal::new("audio-setup".into()).show(ctx, |ui| {
             ui.set_width(480.);
@@ -22,6 +23,17 @@ impl Studio {
             ui.label("Changes take effect on the next stream.");
             for (label, input) in [("Input", true), ("Output", false)] {
                 let channels = io.channels(input);
+                let chosen = if input { &io.input } else { &io.output };
+                let mut text = chosen
+                    .as_deref()
+                    .map_or("System default".into(), |id| io.title(id));
+                if io.misses(input) {
+                    text += " (not there)";
+                }
+                let supported = |d: &&audio_io::Endpoint| if input { d.input } else { d.output };
+                let all = io.endpoints.iter().filter(supported);
+                let all = all.map(|d| (d.id.clone(), io.title(&d.id)));
+                let all = all.collect::<Vec<_>>();
                 let (selection, pick) = if input {
                     (&mut io.input, &mut io.input_pick)
                 } else {
@@ -29,21 +41,13 @@ impl Studio {
                 };
                 let before = selection.clone();
                 ui.label(label);
-                let text = selection.as_deref().unwrap_or("System default");
                 egui::ComboBox::from_id_salt(label)
                     .width(400.)
                     .selected_text(text)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(selection, None, "System default");
-                        for d in &io.endpoints {
-                            let supported = if input { d.input } else { d.output };
-                            if supported {
-                                ui.selectable_value(
-                                    selection,
-                                    Some(d.id.clone()),
-                                    format!("{} · {}", d.name, d.id),
-                                );
-                            }
+                        for (id, name) in all {
+                            ui.selectable_value(selection, Some(id), name);
                         }
                     });
                 // Another device has other channels.
@@ -83,6 +87,7 @@ impl Studio {
                 self.setup_open = false;
             }
         });
+        self.keep_devices(&before);
     }
 }
 
@@ -121,9 +126,13 @@ mod tests {
         let mut click = |label: &str| {
             frame(vec![]);
             let output = frame(vec![]);
-            let pos = output
-                .shapes
-                .iter()
+            // What is open now lies above all else.
+            let all = output.shapes.iter();
+            let mut all: Box<dyn Iterator<Item = _>> = match label {
+                "Interface" => Box::new(all.rev()),
+                _ => Box::new(all),
+            };
+            let pos = all
                 .find_map(|s| match &s.shape {
                     Shape::Text(t) if t.galley.text() == label => Some(t.pos + vec2(3., 5.)),
                     _ => None,
@@ -141,7 +150,7 @@ mod tests {
         };
         for _ in 0..2 {
             click("System default");
-            click("Interface · test:device");
+            click("Interface");
         }
         for one in ["Input 3–4", "Output 5–6"] {
             click("First channels");

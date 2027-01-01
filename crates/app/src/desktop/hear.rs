@@ -27,6 +27,16 @@ pub(super) struct Route {
     pub reach: BTreeSet<u16>,
 }
 impl Route {
+    /// The same on the system's default, which has channels of its own.
+    fn usual(&self) -> Self {
+        Self {
+            device: None,
+            block: None,
+            pick: None,
+            rate: self.rate,
+            reach: self.reach.clone(),
+        }
+    }
     /// Whether an output that was opened for this will do for the other. More
     /// channels than it needs do no harm.
     fn serves(&self, other: &Self) -> bool {
@@ -248,6 +258,8 @@ struct Unmade {
 }
 #[derive(Default)]
 pub(super) struct Ears {
+    /// The system's default output plays, as the chosen one is not there.
+    stands_in: bool,
     ear: Option<(Want, Ear)>,
     /// Outlives the players on it while anything is heard.
     out: Option<(Route, Out)>,
@@ -470,6 +482,15 @@ impl Ears {
             route.pick,
             &route.reach,
         )
+    }
+    /// Whether the device of this route can be found.
+    #[cfg(not(test))]
+    fn there(&self, route: &Route) -> bool {
+        audio_io::resolve(route.device.as_deref(), false).is_ok()
+    }
+    #[cfg(test)]
+    fn there(&self, route: &Route) -> bool {
+        self.output(route).is_ok()
     }
     #[cfg(not(test))]
     fn input(&self, want: &Want, list: &[Inputs], out: &mut Out) -> Result<Ear> {
@@ -736,17 +757,52 @@ impl Studio {
     /// The output as now set up. One that is open already stays as it is.
     pub(super) fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
         let route = self.route(rate);
-        let fits = |o: &(Route, Out)| o.0.serves(&route) && !o.1.failed();
+        // The system's default plays only until the chosen device is back.
+        let back = self.ears.stands_in && self.ears.there(&route);
+        let fits = |o: &(Route, Out)| o.0.serves(&route) && !o.1.failed() && !back;
         if !self.ears.out.as_ref().is_some_and(fits) {
             // A device may allow one output stream only.
             self.retiring = None;
             self.ears.shut();
-            let out = self.ears.output(&route);
+            let mut out = self.ears.output(&route);
+            self.ears.stands_in = matches!(&out, Err(e) if e.is::<audio_io::Gone>());
+            if self.ears.stands_in {
+                out = self.ears.output(&route.usual());
+            }
+            match &route.device {
+                Some(id) if self.ears.stands_in => _ = self.io.seen.remove(id),
+                Some(id) if out.is_ok() => _ = self.io.seen.insert(id.clone()),
+                _ => {}
+            }
             let mut out = out.map_err(|e| format!("{}: {e}", self.io.called(false)))?;
             self.inputs.thru.connect(out.wire.take());
             self.ears.out = Some((route, out));
         }
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
+    }
+    /// Says which of the chosen devices is not there, for as long as it is so.
+    pub(super) fn missing_devices(&self) -> Vec<String> {
+        let (io, ears) = (&self.io, &self.ears);
+        let plays = ears.out.as_ref().is_some_and(|o| o.0.device == io.output);
+        let hears = ears.ear.as_ref().is_some_and(|e| e.0.device == io.input);
+        let silent = if plays {
+            ears.stands_in
+        } else {
+            io.misses(false)
+        };
+        let deaf = !hears && io.misses(true);
+        let told = |id: &Option<String>, what: &str| {
+            let name = io.name(id.as_deref().unwrap_or_default());
+            format!("{name} is not there. {what}")
+        };
+        let heard = "You hear the system's default output until it is back";
+        let kept = "nothing is recorded from another input in its place";
+        if silent && deaf && io.input == io.output {
+            return vec![told(&io.output, &format!("{heard}, and {kept}"))];
+        }
+        let heard = silent.then(|| told(&io.output, heard));
+        let kept = deaf.then(|| told(&io.input, &kept.replacen('n', "N", 1)));
+        heard.into_iter().chain(kept).collect()
     }
     /// Names the outputs of the session that the open device has no channels for. The
     /// status line says so beside all else for as long as it is so.
@@ -757,7 +813,10 @@ impl Studio {
         let lost = self.doc.iter().flat_map(|d| &d.outputs).filter(lost);
         let lost = lost.map(|o| {
             let (name, at) = (&o.name, spot(o));
-            let device = self.io.called(false);
+            let device = match self.ears.stands_in {
+                true => self.io.label(None, false),
+                false => self.io.called(false),
+            };
             format!("{name} is not heard: {device} has no output {at}")
         });
         let lost = lost.collect::<Vec<_>>().join(" · ");
@@ -778,9 +837,14 @@ impl Studio {
         out.sweep();
         let inputs = list.iter().map(|l| l.inputs).collect::<Vec<_>>();
         // The choice in the setup may have changed since the output opened.
+        // Nothing but the chosen input is ever heard or recorded.
+        let mut beside = want.clone();
+        if self.ears.stands_in {
+            beside.output = None;
+        }
         let (ear, name) = match out.keeps_up()[0] {
             true => (
-                self.ears.input(want, &inputs, &mut out),
+                self.ears.input(&beside, &inputs, &mut out),
                 self.io.label(want.device.as_deref(), true),
             ),
             false => (
@@ -790,6 +854,7 @@ impl Studio {
         };
         self.ears.out = Some((route, out));
         let ear = ear.map_err(|e| format!("{name}: {e}"))?;
+        self.io.seen.extend(want.device.clone());
         self.ears.ear = Some((want.clone(), ear));
         Ok(())
     }

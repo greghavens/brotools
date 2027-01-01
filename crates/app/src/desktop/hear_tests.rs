@@ -3057,3 +3057,66 @@ fn a_clip_of_the_list_ends_with_its_session() -> Result<()> {
     assert!(retired(&room));
     Ok(())
 }
+
+/// What was chosen in an earlier run, with the interface switched off at first.
+#[test]
+fn a_kept_device_is_waited_for_and_never_replaced_for_recording() -> Result<()> {
+    let mut room = Room::new()?;
+    let kept = room._dir.path().join("preferences.json");
+    let mut earlier = Studio::default();
+    earlier.preferences.file = Some(kept.clone());
+    let before = earlier.io.kept();
+    let id = Some("alsa:hw:CARD=Box".to_owned());
+    (earlier.io.input, earlier.io.output) = (id.clone(), id.clone());
+    earlier
+        .io
+        .names
+        .insert(id.clone().unwrap(), "Interface 8x8".into());
+    earlier.io.output_pick = audio_io::Pick::all(8, false).nth(1);
+    earlier.io.block = Some(128);
+    earlier.keep_devices(&before);
+    room.studio.preferences.file = Some(kept);
+    assert!(room.studio.preferences.load_devices(&mut room.studio.io));
+    assert_eq!(room.studio.io.kept(), earlier.io.kept());
+
+    let there = Rc::new(Cell::new(false));
+    let ports = room.studio.ears.ports.take().unwrap();
+    let (out, ear) = (there.clone(), there.clone());
+    room.studio.ears.ports = Some(Ports {
+        output: Box::new(
+            move |route: &Route| match route.device.is_none() || out.get() {
+                true => (ports.output)(route),
+                false => Err(audio_io::Gone.into()),
+            },
+        ),
+        input: Box::new(move |want, list, out| {
+            assert!(want.device.is_some());
+            match ear.get() {
+                true => (ports.input)(want, list, out),
+                false => Err(audio_io::Gone.into()),
+            }
+        }),
+    });
+    let opened = |room: &Room| {
+        let out = room.studio.ears.out.as_ref();
+        out.map(|o| o.1.id.clone()).unwrap_or_default()
+    };
+    room.play()?;
+    room.step(2);
+    assert_eq!(opened(&room), "None");
+    assert!(room.studio.missing_devices()[0].starts_with("Interface 8x8 is not there"));
+    room.studio.run(Action::Stop)?;
+    room.press(1, arm::Press::Record);
+    room.step(5);
+    let told = "Error · inputs are not heard: input Interface 8x8: the chosen device is not there";
+    assert_eq!(room.studio.status, told);
+    assert_eq!(room.studio.io.input, id);
+
+    there.set(true);
+    room.studio.io.scans += 1;
+    room.play()?;
+    room.step(5);
+    assert!(opened(&room).contains("CARD=Box"));
+    assert_eq!(room.studio.missing_devices(), Vec::<String>::new());
+    Ok(())
+}

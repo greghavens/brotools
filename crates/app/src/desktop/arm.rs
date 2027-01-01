@@ -688,6 +688,13 @@ impl Studio {
     }
     /// A finished device scan fills the input menus.
     pub(super) fn poll_devices(&mut self, ctx: &egui::Context) {
+        // Whoever comes back to the window may have plugged in what was missing.
+        let comes = |e: &egui::Event| matches!(e, egui::Event::WindowFocused(true));
+        let still = self.stopped() && self.tape.live.is_none() && self.recording.is_none();
+        let misses = self.io.misses(true) || self.io.misses(false);
+        if misses && still && ctx.input(|i| i.events.iter().any(comes)) {
+            self.io.scan();
+        }
         if self.io.pending.is_some() && !self.setup_open {
             self.io.poll();
             ctx.request_repaint_after(Duration::from_millis(60));

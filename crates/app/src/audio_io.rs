@@ -4,7 +4,11 @@ use cpal::{
     BufferSize, StreamConfig, SupportedBufferSize, SupportedStreamConfig,
     SupportedStreamConfigRange,
 };
-use std::{collections::BTreeSet, sync::Mutex};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 type ScanResult = std::result::Result<Found, String>;
 
@@ -137,6 +141,23 @@ pub struct Setup {
     pub scans: u64,
     pub status: String,
     pub pending: Option<thread::JoinHandle<ScanResult>>,
+    /// What devices were called when they were last seen, by their IDs.
+    pub names: BTreeMap<String, String>,
+    /// Devices that have opened since the system was last asked.
+    pub seen: BTreeSet<String>,
+}
+/// The chosen device is not connected, or switched off.
+#[derive(Debug)]
+pub struct Gone;
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the chosen device is not there")
+    }
+}
+impl std::error::Error for Gone {}
+/// "1 item", and "2 items".
+pub fn counted(count: usize, what: &str) -> String {
+    format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 
 /// ASIO loads one driver at a time, so an open stream hides the other drivers
@@ -294,8 +315,67 @@ impl Setup {
         let Some(id) = id else {
             return format!("the default {way}");
         };
+        format!("{way} {}", self.name(id))
+    }
+    /// What a device is called, also while it is not there.
+    pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
         let known = self.endpoints.iter().find(|e| e.id == id);
-        format!("{way} {}", known.map_or(id, |e| &e.name))
+        let known = known.map(|e| &e.name).or_else(|| self.names.get(id));
+        known.map_or(id, |name| name)
+    }
+    /// The same for a list. Those that are called alike differ by their IDs.
+    pub fn title(&self, id: &str) -> String {
+        let name = self.name(id);
+        match self.endpoints.iter().any(|e| e.name == name && e.id != id) {
+            true => format!("{name} · {id}"),
+            false => name.to_owned(),
+        }
+    }
+    /// Whether the chosen device was missing when the system was last asked.
+    pub fn misses(&self, input: bool) -> bool {
+        let id = if input { &self.input } else { &self.output };
+        let listed = |id: &String| self.endpoints.iter().any(|e| e.id == *id);
+        let there = |id: &String| self.seen.contains(id) || listed(id);
+        self.scanned && id.as_ref().is_some_and(|id| !there(id))
+    }
+    /// What is kept for the next start.
+    pub fn kept(&self) -> [(&'static str, Value); 3] {
+        let one = |id: &Option<String>, pick: Option<Pick>| {
+            json!({
+                "device": id,
+                "name": id.as_deref().map(|id| self.name(id)),
+                "first_channel": pick.map(|p| p.first),
+                "stereo": pick.map(|p| p.stereo),
+            })
+        };
+        [
+            ("input", one(&self.input, self.input_pick)),
+            ("output", one(&self.output, self.output_pick)),
+            ("buffer", json!(self.block)),
+        ]
+    }
+    /// Takes what an earlier run kept. Returns whether that was a device.
+    pub fn read(&mut self, kept: &Value) -> bool {
+        for (way, id, pick) in [
+            ("input", &mut self.input, &mut self.input_pick),
+            ("output", &mut self.output, &mut self.output_pick),
+        ] {
+            let own = &kept[way];
+            *id = own["device"].as_str().map(str::to_owned);
+            if let (Some(id), Some(name)) = (&id, own["name"].as_str()) {
+                self.names.insert(id.clone(), name.to_owned());
+            }
+            let first = own["first_channel"].as_u64();
+            let first = first.and_then(|n| u16::try_from(n).ok());
+            let first = first.filter(|n| *n < WIDEST);
+            let stereo = own["stereo"].as_bool();
+            *pick = first
+                .zip(stereo)
+                .map(|(first, stereo)| Pick { first, stereo });
+        }
+        let block = kept["buffer"].as_u64().and_then(|n| u32::try_from(n).ok());
+        self.block = block.filter(|n| n.is_power_of_two() && (16..=4096).contains(n));
+        self.input.is_some() || self.output.is_some()
     }
     pub fn scan(&mut self) {
         // Listing devices can open them, which no test may do.
@@ -320,7 +400,12 @@ impl Setup {
             match worker.join() {
                 Ok(Ok(found)) => {
                     let (count, skipped) = (found.endpoints.len(), found.skipped);
-                    self.status = format!("{count} endpoints · {skipped} IDs unavailable");
+                    let (count, skipped) = (counted(count, "endpoint"), counted(skipped, "ID"));
+                    self.status = format!("{count} · {skipped} unavailable");
+                    let names = found.endpoints.iter();
+                    let names = names.map(|e| (e.id.clone(), e.name.clone()));
+                    self.names.extend(names);
+                    self.seen.clear();
                     self.endpoints = found.endpoints;
                     self.defaults = found.defaults;
                     self.usual = found.usual;
@@ -341,9 +426,7 @@ pub fn resolve(id: Option<&str>, input: bool) -> Result<cpal::Device> {
             known().remember(id, &device);
             return Ok(device);
         }
-        return known()
-            .recall(id)
-            .ok_or_else(|| format!("Selected device unavailable · {id}").into());
+        return known().recall(id).ok_or_else(|| Gone.into());
     }
     let host = cpal::default_host();
     if input {

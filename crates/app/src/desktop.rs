@@ -179,11 +179,14 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio
                 .preferences
                 .load(zoom, &mut studio.inputs.thru_off, keypad);
+            if studio.preferences.load_devices(&mut studio.io) {
+                studio.io.scan();
+            }
             studio.follow_scripts(&cc.egui_ctx);
             if let Some(p) = path {
                 studio.action(Action::Open(p));
             } else if recovery::available() {
-                studio.status = "Autosaves available · Media → Recover autosave…".into();
+                studio.status = "Autosaves available · Media > Recover autosave…".into();
             }
             Ok(Box::new(studio))
         }),
@@ -4194,6 +4197,7 @@ impl Studio {
                 ctx.request_repaint_after(brief.saturating_sub(since));
             }
         }
+        lines.extend(self.missing_devices().into_iter().map(|told| (true, told)));
         lines.extend(self.silent_outputs().map(|told| (true, told)));
         if lines.is_empty() {
             return;

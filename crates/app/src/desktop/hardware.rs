@@ -35,9 +35,11 @@ impl Studio {
             size: SIZE,
             least: SIZE,
         };
+        let before = self.io.kept();
         let (open, key) = window::show(ctx, &shell, |ui| {
             ui.add_enabled_ui(free, |ui| self.hardware_face(ui));
         });
+        self.keep_devices(&before);
         self.hardware.open = open;
         key
     }
@@ -142,6 +144,6 @@ impl Studio {
             menu.response.labelled_by(label.id);
             ui.end_row();
         });
-        ui.label("Choose the devices to play and record with in Setup → Playback Engine.");
+        ui.label("Choose the devices to play and record with in Setup > Playback Engine.");
     }
 }
