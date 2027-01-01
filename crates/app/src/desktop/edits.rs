@@ -24,6 +24,7 @@ pub(super) enum Command {
     Color(Paint, Option<[u8; 3]>),
     /// How the session counts frames, and whether clips keep their timecode.
     Clock(Timecode, bool),
+    Reclock(i32),
     Depth(PanDepth),
     /// Delay Compensation, on or off.
     Compensate(bool),
@@ -147,6 +148,7 @@ impl Command {
             Self::EditLock | Self::TimeLock | Self::Front(_) | Self::Mute => true,
             Self::Color(..)
             | Self::Clock(..)
+            | Self::Reclock(_)
             | Self::Depth(_)
             | Self::Compensate(_)
             | Self::Coding(_)
@@ -812,6 +814,7 @@ impl Studio {
                 Command::Strip(..) => "No silence to strip in the selection",
                 Command::Front(_) => "The clip overlaps no other",
                 Command::Clock(..)
+                | Command::Reclock(_)
                 | Command::Depth(_)
                 | Command::Bits(_)
                 | Command::Interleaved(_)
@@ -1065,6 +1068,12 @@ impl Studio {
                 let on = whole.iter().any(|&(t, c)| !doc.tracks[t].clips[c].muted);
                 set_muted(doc, &whole, on, self.editing.allow)?;
                 if on { "Muted" } else { "Unmuted" }.into()
+            }
+            &Command::Reclock(ppm) => {
+                doc.reclock(ppm, &self.path, pool)?;
+                format!("Re-clocked session by {ppm:+} ppm · picture and timecode unchanged")
+                    .as_str()
+                    .into()
             }
             &Command::Clock(to, keep) => {
                 doc.set_timecode(to, keep)?;
