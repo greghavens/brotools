@@ -2,11 +2,12 @@
 use super::{
     Result,
     far::{Back, Far, ROOM},
+    give::{Giver, Way, Word},
     helper::LAST,
     link::{self, Stream},
     settings::{Base, FAREWELL, Heard, Last, Ledger, Request, Settings, Truth, lock},
     window::{Event, Window},
-    wire::{Answer, Ask, BLOCK, Block, Inbox, Knob, MOVES, Pane, Saved, Show, VERSION, greeted},
+    wire::{Answer, Ask, BLOCK, Block, Inbox, Knob, Pane, Saved, Show, VERSION, greeted},
 };
 use brotools_engine::plugins::{
     Foreign, Host, Hosted, Insert, Outside, State as PluginState, Values,
@@ -38,9 +39,7 @@ const HAND: Duration = Duration::from_secs(3);
 /// One that fails more often than this within that time stays off.
 const TRIES: usize = 3;
 const WITHIN: Duration = Duration::from_secs(60);
-/// How often the threads look for work. They are not woken, as the callback
-/// would have to call the system for that.
-const LOOK: Duration = Duration::from_micros(500);
+/// How often the threads look for work that nobody wakes them for.
 const TICK: Duration = Duration::from_millis(2);
 /// The most edits that go ahead of one block.
 const EDITS: usize = 1024;
@@ -116,6 +115,8 @@ pub(crate) struct Faults {
     last: Mutex<(u64, String)>,
     /// The tail in frames that was told last, by the settings of then.
     tail: AtomicU32,
+    /// Nothing plays anywhere, as all of it is paused.
+    still: AtomicBool,
 }
 /// The callback's ends of the rings, and the turn and the number of its last block.
 struct Left {
@@ -133,13 +134,11 @@ impl std::fmt::Debug for Left {
 pub struct Status {
     state: AtomicU8,
     missed: AtomicU64,
-    /// How many controls automation moves.
-    pub(crate) rides: AtomicU32,
     /// The longest tail in frames that it has told since.
     pub(crate) tail: AtomicU32,
     faults: Arc<Faults>,
     restarts: AtomicU32,
-    /// The number of the helper that plays. It only grows.
+    /// How often the callback was asked for the places of all controls. It only grows.
     pub(crate) helper: AtomicU64,
     /// The block that the callback fills.
     pub(crate) now: AtomicU64,
@@ -182,6 +181,10 @@ impl Status {
             self.gone.store(false, Relaxed);
         }
         free
+    }
+    /// Nobody plays it right now, or all is paused.
+    pub(crate) fn rests(&self) -> bool {
+        self.gone.load(Relaxed) || self.faults.still.load(Relaxed)
     }
     fn set(&self, state: State) {
         self.state.store(state as u8, Relaxed);
@@ -238,29 +241,6 @@ impl Status {
     }
 }
 
-/// The threads' ends of the rings. They stay with the place, whichever helper plays. The
-/// callback has the other ends, and none of these locks.
-struct Ends {
-    to: Mutex<Consumer<Block>>,
-    from: Mutex<Producer<Back>>,
-}
-impl Ends {
-    fn new(to: Consumer<Block>, from: Producer<Back>) -> Arc<Self> {
-        Arc::new(Self {
-            to: Mutex::new(to),
-            from: Mutex::new(from),
-        })
-    }
-    /// Drops what cannot be back in time any more, and nothing else.
-    fn catch_up(&self, now: u64) {
-        let mut to = lock(&self.to);
-        while let Ok(block) = to.peek()
-            && block.number.saturating_add(LEAD as u64) <= now
-        {
-            let _ = to.pop();
-        }
-    }
-}
 /// A block that a helper was sent.
 struct Sent {
     number: u64,
@@ -356,8 +336,8 @@ impl Drop for Line {
 type Reader = JoinHandle<()>;
 /// Who hears the answers of a helper.
 pub(crate) enum Ear {
-    /// The callback, by way of its ring.
-    Ring(Arc<Listener>),
+    /// The callback, by way of whoever gives out the blocks.
+    Ring(Arc<Listener>, SyncSender<Word>),
     /// Somebody who waits for each. It ends with the helper.
     Straight(SyncSender<Answer>),
 }
@@ -366,47 +346,29 @@ pub(crate) struct Listener {
     owed: Owed,
     settings: Arc<Settings>,
     status: Arc<Status>,
-    generation: u64,
+    pub(crate) generation: u64,
     /// The last edit that it began with, and how often there were other settings by then.
     edit: u64,
     laid: u64,
-    ends: Arc<Ends>,
-    /// The first block that is heard of it. It gets those ahead of that beside the one that
-    /// still plays, and nothing of its window counts until then.
-    lead: AtomicU64,
-    /// So many blocks in a row until it can be heard, and whether it has had them.
-    needs: u64,
-    warm: AtomicBool,
-    /// The number behind the last block that it was sent.
-    last: AtomicU64,
-    /// Who plays after it, and gets all blocks as well.
-    next: Mutex<Option<Next>>,
-    /// Another plays by now.
-    over: AtomicBool,
+    /// It is heard. Until then, and from then on once another one is, nothing of its window
+    /// counts.
+    pub(crate) plays: AtomicBool,
+    /// So many blocks in a row until it gives what it has heard.
+    pub(crate) needs: u64,
     /// Another delay was told.
     changed: AtomicBool,
     /// It has said all that it will.
     done: AtomicBool,
     window: Arc<Window>,
 }
-/// Who is to go on in the place of one that plays.
-struct Next {
-    to: Producer<Block>,
-    own: Arc<Listener>,
-    /// From the next block on.
-    goes: bool,
-}
 impl Listener {
     /// It has the window, if its place has it.
     fn hosts(&self) -> bool {
-        let heard = self.lead.load(Relaxed) < u64::MAX && !self.over.load(Relaxed);
-        heard && self.status.hosts.load(Relaxed)
+        self.plays.load(Relaxed) && self.status.hosts.load(Relaxed)
     }
-    /// The next one is heard from here on. Nothing behind the last block was sent to
-    /// anybody else yet, so each block is heard of one of them.
-    fn hand_over(&self, next: Next) {
-        self.over.store(true, Relaxed);
-        next.own.lead.store(self.last.load(Relaxed), Relaxed);
+    /// It has answered all that it was sent.
+    pub(crate) fn is_through(&self) -> bool {
+        self.owed.is_empty()
     }
 }
 /// A helper that is ready.
@@ -458,7 +420,7 @@ pub(crate) fn start(
         }
         let Ok(ear) = begin.recv() else { return };
         match ear {
-            Ear::Ring(heard) => hear(&mut answer, &mut inbox, &heard),
+            Ear::Ring(heard, to) => hear(&mut answer, &mut inbox, &heard, &to),
             Ear::Straight(to) => {
                 while let Ok(next) = inbox.read(&mut answer) {
                     if to.send(next).is_err() {
@@ -540,7 +502,7 @@ pub(crate) fn start(
 }
 /// Passes on what comes back, until nothing does or it makes no sense. Whether anything
 /// that it says of its settings counts is for the ledger to know.
-fn hear(answer: &mut impl std::io::Read, inbox: &mut Inbox, own: &Listener) {
+fn hear(answer: &mut impl std::io::Read, inbox: &mut Inbox, own: &Listener, to: &SyncSender<Word>) {
     let settings = &own.settings;
     loop {
         match inbox.read(answer) {
@@ -551,16 +513,11 @@ fn hear(answer: &mut impl std::io::Read, inbox: &mut Inbox, own: &Listener) {
                 let Some(back) = back.filter(|_| !own.changed.load(Relaxed)) else {
                     return;
                 };
-                if block.number >= back.from.saturating_add(own.needs) {
-                    own.warm.store(true, Relaxed);
-                }
-                if block.number < own.lead.load(Relaxed) {
-                    continue;
-                }
-                // One with a sample that is no number counts as missing. Without
-                // room it is too late anyway.
-                if block.audio.iter().flatten().all(|x| x.is_finite()) {
-                    let _ = lock(&own.ends.from).push(back);
+                // One with a sample that is no number counts as missing.
+                let good = block.audio.iter().flatten().all(|x| x.is_finite());
+                let back = Word::Back(own.generation, good.then(|| back.into()));
+                if to.send(back).is_err() {
+                    return;
                 }
             }
             Ok(Answer::Saved(number, saved)) => settings.saved(own.generation, number, saved),
@@ -606,16 +563,9 @@ const PLAYS: u8 = 0;
 const PARTS: u8 = 1;
 /// Another goes on in its place.
 const RESTS: u8 = 2;
-/// Passes on what the callback has, and ahead of it what was edited since the helper
-/// began, until told to stop or until another goes on. `beside` has what it gets until it is
-/// heard itself.
-fn say(
-    mut ask: Stream,
-    mut beside: Option<Consumer<Block>>,
-    own: &Listener,
-    stop: &AtomicU8,
-    edit: u64,
-) {
+/// Passes on the blocks that it gets, and ahead of them what was edited since the helper
+/// began, until told to stop.
+fn say(mut ask: Stream, blocks: &Receiver<Block>, own: &Listener, stop: &AtomicU8, edit: u64) {
     let (settings, owed) = (&own.settings, &own.owed);
     let mut edit = edit;
     // Requests are looked for now and then, as most blocks have none.
@@ -634,10 +584,6 @@ fn say(
     };
     while stop.load(Relaxed) == PLAYS {
         turns = turns.wrapping_add(1);
-        let gone = lock(&own.next).take_if(|n| n.goes);
-        if let Some(next) = gone {
-            return own.hand_over(next);
-        }
         let hosts = own.hosts();
         if hosts {
             let mut all = own.window.take_asks().into_iter();
@@ -654,31 +600,24 @@ fn say(
         {
             return;
         }
-        // The window shows what is set, also while nothing plays.
-        if hosts && edited(edit) && lock(&own.ends.to).is_empty() {
-            match feed(edit, &mut ask) {
-                Some(last) => edit = last,
-                None => return,
+        let block = match blocks.recv_timeout(TICK) {
+            Ok(block) => block,
+            Err(RecvTimeoutError::Timeout) => {
+                // The window shows what is set, also while nothing plays.
+                if hosts && edited(edit) {
+                    match feed(edit, &mut ask) {
+                        Some(last) => edit = last,
+                        None => return,
+                    }
+                }
+                continue;
             }
-            continue;
-        }
-        let block = match &mut beside {
-            Some(all) => all.pop(),
-            None => lock(&own.ends.to).pop(),
-        };
-        let Ok(block) = block else {
-            // All that it got beside another is through, and it goes on by itself.
-            let through = |b: &mut Consumer<Block>| b.is_abandoned() && b.is_empty();
-            if beside.take_if(through).is_none() {
-                thread::sleep(LOOK);
+            // It gets no more, and is soon told how it ends.
+            Err(RecvTimeoutError::Disconnected) => {
+                thread::sleep(TICK);
+                continue;
             }
-            continue;
         };
-        own.last.store(block.number + 1, Relaxed);
-        if let Some(next) = &mut *lock(&own.next) {
-            // One that it misses only makes it wait for longer.
-            let _ = next.to.push(block);
-        }
         // One that hangs is not sent more than it can take. That is late then.
         let (number, turn) = (block.number, block.turn);
         let from = match run {
@@ -743,20 +682,15 @@ struct Serving {
     reader: Reader,
 }
 impl Serving {
-    /// With `after` it goes on in the place of that, once it is warm and told to.
+    /// Returns the way to it too. It is heard once that is given to whoever gives out blocks.
     fn begin(
         mut ready: Ready,
-        ends: &Arc<Ends>,
-        after: Option<&Self>,
+        words: &SyncSender<Word>,
         settings: &Arc<Settings>,
         status: &Arc<Status>,
         window: &Arc<Window>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Way)> {
         let line = ready.line.clone();
-        // All controls that automation has come anew with the first blocks. Behind a few
-        // more the plug-in gives what it has heard.
-        let rides = (status.rides.load(Relaxed) as usize).div_ceil(MOVES);
-        let needs = (ready.latency as usize).div_ceil(BLOCK) + rides + 2;
         let own = Arc::new(Listener {
             owed: Owed::default(),
             settings: settings.clone(),
@@ -764,13 +698,8 @@ impl Serving {
             generation: ready.base.generation,
             edit: ready.base.edit,
             laid: ready.base.laid,
-            ends: ends.clone(),
-            lead: AtomicU64::new(after.map_or(0, |_| u64::MAX)),
-            needs: needs as u64,
-            warm: AtomicBool::new(false),
-            last: AtomicU64::new(after.map_or(0, |a| a.own.last.load(Relaxed))),
-            next: Mutex::default(),
-            over: AtomicBool::new(false),
+            plays: AtomicBool::new(false),
+            needs: (ready.latency as usize).div_ceil(BLOCK) as u64 + 2,
             changed: AtomicBool::new(false),
             done: AtomicBool::new(false),
             window: window.clone(),
@@ -778,27 +707,26 @@ impl Serving {
         let stop = Arc::new(AtomicU8::new(PLAYS));
         let reader = ready.reader.take().ok_or("nobody hears the helper")?;
         let ask = line.stream.try_clone()?;
-        let ear = ready.play.send(Ear::Ring(own.clone()));
+        let ear = ready.play.send(Ear::Ring(own.clone(), words.clone()));
         ear.map_err(|_| "nobody hears the helper")?;
-        let beside = after.map(|old| {
-            let (to, beside) = RingBuffer::new(ROOM);
-            let own = own.clone();
-            let goes = false;
-            *lock(&old.own.next) = Some(Next { to, own, goes });
-            beside
-        });
+        let (to, blocks) = sync_channel(ROOM);
         let writer = {
             let (own, stop, edit) = (own.clone(), stop.clone(), ready.base.edit);
             let writer = thread::Builder::new().name("plug-in asks".into());
-            writer.spawn(move || say(ask, beside, &own, &stop, edit))?
+            writer.spawn(move || say(ask, &blocks, &own, &stop, edit))?
         };
-        Ok(Self {
+        let way = Way {
+            own: own.clone(),
+            to,
+        };
+        let own = Self {
             line,
             own,
             stop,
             writer,
             reader,
-        })
+        };
+        Ok((own, way))
     }
     fn look(&self) -> Goes {
         if self.own.changed.load(Relaxed) {
@@ -832,8 +760,9 @@ impl Serving {
     /// until the next one has opened its own.
     fn rest(self, window: Option<Arc<Window>>) {
         let end = move || {
-            let heard = || self.writer.is_finished() && self.own.owed.is_empty();
-            wait(Duration::from_millis(200), heard);
+            // Some can still be between whoever gives out the blocks and the helper.
+            thread::sleep(2 * TICK);
+            wait(Duration::from_millis(200), || self.own.is_through());
             if let Some(window) = window {
                 wait(HAND, || window.pane() == Pane::Open);
             }
@@ -842,12 +771,11 @@ impl Serving {
         // Nobody waits for its end.
         let _ = thread::Builder::new().name("plug-in end".into()).spawn(end);
     }
-    /// Whether no thread is stuck with the rings.
-    fn end(self) -> bool {
+    fn end(self) {
         self.stop.store(RESTS, Relaxed);
         self.line.cut();
-        let (writer, reader) = (join(self.writer), join(self.reader));
-        writer.is_some() && reader.is_some()
+        join(self.writer);
+        join(self.reader);
     }
 }
 fn wait(long: Duration, done: impl Fn() -> bool) {
@@ -856,6 +784,29 @@ fn wait(long: Duration, done: impl Fn() -> bool) {
         thread::sleep(Duration::from_millis(1));
     }
 }
+/// What has come of other settings for a plug-in, once that is known.
+pub(crate) type Outcome = Arc<Mutex<Option<std::result::Result<(), String>>>>;
+/// Other settings that a plug-in is to get, with a helper that was opened with them. Until that
+/// one is heard nothing has changed.
+struct Plan {
+    ready: Option<Ready>,
+    state: Arc<[u8]>,
+    values: Values,
+    knobs: Vec<Knob>,
+    tail: u32,
+    done: Outcome,
+}
+impl Plan {
+    fn ends(&self, how: std::result::Result<(), String>) {
+        lock(&self.done).get_or_insert(how);
+    }
+}
+impl Drop for Plan {
+    fn drop(&mut self) {
+        self.ends(Err("it was given up".into()));
+    }
+}
+type Plans = Arc<Mutex<Option<Plan>>>;
 /// What it takes until the next helper is heard. Whatever plays goes on meanwhile.
 enum Prep {
     Rests,
@@ -882,6 +833,11 @@ struct Keeper {
     settings: Arc<Settings>,
     status: Arc<Status>,
     spare: Arc<Mutex<Spare>>,
+    /// See `Hosting::plan`.
+    plan: Plans,
+    /// Of the settings that it has, see `Hosting::tail`.
+    tail: Arc<AtomicU32>,
+    words: SyncSender<Word>,
     /// Which place this is, for the ledger.
     place: u64,
     prep: Prep,
@@ -1042,32 +998,70 @@ impl Keeper {
             }
         }
     }
-    /// The one that waited beside another plays from here on, and that one ends.
-    fn change(&self, plays: &mut Option<Serving>, next: Serving) {
+    /// Asks whoever gives out the blocks.
+    fn asks(&self, word: impl FnOnce(SyncSender<bool>) -> Word) -> bool {
+        let (say, said) = sync_channel(1);
+        self.words.send(word(say)).is_ok() && said.recv().unwrap_or(false)
+    }
+    /// The one that waited beside another plays by now, and that one ends. With a plan the
+    /// plug-in has those settings from here on.
+    fn change(&mut self, plays: &mut Option<Serving>, (next, plan): (Serving, Option<Plan>)) {
+        let new = next.own.generation;
         let Some(old) = plays.replace(next) else {
             return;
         };
-        // Without the thread that hands it over this does.
-        let own = old.own.clone();
-        if let Some(next) = lock(&own.next).take() {
-            old.stop.store(RESTS, Relaxed);
-            own.hand_over(next);
+        if let Some(mut plan) = plan {
+            let knobs = std::mem::take(&mut plan.knobs);
+            self.settings.with(|l| {
+                l.lay(plan.state.clone(), plan.values.all(), knobs);
+                l.takes(new);
+            });
+            self.laid = self.settings.laid();
+            self.tail.store(plan.tail, Relaxed);
+            self.status.faults.tail.store(plan.tail, Relaxed);
+            plan.ends(Ok(()));
         }
-        self.settings.with(|l| l.gone(own.generation, Last::Said));
+        self.settings
+            .with(|l| l.gone(old.own.generation, Last::Said));
         let window = self.status.hosts.load(Relaxed) && self.window.is_live();
         if window {
             self.lose(true);
         }
         old.rest(window.then(|| self.window.clone()));
     }
+    /// The one that waits is not wanted any more. If it plays already, it stays.
+    fn cancel(&mut self, plays: &mut Option<Serving>, next: (Serving, Option<Plan>)) {
+        let own = next.0.own.generation;
+        if self.asks(|say| Word::Drop(own, say)) {
+            return self.change(plays, next);
+        }
+        let (next, plan) = next;
+        // Its end takes a moment, and whoever plays is looked after meanwhile.
+        next.stop.store(RESTS, Relaxed);
+        thread::spawn(move || next.end());
+        if plan.is_none() {
+            self.settings.with(|l| l.gone(own, Last::Said));
+        }
+    }
+    /// Has this one go on in the place of the one that plays.
+    fn follow(&self, ready: Ready) -> Result<Serving> {
+        let (new, way) = Serving::begin(
+            ready,
+            &self.words,
+            &self.settings,
+            &self.status,
+            &self.window,
+        )?;
+        let sent = self.words.send(Word::Next(way));
+        sent.map_err(|_| "nobody gives out the blocks")?;
+        Ok(new)
+    }
     /// Keeps a helper running for as long as somebody plays it.
-    fn run(mut self, ends: &Arc<Ends>) {
+    fn run(mut self) {
         let (status, settings) = (self.status.clone(), self.settings.clone());
         let mut plays: Option<Serving> = None;
-        // Who gets the same blocks until it is warm, the block that was the last one then and
-        // since when.
-        let mut next: Option<Serving> = None;
-        let mut still = (0, Instant::now());
+        // Who is to go on in its place, and the settings that come with that.
+        let mut next: Option<(Serving, Option<Plan>)> = None;
         let mut failed: Vec<Instant> = vec![];
         self.prepare();
         loop {
@@ -1075,9 +1069,13 @@ impl Keeper {
             if (status.gone.load(Relaxed) || hosts && !self.window.is_live())
                 && self.window.leave(&status, false)
             {
-                // It has the last word, whether it was heard or not.
                 if let Some(next) = next {
-                    self.change(&mut plays, next);
+                    let plain = next.1.is_none();
+                    match plain && self.asks(Word::Fail) {
+                        // It has the last word, whether it was heard or not.
+                        true => self.change(&mut plays, next),
+                        false => self.cancel(&mut plays, next),
+                    }
                 }
                 if let Some(plays) = plays {
                     let own = plays.own.generation;
@@ -1097,57 +1095,64 @@ impl Keeper {
             }
             if settings.laid() != self.laid {
                 // Nobody waits for one with settings that are over.
-                if let (Some(old), Some(next)) = (&plays, next.take()) {
-                    lock(&old.own.next).take();
-                    let own = next.own.generation;
-                    next.end();
-                    settings.with(|l| l.gone(own, Last::Said));
+                if let Some(next) = next.take() {
+                    self.cancel(&mut plays, next);
                 }
                 self.prepare();
             }
             let mut fault = None;
-            if let (Some(old), Some(new)) = (&plays, &next) {
-                let now = status.now.load(Relaxed);
-                if now != still.0 {
-                    still = (now, Instant::now());
+            if let Some(new) = next.take_if(|n| n.0.own.plays.load(Relaxed)) {
+                self.change(&mut plays, new);
+            } else if let Some(new) = next.take_if(|n| !matches!(n.0.look(), Goes::On)) {
+                let own = new.0.own.generation;
+                let planned = new.1.is_some();
+                if let Some(plan) = &new.1 {
+                    plan.ends(Err("it fails with them".into()));
                 }
-                // While nothing plays there is nothing to hear.
-                let rests = still.1.elapsed() > CALM;
-                let mut waits = lock(&old.own.next);
-                let over = waits.is_none();
-                let bad = !matches!(new.look(), Goes::On);
-                if let Some(next) = &mut *waits {
-                    next.goes |= new.own.warm.load(Relaxed) || rests;
-                }
-                drop(waits);
-                if over && let Some(new) = next.take() {
-                    self.change(&mut plays, new);
-                } else if bad && let Some(new) = next.take() {
-                    lock(&old.own.next).take();
-                    let own = new.own.generation;
-                    new.end();
+                self.cancel(&mut plays, new);
+                if !planned {
                     settings.with(|l| l.crash(own, "the plug-in crashed with its settings"));
                     fault = Some((State::Crashed, String::new()));
+                }
+            }
+            // Other settings, for the one that owns them. Of two the later ones count.
+            let leads = |p: &Serving| settings.with(|l| l.leads(p.own.generation));
+            if matches!(self.prep, Prep::Rests)
+                && next.as_ref().is_none_or(|n| n.1.is_some())
+                && plays.as_ref().is_some_and(leads)
+                && let Some(mut plan) = lock(&self.plan.clone()).take()
+            {
+                if let Some(old) = next.take() {
+                    self.cancel(&mut plays, old);
+                }
+                if let Some(mut ready) = plan.ready.take() {
+                    ready.base = settings.with(|l| l.beside());
+                    // It is heard with these, and gets no edit that is made until then.
+                    ready.base.laid += 1;
+                    match self.follow(ready) {
+                        Ok(new) => next = Some((new, Some(plan))),
+                        Err(e) => plan.ends(Err(e.to_string())),
+                    }
                 }
             }
             match self.look() {
                 Came::Nothing => {}
                 Came::Next(ready) => {
                     let own = ready.base.generation;
-                    // From its next block on the callback sends what this one cannot know.
-                    status.helper.store(own, Relaxed);
-                    let after = plays.as_ref();
-                    if after.is_none() {
-                        ends.catch_up(status.now.load(Relaxed));
-                    }
-                    let window = &self.window;
-                    match Serving::begin(*ready, ends, after, &settings, &status, window) {
-                        Ok(new) => {
-                            still = (status.now.load(Relaxed), Instant::now());
-                            match after {
-                                Some(_) => next = Some(new),
-                                None => plays = Some(new),
-                            }
+                    let begun = match &plays {
+                        Some(_) => self.follow(*ready).map(|n| next = Some((n, None))),
+                        None => {
+                            let window = &self.window;
+                            let new =
+                                Serving::begin(*ready, &self.words, &settings, &status, window);
+                            new.map(|(new, way)| {
+                                let _ = self.words.send(Word::Play(way));
+                                plays = Some(new);
+                            })
+                        }
+                    };
+                    match begun {
+                        Ok(()) => {
                             status.set(State::Running);
                             status.ready.store(true, Relaxed);
                         }
@@ -1168,12 +1173,16 @@ impl Keeper {
             if let Some(serving) = &plays {
                 let own = serving.own.generation;
                 let look = serving.look();
-                // It may have ended as the other one went on, or else that goes on now.
-                if !matches!(look, Goes::On)
-                    && let Some(next) = next.take()
-                {
-                    self.change(&mut plays, next);
-                    continue;
+                if !matches!(look, Goes::On) {
+                    // Whoever waits goes on at once.
+                    let goes = self.asks(Word::Fail);
+                    if let Some(new) = next.take() {
+                        match goes {
+                            true => self.change(&mut plays, new),
+                            false => self.cancel(&mut plays, new),
+                        }
+                        continue;
+                    }
                 }
                 match look {
                     // Nobody could say what this one changes, so it is replaced by one
@@ -1206,10 +1215,8 @@ impl Keeper {
                             let since = "before it said its last settings";
                             l.crash(own, &format!("{why} {since}"));
                         });
-                        if !plays.take().is_none_or(Serving::end) {
-                            settings.with(|l| l.rests(self.place));
-                            status.fail("a thread is stuck");
-                            return status.set(State::Off);
+                        if let Some(old) = plays.take() {
+                            old.end();
                         }
                         fault = Some((state, String::new()));
                     }
@@ -1227,6 +1234,7 @@ impl Keeper {
                 if failed.len() > TRIES
                     && let Some(old) = plays.take_if(old)
                 {
+                    self.asks(Word::Fail);
                     settings.with(|l| l.gone(old.own.generation, Last::Said));
                     old.end();
                 }
@@ -1282,7 +1290,9 @@ pub struct Hosting {
     rate: u32,
     latency: u32,
     /// Of the settings that it has, in frames.
-    tail: AtomicU32,
+    tail: Arc<AtomicU32>,
+    /// Other settings that it is to get, until somebody takes care of that.
+    plan: Plans,
     /// Controls that it left out, and settings that it has no place for.
     left: [usize; 2],
     /// What its key input is called, and whether that is there and has a source.
@@ -1346,7 +1356,8 @@ impl Hosting {
             id: id.into(),
             rate,
             latency: ready.latency,
-            tail: ready.tail.into(),
+            tail: Arc::new(ready.tail.into()),
+            plan: Plans::default(),
             faults: Arc::new(Faults {
                 tail: ready.tail.into(),
                 ..Faults::default()
@@ -1378,24 +1389,58 @@ impl Hosting {
             () => None,
         }
     }
-    /// It has these settings from now on. `ready` was opened with them, and takes over from
-    /// whoever plays it. That plays until the other one has had as many blocks as the
-    /// plug-in is late.
-    pub(crate) fn lay(&self, mut ready: Ready, state: Arc<[u8]>, values: &Values) {
-        let knobs = std::mem::take(&mut ready.knobs);
-        self.tail.store(ready.tail, Relaxed);
-        self.faults.tail.store(ready.tail, Relaxed);
-        // Whoever looks for it has to find it.
-        let mut spare = lock(&self.spare);
-        ready.base = self.settings.with(|l| {
-            l.lay(state, values.all(), knobs);
-            l.base()
-        });
-        spare.last = Some(Instant::now());
-        let old = spare.ready.replace(ready);
-        drop(spare);
+    /// It is to get these settings. `ready` was opened with them, and takes over from whoever
+    /// plays it once it gives what that would. Until then nothing has changed, and if that
+    /// fails nothing will. Settings that wait already are given up for these.
+    pub(crate) fn plan(&self, mut ready: Ready, state: Arc<[u8]>, values: Values) -> Outcome {
+        let done = Outcome::default();
+        // The one that waits keeps its own list.
+        let (knobs, tail) = (ready.knobs.clone(), ready.tail);
+        ready.saved = None;
+        let plan = Plan {
+            ready: Some(ready),
+            state,
+            values,
+            knobs,
+            tail,
+            done: done.clone(),
+        };
+        let old = lock(&self.plan).replace(plan);
         // Its end takes a moment.
         thread::spawn(move || drop(old));
+        self.tend_plan();
+        done
+    }
+    /// What nobody plays has them at once.
+    pub(crate) fn tend_plan(&self) {
+        let mut all = lock(&self.all);
+        all.retain(|s| !s.ended.load(Relaxed));
+        let plan = lock(&self.plan).take_if(|_| all.is_empty());
+        let Some(mut plan) = plan else { return };
+        self.tail.store(plan.tail, Relaxed);
+        self.faults.tail.store(plan.tail, Relaxed);
+        let mut spare = lock(&self.spare);
+        let knobs = std::mem::take(&mut plan.knobs);
+        let base = self.settings.with(|l| {
+            l.lay(plan.state.clone(), plan.values.all(), knobs);
+            l.base()
+        });
+        if let Some(mut ready) = plan.ready.take() {
+            ready.base = base;
+            spare.last = Some(Instant::now());
+            let old = spare.ready.replace(ready);
+            thread::spawn(move || drop(old));
+        }
+        plan.ends(Ok(()));
+    }
+    /// These are not wanted any more, unless somebody takes care of them already.
+    pub(crate) fn give_up(&self, done: &Outcome) {
+        let plan = lock(&self.plan).take_if(|p| Arc::ptr_eq(&p.done, done));
+        drop(plan);
+    }
+    /// Whether all is paused, so that nothing could be heard of a change.
+    pub(crate) fn still(&self, on: bool) {
+        self.faults.still.store(on, Relaxed);
     }
     /// Opens the plug-in's own window, in the helper that plays it if one does. `events`
     /// tells what comes of it.
@@ -1440,7 +1485,7 @@ impl Hosting {
         let (answers, from) = RingBuffer::new(ROOM);
         status.put_down(to, from, (0, 0));
         if self.window.seat(&status) {
-            self.keep(self.rate, Ends::new(asks, answers), &status);
+            self.keep(self.rate, asks, answers, &status);
         } else {
             status.ended.store(true, Relaxed);
         }
@@ -1454,7 +1499,14 @@ impl Hosting {
         lock(&self.all).push(status.clone());
         status
     }
-    fn keep(&self, rate: u32, ends: Arc<Ends>, status: &Arc<Status>) {
+    fn keep(&self, rate: u32, to: Consumer<Block>, from: Producer<Back>, status: &Arc<Status>) {
+        let (words, heard) = sync_channel(4 * ROOM);
+        let giver = Giver::new(to, from, status.clone());
+        let thread = thread::Builder::new().name("plug-in blocks".into());
+        if thread.spawn(move || giver.run(&heard)).is_err() {
+            status.fail("the system starts no thread");
+            return status.set(State::Off);
+        }
         let keeper = Keeper {
             helper: self.helper.clone(),
             id: self.id.clone(),
@@ -1468,13 +1520,16 @@ impl Hosting {
             } else {
                 Arc::default()
             },
+            plan: self.plan.clone(),
+            tail: self.tail.clone(),
+            words,
             place: self.places.fetch_add(1, Relaxed) + 1,
             prep: Prep::Rests,
             laid: 0,
             window: self.window.clone(),
         };
         let thread = thread::Builder::new().name("plug-in keeper".into());
-        if thread.spawn(move || keeper.run(&ends)).is_err() {
+        if thread.spawn(move || keeper.run()).is_err() {
             status.fail("the system starts no thread");
             status.set(State::Off);
         }
@@ -1622,6 +1677,7 @@ impl Hosting {
     /// Has one wait that has the last settings, so that the next to play has them from its
     /// first block on. To be called now and then.
     pub fn tend(&self) {
+        self.tend_plan();
         // It was asked for just as the one that played it left.
         if self.window.is_live() && !self.is_outdated() {
             self.seat();
@@ -1755,7 +1811,7 @@ impl Hosting {
         let status = self.status(rate);
         let mut far = Far::new(to, from, status.clone(), LEAD, self.latency(), rate);
         far.keyed = self.keyed;
-        self.keep(rate, Ends::new(asks, answers), &status);
+        self.keep(rate, asks, answers, &status);
         far
     }
 }
@@ -1782,17 +1838,11 @@ mod tests {
     /// How many of these answers are passed on, to blocks 0 to 3 of turn 0, and
     /// whether another delay was told.
     fn passed(answers: &[Answer]) -> (usize, bool) {
-        let (from, back) = RingBuffer::new(ROOM);
-        let (_to, asks) = RingBuffer::new(ROOM);
+        let (to, back) = sync_channel(ROOM);
         let heard = Listener {
             laid: 0,
-            ends: Ends::new(asks, from),
-            lead: AtomicU64::new(0),
+            plays: AtomicBool::new(true),
             needs: 0,
-            warm: AtomicBool::new(false),
-            last: AtomicU64::new(0),
-            next: Mutex::default(),
-            over: AtomicBool::new(false),
             owed: Owed::default(),
             settings: Arc::default(),
             status: Arc::default(),
@@ -1809,8 +1859,8 @@ mod tests {
         for answer in answers {
             answer.write(&mut all).unwrap();
         }
-        hear(&mut &all[..], &mut Inbox::default(), &heard);
-        (back.slots(), heard.changed.load(Relaxed))
+        hear(&mut &all[..], &mut Inbox::default(), &heard, &to);
+        (back.try_iter().count(), heard.changed.load(Relaxed))
     }
     fn heard(blocks: &[Block]) -> usize {
         let all = blocks.iter().map(|b| Answer::Audio(*b));
@@ -1879,9 +1929,9 @@ mod tests {
             let (mut to, asks) = RingBuffer::new(ROOM);
             let (from, _back) = RingBuffer::new(ROOM);
             (0..10).for_each(|n| to.push(block(n, 0)).unwrap());
-            let ends = Ends::new(asks, from);
-            ends.catch_up(now);
-            assert_eq!(lock(&ends.to).pop().unwrap().number, first, "{now}");
+            let mut giver = Giver::new(asks, from, Arc::default());
+            giver.catch_up(now);
+            assert_eq!(giver.to.pop().unwrap().number, first, "{now}");
         }
     }
 }
