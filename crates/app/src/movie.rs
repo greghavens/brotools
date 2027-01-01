@@ -3,7 +3,10 @@
 //!
 //! Uncompressed pictures, Motion JPEG and PNG are decoded here. All others go through the
 //! `ffmpeg` program of the user, if there is one.
-use brotools_engine::{Result, video::Pace};
+use brotools_engine::{
+    Result,
+    video::{Pace, Timing},
+};
 use std::{
     cell::Cell,
     fs::File,
@@ -92,6 +95,7 @@ pub struct Movie {
     pub path: PathBuf,
     pub size: [u32; 2],
     pub pace: Pace,
+    pub timing: Option<Arc<Timing>>,
     pub count: u64,
     pub codec: Codec,
     parts: Vec<Part>,
@@ -371,9 +375,15 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
             let mut parts = samples(stbl, room)?;
             let runs = table(atom(stbl, &[b"stts"], room)?, 4, 8, room)?;
             let runs = runs.map(|r| Ok((u64::from(big(r, 0)?), big(r, 4)?)));
-            let pace = even(&runs.collect::<Result<Vec<_>>>()?, clock)?;
+            let runs = runs.collect::<Result<Vec<_>>>()?;
+            let pace = nominal(&runs, clock)?;
+            let variable = runs.iter().any(|r| r.1 != runs[0].1);
+            if runs.iter().map(|r| r.0).sum::<u64>() != parts.len() as u64 {
+                return Err("its picture timing table does not match its samples".into());
+            }
             // Pictures that are packed one by another come later than they lie there.
-            let first = match find(stbl, b"ctts", room)? {
+            let composition = find(stbl, b"ctts", room)?;
+            let first = match composition {
                 // The newer kind can also say that one comes sooner.
                 Some(all) if big(all, 4)? > 0 && all[0] == 1 => {
                     f64::from(big(all, 12)? as i32) / f64::from(clock)
@@ -390,14 +400,97 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
                 lies.late
             };
             let skip = if lies == Lies::default() { 0. } else { skip };
-            if skip < -0.1 || (skip - skip.round()).abs() > 0.1 {
-                return Err(EDITS.into());
-            }
-            let skip = skip.max(0.).round() as u64;
-            let left = (parts.len() as u64).saturating_sub(skip);
-            let count = lies
-                .long
-                .map_or(left, |l| left.min((l * speed).round() as u64));
+            let (skip, count, timing) = if variable {
+                room.spend((parts.len() as u64 + 1) * 8)?;
+                let mut boundaries = Vec::with_capacity(parts.len() + 1);
+                boundaries.push(0u64);
+                for (repeat, duration) in runs {
+                    for _ in 0..repeat {
+                        let ticks = boundaries.last().copied().unwrap_or(0) + u64::from(duration);
+                        boundaries.push(ticks);
+                    }
+                }
+                // Repeated composition runs can describe the same offset. Honor
+                // all of them, and reject only a non-monotonic presentation order.
+                if let Some(all) = composition
+                    && big(all, 4)? > 0
+                {
+                    if all[0] > 1 {
+                        return Err(EDITS.into());
+                    }
+                    let signed = |value: u32| {
+                        if all[0] == 1 {
+                            i64::from(value as i32)
+                        } else {
+                            i64::from(value)
+                        }
+                    };
+                    let origin = signed(big(all, 12)?);
+                    let mut at = 0usize;
+                    let mut delta = 0;
+                    for row in table(all, 4, 8, room)? {
+                        let n = big(row, 0)? as usize;
+                        if n == 0 || n > parts.len() - at {
+                            return Err(EDITS.into());
+                        }
+                        delta = signed(big(row, 4)?) - origin;
+                        for tick in &mut boundaries[at..at + n] {
+                            *tick = tick.checked_add_signed(delta).ok_or(EDITS)?;
+                        }
+                        at += n;
+                    }
+                    if at != parts.len() {
+                        return Err(EDITS.into());
+                    }
+                    boundaries[at] = boundaries[at].checked_add_signed(delta).ok_or(EDITS)?;
+                    if boundaries.windows(2).any(|p| p[0] >= p[1]) {
+                        return Err(
+                            "uneven frames with reordered pictures require an optimized movie"
+                                .into(),
+                        );
+                    }
+                }
+                let tick = (skip / speed * f64::from(clock)).round();
+                if tick < 0. {
+                    return Err(EDITS.into());
+                }
+                let from = tick as u64;
+                let skip = boundaries.binary_search(&from).map_err(|_| EDITS)?;
+                let last = match lies.long {
+                    None => parts.len(),
+                    Some(length) => {
+                        let end = from.saturating_add((length * f64::from(clock)).round() as u64);
+                        // The duration in the edit list has the coarser movie timescale.
+                        let tolerance = u64::from(clock).div_ceil(u64::from(whole.max(1)));
+                        let i = boundaries.partition_point(|&t| t < end);
+                        [i.saturating_sub(1), i]
+                            .into_iter()
+                            .filter(|&n| n > skip && n < boundaries.len())
+                            .min_by_key(|&n| boundaries[n].abs_diff(end))
+                            .filter(|&n| boundaries[n].abs_diff(end) <= tolerance)
+                            .ok_or(EDITS)?
+                    }
+                };
+                boundaries.truncate(last + 1);
+                boundaries.drain(..skip);
+                boundaries.iter_mut().for_each(|t| *t -= from);
+                let timing = Timing { clock, boundaries };
+                let count = (last - skip) as u64;
+                if !timing.valid(count) {
+                    return Err("invalid variable frame timing".into());
+                }
+                (skip as u64, count, Some(Arc::new(timing)))
+            } else {
+                if skip < -0.1 || (skip - skip.round()).abs() > 0.1 {
+                    return Err(EDITS.into());
+                }
+                let skip = skip.max(0.).round() as u64;
+                let left = (parts.len() as u64).saturating_sub(skip);
+                let count = lies
+                    .long
+                    .map_or(left, |l| left.min((l * speed).round() as u64));
+                (skip, count, None)
+            };
             parts.drain(..(skip as usize).min(parts.len()));
             parts.truncate(count as usize);
             movie = Some(Movie {
@@ -411,6 +504,7 @@ fn quicktime(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
                 first,
                 skip,
                 kind: "mov",
+                timing,
                 heard: None,
                 sound: None,
             });
@@ -501,21 +595,17 @@ fn lies(own: &[u8], whole: u32, clock: u32, room: &Room) -> Result<Lies> {
         false => Err(EDITS.into()),
     }
 }
-/// So many pictures in so many seconds. They have to come evenly, but for the last.
-fn even(times: &[(u64, u32)], clock: u32) -> Result<Pace> {
+/// Nominal frame rate for display. Variable-rate timelines use the exact boundaries.
+fn nominal(times: &[(u64, u32)], clock: u32) -> Result<Pace> {
     let most = times
         .iter()
         .max_by_key(|t| t.0)
         .ok_or("it has no pictures")?;
-    let total = times.iter().map(|t| t.0).sum::<u64>();
-    if most.1 == 0 || clock == 0 {
+    if times.iter().any(|t| t.0 == 0 || t.1 == 0) || clock == 0 {
         return Err("the file is damaged".into());
     }
     let near = |t: &&(u64, u32)| t.1.abs_diff(most.1) <= 1 + most.1 / 50;
     let same = times.iter().filter(near).map(|t| t.0).sum::<u64>();
-    if total - same > 1 {
-        return Err("its pictures do not come evenly, which cannot be followed yet".into());
-    }
     // Some cannot write their pace exactly, and mean the usual ones.
     let mean = |t: &(u64, u32)| t.0 as f64 * f64::from(t.1);
     let all = times.iter().filter(near).map(mean).sum::<f64>();
@@ -588,6 +678,7 @@ fn avi(file: &mut BufReader<File>, long: u64) -> Result<Movie> {
                         first: 0.,
                         skip: 0,
                         kind: "avi",
+                        timing: None,
                         heard: None,
                         sound: None,
                     });
@@ -1065,10 +1156,19 @@ impl Reader {
             let all = own.get_args().collect::<Vec<_>>();
             let (ahead, file) = all.split_at(all.len() - 2);
             whole.args(ahead);
-            whole.args(["-seek_timestamp", "1", "-ss", &format!("{from:.6}")]);
+            let trim = if self.movie.timing.is_some() {
+                // Decode in presentation order, without seeking by a nominal rate.
+                format!("trim=start_frame={},", n + self.movie.skip)
+            } else {
+                whole.args(["-seek_timestamp", "1", "-ss", &format!("{from:.6}")]);
+                String::new()
+            };
             whole.args(file);
-            let scale = format!("scale={}:{}", size[0], size[1]);
+            let scale = format!("{trim}scale={}:{}", size[0], size[1]);
             whole.args(["-map", "0:v:0", "-an", "-sn", "-vf", &scale]);
+            if self.movie.timing.is_some() {
+                whole.args(["-fps_mode", "passthrough"]);
+            }
             whole.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);
             self.program = Some((self.stop.start(whole)?, n));
         }

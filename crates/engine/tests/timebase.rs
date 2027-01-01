@@ -337,6 +337,7 @@ fn reclock_matches_picture_without_moving_it_or_the_source() -> Result<()> {
             count: 100,
             whole: 100,
             pace: [25, 1],
+            timing: None,
             muted: false,
         }],
         ..Default::default()

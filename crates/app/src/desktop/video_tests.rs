@@ -10,6 +10,12 @@ fn numbers(own: &[u32]) -> Vec<u8> {
 /// A movie of 25 pictures in a second with 4 × 2 pixels in one color each, and as much sound
 /// that only rises.
 fn movie(count: u32) -> Vec<u8> {
+    timed_movie(count, &[count, 1])
+}
+fn timed_movie(count: u32, times: &[u32]) -> Vec<u8> {
+    composed_movie(count, times, &[])
+}
+fn composed_movie(count: u32, times: &[u32], offsets: &[u32]) -> Vec<u8> {
     let pictures = (0..count).flat_map(|n| [n as u8, 10, 20].repeat(8));
     let sound = (0..count * 1_920).flat_map(|n| (n as i16).to_le_bytes());
     let data = pictures.chain(sound).collect::<Vec<_>>();
@@ -26,12 +32,22 @@ fn movie(count: u32) -> Vec<u8> {
     let mut about = [&b"raw "[..], &[0; 82]].concat();
     (about[29], about[31], about[79]) = (4, 2, 24);
     let tables = [
-        atom(b"stts", &numbers(&[0, 1, count, 1])),
+        atom(
+            b"stts",
+            &numbers(&[&[0, times.len() as u32 / 2][..], times].concat()),
+        ),
         atom(b"stsc", &numbers(&[0, 1, 1, count, 1])),
         atom(b"stsz", &numbers(&[0, 24, count])),
         atom(b"stco", &numbers(&[0, 1, first])),
     ];
-    let video = track(b"vide", 25, about, tables.concat());
+    let mut video_tables = tables.concat();
+    if !offsets.is_empty() {
+        video_tables.extend(atom(
+            b"ctts",
+            &numbers(&[&[0, offsets.len() as u32 / 2][..], offsets].concat()),
+        ));
+    }
+    let video = track(b"vide", 25, about, video_tables);
     let mut about = [&b"sowt"[..], &[0; 28]].concat();
     (about[21], about[23]) = (1, 16);
     about[28..30].copy_from_slice(&48_000u16.to_be_bytes());
@@ -128,5 +144,63 @@ fn a_movie_is_read_cut_and_shown_where_the_cursor_is() -> Result<()> {
         w.studio.doc.as_ref().unwrap().video.as_ref().unwrap().clips[0].count,
         25
     );
+    Ok(())
+}
+
+#[test]
+fn variable_frames_keep_their_presentation_times() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("Variable.mp4");
+    for times in [&[1, 1, 1, 0, 2, 2][..], &[1, 1, 1, 2], &[1, 1, u32::MAX, 2]] {
+        std::fs::write(&file, timed_movie(4, times))?;
+        assert!(movie::open(&file).is_err());
+    }
+    let composed = |offsets: &[u32]| -> Result<_> {
+        std::fs::write(&file, composed_movie(4, &[1, 1, 1, 3, 1, 2, 1, 1], offsets))?;
+        movie::open(&file)
+    };
+    assert!(composed(&[2, 2, 1, 2]).is_err());
+    assert!(composed(&[1, 2, 3, 0]).is_err());
+    assert_eq!(
+        composed(&[2, 2, 2, 3])?.timing.unwrap().boundaries,
+        [0, 1, 5, 7, 8]
+    );
+    std::fs::write(
+        &file,
+        composed_movie(4, &[1, 1, 1, 3, 1, 2, 1, 1], &[2, 2, 2, 2]),
+    )?;
+    let own = movie::open(&file)?;
+    let mut reader = Reader::new(own.clone(), Arc::default())?;
+    let mut w = Window::new()?;
+    w.studio.take_video(Box::new(own), Place::Start, false);
+    let doc = w.studio.doc.as_ref().unwrap();
+    let video = doc.video.as_ref().unwrap();
+    for rate in [44_100, 48_000, 96_000, 44_101] {
+        for (n, ticks) in [0u64, 1, 4, 6, 7].into_iter().enumerate() {
+            let sample = (ticks * u64::from(rate)).div_ceil(25);
+            if sample > 0 {
+                assert_eq!(video.at(sample - 1, rate).unwrap().1, n as u64 - 1);
+            }
+            if n < 4 {
+                let (_, frame, since) = video.at(sample, rate).unwrap();
+                assert_eq!((frame, since), (n as u64, sample));
+                assert_eq!(reader.picture(frame)?.pixels[0], n as u8);
+            } else {
+                assert_eq!(video.end(rate), sample);
+                assert!(video.at(sample, rate).is_none());
+            }
+        }
+    }
+    w.studio.cut_video(Cut::Separate(8_000));
+    w.studio.cut_video(Cut::Trim(0, false, 2_100));
+    let doc = w.studio.doc.as_ref().unwrap();
+    let again = serde_json::from_str::<Session>(&serde_json::to_string(doc)?)?;
+    let video = again.video.unwrap();
+    video.validate()?;
+    assert_eq!(video.clips.len(), 2);
+    assert_eq!((video.clips[0].first, video.clips[1].first), (1, 2));
+    assert_eq!(video.at(7_679, 48_000), Some((0, 1, 1_920)));
+    assert_eq!(video.at(7_680, 48_000), Some((1, 2, 7_680)));
+    assert_eq!(video.at(11_520, 48_000), Some((1, 3, 11_520)));
     Ok(())
 }

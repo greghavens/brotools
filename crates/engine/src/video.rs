@@ -20,6 +20,26 @@ pub struct Video {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pictures: bool,
 }
+/// Exact presentation boundaries in media ticks, including the end of the last frame.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Timing {
+    pub clock: u32,
+    pub boundaries: Vec<u64>,
+}
+impl Timing {
+    pub fn valid(&self, whole: u64) -> bool {
+        self.clock != 0
+            && self.boundaries.len() as u64 == whole.saturating_add(1)
+            && self.boundaries.first() == Some(&0)
+            && self.boundaries.windows(2).all(|pair| {
+                pair[1].checked_sub(pair[0]).is_some_and(|d| {
+                    d.saturating_mul(1000) >= u64::from(self.clock)
+                        && d <= u64::from(self.clock) * 1000
+                })
+            })
+    }
+}
 /// A part of a movie.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +52,8 @@ pub struct Shot {
     pub count: u64,
     pub whole: u64,
     pub pace: Pace,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<std::sync::Arc<Timing>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
 }
@@ -39,11 +61,27 @@ impl Shot {
     /// The first sample of a picture of the movie, counted from its first one.
     fn sample(&self, picture: u64, hz: u32) -> u64 {
         let [up, down] = self.pace.map(u128::from);
-        let own = (u128::from(picture) * u128::from(hz) * down).div_ceil(up.max(1));
+        let own = if let Some(times) = &self.timing {
+            let ticks = times
+                .boundaries
+                .get(picture as usize)
+                .copied()
+                .unwrap_or(u64::MAX);
+            (u128::from(ticks) * u128::from(hz)).div_ceil(u128::from(times.clock.max(1)))
+        } else {
+            (u128::from(picture) * u128::from(hz) * down).div_ceil(up.max(1))
+        };
         u64::try_from(own).unwrap_or(u64::MAX)
     }
     /// The picture of the movie at a sample, counted in the same way.
     fn picture(&self, sample: u64, hz: u32) -> u64 {
+        if let Some(times) = &self.timing {
+            let ticks = u128::from(sample) * u128::from(times.clock) / u128::from(hz.max(1));
+            return times
+                .boundaries
+                .partition_point(|&t| u128::from(t) <= ticks)
+                .saturating_sub(1) as u64;
+        }
         let [up, down] = self.pace.map(u128::from);
         let own = u128::from(sample) * up / (u128::from(hz) * down).max(1);
         u64::try_from(own).unwrap_or(u64::MAX)
@@ -69,7 +107,14 @@ impl Shot {
         let [up, down] = self.pace;
         // No movie has more than a thousand pictures in a second.
         let paced = down > 0 && up > 0 && up / down <= 1_000 && down / up <= 1_000;
-        paced && self.count > 0 && last.is_some_and(|l| l <= self.whole) && self.start < 1 << 60
+        paced
+            && self
+                .timing
+                .as_ref()
+                .is_none_or(|times| times.valid(self.whole))
+            && self.count > 0
+            && last.is_some_and(|l| l <= self.whole)
+            && self.start < 1 << 60
     }
 }
 /// What the video track is asked to do.
@@ -135,7 +180,7 @@ impl Session {
                 if end {
                     let most = own.whole - own.first;
                     let from = own.sample(own.first, hz);
-                    let last = own.picture(from + to.saturating_sub(own.start), hz);
+                    let last = own.picture(from.saturating_add(to.saturating_sub(own.start)), hz);
                     own.count = last.saturating_sub(own.first).clamp(1, most);
                 } else {
                     // In whole pictures, so that those that stay keep their place.
@@ -145,7 +190,10 @@ impl Session {
                     let near = own.picture(to, hz);
                     let near = near + u64::from(to < from && own.sample(near, hz) < to);
                     let first = near.min(last - 1);
-                    own.start = own.start + own.sample(first, hz) - from;
+                    own.start = own
+                        .start
+                        .saturating_add(own.sample(first, hz))
+                        .saturating_sub(from);
                     (own.first, own.count) = (first, last - first);
                 }
                 "Trimmed the video clip"
@@ -198,7 +246,10 @@ impl Session {
         let video = self.video.as_ref()?;
         let same =
             |p: Pace| u64::from(p[0]) * u64::from(own[1]) == u64::from(own[0]) * u64::from(p[1]);
-        video.clips.iter().find(|c| !same(c.pace))
+        video
+            .clips
+            .iter()
+            .find(|c| c.timing.is_some() || !same(c.pace))
     }
 }
 /// Where the movie of a clip is: where it was, or beside the session.

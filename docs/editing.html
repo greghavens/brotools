@@ -118,6 +118,7 @@
   <li>The <strong>Video</strong> window (<kbd>Ctrl+9</kbd>) shows the picture at the insertion, during playback and while you scrub. It follows the sound. If this computer is too slow, it leaves pictures out.</li>
   <li>Drag a video clip to move it and its ends to trim it. Right-click it to separate, mute or clear it. Right-click the head of the track for <strong>Frames View</strong>, to take it offline or to remove it.</li>
   <li><strong>Move Selected Clip to This Frame</strong>, on a right-click in the Video window, puts the selected audio clip where the picture begins.</li>
+  <li>For variable-rate MOV and MP4 files, the timeline uses the individual picture times for playback, trimming and separating. The import dialog shows the nominal rate. Uneven files with reordered frames need conversion to a movie with independent pictures first.</li>
   <li>If the video runs at another rate than the timecode in <strong>Setup → Session</strong>, the track and the window say so.</li>
   <li>Bro Tools reads uncompressed video, Motion JPEG and PNG by itself. All others, such as H.264, HEVC and ProRes, need the free <code>ffmpeg</code> program on your computer. Without it the window says so.</li>
   <li>A PTX session cannot keep a video track here. Save it as a Bro Tools session first.</li>
