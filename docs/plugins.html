@@ -324,8 +324,8 @@
 </section>
 <section class="plug">
 <h3 id="bro-multiband"><a href="#bro-multiband">Bro Multiband</a></h3>
-<p>Splits the sound into four bands and turns each one down or up by itself. <strong>Depth</strong> decides what happens: below zero a band gets quieter once it passes its threshold, above zero louder, and at zero, where all bands start, nothing moves. <strong>Slope</strong> is how strongly it reacts; at 100% with enough depth the band stays at its threshold. <strong>Acts below</strong> makes a band react to quiet sound instead of loud.</p>
-<p><strong>Try it:</strong> To hold a boomy low end, leave three bands at 0 dB depth. In the low band, set the depth to −6 dB, the threshold to −25 dB and the slope to 50%, with <strong>First split</strong> at 120 Hz.</p>
+<p>Splits the sound into four bands and turns each one down or up by itself. <strong>Depth</strong> decides what happens: below zero a band gets quieter once it passes its threshold, above zero louder, and at zero nothing moves. All bands start at −6 dB, so loud parts of each get a little quieter. <strong>Slope</strong> is how strongly it reacts; at 100% with enough depth the band stays at its threshold. <strong>Acts below</strong> makes a band react to quiet sound instead of loud.</p>
+<p><strong>Try it:</strong> To hold a boomy low end, set the depth of the upper three bands to 0 dB. In the low band, set the threshold to −25 dB and the slope to 50%, with <strong>First split</strong> at 120 Hz.</p>
 <p>In a Pro Tools session that you open, it does the job of Pro Multiband Dynamics.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Input</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
@@ -341,7 +341,7 @@
 <tr><th scope="row">Attack, each band</th><td>0.05 to 200 ms</td><td>30 ms, 20 ms, 10 ms, 5 ms</td></tr>
 <tr><th scope="row">Release, each band</th><td>5 ms to 4 s</td><td>200 ms, 150 ms, 100 ms, 80 ms</td></tr>
 <tr><th scope="row">Gain, each band</th><td>−24 to 24 dB</td><td>0 dB</td></tr>
-<tr><th scope="row">Depth, each band</th><td>−36 to 36 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Depth, each band</th><td>−36 to 36 dB</td><td>−6 dB</td></tr>
 <tr><th scope="row">Acts below, each band</th><td>Off, On</td><td>Off</td></tr>
 </tbody></table>
 </section>
@@ -731,10 +731,10 @@
 <h2 id="utility">Utility</h2>
 <section class="plug">
 <h3 id="bro-trim"><a href="#bro-trim">Bro Trim</a></h3>
-<p>Clean gain, polarity and mute. <strong>Range</strong> sets how far up the gain goes: with +6 dB, anything above that has no effect. At −96 dB it is silent.</p>
+<p>Clean gain, polarity and mute. <strong>Range</strong> sets how far up the gain goes. At −96 dB it is silent.</p>
 <p><strong>Try it:</strong> If a snare gets thin when you add the bottom microphone, put Bro Trim on that track and turn on <strong>Invert polarity</strong>.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
-<tr><th scope="row">Gain</th><td>−96 to 12 dB</td><td>0 dB</td></tr>
+<tr><th scope="row">Gain</th><td>−96 to 6 dB, or to 12 dB with the larger range</td><td>0 dB</td></tr>
 <tr><th scope="row">Range</th><td>+6 dB, +12 dB</td><td>+6 dB</td></tr>
 <tr><th scope="row">Invert polarity</th><td>Off, On</td><td>Off</td></tr>
 <tr><th scope="row">Mute</th><td>Off, On</td><td>Off</td></tr>
@@ -797,8 +797,8 @@
 </section>
 <section class="plug">
 <h3 id="bro-velocity-control"><a href="#bro-velocity-control">Bro Velocity Control</a></h3>
-<p>Changes how hard notes are played on their way to the instrument. It can set, add, subtract or scale, then vary the result at random and keep it within limits. While <strong>Change</strong> is None, nothing happens, whatever the other controls say. It goes ahead of the instrument on the track.</p>
-<p><strong>Try it:</strong> To loosen programmed drums, choose <strong>Scale by</strong> with 100%, turn on <strong>Randomize</strong> with 15% and <strong>Limit</strong> from 40 to 120.</p>
+<p>Changes how hard notes are played on their way to the instrument. It can set, add, subtract or scale, then vary the result at random and keep it within limits. <strong>Randomize</strong> and <strong>Limit</strong> also work by themselves, with None as the <strong>Change</strong>. It goes ahead of the instrument on the track.</p>
+<p><strong>Try it:</strong> To loosen programmed drums, turn on <strong>Randomize</strong> with 15% and <strong>Limit</strong> from 40 to 120.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Choose by key</th><td>Off, On</td><td>Off</td></tr>
 <tr><th scope="row">Apply by key</th><td>Inside, Outside</td><td>Inside</td></tr>
@@ -867,9 +867,9 @@
 </section>
 <section class="plug">
 <h3 id="bro-auto-pan"><a href="#bro-auto-pan">Bro Auto Pan</a></h3>
-<p>Moves a sound between left and right, in time with a tempo or with the loudness of the sound. <strong>Width</strong> is how far it goes, around the place set by <strong>Manual</strong>. The tempo is a knob of its own and does not follow the session, and a bar is always four beats. The input is summed to mono.</p>
+<p>Moves a sound between left and right, in time with a tempo or with the loudness of the sound. <strong>Width</strong> is how far it goes, around the place set by <strong>Manual</strong>. With <strong>Follow tempo</strong>, it keeps to the beats and bars of the session, wherever playback starts. Without it, or in AudioSuite, the <strong>Tempo</strong> knob counts and a bar has four beats. It is off in sessions saved before it was there. The input is summed to mono.</p>
 <p><strong>Key input:</strong> another track can move it, with <strong>Envelope</strong> as the source or with <strong>Envelope trigger</strong>, which starts the movement again.</p>
-<p><strong>Try it:</strong> On a shaker, set <strong>Width</strong> to 50%, <strong>Duration</strong> to 1 bar and <strong>Tempo</strong> to that of your song.</p>
+<p><strong>Try it:</strong> On a shaker, set <strong>Width</strong> to 50%, <strong>Duration</strong> to 1 bar, and leave <strong>Follow tempo</strong> on.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Output</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
 <tr><th scope="row">Width</th><td>0 to 100%</td><td>100%</td></tr>
@@ -884,6 +884,7 @@
 <tr><th scope="row">Threshold</th><td>−60 to 0 dB</td><td>−20 dB</td></tr>
 <tr><th scope="row">Attack</th><td>0.1 ms to 1 s</td><td>10 ms</td></tr>
 <tr><th scope="row">Release</th><td>1 ms to 5 s</td><td>20 ms</td></tr>
+<tr><th scope="row">Follow tempo</th><td>Off, On</td><td>On</td></tr>
 </tbody></table>
 </section>
 <section class="plug">
