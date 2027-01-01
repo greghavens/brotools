@@ -231,6 +231,11 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
                 assert_eq!(reopened, live);
                 let moved = heard(&reopened, &mut MediaPool::default(), 0, false)?;
                 assert!(original == moved, "{how:?} relocation changed live samples");
+                let stream = heard(&reopened, &mut MediaPool::default(), 33_000, true)?;
+                assert!(
+                    stream == original[33_000..41_192],
+                    "{how:?} stream changed near the bend"
+                );
             }
             let (a, b) = (&written.tracks[0].clips[0], &live.tracks[0].clips[0]);
             assert_eq!((a.start, a.offset, a.frames), (b.start, b.offset, b.frames));
