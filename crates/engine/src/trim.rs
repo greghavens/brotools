@@ -270,6 +270,8 @@ impl Session {
                         let clips = &mut doc.tracks[t].clips;
                         let mut last = a;
                         for &b in rest {
+                            let next = clips[b].clone();
+                            note_clips::join(&mut clips[a], &next);
                             if !clips[b].props.groups.is_empty() {
                                 seams.push((clips[last].clone(), clips[b].clone()));
                             }
@@ -320,7 +322,8 @@ fn mends(a: &Clip, b: &Clip) -> bool {
     let place = |c: &Clip| i128::from(c.start) - i128::from(c.offset);
     let kept = |c: &Clip| (c.props.sync, c.props.layer, c.props.lock, c.props.channel);
     a.end() <= b.start
-        && place(a) == place(b)
+        // Notes go by their own clock.
+        && (place(a) == place(b) || a.holds_notes())
         && a.files().eq(b.files())
         && note_clips::mends(a, b)
         && (a.gain, a.muted, a.fades) == (b.gain, b.muted, b.fades)
