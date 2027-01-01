@@ -18,6 +18,7 @@ mod pedals;
 mod room;
 mod space;
 mod synth;
+mod tempo;
 mod tools;
 mod vintage;
 use super::{Frame, Result, routing::TILE};
@@ -44,6 +45,7 @@ use std::{
         },
     },
 };
+pub(super) use tempo::{Map, Meter, Stretch};
 
 pub const MAX_INSERTS: usize = 10;
 
@@ -328,6 +330,9 @@ pub(super) trait Process: Send {
     fn latency(&self) -> usize {
         0
     }
+    /// Where the next samples lie in the session, for what follows its tempo. Nothing
+    /// if no audio has arrived yet.
+    fn pace(&mut self, _: Option<&tempo::Place>) {}
     /// Something the session plays: a note, a bend or a beat.
     fn cue(&mut self, _: Act) {}
     /// Whether notes that began before a jump sound again behind it.
@@ -443,6 +448,8 @@ pub(super) struct Plan {
     pub active: bool,
     /// Whether any insert follows notes or beats.
     pub fed: bool,
+    /// How many follow the tempo, and so need to know which frame they get.
+    pub paced: usize,
     /// Bytes of delay memory.
     pub bytes: f64,
 }
@@ -475,6 +482,7 @@ impl Plan {
             plan.latency += late;
             plan.active = true;
             plan.fed |= spec.role != Role::Audio;
+            plan.paced += usize::from(insert.follows_tempo());
             plan.bytes += spec.storage * f64::from(rate) * size_of::<f64>() as f64;
             plan.bytes += late as f64 * size_of::<Frame>() as f64;
         }
@@ -559,6 +567,57 @@ const MAX_STORAGE: f64 = 2e9;
 /// Longest tail rendered after the session ends, in seconds.
 pub(super) const MAX_TAIL: f64 = 30.;
 
+/// What follows the tempo and the meter of the session.
+struct Paced {
+    map: Option<Arc<Map>>,
+    times: Times,
+    echoes: Vec<tempo::Echo>,
+    /// `times` has been told already where the next samples lie.
+    told: bool,
+    /// The last sample, and its stretch.
+    last: Option<(i64, usize)>,
+}
+/// Frames can lie ahead of the session, and `Times` only has whole numbers.
+const ZERO: u64 = 1 << 62;
+fn counted(frame: i64) -> u64 {
+    ZERO.wrapping_add_signed(frame)
+}
+fn frame_of(count: u64) -> Option<i64> {
+    (count != NONE).then(|| count.wrapping_sub(ZERO) as i64)
+}
+impl Paced {
+    /// Delay times as they are at this frame.
+    fn set(&self, frame: i64, params: &[Param], set: &mut [f32]) {
+        let Some(map) = &self.map else { return };
+        let on = &map.all[map.stretch(frame)];
+        for echo in &self.echoes {
+            let p = &params[echo.time];
+            set[echo.time] = p.tidy(echo.time(set, on, p.max));
+        }
+    }
+    /// How many of these samples follow each other in one stretch, by the same step, and
+    /// where they are. Before any have arrived they are nowhere.
+    fn run(&self, map: &Map, now: &[u64]) -> (usize, Option<(i64, tempo::Place)>) {
+        let Some(first) = frame_of(now[0]) else {
+            let empty = now.iter().take_while(|n| **n == NONE);
+            return (empty.count(), None);
+        };
+        let next = |n: usize| now.get(n).and_then(|f| frame_of(*f));
+        let step = next(1).map(|b| b - first);
+        let step = step.filter(|d| (-1..=1).contains(d));
+        let on = map.stretch(first);
+        // The first frames of this stretch and of the one behind it.
+        let from = if on == 0 { None } else { map.first(on) };
+        let to = map.first(on + 1);
+        let inside = |f: i64| from.is_none_or(|a| f >= a) && to.is_none_or(|b| f < b);
+        let follows = |n: &usize| {
+            let wanted = step.map(|d| first + d * *n as i64);
+            next(*n).is_some_and(|f| Some(f) == wanted && inside(f))
+        };
+        let count = 1 + (1..now.len()).take_while(follows).count();
+        (count, Some((first, map.place(first, step.unwrap_or(1)))))
+    }
+}
 struct Slot {
     process: Box<dyn Process>,
     /// Where it comes from, if from outside.
@@ -572,6 +631,7 @@ struct Slot {
     lines: Lines,
     /// The session frames of its input, if anything moves.
     times: Option<Box<Times>>,
+    pace: Option<Box<Paced>>,
     last: u64,
     /// How long it rings on behind the end with what moves in it, and whether
     /// its key can be heard then.
@@ -645,6 +705,15 @@ impl Rack {
                 want: values.clone(),
                 on: !insert.bypass,
                 times: (insert.is_ridden()).then(|| Box::new(Times::new(late))),
+                pace: insert.follows_tempo().then(|| {
+                    Box::new(Paced {
+                        map: None,
+                        times: Times::new(late),
+                        echoes: tempo::Echo::all(spec),
+                        told: false,
+                        last: None,
+                    })
+                }),
                 lines: Lines::new(insert, spec),
                 last: NONE,
                 rings: 0.,
@@ -676,8 +745,9 @@ impl Rack {
                 slot.turned |= on != slot.on;
                 slot.on = on;
             }
+            let pace = slot.pace.as_deref();
             for (n, (want, live)) in slot.want.iter_mut().zip(&slot.live.values).enumerate() {
-                if !slot.lines.has(Some(n)) {
+                if !slot.lines.has(Some(n)) && !Slot::is_paced(pace, n) {
                     let now = f32::from_bits(live.load(Relaxed));
                     slot.turned |= now != *want;
                     *want = now;
@@ -694,8 +764,9 @@ impl Rack {
             if !slot.lines.has(None) {
                 slot.on = other.on;
             }
+            let pace = slot.pace.as_deref();
             for (n, (want, other)) in slot.want.iter_mut().zip(&other.want).enumerate() {
-                if !slot.lines.has(Some(n)) {
+                if !slot.lines.has(Some(n)) && !Slot::is_paced(pace, n) {
                     *want = *other;
                 }
             }
@@ -712,6 +783,29 @@ impl Rack {
                 feed.cues = cues.clone();
             }
         }
+    }
+    /// The tempo and the meter, for those that follow them.
+    pub fn attach_tempo(&mut self, map: &Arc<Map>) {
+        for pace in self.slots.iter_mut().filter_map(|s| s.pace.as_mut()) {
+            pace.map = Some(map.clone());
+        }
+    }
+    /// The samples of the next `run` are these frames of the session, whatever they are
+    /// counted by there.
+    pub fn place(&mut self, frames: impl Iterator<Item = i64> + Clone) {
+        for pace in self.slots.iter_mut().filter_map(|s| s.pace.as_mut()) {
+            pace.times.take(frames.clone().map(counted));
+            pace.told = true;
+        }
+    }
+    /// How long it is heard behind its last input, in seconds, if the next frame is this
+    /// one of the session and time goes on by this step. For one plug-in that nothing
+    /// but the tempo moves.
+    pub fn rings_from(&mut self, next: i64, step: i64, rate: u32) -> f64 {
+        // Counted from far enough ahead for what was set shortly before.
+        let way = (next - i64::from(rate) * step, step);
+        let slots = self.slots.iter_mut();
+        slots.map(|s| s.foresee(rate.into(), 0., rate, way)).sum()
     }
     /// Which plug-ins it is made of, and how they were prepared.
     pub fn kinds(&self) -> Vec<Kind> {
@@ -740,6 +834,7 @@ impl Rack {
             std::mem::swap(&mut a.feed, &mut b.feed);
             std::mem::swap(&mut a.lines, &mut b.lines);
             std::mem::swap(&mut a.times, &mut b.times);
+            std::mem::swap(&mut a.pace, &mut b.pace);
             std::mem::swap(&mut a.last, &mut b.last);
             std::mem::swap(&mut a.late, &mut b.late);
             std::mem::swap(&mut a.until, &mut b.until);
@@ -807,8 +902,14 @@ impl Rack {
                 times.reset();
                 slot.last = NONE;
                 slot.look(frame);
+                slot.keep_pace(frame as i64);
                 slot.steer(1.);
             }
+            if let Some(pace) = &mut slot.pace {
+                pace.times.reset();
+                pace.last = None;
+            }
+            slot.keep_pace(frame as i64);
             slot.process.reset();
             slot.dry.reset();
             if let Some(feed) = &mut slot.feed {
@@ -834,7 +935,8 @@ impl Rack {
         heard.any(|s| s.process.rings_longer())
     }
     pub fn moves(&self) -> bool {
-        self.slots.iter().any(|s| !s.lines.is_empty())
+        let moves = |s: &Slot| s.pace.is_some() || !s.lines.is_empty();
+        self.slots.iter().any(moves)
     }
     /// Work out how long what moves rings on, if input reaches this rack for
     /// `more` seconds behind the end. Not for the audio thread. The rack has to
@@ -842,7 +944,7 @@ impl Rack {
     pub fn foresee(&mut self, end: u64, more: f64, rate: u32) -> f64 {
         let mut more = more;
         for slot in &mut self.slots {
-            if slot.lines.is_empty() {
+            if slot.lines.is_empty() && slot.pace.is_none() {
                 more += if slot.sounds() {
                     slot.process.tail()
                 } else {
@@ -850,7 +952,7 @@ impl Rack {
                 };
                 continue;
             }
-            slot.rings = slot.foresee(end, more, rate);
+            slot.rings = slot.foresee(end, more, rate, (0, 1));
             more += slot.rings;
         }
         more
@@ -874,7 +976,7 @@ impl Rack {
     }
     pub fn tail(&self) -> f64 {
         let now = |s: &Slot| if s.sounds() { s.process.tail() } else { 0. };
-        let own = |s: &Slot| match (s.lines.is_empty(), s.turned) {
+        let own = |s: &Slot| match (s.lines.is_empty() && s.pace.is_none(), s.turned) {
             (true, _) => now(s),
             (false, true) => s.rings.max(now(s)),
             (false, false) => s.rings,
@@ -916,6 +1018,16 @@ impl Slot {
         let (want, on) = (&mut self.want, &mut self.on);
         self.lines.read(frame, self.spec.params, want, on);
     }
+    /// This control goes by the tempo instead.
+    fn is_paced(pace: Option<&Paced>, n: usize) -> bool {
+        pace.is_some_and(|p| p.map.is_some() && p.echoes.iter().any(|e| e.time == n))
+    }
+    /// The same for what the tempo sets.
+    fn keep_pace(&mut self, frame: i64) {
+        if let Some(pace) = &self.pace {
+            pace.set(frame, self.spec.params, &mut self.want);
+        }
+    }
     /// Whether it is ever not bypassed there.
     fn opens(&self, span: &RangeInclusive<u64>) -> bool {
         match self.lines.reach(None, span) {
@@ -925,8 +1037,9 @@ impl Slot {
     }
     /// How long it can be heard behind its last input, which comes `more` seconds
     /// after the end. Goes through the settings as playback has them, one moment
-    /// after the other.
-    fn foresee(&mut self, end: u64, more: f64, rate: u32) -> f64 {
+    /// after the other. For the tempo, they begin at this frame of the session and go
+    /// on by this step.
+    fn foresee(&mut self, end: u64, more: f64, rate: u32, (from, step): (i64, i64)) -> f64 {
         let frames = |seconds: f64| (seconds * f64::from(rate)).ceil() as u64;
         let input = end.saturating_add(frames(more));
         let last = input.saturating_add(frames(MAX_TAIL));
@@ -968,8 +1081,21 @@ impl Slot {
         let (mut heard, mut open) = (0f64, false);
         // When it was last let out, and last not bypassed.
         let mut last_two = [None::<u64>; 2];
-        for frame in self.lines.moments(first..=last, input) {
+        let mut moments = self.lines.moments(first..=last, input);
+        if let Some(map) = self.pace.as_ref().and_then(|p| p.map.as_ref()) {
+            // Backwards, the frame ahead of it is the first that differs.
+            let all = map.changes().map(|f| if step < 0 { f - 1 } else { f });
+            let all = all.filter_map(|f| u64::try_from((f - from) * step).ok());
+            let all = all.flat_map(|f| [f.saturating_sub(1), f]);
+            moments.extend(all.filter(|f| (first..=last).contains(f)));
+            moments.sort_unstable();
+            moments.dedup();
+        }
+        for frame in moments {
             self.lines.read(frame, self.spec.params, &mut set, &mut on);
+            if let Some(pace) = &self.pace {
+                pace.set(from + frame as i64 * step, self.spec.params, &mut set);
+            }
             let same = known.as_ref().filter(|k| k.0 == set[..]).map(|k| k.2);
             // Whether what is inside rings in another way from here on.
             let mut turns = false;
@@ -1079,11 +1205,36 @@ impl Slot {
                 None => times.enter(frame, audio.len()),
             }
         }
+        if let Some(pace) = &mut self.pace {
+            let count = audio.len();
+            match places {
+                _ if std::mem::take(&mut pace.told) => {}
+                Some(places) => pace
+                    .times
+                    .take(places.iter().take(count).map(|f| counted(*f as i64))),
+                None => pace.times.enter(counted(frame as i64), count),
+            }
+        }
         if let Some(feed) = &mut self.feed {
             feed.enter(frame, audio.len());
         }
         while !audio.is_empty() {
             let mut count = audio.len();
+            let (mut place, mut jumps) = (None, false);
+            if let Some(pace) = &self.pace
+                && let Some(map) = &pace.map
+            {
+                let now = &pace.times.now[from..from + count];
+                (count, place) = pace.run(map, now);
+                if let Some((frame, _)) = place {
+                    let last = pace.last;
+                    jumps = last.is_none_or(|l| (frame - l.0).abs() > 1);
+                    if jumps || last.is_some_and(|l| l.1 != map.stretch(frame)) {
+                        // Between two looks at the controls as well.
+                        self.clock = 0;
+                    }
+                }
+            }
             if let Some(times) = &self.times {
                 let now = &times.now[from..from + count];
                 // Under a hand no two have to be neighbours.
@@ -1102,6 +1253,15 @@ impl Slot {
                     self.look(now[0]);
                 }
             }
+            if let Some((frame, _)) = place.filter(|_| self.clock == 0) {
+                self.keep_pace(frame);
+                if jumps {
+                    // Only what plays on glides to its new length.
+                    let echoes = self.pace.iter().flat_map(|p| &p.echoes);
+                    echoes.for_each(|e| self.current[e.time] = self.want[e.time]);
+                    self.process.set(&self.current);
+                }
+            }
             if self.clock == 0 {
                 self.steer(0.2);
                 self.clock = TICK;
@@ -1118,12 +1278,21 @@ impl Slot {
                     fade: self.ramp,
                 });
             }
+            if self.pace.as_ref().is_some_and(|p| p.map.is_some()) {
+                self.process.pace(place.as_ref().map(|p| &p.1));
+            }
             let (part, rest) = audio.split_at_mut(count);
             let place = self.key;
             let [key, own] = [keys, own].map(|all| Some(&all.get(place?)?[from..from + count]));
             self.part(part, key, own);
             if let Some(times) = &self.times {
                 self.last = times.now[from + count - 1];
+            }
+            if let Some(pace) = &mut self.pace
+                && let Some(map) = &pace.map
+                && let Some(frame) = frame_of(pace.times.now[from + count - 1])
+            {
+                pace.last = Some((frame, map.stretch(frame)));
             }
             self.clock -= count;
             from += count;
