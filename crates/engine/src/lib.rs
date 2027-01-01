@@ -840,20 +840,28 @@ impl Session {
         scales: &[(u64, u16)],
         room: &mut usize,
         later: i64,
-    ) -> Result<(Vec<midi::Note>, plugins::Cues)> {
+    ) -> Result<(Vec<midi::Note>, plugins::Both)> {
         if !self.is_active(track) {
             return Ok(Default::default());
         }
         let inserts = &self.tracks[track].inserts;
         let notes = self.played_notes(track, score, scales, room)?;
+        let both = [false, true].map(|others| {
+            let mut own = inserts.iter().filter(|i| i.hears_all() == others);
+            let plays = own.clone().any(plugins::Insert::plays);
+            if own.next().is_none() || !others && !plays {
+                return Ok(Default::default());
+            }
+            match plugins::cues(self, track, &notes, score, later, others) {
+                // What an effect of others may go by does not keep the track from playing.
+                Err(_) if !plays => Ok(Default::default()),
+                cues => cues,
+            }
+        });
+        let [ours, others] = both;
         let plays = inserts.iter().any(plugins::Insert::plays);
-        if !plays && !inserts.iter().any(plugins::Insert::hears_notes) {
-            return Ok((notes, Default::default()));
-        }
-        // Ours takes no pedal, so its notes are as long as that holds them.
-        let whole = !inserts.iter().any(|i| i.foreign.is_none() && i.plays());
-        let cues = plugins::cues(self, track, &notes, score, later, whole)?;
-        Ok((if plays { vec![] } else { notes }, cues))
+        let notes = if plays { vec![] } else { notes };
+        Ok((notes, [ours?, others?]))
     }
     /// After edits that take something away. That can ask for more as well, but
     /// a session that was too much already may only get lighter.

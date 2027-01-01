@@ -45,8 +45,13 @@ struct Hands {
 impl Hands {
     fn take(&mut self, act: Act) {
         match act {
-            Act::Bend(channel, x) => self.bend[usize::from(channel & 15)] = x.into(),
-            Act::Wheel(channel, x) => self.wheel[usize::from(channel & 15)] = x.into(),
+            Act::Bend(channel, x) => {
+                let at = (f32::from(x) - 8192.) / 8191.;
+                self.bend[usize::from(channel & 15)] = at.max(-1.).into();
+            }
+            Act::Control(channel, 1, x) => {
+                self.wheel[usize::from(channel & 15)] = (f32::from(x) / 127.).into();
+            }
             _ => {}
         }
     }
