@@ -783,7 +783,12 @@ impl Stage {
             if let Some(p) = &mut self.leaving {
                 let old = &mut other[..count];
                 gear.turn_to(false, true);
-                p.fill(old, &[]);
+                let input = if p.blend.is_some_and(|b| b.outgoing) {
+                    feeds
+                } else {
+                    &[]
+                };
+                p.fill(old, input);
                 for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
                     *x += old;
                 }
@@ -1034,7 +1039,15 @@ impl Out {
     /// until the new one starts, even if it is dropped before.
     /// What that one has left of its count-off goes on unchanged.
     pub fn follow(&mut self, player: Player, last: &mut Playback) -> Result<Playback> {
-        let (follows, count) = (Some(last.ctrl.clone()), Count::default());
+        self.following(player, last, false)
+    }
+    pub fn following(
+        &mut self,
+        player: Player,
+        last: &mut Playback,
+        edit: bool,
+    ) -> Result<Playback> {
+        let (follows, count) = (Some((last.ctrl.clone(), edit)), Count::default());
         let mut next = self.take_on(player, None, None, follows, count, false)?;
         next.count = last.count.take();
         last.followed = true;
@@ -1045,7 +1058,7 @@ impl Out {
         mut player: Player,
         clock: Option<Arc<Clock>>,
         cue: Option<Cue>,
-        follows: Option<Arc<Control>>,
+        follows: Option<(Arc<Control>, bool)>,
         count: Count,
         aside: bool,
     ) -> Result<Playback> {
@@ -1056,6 +1069,7 @@ impl Out {
         player.stream()?;
         self.late[0] = self.late[0].max(player.latency());
         self.encode(self.coded)?;
+        let (follows, edit) = follows.map_or((None, false), |(last, edit)| (Some(last), edit));
         let halt = follows.as_ref().map(|last| last.halt.clone());
         // It goes on with what the last one has left of its count-off.
         let left = follows.as_ref().map(|last| last.waits.load(Relaxed));
@@ -1068,6 +1082,7 @@ impl Out {
         };
         let playback = Playback {
             ctrl: Arc::new(ctrl),
+            latency: player.latency(),
             mixer: player.mixer(),
             inserts: player.controls(),
             line: self.line.clone(),
@@ -1081,6 +1096,7 @@ impl Out {
         let mut program = Renderer::new(player, playback.ctrl.clone(), clock);
         program.player.expect_curves()?;
         program.follows = follows;
+        program.edit = edit;
         program.cue = cue;
         program.aside = aside;
         program.coded = self.codings;
@@ -1215,6 +1231,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
 
 /// One player on an open output. It fades out when this is dropped.
 pub struct Playback {
+    pub latency: usize,
     pub ctrl: Arc<Control>,
     pub mixer: Mixer,
     pub inserts: brotools_engine::plugins::Controls,
