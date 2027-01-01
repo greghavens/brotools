@@ -535,7 +535,7 @@ fn controls(
 }
 /// The Start key means this lane alone.
 fn alone(ui: &egui::Ui) -> bool {
-    let held = ui.input(|i| i.modifiers);
+    let held = ui.input(window::mouse_keys);
     start::is_held(held) && !held.command
 }
 fn paint(
