@@ -458,7 +458,7 @@ impl Kit {
 /// What a hand did in the window goes on in its order.
 fn pass(core: &Core, talk: &Talk) {
     for hand in core.handler.take() {
-        talk.say(Said::Hand(hand));
+        talk.hand(hand);
     }
 }
 /// What the main thread does for the audio again and again: it has the controller hear of
@@ -673,18 +673,7 @@ impl Audio {
             }
         }
         let core = self.core();
-        if !values.is_empty() {
-            let [i, o] = &mut self.buses;
-            let all = [&self.kit.changes, &self.kit.said];
-            // One that does not take them without audio gets them with the first block.
-            if core
-                .processor
-                .process((0, 0), [i, o], all, &mut self.context)
-            {
-                self.kit.changes.clear();
-            }
-            self.heard();
-        }
+        self.pass_on();
         // It was made a moment ago, so a new start is all that it can want.
         let again = core.handler.again.fetch_and(!RELOAD, Relaxed);
         let latency = there(&self.main, move || core.processor.latency())?;
@@ -692,6 +681,21 @@ impl Audio {
             self.restart()?;
         }
         Ok(())
+    }
+    /// The processor gets what was set without audio. One that does not take it gets it with
+    /// the next block.
+    fn pass_on(&mut self) {
+        if self.kit.changes.is_empty() {
+            return;
+        }
+        let core = self.core();
+        let [i, o] = &mut self.buses;
+        let all = [&self.kit.changes, &self.kit.said];
+        let context = &mut self.context;
+        if core.processor.process((0, 0), [i, o], all, context) {
+            self.kit.changes.clear();
+        }
+        self.heard();
     }
     fn restart(&mut self) -> Result<()> {
         let core = self.core();
@@ -801,7 +805,21 @@ impl Audio {
         match hand {
             HandMove::To(id, value) => {
                 self.kit.changes.set(id, value);
-                return self.moved(id, value);
+                // One that nobody begins or ends is a short touch by itself.
+                let brief = self.line.open && at(id).is_none();
+                if !brief {
+                    return self.moved(id, value);
+                }
+                let count = self.news.len();
+                self.news.push(News::Hand(HandMove::On(id)));
+                self.held.push(id);
+                self.moved(id, value);
+                self.held.pop();
+                match self.news.len() > count + 1 {
+                    true => self.news.push(News::Hand(HandMove::Off(id))),
+                    false => _ = self.news.pop(),
+                }
+                return;
             }
             HandMove::On(id) if at(id).is_none() && self.held.len() < KNOBS => self.held.push(id),
             HandMove::Off(id) => match at(id) {
@@ -912,6 +930,7 @@ impl Unit for Audio {
         self.broken = self.restart().err().map(|e| e.to_string());
     }
     fn save(&mut self) {
+        self.pass_on();
         let (answer, answered) = sync_channel(1);
         let (core, kit) = (self.core(), self.kit.clone());
         let call = Box::new(move || {
@@ -939,7 +958,7 @@ impl Unit for Audio {
         for _ in 0..TAKES {
             match self.line.said() {
                 None => break,
-                Some(Said::Hand(hand)) => self.hand(hand),
+                Some(Said::Hand(_, hand)) => self.hand(hand),
                 Some(Said::Pane(number, pane)) => {
                     if pane != Pane::Open {
                         self.held.clear();
