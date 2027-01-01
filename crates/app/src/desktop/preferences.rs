@@ -247,6 +247,7 @@ pub(super) struct Preferences {
     pub filter: input_filter::Filter,
     pub rename: names::Slots,
     pub bounce: [Option<freeze::Preset>; 5],
+    pub effects: [Option<brotools_engine::ClipEffects>; 5],
     pub crossfades: [Option<FadePreset>; 5],
     pub dynamic: bool,
     pub tool_lock: bool,
@@ -330,6 +331,12 @@ impl Preferences {
         let marker = &saved["operation"][MARKER];
         self.stays = !marker.as_bool().unwrap_or(!self.stays);
         let own = |name: &str, now| saved["operation"][name].as_bool().unwrap_or(now);
+        for (i, slot) in self.effects.iter_mut().enumerate() {
+            let value = saved["clip_effects"][&(i + 1).to_string()].clone();
+            *slot = serde_json::from_value::<brotools_engine::ClipEffects>(value)
+                .ok()
+                .filter(|fx| fx.validate().is_ok());
+        }
         for (i, slot) in self.crossfades.iter_mut().enumerate() {
             *slot = serde_json::from_value(saved["crossfades"][&(i + 1).to_string()].clone()).ok();
         }
