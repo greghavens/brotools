@@ -760,11 +760,11 @@ impl Instance {
             ids.len() as u32,
         )
     }
-    /// Sets a control, from the next block on.
-    pub fn set(&self, id: u32, value: f32) -> Result<()> {
+    /// Sets a control, from this frame of the next block on.
+    pub fn set(&self, id: u32, value: f32, at: u32) -> Result<()> {
         // SAFETY: the unit is there. This may be called from any thread.
         #[allow(unsafe_code)]
-        let status = unsafe { AudioUnitSetParameter(self.unit, id, GLOBAL, 0, value, 0) };
+        let status = unsafe { AudioUnitSetParameter(self.unit, id, GLOBAL, 0, value, at) };
         good(status, "a control cannot be set")
     }
 

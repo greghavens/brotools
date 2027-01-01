@@ -257,7 +257,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         // Ahead of the start, as its delay can depend on them. They keep to the same rule
         // as those that a hand moves.
         for (id, value) in accepted(&core.knobs().0, &values) {
-            core.unit.set(id, value as f32)?;
+            core.unit.set(id, value as f32, 0)?;
         }
         let channels = core.start()?;
         // All that it has told of until now is in what follows.
@@ -330,9 +330,12 @@ impl Unit for Audio {
         self.omitted
     }
     fn set(&mut self, id: u32, value: f64) {
+        self.ride(id, 0, value);
+    }
+    fn ride(&mut self, id: u32, at: usize, value: f64) {
         let core = self.core();
         for (id, value) in accepted(&self.knobs, &[(id, value)]) {
-            if let Err(e) = core.unit.set(id, value as f32) {
+            if let Err(e) = core.unit.set(id, value as f32, at as u32) {
                 eprintln!("brotools-plugin-helper: {e}");
                 continue;
             }
