@@ -211,7 +211,14 @@ impl<P: Ports> Driver<P> {
             // What arrived before a fault still counts.
             match &mut heard {
                 Some(heard) => heard.extend(&bytes),
-                None => gate(&mut || self.surface.receive(unit, &bytes, now)),
+                None => {
+                    gate(&mut || self.surface.receive(unit, &bytes, now));
+                    // An answer to that does not wait for the next drawing.
+                    let answer = self.surface.output(unit);
+                    if state.is_ok() && !answer.is_empty() {
+                        state = port.write(&answer);
+                    }
+                }
             }
             if self.surface.answered(unit) {
                 line.answered = now;
