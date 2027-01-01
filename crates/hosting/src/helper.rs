@@ -2,6 +2,7 @@
 use super::{
     Result, Unit,
     clap::Told,
+    notes::Voices,
     table::{Stamp, Table},
     units::{self, Door},
     wire::{
@@ -318,6 +319,7 @@ struct Desk {
     /// Where automation has its controls.
     driven: Driven,
     hands: Hands,
+    voices: Voices,
     /// The plug-in has its window open.
     open: bool,
     /// Used again for each look.
@@ -585,6 +587,7 @@ fn play(
         edit: 0,
         hands: Hands::new(&table),
         driven: Driven::new(table),
+        voices: Voices::new(),
         open: false,
         news: Vec::with_capacity(KNOBS),
     };
@@ -662,6 +665,7 @@ fn play(
             }
             Ask::Anew => {
                 desk.driven.leave(&mut *unit, &desk.hands);
+                desk.voices.hush(0, &mut *unit);
                 continue;
             }
             Ask::End => return desk.close(&mut *unit, asks, to),
@@ -672,10 +676,13 @@ fn play(
         let next = (block.turn, block.number.wrapping_add(1));
         if last.replace(next).is_some_and(|l| !follows(l)) {
             unit.reset();
+            // Most let go of all by that, and the others are told.
+            desk.voices.hush(0, &mut *unit);
         }
         desk.driven.ride(&mut *unit, &block.rides, &mut desk.hands);
         unit.place(&block.places);
         unit.hear(block.key.as_ref());
+        desk.voices.take(&block.notes, &mut *unit);
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
             return refuse(to, e.to_string());

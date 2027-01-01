@@ -3,6 +3,7 @@
 use super::{
     Frame, Result,
     helper::News,
+    notes::Strike,
     table::{Stamp, Table},
     wire::{Ask, BLOCK, HandMove, Kind, Knob, Pane, Places, STATE, Saved, Show},
 };
@@ -60,6 +61,12 @@ pub trait Unit: Send {
     }
     /// What the key input gets with the next `run`. Nothing is silence.
     fn hear(&mut self, _: Option<&[Frame; BLOCK]>) {}
+    /// A note or a controller, for the next `run`. They come in the order of their samples.
+    fn strike(&mut self, _: &Strike) {}
+    /// Whether it gets controllers, and with them the pedal, and knows what that does.
+    fn knows_pedal(&self) -> bool {
+        true
+    }
     /// Why it cannot go on, whether it plays or not. It is asked again and again.
     fn check(&self) -> Result<()> {
         Ok(())
