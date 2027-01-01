@@ -12,6 +12,11 @@ pub(super) enum Pad {
     Digit(u8),
     Point,
     Enter,
+    /// These count only behind a point.
+    Plus,
+    Minus,
+    Star,
+    Slash,
 }
 /// What the keys mean, as `start` places them.
 const PADS: [(Key, Pad); 12] = [
@@ -61,6 +66,8 @@ pub(super) struct Keypad {
     pub choices: Choices,
     /// The number of a location as far as it is typed, and when that was.
     typed: Option<(String, f64)>,
+    /// Plus and Minus were the last, and go on from there.
+    walks: Option<f64>,
     /// A dialog was open as this frame began, or as the key at hand went down.
     /// What answers it is not for us, and it holds back a recording until the next
     /// frame. So was a take, which can land before its keys are heard.
@@ -98,6 +105,7 @@ fn pad(event: &egui::Event) -> Option<(Pad, bool)> {
         // Which can be a comma.
         Pad::Point => *key != Key::Delete,
         Pad::Enter => true,
+        Pad::Plus | Pad::Minus | Pad::Star | Pad::Slash => false,
     };
     (means && modifiers.is_none()).then_some((pad, *repeat))
 }
@@ -376,6 +384,29 @@ pub(super) fn wait(ctx: &egui::Context, own: impl Fn(&egui::Event) -> bool) {
         ctx.request_repaint();
     }
 }
+/// A key behind the point or a number of the keypad, for the locations and the window
+/// configurations. Some of them are only known by what they type.
+fn behind(event: &egui::Event) -> Option<Pad> {
+    match event {
+        egui::Event::Text(text) if text == "*" => Some(Pad::Star),
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } if modifiers.is_none() => match key {
+            Key::Plus => Some(Pad::Plus),
+            Key::Minus => Some(Pad::Minus),
+            Key::Slash => Some(Pad::Slash),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn open_id() -> egui::Id {
+    egui::Id::new("a number of the keypad waits")
+}
 fn take(ctx: &egui::Context, enter: bool) {
     let window = ctx.input_mut(|i| {
         let new = |e: &egui::Event| matches!(e, egui::Event::Key { repeat: false, .. });
@@ -401,16 +432,30 @@ fn take(ctx: &egui::Context, enter: bool) {
     let mut guards = Guards::new(ctx);
     let mut new = vec![];
     untype(ctx);
+    // A number can begin and end in one frame.
+    let mut open = ctx.data(|d| d.get_temp(open_id())).unwrap_or(false);
+    let mut typed = false;
     ctx.input_mut(|i| {
         i.events.retain(|e| match pad(e) {
+            // What it types goes with the key that was taken.
+            _ if std::mem::take(&mut typed) && matches!(e, egui::Event::Text(_)) => false,
             Some((Pad::Enter, _)) if !enter => true,
             Some((pad, repeat)) => {
+                open |= pad == Pad::Point;
                 if !repeat {
                     new.push((pad, guards.of(e)));
                 }
                 false
             }
-            None => true,
+            None => match behind(e).filter(|_| open) {
+                Some(pad) => {
+                    typed = pad != Pad::Star;
+                    open = matches!(pad, Pad::Plus | Pad::Minus);
+                    new.push((pad, guards.of(e)));
+                    false
+                }
+                None => true,
+            },
         });
     });
     if !new.is_empty() {
@@ -431,6 +476,12 @@ impl Studio {
         };
         ctx.data_mut(|d| d.insert_temp(held_id(), self.keypad.held));
         tell_lock(ctx, self.locked().is_some());
+        let now = ctx.input(|i| i.time);
+        let typed = self.keypad.typed.as_ref().map(|t| t.1);
+        let waits = typed
+            .or(self.keypad.walks)
+            .is_some_and(|at| now - at <= REST);
+        ctx.data_mut(|d| d.insert_temp(open_id(), waits));
     }
     fn records_now(&self) -> bool {
         self.recording.is_some() || self.tape.live.is_some()
@@ -462,6 +513,7 @@ impl Studio {
         let typed = self.keypad.typed.take();
         // Also where it leads nowhere, or its digits would do something else.
         let typed = typed.filter(|t| now - t.1 <= REST).map(|t| t.0);
+        let walks = self.keypad.walks.take().is_some_and(|at| now - at <= REST);
         match (mode, pad, typed) {
             (Mode::Classic, Pad::Digit(n), typed) => {
                 self.keep_typing(typed.unwrap_or_default(), n, now);
@@ -471,10 +523,37 @@ impl Studio {
             (_, Pad::Point, Some(typed)) if !typed.is_empty() => {
                 self.recall_number(&typed, free);
             }
-            (Mode::Transport, Pad::Point, _) => {
+            // Once more for the one that was recalled last.
+            (_, Pad::Point, Some(_)) if self.memory.current.is_some() => {
+                let number = self.memory.current.unwrap_or_default();
+                self.recall_number(&number.to_string(), free);
+            }
+            (_, Pad::Point, _) => {
                 self.keypad.typed = Some((String::new(), now));
             }
-            (Mode::Classic, Pad::Point, _) => {}
+            (_, Pad::Plus | Pad::Minus, typed) => {
+                if let Some(typed) = &typed
+                    && let Ok(number) = typed.parse()
+                {
+                    self.memory.current = Some(number);
+                }
+                if walks || typed.is_some() {
+                    self.recall_beside(pad == Pad::Minus, free);
+                    self.keypad.walks = Some(now);
+                }
+            }
+            (_, Pad::Star | Pad::Slash, Some(typed)) => {
+                // None of them has a longer number.
+                let number = typed.parse::<u8>().unwrap_or(u8::MAX);
+                if free {
+                    self.configure(match (pad, number) {
+                        (Pad::Slash, n) => configurations::Ask::Store(n),
+                        (_, 0) => configurations::Ask::Undo,
+                        (_, n) => configurations::Ask::Recall(n),
+                    });
+                }
+            }
+            (_, Pad::Star | Pad::Slash, None) => {}
             // A number was begun, and is given up.
             (_, Pad::Enter, Some(typed)) if !typed.is_empty() => {}
             (Mode::Transport, Pad::Enter, None) if apart => self.play_key(free),
