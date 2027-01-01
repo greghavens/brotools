@@ -13,8 +13,8 @@ const GRAY: C = C::from_rgb(120, 120, 120);
 pub(super) struct Delays {
     seen: Option<(u64, brotools_engine::SourceStamp)>,
     pub now: Timing,
-    over: bool,
-    unavailable: bool,
+    pub(super) over: bool,
+    pub(super) unavailable: bool,
     pub draft: Option<Draft>,
 }
 /// An offset that a hand is on. It goes to its own track once the hand is gone,
@@ -90,7 +90,7 @@ impl Studio {
         }
         let made = self.doc.as_ref().map(|d| d.timing(&self.pool));
         // What cannot play says so elsewhere.
-        self.delays.unavailable = matches!(made, Some(Err(_)));
+        self.delays.unavailable = made.as_ref().is_some_and(Result::is_err);
         self.delays.now = made.and_then(|t| t.ok()).unwrap_or_default();
         self.delays.over = self.doc.as_ref().is_some_and(|doc| {
             self.delays
