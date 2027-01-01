@@ -76,7 +76,8 @@ impl Editors {
     pub fn sweep(&mut self) {
         self.ringing.retain(|(p, since)| {
             let over = p.ctrl.done.load(Relaxed) || p.failed();
-            !over && since.elapsed() < Duration::from_secs(8)
+            let looping = p.looping_preview && !p.ctrl.retire.load(Relaxed);
+            !over && (looping || since.elapsed() < Duration::from_secs(8))
         });
     }
     /// Another session has other tracks.
