@@ -417,6 +417,11 @@ fn mixed_clip_groups_keep_their_edges_when_time_changes() -> Result<()> {
     doc.group_clips(&[0, 1].into(), 0..32 * 24000, Some("Band"))?;
     doc.settle(Some(&before))?;
     let check = |s: &Session, expected: u64| {
+        let whole = s.whole_clips(&[(0, 0)].into()).unwrap();
+        assert_eq!(
+            whole.len(),
+            s.tracks.iter().map(|t| t.clips.len()).sum::<usize>()
+        );
         for track in &s.tracks {
             for clip in &track.clips {
                 assert_eq!(clip.props.groups.len(), 2);
@@ -434,6 +439,24 @@ fn mixed_clip_groups_keep_their_edges_when_time_changes() -> Result<()> {
     cut.settle(Some(&doc))?;
     check(&cut, 24 * 24000);
     assert_eq!(notes(&cut).len(), 24);
+    let loaded: Session = serde_json::from_slice(&serde_json::to_vec(&cut)?)?;
+    check(&loaded, 24 * 24000);
+    let mut inserted = doc.clone();
+    inserted.insert_time(at(3, 1), at(5, 1), None, ALL)?;
+    inserted.settle(Some(&doc))?;
+    check(&inserted, 40 * 24000);
+    assert_eq!(notes(&inserted).len(), 32);
+    let mut samples = doc.clone();
+    samples.cut_frames(
+        8 * 24000..16 * 24000,
+        Shifts {
+            rulers: true,
+            notes: true,
+            samples: true,
+        },
+    )?;
+    samples.settle(Some(&doc))?;
+    check(&samples, 24 * 24000);
     Ok(())
 }
 
