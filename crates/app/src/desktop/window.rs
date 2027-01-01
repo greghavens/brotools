@@ -108,6 +108,26 @@ pub(super) fn placed(
         })
     })
 }
+/// Where a floating window is, and its size.
+pub(super) fn place_of(ctx: &egui::Context, id: egui::Id) -> Option<(egui::Pos2, egui::Vec2)> {
+    floating(ctx, |f| f.places.get(&id).map(|p| (p.1, p.2)))
+}
+/// Puts one there, which may be open already.
+pub(super) fn put(ctx: &egui::Context, id: egui::Id, (at, size): (egui::Pos2, egui::Vec2)) {
+    floating(ctx, |f| {
+        let asked = f.places.get(&id).map_or(size, |p| p.0);
+        f.kept.insert(id, (asked, at, size));
+    });
+    put_at(ctx, egui::ViewportId(id), (at, size));
+}
+pub(super) fn put_at(
+    ctx: &egui::Context,
+    id: egui::ViewportId,
+    (at, size): (egui::Pos2, egui::Vec2),
+) {
+    ctx.send_viewport_cmd_to(id, egui::ViewportCommand::OuterPosition(at));
+    ctx.send_viewport_cmd_to(id, egui::ViewportCommand::InnerSize(size));
+}
 /// From within it, where it is now.
 pub(super) fn note_place(ctx: &egui::Context, id: egui::Id, size: egui::Vec2) {
     let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
