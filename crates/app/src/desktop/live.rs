@@ -750,7 +750,8 @@ pub(super) fn pause_key(i: &mut egui::InputState) -> bool {
 fn went_down(i: &mut egui::InputState, held: egui::Modifiers, own: egui::Key) -> bool {
     let same = |m: egui::Modifiers| match start::is_held(m) || start::is_held(held) {
         true => start::exact(m, held),
-        false => m.matches_logically(held),
+        // With Shift it takes the video online, and comes ahead.
+        false => m.matches_logically(held) && !(own == egui::Key::J && m.shift),
     };
     let mut down = false;
     i.events.retain(|event| match event {
