@@ -1,6 +1,6 @@
 //! Saved plug-in controls, translated into the controls of our own processors.
 use super::mixer::Slot;
-use brotools_engine::plugins::{Insert, Param, spec};
+use brotools_engine::plugins::{Insert, PTX_MAKER, Param, spec};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -51,7 +51,7 @@ const AMPLIFIER: &[Row] = &[
 pub(super) fn scale(to: &Insert, is: impl Fn(&Scale) -> bool) -> Option<Scale> {
     let who = to.compatibility.as_ref()?;
     let rows = match (who.manufacturer.as_str(), who.product.as_str()) {
-        ("AVID", "ChSt") => STRIP,
+        (PTX_MAKER, "ChSt") => STRIP,
         ("Digi", "dn3c") => COMPRESSOR,
         ("Digi", "Elmk") => AMPLIFIER,
         _ => return None,
@@ -1674,7 +1674,7 @@ mod tests {
             near(&insert, "a_high", 127.);
             near(&insert, "attack", 0.);
         }
-        let mut insert = stand_in("AVID", "AVPC");
+        let mut insert = stand_in(PTX_MAKER, "AVPC");
         let text = b"{\"dependencies\":{\"blob\":\"Tiny_Pluck.blob\"}}".to_vec();
         let unread = apply(&state_of(&[(b"juce", text)]), &mut insert);
         assert!(told(&unread, "all settings"));
@@ -1713,7 +1713,7 @@ mod tests {
             .iter()
             .map(|(n, v)| (n.as_str(), *v))
             .collect::<Vec<_>>();
-        let mut insert = stand_in("AVID", "NtSt");
+        let mut insert = stand_in(PTX_MAKER, "NtSt");
         assert!(apply(&slot(&saved), &mut insert).is_empty());
         for (id, want) in [
             ("note_2", 1.),
@@ -1758,7 +1758,7 @@ mod tests {
         }
         // Missing switches keep our defaults.
         let saved = [("l_Note_Control_1_NoteOffset", 3.)];
-        let mut stack = stand_in("AVID", "NtSt");
+        let mut stack = stand_in(PTX_MAKER, "NtSt");
         let unread = apply(&slot(&saved), &mut stack);
         near(&stack, "note_1", 1.);
         assert!(told(&unread, "l_Note_Control_1_Enabled"));
@@ -1807,7 +1807,7 @@ mod tests {
             assert_eq!(!unread.is_empty(), told, "{more} bytes more: {unread:?}");
         }
         // Equalizer bands stay on when nothing says otherwise.
-        let mut strip = stand_in("AVID", "ChSt");
+        let mut strip = stand_in(PTX_MAKER, "ChSt");
         let unread = apply(&slot(&[("d_EQ Low Gain", 3.)]), &mut strip);
         assert!(told(&unread, "EQ On/Off") && told(&unread, "EQ Low In/Out"));
         for on in ["lf_on", "comp_on", "gate_on"] {
@@ -1828,7 +1828,7 @@ mod tests {
         let unread = apply(&slot(&[("l_lfrg", 0.)]), &mut eq);
         assert!(!told(&unread, "lfrg"));
         near(&eq, "lf_type", 1.);
-        let mut strip = stand_in("AVID", "ChSt");
+        let mut strip = stand_in(PTX_MAKER, "ChSt");
         let loose = [("d_Filter 1 Frequency", 80.), ("d_Filter 1 Q", 2.)];
         let unread = apply(&slot(&loose), &mut strip);
         assert!(told(&unread, "Filter 1 Q"));
