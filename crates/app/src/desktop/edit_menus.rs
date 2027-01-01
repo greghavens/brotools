@@ -554,6 +554,14 @@ impl Studio {
             }
         });
         ui.menu_button("Fades", |ui| {
+            p.item(
+                ui,
+                self.selection.is_some(),
+                "Crossfade…",
+                "",
+                Do::Ask(Studio::ask_crossfade),
+            );
+            ui.separator();
             for (batch, label) in [(false, "Create"), (true, "Create on Track")] {
                 for (shape, name) in usual::SHAPES {
                     let on = self.selection.is_some();
