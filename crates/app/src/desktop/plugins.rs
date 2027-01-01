@@ -383,7 +383,7 @@ pub(super) enum Change {
     Key(usize, Option<String>),
     Sound(usize, Option<Impulse>),
     Structural(usize, &'static Param, f32),
-    Settings(usize, Params),
+    Settings(usize, Params, Option<Box<Sequence>>),
     /// The same plug-in of somebody else with other settings.
     Hosted(usize, Box<Insert>),
     /// The patterns of the drum machine.
@@ -494,10 +494,17 @@ impl Studio {
                 insert.set(p, *value);
                 Some((*i, insert))
             }
-            Change::Settings(i, params) => {
+            Change::Settings(i, params, sequence) => {
                 let insert = next.tracks[track].inserts[*i].clone();
                 let params = params.clone();
-                Some((*i, Insert { params, ..insert }))
+                Some((
+                    *i,
+                    Insert {
+                        params,
+                        sequence: sequence.clone(),
+                        ..insert
+                    },
+                ))
             }
             _ => None,
         };
@@ -597,7 +604,13 @@ impl Studio {
     }
     /// Take up other settings. Those heard one after the other in timed
     /// listening are one step to undo.
-    fn settle(&mut self, rack: &Rack, params: Params, timed: bool) -> Result<()> {
+    fn settle(
+        &mut self,
+        rack: &Rack,
+        params: Params,
+        sequence: Option<Box<Sequence>>,
+        timed: bool,
+    ) -> Result<()> {
         self.commit_pending_mix();
         let now = self.history.revision();
         let began = self.rack.audition.filter(|a| timed && a.0 == rack.id);
@@ -606,8 +619,8 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let insert = &doc.tracks[rack.track].inserts[rack.slot];
         let reshapes = spec(&insert.plugin).is_some_and(|s| presets::reshapes(s, insert, &params));
-        if reshapes {
-            let before = self.reshape(rack.track, Change::Settings(rack.slot, params))?;
+        if reshapes || insert.sequence != sequence {
+            let before = self.reshape(rack.track, Change::Settings(rack.slot, params, sequence))?;
             if let Some(before) = before.filter(|_| !goes_on) {
                 self.history.record(before);
             }
@@ -973,13 +986,16 @@ impl Studio {
         let insert = track.inserts.get(slot).ok_or("choose a plug-in first")?;
         let s = spec(&insert.plugin).ok_or("this plug-in is not available here")?;
         let now = insert.params.clone();
+        let steps = insert.sequence.clone();
+        let empty = Sequence::default();
+        let saved_steps = (s.id == "drums").then(|| steps.as_deref().unwrap_or(&empty));
         let mut origin = origin.ok_or("choose a plug-in first")?;
         let shelf = &mut self.rack.shelf;
         let (mut taken, mut timed) = (None, false);
         match wish {
             Wish::Compare => {
-                let params = origin.compare(&now);
-                self.settle(rack, params, false)?;
+                let (params, sequence) = origin.compare(&now, &steps);
+                self.settle(rack, params, sequence, false)?;
             }
             Wish::Take(preset) => taken = Some(preset),
             Wish::Hear(preset) => {
@@ -1011,7 +1027,7 @@ impl Studio {
                 return Ok(true);
             }
             Wish::Save if origin.file().is_some() => {
-                match shelf.save(s, &origin.preset, &now) {
+                match shelf.replace(s, &origin.preset, &now, saved_steps) {
                     Ok(saved) => origin = Shelf::start(s.id, saved),
                     // Another name keeps both.
                     Err(e) => {
@@ -1026,7 +1042,10 @@ impl Studio {
             }
             Wish::Save | Wish::SaveAs => match &rack.question {
                 Some(Question::Name { typed, .. }) => {
-                    origin = Shelf::start(s.id, shelf.save_as(s, typed, &now, session)?);
+                    origin = Shelf::start(
+                        s.id,
+                        shelf.add(s, typed, &now, saved_steps, false, session)?,
+                    );
                     rack.question = None;
                     self.status = format!("Saved {}", origin.preset.name);
                 }
@@ -1046,7 +1065,7 @@ impl Studio {
             Wish::Paste => {
                 let params = shelf.copied(s).cloned();
                 let params = params.ok_or("copy settings of this plug-in first")?;
-                self.settle(rack, params, false)?;
+                self.settle(rack, params, steps.clone(), false)?;
                 return Ok(true);
             }
             Wish::Import => {
@@ -1090,7 +1109,12 @@ impl Studio {
             _ => return Ok(true),
         }
         if let Some(preset) = taken {
-            self.settle(rack, preset.params.clone(), timed)?;
+            self.settle(
+                rack,
+                preset.params.clone(),
+                preset.sequence.clone().or(steps),
+                timed,
+            )?;
             origin = Shelf::start(s.id, preset);
         }
         self.rack.shelf.came_from((at, slot), origin);
@@ -1431,7 +1455,7 @@ impl Look<'_> {
                 }
             });
         });
-        let edited = origin.edited(&insert.params);
+        let edited = origin.edited(&insert.params, insert.sequence.as_deref());
         // An asterisk, since the interface font has no italics to show an edit.
         let shown = match edited {
             true => format!("{} *", preset.name),
@@ -1475,7 +1499,7 @@ impl Look<'_> {
             "Switch between the saved and the edited settings",
         );
         let face = face.lit(edited, PICKED);
-        let face = face.enabled(origin.comparable(&insert.params));
+        let face = face.enabled(origin.comparable(&insert.params, insert.sequence.as_deref()));
         if plate(ui, at(38., 191., 17., 60.), face, "Compare").clicked() {
             wish = Some(Wish::Compare);
         }
@@ -2000,7 +2024,7 @@ mod tests {
         assert!(both(&desk).iter().all(|p| p["look_ahead"] == 1.));
         let params = Params::from([("threshold".into(), -30.)]);
         desk.studio
-            .change_chain(0, Change::Settings(0, params.clone()))?;
+            .change_chain(0, Change::Settings(0, params.clone(), None))?;
         assert_eq!(both(&desk), [params.clone(), params]);
         assert_eq!(desk.studio.history.done(), steps + 2);
         Ok(())
