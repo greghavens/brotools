@@ -62,38 +62,61 @@ def pages(client, protocol, method, field, **parameters):
 
 
 def bind_sources(snapshot, audio_folder):
-    """Bind the snapshot to a user-selected flat folder on the reference host."""
-    table = {}
-    for entry in audio_folder.iterdir():
-        if entry.suffix.lower() not in (".wav", ".bwf") or entry.is_symlink() or not entry.is_file():
-            continue
-        table.setdefault(entry.name.lower(), []).append(entry)
+    """Bind flat WAVs and exact original paths one folder below the selected root."""
+    audio_folder = audio_folder.absolute()
     origins = {}
-    hashes = {}
-    bound = {}
+    parents = set()
     for record in snapshot["files"]:
         path = record.get("path", "")
         leaf = path.replace(chr(92), "/").rsplit("/", 1)[-1].lower()
-        if not leaf.endswith((".wav", ".bwf")):
+        if leaf.endswith((".wav", ".bwf")):
+            origins.setdefault(leaf, set()).add(path)
+            parents.add(Path(path).parent)
+
+    def recordings(folder):
+        table = {}
+        for entry in folder.iterdir():
+            if (entry.suffix.lower() in (".wav", ".bwf") and not entry.is_symlink()
+                    and entry.is_file()):
+                table.setdefault(entry.name.lower(), []).append(entry)
+        return table
+
+    tables = {audio_folder: recordings(audio_folder)}
+    for entry in audio_folder.iterdir():
+        if entry in parents and not entry.is_symlink() and not entry.is_junction() and entry.is_dir():
+            tables[entry] = recordings(entry)
+    hashes = {}
+    bound = {}
+    subfolders = {}
+    for record in snapshot["files"]:
+        path = record.get("path", "")
+        leaf = path.replace(chr(92), "/").rsplit("/", 1)[-1].lower()
+        if leaf not in origins:
             continue
         file_id = record.get("file_id")
         if not file_id or file_id in bound:
             raise ValueError("Invalid file ID while matching WAV sources")
-        if origins.setdefault(leaf, path) != path:
-            raise ValueError(f"Several original paths use {leaf}")
-        matches = table.get(leaf, [])
+        original = Path(path)
+        folder = original.parent if original.parent in tables else audio_folder
+        matches = tables[folder].get(leaf, [])
         if len(matches) != 1:
             raise ValueError(f"Expected one regular file named {leaf} in the selected folder")
-        if leaf not in hashes:
-            candidate, = matches
+        candidate, = matches
+        if (len(origins[leaf]) > 1 or folder != audio_folder) and candidate != original:
+            raise ValueError(f"Several original paths use {leaf}. Select their common parent folder.")
+        if folder != audio_folder:
+            subfolders[file_id] = candidate.parent.name
+        if candidate not in hashes:
             before = candidate.stat()
             digest = fingerprint(candidate)
             after = candidate.stat()
             if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
                     after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
                 raise ValueError(f"Media changed during capture: {leaf}")
-            hashes[leaf] = digest
-        bound[file_id] = hashes[leaf]
+            hashes[candidate] = digest
+        bound[file_id] = hashes[candidate]
+    if subfolders:
+        snapshot["source_media_subfolders"] = subfolders
     if not bound:
         raise ValueError("No WAV source IDs for media binding")
     snapshot["source_media_sha256"] = bound
