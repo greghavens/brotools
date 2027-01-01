@@ -1372,6 +1372,46 @@ fn a_bus_with_an_output_of_its_own_is_metered_during_a_preview() -> Result<()> {
     Ok(())
 }
 #[test]
+fn solo_gestures_in_edit_and_mix() -> Result<()> {
+    for view in BOTH {
+        let mut w = window(view)?;
+        w.studio.solo.momentary = true;
+        let at = w
+            .shapes(vec![])
+            .iter()
+            .filter_map(|s| match s {
+                egui::Shape::Text(t) if t.galley.text() == "S" => {
+                    Some(t.pos + t.galley.size() / 2.)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
+            .unwrap();
+        let alt = Modifiers::ALT;
+        w.run(vec![Event::PointerMoved(at)], alt);
+        w.run(vec![button(at, true, alt)], alt);
+        assert!(
+            w.studio.solo.has(0) && w.studio.solo.has(1),
+            "{view:?} {at:?}"
+        );
+        w.frame(vec![Event::WindowFocused(false)]);
+        assert!(!w.studio.solo.any());
+        w.frame(vec![button(at, false, Modifiers::NONE)]);
+        click(&mut w, at, Modifiers::COMMAND);
+        assert!(w.studio.solo.safe(0, &doc(&w).tracks[0]));
+        assert!(!w.studio.solo.any());
+        w.frame(vec![button(at, true, Modifiers::NONE)]);
+        assert!(w.studio.solo.has(0));
+        let away = pos2(500., 400.);
+        w.frame(vec![
+            Event::PointerMoved(away),
+            button(away, false, Modifiers::NONE),
+        ]);
+        assert!(!w.studio.solo.any());
+    }
+    Ok(())
+}
+#[test]
 fn momentary_solo_begins_on_press_without_a_release_click() {
     use super::super::super::{arm, solo};
     let track = Track::auxiliary("Verb".into());
