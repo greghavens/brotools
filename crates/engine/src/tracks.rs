@@ -47,6 +47,9 @@ pub struct TrackProps {
     pub file_color: Option<i16>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub comments: String,
+    /// The Pro Tools file it came from has some that could not be read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub comments_unread: bool,
     /// How its notes are shown in the Score Editor.
     #[serde(skip_serializing_if = "notation::Look::is_plain")]
     pub notation: notation::Look,
