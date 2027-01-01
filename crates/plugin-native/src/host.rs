@@ -1,9 +1,9 @@
 //! What plug-ins may ask of Bro Tools, and the main thread that makes them.
 use super::{
     audio::Clap,
-    gui::{self, Chores},
+    gui::Chores,
     load::load,
-    pane::{Pane, Tell, View},
+    pane::{Close, Pane, Said, Talk, View},
 };
 use brotools_hosting::{
     Result,
@@ -181,7 +181,7 @@ impl HostAudioPortsImpl for Own<'_> {
 impl HostGuiImpl for Shared {
     fn resize_hints_changed(&self) {}
     fn request_resize(&self, size: GuiSize) -> std::result::Result<(), HostError> {
-        *gui::lock(&self.0.chores.size) = Some(size);
+        self.0.chores.want(size);
         Ok(())
     }
     // Only a hand opens it, and it is never hidden for long.
@@ -305,7 +305,7 @@ impl Write for Limited {
     }
 }
 /// Makes the window of a plug-in, on the main thread.
-type Make = Box<dyn FnOnce() -> Result<Box<dyn View>> + Send>;
+pub(super) type Make = Box<dyn FnOnce() -> Result<Box<dyn View>> + Send>;
 /// The same with what it wishes, and later lists of its controls.
 type Opened = (Ready, Arc<Wishes>, Consumer<Arc<Table>>);
 /// What the audio thread asks of the main one.
@@ -319,8 +319,9 @@ pub(super) enum Word {
     Call(Box<dyn FnOnce() + Send>),
     /// Opens the window of the plug-in, or brings it to the front. Without a view of its own
     /// that is the one of the CLAP plug-in.
-    Show(Show, Option<Make>, Tell),
-    Hide,
+    Show(Show, Option<Make>, Talk),
+    /// Whoever asks for it is told. Without that it is the end of the plug-in.
+    Hide(Option<Close>),
     /// Done again and again, until it returns false.
     Watch(Box<dyn FnMut() -> bool + Send>),
 }
@@ -355,21 +356,25 @@ pub(super) struct One {
 #[derive(Default)]
 struct Open(Option<Pane>, Option<Box<dyn View>>);
 impl Open {
-    fn show(&mut self, own: &mut Option<One>, show: &Show, make: Option<Make>, tell: Tell) {
+    fn show(&mut self, own: &mut Option<One>, show: &Show, make: Option<Make>, talk: Talk) {
         if let Some(pane) = &mut self.0 {
             if let Some(view) = view(&mut self.1, own) {
-                pane.raise(view);
+                pane.raise(view, show.number);
             }
             return;
         }
+        let none = |why: String| talk.say(Said::Pane(show.number, Told::None(why)));
         self.1 = match make.map(|m| m()).transpose() {
             Ok(view) => view,
-            Err(e) => return tell(Told::None(e.to_string())),
+            Err(e) => return none(e.to_string()),
         };
         self.0 = match view(&mut self.1, own) {
-            Some(view) => Pane::open(view, show, tell),
-            None => return tell(Told::None("there is no plug-in".into())),
+            Some(view) => Pane::open(view, show, talk),
+            None => return none("there is no plug-in".into()),
         };
+        if self.0.is_none() {
+            self.1 = None;
+        }
     }
     fn hide(&mut self, own: &mut Option<One>) {
         if let Some((mut pane, view)) = self.0.take().zip(view(&mut self.1, own)) {
@@ -427,8 +432,13 @@ impl Main {
                     let saved = own.as_mut().map_or(Saved::Nothing, One::save);
                     let _ = answer.send(saved);
                 }
-                Ok(Word::Show(show, make, tell)) => open.show(&mut own, &show, make, tell),
-                Ok(Word::Hide) => open.hide(&mut own),
+                Ok(Word::Show(show, make, talk)) => open.show(&mut own, &show, make, talk),
+                Ok(Word::Hide(close)) => {
+                    open.hide(&mut own);
+                    if let Some(close) = close {
+                        close.done();
+                    }
+                }
                 Ok(Word::Close(audio)) => {
                     open.hide(&mut own);
                     if let Some(mut one) = own.take() {
