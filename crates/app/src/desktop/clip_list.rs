@@ -33,12 +33,14 @@ pub(super) enum By {
     Width,
     Original,
     User,
+    Rating,
 }
 /// A row as it shows.
 struct Shown {
     row: Row,
     original: Option<u64>,
     user: Option<u64>,
+    rating: Option<u8>,
     /// Its name with all that tells it from others.
     label: String,
     /// The letters of it where others go on in another way.
@@ -198,9 +200,25 @@ pub(super) enum Do {
     Batch,
     Stamp,
     SpotStamp(bool),
+    Rate(Option<u8>),
     Compact,
     ExportAudio,
     ExportDefinitions,
+}
+fn rating_menu(ui: &mut egui::Ui, mut pick: impl FnMut(Do)) {
+    ui.menu_button("Rating", |ui| {
+        for n in (0..=5).rev() {
+            let label = match n {
+                0 => "Clear Rating".to_owned(),
+                1 => "1 star".to_owned(),
+                _ => format!("{n} stars"),
+            };
+            if ui.button(label).clicked() {
+                pick(Do::Rate((n != 0).then_some(n)));
+                ui.close();
+            }
+        }
+    });
 }
 impl Bin {
     /// Another session has other clips. How the list shows them stays.
@@ -307,7 +325,11 @@ impl Bin {
                     })
                     .and_then(|stamp| stamp.checked_add(row.offset))
                     .map(|n| n % (86400 * u64::from(doc.sample_rate).max(1))),
-                label: row.name.clone(),
+                rating: listed.clip.props.rating,
+                label: match listed.clip.props.rating {
+                    Some(n) => format!("{} [{n}/5]", row.name),
+                    None => row.name.clone(),
+                },
                 places: vec![],
                 short: RefCell::default(),
                 used: listed.is_used(),
@@ -338,6 +360,7 @@ impl Bin {
         let files = &self.files;
         let key = |shown: &Shown| match self.sort {
             By::Original => shown.original.unwrap_or(u64::MAX),
+            By::Rating => u64::from(shown.rating.unwrap_or(0)),
             By::User => shown.user.unwrap_or(u64::MAX),
             By::Length => shown.row.frames,
             By::Start => shown.row.offset,
@@ -417,6 +440,7 @@ impl Bin {
             menus::later(ui, &["Clip Type"]);
             for (by, name) in [
                 (By::Name, "Name"),
+                (By::Rating, "Rating"),
                 (By::Length, "Length"),
                 (By::Start, "Start in Parent"),
                 (By::End, "End in Parent"),
@@ -443,6 +467,7 @@ impl Bin {
         item(ui, any, "Spot to Original Time Stamp", Do::SpotStamp(false));
         item(ui, any, "Spot to User Time Stamp", Do::SpotStamp(true));
         item(ui, any, "Compact to New Files", Do::Compact);
+        ui.add_enabled_ui(any, |ui| rating_menu(ui, |d| out = Some(d)));
         let rest = ["Auto Rename…"];
         menus::later(ui, &rest);
         ui.separator();
@@ -817,6 +842,7 @@ impl Studio {
                     if !on {
                         bin.chosen = BTreeSet::from([shown.row.clone()]);
                     }
+                    rating_menu(ui, |d| act = Some(d));
                     for (name, what) in [
                         ("Compact to New Files", Do::Compact),
                         ("Time Stamp…", Do::Stamp),
@@ -1056,6 +1082,14 @@ impl Studio {
         let rows = self.listed_rows();
         let bin = &mut self.clip_list;
         match what {
+            Do::Rate(rating) => {
+                let result = self.may_change_list().and_then(|()| {
+                    self.arrange("Changed clip ratings", |doc| doc.rate_listed(&rows, rating))
+                });
+                if let Err(e) = result {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Do::Compact => {
                 if let Err(e) = self.compact_rows(rows) {
                     self.status = format!("Error · {e}");
