@@ -43,6 +43,26 @@ fn bars() -> [(&'static str, Set); 3] {
 }
 
 #[test]
+fn capture_all_can_remember_read_but_normal_punch_cannot_write_it() -> Result<()> {
+    let mut room = Room::new()?;
+    mode(&mut room, 0, AutomationMode::Read);
+    room.studio.recall(Recall::Capture, egui::Modifiers::ALT);
+    assert!(room.studio.riding.memory.captured());
+    let before = doc(&room).tracks[0].clone();
+    room.studio
+        .recall(Recall::PunchCapture, egui::Modifiers::NONE);
+    assert_eq!(doc(&room).tracks[0], before);
+    mode(&mut room, 0, AutomationMode::Touch);
+    room.studio.recall(Recall::Preview, egui::Modifiers::NONE);
+    pull(&mut room, 0, 0.5);
+    release(&mut room);
+    near(shown(&room, 0), 0.5);
+    room.studio
+        .recall(Recall::PunchCapture, egui::Modifiers::NONE);
+    near(shown(&room, 0), 1.);
+    Ok(())
+}
+#[test]
 fn barring_a_control_cancels_audition_and_blocks_recall() -> Result<()> {
     for (_, bar) in bars() {
         let mut room = Room::new()?;
@@ -104,6 +124,7 @@ fn preview_keeps_the_session_until_punch() -> Result<()> {
         let track = &doc(&room).tracks[0];
         assert_eq!(track.props.automation.mode, AutomationMode::Latch);
         near(track.level_at(last - 512), 0.5);
+        near(track.level_at(128), if primed { 0.5 } else { 1. });
         room.studio.run(Action::Undo)?;
         assert_eq!(
             doc(&room).tracks[0].gain_points,
