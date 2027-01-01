@@ -97,7 +97,7 @@ fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<(
     room.studio.tape.ready = true;
     // No two places close to each other sound alike.
     let sound = |at: u64| ((at * 7_919) % 30_011) as f32 / 60_022.;
-    let mut machine = crate::ltc::Coder::new(0, code, HZ);
+    let mut machine = crate::ltc::Coder::new(0, code, HZ, 0);
     let mut reader = brotools_surface::ltc::Reader::new(HZ);
     let (began, mut told) = (Instant::now(), vec![]);
     for block in 0..700u64 {
