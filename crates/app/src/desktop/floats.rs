@@ -263,6 +263,16 @@ impl Studio {
                 text(ui, spot, Align2::RIGHT_CENTER, 11., NUMBER, &value);
             }
             icons::mark(ui, at(o, 39., 70., 12., 12.), "note-quarter", NUMBER);
+            if doc.manual_tempo().is_some() {
+                let place = at(o, 39., 8., 14., 137.);
+                let turn = ui.interact(place, ui.id().with("manual bpm"), egui::Sense::click());
+                if turn
+                    .on_hover_text("Manual Tempo · click to enter BPM or tap a tempo")
+                    .clicked()
+                {
+                    self.open_manual();
+                }
+            }
             self.count_field(ui, at(o, 18., 8., 11., 137.), &count);
         }
         let top = if full { 72. } else { 13. };
@@ -295,14 +305,25 @@ impl Studio {
         if press.clicked() && !self.refuse_take(&Action::Wait) {
             self.turn_wait();
         }
-        // The session always follows its tempo map.
-        let (name, place) = ("Tempo Ruler Enable", at(o, top, 116., 20., 31.));
-        key(
+        let on = self.conductor();
+        let help = if on {
+            "Conductor · click to switch to Manual Tempo"
+        } else {
+            "Enable the Conductor to follow the tempo map"
+        };
+        let place = at(o, top, 116., 20., 31.);
+        let can_change = self.doc.is_some() && !self.takes() && !self.waiting();
+        let press = key(
             ui,
             place,
-            Key::new(name, name).lit(true, BLUE).enabled(false),
+            Key::new("Tempo Ruler Enable", help)
+                .lit(on, BLUE)
+                .enabled(can_change),
         );
-        icons::mark(ui, place, "conductor", C::WHITE.gamma_multiply(0.4));
+        icons::mark(ui, place, "conductor", if on { C::WHITE } else { LABEL });
+        if press.clicked() && can_change {
+            self.turn_conductor();
+        }
         self.merge_key(ui, at(o, top, 81., 20., 31.));
     }
     pub(super) fn output_meter(&mut self, ui: &mut egui::Ui, o: egui::Pos2, full: bool) {
@@ -660,6 +681,63 @@ mod tests {
             modifiers: Default::default(),
         };
         vec![egui::Event::PointerMoved(pos), button]
+    }
+    #[test]
+    fn conductor_switch_and_manual_taps_only_change_the_active_clock() -> Result<()> {
+        let (mut studio, _dir) = studio()?;
+        studio.floats.parts.midi = true;
+        let mut doc = studio.doc.clone().unwrap();
+        doc.set_tempo(0, Some(400_000))?;
+        doc.set_tempo(960, Some(750_000))?;
+        studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+        let events = studio.score.tempo_events();
+        let ctx = egui::Context::default();
+        face(&ctx, &mut studio, 0., vec![]);
+        let button = pos2(325. + 130., 82.);
+        face(&ctx, &mut studio, 0.1, press(button, true));
+        face(&ctx, &mut studio, 0.2, press(button, false));
+        assert!(!studio.conductor(), "{}", studio.status);
+        assert_eq!(studio.score.tempo_events(), [(0, 0, 500_000)]);
+        studio.open_tempo();
+        assert!(studio.tempo.is_none());
+        studio.ask_beat();
+        assert!(studio.editing.dialog.is_none());
+        studio.open_harmony(false);
+        assert!(studio.tempo.take().is_some());
+        let field = pos2(325. + 114., 46.);
+        face(&ctx, &mut studio, 0.4, press(field, true));
+        face(&ctx, &mut studio, 0.5, press(field, false));
+        assert!(studio.tempo.is_some());
+        let key = |studio: &mut Studio, time, key, pressed| {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Default::default(),
+            };
+            let input = egui::RawInput {
+                time: Some(time),
+                events: vec![event],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| studio.edit_tempo(ctx));
+        };
+        for now in [1., 1.75, 2.5] {
+            key(&mut studio, now, egui::Key::T, true);
+            key(&mut studio, now + 0.1, egui::Key::T, false);
+        }
+        key(&mut studio, 2.8, egui::Key::Enter, true);
+        assert_eq!(studio.score.tempo_events(), [(0, 0, 750_000)]);
+        studio.turn_conductor();
+        assert_eq!(studio.score.tempo_events(), events);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.score.tempo_events(), [(0, 0, 750_000)]);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.score.tempo_events(), [(0, 0, 500_000)]);
+        studio.run(Action::Undo(false))?;
+        assert_eq!(studio.score.tempo_events(), events);
+        Ok(())
     }
     #[test]
     fn every_form_of_the_transport_keeps_inside_its_window() -> Result<()> {
