@@ -599,6 +599,7 @@ impl Studio {
                 .flat_map(|d| &d.outputs)
                 // The pair that it is folded down to, if the device has no more.
                 .flat_map(|o| last_of(o).into_iter().chain([spot(o).last()]))
+                .chain(self.sync.code_output())
                 .collect(),
         }
     }
@@ -833,8 +834,13 @@ impl Studio {
     }
     /// Whether the open input can go on for these tracks. It need not open anew
     /// for tracks that came or moved, only for channels it could reach.
+    /// What the input has to have: those of the tracks, and the one with timecode.
+    fn inputs_of(&self, list: &[Listen]) -> Vec<Inputs> {
+        let code = self.sync.code_input().map(Inputs::Mono);
+        list.iter().map(|l| l.inputs).chain(code).collect()
+    }
     fn hears_all(&self, want: &Want, list: &[Listen]) -> bool {
-        let inputs = list.iter().map(|l| l.inputs).collect::<Vec<_>>();
+        let inputs = self.inputs_of(list);
         let ear = self.ears.ear.as_ref();
         ear.is_some_and(|(open, ear)| open == want && !ear.failed() && ear.covers(&inputs))
     }
@@ -844,7 +850,7 @@ impl Studio {
         self.ears.told.clear();
         let (route, mut out) = self.ears.out.take().ok_or("no output")?;
         out.sweep();
-        let inputs = list.iter().map(|l| l.inputs).collect::<Vec<_>>();
+        let inputs = self.inputs_of(list);
         // The choice in the setup may have changed since the output opened.
         // Nothing but the chosen input is ever heard or recorded.
         let mut beside = want.clone();
@@ -968,6 +974,7 @@ impl Studio {
             ear.sweep();
         }
         self.listen(ctx);
+        self.tap_code(ctx);
         if let Some(doc) = &self.doc {
             let held = self.riding.holds_plugins();
             let staged = self.riding.staged(doc);
@@ -983,6 +990,17 @@ impl Studio {
             ctx.request_repaint_after(left + Duration::from_millis(1));
         }
         self.turn_thru();
+    }
+    /// Has the timecode read from its input, and generated on its output.
+    fn tap_code(&mut self, ctx: &egui::Context) {
+        let clock = self.doc.as_ref().map(|d| (d.timecode, d.sample_rate));
+        if let Some((_, out)) = &mut self.ears.out {
+            let output = self.sync.code_output().zip(clock);
+            // A device that does not answer is told of by whoever plays on it.
+            let _ = out.encode(output.map(|(n, (code, hz))| (n, code, hz)));
+        }
+        let ear = self.ears.ear.as_mut().map(|e| &mut e.1);
+        self.sync.tap(ear, clock.map(|c| c.1), ctx);
     }
     /// Tests without simulated devices make no sound.
     pub(super) fn deaf(&self) -> bool {
@@ -1119,7 +1137,7 @@ impl Studio {
             on.contains(&i) || self.arm.has(i) || soon.contains(&i) || held(i)
         });
         let mut ready = ready.collect::<BTreeSet<_>>();
-        let needed = taking || !ready.is_empty();
+        let needed = taking || !ready.is_empty() || self.sync.code_input().is_some();
         let keys = self.thru_ready();
         let plays = !keys.is_empty();
         ready.extend(keys);
