@@ -21,6 +21,9 @@ pub struct ClipProps {
     /// Lines up with the grid in place of the start. Out of sight it is idle.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sync: Option<u64>,
+    /// Sample time of day of the source origin, independent of placement and trim.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_stamp: Option<u64>,
     /// Multiplies the clip gain over time.
     #[serde(skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub line: Arc<[GainPoint]>,
