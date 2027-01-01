@@ -22,13 +22,13 @@ Pick your interface, hit **Record** and capture the performance. Set a loop and 
 - **Mix.** Buses, pre and post-fader sends, drawn volume automation and solo.
 - **Deliver.** Bounce the mix, a selection or a full set of stems.
 
-## Bring your Pro Tools sessions
+## Bring your PTX sessions
 
 Open a `.ptx` and get to work. Your tracks, edits, fades, stereo pairs, MIDI, tempo map and markers arrive in place. Save writes your edits back to the same `.ptx` and keeps the previous version. AAF, MIDI, AIFF and Broadcast WAV open too.
 
 ## Yours, for good
 
-No subscription. No account. No iLok. No internet connection needed. Your sessions stay on your machine, and autosave has your back.
+No subscription. No account. No license dongle. No internet connection needed. Your sessions stay on your machine, and autosave has your back.
 
 ## Get started
 
@@ -36,4 +36,4 @@ Install it, open it, hit record. Coming as an AppImage for Linux, a DMG for macO
 
 ---
 
-<sub>[MIT licensed](LICENSE). Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</sub>
+<sub>[MIT licensed](LICENSE). Bro Tools is an independent project.</sub>
