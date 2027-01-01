@@ -1261,12 +1261,18 @@ impl Studio {
         }
         self.cursor = self.cursor.min(end);
         self.clamp_split(end);
+        if self.alone_is_over() {
+            self.end_playback("Stopped");
+        }
         self.settle_point();
         Ok(())
     }
     /// A player for the edited session that ends where the current one does.
     /// Comes with its loop.
     fn successor(&mut self, doc: &Session) -> Result<(Player, Option<std::ops::Range<u64>>)> {
+        if self.alone_is_over() {
+            return Err("the session has nothing left of the selection".into());
+        }
         let mut p = self.player(doc)?;
         let looped = self.looped(self.cursor);
         p.set_loop(looped.clone())?;
@@ -1396,7 +1402,8 @@ impl Studio {
         if over {
             // Nothing is left of what was paused.
             self.cursor = 0;
-            (self.part, self.began) = (None, self.began.map(|_| 0));
+            (self.part, self.alone) = (None, None);
+            self.began = self.began.map(|_| 0);
         }
         self.click.records = false;
         if !halted {
@@ -1413,7 +1420,7 @@ impl Studio {
         let alone = self.alone.clone();
         let free = alone.is_some() || !self.dynamic.on;
         let part = alone
-            .map(|a| a.part())
+            .and_then(|a| a.part(self.end))
             .or_else(|| self.loopable())
             .filter(|_| looped.is_none() && fresh && free);
         let part = part.filter(|r| r.start == self.cursor);
@@ -2153,7 +2160,7 @@ impl Studio {
     fn setup(&self) -> Prepared {
         (
             match &self.alone {
-                Some(alone) => alone.looped(),
+                Some(alone) => alone.looped(self.end),
                 None => self.cycle.active(),
             },
             self.io.output.clone(),
