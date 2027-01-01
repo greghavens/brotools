@@ -90,6 +90,9 @@ pub struct General {
     /// Optional local display scope. Follows track names like stored heights.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker_folder: Option<String>,
+    /// A marker drawn only on this track, not on the session ruler.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker_track: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoom: Option<Zoom>,
     /// Frames before and after.
@@ -129,7 +132,10 @@ impl General {
             .windows
             .iter()
             .all(|n| (1..=MOST_CONFIGURATIONS).contains(n));
-        self.zoom.is_none_or(fits) && high.all(|h| HEIGHTS.contains(h)) && window
+        !(self.marker_folder.is_some() && self.marker_track.is_some())
+            && self.zoom.is_none_or(fits)
+            && high.all(|h| HEIGHTS.contains(h))
+            && window
     }
     pub(super) fn fits(&self, rate: u32) -> bool {
         let most = DAY * u64::from(rate);
@@ -142,6 +148,7 @@ impl General {
             *all = old.filter_map(|(n, v)| Some((new(&n)?, v))).collect();
         }
         self.marker_folder = self.marker_folder.as_deref().and_then(&new);
+        self.marker_track = self.marker_track.as_deref().and_then(&new);
         self.hidden.iter_mut().for_each(|all| named(all, &new));
         self.heights.iter_mut().for_each(|all| named(all, &new));
     }
