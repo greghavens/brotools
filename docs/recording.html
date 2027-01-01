@@ -201,7 +201,7 @@
   <li>Playback keeps the clock of your audio interface. Point at <strong>Online</strong> to see how far it has drifted from the code.</li>
   <li><kbd>Ctrl+Alt+Space</kbd> (<kbd>Command+Option+Space</kbd> on a Mac) records on the armed tracks once the code arrives, from wherever the code is. With <strong>Record Online at Insertion/Selection</strong> in <strong>Setup → Preferences → Operation</strong>, the take begins when the code reaches the insertion and goes on until the code stops. If you selected a range, only that is recorded. Each take starts where the code puts it, as exactly as your interface and the MIDI port tell the time.</li>
   <li>With an <strong>MTC Generator Port</strong> and <strong>Generate MTC</strong>, Bro Tools sends the code while it plays, and its place when you move the insertion.</li>
-  <li>With an <strong>LTC Output</strong> and <strong>Generate LTC</strong>, that output carries the code while the session plays, and is silent otherwise. Nothing else is heard on it, so choose one that you do not listen to. The code never gets into a bounce.</li>
+  <li>With an <strong>LTC Output</strong> and <strong>Generate LTC</strong>, that output carries the code while the session plays, and is silent otherwise. Nothing else is heard on it, so choose one that you do not listen to. It belongs to the audio device that is chosen at that moment: on another device no code is played, and the status line says so. The code never gets into a bounce.</li>
   <li><strong>Machine Control</strong> sends play, stop, record and locate to other machines, or takes them from the MTC Reader Port. ID 127 stands for all machines.</li>
 </ul>
 <h2 id="digidesign-desks">Digidesign desks</h2>
