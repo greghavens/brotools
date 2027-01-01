@@ -114,6 +114,14 @@ impl Clip {
         out.props.mark = Default::default();
         out
     }
+    /// User time of day at the trimmed start, in samples.
+    pub fn user_stamp(&self, rate: u32) -> Option<u64> {
+        let day = 86400 * u64::from(rate);
+        if day == 0 {
+            return None;
+        }
+        Some((self.props.user_stamp? % day + self.offset % day) % day)
+    }
     /// Plays both sides of a stereo sound, with this many channels in its file.
     pub fn is_wide_of(&self, channels: u16) -> bool {
         self.right.is_some() || self.props.channel.is_none() && channels == 2
@@ -326,6 +334,34 @@ impl Session {
         let out = wanted.iter().map(|p| made[p].clone()).collect();
         *self = next;
         Ok(out)
+    }
+    /// Set a time of day in samples for one Clip List entry without writing to its media.
+    pub fn stamp_listed(&mut self, row: &Row, stamp: Option<u64>) -> Result<()> {
+        let day = 86400 * u64::from(self.sample_rate);
+        if day == 0 || stamp.is_some_and(|n| n >= day) {
+            return Err("time stamp must lie within a day".into());
+        }
+        let all = self.clip_list();
+        let own = all.get(row).ok_or("the clip is no longer listed")?;
+        if own.clip.holds_notes() {
+            return Err("choose an audio clip".into());
+        }
+        let stamp = stamp.map(|n| (n + day - row.offset % day) % day);
+        let mut next = self.clone();
+        for &(i, j) in own.places() {
+            self.tracks[i].thawed()?;
+            self.tracks[i].clips[j].editable()?;
+            next.tracks[i].clips[j].props.user_stamp = stamp;
+        }
+        for &j in &own.loose {
+            next.loose[j].props.user_stamp = stamp;
+        }
+        let after = next.clip_list();
+        if !after.keys().eq(all.keys()) {
+            return Err("the new time stamp would change a stereo pair".into());
+        }
+        *self = next;
+        Ok(())
     }
     /// New clips come to the list, all of them or none. One that is there already stays
     /// the only one.
