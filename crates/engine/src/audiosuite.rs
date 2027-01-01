@@ -157,19 +157,13 @@ struct Work<'a> {
 impl AudioSuite {
     pub fn new(plugin: &str) -> Self {
         Self {
-            insert: Self::fresh(plugin),
+            insert: Insert::fresh(plugin),
             files: Files::Individual,
             pass: Pass::ClipByClip,
             handles: Handles::Frames(0),
             multi: true,
             reverse: false,
         }
-    }
-    /// A new insert, which goes by its own tempo.
-    pub fn fresh(plugin: &str) -> Insert {
-        let mut own = Insert::fresh(plugin);
-        own.params.remove("follow");
-        own
     }
     /// The chosen handles, where this combination of modes has any.
     pub fn handles(&self) -> Option<Handles> {
