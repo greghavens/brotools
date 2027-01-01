@@ -504,8 +504,18 @@ fn selections_change_size_and_place_and_come_back() -> Result<()> {
     };
     window.press(keys, Key::Semicolon);
     assert_eq!(window.studio.span.as_ref().unwrap().tracks(), 3..=3);
+    window.press(keys, Key::P);
+    assert_eq!(window.studio.span.as_ref().unwrap().tracks(), 0..=0);
+    window.press(keys | Modifiers::SHIFT, Key::Semicolon);
+    assert_eq!(window.studio.span.as_ref().unwrap().tracks(), 0..=3);
+    window.studio.mark(tools::Span::over(3..=3, &first))?;
     window.press(keys | Modifiers::SHIFT, Key::P);
     assert_eq!(window.studio.span.as_ref().unwrap().tracks(), 0..=3);
+    assert_eq!(window.range(), first);
+    let doc = window.studio.doc.as_mut().unwrap();
+    doc.tracks.push(doc.tracks[3].clone());
+    window.press(keys, Key::Semicolon);
+    assert_eq!(window.studio.span.as_ref().unwrap().tracks(), 1..=4);
     assert_eq!(window.range(), first);
     assert!(
         window
