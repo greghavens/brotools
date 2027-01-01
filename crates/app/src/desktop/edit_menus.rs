@@ -295,7 +295,8 @@ impl Studio {
             "Ctrl+U",
             Do::Ask(Self::open_strip),
         );
-        let fits = any && self.split.is_some() && self.timeline_range().is_some();
+        let fits = self.split.is_some() && self.timeline_range().is_some();
+        let fits = fits && any && !self.in_lane();
         ui.menu_button("TCE Edit to", |ui| {
             let fit = Do::Ask(Self::fit_to_timeline);
             p.item(ui, fits, "Timeline Selection", "Alt+Shift+U", fit);
