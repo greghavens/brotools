@@ -2,6 +2,27 @@
 use super::*;
 use brotools_engine::MidiProperties;
 
+pub(super) fn pitch(ui: &mut egui::Ui, p: &mut MidiProperties) {
+    use brotools_engine::MidiPitch::*;
+    ui.horizontal(|ui| {
+        ui.label("Transpose");
+        for (active, mode, name) in [
+            (p.pitch == By, By, "By"),
+            (matches!(p.pitch, To(_)), To(60), "To"),
+            (matches!(p.pitch, InKey(_)), InKey(0), "In key"),
+        ] {
+            if ui.selectable_label(active, name).clicked() && !active {
+                p.pitch = mode;
+                p.transpose = 0;
+            }
+        }
+    });
+    match &mut p.pitch {
+        By => ui.add(egui::Slider::new(&mut p.transpose, -127..=127).text("Semitones")),
+        To(key) => ui.add(egui::Slider::new(key, 0..=127).text("MIDI note")),
+        InKey(steps) => ui.add(egui::Slider::new(steps, -74..=74).text("Scale steps")),
+    };
+}
 pub(super) fn duration(ui: &mut egui::Ui, p: &mut MidiProperties) {
     use brotools_engine::MidiLength::*;
     egui::ComboBox::from_label("Duration mode")
@@ -276,10 +297,7 @@ impl Studio {
                                 egui::Slider::new(&mut d.maximum, d.minimum..=127).text("Maximum"),
                             );
                         });
-                        ui.add(
-                            egui::Slider::new(&mut controls.transpose, -127..=127)
-                                .text("Transpose"),
-                        );
+                        pitch(ui, &mut controls);
                         ui.label("960 ticks per quarter note");
                         ui.horizontal(|ui| {
                             if ui.button("Clear").clicked() {
