@@ -31,6 +31,8 @@ pub(super) enum Hand {
     Desk(usize, u64),
     /// The same on its knob, which never tells.
     Knob(usize, u64),
+    /// On the knob or the fader of a control surface that has this control of a plug-in.
+    Dial(usize, usize),
     /// In the plug-in window with this number.
     Plugin(u64),
 }
@@ -1478,7 +1480,8 @@ impl Studio {
             Hand::Desk(desk, id) if !self.surfaces.feels(desk, id) => {
                 Some(Instant::now() + surfaces::REST)
             }
-            Hand::Knob(..) => Some(Instant::now() + surfaces::REST),
+            Hand::Dial(desk, _) if self.surfaces.has_dials(desk) => None,
+            Hand::Knob(..) | Hand::Dial(..) => Some(Instant::now() + surfaces::REST),
             _ => None,
         };
         let mut began = false;
