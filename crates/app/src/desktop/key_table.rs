@@ -1,13 +1,17 @@
 //! Every command that can have a key of the user's own, with its standard key. What is pressed
 //! goes by here first, in every window: an own key becomes the standard one of its command, and
-//! a standard key that was given away does nothing. So all that looks at keys behind this goes
+//! a standard key that was given away does nothing. Keys that a window has for itself are
+//! neither given nor taken, so what is translated never means something else there. So all that looks at keys behind this goes
 //! by this one table, and without own keys nothing is touched.
 use super::*;
 use edits::Command;
 use egui::{Event, Key, Modifiers};
 use gain_commands::Gain;
 use special::Special;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 /// A key with what is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -88,23 +92,35 @@ impl Chord {
         let key = Key::from_name(rest)?;
         Some(Self { held, key })
     }
-    /// Whether a command can have it. The others stay what they are.
-    fn is_free(self) -> bool {
-        if ALL.iter().any(|r| r.chord == Some(self)) {
-            return true;
-        }
-        let own = |list: &[&str]| list.iter().any(|k| Self::read(k) == Some(self));
-        if own(FIXED) || own(WINDOWS) || own(WORKSPACE) {
-            return false;
-        }
-        use Key::{Backspace, Delete, Escape, Home, Tab};
+    /// Whose own key it is, in any window. Then only its standard command has it, and keeps it.
+    fn owner(self) -> Option<&'static str> {
         let [alt, _, start, command] = self.held;
+        let clip = matches!(self.key, Key::C | Key::X | Key::V);
+        if command && !start && clip {
+            return Some("Cut, Copy and Paste");
+        }
+        if is_arrow(self.key) {
+            return Some("notes and lists");
+        }
+        if !(alt || start || command) && self.key < Key::F1 {
+            return Some("single keys and typing");
+        }
+        named(LOCAL, self)
+    }
+    /// The same for whatever a command cannot be given.
+    fn holder(self) -> Option<&'static str> {
+        use Key::{Backspace, Delete, End, Enter, Escape, Home, Insert, PageDown, PageUp};
+        let bare = self.held == [false; 4];
         match self.key {
-            Escape | Tab | Delete | Backspace | Home | Key::Copy | Key::Cut | Key::Paste => false,
-            key if is_of_keypad(Some(key)) => false,
-            key if key >= Key::F13 => true,
-            // Alone they are for the Keyboard Focus, and what is typed.
-            _ => alt || start || command,
+            _ if self.owner().is_some() => self.owner(),
+            Key::Plus | Key::Minus => Some("Nudge"),
+            Key::Space | Enter => Some("playing and going to the start"),
+            Escape | Key::Tab | Delete | Backspace | Insert | Home | End | PageUp | PageDown => {
+                Some("fields, lists and windows")
+            }
+            key if bare && (Key::F5..=Key::F10).contains(&key) => Some("the tools"),
+            key if key >= Key::F20 => Some("the keypad"),
+            _ => named(HELD, self),
         }
     }
 }
@@ -113,43 +129,147 @@ impl Chord {
 fn is_of_keypad(place: Option<Key>) -> bool {
     place.is_some_and(|k| (Key::F20..=Key::F32).contains(&k))
 }
-/// These nudge, or have no command yet.
-const FIXED: &[&str] = &[
-    "Ctrl+-",
-    "Alt+-",
-    "Ctrl+Alt+-",
-    "Ctrl+Shift+-",
-    "Alt+Shift+-",
-    "Alt+X",
-    "Win+Y",
-    "Win+U",
-    "Win+I",
-    "Ctrl+Alt+Win+=",
+type Held = &'static [(&'static str, &'static [&'static str])];
+fn named(list: Held, chord: Chord) -> Option<&'static str> {
+    let has = |keys: &[&str]| keys.iter().any(|k| Chord::read(k) == Some(chord));
+    list.iter().find(|l| has(l.1)).map(|l| l.0)
+}
+/// What windows do with these on their own, which is not what the session does with them.
+const LOCAL: Held = &[
+    (
+        "the MIDI Event List",
+        &[
+            "Ctrl+G",
+            "Ctrl+Alt+G",
+            "Ctrl+N",
+            "Ctrl+Alt+N",
+            "Ctrl+M",
+            "Ctrl+F",
+        ],
+    ),
+    (
+        "the windows of plug-ins",
+        &["Ctrl+Shift+S", "Ctrl+Alt+Shift+S"],
+    ),
+    (
+        "the Workspace",
+        &[
+            "Alt+I",
+            "Alt+O",
+            "Alt+J",
+            "Alt+Shift+J",
+            "Ctrl+Shift+F",
+            "Ctrl+P",
+            "Ctrl+D",
+        ],
+    ),
+    ("Batch Rename", &["Ctrl+R", "Ctrl+T"]),
+    ("Video", &["Ctrl+Shift+J"]),
 ];
-/// What windows of their own do with these, as the list of events or the settings of plug-ins.
-const WINDOWS: &[&str] = &[
-    "Ctrl+G",
+/// What is done with these where a command has them as well, or none yet.
+const HELD: Held = &[
+    (
+        "fields",
+        &[
+            "Ctrl+A",
+            "Ctrl+Alt+A",
+            "Ctrl+Shift+A",
+            "Ctrl+Z",
+            "Ctrl+Shift+Z",
+            "Ctrl+Y",
+            "Ctrl+H",
+            "Ctrl+K",
+            "Ctrl+U",
+            "Ctrl+W",
+            "Win+A",
+            "Win+B",
+            "Win+E",
+            "Win+F",
+            "Win+H",
+            "Win+K",
+            "Win+N",
+            "Win+P",
+            "Win+U",
+            "Win+W",
+        ],
+    ),
+    ("the Keyboard Focus", &["Alt+E", "Win+Y", "Win+I"]),
+    ("crossfades", &["Alt+X"]),
+    ("separating clips", &["Alt+B", "Alt+Shift+B"]),
+];
+/// What looks at these does not mind more Alt or Shift, in the order in which it looks.
+const LOOSE: &[&str] = &[
+    "Ctrl+=",
+    "Ctrl+.",
+    "Ctrl+Alt+Space",
+    "Ctrl+J",
+    "Alt+Space",
+    "Ctrl+9",
+    "Alt+K",
+    "Ctrl+Shift+T",
+    "Ctrl+Up",
+    "Ctrl+Down",
+    "Shift+R",
+    "Shift+I",
+    "Ctrl+Shift+I",
+    "Ctrl+I",
+    "Ctrl+Shift+N",
+    "Ctrl+Alt+F",
+    "Ctrl+2",
+    "Alt+7",
+    "Alt+;",
+    "Alt+=",
+    "Ctrl+Alt+M",
     "Ctrl+N",
+    "Ctrl+A",
+    "Ctrl+O",
+    "Ctrl+Q",
+    "F12",
+    "Ctrl+Space",
+    "Ctrl+Alt+B",
     "Ctrl+M",
-    "Ctrl+F",
-    "Ctrl+Shift+S",
-    "Ctrl+Shift+C",
-    "Ctrl+Shift+V",
-];
-/// The same for the Workspace, while it is in front.
-const WORKSPACE: &[&str] = &[
-    "Alt+I",
-    "Alt+O",
-    "Alt+J",
-    "Alt+Shift+J",
-    "Ctrl+F",
-    "Ctrl+Shift+F",
-    "Ctrl+P",
+    "Ctrl+B",
+    "Ctrl+E",
+    "Ctrl+Enter",
+    "Ctrl+7",
+    "Ctrl+C",
+    "Ctrl+X",
+    "Ctrl+V",
     "Ctrl+D",
+    "Ctrl+Shift+Z",
+    "Ctrl+Z",
+    "Ctrl+Shift+S",
+    "Ctrl+S",
+];
+/// Heard while something is typed as well, and in every window.
+const ALWAYS: &[&str] = &[
+    "Record",
+    "Record, second key",
+    "Pause",
+    "Cancel Recording",
+    "Wait for Note",
+    "Online",
+    "Online, second key",
+    "Online Record",
 ];
 fn is_arrow(key: Key) -> bool {
     use Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
     matches!(key, ArrowDown | ArrowLeft | ArrowRight | ArrowUp)
+}
+/// The command that a press would reach with the standard keys: one with just this, or else
+/// the first that does not mind what more is held.
+fn reached(chord: Chord) -> Option<usize> {
+    let row = |chord| ALL.iter().position(|r| r.chord == Some(chord));
+    let [alt, shift, start, command] = chord.held;
+    let minds = |own: &Chord| {
+        let [less, lower, _, all] = own.held;
+        own.key != chord.key || start || all != command || less && !alt || lower && !shift
+    };
+    let loose = || {
+        let mut all = LOOSE.iter().filter_map(|k| Chord::read(k));
+        all.find(|own| !minds(own)).and_then(row)
+    };
+    row(chord).or_else(loose)
 }
 
 type Run = fn(&mut Studio);
@@ -165,6 +285,10 @@ pub(super) struct Row {
 impl Row {
     fn id(&self) -> String {
         format!("{}/{}", self.place, self.name)
+    }
+    /// Who else has its key and makes it stay.
+    fn fixed(&self) -> Option<&'static str> {
+        self.chord?.owner()
     }
 }
 /// Name, and the standard key as files have it.
@@ -182,7 +306,6 @@ const TABLE: &[(&str, Names)] = &[
             ("Import Audio", "Ctrl+Shift+I"),
             ("Import Session Data", "Alt+Shift+I"),
             ("Import Video", "Ctrl+Alt+Shift+I"),
-            ("Video Offline", "Ctrl+Shift+J"),
             ("Print Score", "Ctrl+P"),
             ("Exit", "Ctrl+Q"),
         ],
@@ -557,34 +680,35 @@ impl Own {
     pub fn reset(&mut self, n: usize) {
         self.keys.remove(&n);
     }
-    /// The other commands with the key of this one.
+    /// The other commands that the key of this one reaches, or whose key reaches this one.
     pub fn clashes(&self, n: usize) -> Vec<usize> {
         let Some(own) = self.of(n) else {
             return vec![];
         };
-        let all = (0..ALL.len()).filter(|&m| m != n && self.of(m) == Some(own));
+        let takes = |a: usize| self.of(a).filter(|_| self.is_own(a)).and_then(reached);
+        let taken = takes(n).filter(|m| !self.is_own(*m));
+        let all = (0..ALL.len()).filter(|&m| {
+            let loose = taken == Some(m) || !self.is_own(n) && takes(m) == Some(n);
+            m != n && (self.of(m) == Some(own) || loose)
+        });
         all.collect()
     }
-    /// The command that a key is for. None if nobody has it, and an error if it was taken
-    /// away from its command, or is that with more held.
-    fn meant(&self, chord: Chord) -> std::result::Result<Option<usize>, usize> {
-        // Who was given a key comes ahead of who had it.
+    /// What becomes of a press. `busy` is while something is typed or asked, which hears only
+    /// a few commands.
+    fn fate(&self, chord: Chord, busy: bool) -> Fate {
+        let heard = |n: &usize| !busy || ALWAYS.contains(&ALL[*n].name);
         let given = self.keys.iter().find(|(_, c)| **c == Some(chord));
-        if let Some((&n, _)) = given {
-            return Ok(Some(n));
+        let given = given.map(|(n, _)| *n);
+        let standard = reached(chord);
+        if let Some(n) = given.filter(heard) {
+            return Fate::For(n);
         }
-        let standard = |chord| ALL.iter().position(|r| r.chord == Some(chord));
-        if let Some(n) = standard(chord) {
-            return if self.is_own(n) { Err(n) } else { Ok(Some(n)) };
+        match standard.filter(heard) {
+            // It was taken from there, or belongs to another now.
+            Some(n) if given.is_some() || self.is_own(n) => Fate::Nothing,
+            Some(n) if ALL[n].run.is_some() => Fate::For(n),
+            _ => Fate::Same,
         }
-        // Some keys do the same with Shift or Alt as well.
-        let [alt, shift, start, command] = chord.held;
-        let less = [(false, shift), (alt, false), (false, false)];
-        let gone = less.into_iter().find_map(|(alt, shift)| {
-            let held = [alt, shift, start, command];
-            standard(Chord { held, ..chord }).filter(|n| self.is_own(*n))
-        });
-        gone.map_or(Ok(None), Err)
     }
     /// As files have it, command by command. One list, as the preferences replace a list whole.
     pub fn write(&self) -> serde_json::Value {
@@ -594,19 +718,35 @@ impl Own {
         let pairs = own.chain(others).collect::<Vec<_>>();
         serde_json::json!(pairs)
     }
-    pub fn read(saved: serde_json::Value) -> Result<Self> {
+    /// Returns how many keys cannot be had here as well.
+    pub fn read(saved: serde_json::Value) -> Result<(Self, usize)> {
         let saved = serde_json::from_value::<Vec<(String, String)>>(saved);
-        let mut out = Self::default();
+        let (mut out, mut left) = (Self::default(), 0);
+        let mut seen = BTreeSet::new();
         for (id, key) in saved.map_err(|_| "this is no list of keys")? {
-            let n = ALL.iter().position(|r| r.id() == id);
-            let chord = Chord::read(&key).filter(|c| c.is_free());
-            match n.filter(|_| key.is_empty() || chord.is_some()) {
-                Some(n) => out.give(n, chord),
-                None => _ = out.others.insert(id, key),
+            if !seen.insert(id.clone()) {
+                return Err(format!("{id} is in the list twice").into());
+            }
+            let Some(n) = ALL.iter().position(|r| r.id() == id) else {
+                out.others.insert(id, key);
+                continue;
+            };
+            let chord = Chord::read(&key);
+            let can = key.is_empty() || chord.is_some_and(|c| c.holder().is_none());
+            match chord == ALL[n].chord || can && ALL[n].fixed().is_none() {
+                true => out.give(n, chord),
+                false => left += 1,
             }
         }
-        Ok(out)
+        Ok((out, left))
     }
+}
+/// What one press does, for as long as it is held and as it is let go.
+#[derive(Clone, Copy, PartialEq)]
+enum Fate {
+    Same,
+    Nothing,
+    For(usize),
 }
 
 /// What the windows have of it, and what was asked for in them.
@@ -617,8 +757,10 @@ struct Shared {
     listens: Option<egui::ViewportId>,
     /// What the main window does next, and whether that was asked for before this frame.
     runs: Vec<(usize, bool)>,
-    /// Keys that are down as others, until they are up.
-    down: Vec<(egui::ViewportId, Key, Key)>,
+    /// What was pressed for that.
+    caught: Option<(Chord, bool)>,
+    /// Keys that are down, by their places.
+    down: Vec<(egui::ViewportId, Key, Fate)>,
 }
 fn shared<T>(ctx: &egui::Context, with: impl FnOnce(&mut Shared) -> T) -> T {
     ctx.data_mut(|d| with(d.get_temp_mut_or_default(egui::Id::new("own keys"))))
@@ -663,106 +805,82 @@ pub(super) fn start_name() -> &'static str {
         false => "Win",
     }
 }
-/// Makes the keys that a window is told of those of the commands they are for. `files` is the
-/// Workspace being in front, which has keys of its own.
-pub(super) fn translate(
-    ctx: &egui::Context,
-    window: egui::ViewportId,
-    events: &mut Vec<Event>,
-    files: bool,
-) {
-    let (own, listens, mut down) = shared(ctx, |s| {
-        (s.own.clone(), s.listens, std::mem::take(&mut s.down))
-    });
+/// Makes the keys that a window is told of those of the commands they are for.
+pub(super) fn translate(ctx: &egui::Context, window: egui::ViewportId, events: &mut Vec<Event>) {
+    let busy = ctx.wants_keyboard_input() || ctx.memory(|m| m.top_modal_layer().is_some());
     let root = window == egui::ViewportId::ROOT;
-    let special = if files { WORKSPACE } else { WINDOWS };
     let mut runs = vec![];
-    if listens != Some(window) {
-        let typing = ctx.wants_keyboard_input();
+    shared(ctx, |s| {
+        let mut listens = s.listens == Some(window);
+        // What a press writes goes with it.
+        let mut mute = listens;
         events.retain_mut(|event| {
-            let (held, key) = match event {
+            let (key, physical_key, pressed, modifiers) = match event {
                 Event::WindowFocused(_) => {
-                    down.retain(|d| d.0 != window);
+                    s.down.retain(|d| d.0 != window);
                     return true;
                 }
-                Event::Copy => (Modifiers::COMMAND, Key::C),
-                Event::Cut => (Modifiers::COMMAND, Key::X),
-                Event::Paste(_) => (Modifiers::COMMAND, Key::V),
+                Event::Text(_) => return !mute,
+                Event::Copy | Event::Cut | Event::Paste(_) if listens => {
+                    s.caught = Some((Chord::new(Modifiers::COMMAND, Key::C), false));
+                    listens = false;
+                    return false;
+                }
                 Event::Key {
                     key,
-                    pressed: false,
+                    physical_key,
+                    pressed,
+                    modifiers,
                     ..
-                } => {
-                    let at = down.iter().position(|d| (d.0, d.1) == (window, *key));
-                    if let Some(at) = at {
-                        *key = down.swap_remove(at).2;
+                } => (key, physical_key, pressed, modifiers),
+                _ => return true,
+            };
+            let place = physical_key.unwrap_or(*key);
+            let at = s.down.iter().position(|d| (d.0, d.1) == (window, place));
+            let fate = match at {
+                Some(at) if *pressed => s.down[at].2,
+                Some(at) => s.down.swap_remove(at).2,
+                None if !*pressed => return true,
+                None => {
+                    let chord = Chord::new(*modifiers, *key);
+                    let pad = is_of_keypad(*physical_key);
+                    let fate = if listens {
+                        s.caught = Some((chord, pad));
+                        listens = false;
+                        Fate::Nothing
+                    } else if pad {
+                        Fate::Same
+                    } else {
+                        s.own.fate(chord, busy)
+                    };
+                    if let Fate::For(n) = fate
+                        && ALL[n].run.is_some()
+                    {
+                        runs.push((n, root));
                     }
-                    return true;
+                    s.down.push((window, place, fate));
+                    fate
                 }
-                Event::Key { physical_key, .. } if is_of_keypad(*physical_key) => return true,
-                Event::Key { key, modifiers, .. } => (*modifiers, *key),
-                _ => return true,
             };
-            let chord = Chord::new(held, key);
-            if files || !root {
-                // Notes and lists go by the arrows.
-                let here = special.iter().any(|k| Chord::read(k) == Some(chord));
-                if here || is_arrow(key) {
-                    return true;
-                }
-            }
-            // A field keeps what it writes and edits with.
-            let writes = is_arrow(key) || (Key::A..=Key::Z).contains(&key);
-            let heard = |n: usize| !typing || !writes && ALL[n].place == "Transport";
-            let n = match own.meant(chord) {
-                Ok(Some(n)) if heard(n) => n,
-                Err(n) if heard(n) => return false,
-                _ => return true,
+            mute = *pressed && fate != Fate::Same;
+            let row = match fate {
+                Fate::Same => return true,
+                Fate::Nothing => return false,
+                Fate::For(n) => &ALL[n],
             };
-            if ALL[n].run.is_some() {
-                let repeats = matches!(event, Event::Key { repeat: true, .. });
-                if !repeats {
-                    runs.push(n);
-                }
+            let Some(chord) = row.chord.filter(|_| row.run.is_none()) else {
                 return false;
-            }
-            let Some(standard) = ALL[n].chord.filter(|c| *c != chord) else {
-                return true;
             };
-            if !matches!(event, Event::Key { .. }) {
-                *event = Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: held,
-                };
-            }
-            if let Event::Key {
-                key,
-                physical_key,
-                modifiers,
-                ..
-            } = event
-            {
-                let now = (window, *key, standard.key);
-                if !down.contains(&now) {
-                    down.push(now);
-                }
-                (*key, *modifiers) = (standard.key, standard.modifiers());
-                *physical_key = Some(standard.key);
-            }
+            (*key, *physical_key) = (chord.key, Some(chord.key));
+            *modifiers = chord.modifiers();
             true
         });
-    }
-    shared(ctx, |s| {
-        s.down = down;
         if root {
             // Nobody took it in time, as with any key behind a dialog.
             s.runs.retain(|r| !r.1);
             s.runs.iter_mut().for_each(|r| r.1 = true);
         }
-        s.runs.extend(runs.iter().map(|n| (*n, root)));
+        s.runs.extend(&runs);
     });
     if !root && !runs.is_empty() {
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -834,7 +952,7 @@ impl Studio {
     pub(super) fn keys_window(&mut self, ctx: &egui::Context) -> Option<Action> {
         if !self.keys.open {
             (self.keys.gets, self.keys.by_key, self.keys.sought) = (None, false, None);
-            shared(ctx, |s| s.listens = None);
+            shared(ctx, |s| (s.listens, s.caught) = (None, None));
             return None;
         }
         let shell = window::Shell {
@@ -853,36 +971,9 @@ impl Studio {
         shared(ctx, |s| s.listens = window.filter(|_| open && listens));
         key
     }
-    /// The next key that is pressed, while the list waits for one.
-    fn next_key(ui: &egui::Ui) -> Option<(Modifiers, Key, bool)> {
-        ui.input_mut(|i| {
-            let found = i.events.iter().find_map(|e| match e {
-                Event::Copy => Some((Modifiers::COMMAND, Key::C, false)),
-                Event::Cut => Some((Modifiers::COMMAND, Key::X, false)),
-                Event::Paste(_) => Some((Modifiers::COMMAND, Key::V, false)),
-                Event::Key {
-                    key,
-                    physical_key,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                } => Some((*modifiers, *key, is_of_keypad(*physical_key))),
-                _ => None,
-            });
-            let typed = |e: &Event| {
-                let clip = matches!(e, Event::Copy | Event::Cut | Event::Paste(_));
-                clip || matches!(e, Event::Key { .. } | Event::Text(_))
-            };
-            i.events.retain(|e| !typed(e));
-            found
-        })
-    }
     fn keys_face(&mut self, ui: &mut egui::Ui) {
-        if self.keys.gets.is_some() || self.keys.by_key {
-            let next = Self::next_key(ui);
-            if let Some((held, key, pad)) = next {
-                self.take_key(Chord::new(held, key), pad);
-            }
+        if let Some((chord, pad)) = shared(ui.ctx(), |s| s.caught.take()) {
+            self.take_key(chord, pad);
         }
         egui::Frame::NONE.inner_margin(8).show(ui, |ui| {
             self.keys_head(ui);
@@ -903,9 +994,13 @@ impl Studio {
         if chord.key == Key::Escape {
             return;
         }
-        if pad || !chord.is_free() {
-            let of = if pad { " of the keypad" } else { "" };
-            self.keys.told = format!("{}{of} stays what it is", chord.shown());
+        let holder = if pad {
+            Some("the keypad")
+        } else {
+            chord.holder()
+        };
+        if let Some(holder) = holder.filter(|_| ALL[n].chord != Some(chord)) {
+            self.keys.told = format!("{} stays with {holder}", chord.shown());
             return;
         }
         self.change_key(|own| own.give(n, Some(chord)));
@@ -997,8 +1092,15 @@ impl Studio {
                         (_, None) => RichText::new("none").weak(),
                     };
                     let button = egui::Button::new(text).min_size(vec2(key, 0.));
-                    let press = cell(ui, key, |ui| ui.add(button));
+                    let free = row.fixed().is_none();
+                    let press = cell(ui, key, |ui| ui.add_enabled(free, button));
                     let press = press.on_hover_text("Click, and press the new key");
+                    if let Some(holder) = row.fixed() {
+                        press.on_disabled_hover_text(format!(
+                            "It stays, as it is also a key of {holder}"
+                        ));
+                        return;
+                    }
                     if press.clicked() || name.double_clicked() {
                         gets = Some(n);
                     }
@@ -1007,7 +1109,8 @@ impl Studio {
                     cell(ui, clash, |ui| ui.add(egui::Label::new(other).truncate()));
                     if !others.is_empty() && ui.button("Resolve").clicked() {
                         change = Some(Box::new(move |own: &mut Own| {
-                            others.into_iter().for_each(|o| own.give(o, None));
+                            let free = others.into_iter().filter(|o| ALL[*o].fixed().is_none());
+                            free.for_each(|o| own.give(o, None));
                         }));
                     }
                     if chord.is_some() && ui.button("Clear").clicked() {
@@ -1064,12 +1167,12 @@ impl Studio {
         if std::fs::metadata(path)?.len() > 1 << 20 {
             return Err("this is no list of keys".into());
         }
-        let own = Own::read(serde_json::from_slice(&std::fs::read(path)?)?)?;
-        let unknown = own.others.len();
+        let (own, left) = Own::read(serde_json::from_slice(&std::fs::read(path)?)?)?;
+        let left = left + own.others.len();
         self.keep_keys(own);
-        Ok(match unknown {
+        Ok(match left {
             0 => "Imported".into(),
-            n => format!("Imported, but {n} keys are for nothing known here"),
+            n => format!("Imported, but for {n} that cannot be had here"),
         })
     }
 }
