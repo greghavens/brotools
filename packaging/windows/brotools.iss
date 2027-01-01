@@ -46,13 +46,13 @@ Root: HKA; Subkey: "Software\Classes\.brotools"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.brotools"; ValueType: string; ValueData: "BroTools.Session"; Flags: createvalueifdoesntexist
 Root: HKA; Subkey: "Software\Classes\.brotools\OpenWithProgids"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.brotools\OpenWithProgids"; ValueType: string; ValueName: "BroTools.Session"; Flags: uninsdeletevalue
-; Offer to open Pro Tools sessions, but leave the default program alone.
-Root: HKA; Subkey: "Software\Classes\BroTools.ProToolsSession"; ValueType: string; ValueData: "Pro Tools session"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\BroTools.ProToolsSession\DefaultIcon"; ValueType: string; ValueData: "{app}\Bro Tools.exe,0"
-Root: HKA; Subkey: "Software\Classes\BroTools.ProToolsSession\shell\open\command"; ValueType: string; ValueData: """{app}\Bro Tools.exe"" ""%1"""
+; Offer to open PTX sessions, but leave the default program alone.
+Root: HKA; Subkey: "Software\Classes\BroTools.PtxSession"; ValueType: string; ValueData: "PTX session"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\BroTools.PtxSession\DefaultIcon"; ValueType: string; ValueData: "{app}\Bro Tools.exe,0"
+Root: HKA; Subkey: "Software\Classes\BroTools.PtxSession\shell\open\command"; ValueType: string; ValueData: """{app}\Bro Tools.exe"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\.ptx"; Flags: uninsdeletekeyifempty
 Root: HKA; Subkey: "Software\Classes\.ptx\OpenWithProgids"; Flags: uninsdeletekeyifempty
-Root: HKA; Subkey: "Software\Classes\.ptx\OpenWithProgids"; ValueType: string; ValueName: "BroTools.ProToolsSession"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.ptx\OpenWithProgids"; ValueType: string; ValueName: "BroTools.PtxSession"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\Bro Tools.exe"; Description: "Open Bro Tools"; Flags: nowait postinstall skipifsilent
