@@ -8,6 +8,48 @@ use std::path::Path;
 use usual::Usual;
 use zoom_toggle::{Choices, SIZE};
 
+pub(super) fn preset_buttons(ui: &mut egui::Ui, occupied: [bool; 5]) -> Option<(usize, bool)> {
+    use egui::Key;
+    let mut choice = None;
+    let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+    ui.horizontal(|ui| {
+        ui.label("Presets");
+        for (i, key) in keys.into_iter().enumerate() {
+            let help = if occupied[i] {
+                "Recall · Ctrl-click to replace"
+            } else {
+                "Empty · Ctrl-click to save"
+            };
+            if ui.button((i + 1).to_string()).on_hover_text(help).clicked() {
+                choice = Some((i, start::pressed_with(ui.ctx()).command));
+            }
+            let shortcut = ui.input_mut(|s| {
+                let mut recall = false;
+                s.events.retain(|e| {
+                    if let egui::Event::Key {
+                        key: k,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                        ..
+                    } = e
+                        && *k == key
+                        && start::exact(*modifiers, start::START)
+                    {
+                        recall |= !repeat;
+                        return false;
+                    }
+                    true
+                });
+                recall
+            });
+            if shortcut {
+                choice = Some((i, false));
+            }
+        }
+    });
+    choice
+}
 const FILE: &str = "preferences.json";
 pub(super) const FOLLOWS: &str = "Insertion Follows Playback";
 pub(super) const SEND_METERS: &str = "Show Send Assignment Level Meter";
