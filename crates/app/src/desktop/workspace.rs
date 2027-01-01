@@ -1413,7 +1413,10 @@ impl Studio {
             Some(Ask::Open(path)) => self.open_browsed(path),
             Some(Ask::Hear(path)) => self.hear_file(path),
             Some(Ask::Follow(path)) => {
-                if playing.as_ref() != Some(&path) && !self.workspace.brings(&path) {
+                if playing.as_ref() == Some(&path) {
+                    // Back on the one that plays, so no other is to follow.
+                    self.workspace.void();
+                } else if !self.workspace.brings(&path) {
                     self.hear_file(path);
                 }
             }
