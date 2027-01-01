@@ -483,7 +483,7 @@ impl Unit for Audio {
         for _ in 0..TAKES {
             match self.line.said() {
                 None => break,
-                Some(Said::Hand(hand)) => self.heed(hand),
+                Some(Said::Hand(_, hand)) => self.heed(hand),
                 Some(Said::Pane(number, pane)) => {
                     if pane != Pane::Open {
                         self.held.clear();
@@ -497,7 +497,8 @@ impl Unit for Audio {
             self.show_values();
         }
         let over = |h: &mut (u32, Option<Instant>)| h.1.is_some_and(|t| t.elapsed() > RESTS);
-        for (port, _) in self.held.extract_if(.., over) {
+        // The rest has its turn with the next look, so there is always room.
+        for (port, _) in self.held.extract_if(.., over).take(TAKES) {
             let id = self.plugin.ports[port as usize].id;
             self.news.push(News::Hand(HandMove::Off(id)));
         }
