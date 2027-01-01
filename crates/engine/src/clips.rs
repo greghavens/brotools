@@ -309,6 +309,7 @@ impl Session {
         next.end_views();
         next.end_masters();
         self.check_frozen(&next)?;
+        next.check_manual_map(self)?;
         *self = next;
         Ok(out)
     }
