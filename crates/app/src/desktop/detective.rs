@@ -55,15 +55,36 @@ struct Source {
     how: Emphasis,
     /// What is heard on each track, whatever its name and place.
     tracks: BTreeMap<u64, Vec<Stretch>>,
+    notes: Option<BTreeMap<u64, u8>>,
 }
 impl Source {
+    fn attacks(&self, doc: &Session) -> Result<BTreeMap<u64, u8>> {
+        let tracks = doc
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                (t.midi.is_some()
+                    && t.frozen.is_none()
+                    && self.tracks.contains_key(&t.props.mark.id()?))
+                .then_some(i)
+            })
+            .collect::<BTreeSet<_>>();
+        if tracks.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        doc.note_attacks(&tracks, &self.range)
+    }
     /// Whether all its tracks still play the same there.
     fn holds(&self, doc: &Session) -> bool {
-        self.tracks.iter().all(|(id, own)| {
-            let track = |t: &&brotools_engine::Track| t.props.mark.id() == Some(*id);
-            let now = doc.tracks.iter().find(track);
-            now.is_some_and(|t| playing(t, &self.range) == *own)
-        })
+        self.notes
+            .as_ref()
+            .is_none_or(|before| self.attacks(doc).is_ok_and(|now| now == *before))
+            && self.tracks.iter().all(|(id, own)| {
+                let track = |t: &&brotools_engine::Track| t.props.mark.id() == Some(*id);
+                let now = doc.tracks.iter().find(track);
+                now.is_some_and(|t| playing(t, &self.range) == *own)
+            })
     }
 }
 struct Job {
@@ -361,6 +382,7 @@ impl Studio {
             path: self.path.clone(),
             range: area.range,
             how: d.how,
+            notes: None,
             tracks: BTreeMap::new(),
         };
         let mut all = Vec::new();
@@ -368,6 +390,9 @@ impl Studio {
             let track = &doc.tracks[t];
             let own = heard(track, &source.range);
             for ((at, tape), clip) in &own {
+                if track.sounding()[*clip].holds_notes() {
+                    continue;
+                }
                 let sounds = self.peaks.get(t).and_then(|p| p.get(*clip));
                 let sounds = sounds.into_iter().flatten();
                 let clip = &track.clips[*clip];
@@ -378,14 +403,25 @@ impl Studio {
                 .tracks
                 .insert(id, own.into_iter().map(|h| h.0).collect());
         }
-        if all.is_empty() {
+        let mut attacks = Vec::new();
+        if matches!(d.mode, Mode::Mark | Mode::Groove) {
+            let notes = source.attacks(doc)?;
+            attacks.extend(notes.iter().map(|(&at, &velocity)| Transient {
+                at,
+                strength: f32::from(velocity) / 127.,
+            }));
+            source.notes = Some(notes);
+            if all.is_empty() && attacks.is_empty() {
+                return Err("There is no audio or paired MIDI note in the selection".into());
+            }
+        } else if all.is_empty() {
             return Err("There is no audio in the selection".into());
         }
         let (rate, how) = (doc.sample_rate, d.how);
         let gone = Arc::new(AtomicBool::new(false));
         let stop = gone.clone();
         let look = move || {
-            let mut heard = Vec::new();
+            let mut heard = vec![attacks];
             for (recorded, behind, at, clip) in all {
                 let place = |at: u64, by: i128| u64::try_from(i128::from(at) + by).unwrap_or(0);
                 let [from, to] = [at.start, at.end].map(|at| clip.searched(place(at, -behind)));
