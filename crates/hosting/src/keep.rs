@@ -357,8 +357,9 @@ pub(crate) struct Listener {
     settings: Arc<Settings>,
     status: Arc<Status>,
     generation: u64,
-    /// The last edit that it began with.
+    /// The last edit that it began with, and how many settings were laid by then.
     edit: u64,
+    laid: u64,
     /// Another delay was told.
     changed: AtomicBool,
     /// It has said all that it will.
@@ -503,6 +504,7 @@ fn hear(
     own: &Listener,
 ) -> Producer<Back> {
     let settings = &own.settings;
+    let mut laid = own.laid;
     loop {
         match inbox.read(answer) {
             Ok(Answer::Audio(block)) => {
@@ -518,13 +520,18 @@ fn hear(
                     let _ = from.push(back);
                 }
             }
-            Ok(Answer::Saved(number, saved)) => settings.saved(own.generation, number, saved),
+            Ok(Answer::Saved(number, saved)) => {
+                settings.saved(own.generation, laid, number, saved);
+            }
+            Ok(Answer::Laid(number)) => laid = number,
             Ok(Answer::Latency(_)) => own.changed.store(true, Relaxed),
             Ok(Answer::Moved(id, value, seen)) => {
                 let seen = seen.max(own.edit);
-                settings.with(|l| l.moved(own.generation, id, value, seen));
+                settings.heed(laid, |l| l.moved(own.generation, id, value, seen));
             }
-            Ok(Answer::Knobs(knobs)) => settings.with(|l| l.rescanned(own.generation, knobs)),
+            Ok(Answer::Knobs(knobs)) => {
+                settings.heed(laid, |l| l.rescanned(own.generation, knobs));
+            }
             Ok(Answer::Window(number, pane)) if own.status.hosts.load(Relaxed) => {
                 own.window.tell(number, pane);
             }
@@ -570,14 +577,22 @@ fn say(
     edit: u64,
 ) -> Consumer<Block> {
     let (settings, owed) = (&own.settings, &own.owed);
-    let mut edit = edit;
+    let (mut edit, mut laid) = (edit, own.laid);
     // Requests are looked for now and then, as most blocks have none.
     let mut turns = 0u32;
     // The first without a gap, and the one that would go on from there.
     let mut run = None;
-    // Returns up to where that went, unless nobody takes it.
-    let feed = |edit: u64, ask: &mut Stream| {
-        let (new, last) = settings.with(|l| l.since(edit, EDITS));
+    // Returns up to where that went, unless nobody takes it. Other settings come first.
+    let feed = |edit: u64, laid: &mut u64, ask: &mut Stream| {
+        let (load, (new, last)) = settings.with(|l| {
+            let load = l.load(*laid);
+            let edit = load.as_ref().map_or(edit, |l| l.1);
+            *laid = l.laid();
+            (load, l.since(edit, EDITS))
+        });
+        if let Some((state, _)) = load {
+            owed.write(&Ask::Lay(*laid, state), ask).ok()?;
+        }
         // Each with its number. Of all together only the last one matters.
         let from = last - new.len() as u64;
         let new = (from + 1..).zip(new);
@@ -588,6 +603,12 @@ fn say(
     while stop.load(Relaxed) == PLAYS {
         turns = turns.wrapping_add(1);
         let hosts = own.status.hosts.load(Relaxed);
+        if settings.laid() != laid {
+            match feed(edit, &mut laid, &mut ask) {
+                Some(last) => edit = last,
+                None => return to,
+            }
+        }
         if hosts {
             let mut all = own.window.take_asks().into_iter();
             if all.any(|a| owed.write(&a, &mut ask).is_err()) {
@@ -596,14 +617,17 @@ fn say(
         }
         // Behind what was refused in the window.
         if turns.is_multiple_of(4)
-            && let Some(number) = settings.with(|l| l.next_for(own.generation))
+            && let Some(number) = settings.with(|l| {
+                let same = l.laid() == laid;
+                same.then(|| l.next_for(own.generation)).flatten()
+            })
             && owed.write(&Ask::Save(number), &mut ask).is_err()
         {
             return to;
         }
         // The window shows what is set, also while nothing plays.
         if hosts && settings.edits() != edit && to.is_empty() {
-            match feed(edit, &mut ask) {
+            match feed(edit, &mut laid, &mut ask) {
                 Some(last) => edit = last,
                 None => return to,
             }
@@ -635,7 +659,7 @@ fn say(
         // They wait here and not in the helper, so none is there without a block
         // that takes it.
         if settings.edits() != edit {
-            match feed(edit, &mut ask) {
+            match feed(edit, &mut laid, &mut ask) {
                 Some(last) => edit = last,
                 None => return to,
             }
@@ -691,6 +715,7 @@ impl Serving {
             status: status.clone(),
             generation: ready.base.generation,
             edit: ready.base.edit,
+            laid: ready.base.laid,
             changed: AtomicBool::new(false),
             done: AtomicBool::new(false),
             window: window.clone(),
@@ -1108,7 +1133,8 @@ pub struct Hosting {
     id: String,
     rate: u32,
     latency: u32,
-    tail: f64,
+    /// Of the settings that it has, in frames.
+    tail: AtomicU32,
     /// Controls that it left out, and settings that it has no place for.
     left: [usize; 2],
     /// What its key input is called, and whether that is there and has a source.
@@ -1172,7 +1198,7 @@ impl Hosting {
             id: id.into(),
             rate,
             latency: ready.latency,
-            tail: seconds(ready.tail, rate),
+            tail: ready.tail.into(),
             faults: Arc::new(Faults {
                 tail: ready.tail.into(),
                 ..Faults::default()
@@ -1189,6 +1215,33 @@ impl Hosting {
             places: AtomicU64::new(0),
             window: Arc::default(),
         }))
+    }
+    /// Whether all that play it have what it was told, and nothing is wrong.
+    pub(crate) fn is_well(&self) -> bool {
+        let runs = |s: &Arc<Status>| s.state() == State::Running;
+        !self.is_outdated() && self.statuses().iter().all(runs)
+    }
+    /// Everybody who plays it gets these settings and plays on, with the state first and then
+    /// with the controls. `ready` was opened with them, and is the next that waits. Returns
+    /// whether that is as late as the others.
+    pub(crate) fn lay(&self, mut ready: Ready, state: Arc<[u8]>, values: &Values) -> bool {
+        if ready.latency != self.latency || !self.is_well() {
+            return false;
+        }
+        let knobs = std::mem::take(&mut ready.knobs);
+        ready.base = self.settings.with(|l| {
+            l.lay(state, values.all(), knobs);
+            l.base()
+        });
+        self.tail.store(ready.tail, Relaxed);
+        self.faults.tail.store(ready.tail, Relaxed);
+        let mut spare = lock(&self.spare);
+        spare.last = Some(Instant::now());
+        let old = spare.ready.replace(ready);
+        drop(spare);
+        // Its end takes a moment.
+        thread::spawn(move || drop(old));
+        true
     }
     /// Opens the plug-in's own window, in the helper that plays it if one does. `events`
     /// tells what comes of it.
@@ -1501,7 +1554,7 @@ impl Host for Hosting {
         LEAD * BLOCK + self.latency as usize
     }
     fn tail(&self) -> f64 {
-        self.tail
+        seconds(self.tail.load(Relaxed), self.rate)
     }
     fn start(&self, rate: u32) -> Box<dyn Outside> {
         Box::new(self.far(rate))
@@ -1588,6 +1641,7 @@ mod tests {
             status: Arc::default(),
             generation: 1,
             edit: 0,
+            laid: 0,
             changed: AtomicBool::new(false),
             done: AtomicBool::new(false),
             window: Arc::default(),
