@@ -522,6 +522,36 @@ mod tests {
         assert_eq!(lines(&mut w), 2);
         w.studio.show.markers = false;
         assert_eq!(lines(&mut w), 0);
+        let mut w = tools::tests::Window::new()?;
+        let double = |w: &mut tools::tests::Window, pos, held| {
+            w.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false, true, false] {
+                w.time -= 0.36;
+                send(
+                    w,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: held,
+                    }],
+                );
+            }
+        };
+        let blank = egui::pos2(950., 535.);
+        double(&mut w, blank, alt);
+        assert_eq!(w.studio.doc.as_ref().unwrap().tracks.len(), 2);
+        double(&mut w, blank, none);
+        let tracks = &w.studio.doc.as_ref().unwrap().tracks;
+        assert_eq!(tracks.len(), 3);
+        assert!(tracks[2].routing.auxiliary && tracks[2].pan.unwrap().right.is_some());
+        w.studio.add_track_of(None, "audio", false)?;
+        w.studio.view = mix::View::Mix;
+        w.frame(vec![]);
+        double(&mut w, blank, none);
+        let tracks = &w.studio.doc.as_ref().unwrap().tracks;
+        assert_eq!(tracks.len(), 5);
+        assert!(tracks[4].routing.auxiliary && tracks[4].pan.unwrap().right.is_none());
         Ok(())
     }
 }
