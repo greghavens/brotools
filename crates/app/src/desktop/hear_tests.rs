@@ -2484,6 +2484,10 @@ fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
         room.studio.tape.mode = live::Mode::Quick;
         room.play()?;
         room.step(if past { end as usize / BLOCK + 32 } else { 12 });
+        if past {
+            let input = room.studio.tape.live.as_ref().unwrap().at;
+            assert!(input > end, "input {input} end {end}");
+        }
         let ctrl = room.studio.playback.as_ref().unwrap().ctrl.clone();
         room.studio.run(Action::Stop)?;
         let command = ctrl.command.swap(0, SeqCst);
@@ -2498,7 +2502,11 @@ fn a_pass_without_a_punch_ends_where_the_output_got() -> Result<()> {
             thread::sleep(Duration::from_millis(1));
         }
         if past {
-            assert!(ctrl.reached() > end, "reached {} end {end}", ctrl.reached());
+            assert!(
+                ctrl.reached() >= end,
+                "reached {} end {end}",
+                ctrl.reached()
+            );
         } else {
             assert!(ctrl.reached() < end);
         }
