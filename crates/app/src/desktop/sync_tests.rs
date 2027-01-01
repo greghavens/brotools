@@ -96,11 +96,11 @@ fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<(
     room.studio.turn_online();
     room.studio.tape.ready = true;
     // No two places close to each other sound alike.
-    let sound = |at: i64| ((at * 7_919) % 30_011) as f32 / 60_022.;
+    let sound = |at: u64| ((at * 7_919) % 30_011) as f32 / 60_022.;
     let mut machine = crate::ltc::Coder::new(0, code, HZ);
     let mut reader = brotools_surface::ltc::Reader::new(HZ);
     let (began, mut told) = (Instant::now(), vec![]);
-    for block in 0..700i64 {
+    for block in 0..700u64 {
         let first = block * 256;
         let at = began + Duration::from_secs_f64(first as f64 / f64::from(HZ));
         std::thread::sleep(at.saturating_duration_since(Instant::now()));
@@ -125,6 +125,10 @@ fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<(
         let heard = word.end + 240.;
         assert!((place - heard).abs() < 1.5, "{place} {heard}");
     }
+    // A machine that says the same over and over does not run.
+    let (mut chase, each) = (None, Duration::from_secs_f64(1_601.6 / f64::from(HZ)));
+    (0..9).for_each(|n| Chase::hear(&mut chase, 9., began + each * n, (rate, HZ), true));
+    assert_eq!(chase.map(|c| c.good), Some(1));
     // What the machine played at each place lies there.
     let doc = room.studio.doc.as_ref().unwrap();
     let clip = doc.tracks[1].clips.last().unwrap();
