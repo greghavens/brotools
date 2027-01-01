@@ -72,6 +72,42 @@ fn a_suspended_plug_in_control_needs_no_updates_from_the_window() -> Result<()> 
     Ok(())
 }
 #[test]
+fn a_suspended_gain_leaves_live_bypass_changes_running() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.doc.as_mut().unwrap().tracks[0].inserts = vec![trim(&[(0, -20.)])];
+    room.play()?;
+    room.studio.answer(
+        0,
+        tracks::Ask::Suspend(What::Plugin(0, 0), egui::Modifiers::COMMAND),
+    );
+    room.step(8);
+    let doc = room.studio.doc.as_mut().unwrap();
+    let riding = &room.studio.riding;
+    assert!(!riding.leads(doc));
+    let path = vec![
+        GainPoint {
+            frame: 0,
+            gain: 0.,
+            step: true,
+        },
+        GainPoint {
+            frame: 48000,
+            gain: 1.,
+            step: true,
+        },
+    ];
+    doc.tracks[0].inserts[0]
+        .moves
+        .insert(BYPASS.into(), path.into());
+    assert!(riding.leads(doc));
+    assert!(!riding.insert_now(doc, 0, 0, 0).bypass);
+    assert!(riding.insert_now(doc, 0, 0, 48000).bypass);
+    doc.tracks[0].inserts[0].moves.remove(BYPASS);
+    assert!(!riding.leads(doc));
+    Ok(())
+}
+
+#[test]
 fn an_input_goes_through_plug_ins_as_they_are_at_the_cursor() -> Result<()> {
     let mut room = Room::new()?;
     let half = -20. * 2f32.log10();
