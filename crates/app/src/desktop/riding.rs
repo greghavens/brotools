@@ -980,7 +980,7 @@ impl Riding {
         } else if what.side().is_some() {
             [i].into()
         } else {
-            doc.sides(i)
+            &doc.linked([i]) | &[i].into()
         }
     }
     /// The frames in which a control returns to its earlier automation.
