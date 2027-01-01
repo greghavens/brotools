@@ -140,11 +140,7 @@ fn skeleton(rate: u32) -> Result<Vec<u8>> {
     names.truncate(13 + root.len() + 4);
     names[..4].copy_from_slice(&1u32.to_le_bytes());
     tree.table(0x262a)?.refill(0, 0x2629, vec![], true)?;
-    // All five reference sessions place the version 1 gain list between
-    // 0x2511 and 0x2632. Start empty so the ordinary writer can append a
-    // level for each distinct gain instead of moving it to the fader.
-    tree.behind(0x2511, vec![tree::Node::new(0x2637, 1, vec![0; 4])])?;
-    tree.anew()
+    tree.write()
 }
 /// The document with the name of each track as the title of its strip, which otherwise
 /// keeps that of the one it was copied from.
@@ -533,6 +529,13 @@ pub fn export(
         }
         None => (vec![], vec![]),
     };
+    // Bus identities depend on the bytes of the starting document.
+    let mut tree = tree::Document::read(&raw)?;
+    // All five reference sessions place the version 1 gain list between
+    // 0x2511 and 0x2632. Start empty so the ordinary writer can append a
+    // level for each distinct gain instead of moving it to the fader.
+    tree.behind(0x2511, vec![tree::Node::new(0x2637, 1, vec![0; 4])])?;
+    raw = tree.anew()?;
     let all_buses = all.clone();
     let own = own.into_iter().map(|strip| origin(Origin::Strip, strip));
     let own = own.collect::<Vec<_>>();
