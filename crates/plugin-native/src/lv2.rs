@@ -4,23 +4,30 @@
 use super::{
     host::{ENDED, Word},
     lv2c::{Instance, Memory, Property, WAITS, check, find},
+    lv2u::{NONE, Values, Window},
+    pane::{Line, Opened, Size, View},
     vst3::there,
 };
 use brotools_hosting::{
     Frame, Result, Unit,
     clap::{Found, LONG, LV2, parts_of},
-    helper::Opening,
+    helper::{News, Opening},
     lv2::{self, Kind, Plugin},
-    wire::{self, BLOCK, KNOBS, Knob, LATEST, Places, STATE, Saved, Spot, accepted},
+    wire::{
+        self, BLOCK, HandMove, KNOBS, Knob, LATEST, Pane, Places, STATE, Saved, Show, Spot,
+        accepted,
+    },
 };
+use rtrb::{Consumer, RingBuffer};
 use std::{
     collections::BTreeSet,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU32, Ordering::Relaxed},
         mpsc::{Receiver, Sender, TryRecvError, sync_channel},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Ahead of a state, with its version. Then come the length of the rest and its number,
@@ -28,6 +35,10 @@ use std::{
 const HEAD: &[u8; 4] = b"LV2\x01";
 /// How long one is heard that rings on without telling for how long.
 const RINGS: u32 = 10;
+/// A window can say so much between two blocks.
+const HANDS: usize = 1024;
+/// A hand that does not move for so long has let go, if nobody tells.
+const RESTS: Duration = Duration::from_millis(300);
 
 /// What a bundle has. Runs the code of those that can be played.
 pub(super) fn list(bundle: &Path) -> Result<Vec<Found>> {
@@ -170,6 +181,16 @@ struct Audio {
     waits: Option<(u64, Instant)>,
     /// Why it cannot go on.
     broken: Option<String>,
+    /// What its window has to know of the ports, and where the bundle is.
+    values: Values,
+    bundle: PathBuf,
+    /// What a hand does in the window, by the ports.
+    hands: Option<Consumer<HandMove>>,
+    /// The ports that a hand is on. Many windows do not tell when it lets go, and then
+    /// this is when it moved them last.
+    held: Vec<(u32, Option<Instant>)>,
+    news: Vec<News>,
+    line: Line,
 }
 /// The controls that a hand can move, and how many make no sense.
 fn knobs(plugin: &Plugin, rate: u32) -> (Vec<Knob>, u32) {
@@ -215,6 +236,7 @@ fn port(plugin: &Plugin, id: u32) -> Option<usize> {
 pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let (id, file) = parts_of(LV2, how.name).ok_or("this names no plug-in")?;
     let (id, file) = (id.to_owned(), file.to_owned());
+    let folder = PathBuf::from(&file);
     let state = match how.state {
         None => State::default(),
         Some(state) => read(state).ok_or("its state is damaged or not one of LV2")?,
@@ -246,6 +268,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         Kind::Control => Memory::new(8),
         Kind::Events(room) => Memory::events(room, port.input),
     };
+    let values = plugin.ports.iter().map(|_| AtomicU32::new(NONE)).collect();
     let mut unit = Audio {
         core: Some(core),
         main,
@@ -263,6 +286,12 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         told: None,
         waits: None,
         broken: None,
+        values,
+        bundle: folder,
+        hands: None,
+        held: vec![],
+        news: vec![],
+        line: Line::default(),
     };
     unit.begin(&controls, how.values)?;
     Ok(Box::new(unit))
@@ -403,6 +432,7 @@ impl Unit for Audio {
         self.places = *places;
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
+        self.line.check()?;
         if let Some(why) = self.broken.take() {
             return Err(why.into());
         }
@@ -420,6 +450,7 @@ impl Unit for Audio {
             }
         }
         self.tell();
+        self.heed();
         self.core().instance.run(BLOCK)?;
         let sides = match self.ways[1][..] {
             [left, right] => [left, right],
@@ -430,7 +461,45 @@ impl Unit for Audio {
             from.zip(&mut *audio).for_each(|(x, f)| f[side] = *x);
         }
         self.latency = self.late()?;
+        self.show_values();
         Ok(())
+    }
+    fn show(&mut self, show: &Show) -> bool {
+        // All that one window says ends with it.
+        let (to, hands) = RingBuffer::new(HANDS);
+        self.hands = Some(hands);
+        self.show_values();
+        let own = (self.plugin.uri.clone(), self.bundle.clone());
+        let (face, values) = (self.plugin.face.clone(), self.values.clone());
+        let (rate, core) = (self.rate as u32, self.core());
+        let make = Box::new(move || {
+            let window = Window::new(face?, own, rate, values, to);
+            Ok(Box::new(Kept {
+                window,
+                _core: core,
+            }) as Box<dyn View>)
+        });
+        let word = Word::Show(show.clone(), Some(make), self.line.show());
+        let _ = self.main.send(word);
+        true
+    }
+    fn hide(&mut self) {
+        self.line.hide(&self.main);
+    }
+    fn news(&mut self, to: &mut Vec<News>) {
+        while let Some(pane) = self.line.said() {
+            if pane != Pane::Open {
+                self.held.clear();
+                self.news.push(News::Hand(HandMove::AllOff));
+            }
+            self.news.push(News::Window(pane));
+        }
+        let over = |h: &mut (u32, Option<Instant>)| h.1.is_some_and(|t| t.elapsed() > RESTS);
+        for (port, _) in self.held.extract_if(.., over) {
+            let id = self.plugin.ports[port as usize].id;
+            self.news.push(News::Hand(HandMove::Off(id)));
+        }
+        to.append(&mut self.news);
     }
     fn reset(&mut self) {
         // The next block tells.
@@ -467,7 +536,88 @@ impl Unit for Audio {
         Some(saved)
     }
 }
+/// The window goes before the plug-in does.
+struct Kept {
+    window: Window,
+    _core: Arc<Core>,
+}
+impl View for Kept {
+    fn open(&mut self, show: &Show) -> Result<Opened> {
+        self.window.open(show)
+    }
+    fn attach(&mut self, frame: &super::frame::Frame) -> Result<()> {
+        self.window.attach(frame)
+    }
+    fn fit(&mut self, size: Size) -> Size {
+        self.window.fit(size)
+    }
+    fn wants(&mut self) -> Option<Size> {
+        self.window.wants()
+    }
+    fn turn(&mut self) {
+        self.window.turn();
+    }
+    fn is_gone(&mut self) -> bool {
+        self.window.is_gone()
+    }
+    fn close(&mut self) {
+        self.window.close();
+    }
+}
 impl Audio {
+    /// What its window is to show of the controls.
+    fn show_values(&mut self) {
+        let ports = self.plugin.ports.iter().zip(&mut self.ports);
+        for ((port, memory), shown) in ports.zip(&*self.values) {
+            if port.kind == Kind::Control {
+                shown.store(memory.floats()[0].to_bits(), Relaxed);
+            }
+        }
+    }
+    /// Takes what a hand did in the window.
+    fn heed(&mut self) {
+        let Some(mut hands) = self.hands.take() else {
+            return;
+        };
+        while let Ok(hand) = hands.pop() {
+            let (HandMove::On(port) | HandMove::To(port, _) | HandMove::Off(port)) = hand else {
+                continue;
+            };
+            let Some(own) = self.plugin.ports.get(port as usize) else {
+                continue;
+            };
+            let id = own.id;
+            if !own.input || !self.knobs.iter().any(|k| k.id == id) {
+                continue;
+            }
+            let at = self.held.iter().position(|h| h.0 == port);
+            match (hand, at) {
+                (HandMove::Off(_), None) => {}
+                (HandMove::Off(_), Some(at)) => {
+                    self.held.swap_remove(at);
+                    self.news.push(News::Hand(HandMove::Off(id)));
+                }
+                (HandMove::On(_), Some(at)) => self.held[at].1 = None,
+                (HandMove::To(..), Some(at)) => {
+                    let since = &mut self.held[at].1;
+                    *since = since.map(|_| Instant::now());
+                }
+                (_, None) => {
+                    let moves = matches!(hand, HandMove::To(..));
+                    self.held.push((port, moves.then(Instant::now)));
+                    self.news.push(News::Hand(HandMove::On(id)));
+                }
+                _ => {}
+            }
+            if let HandMove::To(_, value) = hand {
+                self.set(id, value);
+                let now = self.knobs.iter().find(|k| k.id == id).map(|k| k.now);
+                let now = now.map(|now| News::Hand(HandMove::To(id, now)));
+                self.news.extend(now);
+            }
+        }
+        self.hands = Some(hands);
+    }
     /// Has the main thread ask it for its state.
     fn say(&mut self) {
         let (answer, answered) = sync_channel(1);
@@ -495,6 +645,7 @@ impl Drop for Audio {
     fn drop(&mut self) {
         // It ends on the main thread, behind all that was sent before, and its ports lead
         // somewhere until then. If that thread is gone there is no place where it could.
+        let _ = self.main.send(Word::Hide);
         let all = (self.core.take(), std::mem::take(&mut self.ports));
         let end = Box::new(move || {
             let (core, ports) = all;
