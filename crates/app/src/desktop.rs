@@ -180,7 +180,8 @@ pub fn launch(path: Option<PathBuf>) -> Result<()> {
             studio
                 .preferences
                 .load(zoom, &mut studio.inputs.thru_off, keypad);
-            if studio.preferences.load_devices(&mut studio.io) {
+            studio.preferences.load_devices(&mut studio.io);
+            if studio.io.restored() {
                 studio.io.scan();
             }
             studio.follow_scripts(&cc.egui_ctx);
@@ -1370,6 +1371,9 @@ impl Studio {
             (self.part, self.began) = (None, self.began.map(|_| 0));
         }
         self.click.records = false;
+        if !halted {
+            self.come_back(false);
+        }
         let mut p = self.player(&doc)?;
         let looped = self.looped(self.cursor);
         p.set_loop(looped.clone())?;
@@ -2158,6 +2162,7 @@ impl Studio {
         };
         self.click.records = false;
         self.riding.start_over();
+        self.come_back(false);
         let mut player = self.player(&doc)?;
         player.seek(self.cursor);
         self.roll(player, None, count, None)?;
@@ -2675,6 +2680,7 @@ impl Studio {
         self.make_way();
         self.ears.close();
         self.end_thru();
+        self.come_back(true);
         let take = record::Recording::begin(
             path,
             self.doc.as_ref().map(|s| s.sample_rate),

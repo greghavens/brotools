@@ -992,7 +992,7 @@ impl Multitrack {
         setup: &audio_io::Setup,
         passes: Option<Passes>,
     ) -> Result<Self> {
-        let device = audio_io::resolve(setup.input.as_deref(), true)?;
+        let device = setup.open(true)?;
         let rate = match hz {
             Some(rate) => rate,
             None => device.default_input_config()?.sample_rate(),

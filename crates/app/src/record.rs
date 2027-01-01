@@ -115,7 +115,7 @@ impl Recording {
         passes: Option<Passes>,
         depth: Depth,
     ) -> Result<Self> {
-        let device = audio_io::resolve(setup.input.as_deref(), true)?;
+        let device = setup.open(true)?;
         let default = device.default_input_config()?;
         let rate = hz.unwrap_or(default.sample_rate());
         let (_, pick) = audio_io::choose_input(

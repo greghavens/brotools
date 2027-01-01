@@ -114,13 +114,20 @@ pub(super) struct Preferences {
     pub file: Option<PathBuf>,
 }
 impl Preferences {
-    /// The devices that an earlier run has chosen. Returns whether there are any.
-    pub fn load_devices(&self, io: &mut audio_io::Setup) -> bool {
-        let Some(Ok(bytes)) = self.file.as_ref().map(std::fs::read) else {
-            return false;
+    /// The devices that an earlier run has chosen. Without a file there are none. One
+    /// that cannot be read may have named some.
+    pub fn load_devices(&self, io: &mut audio_io::Setup) {
+        let Some(file) = &self.file else { return };
+        let all = match std::fs::read(file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => None,
+            Ok(bytes) => serde_json::from_slice::<BTreeMap<String, Box<RawValue>>>(&bytes).ok(),
         };
-        let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
-        io.read(&saved[DEVICES])
+        io.read(&match all.as_ref().map(|all| all.get(DEVICES)) {
+            None => false.into(),
+            Some(None) => Value::Null,
+            Some(Some(own)) => serde_json::from_str(own.get()).unwrap_or(false.into()),
+        });
     }
     /// Reads what an earlier run kept. What cannot be read stays as it is.
     pub fn load(&mut self, zoom: &mut Choices, thru_off: &mut bool, keypad: &mut keypad::Choices) {
@@ -181,12 +188,16 @@ impl Studio {
             self.status = format!("Error · the preference is not saved for the next start: {e}");
         }
     }
-    /// Keeps the devices, channels and buffer that differ from these.
-    pub(super) fn keep_devices(&mut self, before: &[(&'static str, Value); 3]) {
-        for ((name, now), old) in self.io.kept().into_iter().zip(before) {
-            if now != old.1 {
-                self.keep_preference(DEVICES, name, now);
-            }
+    /// Keeps what the user has changed about the devices, and nothing else.
+    pub(super) fn keep_devices(&mut self) {
+        for (name, value) in self
+            .io
+            .changes()
+            .iter()
+            .flat_map(|v| v.as_object())
+            .flatten()
+        {
+            self.keep_preference(DEVICES, name, value.clone());
         }
     }
     /// Whether the cursor stays where playback stops.

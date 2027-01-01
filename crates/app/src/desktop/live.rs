@@ -946,6 +946,7 @@ impl Studio {
         }
         self.quiet_auditions();
         self.make_way();
+        self.come_back(true);
         let mut player = match self.player(&rest) {
             // More beats than can be counted still leave a take.
             Err(_) if clicks && !looped => {

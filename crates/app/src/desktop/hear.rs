@@ -20,6 +20,8 @@ const AGAIN: Duration = Duration::from_millis(500);
 #[derive(Clone, PartialEq)]
 pub(super) struct Route {
     pub device: Option<String>,
+    /// What it has to be called.
+    pub name: Option<String>,
     pub block: Option<u32>,
     pub pick: Option<audio_io::Pick>,
     pub rate: u32,
@@ -31,6 +33,7 @@ impl Route {
     fn usual(&self) -> Self {
         Self {
             device: None,
+            name: None,
             block: None,
             pick: None,
             rate: self.rate,
@@ -49,6 +52,8 @@ impl Route {
 #[derive(Clone, PartialEq)]
 pub(super) struct Want {
     pub device: Option<String>,
+    /// What it has to be called.
+    pub name: Option<String>,
     pub output: Option<String>,
     pub block: Option<u32>,
     pub rate: u32,
@@ -477,29 +482,19 @@ impl Ears {
     fn output(&self, route: &Route) -> Result<Out> {
         Out::open(
             route.device.as_deref(),
+            route.name.as_deref(),
             route.rate,
             route.block,
             route.pick,
             &route.reach,
         )
     }
-    /// Whether the device of this route can be found.
-    #[cfg(not(test))]
-    fn there(&self, route: &Route) -> bool {
-        audio_io::resolve(route.device.as_deref(), false).is_ok()
-    }
-    #[cfg(test)]
-    fn there(&self, route: &Route) -> bool {
-        self.output(route).is_ok()
-    }
     #[cfg(not(test))]
     fn input(&self, want: &Want, list: &[Inputs], out: &mut Out) -> Result<Ear> {
-        let setup = audio_io::Setup {
-            input: want.device.clone(),
-            output: want.output.clone(),
-            block: want.block,
-            ..Default::default()
-        };
+        let mut setup = audio_io::Setup::default();
+        (setup.input, setup.output) = (want.device.clone(), want.output.clone());
+        setup.expect[0].clone_from(&want.name);
+        setup.block = want.block;
         Ear::open(&setup, list, want.rate, out)
     }
     #[cfg(test)]
@@ -594,6 +589,7 @@ impl Studio {
     fn route(&self, rate: u32) -> Route {
         Route {
             device: self.io.output.clone(),
+            name: self.io.expect[1].clone(),
             block: self.io.block,
             pick: self.io.output_pick,
             rate,
@@ -609,6 +605,7 @@ impl Studio {
     fn want(&self, rate: u32) -> Want {
         Want {
             device: self.io.input.clone(),
+            name: self.io.expect[0].clone(),
             output: self.io.output.clone(),
             block: self.io.block,
             rate,
@@ -755,24 +752,29 @@ impl Studio {
         sent
     }
     /// The output as now set up. One that is open already stays as it is.
+    ///
+    /// Without the chosen device the system's default plays, and goes on to until
+    /// `come_back`.
     pub(super) fn open_out(&mut self, rate: u32) -> Result<&mut Out> {
         let route = self.route(rate);
-        // The system's default plays only until the chosen device is back.
-        let back = self.ears.stands_in && self.ears.there(&route);
-        let fits = |o: &(Route, Out)| o.0.serves(&route) && !o.1.failed() && !back;
+        let fits = |o: &(Route, Out)| o.0.serves(&route) && !o.1.failed();
         if !self.ears.out.as_ref().is_some_and(fits) {
             // A device may allow one output stream only.
             self.retiring = None;
             self.ears.shut();
-            let mut out = self.ears.output(&route);
-            self.ears.stands_in = matches!(&out, Err(e) if e.is::<audio_io::Gone>());
+            let mut out = match self.io.doubts(false) {
+                Some(doubt) => Err(doubt.into()),
+                None => {
+                    let out = self.ears.output(&route);
+                    self.io.learn(false, &out);
+                    out
+                }
+            };
+            let doubt = out.as_ref().err().and_then(|e| audio_io::Doubt::of(&**e));
+            self.ears.stands_in =
+                route.device.is_some() && doubt.is_some() || self.io.doubts(false).is_some();
             if self.ears.stands_in {
                 out = self.ears.output(&route.usual());
-            }
-            match &route.device {
-                Some(id) if self.ears.stands_in => _ = self.io.seen.remove(id),
-                Some(id) if out.is_ok() => _ = self.io.seen.insert(id.clone()),
-                _ => {}
             }
             let mut out = out.map_err(|e| format!("{}: {e}", self.io.called(false)))?;
             self.inputs.thru.connect(out.wire.take());
@@ -780,28 +782,28 @@ impl Studio {
         }
         Ok(&mut self.ears.out.as_mut().ok_or("no output")?.1)
     }
-    /// Says which of the chosen devices is not there, for as long as it is so.
+    /// Something is about to play or record that has nothing to do with what played
+    /// before, so the chosen output may take over again.
+    pub(super) fn come_back(&mut self, takes: bool) {
+        if self.ears.stands_in && self.io.doubts(false).is_none() {
+            self.retiring = None;
+            self.ears.shut();
+        }
+        // No take should notice a scan. One without its input does not begin.
+        if self.io.misses(true) || self.io.misses(false) && !takes {
+            self.io.look();
+        }
+    }
+    /// Says why a chosen device is not used, for as long as it is so.
     pub(super) fn missing_devices(&self) -> Vec<String> {
         let (io, ears) = (&self.io, &self.ears);
         let plays = ears.out.as_ref().is_some_and(|o| o.0.device == io.output);
-        let hears = ears.ear.as_ref().is_some_and(|e| e.0.device == io.input);
-        let silent = if plays {
-            ears.stands_in
-        } else {
-            io.misses(false)
-        };
-        let deaf = !hears && io.misses(true);
-        let told = |id: &Option<String>, what: &str| {
-            let name = io.name(id.as_deref().unwrap_or_default());
-            format!("{name} is not there. {what}")
-        };
-        let heard = "You hear the system's default output until it is back";
-        let kept = "nothing is recorded from another input in its place";
-        if silent && deaf && io.input == io.output {
-            return vec![told(&io.output, &format!("{heard}, and {kept}"))];
-        }
-        let heard = silent.then(|| told(&io.output, heard));
-        let kept = deaf.then(|| told(&io.input, &kept.replacen('n', "N", 1)));
+        let silent = io.doubts(false);
+        let silent = silent.or((plays && ears.stands_in).then_some(audio_io::Doubt::Absent));
+        let deaf = io.doubts(true).filter(|d| *d != audio_io::Doubt::Unsure);
+        let told = |input, why, what| format!("{}. {what}", io.told(input, why));
+        let heard = silent.map(|why| told(false, why, "You hear the system's default output"));
+        let kept = deaf.map(|why| told(true, why, "Nothing is recorded from another input"));
         heard.into_iter().chain(kept).collect()
     }
     /// Names the outputs of the session that the open device has no channels for. The
@@ -844,8 +846,11 @@ impl Studio {
         }
         let (ear, name) = match out.keeps_up()[0] {
             true => (
-                self.ears.input(&beside, &inputs, &mut out),
-                self.io.label(want.device.as_deref(), true),
+                match self.io.doubts(true) {
+                    Some(doubt) => Err(doubt.into()),
+                    None => self.ears.input(&beside, &inputs, &mut out),
+                },
+                self.io.called(true),
             ),
             false => (
                 Err("the device has stopped answering".into()),
@@ -853,8 +858,8 @@ impl Studio {
             ),
         };
         self.ears.out = Some((route, out));
+        self.io.learn(true, &ear);
         let ear = ear.map_err(|e| format!("{name}: {e}"))?;
-        self.io.seen.extend(want.device.clone());
         self.ears.ear = Some((want.clone(), ear));
         Ok(())
     }
@@ -1218,6 +1223,10 @@ impl Studio {
                 self.ears.close();
                 self.status = format!("Error · inputs are not heard: {e}");
                 self.ears.refused = Some(now.clone());
+                if self.io.misses(true) || self.io.misses(false) {
+                    // What it finds is worth another try.
+                    self.io.look();
+                }
                 return keyed && self.ears.out.is_some();
             }
             self.ears.refused = None;

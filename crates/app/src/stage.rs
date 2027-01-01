@@ -748,12 +748,13 @@ impl Out {
     /// Opens and starts the device, silent until something plays.
     pub fn open(
         id: Option<&str>,
+        name: Option<&str>,
         rate: u32,
         block: Option<u32>,
         pick: Option<audio_io::Pick>,
         reach: &std::collections::BTreeSet<u16>,
     ) -> Result<Self> {
-        let device = audio_io::resolve(id, false)?;
+        let device = audio_io::find(id, name, false)?;
         let configs = device.supported_output_configs()?.collect::<Vec<_>>();
         let config =
             audio_io::choose_wide(&configs, rate, block, pick, reach).ok_or_else(|| {

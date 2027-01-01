@@ -693,7 +693,7 @@ impl Studio {
         let still = self.stopped() && self.tape.live.is_none() && self.recording.is_none();
         let misses = self.io.misses(true) || self.io.misses(false);
         if misses && still && ctx.input(|i| i.events.iter().any(comes)) {
-            self.io.scan();
+            self.io.look();
         }
         if self.io.pending.is_some() && !self.setup_open {
             self.io.poll();

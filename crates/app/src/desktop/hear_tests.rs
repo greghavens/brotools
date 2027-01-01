@@ -3061,62 +3061,99 @@ fn a_clip_of_the_list_ends_with_its_session() -> Result<()> {
 /// What was chosen in an earlier run, with the interface switched off at first.
 #[test]
 fn a_kept_device_is_waited_for_and_never_replaced_for_recording() -> Result<()> {
+    use audio_io::Doubt;
     let mut room = Room::new()?;
     let kept = room._dir.path().join("preferences.json");
+    let id = Some("alsa:hw:CARD=Box,DEV=0".to_owned());
+    let end = |id: &str, name: &str| audio_io::Endpoint {
+        id: id.into(),
+        name: name.into(),
+        input: true,
+        output: true,
+        width: Default::default(),
+        offers: Default::default(),
+    };
+    let found = |ends| audio_io::Found {
+        endpoints: ends,
+        defaults: Default::default(),
+        usual: Default::default(),
+        skipped: 0,
+    };
+    let seen = |room: &mut Room, ends| room.studio.io.take(Instant::now(), found(ends));
+    let own = || end("alsa:hw:CARD=Box,DEV=0", "Interface 8x8");
     let mut earlier = Studio::default();
     earlier.preferences.file = Some(kept.clone());
-    let before = earlier.io.kept();
-    let id = Some("alsa:hw:CARD=Box".to_owned());
-    (earlier.io.input, earlier.io.output) = (id.clone(), id.clone());
-    earlier
-        .io
-        .names
-        .insert(id.clone().unwrap(), "Interface 8x8".into());
-    earlier.io.output_pick = audio_io::Pick::all(8, false).nth(1);
-    earlier.io.block = Some(128);
-    earlier.keep_devices(&before);
-    room.studio.preferences.file = Some(kept);
-    assert!(room.studio.preferences.load_devices(&mut room.studio.io));
-    assert_eq!(room.studio.io.kept(), earlier.io.kept());
+    earlier.io.take(Instant::now(), found(vec![own()]));
+    for input in [true, false] {
+        earlier.io.choose(input, id.clone());
+    }
+    earlier.io.choose_block(Some(128));
+    earlier.keep_devices();
+    room.studio.preferences.file = Some(kept.clone());
+    room.studio.preferences.load_devices(&mut room.studio.io);
+    let io = &room.studio.io;
+    assert_eq!((&io.input, &io.output, io.block), (&id, &id, Some(128)));
+    assert_eq!(io.doubts(true), Some(Doubt::Unsure));
 
-    let there = Rc::new(Cell::new(false));
     let ports = room.studio.ears.ports.take().unwrap();
-    let (out, ear) = (there.clone(), there.clone());
     room.studio.ears.ports = Some(Ports {
-        output: Box::new(
-            move |route: &Route| match route.device.is_none() || out.get() {
-                true => (ports.output)(route),
-                false => Err(audio_io::Gone.into()),
-            },
-        ),
+        output: ports.output,
         input: Box::new(move |want, list, out| {
             assert!(want.device.is_some());
-            match ear.get() {
-                true => (ports.input)(want, list, out),
-                false => Err(audio_io::Gone.into()),
-            }
+            (ports.input)(want, list, out)
         }),
     });
     let opened = |room: &Room| {
         let out = room.studio.ears.out.as_ref();
         out.map(|o| o.1.id.clone()).unwrap_or_default()
     };
+    seen(&mut room, vec![]);
     room.play()?;
     room.step(2);
     assert_eq!(opened(&room), "None");
-    assert!(room.studio.missing_devices()[0].starts_with("Interface 8x8 is not there"));
+    assert_eq!(room.studio.missing_devices().len(), 2);
+    // It is back, but what plays goes on where it is.
+    seen(&mut room, vec![own()]);
+    room.studio.open_out(RATE)?;
+    assert_eq!(opened(&room), "None");
     room.studio.run(Action::Stop)?;
+    seen(&mut room, vec![]);
     room.press(1, arm::Press::Record);
     room.step(5);
     let told = "Error · inputs are not heard: input Interface 8x8: the chosen device is not there";
     assert_eq!(room.studio.status, told);
-    assert_eq!(room.studio.io.input, id);
-
-    there.set(true);
-    room.studio.io.scans += 1;
+    // Something else under the same ID is not it, and neither is one of two alike.
+    seen(&mut room, vec![end("alsa:hw:CARD=Box,DEV=0", "Headset")]);
+    room.step(5);
+    assert_eq!(room.studio.io.doubts(true), Some(Doubt::Other));
+    assert_eq!(room.open(), [true, false]);
+    seen(&mut room, vec![own()]);
     room.play()?;
     room.step(5);
     assert!(opened(&room).contains("CARD=Box"));
+    assert_eq!(room.open(), [true, true]);
     assert_eq!(room.studio.missing_devices(), Vec::<String>::new());
+
+    let whole = std::fs::read_to_string(&kept)?;
+    let first = "\"first_channel\": ";
+    for (text, doubt) in [
+        (whole.replace("\"device\"", "\"devise\""), Doubt::Damaged),
+        (
+            whole.replace(&format!("{first}null"), &format!("{first}1")),
+            Doubt::Channels,
+        ),
+        ("{".to_owned(), Doubt::Damaged),
+    ] {
+        std::fs::write(&kept, text)?;
+        room.studio.preferences.load_devices(&mut room.studio.io);
+        assert_eq!(room.studio.io.doubts(true), Some(doubt));
+    }
+    std::fs::write(&kept, whole)?;
+    room.studio.preferences.load_devices(&mut room.studio.io);
+    let twin = end("alsa:hw:CARD=Box_1,DEV=0", "Interface 8x8");
+    seen(&mut room, vec![own(), twin]);
+    assert_eq!(room.studio.io.doubts(true), Some(Doubt::Alike));
+    room.studio.io.choose(true, id);
+    assert_eq!(room.studio.io.doubts(true), None);
     Ok(())
 }
