@@ -284,7 +284,7 @@ pub(super) fn choice(ui: &mut egui::Ui, all: Rect, own: &mut Own) {
         ),
         (91., 39., "Sliders", "Show all controls as sliders", true),
     ] {
-        let face = skin::Key::new(name, help).lit(own.sliders == sliders, skin::HEAD);
+        let face = skin::Key::new(name, help).lit(own.sliders == sliders, skin::PICKED);
         if window::plate(ui, at(x, wide), face, name).clicked() && own.sliders != sliders {
             (own.sliders, own.why) = (sliders, None);
         }
