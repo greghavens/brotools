@@ -192,7 +192,7 @@ pub fn is_learned(path: &Path) -> bool {
         Ok(match Packing::of(path)? {
             None => true,
             Some(_) if Facts::kept(path).is_some() => true,
-            Some(Packing::Flac) => flac::Flac::new(File::open(path)?)?.form().frames.is_some(),
+            Some(Packing::Flac) => flac::Flac::probe(File::open(path)?)?.frames.is_some(),
             Some(Packing::Mp3) => false,
         })
     };
@@ -206,8 +206,8 @@ pub fn glance(path: &Path) -> Result<(u32, u16)> {
             (spec.sample_rate, spec.channels)
         }
         Some(Packing::Flac) => {
-            let own = flac::Flac::new(File::open(path)?)?;
-            (own.form().rate, own.form().channels)
+            let own = flac::Flac::probe(File::open(path)?)?;
+            (own.rate, own.channels)
         }
         Some(Packing::Mp3) => mp3::glance(File::open(path)?)?,
     })
