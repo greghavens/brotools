@@ -15,6 +15,21 @@ pub trait Outside: Send {
     fn failed(&self) -> Option<String> {
         None
     }
+    /// Seconds for which it rings on, if it has told that since it began to play.
+    fn tail(&self) -> Option<f64> {
+        None
+    }
+    /// Whether it can run no faster than the audio is heard.
+    fn keeps_pace(&self) -> bool {
+        false
+    }
+    /// Lets audio pass as late as ever while this is on, at any pace.
+    fn rest(&mut self, _: bool) {}
+    /// Why not all that it gave so far was what it should have made, at the pace of a
+    /// device. Also for the callback.
+    fn fault(&self) -> Option<&str> {
+        None
+    }
     /// Whether what it makes can be heard by now. If not, whatever was heard before should
     /// go on for a moment.
     fn ready(&self) -> bool {
@@ -33,6 +48,10 @@ pub trait Host: Send + Sync {
     /// Seconds of sound after the input stops. May be infinite.
     fn tail(&self) -> f64 {
         0.
+    }
+    /// It only stands for one that is not there yet.
+    fn opens(&self) -> bool {
+        false
     }
 }
 /// What a plug-in is prepared for.
@@ -70,6 +89,22 @@ impl Absent {
     pub fn hosted(why: String) -> Hosted {
         Hosted(Arc::new(Self(why)))
     }
+    /// The same for one that will be there soon.
+    pub fn opening(why: String) -> Hosted {
+        Hosted(Arc::new(Opening(Self(why))))
+    }
+}
+struct Opening(Absent);
+impl Host for Opening {
+    fn latency(&self) -> usize {
+        0
+    }
+    fn start(&self, rate: u32) -> Box<dyn Outside> {
+        self.0.start(rate)
+    }
+    fn opens(&self) -> bool {
+        true
+    }
 }
 impl Host for Absent {
     fn latency(&self) -> usize {
@@ -84,6 +119,9 @@ impl Outside for Absent {
     fn reset(&mut self) {}
     fn failed(&self) -> Option<String> {
         Some(self.0.clone())
+    }
+    fn fault(&self) -> Option<&str> {
+        Some(&self.0)
     }
 }
 impl Session {
@@ -199,10 +237,19 @@ impl Process for Far {
         self.late
     }
     fn tail(&self) -> f64 {
-        self.tail
+        self.own.tail().map_or(self.tail, |t| t.max(self.tail))
+    }
+    fn rest(&mut self, on: bool) {
+        self.own.rest(on);
     }
     fn failed(&self) -> Option<String> {
         self.own.failed()
+    }
+    fn fault(&self) -> Option<&str> {
+        self.own.fault()
+    }
+    fn keeps_pace(&self) -> bool {
+        self.own.keeps_pace()
     }
     fn rings_longer(&self) -> bool {
         self.own.rings_longer()

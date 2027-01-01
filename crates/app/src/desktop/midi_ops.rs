@@ -1371,8 +1371,18 @@ impl Studio {
             _ => {}
         }
         let doc = self.doc.as_ref().ok_or("open a session")?;
-        let (tracks, range) = self.note_area()?;
-        let notes = doc.notes_in(&tracks, range)?;
+        // A clip of notes stands for what it shows.
+        let clips = match self.ranged() {
+            true => Clips::new(),
+            false => self.area().map(|a| a.clips).unwrap_or_default(),
+        };
+        let notes = match doc.notes_of(&clips)? {
+            notes if !notes.is_empty() => notes,
+            _ => {
+                let (tracks, range) = self.note_area()?;
+                doc.notes_in(&tracks, range)?
+            }
+        };
         match notes.is_empty() {
             true => Err("no MIDI notes begin in the selection".into()),
             false => Ok(notes),

@@ -2,7 +2,7 @@
 //! never waits.
 use super::{
     Frame,
-    keep::Status,
+    keep::{Status, seconds},
     wire::{BLOCK, Block},
 };
 use brotools_engine::plugins::Outside;
@@ -63,6 +63,8 @@ pub struct Far {
     apart: Frame,
     /// What is left of the one that was heard before, from one down to nothing.
     fade: f32,
+    rate: u32,
+    rests: bool,
 }
 impl Far {
     /// `lead` is in blocks, and `late` all of the delay in frames.
@@ -72,6 +74,7 @@ impl Far {
         status: Arc<Status>,
         lead: usize,
         late: usize,
+        rate: u32,
     ) -> Self {
         Self {
             to,
@@ -94,7 +97,17 @@ impl Far {
             },
             apart: [0.; 2],
             fade: 0.,
+            rate,
+            rests: false,
         }
+    }
+    /// What was begun is not sent, and what is on its way not heard.
+    fn begin(&mut self) {
+        self.fill.turn = self.fill.turn.wrapping_add(1);
+        self.fill.number += 1;
+        self.first = self.fill.number;
+        (self.at, self.heard) = (0, None);
+        (self.apart, self.fade) = ([0.; 2], 0.);
     }
     /// Chooses what is heard for the next block.
     fn turn_over(&mut self) {
@@ -125,6 +138,10 @@ impl Far {
 }
 impl Outside for Far {
     fn run(&mut self, audio: &mut [Frame]) {
+        if self.rests {
+            audio.iter_mut().for_each(|x| *x = self.dry.step(*x));
+            return;
+        }
         for frame in audio {
             if self.at == 0 {
                 self.turn_over();
@@ -155,18 +172,30 @@ impl Outside for Far {
     fn ready(&self) -> bool {
         self.status.is_ready()
     }
+    fn tail(&self) -> Option<f64> {
+        let tail = self.status.tail.load(Relaxed);
+        (tail > 0).then(|| seconds(tail, self.rate))
+    }
+    fn keeps_pace(&self) -> bool {
+        true
+    }
+    fn rest(&mut self, on: bool) {
+        if std::mem::replace(&mut self.rests, on) && !on {
+            // The dry signal goes on, and the plug-in begins with the next block.
+            self.begin();
+        }
+    }
+    fn fault(&self) -> Option<&str> {
+        let late = self.status.missed() > 0;
+        late.then_some("a plug-in did not answer in time")
+    }
     fn failed(&self) -> Option<String> {
         // It leaves out what is late, which no file may.
         Some("a plug-in was prepared to be heard, not to be written".into())
     }
     fn reset(&mut self) {
-        // What was begun is not sent, and what is on its way not heard.
-        self.fill.turn = self.fill.turn.wrapping_add(1);
-        self.fill.number += 1;
-        self.first = self.fill.number;
-        (self.at, self.heard) = (0, None);
+        self.begin();
         (self.dry.at, self.dry.valid) = (0, 0);
-        (self.apart, self.fade) = ([0.; 2], 0.);
     }
 }
 impl Drop for Far {
@@ -190,7 +219,7 @@ mod tests {
         fn new(own: usize) -> Self {
             let (to, asked) = RingBuffer::new(ROOM);
             let (answer, from) = RingBuffer::new(ROOM);
-            let far = Far::new(to, from, Arc::default(), LEAD, LEAD * BLOCK + own);
+            let far = Far::new(to, from, Arc::default(), LEAD, LEAD * BLOCK + own, 48_000);
             Self { far, asked, answer }
         }
         /// Plays a block and answers it with `made`, if there is something.

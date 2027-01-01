@@ -1,7 +1,9 @@
 //! Session-local clipboard. Save As can rebase paths, so only keep references
 //! inside the document whose root supplied them.
 use super::*;
-use brotools_engine::{Automation, Beats, Clip, Clips, Close, Kind, Missing, Moves, Paste, Phrase};
+use brotools_engine::{
+    Automation, Beats, Clip, Clips, Close, Kind, Missing, Moves, NotePass, NoteRange, Paste, Phrase,
+};
 use std::{collections::BTreeSet, ops::Range};
 
 pub(super) enum Audio {
@@ -17,6 +19,10 @@ pub(super) enum Audio {
         curves: Vec<Curves>,
         /// The musical positions, for notes without audio.
         beats: Option<Beats>,
+        /// How long it is for MIDI clips, if it has any.
+        ticks: Option<NoteRange>,
+        /// Then the musical positions of all curves of MIDI tracks as well.
+        parts: Vec<Vec<(NoteRange, Beats)>>,
     },
     /// Automation without its clips.
     Curves(special::Curves),
@@ -32,6 +38,8 @@ pub(super) struct Lane {
     from: Option<u64>,
     /// Left or right side of a stereo track, or 0.
     side: u8,
+    /// It takes MIDI clips, be there any or not.
+    notes: bool,
     clips: Vec<Clip>,
 }
 /// Notes and controllers of a range, by track.
@@ -248,8 +256,14 @@ pub(super) fn repeat(
     follow: bool,
 ) -> Result<Range<u64>> {
     let audio = Holds::Audio.reach(doc, span.tracks());
-    let all = &tuned(doc, span, !audio.is_empty())? | &audio;
-    let range = span.range();
+    let notes = tuned(doc, span, !audio.is_empty())?;
+    let (all, range) = (&notes | &audio, span.range());
+    if let Ok(held) = Audio::range(doc, span, follow)
+        && held.has_note_clips()
+    {
+        let on = [&audio, &notes].map(|all| all.iter().copied().collect::<Vec<_>>());
+        return held.repeat(doc, &on, range.end, times, shuffle, follow);
+    }
     if follow && !audio.is_empty() {
         repeat_curves(doc, &all, &range, times, shuffle)?;
     }
@@ -379,7 +393,6 @@ fn lay(
         return Ok(Missing::default());
     }
     Automation::fits(pieces(), times)?;
-    // A side of a pair that has none counts too, or it would take the other's.
     let mut rows = Vec::new();
     for (i, own) in tracks.into_iter().zip(curves) {
         for (at, new) in own {
@@ -394,10 +407,24 @@ fn lay(
             }
         }
     }
+    put_curves(doc, &rows)
+}
+/// Put these on their tracks at once. A side of a pair that has none counts too, or it
+/// would take the other's.
+fn put_curves(doc: &mut Session, rows: &[(usize, Range<u64>, &Automation)]) -> Result<Missing> {
     let missing = rows.iter().map(|(i, _, new)| new.missing(&doc.tracks[*i]));
     let missing = missing.fold(Missing::default(), |all, own| all | own);
-    doc.paste_pieces(&rows)?;
+    if !rows.is_empty() {
+        doc.paste_pieces(rows)?;
+    }
     Ok(missing)
+}
+
+/// The musical length of a range, if there is a MIDI clip in it.
+fn ticks(doc: &Session, lanes: &[Lane], range: &Range<u64>) -> Result<Option<NoteRange>> {
+    let mut clips = lanes.iter().flat_map(|l| &l.clips);
+    let any = clips.any(Clip::holds_notes);
+    any.then(|| doc.note_range(range)).transpose()
 }
 
 impl Audio {
@@ -423,18 +450,33 @@ impl Audio {
             Ok(Lane {
                 from: doc.tracks[i].props.mark.id(),
                 side: side(&doc.tracks[i]),
+                notes: doc.tracks[i].midi.is_some(),
                 clips: doc.copy_range(i, range.clone())?,
             })
         });
+        let lanes = lanes.collect::<Result<Vec<_>>>()?;
         let rows = notes.iter().map(|&i| {
             let from = doc.tracks[i].props.mark.id();
             Ok((from, doc.copy_notes(i, range.clone())?))
         });
         let alone = follow && tracks.is_empty();
+        let ticks = ticks(doc, &lanes, &range)?;
+        let whole = match ticks.filter(|_| follow) {
+            Some(own) => Some((own, doc.beats_of(&range)?)),
+            None => None,
+        };
+        let notes_on = lanes
+            .iter()
+            .map(|l| l.notes)
+            .chain(notes.iter().map(|_| true));
+        let parts = notes_on.map(|on| whole.iter().filter(|_| on).cloned().collect());
+        let parts = parts.collect();
         Ok(Self::Range {
+            ticks,
+            parts,
             beats: alone.then(|| doc.beats_of(&range)).transpose()?,
             frames: range.end - range.start,
-            lanes: lanes.collect::<Result<_>>()?,
+            lanes,
             dense: Holds::Audio.dense(doc, &tracks),
             tunes: Tunes {
                 rows: rows.collect::<Result<_>>()?,
@@ -458,9 +500,11 @@ impl Audio {
             Lane {
                 from: doc.tracks[i].props.mark.id(),
                 side: side(&doc.tracks[i]),
+                notes: doc.tracks[i].midi.is_some(),
                 clips: clips.collect(),
             }
         });
+        let lanes = lanes.collect::<Vec<_>>();
         // Of the clips alone, too.
         let moved = match follow {
             true => doc.carried(&area.clips.iter().map(|&c| (c, 0)).collect()),
@@ -475,10 +519,19 @@ impl Audio {
             own.collect::<Result<Curves>>()
         };
         let curves = area.tracks.iter().filter(|_| follow).map(pieces);
+        let ticks = ticks(doc, &lanes, &area.range)?;
+        let parts = area.tracks.iter().zip(&lanes).map(|(i, lane)| {
+            let own = moved.get(i).filter(|_| ticks.is_some() && lane.notes);
+            let own = own.into_iter().flatten();
+            own.map(|(span, _)| Ok((doc.note_range(span)?, doc.beats_of(span)?)))
+                .collect()
+        });
         Ok(Self::Range {
+            ticks,
+            parts: parts.collect::<Result<_>>()?,
             beats: None,
             frames: area.range.end - area.range.start,
-            lanes: lanes.collect(),
+            lanes,
             dense: Holds::Audio.dense(doc, &area.tracks),
             tunes: Tunes::default(),
             curves: curves.collect::<Result<_>>()?,
@@ -549,6 +602,7 @@ impl Audio {
             tunes,
             curves,
             beats,
+            ..
         } = self
         else {
             return Err("copy a range first".into());
@@ -559,6 +613,16 @@ impl Audio {
             let rows = lanes.iter().map(|l| (l.from, l.side)).collect::<Vec<_>>();
             let along = !tunes.rows.is_empty();
             targets = Holds::Audio.targets(doc, &rows, *dense, track, along)?;
+        }
+        if self.has_note_clips() {
+            let on = [targets, notes.iter().map(|n| n.0).collect()];
+            let (range, clips, missing) = self.lay_out(doc, &on, old, 1, shuffle, follow)?;
+            let [audio, own] = on.map(|all| all.into_iter().collect::<BTreeSet<_>>());
+            return Ok(Pasted {
+                span: again(doc, &audio, &own, range),
+                clips,
+                missing,
+            });
         }
         // Notes alone take as long as they do at the tempo here. Along with audio
         // they take the place of what is in its range, and none is left out.
@@ -600,6 +664,153 @@ impl Audio {
             clips,
             missing,
         })
+    }
+    /// Whether it holds MIDI clips, which go by ticks.
+    pub fn has_note_clips(&self) -> bool {
+        matches!(self, Self::Range { ticks: Some(_), .. })
+    }
+    /// Lay this many copies on the tracks that they came from, those of clips and then
+    /// those of notes, from this place on. Returns where they are.
+    pub fn repeat(
+        &self,
+        doc: &mut Session,
+        on: &[Vec<usize>; 2],
+        from: u64,
+        times: u32,
+        shuffle: bool,
+        follow: bool,
+    ) -> Result<Range<u64>> {
+        Ok(self.lay_out(doc, on, from..from, times, shuffle, follow)?.0)
+    }
+    /// The same for a range with MIDI clips in place of another one. All places are known
+    /// and allowed before anything changes. Then there is room for all copies at once.
+    fn lay_out(
+        &self,
+        doc: &mut Session,
+        [targets, tuned]: &[Vec<usize>; 2],
+        old: Range<u64>,
+        times: u32,
+        shuffle: bool,
+        follow: bool,
+    ) -> Result<(Range<u64>, Clips, Missing)> {
+        let Self::Range {
+            frames,
+            lanes,
+            tunes,
+            curves,
+            parts,
+            ticks: Some(own),
+            ..
+        } = self
+        else {
+            return Err("copy MIDI clips first".into());
+        };
+        let fits = targets.iter().zip(lanes);
+        if !fits
+            .clone()
+            .all(|(&i, l)| doc.tracks[i].midi.is_some() == l.notes)
+        {
+            return Err(UNLIKE.into());
+        }
+        let alone = lanes.iter().all(|l| l.notes);
+        let passes = doc.note_passes(own, old.start, times, alone)?;
+        let clips = lanes.iter().map(|l| l.clips.clone()).collect::<Vec<_>>();
+        let copies = doc.copies(&clips, passes.len())?;
+        for (_, phrase) in &tunes.rows {
+            phrase.fits(times)?;
+        }
+        if follow {
+            self.fits(times)?;
+        }
+        // Each kind of lane takes the time that it needs.
+        const FAR: &str = "paste exceeds timeline";
+        let places = |notes: bool| {
+            let long = |p: &NotePass| if notes { p.notes } else { *frames };
+            let all = passes.iter();
+            all.map(|p| Ok(p.at..p.at.checked_add(long(p)).ok_or(FAR)?))
+                .collect::<Result<Vec<_>>>()
+        };
+        let of = |notes: bool| {
+            let own = fits.clone().filter(|(_, l)| l.notes == notes);
+            own.map(|(i, _)| *i).collect::<BTreeSet<_>>()
+        };
+        let tuned_on = tuned.iter().copied().collect::<BTreeSet<_>>();
+        let none = BTreeSet::new();
+        let mut range = old.start..old.start;
+        let mut how = Paste::Replace;
+        for (clips, tunes, notes) in [
+            (&of(false), &none, false),
+            (&of(true), &none, true),
+            (&none, &tuned_on, true),
+        ] {
+            if clips.is_empty() && tunes.is_empty() {
+                continue;
+            }
+            let places = places(notes)?;
+            let end = places.last().map_or(old.start, |p| p.end);
+            range.end = range.end.max(end);
+            if shuffle && old != (old.start..end) {
+                make_room(doc, clips, tunes, &old, end - old.start, follow)?;
+                if !tunes.is_empty() {
+                    how = Paste::Merge;
+                }
+                continue;
+            }
+            let mut taken = Vec::<Range<u64>>::new();
+            for place in places.into_iter().filter(|_| !clips.is_empty()) {
+                match taken.last_mut().filter(|t| t.end >= place.start) {
+                    Some(last) => last.end = last.end.max(place.end),
+                    None => taken.push(place),
+                }
+            }
+            for taken in taken {
+                doc.clear_range(clips, taken, false)?;
+            }
+        }
+        let mut made = Clips::new();
+        for (p, pass) in passes.iter().zip(copies) {
+            for (&i, clips) in targets.iter().zip(pass) {
+                for mut new in clips {
+                    new.start = new.start.checked_add(p.at).ok_or(FAR)?;
+                    new.carry_to(own, p);
+                    // A copy is not the clip that it was made of.
+                    new.props.mark = Default::default();
+                    doc.tracks[i].clips.push(new);
+                    made.insert((i, doc.tracks[i].clips.len() - 1));
+                }
+            }
+        }
+        if !tuned.is_empty() {
+            let phrases = tuned.iter().copied().zip(tunes.rows.iter().map(|r| &r.1));
+            doc.paste_passes(&phrases.collect::<Vec<_>>(), &passes, how)?;
+        }
+        if !follow || curves.iter().flatten().all(|c| c.1.is_empty()) {
+            return Ok((range, made, Missing::default()));
+        }
+        let score = brotools_engine::midi::Score::compile(doc)?;
+        let mut rows = Vec::new();
+        for p in &passes {
+            for ((&i, all), parts) in targets.iter().chain(tuned).zip(curves).zip(parts) {
+                for (n, (at, new)) in all.iter().enumerate() {
+                    rows.push(match parts.get(n) {
+                        // That of notes goes by beats, as they do.
+                        Some((part, beats)) => {
+                            let to = p.part(&score, own, part, *at)?;
+                            (i, to.clone(), new.fitted_at(&score, beats, to)?)
+                        }
+                        None => {
+                            let from = p.at.checked_add(*at).ok_or(FAR)?;
+                            let end = p.at.saturating_add(*frames);
+                            let end = end.min(from.saturating_add(new.frames));
+                            (i, from..end, new.clone())
+                        }
+                    });
+                }
+            }
+        }
+        let rows = rows.iter().filter(|r| !r.1.is_empty());
+        let rows = rows.map(|(i, to, new)| (*i, to.clone(), new));
+        Ok((range, made, put_curves(doc, &rows.collect::<Vec<_>>())?))
     }
     /// Refuses more copies of the automation than one edit may make.
     pub fn fits(&self, times: u32) -> Result<()> {
