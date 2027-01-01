@@ -127,6 +127,8 @@ impl Job {
     }
 }
 
+/// Frames at a time, at least as many as a player ever hands over.
+const BLOCK: usize = 1024;
 /// -144 dB. Anything quieter is silence.
 const QUIET: f32 = 6.309_573e-8;
 /// An echo may take this long to come back, in seconds.
@@ -137,6 +139,8 @@ pub(super) const LONGEST: u64 = (u32::MAX as u64 - 128) / 8;
 /// A stereo float file in the making, and what the timeline shows of it.
 pub(super) struct Piece {
     pub file: tempfile::NamedTempFile,
+    /// The other pairs of channels of a surround bus, each just as long.
+    pub more: Vec<tempfile::NamedTempFile>,
     pub start: u64,
     pub parts: Vec<Range<u64>>,
     /// The sides differ.
@@ -144,36 +148,44 @@ pub(super) struct Piece {
 }
 struct Reel {
     piece: Piece,
-    writer: hound::WavWriter<BufWriter<File>>,
+    /// One for each pair of channels.
+    writers: Vec<hound::WavWriter<BufWriter<File>>>,
     written: u64,
-    /// Silence that only counts if sound follows.
+    /// Silence that only counts if sound follows, one pair after the other.
     pending: Vec<Frame>,
     /// Where the latest clip ends without its echoes.
     edge: u64,
 }
 impl Reel {
-    fn write(&mut self, x: Frame) -> Result<()> {
+    /// A frame of all pairs of channels.
+    fn write(&mut self, all: &[Frame]) -> Result<()> {
         if self.written == LONGEST {
             return Err("the render is too long for one WAV file".into());
         }
-        if !x[0].is_finite() || !x[1].is_finite() {
-            return Err("the track is too loud to render".into());
+        for (writer, x) in self.writers.iter_mut().zip(all) {
+            if !x[0].is_finite() || !x[1].is_finite() {
+                return Err("the track is too loud to render".into());
+            }
+            self.piece.wide |= x[0].to_bits() != x[1].to_bits();
+            writer.write_sample(x[0])?;
+            writer.write_sample(x[1])?;
         }
-        self.piece.wide |= x[0].to_bits() != x[1].to_bits();
-        self.writer.write_sample(x[0])?;
-        self.writer.write_sample(x[1])?;
         self.written += 1;
         Ok(())
     }
     fn flush(&mut self) -> Result<()> {
         let mut pending = std::mem::take(&mut self.pending);
-        pending.drain(..).try_for_each(|x| self.write(x))?;
+        let mut all = pending.chunks(self.writers.len());
+        all.try_for_each(|all| self.write(all))?;
+        pending.clear();
         self.pending = pending;
         Ok(())
     }
 }
 struct Tape<'a> {
     root: &'a Path,
+    /// Pairs of channels.
+    pairs: usize,
     rate: u32,
     whole: bool,
     /// Sound outside the clips counts too.
@@ -187,16 +199,23 @@ struct Tape<'a> {
 }
 impl Tape<'_> {
     fn open(&mut self, at: u64, end: u64) -> Result<()> {
-        let file = tempfile::NamedTempFile::new_in(self.root)?;
-        let writer = hound::WavWriter::new(BufWriter::new(file.reopen()?), float(2, self.rate))?;
+        let (mut files, mut writers) = (vec![], vec![]);
+        for _ in 0..self.pairs {
+            let file = tempfile::NamedTempFile::new_in(self.root)?;
+            let to = BufWriter::new(file.reopen()?);
+            writers.push(hound::WavWriter::new(to, float(2, self.rate))?);
+            files.push(file);
+        }
+        let more = files.split_off(1);
         self.reel = Some(Reel {
             piece: Piece {
-                file,
+                file: files.remove(0),
+                more,
                 start: at,
                 parts: std::iter::once(at..end).collect(),
                 wide: false,
             },
-            writer,
+            writers,
             written: 0,
             pending: Vec::new(),
             edge: end,
@@ -205,13 +224,15 @@ impl Tape<'_> {
     }
     fn close(&mut self) -> Result<()> {
         if let Some(reel) = self.reel.take() {
-            reel.writer.finalize()?;
+            for writer in reel.writers {
+                writer.finalize()?;
+            }
             self.done.push(reel.piece);
         }
         Ok(())
     }
-    /// The next frame of the track. Frames arrive in order.
-    fn take(&mut self, at: u64, x: Frame) -> Result<()> {
+    /// The next frame of the track, in all of its pairs. Frames arrive in order.
+    fn take(&mut self, at: u64, x: &[Frame]) -> Result<()> {
         if let Some(span) = self.spans.get(self.next).filter(|s| s.start == at) {
             let end = span.end;
             self.next += 1;
@@ -232,16 +253,17 @@ impl Tape<'_> {
                 }
             }
         }
-        let loud = x[0].abs() >= QUIET || x[1].abs() >= QUIET;
         // Unusable numbers are refused by the writer, not skipped here.
-        let loud = loud || x[0].is_nan() || x[1].is_nan();
+        let loud = |x: &f32| x.abs() >= QUIET || x.is_nan();
+        let loud = x.iter().flatten().any(loud);
         let Some(reel) = &mut self.reel else {
             if self.loose && loud {
                 let start = if self.from_start { 0 } else { at };
                 self.open(start, at + 1)?;
                 let reel = self.reel.as_mut().ok_or("empty render")?;
                 reel.edge = at;
-                (start..at).try_for_each(|_| reel.write([0.; 2]))?;
+                let silence = vec![[0.; 2]; self.pairs];
+                (start..at).try_for_each(|_| reel.write(&silence))?;
                 reel.write(x)?;
             }
             return Ok(());
@@ -255,8 +277,8 @@ impl Tape<'_> {
             reel.piece.parts.last_mut().ok_or("empty render")?.end = at + 1;
             return Ok(());
         }
-        reel.pending.push(x);
-        if reel.pending.len() as u64 >= HOLD * u64::from(self.rate) {
+        reel.pending.extend(x);
+        if (reel.pending.len() / self.pairs) as u64 >= HOLD * u64::from(self.rate) {
             match self.whole {
                 true => reel.flush()?,
                 false => self.close()?,
@@ -335,17 +357,8 @@ impl Session {
     /// The same tracks in the same places, with only this one going to the
     /// master and nothing playing that does not reach it.
     fn alone(&self, job: &Job, later: i64) -> Result<Self> {
-        let mut reached = self.feeding(job, true).into_iter().chain([job.track]);
-        if let Some(bus) = reached.find(|&i| self.tracks[i].routing.wide.is_some()) {
-            return Err(format!(
-                "{} is a surround bus, which cannot be frozen or committed, nor can what it plays into",
-                self.tracks[bus].name
-            )
-            .into());
-        }
-        let mut doc = self.heard()?.into_owned();
         // What a track prints does not depend on where it goes.
-        doc.tracks.truncate(self.tracks.len());
+        let mut doc = self.heard_strips()?.into_owned();
         let own = &self.tracks[job.track];
         // The strip as it is rendered, with its fader and its mute or without.
         let mut line = own.clone();
@@ -387,6 +400,8 @@ impl Session {
             *t.props = TrackProps {
                 inactive: !self.is_active(i),
                 delay: t.props.delay,
+                // What plays into a surround bus stands among its speakers.
+                surround: t.props.surround.take(),
                 ..TrackProps::default()
             };
             if self.is_aside(i) {
@@ -433,6 +448,9 @@ impl Session {
                 t.routing.sends.clear();
             }
             if i == job.track {
+                // All of a surround bus is wanted, and two channels as they are.
+                t.routing.pair = None;
+                t.routing.apart = t.routing.wide.map(|_| MOST_OUTPUTS);
                 t.inserts.truncate(job.inserts);
                 if !job.pan {
                     (t.balance, t.pan, t.pan_points) = (0., None, Default::default());
@@ -440,6 +458,7 @@ impl Session {
                 continue;
             }
             if !needed.contains(&i) {
+                t.routing.wide = None;
                 t.clips.clear();
                 t.inserts.clear();
                 if let Some(midi) = &mut t.midi {
@@ -540,8 +559,14 @@ impl Session {
         let doc = self.alone(job, pool.midi_offset)?;
         let spans = doc.spans(job, pool.midi_offset)?;
         let track = &doc.tracks[job.track];
+        let pairs = track.routing.wide.map_or(1, |w| w.speakers().len() / 2);
+        // Where each pair of a surround bus leaves.
+        let exits = (0..pairs).filter(|_| track.routing.wide.is_some());
+        let exits = exits.map(|k| MOST_OUTPUTS + (k + 1) * surround::PAIRS);
+        let exits = exits.collect::<Vec<_>>();
         let mut tape = Tape {
             root,
+            pairs,
             rate: doc.sample_rate,
             whole: job.whole,
             // Plug-ins can sound without a clip to play.
@@ -560,6 +585,9 @@ impl Session {
         let mut player = doc.audition(project, pool)?;
         player.silence();
         player.whole = job.range.is_none();
+        if !exits.is_empty() {
+            player.open_outputs(BLOCK);
+        }
         let end = match &job.range {
             Some(range) => range.end,
             None => player.end() + player.tail(),
@@ -582,15 +610,27 @@ impl Session {
         let first = tape.spans.first().map_or(0, |s| s.start);
         let from = if player.processed() { 0 } else { first };
         let all = (end - from).max(1) as f32;
-        player.blocks_in(from..end, |start, frames| {
-            progress((start - from) as f32 / all)?;
-            for (at, x) in (start..).zip(frames) {
-                if at >= begin {
-                    tape.take(at, *x)?;
+        let mut frame = vec![[0.; 2]; pairs];
+        player.blocks_beside(
+            from..end,
+            |_| Ok(()),
+            |start, frames, player| {
+                progress((start - from) as f32 / all)?;
+                for (n, (at, x)) in (start..).zip(frames).enumerate() {
+                    if at < begin {
+                        continue;
+                    }
+                    frame[0] = *x;
+                    for (x, exit) in frame.iter_mut().zip(&exits) {
+                        let mut all = player.outputs(frames.len());
+                        let own = all.find(|o| o.0 == *exit).map(|o| o.1[n]);
+                        *x = own.ok_or("a pair of channels is missing")?;
+                    }
+                    tape.take(at, &frame)?;
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            },
+        )?;
         tape.close()?;
         let first = tape.done.iter().map(|p| p.start).min();
         let lead = first.map_or(0, |first| early.saturating_sub(first));
@@ -602,6 +642,11 @@ impl Session {
             }
         }
         Ok((tape.done, lead))
+    }
+    /// How many pairs of channels a track has.
+    pub(super) fn pairs_of(&self, track: usize) -> usize {
+        let wide = self.tracks[track].routing.wide;
+        wide.map_or(1, |w| w.speakers().len() / 2)
     }
     /// Render tracks into new float files. None of them shows before all are
     /// done.
@@ -625,30 +670,39 @@ impl Session {
             let progress = |share: f32| watch.reach((n as f32 + share) / count);
             let (pieces, lead) = self.print_track(project, pool, job, root, progress)?;
             leads.push(lead);
-            for piece in pieces {
+            for mut piece in pieces {
                 let (start, parts) = (piece.start, piece.parts.clone());
-                let mode = match piece.wide || job.pan {
+                let more = std::mem::take(&mut piece.more);
+                let mode = match piece.wide || job.pan || !more.is_empty() {
                     true => Mode::Stereo,
                     false => Mode::Left,
                 };
-                let file = piece.encode(root, self.sample_rate, mode, watch)?;
-                file.as_file().sync_all()?;
-                let sha256 = watch.hash(file.path())?;
-                ready.push((n, file, sha256, start, parts));
+                let first = piece.encode(root, self.sample_rate, mode, watch)?;
+                for (k, file) in std::iter::once(first).chain(more).enumerate() {
+                    file.as_file().sync_all()?;
+                    let sha256 = watch.hash(file.path())?;
+                    ready.push(((n, k), file, sha256, start, parts.clone()));
+                }
             }
         }
         watch.reach(1.)?;
         let mut out = Rendered {
-            clips: leads.into_iter().map(|lead| (vec![], lead)).collect(),
+            clips: (jobs.iter().zip(leads))
+                .map(|(job, lead)| (vec![vec![]; self.pairs_of(job.track)], lead))
+                .collect(),
             files: Vec::new(),
         };
-        for (n, file, sha256, start, parts) in ready {
-            let name = format!("{}-{suffix}", self.tracks[jobs[n].track].name);
+        for ((n, k), file, sha256, start, parts) in ready {
+            let track = &self.tracks[jobs[n].track];
+            let name = match track.routing.wide {
+                Some(wide) => format!("{}-{suffix} {}", track.name, wide.pair_name(k)),
+                None => format!("{}-{suffix}", track.name),
+            };
             let file = match keep(file, root, &name, (reserved, watch)) {
                 Ok(file) => file,
                 Err(e) => return Err(discard(&out.files, e)),
             };
-            out.clips[n].0.extend(parts.into_iter().map(|part| Clip {
+            out.clips[n].0[k].extend(parts.into_iter().map(|part| Clip {
                 muted: false,
                 sha256: Some(sha256.clone()),
                 media: portable_path(&file, &home),
@@ -665,10 +719,10 @@ impl Session {
         Ok(out)
     }
 }
-/// The clips of each job, how much later they are than their sound was, and the files
+/// The clips of each job, for each pair of its channels, how much later they are than their sound was, and the files
 /// they play.
 pub(super) struct Rendered {
-    pub clips: Vec<(Vec<Clip>, u64)>,
+    pub clips: Vec<(Vec<Vec<Clip>>, u64)>,
     pub files: Vec<NewFile>,
 }
 
