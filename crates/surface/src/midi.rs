@@ -1,4 +1,6 @@
-//! Real MIDI ports through midir. All unsafe calls stay inside that crate.
+//! MIDI ports through midir, with Linux notifications through the ALSA wrapper.
+#[cfg(target_os = "linux")]
+mod announce;
 use crate::{
     Names, Pair, Port, Ports, Protocol, console,
     identity::{Identity, Port as Listed},
@@ -247,6 +249,13 @@ fn inputs<T>(
     (list, seen)
 }
 fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
+    #[cfg(target_os = "linux")]
+    {
+        let gone = announce::departures();
+        if !gone.is_empty() {
+            called(|c| c.1.departed(&gone));
+        }
+    }
     let list = list(to, MidiOutputPort::id);
     let names = called(|c| c.1.look(&list.listed));
     (list, names)
@@ -567,6 +576,13 @@ mod tests {
         register.look(&[]);
         register.look(ports);
         assert_ne!(register.since(&port).unwrap(), original);
+        #[cfg(target_os = "linux")]
+        {
+            let before = register.since(&port);
+            register.departed(&[port.1.clone()].into());
+            register.look(ports);
+            assert_ne!(register.since(&port), before);
+        }
     }
     #[test]
     fn a_port_serves_a_surface_or_a_keyboard() {
