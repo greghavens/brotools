@@ -280,7 +280,6 @@ impl Face {
             for cell in &panel.cells {
                 let at = cell.at.translate(shift);
                 let id = ui.id().with((s.id, cell.param.id));
-                let lit = lit && !insert.rests(cell.param);
                 let change = ui
                     .push_id(id, |ui| {
                         control(ui, at, cell, insert, accent(s.family), lit)
