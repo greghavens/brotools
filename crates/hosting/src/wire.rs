@@ -13,7 +13,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 8;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -23,6 +23,12 @@ pub const TEXT: usize = 1024;
 /// Longest delay a plug-in may have, in frames.
 pub const LATEST: u32 = 1 << 20;
 const AUDIO: usize = 12 + BLOCK * 8;
+/// So many moves of controls go with one block.
+pub const MOVES: usize = 32;
+/// A move: its control, its sample and its place.
+const MOVE: usize = 9;
+/// All of them, behind the audio.
+const RIDES: usize = 1 + MOVES * MOVE;
 /// The most controls a plug-in may have.
 pub const KNOBS: usize = 8192;
 /// The longest name of one, in bytes. Longer ones are only shown shorter.
@@ -142,6 +148,43 @@ pub struct Block {
     /// Counts the jumps of playback. Nothing sounds across one.
     pub turn: u32,
     pub audio: [Frame; BLOCK],
+    pub rides: Rides,
+}
+/// Controls that move within a block, in the order of their samples. Each goes to a place
+/// between the least and the most that it has in the plug-in by then.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rides {
+    all: [(u32, u8, f32); MOVES],
+    count: u8,
+}
+impl Rides {
+    /// Returns whether there was room.
+    pub fn add(&mut self, id: u32, at: usize, spot: f32) -> bool {
+        let count = usize::from(self.count);
+        let same = |m: &(u32, u8, f32)| m.0 == id && usize::from(m.1) == at;
+        if let Some(old) = self.all[..count].iter_mut().rev().find(|m| same(m)) {
+            old.2 = spot;
+            return true;
+        }
+        if count == MOVES {
+            return false;
+        }
+        self.all[count] = (id, at as u8, spot);
+        self.count += 1;
+        true
+    }
+    pub fn all(&self) -> &[(u32, u8, f32)] {
+        &self.all[..self.count.into()]
+    }
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
+    /// The block that they were for goes nowhere, so the next one begins with them.
+    pub fn hasten(&mut self) {
+        self.all[..self.count.into()]
+            .iter_mut()
+            .for_each(|m| m.1 = 0);
+    }
 }
 impl Default for Block {
     fn default() -> Self {
@@ -149,6 +192,7 @@ impl Default for Block {
             number: u64::MAX,
             turn: 0,
             audio: [[0.; 2]; BLOCK],
+            rides: Rides::default(),
         }
     }
 }
@@ -216,7 +260,7 @@ pub enum Answer {
 
 /// Writes a message at once, through a buffer that is used again.
 fn send(to: &mut impl Write, kind: u8, fill: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
-    let mut all = Vec::with_capacity(5 + AUDIO.max(HEAD + PART));
+    let mut all = Vec::with_capacity(5 + (AUDIO + RIDES).max(HEAD + PART));
     all.extend([kind, 0, 0, 0, 0]);
     fill(&mut all);
     let length = u32::try_from(all.len() - 5)?;
@@ -229,6 +273,17 @@ fn put_audio(all: &mut Vec<u8>, block: &Block) {
     all.extend(block.turn.to_le_bytes());
     let samples = block.audio.iter().flatten();
     all.extend(samples.flat_map(|x| x.to_le_bytes()));
+}
+/// Always as long, however many there are.
+fn put_rides(all: &mut Vec<u8>, rides: &Rides) {
+    let end = all.len() + RIDES;
+    all.push(rides.count);
+    for (id, at, spot) in rides.all() {
+        all.extend(id.to_le_bytes());
+        all.push(*at);
+        all.extend(spot.to_le_bytes());
+    }
+    all.resize(end, 0);
 }
 /// For whoever reads what went wrong, and only that.
 fn short(text: &str) -> &[u8] {
@@ -279,6 +334,22 @@ impl Body {
             }
         }
         Ok(block)
+    }
+    fn rides(&self, from: usize) -> Result<Rides> {
+        let [count] = self.part(from)?;
+        let mut own = Rides::default();
+        for n in 0..usize::from(count) {
+            let at = from + 1 + n * MOVE;
+            let id = u32::from_le_bytes(self.part(at)?);
+            let [place] = self.part(at + 4)?;
+            let spot = f32::from_le_bytes(self.part(at + 5)?);
+            let last = own.all().last().map_or(0, |m| m.1);
+            let good = (0. ..=1.).contains(&spot) && (last..BLOCK as u8).contains(&place);
+            if !good || !own.add(id, place.into(), spot) {
+                return Err("a move of a control makes no sense".into());
+            }
+        }
+        Ok(own)
     }
     fn text(&self, at: usize) -> Result<String> {
         let text = self.0.get(at..).ok_or("a message is cut short")?;
@@ -396,7 +467,10 @@ impl Ask {
                     values.iter().for_each(|v| put_value(all, *v));
                 })
             }
-            Self::Audio(block) => send(to, 2, |all| put_audio(all, block)),
+            Self::Audio(block) => send(to, 2, |all| {
+                put_audio(all, block);
+                put_rides(all, &block.rides);
+            }),
             Self::Set(id, value, edit) => send(to, 3, |all| {
                 put_value(all, (*id, *value));
                 all.extend(edit.to_le_bytes());
@@ -408,7 +482,7 @@ impl Ask {
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
             1 => (9..=13 + TEXT + STATE + KNOBS * SET).contains(&length),
-            2 => length == AUDIO,
+            2 => length == AUDIO + RIDES,
             3 => length == EDIT,
             4 => length == 8,
             5 => length == 0,
@@ -432,7 +506,10 @@ impl Ask {
                     values: values.map(|at| body.value(at)).collect::<Result<_>>()?,
                 }
             }
-            2 => Self::Audio(body.audio()?),
+            2 => Self::Audio(Block {
+                rides: body.rides(AUDIO)?,
+                ..body.audio()?
+            }),
             4 => Self::Save(u64::from_le_bytes(body.part(0)?)),
             5 => Self::End,
             _ => {
