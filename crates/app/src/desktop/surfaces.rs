@@ -890,7 +890,10 @@ impl Studio {
         }
     }
     pub(super) fn button(&mut self, button: Button) {
-        let rolls = self.sync.machine().is_some_and(|m| m.rolls);
+        let rolls = self
+            .sync
+            .machine()
+            .is_some_and(|m| m.state != machine::State::Rests);
         let playing = rolls || self.playback.is_some() && !self.paused;
         if button == Button::Stop {
             if self.drives_machine(&Action::Stop) {
