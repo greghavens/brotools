@@ -435,6 +435,8 @@ impl Studio {
         foreign.instance = 0;
         (foreign.values, foreign.state) = new;
         self.change_chain(track, Change::Hosted(slot, Box::new(own)))?;
+        // Whatever was to come after a take is over with that.
+        self.rack.later.remove(&now.instance);
         let own = self.doc.as_ref().and_then(|d| d.tracks.get(track));
         let own = own.and_then(|t| t.inserts.get(slot)?.foreign.as_ref());
         Ok(own.ok_or(gone)?.instance)
@@ -442,8 +444,6 @@ impl Studio {
     /// Begins what was asked for in this window. What needs the sound of the plug-in
     /// waits for its answer, and the window goes on.
     pub(super) fn answer_hosted(&mut self, rack: &mut Rack, ask: Ask) -> Result<()> {
-        // Of two that wait for the end of a take the last one counts.
-        self.rack.later = None;
         if self.rack.wanted.is_some() || self.rack.trial.is_some() {
             return Err("the plug-in is still being asked for its settings".into());
         }
@@ -658,16 +658,24 @@ impl Studio {
     /// What has come of that, once a frame.
     fn poll_trial(&mut self, ctx: &egui::Context) {
         let takes = self.tape.live.is_some() || self.recording.is_some();
-        if let Some((rack, ask)) = self
-            .rack
-            .later
-            .take_if(|_| !takes && self.rack.wanted.is_none())
+        if !takes
+            && !self.rendering()
+            && let Some((of, new)) = self.rack.later.pop_first()
         {
-            // With the sound that it has by now.
-            self.ask_again(rack, ask);
+            if let Some(doc) = &mut self.doc {
+                // Undo goes back to what it has by now.
+                self.hosts.note(doc);
+            }
+            let now = hosted(self.doc.as_ref(), of).map(|o| o.2.clone());
+            if let Some(now) = now {
+                self.status = match self.take_hosted(&now, new) {
+                    Ok(_) => format!("{} has the settings that waited for the take", now.name),
+                    Err(e) => format!("Error · {e}"),
+                };
+            }
         }
         let Some(trial) = self.rack.trial.take_if(|t| t.worker.is_finished()) else {
-            if self.rack.trial.is_some() || self.rack.later.is_some() {
+            if self.rack.trial.is_some() || !self.rack.later.is_empty() {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
             return;
@@ -678,26 +686,23 @@ impl Studio {
         let done = done.unwrap_or_else(|_| Err("it could not be tried".into()));
         if let Err(why) = done {
             self.status = format!("{name} gets these settings once the take is over, as {why}");
-            self.rack.later = Some((trial.rack, trial.stale.ask));
+            self.rack.later.insert(trial.stale.now.instance, trial.new);
             return;
         }
-        self.rack.tried = Some(trial.new);
-        let all = self.rack.open.iter();
-        if let Some(mut rack) = all.into_iter().find(|r| r.id == trial.rack).cloned() {
-            if let Err(e) = self.try_hosted(&mut rack, trial.stale) {
-                self.status = format!("Error · {e}");
+        // It is heard with them by now, whatever has come of the window since.
+        self.rack.tried = Some(trial.new.clone());
+        let mut all = self.rack.open.iter();
+        let done = match all.find(|r| r.id == trial.rack).cloned() {
+            Some(mut rack) => {
+                let done = self.try_hosted(&mut rack, trial.stale);
+                self.put_rack(rack);
+                done
             }
-            self.put_rack(rack);
-        }
-    }
-    fn ask_again(&mut self, rack: u64, ask: Ask) {
-        let Some(mut rack) = self.rack.open.iter().find(|r| r.id == rack).cloned() else {
-            return;
+            None => self.take_hosted(&trial.stale.now, trial.new).map(drop),
         };
-        if let Err(e) = self.answer_hosted(&mut rack, ask) {
+        if let Err(e) = done {
             self.status = format!("Error · {e}");
         }
-        self.put_rack(rack);
     }
     fn put_rack(&mut self, rack: Rack) {
         if let Some(old) = self.rack.open.iter_mut().find(|r| r.id == rack.id) {
