@@ -256,6 +256,56 @@ fn stems_of_any_path_add_up_to_it() -> Result<()> {
     let mut stems = options(dir.path(), "Stem", sources);
     stems.stems = true;
     let parts = bounce(&doc, &path, &stems)?;
+    for (source, label, indices) in [
+        (MixSource::Output(1), "Cans", vec![1, 2]),
+        (MixSource::Bus(2), "Room", vec![0, 1]),
+    ] {
+        let dir = dir.path().join(label);
+        let file = doc.print_path_stems(
+            &path,
+            &dir,
+            source.clone(),
+            Some(100..1300),
+            &mut MediaPool::default(),
+        )?;
+        let printed = Session::load(&file)?;
+        assert_eq!(printed.tracks.len(), 2);
+        assert!(
+            printed
+                .tracks
+                .iter()
+                .all(|t| t.clips[0].frames == 1200 && t.clips[0].start == 0)
+        );
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("Stems.json"))?)?;
+        assert_eq!(data["source_track_indices"], serde_json::json!(indices));
+        assert_eq!(data["path"], label);
+        assert_eq!(data["start_frame"], 100);
+        assert_eq!(data["stems"][0]["label"], printed.tracks[0].name);
+        if label == "Cans" {
+            // Room contributes its upstream mix once, beside a direct send.
+            near(
+                &play(&printed, &file, 1200, 100)?[0],
+                &frames(&whole[1])[100..1300],
+            );
+        }
+        assert!(
+            doc.print_path_stems(&path, &dir, source, None, &mut MediaPool::default())
+                .is_err()
+        );
+        assert_eq!(Session::load(&file)?, printed);
+    }
+    let mut twins = doc.clone();
+    twins.tracks[1].name = twins.tracks[0].name.clone();
+    let printed = twins.print_path_stems(
+        &path,
+        &dir.path().join("Twins"),
+        MixSource::Bus(2),
+        None,
+        &mut MediaPool::default(),
+    )?;
+    let tracks = Session::load(&printed)?.tracks;
+    assert_ne!(tracks[0].name, tracks[1].name);
     let names = [
         "Master_T2_1",
         "Master_Room_2",
