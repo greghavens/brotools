@@ -25,9 +25,15 @@ pub struct Sequence {
     /// The keys of the patterns play them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on: bool,
+    /// Zero is straight. At 100 a pair has a two-to-one rhythm.
+    #[serde(default, skip_serializing_if = "straight")]
+    pub swing: u8,
     /// By the number of the pattern, then by that of the pad.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub patterns: BTreeMap<u8, BTreeMap<u8, Row>>,
+}
+fn straight(value: &u8) -> bool {
+    *value == 0
 }
 impl Sequence {
     pub fn level(&self, pattern: u8, pad: u8, step: usize) -> u8 {
@@ -44,12 +50,13 @@ impl Sequence {
         self.patterns.retain(|_, rows| !rows.is_empty());
     }
     pub(super) fn is_sound(&self) -> bool {
-        self.patterns.iter().all(|(n, rows)| {
-            let fits = |(pad, row): (&u8, &Row)| {
-                usize::from(*pad) < PADS && row.iter().all(|level| *level < 128)
-            };
-            *n < PATTERNS && rows.iter().all(fits)
-        })
+        self.swing <= 100
+            && self.patterns.iter().all(|(n, rows)| {
+                let fits = |(pad, row): (&u8, &Row)| {
+                    usize::from(*pad) < PADS && row.iter().all(|level| *level < 128)
+                };
+                *n < PATTERNS && rows.iter().all(fits)
+            })
     }
 }
 /// Puts the steps in place of the notes that choose patterns. `room` is how many
@@ -89,7 +96,9 @@ pub fn sequenced(
         // A step has as many quarters of a tick as a quarter note has ticks.
         let from = clock.place(note.start, 4)?;
         let at = |n: i128| -> Result<u64> {
-            let frame = clock.frame_at(from + n * i128::from(score.ppq()), 4)?;
+            let shift = (n % 2) * i128::from(own.swing);
+            let place = from * 300 + (n * 300 + shift) * i128::from(score.ppq());
+            let frame = clock.frame_at(place, 1200)?;
             Ok(frame.unwrap_or(0).max(note.start))
         };
         'held: for round in 0.. {
