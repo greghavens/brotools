@@ -115,14 +115,16 @@ impl Source {
                 return Err(format!("line {line}: conflicting source offsets for {clip}").into());
             }
             self.offset = self.offset.or(listed.offset);
-            if self
-                .channel
-                .zip(listed.channel)
-                .is_some_and(|(a, b)| a != b)
-            {
-                return Err(format!("line {line}: conflicting source channels for {clip}").into());
-            }
-            self.channel = self.channel.or(listed.channel);
+            self.channel = match (self.channel, listed.channel) {
+                (Some(Channel::First), Some(Channel::Left))
+                | (Some(Channel::Left), Some(Channel::First)) => Some(Channel::Left),
+                (Some(a), Some(b)) if a != b => {
+                    return Err(
+                        format!("line {line}: conflicting source channels for {clip}").into(),
+                    );
+                }
+                (event, listed) => event.or(listed),
+            };
             self.numbered |= listed.numbered;
             self.implicit_units |= listed.implicit_units;
         } else if self.file.is_empty() {
@@ -139,13 +141,17 @@ impl Source {
 
     /// None plays the entire interleaved source. A selected side is a mono clip.
     pub fn channel(&self, channels: u16, line: usize) -> Result<Option<u8>> {
-        match (channels,self.channel){
-            (1,None|Some(Channel::First))|(2,Some(Channel::Stereo))=>Ok(None),
-            (2,Some(Channel::First|Channel::Left))=>Ok(Some(0)),
-            (2,Some(Channel::Right))=>Ok(Some(1)),
-            (2,None) if !self.numbered=>Ok(None),
-            (2,None)=>Err(format!("line {line}: CHANNEL alone is ambiguous for stereo audio. Specify SOURCE CHANNEL as Left, Right or Stereo").into()),
-            _=>Err(format!("line {line}: requested channel unavailable in {channels}-channel audio").into())
+        match (channels, self.channel) {
+            (1, None | Some(Channel::First)) | (2, Some(Channel::Stereo)) => Ok(None),
+            (2, Some(Channel::First | Channel::Left)) => Ok(Some(0)),
+            (2, Some(Channel::Right)) => Ok(Some(1)),
+            (2, None) if !self.numbered => Ok(None),
+            (2, None) => Err(format!(
+                "line {line}: CHANNEL alone is ambiguous for stereo audio. Specify SOURCE CHANNEL as Left, Right or Stereo"
+            ).into()),
+            _ => Err(format!(
+                "line {line}: requested channel unavailable in {channels}-channel audio"
+            ).into()),
         }
     }
 }
