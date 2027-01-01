@@ -5,6 +5,7 @@ use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Gain {
+    Effects(clip_effects::Edit),
     Clear,
     Cut,
     Paste,
@@ -97,6 +98,9 @@ impl Studio {
             false => Ok((out, area.range)),
         }
     }
+    pub(super) fn effects_selection(&self, doc: &Session) -> Result<Clips> {
+        members(doc, self.work()?.whole()?)
+    }
     /// The gain of the one clip that the selection lies in.
     fn picked_gain(&self) -> Result<CopiedGain> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
@@ -141,6 +145,9 @@ impl Studio {
         how: Gain,
         on: Option<(usize, usize)>,
     ) -> Result<(String, Vec<PathBuf>)> {
+        if let Gain::Effects(edit) = how {
+            return self.change_effects(doc, pool, edit);
+        }
         if how == Gain::Paste {
             let Some(clipboard::Audio::Gain(gain)) = &self.clipboard else {
                 return Err("copy clip gain first".into());
@@ -204,7 +211,7 @@ impl Studio {
         };
         let mut files = vec![];
         let said = match how {
-            Gain::Paste | Gain::Point => "",
+            Gain::Effects(_) | Gain::Paste | Gain::Point => "",
             Gain::Clear | Gain::Cut => {
                 doc.clear_clip_gain_in(&clips, &range)?;
                 "Cleared clip gain"
