@@ -143,9 +143,9 @@ impl<'a> Bars<'a> {
         self.ppq
     }
     /// Where a place goes that moves by this many ticks, given as a fraction,
-    /// or nothing ahead of the session. The first tempo also holds before the
+    /// also ahead of the session. The first tempo also holds before the
     /// first bar. All of it is exact until the last rounding.
-    pub fn along(&self, at: u64, (many, parts): (u64, u32), later: bool) -> Option<u64> {
+    pub fn reach(&self, at: u64, (many, parts): (u64, u32), later: bool) -> Option<i128> {
         let tempos = self.score.tempo_events();
         let own =
             |to: &dyn Fn(&(u64, u128, u32)) -> bool| tempos[tempos.partition_point(to).max(1) - 1];
@@ -174,7 +174,7 @@ impl<'a> Bars<'a> {
             .checked_add(since)?;
         let unit = whole * frame;
         let (to, rest) = (to.div_euclid(unit), to.rem_euclid(unit));
-        u64::try_from(to + i128::from(rest >= unit - rest)).ok()
+        Some(to + i128::from(rest >= unit - rest))
     }
     /// Parts of a tick from here to the same place this many bars on or back,
     /// or to the end of a shorter bar. Before the first there are more like it,
