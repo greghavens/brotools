@@ -89,7 +89,7 @@ pub use printing::{Device, Pace, Printing};
 mod performance;
 mod realtime;
 pub use groove::{COMMENT as GROOVE_COMMENT, Feel, Groove, GrooveOptions};
-pub use realtime::MidiProperties;
+pub use realtime::{MidiDynamics, MidiProperties};
 mod quantize;
 pub use performance::{Duration, Length, Level, Notes, Pitch, Ramp, Velocity};
 pub use quantize::{Lines, Quantize, Shape};

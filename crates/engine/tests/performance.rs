@@ -221,6 +221,33 @@ fn native_groove_plays_and_writes_after_reload() -> Result<()> {
     Ok(())
 }
 #[test]
+fn velocity_limits_apply_to_preview_and_write() -> Result<()> {
+    let mut doc = session(
+        &[
+            (0, 20, 60, 2),
+            (60, 80, 61, 64),
+            (120, 140, 62, 70),
+            (180, 190, 63, 125),
+        ],
+        &[],
+    );
+    let p = &mut doc.tracks[0].props.midi_properties;
+    p.velocity = -4;
+    p.dynamics = brotools_engine::MidiDynamics {
+        percent: 150,
+        minimum: 32,
+        maximum: 99,
+    };
+    let levels = |doc: &Session| notes(doc).into_iter().map(|n| n.3).collect::<Vec<_>>();
+    assert_eq!(levels(doc.heard()?.as_ref()), [32, 60, 69, 99]);
+    let mut invalid = doc.clone();
+    invalid.tracks[0].props.midi_properties.dynamics.minimum = 120;
+    assert!(invalid.write_midi_properties(0).is_err());
+    doc.write_midi_properties(0)?;
+    assert_eq!(levels(&doc), [32, 60, 69, 99]);
+    Ok(())
+}
+#[test]
 fn velocities_change_in_every_way() -> Result<()> {
     let mut live = session(&[(119, 219, 65, 110)], &[event(60, 0xb0, &[1, 50])]);
     let original = live.clone();

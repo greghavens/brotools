@@ -684,7 +684,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                 ),
                 (controls.delay != 0, format!("Delay {:+}", controls.delay)),
                 (
-                    controls.velocity != 0,
+                    controls.velocity != 0 || !controls.dynamics.plain(),
                     format!("Velocity {:+}", controls.velocity),
                 ),
                 (
@@ -775,7 +775,7 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                                 .text("Delay (ticks)"),
                         );
                         ui.add(
-                            egui::Slider::new(&mut controls.velocity, -126..=126).text("Velocity"),
+                            egui::Slider::new(&mut controls.velocity, -127..=127).text("Velocity"),
                         );
                         ui.add(
                             egui::Slider::new(&mut controls.transpose, -127..=127)

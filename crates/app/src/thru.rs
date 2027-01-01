@@ -30,6 +30,7 @@ const WORK: usize = 16;
 pub(crate) struct Monitor {
     transpose: i16,
     velocity: i16,
+    dynamics: brotools_engine::MidiDynamics,
 }
 
 impl From<MidiProperties> for Monitor {
@@ -37,6 +38,7 @@ impl From<MidiProperties> for Monitor {
         Self {
             transpose: p.transpose,
             velocity: p.velocity,
+            dynamics: p.dynamics,
         }
     }
 }
@@ -51,7 +53,7 @@ impl Monitor {
             return None;
         }
         let value = if kind == 9 && value != 0 {
-            self.velocity.saturating_add(i16::from(value)).clamp(1, 127) as u8
+            self.dynamics.apply(value, self.velocity)
         } else {
             value
         };
@@ -346,6 +348,22 @@ mod tests {
     }
     const DOWN: Option<[u8; 3]> = Some([0x90, 60, 100]);
     #[test]
+    fn monitored_dynamics_leave_releases_and_pressure_unchanged() {
+        let mut properties = MidiProperties::default();
+        properties.dynamics.percent = 50;
+        properties.dynamics.minimum = 48;
+        let monitor = Monitor::from(properties);
+        for (input, output) in [
+            ([0x90, 60, 1], [0x90, 60, 48]),
+            ([0x90, 60, 100], [0x90, 60, 82]),
+            ([0x90, 60, 0], [0x90, 60, 0]),
+            ([0x80, 60, 50], [0x80, 60, 50]),
+            ([0xa0, 60, 50], [0xa0, 60, 50]),
+        ] {
+            assert_eq!(monitor.apply(input), Some(output));
+        }
+    }
+    #[test]
     fn monitor_maps_each_track_and_releases_keys_before_changing_pitch() -> Result<()> {
         let strips = strips(2)?;
         let (thru, mut hands, port) = desk(&strips);
@@ -359,6 +377,7 @@ mod tests {
                         Monitor {
                             transpose,
                             velocity: 40,
+                            ..Default::default()
                         },
                     ),
                     (1, Listen::default(), Monitor::default()),
