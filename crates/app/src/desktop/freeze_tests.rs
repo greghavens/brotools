@@ -4,6 +4,12 @@ use brotools_engine::{Group, plugins::Insert};
 use egui::Event;
 use std::time::Instant;
 
+fn preset_row(w: &mut Window) -> bool {
+    w.frame(vec![]);
+    w.shapes(vec![])
+        .iter()
+        .any(|shape| matches!(shape,egui::Shape::Text(t) if t.galley.text()=="Presets"))
+}
 fn doc(w: &Window) -> &Session {
     w.studio.doc.as_ref().unwrap()
 }
@@ -96,6 +102,7 @@ fn commit_makes_new_tracks_from_the_dialog() -> Result<()> {
     let before = doc(&w).clone();
     w.frame(key(COMMIT.1, COMMIT.0));
     assert!(w.studio.freezer.open == Some(Dialog::Commit) && w.studio.taken());
+    assert!(!preset_row(&mut w));
     w.frame(key(Button::Escape, Modifiers::NONE));
     assert!(!w.studio.freezer.busy());
     w.frame(key(COMMIT.1, COMMIT.0));
@@ -119,6 +126,7 @@ fn bounce_writes_files_and_changes_nothing() -> Result<()> {
     let done = w.studio.history.revision();
     w.frame(key(BOUNCE.1, BOUNCE.0));
     assert!(w.studio.freezer.open == Some(Dialog::Bounce));
+    assert!(!preset_row(&mut w));
     w.studio.freezer.bounce.name = "Song".into();
     w.frame(key(Button::Enter, Modifiers::NONE));
     let status = wait(&mut w);
@@ -147,6 +155,7 @@ fn the_mix_is_bounced_from_the_sources_in_the_dialog() -> Result<()> {
     let open = key(Button::B, Modifiers::COMMAND | Modifiers::ALT);
     w.frame(open.clone());
     assert!(w.studio.freezer.open == Some(Dialog::Mix));
+    assert!(preset_row(&mut w));
     let named = |w: &Window| {
         let all = w.studio.freezer.sources.iter();
         all.map(|s| s.1.clone()).collect::<Vec<_>>()
