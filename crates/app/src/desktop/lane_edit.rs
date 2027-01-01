@@ -220,7 +220,11 @@ impl Hand {
         };
         let mut others = self.others(doc).0.into_iter();
         if self.what.is_spot() {
-            return others.any(|i| self.what.has_plug_point(&doc.tracks[i], frame));
+            let lead = &doc.tracks[self.track];
+            return others.any(|i| {
+                let own = self.what.on(lead, &doc.tracks[i]);
+                own.is_some_and(|what| what.has_plug_point(&doc.tracks[i], frame))
+            });
         }
         let Some(knob) = self.what.knob() else {
             return false;
@@ -258,10 +262,11 @@ pub(super) fn others(
     alone: bool,
 ) -> (BTreeSet<usize>, usize) {
     let all = doc.point_followers(track, what.attribute(), alone);
-    let count = all.len();
+    let (count, lead) = (all.len(), &doc.tracks[track]);
     let free = |&i: &usize| {
         let track = &doc.tracks[i];
-        track.frozen.is_none() && what.has_lane(track)
+        let own = what.on(lead, track);
+        track.frozen.is_none() && own.is_some_and(|what| what.has_lane(track))
     };
     let free = all.into_iter().filter(free).collect::<BTreeSet<_>>();
     let left = count - free.len();

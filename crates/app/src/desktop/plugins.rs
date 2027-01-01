@@ -135,9 +135,11 @@ fn moved(old: &[Insert], new: &[Insert]) -> Chain {
     };
     let mut free = vec![true; new.len()];
     let mut map = vec![None; old.len()];
-    let rules: [&dyn Fn(usize, usize) -> bool; 3] = [
+    let rules: [&dyn Fn(usize, usize) -> bool; 4] = [
         &|i, n| i == n && old[i] == new[n],
         &|i, n| old[i] == new[n],
+        // One of others of which only the curves changed.
+        &|i, n| i == n && old[i].foreign.is_some() && same(&old[i], &new[n]),
         // Another setting, or a fresh one of the same kind.
         &|i, n| i == n && !old[i].plugin.is_empty() && old[i].plugin == new[n].plugin,
     ];
