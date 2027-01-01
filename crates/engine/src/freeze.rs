@@ -160,6 +160,10 @@ impl Session {
                     .min()
                     .unwrap_or(0);
                 way.ahead.max(-i64::try_from(first).unwrap_or(i64::MAX))
+            } else if track.routing.auxiliary && frozen.shift < 0 && way.pushed > 0 {
+                // The input pad plays the portion before zero on initial roll.
+                // At a seek or loop turn, read the aligned source instead.
+                frozen.shift.max(-(track.routing.lead as i64))
             } else {
                 frozen.shift.max(kept)
             };
