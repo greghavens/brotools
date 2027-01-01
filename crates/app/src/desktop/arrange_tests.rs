@@ -134,7 +134,7 @@ impl Bar {
 fn ctrl(bar: &mut Bar) {
     bar.mods = Modifiers::COMMAND;
 }
-const PLAIN: [&str; 10] = [
+const PLAIN: [&str; 11] = [
     "modes",
     "zoom",
     "tools",
@@ -145,6 +145,7 @@ const PLAIN: [&str; 10] = [
     "midi",
     "sync",
     "meters",
+    "midi-input",
 ];
 /// Where groups begin by default, and the middle of the zoom buttons' group.
 const LEFT: [f32; 8] = [0., 130., 238., 483., 817., 983., 1149., 1475.];
@@ -226,6 +227,7 @@ fn a_group_moves_with_ctrl_and_the_mouse() {
         "midi",
         "sync",
         "meters",
+        "midi-input",
     ];
     assert_eq!(bar.order(), moved);
     // Behind the last one, also from the empty end of the row.
@@ -241,6 +243,7 @@ fn a_group_moves_with_ctrl_and_the_mouse() {
         "midi",
         "sync",
         "meters",
+        "midi-input",
     ];
     assert_eq!(bar.order(), moved);
     // Let go where it was, it stays.
@@ -264,6 +267,7 @@ fn a_group_moves_between_rows() {
         "midi",
         "sync",
         "meters",
+        "midi-input",
     ];
     assert_eq!(bar.order(), moved);
 }
@@ -432,6 +436,7 @@ fn the_menu_hides_and_shows_groups() {
         ("MIDI Controls", Part::Midi),
         ("Synchronization", Part::Sync),
         ("Output Meters", Part::Meters),
+        ("MIDI Input Display", Part::Input),
     ] {
         let shown = bar.frame(vec![]);
         bar.click(place(&shown, name));
@@ -525,18 +530,22 @@ fn a_saved_arrangement_comes_back() {
     bar.click(place(&shown, "Zoom Controls"));
     let back = open();
     assert_eq!(back.edit.order, bar.studio.toolbars.edit.order);
-    assert_eq!(back.edit.order, [1, 2, 0, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(back.edit.order, [1, 2, 0, 3, 4, 5, 6, 7, 8, 9, 10]);
     assert_eq!(
         back.edit.shown,
         [
-            true, false, true, true, true, true, true, false, false, false
+            true, false, true, true, true, true, true, false, false, false, false
         ]
     );
     assert_eq!(back.midi.order, [0, 1, 2, 3, 4, 5, 6, 7]);
     // A file that is no arrangement is as good as none.
     for bad in ["", "{", "[]", "7", "null", r#"{"edit": 3, "midi": []}"#] {
         std::fs::write(&file, bad).unwrap();
-        assert_eq!(open().edit.order, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "{bad}");
+        assert_eq!(
+            open().edit.order,
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            "{bad}"
+        );
     }
     // One that cannot be read is not written over.
     #[cfg(unix)]
@@ -562,7 +571,7 @@ fn a_damaged_arrangement_keeps_what_it_can() {
         (ids, bar.shown)
     };
     let all = vec![
-        true, true, true, true, true, true, true, false, false, false,
+        true, true, true, true, true, true, true, false, false, false, false,
     ];
     // Twice the same one, one nobody knows, and no name at all.
     let order = [
@@ -588,6 +597,7 @@ fn a_damaged_arrangement_keeps_what_it_can() {
         "midi",
         "sync",
         "meters",
+        "midi-input",
     ];
     assert_eq!(read(json!({"order": order})), (known.to_vec(), all.clone()));
     // New ones go behind the one they follow by default, the first in front.
@@ -599,6 +609,7 @@ fn a_damaged_arrangement_keeps_what_it_can() {
         "midi",
         "sync",
         "meters",
+        "midi-input",
         "counters",
         "grid",
         "quantize",
@@ -642,7 +653,11 @@ fn a_group_added_later_starts_as_by_default() {
     std::fs::write(&file, old.to_string()).unwrap();
     let mut bars = open();
     let ids = |v: Value| v["order"].clone();
-    let new = [&edit[..], &["quantize", "midi", "sync", "meters"]].concat();
+    let new = [
+        &edit[..],
+        &["quantize", "midi", "sync", "meters", "midi-input"],
+    ]
+    .concat();
     assert_eq!(ids(bars.edit.written()), json!(new));
     midi.insert(1, "quantize");
     assert_eq!(ids(bars.midi.written()), json!(midi));
@@ -739,7 +754,7 @@ fn two_running_programs_keep_what_the_other_saved() {
     assert_eq!(
         both.edit.shown,
         [
-            true, false, true, true, true, true, true, false, false, false
+            true, false, true, true, true, true, true, false, false, false, false
         ]
     );
     assert_eq!(both.midi.order, [1, 0, 2, 3, 4, 5, 6, 7]);
@@ -856,6 +871,7 @@ fn hidden_groups_stay_where_they_are() {
         "midi",
         "sync",
         "meters",
+        "midi-input",
     ];
     assert_eq!(bar.order(), moved);
 }
