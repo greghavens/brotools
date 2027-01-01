@@ -375,6 +375,7 @@ macro_rules! hand_over {
         let mut still = to.$($still).+;
         if $volume {
             (to.gain, to.gain_points) = (from.gain, from.gain_points.clone());
+ to.set_trim_points(from.trim_points().clone());
             if let (Some(to), Some(from)) = (&mut still, from.$($still).+) {
                 to.gain = from.gain;
             }
@@ -1390,6 +1391,7 @@ impl<'a> Import<'a> {
             }),
             safe: from.props.automation.safe,
             trim: from.props.automation.trim,
+            trim_points: Default::default(),
         };
         t.clips = self.clips(i);
         t.midi.clone_from(&from.midi);
@@ -1458,13 +1460,17 @@ impl<'a> Import<'a> {
                     // A send to a bus that is not here is left out as a whole.
                     let comes = |s: &&Send| slots != usize::MAX || self.bus(&s.bus).is_some();
                     let sends = t.routing.sends.iter().take(slots).filter(comes).map(|s| {
-                        of(TrackData::SendVolume, s.gain_points.len())
-                            + of(TrackData::SendPan, s.pan_points.len())
+                        of(
+                            TrackData::SendVolume,
+                            s.gain_points.len() + s.trim_points.len(),
+                        ) + of(TrackData::SendPan, s.pan_points.len())
                             + of(TrackData::SendMute, s.mute_points.len())
                     });
                     let moves = t.inserts.iter().filter(|_| plugs).map(|i| i.moves.len());
-                    of(TrackData::Volume, t.gain_points.len())
-                        + of(TrackData::Pan, t.pan_points.len())
+                    of(
+                        TrackData::Volume,
+                        t.gain_points.len() + t.trim_points().len(),
+                    ) + of(TrackData::Pan, t.pan_points.len())
                         + of(TrackData::Mute, t.mute_points.len())
                         + sends.sum::<usize>()
                         + moves.sum::<usize>()
