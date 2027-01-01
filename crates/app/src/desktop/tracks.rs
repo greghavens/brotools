@@ -178,6 +178,7 @@ pub(super) enum Ask {
     /// Whether the buttons of sends have meters.
     SendMeters(bool),
     Roll,
+    Dock,
     Score,
     Curve,
     /// The kind of Elastic Audio of the track, and whether warp markers show.
@@ -393,6 +394,9 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         });
         if track.midi.is_some() && ui.button("Open in MIDI Editor").clicked() {
             ask = Some(Ask::Roll);
+        }
+        if track.midi.is_some() && ui.button("Open in Docked MIDI Editor").clicked() {
+            ask = Some(Ask::Dock);
         }
         if track.midi.is_some() && ui.button("Open in Score Editor").clicked() {
             ask = Some(Ask::Score);
