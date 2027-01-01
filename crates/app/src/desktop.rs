@@ -3304,6 +3304,7 @@ impl Studio {
                 );
             }
         }
+        let mut guides = Vec::new();
         if self.show.markers {
             let row = ruler("Markers", C::from_gray(38), plain.1, &[]);
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
@@ -3314,6 +3315,16 @@ impl Studio {
             let all = all.collect::<Vec<_>>();
             let mut starts = all.iter().map(|m| m.0).collect::<Vec<_>>();
             starts.sort_unstable();
+            if self.show.ruler_lines {
+                guides.extend(
+                    starts
+                        .iter()
+                        .copied()
+                        .map(x)
+                        .filter(|&at| at >= left && at <= r.right()),
+                );
+                guides.dedup_by_key(|at| at.round() as i32);
+            }
             for (at, name, number) in all {
                 let mark = Rect::from_min_size(pos2(x(at) - 5., row.top() + 2.), vec2(10., 13.));
                 if mark.right() < left || mark.left() > r.right() {
@@ -4409,6 +4420,17 @@ impl Studio {
                 }
             }
         });
+        if !guides.is_empty() && bottom > vacant.top() {
+            let area = Rect::from_min_max(pos2(left, vacant.top()), pos2(r.right(), bottom))
+                .intersect(pane.inner_rect);
+            if area.is_positive() {
+                let painter = floor.with_clip_rect(area);
+                let line = Stroke::new(1., C::from_rgba_unmultiplied(232, 196, 60, 155));
+                for at in guides {
+                    painter.vline(at, area.y_range(), line);
+                }
+            }
+        }
         let all = self.end.max(1) as f64;
         let part = start / all..(start + visible) / all;
         self.zooming.deep = pane.inner_rect.height();
