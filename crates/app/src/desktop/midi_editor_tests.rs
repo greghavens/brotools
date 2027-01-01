@@ -280,6 +280,35 @@ fn time_on_the_ruler_copies_notes_with_controllers() {
 }
 #[test]
 fn escape_on_the_ruler_leaves_the_cursor() {
+    let mut r = Rig::new(&[note(60, 0, 1920)]);
+    r.studio.turn_link();
+    r.studio.put_insertion(12345);
+    let cursor = r.studio.cursor;
+    r.studio.insert_from_notes(&r.ed, Insert::Key);
+    assert!(r.studio.tempo.take().is_some());
+    r.studio.insert_from_notes(&r.ed, Insert::Chord);
+    assert!(r.studio.tempo.take().is_some());
+    r.studio.insert_from_notes(&r.ed, Insert::Meter);
+    assert!(r.studio.editing.times.take().is_some());
+    r.studio.insert_from_notes(&r.ed, Insert::Ruler);
+    r.studio.insert_from_notes(&r.ed, Insert::Track);
+    let doc = r.studio.doc.as_ref().unwrap();
+    assert_eq!(doc.locations.len(), 2);
+    assert!(doc.locations.iter().all(|l| l.start == 12345));
+    assert_eq!(doc.locations[0].general.marker_track, None);
+    assert_eq!(
+        doc.locations[1].general.marker_track.as_ref(),
+        Some(&doc.tracks[0].name)
+    );
+    let bytes = serde_json::to_vec(&doc.locations).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Vec<brotools_engine::Location>>(&bytes).unwrap(),
+        doc.locations
+    );
+    assert_eq!(r.studio.cursor, cursor);
+    r.studio.run(Action::Undo(false)).unwrap();
+    assert_eq!(r.studio.doc.as_ref().unwrap().locations.len(), 1);
+
     let mut rig = Rig::new(&[note(60, 0, 240), note(62, 1920, 240)]);
     let (from, to) = (pos2(rig.x(480), 45.), pos2(rig.x(1440), 45.));
     let before = rig.studio.cursor;
