@@ -89,33 +89,55 @@ impl Studio {
         let mut rules = self.alternates.rules;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut replace = false;
-        egui::Modal::new("matching-alternates".into()).show(ctx,|ui|{
+        egui::Modal::new("matching-alternates".into()).show(ctx, |ui| {
             ui.set_width(510.);
             ui.heading("Match Alternates");
             ui.label("Every checked criterion must match.");
-            ui.checkbox(&mut rules.family,"Same track or one of its playlists");
-            ui.checkbox(&mut rules.name,"Track or playlist name matches the clip root");
-            ui.checkbox(&mut rules.rating,"Same clip rating");
+            ui.checkbox(&mut rules.family, "Same track or one of its playlists");
+            ui.checkbox(
+                &mut rules.name,
+                "Track or playlist name matches the clip root",
+            );
+            ui.checkbox(&mut rules.rating, "Same clip rating");
             ui.separator();
             ui.label("Compare times with the selected clip");
-            ui.horizontal_wrapped(|ui|{
-                for (rule,label) in [(MatchTime::Overlap,"Overlaps"),(MatchTime::Start,"Clip Start"),
-                    (MatchTime::StartEnd,"Clip Start and End"),(MatchTime::Within,"Within Selection"),(MatchTime::Any,"None")] {
-                    ui.radio_value(&mut rules.time,rule,label);
+            ui.horizontal_wrapped(|ui| {
+                for (rule, label) in [
+                    (MatchTime::Overlap, "Overlaps"),
+                    (MatchTime::Start, "Clip Start"),
+                    (MatchTime::StartEnd, "Clip Start and End"),
+                    (MatchTime::Within, "Within Selection"),
+                    (MatchTime::Any, "None"),
+                ] {
+                    ui.radio_value(&mut rules.time, rule, label);
                 }
             });
             ui.separator();
-            ui.label(format!("{} matches · clip, source, start and length",dialog.rows.len()));
-            let height=ui.spacing().interact_size.y;
-            egui::ScrollArea::vertical().max_height(230.).show_rows(ui,height,dialog.rows.len(),|ui,rows|{
-                for i in rows{
-                    ui.selectable_value(&mut dialog.selected,Some(i),&dialog.rows[i]);
-                }
-            });
-            ui.label("Replace the whole selected clip at its start. The alternate keeps its own length, gain, fades and effects. A shorter take can leave a gap.");
-            ui.horizontal(|ui|{
-                cancel|=ui.button("Cancel").clicked();
-                replace=ui.add_enabled(dialog.selected.is_some() && rules==self.alternates.rules,egui::Button::new("Replace Clip")).clicked();
+            ui.label(format!(
+                "{} matches · clip, source, start and length",
+                dialog.rows.len()
+            ));
+            let height = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical().max_height(230.).show_rows(
+                ui,
+                height,
+                dialog.rows.len(),
+                |ui, rows| {
+                    for i in rows {
+                        ui.selectable_value(&mut dialog.selected, Some(i), &dialog.rows[i]);
+                    }
+                },
+            );
+            ui.label(
+                "Replace the whole selected clip at its start. The alternate keeps its own \
+                 length, gain, fades and effects. A shorter take can leave a gap.",
+            );
+            ui.horizontal(|ui| {
+                cancel |= ui.button("Cancel").clicked();
+                let ready = dialog.selected.is_some() && rules == self.alternates.rules;
+                replace = ui
+                    .add_enabled(ready, egui::Button::new("Replace Clip"))
+                    .clicked();
             });
         });
         if cancel {
