@@ -165,8 +165,8 @@ impl Sound {
         let mut same = self.made.same_strips(made);
         if self.stamp != stamp {
             // Another one may play there by now, or the first.
-            let foreign =
-                |t: &brotools_engine::Track| t.inserts.iter().any(|i| i.foreign.is_some());
+            let other = |i: &Insert| i.foreign.is_some() || i.hardware.is_some();
+            let foreign = |t: &brotools_engine::Track| t.inserts.iter().any(other);
             same.retain(|&i| !foreign(&made.tracks[i]));
         }
         let of = |routes: &[Channels], i| routes.iter().find(|r| r.0 == i).map(|r| r.1);
@@ -607,6 +607,7 @@ impl Studio {
                 // The pair that it is folded down to, if the device has no more.
                 .flat_map(|o| last_of(o).into_iter().chain([spot(o).last()]))
                 .chain(self.sync.code_output(self.io.output.as_ref()))
+                .chain(self.gear_paths().iter().map(|(_, p)| p.last()))
                 .collect(),
         }
     }
@@ -847,7 +848,8 @@ impl Studio {
     /// What the input has to have: those of the tracks, and the one with timecode.
     fn inputs_of(&self, list: &[Listen]) -> Vec<Inputs> {
         let code = self.sync.code_input().map(Inputs::Mono);
-        list.iter().map(|l| l.inputs).chain(code).collect()
+        let own = list.iter().map(|l| l.inputs).chain(code);
+        own.chain(self.gear_inputs()).collect()
     }
     fn hears_all(&self, want: &Want, list: &[Listen]) -> bool {
         let inputs = self.inputs_of(list);
@@ -987,6 +989,13 @@ impl Studio {
             ear.sweep();
         }
         self.listen(ctx);
+        let gear = self.ears.out.as_ref().map(|o| o.1.gear.clone());
+        let heard = self.ears.sound.as_ref();
+        let heard = heard.map(|s| s.tracks.iter().copied().filter(|i| s.holds(*i)));
+        let heard = heard.into_iter().flatten();
+        let heard = heard.filter(|i| self.ears.on.contains(i));
+        let heard = heard.collect::<BTreeSet<_>>();
+        self.assign_gear(gear, |track| heard.contains(&track));
         self.tap_code(ctx);
         if let Some(doc) = &self.doc {
             let held = self.riding.holds_plugins();
@@ -1175,6 +1184,7 @@ impl Studio {
         });
         let mut ready = ready.collect::<BTreeSet<_>>();
         let needed = taking || !ready.is_empty() || self.sync.code_input().is_some();
+        let needed = needed || !self.gear_paths().is_empty();
         let keys = self.thru_ready();
         let plays = !keys.is_empty();
         ready.extend(keys);
