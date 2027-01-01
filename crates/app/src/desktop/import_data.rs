@@ -749,11 +749,24 @@ impl Studio {
         }
         Ok(())
     }
+    pub(super) fn import_revision(&mut self, revision: &brotools_engine::Revision) -> Result<()> {
+        let (path, expected) = revision.verified_source()?;
+        let source = Source::read(path)?;
+        if source.digest != expected || !source.is_current() {
+            return Err("Saved revision changed".into());
+        }
+        self.preview_session_data(source)
+    }
     fn read_session_data(&mut self, path: PathBuf) -> Result<()> {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
         }
-        let source = Source::read(path)?;
+        self.preview_session_data(Source::read(path)?)
+    }
+    fn preview_session_data(&mut self, source: Source) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let after = self.selection.map(|s| s.0).or(self.paste_target);
         let quality = self.preferences.usual.quality;
