@@ -155,6 +155,18 @@ fn a_pro_control_has_its_own_addresses() {
     assert_eq!(s.events(), [write(true)]);
     s.receive(0, &frame(0, 2, 0, 0, 1, &[0x90, 0x17, 8]), ms(3));
     assert_eq!(s.events(), [write(false)]);
+    s.receive(0, &frame(0, 3, 0, 0, 1, &[0x90, 9, 0x47]), ms(5));
+    assert_eq!(
+        s.events(),
+        [Event::Touch {
+            on: Target::Track(107),
+            held: true
+        }]
+    );
+    for mut profile in simulated() {
+        profile.strips = Some(32);
+        assert!(Surface::new(&profile).is_err());
+    }
 }
 
 #[test]
