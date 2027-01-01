@@ -3,6 +3,7 @@
 //!
 //! Uncompressed pictures, Motion JPEG and PNG are decoded here. All others go through the
 //! `ffmpeg` program of the user, if there is one.
+pub mod bounce;
 pub mod optimize;
 use brotools_engine::{
     Result,
@@ -1135,6 +1136,9 @@ impl Reader {
         })
     }
     pub fn picture(&mut self, n: u64) -> Result<Picture> {
+        self.decode(n, false)
+    }
+    fn decode(&mut self, n: u64, full: bool) -> Result<Picture> {
         if n >= self.movie.count {
             return Err("there is no such picture".into());
         }
@@ -1143,7 +1147,11 @@ impl Reader {
         }
         let [wide, high] = self.movie.size;
         let less = high.min(HIGH);
-        let size = [(wide * less / high).max(2) & !1, less.max(2) & !1];
+        let size = if full {
+            [wide, high]
+        } else {
+            [(wide * less / high).max(2) & !1, less.max(2) & !1]
+        };
         // A little ahead is sooner there by going on.
         let near = |next: u64| (next..next + 24).contains(&n);
         if !self.program.as_ref().is_some_and(|p| near(p.1)) {
@@ -1158,7 +1166,7 @@ impl Reader {
             let all = own.get_args().collect::<Vec<_>>();
             let (ahead, file) = all.split_at(all.len() - 2);
             whole.args(ahead);
-            let trim = if self.movie.timing.is_some() {
+            let trim = if full || self.movie.timing.is_some() {
                 // Decode in presentation order, without seeking by a nominal rate.
                 format!("trim=start_frame={},", n + self.movie.skip)
             } else {
@@ -1168,7 +1176,7 @@ impl Reader {
             whole.args(file);
             let scale = format!("{trim}scale={}:{}", size[0], size[1]);
             whole.args(["-map", "0:v:0", "-an", "-sn", "-vf", &scale]);
-            if self.movie.timing.is_some() {
+            if full || self.movie.timing.is_some() {
                 whole.args(["-fps_mode", "passthrough"]);
             }
             whole.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-"]);

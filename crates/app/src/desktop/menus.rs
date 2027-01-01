@@ -97,6 +97,19 @@ impl Studio {
                 }
                 ui.separator();
                 item(ui, open, "Bounce Mix…", "Ctrl+Alt+B", Action::Bounce);
+                let video = self
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.video.as_ref())
+                    .is_some_and(|v| !v.offline);
+                if ui
+                    .add_enabled(open && video, egui::Button::new("Bounce Movie…"))
+                    .on_hover_text("New QuickTime movie with PNG frames and the stereo master mix")
+                    .clicked()
+                {
+                    ui.close();
+                    self.ask_movie_bounce();
+                }
                 ui.menu_button("Import", |ui| {
                     if ui
                         .add(key_table::button(ui, "Audio…", "Ctrl+Shift+I"))
