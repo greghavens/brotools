@@ -50,7 +50,19 @@ pub(super) struct Notes {
     pub tight: bool,
     pub steps: i8,
 }
+type Scales = std::collections::BTreeMap<usize, f32>;
+struct Stretch {
+    from: View,
+    origin: egui::Pos2,
+    frame: u64,
+    vertical: bool,
+    tracks: Vec<usize>,
+    original: Scales,
+}
 pub(super) struct Zooming {
+    stretch: Option<Stretch>,
+    scales: Scales,
+    previous_scales: Option<Scales>,
     pub notes: Notes,
     /// Frames to a point.
     pub presets: [f64; 5],
@@ -69,6 +81,9 @@ pub(super) struct Zooming {
 impl Default for Zooming {
     fn default() -> Self {
         Self {
+            stretch: None,
+            scales: Scales::new(),
+            previous_scales: None,
             notes: Notes::default(),
             presets: [4096., 1024., 256., 64., 16.],
             tall: 1.,
@@ -84,7 +99,22 @@ impl Zooming {
     /// Another session has no earlier view.
     pub fn reset(&mut self) {
         (self.tall, self.before, self.dragged) = (1., None, None);
+        self.stretch = None;
+        self.scales.clear();
+        self.previous_scales = None;
         self.toggle.reset();
+    }
+    pub fn waveform(&self, i: usize) -> f32 {
+        (self.tall * self.scales.get(&i).copied().unwrap_or(1.)).clamp(*TALL.start(), *TALL.end())
+    }
+    pub fn follow(&mut self, places: &[Option<usize>]) {
+        self.stretch = None;
+        for scales in std::iter::once(&mut self.scales).chain(&mut self.previous_scales) {
+            *scales = scales
+                .iter()
+                .filter_map(|(&i, &v)| Some((places.get(i).copied().flatten()?, v)))
+                .collect();
+        }
     }
 }
 
@@ -199,11 +229,103 @@ impl Studio {
     /// Keep this earlier view to go back to, unless nothing has changed since.
     pub(super) fn keep_view(&mut self, was: View) {
         if !was.alike(&self.sight()) {
+            self.zooming.previous_scales = None;
             self.zooming.before = Some(was);
+        }
+    }
+    /// The direction is chosen once, when the pointer passes the drag threshold.
+    pub(super) fn drag_zoom(
+        &mut self,
+        ctx: &egui::Context,
+        begin: Option<(usize, egui::Pos2, u64)>,
+    ) {
+        if begin.is_none() && self.zooming.stretch.is_none() {
+            return;
+        }
+        let (at, down) = ctx.input(|i| {
+            (
+                released(i).map(|r| r.0).or(i.pointer.latest_pos()),
+                i.pointer.primary_down(),
+            )
+        });
+        if let Some((i, origin, frame)) = begin
+            && let Some(at) = at
+            && let Some(doc) = &self.doc
+        {
+            let way = at - origin;
+            let tracks = doc.edit_tracks(&[i].into()).into_iter().collect();
+            self.zooming.stretch = Some(Stretch {
+                from: self.sight(),
+                origin,
+                frame,
+                tracks,
+                vertical: way.y.abs() > way.x.abs(),
+                original: self.zooming.scales.clone(),
+            });
+        }
+        let Some(drag) = self.zooming.stretch.take() else {
+            return;
+        };
+        if tools::escaped(ctx)
+            || self.tool != tools::Tool::Zoom
+            || at.is_none()
+            || !ctx.input(|i| i.focused)
+        {
+            self.zooming.scales = drag.original;
+            if !drag.vertical {
+                self.show_view(drag.from);
+            }
+            return;
+        }
+        let way = at.unwrap() - drag.origin;
+        if drag.vertical {
+            let factor = 2_f32.powf(-way.y / 30.);
+            for &i in &drag.tracks {
+                let old = drag.original.get(&i).copied().unwrap_or(1.);
+                let value = if factor == 1. {
+                    old
+                } else {
+                    (self.zooming.tall * old * factor).clamp(*TALL.start(), *TALL.end())
+                        / self.zooming.tall
+                };
+                if value == 1. {
+                    self.zooming.scales.remove(&i);
+                } else {
+                    self.zooming.scales.insert(i, value);
+                }
+            }
+        } else if drag.from.visible > 0. {
+            self.show_from(drag.from.first, drag.from.visible);
+            if way.x != 0. {
+                self.magnify(drag.frame, 2_f32.powf(way.x / 30.));
+                self.scrolling.hold();
+            }
+        }
+        ctx.request_repaint();
+        if down {
+            self.zooming.stretch = Some(drag);
+        } else if drag.vertical {
+            if self.zooming.scales != drag.original {
+                self.zooming.before = Some(self.sight());
+                self.zooming.previous_scales = Some(drag.original);
+            }
+        } else {
+            self.keep_view(drag.from);
         }
     }
     pub(super) fn look(&mut self, how: Look) {
         let was = self.sight();
+        let prior = match how {
+            Look::Whole(true) | Look::Plain if !self.zooming.scales.is_empty() => {
+                Some(std::mem::take(&mut self.zooming.scales))
+            }
+            Look::Back => self
+                .zooming
+                .previous_scales
+                .take()
+                .map(|old| std::mem::replace(&mut self.zooming.scales, old)),
+            _ => None,
+        };
         match how {
             Look::Closer(factor) => self.magnify(self.insertion(), factor),
             Look::Taller(factor) => self.heighten(factor),
@@ -253,7 +375,12 @@ impl Studio {
                 }
             }
         }
-        self.keep_view(was);
+        if let Some(prior) = prior {
+            self.zooming.before = Some(was);
+            self.zooming.previous_scales = Some(prior);
+        } else {
+            self.keep_view(was);
+        }
     }
     /// A view from before, as far as the session still has it.
     pub(super) fn show_view(&mut self, view: View) {
