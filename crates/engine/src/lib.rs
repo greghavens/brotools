@@ -30,6 +30,12 @@ mod delays;
 pub use delays::{DelayProps, Timing, Waits, delay_limit};
 mod disk;
 pub use disk::hold_recordings;
+/// Components are compared independently, including on simultaneous changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceStamp {
+    pub plugins: u64,
+    pub hardware: u32,
+}
 mod editor;
 mod elastic;
 mod events;
@@ -496,7 +502,7 @@ impl Session {
     }
     /// As `audition`, for a player whose strips report their levels.
     pub fn metered(&self, path: &Path, pool: &mut MediaPool) -> Result<Player> {
-        let stamp = pool.stamp();
+        let stamp = pool.sources();
         let own = self.hosted(pool, pool.how);
         let mut player = own.plan(path, pool, true)?;
         player.stamp = stamp;
@@ -515,7 +521,7 @@ impl Session {
     }
     fn plan(&self, path: &Path, pool: &mut MediaPool, audition: bool) -> Result<Player> {
         // Read ahead of them. If one opens meanwhile the player is an old one already.
-        let stamp = pool.stamp();
+        let stamp = pool.sources();
         if let std::borrow::Cow::Owned(doc) = self.hosted(pool, pool.how) {
             let mut player = doc.plan(path, pool, audition)?;
             player.stamp = stamp;
@@ -727,7 +733,7 @@ impl Session {
             ahead: false,
             until: None,
             whole: false,
-            stamp: pool.stamp(),
+            stamp: pool.sources(),
             head: None,
             room: Default::default(),
             lost: Default::default(),
@@ -1148,7 +1154,7 @@ pub struct Player {
     /// What it plays goes into a file with all that rings on.
     whole: bool,
     /// What the plug-ins of others were when it was made, see `plugins::Hosts::stamp`.
-    stamp: u64,
+    stamp: SourceStamp,
     /// Tells the thread that reads recordings where this is. Without it whatever plays
     /// waits for the disk.
     head: Option<Arc<disk::Head>>,
@@ -1473,6 +1479,9 @@ impl Player {
     /// The plug-ins of others that it was made with. Another number in the pool by now
     /// means that it is to be made anew.
     pub fn stamp(&self) -> u64 {
+        self.stamp.plugins
+    }
+    pub fn sources(&self) -> SourceStamp {
         self.stamp
     }
     /// Whether all that it plays through can be heard by now. For the callback: whatever
