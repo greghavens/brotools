@@ -28,7 +28,7 @@ impl MidiProperties {
     pub fn is_plain(&self) -> bool {
         *self == Self::default()
     }
-    fn check(self) -> Result<()> {
+    pub(super) fn check(self) -> Result<()> {
         if !matches!(self.grid, 0 | 1 | 2 | 4 | 8 | 16 | 32 | 64)
             || !(1..=400).contains(&self.duration)
             || self.delay.unsigned_abs() > 38400
@@ -41,31 +41,73 @@ impl MidiProperties {
     }
 }
 
+type Overrides = Vec<(std::ops::Range<u64>, MidiProperties)>;
+impl super::Track {
+    pub fn has_clip_properties(&self) -> bool {
+        self.clips.iter().any(|c| {
+            c.props
+                .notes
+                .as_ref()
+                .is_some_and(|n| n.properties.is_some())
+        })
+    }
+}
 impl Session {
+    fn overrides(&self, track: usize) -> Result<Overrides> {
+        let t = &self.tracks[track];
+        if !t.has_clip_properties() {
+            return Ok(Vec::new());
+        }
+        let mut ranges = Vec::new();
+        let mut end = 0;
+        for (i, range) in super::note_clips::heard_ticks(&Score::compile(self)?, &t.clips)? {
+            if range.start < end {
+                return Err("overlapping MIDI property windows".into());
+            }
+            end = range.end;
+            if let Some(p) = t.clips[i].props.notes.as_ref().and_then(|n| n.properties) {
+                p.check()?;
+                ranges.push((range, p));
+            }
+        }
+        Ok(ranges)
+    }
+
     pub fn has_midi_properties(&self) -> bool {
         self.tracks
             .iter()
-            .any(|t| !t.props.midi_properties.is_plain())
+            .any(|t| !t.props.midi_properties.is_plain() || t.has_clip_properties())
     }
     /// Used on a playback copy or by Write to Track. Reset before editing so
     /// validation of the result cannot project the same operation twice.
     pub fn write_midi_properties(&mut self, track: usize) -> Result<Notes> {
         self.staged(|doc| {
-            let t = doc.tracks.get_mut(track).ok_or("unknown track")?;
+            if track >= doc.tracks.len() {
+                return Err("unknown track".into());
+            }
+            let overrides = doc.overrides(track)?;
+            let t = &mut doc.tracks[track];
             t.thawed()?;
             if t.midi.is_none() {
                 return Err("choose an instrument track".into());
             }
             let settings = std::mem::take(&mut t.props.midi_properties);
-            doc.apply_midi_properties(track, settings)
+            for clip in &mut t.clips {
+                if let Some(notes) = &mut clip.props.notes {
+                    notes.properties = None;
+                }
+            }
+            doc.apply_midi_properties(track, settings, &overrides)
         })
     }
 
-    pub(super) fn project_midi_properties(&mut self) -> Result<()> {
+    pub(super) fn project_midi_properties(&mut self, source: &Session) -> Result<()> {
         let mut tracks = Vec::new();
         for (i, t) in self.tracks.iter_mut().enumerate() {
             let settings = std::mem::take(&mut t.props.midi_properties);
-            if settings.is_plain() || t.frozen.is_some() {
+            if (settings.is_plain() && !source.tracks[i].has_clip_properties())
+                || t.frozen.is_some()
+            {
                 continue;
             }
             if t.midi.is_none() {
@@ -74,12 +116,17 @@ impl Session {
             tracks.push((i, settings));
         }
         for (i, settings) in tracks {
-            self.apply_midi_properties(i, settings)?;
+            self.apply_midi_properties(i, settings, &source.overrides(i)?)?;
         }
         Ok(())
     }
 
-    fn apply_midi_properties(&mut self, track: usize, controls: MidiProperties) -> Result<Notes> {
+    fn apply_midi_properties(
+        &mut self,
+        track: usize,
+        controls: MidiProperties,
+        overrides: &Overrides,
+    ) -> Result<Notes> {
         controls.check()?;
         let score = Score::compile(self)?;
         let mut notes = Notes::new();
@@ -89,16 +136,24 @@ impl Session {
             }
             notes.insert((track, note.on));
         }
-        if notes.is_empty() || controls.is_plain() {
+        if notes.is_empty() || (controls.is_plain() && overrides.is_empty()) {
             return Ok(notes);
         }
         self.perform_on(&notes, |_, ppq, sheet, selected| {
             let ppq = i128::from(ppq);
-            let delay = (i128::from(controls.delay).abs() * ppq + 480) / 960
-                * i128::from(controls.delay.signum());
-            let grid = i128::from(controls.grid);
             for &i in selected {
                 let note = &mut sheet.notes[i];
+                let index = overrides.partition_point(|(r, _)| r.end <= note.start);
+                let controls = overrides
+                    .get(index)
+                    .filter(|(r, _)| r.contains(&note.start))
+                    .map_or(controls, |(_, p)| *p);
+                if controls.is_plain() {
+                    continue;
+                }
+                let delay = (i128::from(controls.delay).abs() * ppq + 480) / 960
+                    * i128::from(controls.delay.signum());
+                let grid = i128::from(controls.grid);
                 let mut tick = i128::from(note.start);
                 if grid > 0 {
                     let beat = ppq * 4;
