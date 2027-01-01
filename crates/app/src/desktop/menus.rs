@@ -669,6 +669,16 @@ impl Studio {
                     ui.close();
                     self.videos.open = self.turned(self.videos.open);
                 }
+                if ui
+                    .add_enabled(
+                        there,
+                        egui::Button::new("Video Universe").selected(self.videos.universe),
+                    )
+                    .clicked()
+                {
+                    self.videos.universe ^= true;
+                    ui.close();
+                }
                 let usage = key_table::button(ui, "System Usage", "").selected(self.usage.open);
                 if ui.add(usage).clicked() {
                     ui.close();
