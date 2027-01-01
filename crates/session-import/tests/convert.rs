@@ -30,6 +30,32 @@ fn portable_project_keeps_the_export_and_track_order() -> Result<()> {
     fs::write(&info, TEXT)?;
     let path = convert(&info, input.path(), &folder)?;
     assert!(convert(&info, input.path(), &folder).is_err());
+    let accented = TEXT.replace("Dialog", "Entrée 🎤");
+    for (i, (encoding, ending)) in [("UTF-16LE", "\r\n"), ("UTF-16BE", "\r"), ("UTF-8", "\n")]
+        .into_iter()
+        .enumerate()
+    {
+        let text = format!("\u{feff}{}", accented.replace('\n', ending));
+        let bytes = match encoding {
+            "UTF-16LE" => text
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+            "UTF-16BE" => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            _ => text.into_bytes(),
+        };
+        fs::write(&info, &bytes)?;
+        let destination = output.path().join(format!("encoded-{i}"));
+        let project = convert(&info, input.path(), &destination)?;
+        let doc = Session::load(&project)?;
+        assert_eq!(doc.tracks[0].name, "Entrée 🎤");
+        assert_eq!(doc.tracks[0].clips[0].start, 3);
+        assert_eq!(fs::read(destination.join("Source.txt"))?, bytes);
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(destination.join("Import.json"))?)?;
+        assert_eq!(report["encoding"], encoding);
+        assert_eq!(report["tracks"][0]["events"][0]["line"], 12);
+    }
     drop(input);
     assert_eq!(fs::read_to_string(folder.join("Source.txt"))?, TEXT);
     assert_eq!(fs::read_dir(folder.join("Audio"))?.count(), 1);
@@ -48,6 +74,22 @@ fn rejects_ambiguous_or_incomplete_conversions() -> Result<()> {
     let dir = fixture()?;
     let info = dir.path().join("edit.txt");
     let dest = dir.path().join("new");
+    let encoded = format!("\u{feff}{TEXT}")
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    for invalid in [
+        [&encoded[..], &[0x00]].concat(),
+        [&encoded[..], &[0x00, 0xd8]].concat(),
+        encoded[2..].to_vec(),
+        TEXT.replace("Dialog", "Vocal\0").into_bytes(),
+        [TEXT.as_bytes(), &[0xff]].concat(),
+        [0xff, 0xfe, 0, 0].to_vec(),
+    ] {
+        fs::write(&info, invalid)?;
+        assert!(convert(&info, dir.path(), &dest).is_err());
+        assert!(!dest.exists());
+    }
     for text in [
         TEXT.replace("Audio.wav", "Lost.wav"),
         TEXT.replace("3\t5\t2", "3\t4\t1"),

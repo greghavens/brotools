@@ -189,6 +189,7 @@ struct Playlist {
 }
 #[derive(Serialize)]
 struct Report {
+    encoding: &'static str,
     limitations: &'static str,
     markers: Vec<brotools_engine::Location>,
     marker_warnings: Vec<String>,
@@ -200,7 +201,54 @@ struct Report {
 fn label(s: &str) -> String {
     s.trim().trim_end_matches(':').to_ascii_uppercase()
 }
-fn parse(text: &str) -> Result<Report> {
+/// Decode a text export without guessing a legacy code page or byte order.
+/// Only the parsing copy is normalized. Source.txt keeps the original bytes.
+fn session_text(original: &[u8]) -> Result<(std::borrow::Cow<'_, str>, &'static str)> {
+    use std::borrow::Cow;
+    let (text, encoding): (Cow<'_, str>, _) = match original {
+        [0xff, 0xfe, 0, 0, ..] | [0, 0, 0xfe, 0xff, ..] => {
+            return Err("UTF-32 session text is unsupported".into());
+        }
+        [0xff, 0xfe, bytes @ ..] | [0xfe, 0xff, bytes @ ..] => {
+            let little = original[0] == 0xff;
+            let read = if little {
+                u16::from_le_bytes
+            } else {
+                u16::from_be_bytes
+            };
+            let pairs = bytes.chunks_exact(2);
+            if !pairs.remainder().is_empty() {
+                return Err("truncated UTF-16 session text".into());
+            }
+            let units = pairs.map(|b| read([b[0], b[1]]));
+            let text = char::decode_utf16(units)
+                .collect::<std::result::Result<String, _>>()
+                .map_err(|_| "invalid UTF-16 session text")?;
+            (
+                Cow::Owned(text),
+                if little { "UTF-16LE" } else { "UTF-16BE" },
+            )
+        }
+        _ => (
+            Cow::Borrowed(
+                std::str::from_utf8(original)
+                    .map_err(|_| "session text requires UTF-8 or UTF-16 with a byte-order mark")?,
+            ),
+            "UTF-8",
+        ),
+    };
+    if text.contains('\0') {
+        return Err("unexpected NUL in session text. UTF-16 needs a byte-order mark".into());
+    }
+    let text = if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        text
+    };
+    Ok((text, encoding))
+}
+
+fn parse(text: &str, encoding: &'static str) -> Result<Report> {
     let mut tracks = Vec::<Playlist>::new();
     let mut rate = None;
     let mut declared = None;
@@ -398,6 +446,7 @@ fn parse(text: &str) -> Result<Report> {
     }
     let (markers, marker_warnings) = locations::parse(text);
     Ok(Report {
+        encoding,
         markers,
         marker_warnings,
         limitations: LIMITS,
@@ -499,12 +548,13 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
         .is_some_and(|v| v.eq_ignore_ascii_case("ptx") || v.eq_ignore_ascii_case("ptf"))
     {
         return Err(
-            "choose an AAF audio composition or UTF-8 Session Info as Text export with sample EDLs"
+            "choose an AAF audio composition or Session Info as Text export with sample EDLs"
                 .into(),
         );
     }
     let original = fs::read(info)?;
-    let mut report = parse(std::str::from_utf8(&original)?)?;
+    let (text, encoding) = session_text(&original)?;
+    let mut report = parse(&text, encoding)?;
     let mut lookup = BTreeMap::<String, Vec<PathBuf>>::new();
     let listing = fs::read_dir(media).map_err(|e| source_error(media, e))?;
     for entry in listing {

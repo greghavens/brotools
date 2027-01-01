@@ -110,7 +110,7 @@
 <p>Session text and snapshots without audio hashes always ask for the audio folder, because a file name alone cannot prove it is the right recording.</p>
 <ul>
   <li><strong>AAF.</strong> Choose <strong>File → Export → Selected Tracks as OMF/AAF</strong> in the other application. Export one audio composition with embedded audio or linked WAV files at the same sample rate.</li>
-  <li><strong>Session text.</strong> Choose <strong>File → Export → Session Info as Text</strong> with English UTF-8, sample positions, track EDLs and the clip list. Supply matching WAVs. Whole-file durations are required unless the table includes an explicit source offset in samples.</li>
+  <li><strong>Session text.</strong> Choose <strong>File → Export → Session Info as Text</strong> with English headings, sample positions, track EDLs and the clip list. Use UTF-8 or UTF-16 with a byte-order mark. The importer accepts both UTF-16 byte orders and keeps the original bytes in <code>Source.txt</code>. Supply matching WAVs. Whole-file durations are required unless the table includes an explicit source offset in samples.</li>
   <li><strong>AIFF and AIFF-C.</strong> The recording opens at frame zero with any valid sample markers.</li>
   <li><strong>MIDI.</strong> A .mid file opens as instrument tracks.</li>
 </ul>
