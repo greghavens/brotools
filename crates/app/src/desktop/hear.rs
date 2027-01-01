@@ -1142,7 +1142,13 @@ impl Studio {
     pub(super) fn monitor_settings(&self, i: usize) -> Option<crate::thru::Monitor> {
         let t = self.doc.as_ref()?.tracks.get(i)?;
         Some(if self.arm.keys().contains(&i) {
-            t.props.midi_properties.clone().into()
+            let p = &t.props.midi_properties;
+            let mut monitor = crate::thru::Monitor::from(p.clone());
+            if matches!(p.pitch, brotools_engine::MidiPitch::InKey(_)) {
+                let tick = self.score.tick_at_frame(self.cursor).unwrap_or(0);
+                monitor.tonic = self.score.tonic_at(tick);
+            }
+            monitor
         } else {
             Default::default()
         })
