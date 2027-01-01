@@ -235,8 +235,18 @@ impl Studio {
                     &self.riding.memory.captured
                 };
                 let mut values = from.clone();
-                values.retain(|&(i,w),v|includes(i) && self.riding.eligible(doc,i,w,keys.alt && !preview)
-                    && !matches!(*v,At::Trim(by) if matches!(w.line(&doc.tracks[i]),Some(Line::Volume(line)) if peak(&line)*by>MOST*MOST)));
+                let include_read = keys.alt && !preview && !self.riding.memory.enabled;
+                values.retain(|&(i, w), v| {
+                    if !includes(i) || !self.riding.eligible(doc, i, w, include_read) {
+                        return false;
+                    }
+                    if let At::Trim(by) = *v
+                        && let Some(Line::Volume(line)) = w.line(&doc.tracks[i])
+                    {
+                        return peak(&line) * by <= MOST * MOST;
+                    }
+                    true
+                });
                 if values.is_empty() {
                     self.status = "No eligible automation values to punch".into();
                     return;
