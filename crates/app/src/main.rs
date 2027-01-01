@@ -770,7 +770,7 @@ impl Renderer {
         if !old.playing
             || old.retiring
             || old.wait != 0
-            || !old.transition.finished()
+            || (self.warm.is_none() && !old.transition.finished())
             || !self.player.ready()
             || old.player.finished()
         {
@@ -795,6 +795,11 @@ impl Renderer {
     }
     fn enter(&mut self, old: &Self) {
         self.priming = false;
+        // A pause followed by Play starts a new transport run, even though
+        // the two audio histories continued without a seek.
+        if let Some(point) = self.aligned(old) {
+            self.began = (point.began, self.player.turns().wrapping_sub(point.turns));
+        }
         self.ctrl.run.store(old.ctrl.run.load(Relaxed), Relaxed);
         let at = self.now();
         self.ctrl.inherited.store(at.turns, Relaxed);
