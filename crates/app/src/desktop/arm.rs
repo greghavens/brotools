@@ -406,14 +406,13 @@ pub(super) fn buttons(
         _ => RED,
     };
     icons::mark(ui, record, "record-enable", ink);
-    let start = edit_menus::START.is_some_and(|start| keys.contains(start));
+    let start = start::is_held(keys);
     let mut ask = press.clicked().then(|| match (keys.command, start) {
         (true, _) => Press::Safe(Reach::held(keys)),
         (_, true) if audio && lamp.track => Press::Punch(Reach::held(keys)),
         _ => Press::Record(Reach::held(keys)),
     });
     if audio && lamp.track {
-        // Not every system tells of its Start key.
         press.context_menu(|ui| {
             for (name, reach) in [
                 ("TrackPunch Enable", Reach::One),
