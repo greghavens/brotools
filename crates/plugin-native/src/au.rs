@@ -206,6 +206,7 @@ fn knob(own: auc::Control) -> Knob {
             hidden: own.hidden,
             shows: own.shows,
         },
+        words: Default::default(),
     };
     let (least, most) = match own.steps {
         true => (knob.least.ceil(), knob.most.floor()),

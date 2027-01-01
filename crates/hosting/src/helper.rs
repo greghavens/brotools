@@ -40,6 +40,8 @@ pub enum News {
 pub struct Opening<'a> {
     pub name: &'a str,
     pub rate: u32,
+    /// For a file, where nobody waits for the audio.
+    pub offline: bool,
     /// What it wants to be given back, before its controls are set.
     pub state: Option<&'a [u8]>,
     /// As they were set, one after the other. See `wire::accepted`.
@@ -217,6 +219,7 @@ pub fn serve(
     let Ask::Open {
         version,
         rate,
+        offline,
         id,
         state,
         values,
@@ -238,6 +241,7 @@ pub fn serve(
     let mut unit = match open(Opening {
         name: &id,
         rate,
+        offline,
         state: state.as_deref(),
         values: &values,
     }) {
@@ -370,6 +374,7 @@ mod tests {
         let open = Ask::Open {
             version: VERSION,
             rate: 48_000,
+            offline: false,
             id: id.into(),
             state: state.map(Into::into),
             values: vec![],

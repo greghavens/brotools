@@ -65,9 +65,14 @@ impl Print {
         }))
     }
     fn begin(&self, name: &str, base: &Base, first: bool) -> Result<Ready, String> {
-        let ready = start(&self.helper, name, self.rate, base.clone(), first, &|| {
-            self.go_on()
-        });
+        let ready = start(
+            &self.helper,
+            name,
+            self.rate,
+            base.clone(),
+            (first, true),
+            &|| self.go_on(),
+        );
         let ready = ready.map_err(|e| self.tell(&format!("cannot be opened: {e}")))?;
         self.tail.fetch_max(ready.tail, Relaxed);
         Ok(ready)

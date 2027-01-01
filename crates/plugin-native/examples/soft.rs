@@ -1,5 +1,6 @@
 //! An LV2 plug-in for the tests: it is 32 frames late, and its control says how loud. Its
-//! state is a number that makes it louder, and that begins with one.
+//! state is a number that makes it louder, and that begins with one. In each
+//! block it asks its work whether it may be heard, and until it is told it is softer.
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr::null,
@@ -35,6 +36,18 @@ struct State {
     save: unsafe extern "C" fn(This, Store, This, u32, *const *const Feature) -> i32,
     restore: unsafe extern "C" fn(This, Retrieve, This, u32, *const *const Feature) -> i32,
 }
+#[repr(C)]
+struct Schedule {
+    own: This,
+    schedule: unsafe extern "C" fn(This, u32, *const c_void) -> i32,
+}
+type Respond = unsafe extern "C" fn(This, u32, *const c_void) -> i32;
+#[repr(C)]
+struct Worker {
+    work: unsafe extern "C" fn(This, Respond, This, u32, *const c_void) -> i32,
+    response: unsafe extern "C" fn(This, u32, *const c_void) -> i32,
+    end: unsafe extern "C" fn(This) -> i32,
+}
 const LATE: usize = 32;
 struct Soft {
     /// In, out, the control, how late it is, and a list of events.
@@ -42,6 +55,10 @@ struct Soft {
     line: Vec<f32>,
     times: f32,
     names: [u32; 2],
+    schedule: *const Schedule,
+    /// Blocks that have asked, and the last that was answered.
+    asked: u32,
+    heard: u32,
 }
 // SAFETY of all of these: only our own host calls them, as LV2 says.
 #[allow(unsafe_code)]
@@ -55,28 +72,39 @@ unsafe extern "C" fn make(
         assert!(
             CStr::from_ptr(bundle).to_bytes().last() == Some(&(std::path::MAIN_SEPARATOR as u8))
         );
+        let mut schedule = null();
+        let mut names = None;
         while !(*all).is_null() {
             let one = &**all;
+            if CStr::from_ptr(one.uri) == c"http://lv2plug.in/ns/ext/worker#schedule" {
+                schedule = one.data.cast::<Schedule>();
+            }
             if CStr::from_ptr(one.uri) == c"http://lv2plug.in/ns/ext/urid#map" {
                 let map = &*one.data.cast::<Map>();
                 let name = |n: &CStr| (map.map)(map.own, n.as_ptr());
-                let names = [
+                let own = [
                     name(c"http://example.org/soft#times"),
                     name(c"http://lv2plug.in/ns/ext/atom#Float"),
                 ];
-                assert_eq!(names[1], name(c"http://lv2plug.in/ns/ext/atom#Float"));
-                return Box::into_raw(Box::new(Soft {
-                    ports: [null::<f32>().cast_mut(); 5],
-                    line: vec![0.; LATE],
-                    times: 1.,
-                    names,
-                }))
-                .cast();
+                assert_eq!(own[1], name(c"http://lv2plug.in/ns/ext/atom#Float"));
+                names = Some(own);
             }
             all = all.add(1);
         }
+        let Some(names) = names.filter(|_| !schedule.is_null()) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(Soft {
+            ports: [null::<f32>().cast_mut(); 5],
+            line: vec![0.; LATE],
+            times: 1.,
+            names,
+            schedule,
+            asked: 0,
+            heard: 0,
+        }))
+        .cast()
     }
-    std::ptr::null_mut()
 }
 #[allow(unsafe_code)]
 unsafe extern "C" fn connect(this: This, port: u32, to: *mut f32) {
@@ -89,14 +117,25 @@ unsafe extern "C" fn activate(this: This) {
 #[allow(unsafe_code)]
 unsafe extern "C" fn run(this: This, frames: u32) {
     unsafe {
-        let own = &mut *this.cast::<Soft>();
-        let [input, output, level, late, events] = own.ports;
+        // The answer can come before this is back, so nothing may be borrowed meanwhile.
+        let own = this.cast::<Soft>();
+        (*own).asked += 1;
+        let (to, wanted) = (&*(*own).schedule, [(*own).asked, 2, 3]);
+        (to.schedule)(to.own, 12, wanted.as_ptr().cast());
+        let [input, output, level, late, events] = (*own).ports;
         *late = LATE as f32;
+        let heard = match (*own).asked - (*own).heard {
+            0 => 1.,
+            1..16 => 0.5,
+            _ => 0.,
+        };
         // Nothing but its own head is in the list.
         assert_eq!(*events.cast::<u32>(), 8);
+        // All else can be read meanwhile by whoever saves.
+        let (line, times) = (&mut (*own).line, (*own).times);
         for n in 0..frames as usize {
-            own.line.push(*input.add(n));
-            *output.add(n) = own.line.remove(0) * *level * own.times;
+            line.push(*input.add(n));
+            *output.add(n) = line.remove(0) * *level * times * heard;
         }
     }
 }
@@ -113,10 +152,10 @@ unsafe extern "C" fn save(
     _: *const *const Feature,
 ) -> i32 {
     unsafe {
-        let own = &*this.cast::<Soft>();
+        let own = this.cast::<Soft>();
         // Half of it from one time to the next.
-        let times = own.times / 2.;
-        let [key, kind] = own.names;
+        let times = (*own).times / 2.;
+        let [key, kind] = (*own).names;
         store(to, key, (&raw const times).cast(), 4, kind, 3)
     }
 }
@@ -139,10 +178,38 @@ unsafe extern "C" fn restore(
     }
     0
 }
+#[allow(unsafe_code)]
+unsafe extern "C" fn work(_: This, say: Respond, to: This, size: u32, data: *const c_void) -> i32 {
+    unsafe {
+        // It does not touch the plug-in, whose audio may go on meanwhile.
+        let [_, two, three] = *data.cast::<[u32; 3]>();
+        assert_eq!((size, two, three), (12, 2, 3));
+        say(to, 4, data)
+    }
+}
+#[allow(unsafe_code)]
+unsafe extern "C" fn response(this: This, size: u32, data: *const c_void) -> i32 {
+    unsafe {
+        assert_eq!(size, 4);
+        (*this.cast::<Soft>()).heard = *data.cast::<u32>();
+    }
+    0
+}
+extern "C" fn end(_: This) -> i32 {
+    0
+}
+static WORKER: Worker = Worker {
+    work,
+    response,
+    end,
+};
 static STATE: State = State { save, restore };
 #[allow(unsafe_code)]
 unsafe extern "C" fn extension(name: *const c_char) -> *const c_void {
     let name = unsafe { CStr::from_ptr(name) };
+    if name == c"http://lv2plug.in/ns/ext/worker#interface" {
+        return (&raw const WORKER).cast();
+    }
     match name == c"http://lv2plug.in/ns/ext/state#interface" {
         true => (&raw const STATE).cast(),
         false => null(),

@@ -86,6 +86,7 @@ impl Talk {
         let open = Ask::Open {
             version: VERSION,
             rate: 48_000,
+            offline: false,
             id: name.into(),
             state: state.map(Into::into),
             values: values.into(),
@@ -234,6 +235,7 @@ fn controls_are_told_and_set() -> Result<()> {
         start,
         now,
         kind,
+        words: Default::default(),
     };
     let [mut auto, mut steps, mut shows] = [Kind::default(); 3];
     (auto.automated, steps.steps, shows.shows) = (true, true, true);

@@ -279,7 +279,7 @@ impl Studio {
                 Some(knobs) => {
                     let k = knobs.get(n)?;
                     let value = hosted_now(&insert, hosting.as_deref()?, k);
-                    (k.name.clone(), format!("{value:.2}"), part(k, value))
+                    (k.name.clone(), k.text(value), part(k, value))
                 }
                 None => {
                     let p = bounded(&insert, spec(&insert.plugin)?.params.get(n)?);

@@ -380,6 +380,7 @@ impl One {
                     hidden: is(ParamInfoFlags::IS_HIDDEN),
                     shows: is(ParamInfoFlags::IS_READONLY),
                 },
+                words: Default::default(),
             };
             // Where it stands can lie a little beside what it can be.
             let now = all.get_value(&plugin, own.id).filter(|x| x.is_finite());

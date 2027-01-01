@@ -99,6 +99,7 @@ fn knob(info: &Info, value: f64) -> Knob {
             hidden: is(HIDDEN),
             shows: is(SHOWS),
         },
+        words: Default::default(),
     }
 }
 
