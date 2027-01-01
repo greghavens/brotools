@@ -43,6 +43,7 @@ const TAIL: u32 = 20;
 const CALLBACK: u32 = 23;
 const HOST: u32 = 27;
 const PRESET: u32 = 36;
+const PRESETS: u32 = 24;
 const ELEMENT_NAME: u32 = 30;
 /// What a unit can tell that has changed.
 pub const FIGURES: u32 = 1;
@@ -626,6 +627,13 @@ unsafe extern "C" fn both(
 }
 type Flag = *mut u8;
 type Real = *mut f64;
+/// A preset of a unit. Those with a number below zero are not its own.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Chosen {
+    number: i32,
+    name: Ref,
+}
 /// What a unit can ask of its host.
 #[repr(C)]
 struct Asks {
@@ -1008,6 +1016,37 @@ impl Instance {
         good(status, "a control cannot be set")
     }
 
+    /// The presets that it brings, by their numbers.
+    pub fn presets(&self) -> Vec<(i32, String)> {
+        // SAFETY: the unit gives a list, which is ours then. Each entry leads to one of these
+        // for as long as the unit is there, by the headers.
+        #[allow(unsafe_code)]
+        unsafe {
+            let own = self.get::<Ref>(PRESETS, GLOBAL, 0).ok().and_then(Held::new);
+            let Some(own) = own.filter(|o| CFGetTypeID(o.0) == CFArrayGetTypeID()) else {
+                return vec![];
+            };
+            let count = CFArrayGetCount(own.0).min(brotools_hosting::presets::MOST as isize);
+            let one = |n| {
+                let one = CFArrayGetValueAtIndex(own.0, n).cast::<Chosen>().as_ref()?;
+                let name = words(one.name, UTF8)?;
+                Some((one.number, String::from_utf8_lossy(&name).into_owned()))
+            };
+            (0..count).filter_map(one).collect()
+        }
+    }
+    /// Has it take one of those.
+    pub fn choose(&self, number: i32) -> Result<()> {
+        let name = Held::text("").ok_or("there is no memory")?;
+        let own = Chosen {
+            number,
+            name: name.0,
+        };
+        // SAFETY: that is what the headers say, and the name is held until behind the call.
+        #[allow(unsafe_code)]
+        let status = unsafe { self.put(PRESET, GLOBAL, &own) };
+        good(status, "it does not take its own preset")
+    }
     /// Its state, as a property list. None if it has none.
     pub fn save(&self) -> Result<Option<Vec<u8>>> {
         // SAFETY: the unit gives an object, which is ours then.
