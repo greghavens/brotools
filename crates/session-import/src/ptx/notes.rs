@@ -6,6 +6,7 @@ use super::{
     clips::packed,
     container::Container,
     document::{CONTROLS, Control, Document, TICK_ORIGIN, TICKS_PER_QUARTER},
+    looks,
     mixer::{Id, Kind, TAG},
     numbers::Numbers,
     tree::{self, Node, Part as Piece},
@@ -615,6 +616,9 @@ pub(super) fn write(raw: &[u8], tracks: &mut [(String, Part)]) -> Result<Vec<u8>
         let own = tree.table(0x2624)?.nodes().nth(n);
         let own = own.ok_or("a strip is missing")?;
         *own = strip(own, n, row)?;
+        let look = &mixer.strips[n].look;
+        let color = look.color.unwrap_or(looks::NONE);
+        looks::put(own, Some(&look.comments), Some(color))?;
         listed(&mut tree, &mixer.strips[n].id)?;
         lists.push(playlist(name, phrases, clips.len())?);
         for phrase in phrases {
