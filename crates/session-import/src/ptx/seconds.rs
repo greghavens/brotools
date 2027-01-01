@@ -1,6 +1,6 @@
 //! Faders, mutes and pans with an old second value. Every control of a strip has its
 //! value twice, and an earlier version of Bro Tools wrote only the first one and the
-//! lane. Which one Pro Tools reads is not known.
+//! lane. Which one the original application reads is not known.
 use super::{
     container::{Block, Container, unmask},
     document::Document,
