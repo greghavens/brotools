@@ -371,7 +371,12 @@ fn stepped(key: i32, tonic: i32, steps: i32) -> i32 {
     tonic + place + within - SCALE[step]
 }
 /// Where notes end that last until the next one, or chord, begins.
-fn legato(sheet: &Sheet, all: &BTreeSet<usize>, gap: i64, ppq: u16) -> BTreeMap<usize, u64> {
+pub(super) fn legato(
+    sheet: &Sheet,
+    all: &BTreeSet<usize>,
+    gap: i64,
+    ppq: u16,
+) -> BTreeMap<usize, u64> {
     // The first note of a chord says what belongs to it.
     let near = |a: u64, b: u64| u128::from(b - a) * 960 <= u128::from(CHORD) * u128::from(ppq);
     let mut starts = BTreeSet::<u64>::new();
@@ -384,7 +389,7 @@ fn legato(sheet: &Sheet, all: &BTreeSet<usize>, gap: i64, ppq: u16) -> BTreeMap<
     let far = own(gap.unsigned_abs(), ppq);
     let ends = all.iter().filter_map(|&n| {
         let start = sheet.notes[n].start;
-        let next = starts.range(start + 1..).next()?;
+        let next = starts.range(start.checked_add(1)?..).next()?;
         let end = match gap {
             0.. => next.saturating_sub(far),
             _ => next.saturating_add(far),
