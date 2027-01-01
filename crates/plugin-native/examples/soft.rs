@@ -1,6 +1,6 @@
 //! An LV2 plug-in for the tests: it is 32 frames late, and its control says how loud. Its
-//! state is a number that makes it louder, and that begins with one. It is silent until
-//! another thread has told it that it may be heard.
+//! state is a number that makes it louder, and that begins with one. In each
+//! block it asks its work whether it may be heard, and until it is told it is softer.
 use std::{
     ffi::{CStr, c_char, c_void},
     ptr::null,
@@ -56,9 +56,9 @@ struct Soft {
     times: f32,
     names: [u32; 2],
     schedule: *const Schedule,
-    /// The thread of the audio, once it has asked another one.
-    asked: Option<std::thread::ThreadId>,
-    heard: f32,
+    /// Blocks that have asked, and the last that was answered.
+    asked: u32,
+    heard: u32,
 }
 // SAFETY of all of these: only our own host calls them, as LV2 says.
 #[allow(unsafe_code)]
@@ -100,8 +100,8 @@ unsafe extern "C" fn make(
             times: 1.,
             names,
             schedule,
-            asked: None,
-            heard: 0.,
+            asked: 0,
+            heard: 0,
         }))
         .cast()
     }
@@ -117,19 +117,24 @@ unsafe extern "C" fn activate(this: This) {
 #[allow(unsafe_code)]
 unsafe extern "C" fn run(this: This, frames: u32) {
     unsafe {
-        let own = &mut *this.cast::<Soft>();
+        // The answer can come before this is back, so nothing may be borrowed meanwhile.
+        let own = this.cast::<Soft>();
+        (*own).asked += 1;
+        let (to, wanted) = (&*(*own).schedule, [(*own).asked, 2, 3]);
+        (to.schedule)(to.own, 12, wanted.as_ptr().cast());
+        let own = &mut *own;
         let [input, output, level, late, events] = own.ports;
         *late = LATE as f32;
-        if own.asked.is_none() {
-            own.asked = Some(std::thread::current().id());
-            let (to, wanted) = (&*own.schedule, [1f32, 2., 3.]);
-            assert_eq!((to.schedule)(to.own, 12, wanted.as_ptr().cast()), 0);
-        }
+        let heard = match own.asked - own.heard {
+            0 => 1.,
+            1..16 => 0.5,
+            _ => 0.,
+        };
         // Nothing but its own head is in the list.
         assert_eq!(*events.cast::<u32>(), 8);
         for n in 0..frames as usize {
             own.line.push(*input.add(n));
-            *output.add(n) = own.line.remove(0) * *level * own.times * own.heard;
+            *output.add(n) = own.line.remove(0) * *level * own.times * heard;
         }
     }
 }
@@ -173,26 +178,19 @@ unsafe extern "C" fn restore(
     0
 }
 #[allow(unsafe_code)]
-unsafe extern "C" fn work(
-    this: This,
-    say: Respond,
-    to: This,
-    size: u32,
-    data: *const c_void,
-) -> i32 {
+unsafe extern "C" fn work(_: This, say: Respond, to: This, size: u32, data: *const c_void) -> i32 {
     unsafe {
-        let own = &*this.cast::<Soft>();
-        assert!(own.asked.is_some_and(|t| t != std::thread::current().id()));
-        assert_eq!((size, *data.cast::<[f32; 3]>()), (12, [1., 2., 3.]));
+        // It does not touch the plug-in, whose audio may go on meanwhile.
+        let [_, two, three] = *data.cast::<[u32; 3]>();
+        assert_eq!((size, two, three), (12, 2, 3));
         say(to, 4, data)
     }
 }
 #[allow(unsafe_code)]
 unsafe extern "C" fn response(this: This, size: u32, data: *const c_void) -> i32 {
     unsafe {
-        let own = &mut *this.cast::<Soft>();
-        assert_eq!((size, own.asked), (4, Some(std::thread::current().id())));
-        own.heard = *data.cast::<f32>();
+        assert_eq!(size, 4);
+        (*this.cast::<Soft>()).heard = *data.cast::<u32>();
     }
     0
 }
