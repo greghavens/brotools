@@ -1123,6 +1123,27 @@ fn a_groove_is_taken_kept_and_given_to_notes_and_clips() -> Result<()> {
     let template = w.studio.groove_of(&midi_only, "MIDI")?;
     assert_eq!(template.hits[3].velocity, 20);
     assert_eq!(template.hits[3].offset, 10);
+    assert_eq!(template.hits[3].duration, Some(170));
+    assert_eq!(groove.hits[3].duration, None);
+    let mut template: brotools_engine::Groove =
+        serde_json::from_slice(&serde_json::to_vec(&template)?)?;
+    assert_eq!(template.hits[3].duration, Some(170));
+    template.hits[3].duration = Some(80);
+    let mut copy = before.clone();
+    let notes = copy.notes_in(&[track].into(), 0..96_000)?;
+    copy.groove_notes(
+        &notes,
+        &template,
+        &Feel {
+            duration: Some(100),
+            ..Default::default()
+        },
+    )?;
+    let sheet = copy.tracks[track].midi.as_ref().unwrap();
+    assert_eq!(
+        sheet.events.iter().find(|e| e.status == 0x80).unwrap().tick,
+        810
+    );
     assert_eq!(*doc(&mut w), before);
     assert!(
         before
