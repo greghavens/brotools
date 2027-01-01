@@ -12,7 +12,7 @@ use brotools_hosting::{
     Frame, Result, Unit,
     clap::{Found, LONG, MOST, VST3, parts_of, program},
     helper::{News, Opening},
-    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, STATE, Saved, accepted},
+    wire::{BLOCK, KNOBS, Kind, Knob, LATEST, Places, STATE, Saved, Spot, accepted},
 };
 use std::{
     collections::BTreeSet,
@@ -43,6 +43,38 @@ const FAILS: u32 = 64;
 /// Ahead of a state, which is that of the component and then that of its controller.
 const HEAD: &[u8; 4] = b"VST3";
 
+/// What of a `Context` counts.
+const PLAYS: u32 = 1 << 1;
+const LOOPS: u32 = 1 << 2;
+const RECORDS: u32 = 1 << 3;
+const QUARTERS: u32 = 1 << 9;
+const TEMPO: u32 = 1 << 10;
+const BAR: u32 = 1 << 11;
+const BOUNDS: u32 = 1 << 12;
+const METER: u32 = 1 << 13;
+const COUNTS: u32 = 1 << 17;
+
+/// What VST3 wants to know of a place in the session.
+fn tell(context: &mut Context, spot: Option<&Spot>) {
+    context.state = COUNTS;
+    let Some(spot) = spot else {
+        context.frame = context.running;
+        return;
+    };
+    let [from, to] = spot.cycle.unwrap_or_default();
+    context.frame = spot.frame;
+    context.music = [spot.quarter, spot.bar, from.1, to.1];
+    context.tempo = spot.tempo;
+    context.meter = [spot.count.into(), spot.unit as i32];
+    context.state |= QUARTERS | TEMPO | BAR | METER;
+    for (on, flags) in [
+        (spot.plays, PLAYS),
+        (spot.records, RECORDS),
+        (spot.cycle.is_some(), LOOPS | BOUNDS),
+    ] {
+        context.state |= if on { flags } else { 0 };
+    }
+}
 fn load(file: &Path) -> Result<Ptr<Factory>> {
     let there = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?;
     match there.is_dir() {
@@ -379,6 +411,7 @@ struct Audio {
     changes: Ours<Changes>,
     said: Ours<Changes>,
     context: Context,
+    places: Places,
     fails: u32,
     /// Why it cannot go on.
     broken: Option<String>,
@@ -432,6 +465,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
             rate: rate.into(),
             ..Context::default()
         },
+        places: Places::default(),
         fails: 0,
         broken: None,
         news: vec![],
@@ -456,7 +490,10 @@ impl Audio {
             let [i, o] = &mut self.buses;
             let all = [&self.changes, &self.said];
             // One that does not take them without audio gets them with the first block.
-            if core.processor.process(0, [i, o], all, &mut self.context) {
+            if core
+                .processor
+                .process((0, 0), [i, o], all, &mut self.context)
+            {
                 self.changes.clear();
             }
             self.heard();
@@ -543,14 +580,19 @@ impl Audio {
             [] => {}
         }
         let core = self.core();
-        let [i, o] = &mut self.buses;
-        let changes = [&self.changes, &self.said];
-        let done = core
-            .processor
-            .process(BLOCK, [i, o], changes, &mut self.context);
-        self.changes.clear();
-        self.context.frame += BLOCK as i64;
-        self.heard();
+        let mut done = true;
+        // It can only be told of one place at a time.
+        for (part, spot) in self.places.pieces() {
+            tell(&mut self.context, spot.as_ref());
+            let [i, o] = &mut self.buses;
+            let changes = [&self.changes, &self.said];
+            let part = (part.start, part.len());
+            let context = &mut self.context;
+            done &= core.processor.process(part, [i, o], changes, context);
+            self.changes.clear();
+            self.context.running += part.1 as i64;
+            self.heard();
+        }
         match &self.buses[1].all[self.sides[1].main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
             [left, right, ..] => {
@@ -585,6 +627,9 @@ impl Unit for Audio {
             self.changes.set(id, value);
             self.pass(id, value);
         }
+    }
+    fn place(&mut self, places: &Places) {
+        self.places = *places;
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {
