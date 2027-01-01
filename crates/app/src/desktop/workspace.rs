@@ -1447,10 +1447,10 @@ impl Studio {
         }
         if restart
             && asked.is_none()
-            && let Some(file) = playing
+            && let Some(file) = &playing
         {
             self.hush_file();
-            self.hear_file(file);
+            self.hear_file(file.clone());
         }
         match asked {
             Some(Ask::Open(path)) => self.open_browsed(path),
