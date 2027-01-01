@@ -550,9 +550,9 @@ impl Studio {
             }
             if entries[..i]
                 .iter()
-                .any(|(n, p)| n.eq_ignore_ascii_case(name) || p == path)
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
             {
-                return Err("Library name or folder already in use".into());
+                return Err("Library name already in use".into());
             }
         }
         self.preferences
@@ -1861,11 +1861,7 @@ mod tests {
                 .change_library(LibraryChange::Add("DRUMS".into(), another.clone()))
                 .is_err()
         );
-        assert!(
-            studio
-                .change_library(LibraryChange::Add("Other".into(), root))
-                .is_err()
-        );
+        studio.change_library(LibraryChange::Add("Other".into(), another.clone()))?;
         assert!(
             studio
                 .change_library(LibraryChange::Rename(0, " ".into()))
@@ -1879,12 +1875,17 @@ mod tests {
             .load(&mut Default::default(), &mut false, &mut Default::default());
         assert_eq!(
             studio.preferences.libraries,
-            vec![("Hits".to_owned(), another)]
+            vec![
+                ("Hits".to_owned(), another.clone()),
+                ("Other".to_owned(), another)
+            ]
         );
-        studio.preferences.file = None;
+        let expected = studio.preferences.libraries.clone();
+        studio.preferences.file = Some(sample.join("impossible.json"));
         assert!(studio.change_library(LibraryChange::Remove(0)).is_err());
-        assert_eq!(studio.preferences.libraries.len(), 1);
+        assert_eq!(studio.preferences.libraries, expected);
         studio.preferences.file = Some(file);
+        studio.change_library(LibraryChange::Remove(1))?;
         studio.change_library(LibraryChange::Remove(0))?;
         assert!(studio.preferences.libraries.is_empty());
         assert_eq!(std::fs::read(sample)?, b"untouched");
