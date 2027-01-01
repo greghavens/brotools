@@ -18,6 +18,9 @@ pub type Door = Box<dyn FnMut(Ask) + Send>;
 
 /// A plug-in inside the helper.
 pub trait Unit: Send {
+    fn accepts_notes(&self) -> bool {
+        false
+    }
     fn latency(&self) -> u32 {
         0
     }
