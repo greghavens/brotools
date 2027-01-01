@@ -190,6 +190,7 @@ pub(super) enum Ask {
     Timebase(Timebase),
     /// Shows a control on the track itself, or its clips alone again.
     View(Option<riding::What>),
+    Suspend(riding::What, egui::Modifiers),
     PlugAutomation,
     Routes,
     High(f32),
@@ -289,8 +290,21 @@ fn fitted_name(ui: &egui::Ui, id: egui::Id, at: Rect, ink: C, name: &str) {
 }
 /// Text cut to its place, never spilling into the next control.
 pub(super) fn fitted(ui: &egui::Ui, at: Rect, size: f32, color: C, value: &str) {
+    fitted_label(ui, at, size, color, value, false);
+}
+pub(super) fn fitted_label(
+    ui: &egui::Ui,
+    at: Rect,
+    size: f32,
+    color: C,
+    value: &str,
+    italic: bool,
+) {
     let mut job =
         egui::text::LayoutJob::simple_singleline(value.into(), FontId::proportional(size), color);
+    for section in &mut job.sections {
+        section.format.italics = italic;
+    }
     job.wrap = egui::text::TextWrapping::truncate_at_width(at.width());
     let p = ui.painter();
     let galley = p.layout_job(job);
@@ -469,7 +483,21 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         }
         let room = Rect::from_min_max(place.min, place.max - vec2(12., 0.));
         let label = shown.as_deref().unwrap_or(name);
-        fitted(ui, room.shrink2(vec2(4., 0.)), 10., C::WHITE, label);
+        let suspended = look.view.is_some_and(|what| what.suspended(track));
+        fitted_label(
+            ui,
+            room.shrink2(vec2(4., 0.)),
+            10.,
+            C::WHITE,
+            label,
+            suspended,
+        );
+        if let Some(what) = look.view
+            && press.clicked()
+            && window::click_keys(&press).command
+        {
+            return Some(Ask::Suspend(what, window::click_keys(&press)));
+        }
         icons::mark(ui, at(40., 110., 17., 10.), "dropdown", LABEL);
         window::choices(&press, |ui| {
             if let Some(other) = other
@@ -484,7 +512,13 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             let own = &look.doc.tracks[look.track];
             for what in riding::What::lanes(own) {
                 let on = look.view == Some(what);
-                if ui.selectable_label(on, what.name(own)).clicked() {
+                let name = egui::RichText::new(what.name(own));
+                let name = if what.suspended(own) {
+                    name.italics()
+                } else {
+                    name
+                };
+                if ui.selectable_label(on, name).clicked() {
                     ask = Some(Ask::View(Some(what)));
                 }
             }

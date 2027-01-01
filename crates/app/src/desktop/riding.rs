@@ -285,6 +285,9 @@ impl What {
     }
     /// The control moves by itself.
     fn moves(self, track: &Track) -> bool {
+        if self.suspended(track) {
+            return false;
+        }
         if self.is_spot() {
             let line = self.plug_line(track).filter(|l| l.len() > 0);
             return line.is_some() && !track.is_automation_off();
@@ -320,7 +323,7 @@ impl What {
     /// Where its automation has it at this frame.
     fn at(self, track: &Track, frame: u64) -> Option<At> {
         if self.is_spot() {
-            return match track.is_automation_off() {
+            return match track.is_automation_off() || self.suspended(track) {
                 true => self.rest(track),
                 false => self.plug_line(track)?.at(frame),
             };
@@ -647,8 +650,11 @@ impl Sums {
     }
 }
 /// The curve of a control for a lane, from 0 at its foot to 1 at its top.
-pub(super) struct Trace(Line, Rc<Sum>);
+pub(super) struct Trace(Line, Rc<Sum>, bool);
 impl Trace {
+    pub fn suspended(&self) -> bool {
+        self.2
+    }
     fn part(at: At) -> f32 {
         match at {
             At::Level(level) | At::Trim(level) => mix::throw(level),
@@ -1203,7 +1209,7 @@ impl Riding {
     pub fn trace(&self, doc: &Session, i: usize, what: What, sums: &Sums) -> Option<Trace> {
         let line = self.line(doc, i, what)?;
         let sum = sums.of(&line);
-        Some(Trace(line, sum))
+        Some(Trace(line, sum, what.suspended(&doc.tracks[i])))
     }
     /// The value that its automation has here, also while that is off.
     pub fn value(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<f32> {
@@ -1331,7 +1337,8 @@ impl Riding {
     /// Whether what is written of this control changes what is there.
     pub fn trims(&self, doc: &Session, i: usize, what: What) -> bool {
         let track = &doc.tracks[i];
-        let own = track.props.automation.trim && !track.is_automation_off();
+        let own =
+            track.props.automation.trim && !track.is_automation_off() && !what.suspended(track);
         own && matches!(what, What::Volume | What::Send(_))
     }
     /// The curve below one that is trimmed.

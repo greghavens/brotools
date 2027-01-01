@@ -282,7 +282,7 @@ fn a_hand_that_rests_on_the_pan_of_a_send_is_told() {
             let _ = ctx.run(input, |ctx| {
                 egui::Area::new("send".into())
                     .fixed_pos(egui::Pos2::ZERO)
-                    .show(ctx, |ui| held = pan_dials(ui, &mut pan, false));
+                    .show(ctx, |ui| held = pan_dials(ui, &mut pan, [false; 2]));
             });
         }
         assert_eq!(pan, was);

@@ -79,6 +79,51 @@ fn the_button_opens_and_closes_the_lanes() -> Result<()> {
     Ok(())
 }
 #[test]
+fn suspended_lane_follows_the_control_across_views_and_undo() -> Result<()> {
+    let mut w = Window::new()?;
+    with_send(&mut w)?;
+    edit(&mut w, |doc| {
+        doc.grouping
+            .groups
+            .push(brotools_engine::Group::new(1, "Band"));
+        for t in &mut doc.tracks[..2] {
+            t.props.groups.insert(1);
+        }
+        Ok(())
+    })?;
+    click(&mut w, button(0, 0.));
+    let name = pos2(54., top() + MEDIUM + 10.);
+    let key = egui::Modifiers::COMMAND;
+    let suspended = |w: &Window, i| What::Volume.suspended(&doc(w).tracks[i]);
+    hit(&mut w, name, PointerButton::Primary, key);
+    assert!(suspended(&w, 0) && suspended(&w, 1));
+    assert!(!What::Send(0).suspended(&doc(&w).tracks[0]));
+    w.studio.run(Action::Undo(false))?;
+    assert!(!suspended(&w, 0) && !suspended(&w, 1));
+    w.studio.run(Action::Undo(true))?;
+    assert!(suspended(&w, 0) && suspended(&w, 1));
+    w.studio.choose_track_view(0, Some(What::Volume));
+    w.frame(vec![]);
+    let view = pos2(54., top() + 47.);
+    hit(&mut w, view, PointerButton::Primary, key);
+    assert!(!suspended(&w, 0) && !suspended(&w, 1));
+    let alone = egui::Modifiers {
+        ctrl: true,
+        mac_cmd: true,
+        ..key
+    };
+    w.studio.suspend_lane(0, What::Volume, alone)?;
+    assert!(suspended(&w, 0) && !suspended(&w, 1));
+    w.studio
+        .suspend_lane(0, What::Mute, key | egui::Modifiers::SHIFT)?;
+    assert!(What::Send(1).suspended(&doc(&w).tracks[0]));
+    w.studio
+        .suspend_lane(0, What::Volume, key | egui::Modifiers::ALT)?;
+    assert!(doc(&w).tracks.iter().all(|t| !What::Volume.suspended(t)));
+    assert!(What::Mute.suspended(&doc(&w).tracks[1]));
+    Ok(())
+}
+#[test]
 fn the_buttons_of_a_lane_add_and_remove() -> Result<()> {
     let mut w = Window::new()?;
     with_send(&mut w)?;

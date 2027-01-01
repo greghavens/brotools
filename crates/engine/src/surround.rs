@@ -276,6 +276,8 @@ pub struct Surround {
     /// The same for each control by itself. With any of them there are no points for all.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lines: BTreeMap<Axis, Points>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub suspended: BTreeSet<Axis>,
     /// Only its part of the LFE is wanted, as the rest is in a file by itself.
     #[serde(skip)]
     pub bare: bool,
@@ -294,6 +296,7 @@ impl Default for Surround {
             object: false,
             points: Default::default(),
             lines: Default::default(),
+            suspended: Default::default(),
             bare: false,
         }
     }
@@ -394,6 +397,11 @@ impl Surround {
         let own = self.now(frame);
         (self.at, self.center, self.lfe) = (own.at, own.center, own.lfe);
     }
+    pub(super) fn rest_suspended(&mut self) {
+        for axis in std::mem::take(&mut self.suspended) {
+            self.set_line(axis, Default::default());
+        }
+    }
     /// It stays as it was set.
     pub(super) fn rest(&mut self) {
         (self.points, self.lines) = Default::default();
@@ -409,6 +417,9 @@ impl Surround {
         for (axis, line) in self.lines.iter().filter(|l| !l.1.is_empty()) {
             own.set_spot(*axis, automation::Curve::new(line, frame).sample());
         }
+        for &axis in &self.suspended {
+            own.set_spot(axis, self.spot(axis));
+        }
         own
     }
     /// The same as it was set, whatever its points say.
@@ -419,14 +430,14 @@ impl Surround {
     }
     /// Where it is at this frame.
     pub fn at(&self, frame: u64) -> Position {
-        match self.lines.is_empty() {
+        match self.lines.is_empty() && self.suspended.is_empty() {
             true => self.at_points(frame),
             false => self.now(frame).at,
         }
     }
     /// Its way from place to place, in straight lines.
     pub(super) fn way(&self) -> Vec<SurroundPoint> {
-        if self.lines.is_empty() {
+        if self.lines.is_empty() && self.suspended.is_empty() {
             return self.points.to_vec();
         }
         let place = |frame| SurroundPoint {

@@ -47,6 +47,31 @@ fn a_plug_in_goes_off_and_on_with_the_automation_of_its_track() -> Result<()> {
     Ok(())
 }
 #[test]
+fn a_suspended_plug_in_control_needs_no_updates_from_the_window() -> Result<()> {
+    let mut room = Room::new()?;
+    let trim = trim(&[(0, -20.)]);
+    room.studio.doc.as_mut().unwrap().tracks[0].inserts = vec![trim.clone()];
+    room.play()?;
+    // The same backing plays on both tracks. Measure both on the same
+    // blocks because the backing level changes as the session plays.
+    let ratio = |room: &mut Room| level(room, 0) / room.level(1)[0][0];
+    near(ratio(&mut room), 0.1);
+    let toggle = |room: &mut Room| {
+        room.studio.answer(
+            0,
+            tracks::Ask::Suspend(What::Plugin(0, 0), egui::Modifiers::COMMAND),
+        )
+    };
+    toggle(&mut room);
+    near(ratio(&mut room), 1.);
+    let doc = room.studio.doc.as_ref().unwrap();
+    assert_eq!(doc.tracks[0].inserts[0].moves, trim.moves);
+    assert!(!room.studio.riding.leads(doc));
+    toggle(&mut room);
+    near(ratio(&mut room), 0.1);
+    Ok(())
+}
+#[test]
 fn an_input_goes_through_plug_ins_as_they_are_at_the_cursor() -> Result<()> {
     let mut room = Room::new()?;
     let half = -20. * 2f32.log10();

@@ -1422,6 +1422,42 @@ fn a_turn_behind_a_dialog_ends_no_later_ride() -> Result<()> {
     Ok(())
 }
 #[test]
+fn suspended_lane_ignores_its_points_and_leaves_other_writes_running() -> Result<()> {
+    let mut room = Room::new()?;
+    let ramp = points(&[(0, 0.25, false), (48_000, 0.5, false)]);
+    change(&mut room, |doc| doc.tracks[0].gain_points = ramp.clone())?;
+    let command = tracks::Ask::Suspend(What::Volume, egui::Modifiers::COMMAND);
+    room.studio.answer(0, command);
+    mode(&mut room, 0, WRITE);
+    room.play()?;
+    room.step(6);
+    assert!(room.studio.riding.open(0, What::Volume).is_none());
+    assert!(room.studio.riding.open(0, What::Mute).is_some());
+    near(heard(&mut room, 0), 1.);
+    pull(&mut room, 0, 0.75);
+    release(&mut room);
+    near(heard(&mut room, 0), 0.75);
+    assert_eq!(doc(&room).tracks[0].gain_points, ramp);
+    room.studio.answer(
+        0,
+        tracks::Ask::Suspend(What::Volume, egui::Modifiers::COMMAND),
+    );
+    room.step(8);
+    assert!(room.studio.riding.open(0, What::Volume).is_some());
+    room.studio.answer(
+        0,
+        tracks::Ask::Suspend(What::Volume, egui::Modifiers::COMMAND),
+    );
+    room.step(4);
+    assert!(room.studio.riding.open(0, What::Volume).is_none());
+    assert!(room.studio.riding.open(0, What::Mute).is_some());
+    let kept = doc(&room).tracks[0].gain_points.clone();
+    room.step(8);
+    room.studio.run(Action::Stop)?;
+    assert_eq!(doc(&room).tracks[0].gain_points, kept);
+    Ok(())
+}
+#[test]
 fn a_track_that_goes_off_in_a_write_pass_keeps_its_curve() -> Result<()> {
     let mut room = Room::new()?;
     room.studio.doc.as_mut().unwrap().tracks[0].gain_points =

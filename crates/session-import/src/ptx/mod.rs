@@ -1444,6 +1444,12 @@ fn without_views(session: &mut Session) -> Vec<String> {
         }
         !general.timeless
     });
+    for track in &mut session.tracks {
+        if track.has_suspended_lanes() {
+            out.push(format!("Suspended automation lanes on {}", track.name));
+            track.resume_lanes();
+        }
+    }
     if !std::mem::take(&mut session.grouping.project_notes).is_empty() {
         out.push("Project Notes".into());
     }

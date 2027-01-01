@@ -138,6 +138,8 @@ pub struct Send {
     /// Where it is while the automation of its track is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still: Option<Still>,
+    #[serde(default, skip_serializing_if = "crate::Suspended::is_empty")]
+    pub suspended: crate::Suspended,
     /// No automation mode writes it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub safe: bool,

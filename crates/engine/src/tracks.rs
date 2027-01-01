@@ -220,6 +220,13 @@ impl Track {
             )
             .into());
         }
+        if self.suspended().mute {
+            return Err(format!(
+                "Resume mute automation on {} before taking over moving mutes.",
+                self.name
+            )
+            .into());
+        }
         if self.is_automation_off() {
             return Err(format!(
                 "{} has its automation off and cannot take over mutes that move. Set it to read first.",
@@ -291,6 +298,7 @@ impl TrackProps {
                 playlist: self.playlist,
                 automation: Automated {
                     mode: self.automation.mode,
+                    suspended: Default::default(),
                     still: None,
                     safe: self.automation.safe,
                     trim: self.automation.trim,
@@ -465,8 +473,9 @@ impl Session {
             let mut sends = t.routing.sends.iter();
             !t.mute_points.is_empty() || sends.any(|s| !s.mute_points.is_empty())
         };
-        let mut known =
-            known.map(|(&s, t)| s == t.routing.shut && t.props.is_silent() && !switched(t));
+        let mut known = known.map(|(&s, t)| {
+            s == t.routing.shut && t.props.is_silent() && !t.has_suspended_lanes() && !switched(t)
+        });
         if known.all(|same| same) {
             return Ok(Cow::Borrowed(self));
         }
@@ -518,6 +527,15 @@ impl Session {
         }
         let masters = masters.iter().map(|&m| &self.tracks[m]);
         let level = masters.clone().map(|m| m.level()).product::<f32>();
+        // Playback has already removed suspended curves. A persistent merge
+        // would otherwise hide the master's moves along with this member's.
+        if track.suspended().volume && masters.clone().any(|m| m.is_ridden()) {
+            return Err(format!(
+                "Resume volume automation on {} before taking over moving levels.",
+                track.name
+            )
+            .into());
+        }
         if let Some(still) = &mut track.props.automation.still {
             if let Some(master) = masters.clone().find(|m| m.is_ridden()) {
                 return Err(format!(
@@ -569,9 +587,13 @@ impl Session {
             .zip(&self.tracks[i].routing.sends)
         {
             // With automation off there are none left, and it rests where it was.
-            if !own.mute_points.is_empty() && !self.tracks[i].is_automation_off() {
+            if own.is_switched() {
                 (to.mute, to.gain) = (own.mute, own.gain);
-                to.gain_points = own.gain_points.clone();
+                if own.is_ridden() {
+                    to.gain_points = own.gain_points.clone();
+                } else {
+                    to.gain_points = Default::default();
+                }
             }
         }
         out

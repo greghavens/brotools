@@ -1383,6 +1383,7 @@ impl<'a> Import<'a> {
         }
         t.props.automation = Automated {
             mode: from.props.automation.mode,
+            suspended: from.props.automation.suspended,
             still: from.is_automation_off().then_some(Still {
                 gain: 1.,
                 pan: t.pan,

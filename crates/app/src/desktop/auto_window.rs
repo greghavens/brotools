@@ -68,6 +68,7 @@ impl Writing {
 /// Why no mode writes a control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Bar {
+    Lane,
     Safe,
     Suspended,
     Disabled,
@@ -75,6 +76,7 @@ pub(super) enum Bar {
 impl Bar {
     pub fn why(self) -> &'static str {
         match self {
+            Self::Lane => "This automation lane is suspended",
             Self::Safe => "It is Automation Safe",
             Self::Suspended => "Automation is suspended in the Automation window",
             Self::Disabled => "Write-enable it in the Automation window",
@@ -92,7 +94,9 @@ impl What {
 impl Riding {
     /// What keeps this control from being written in every mode.
     pub fn bar(&self, doc: &Session, i: usize, what: What) -> Option<Bar> {
-        if doc.tracks[i].is_safe(what.part()) {
+        if what.suspended(&doc.tracks[i]) {
+            Some(Bar::Lane)
+        } else if doc.tracks[i].is_safe(what.part()) {
             Some(Bar::Safe)
         } else if self.writing.suspended {
             Some(Bar::Suspended)

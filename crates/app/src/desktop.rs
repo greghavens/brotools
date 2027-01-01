@@ -733,14 +733,11 @@ fn clock(frame: u64, hz: u32) -> String {
 fn pan_dials(
     ui: &mut egui::Ui,
     pan: &mut brotools_engine::Pan,
-    moving: bool,
+    moving: [bool; 2],
 ) -> Option<brotools_engine::PanSide> {
     use brotools_engine::PanSide;
     let mut held = None;
     ui.horizontal(|ui| {
-        if moving {
-            ui.disable();
-        }
         let mut dial = |at: &mut f32, side: PanSide, name: &str| {
             let mut value = (*at * 100.).round() as i32;
             let shown = |n: f64, _: std::ops::RangeInclusive<usize>| match n as i32 {
@@ -757,7 +754,8 @@ fn pan_dials(
                     _ => text.parse().ok(),
                 }
             };
-            let dial = ui.add(
+            let dial = ui.add_enabled(
+                !moving[usize::from(side == PanSide::Right)],
                 egui::DragValue::new(&mut value)
                     .range(-100..=100)
                     .clamp_existing_to_range(false)
@@ -783,7 +781,11 @@ fn pan_dials(
         if let Some(right) = &mut pan.right {
             dial(right, PanSide::Right, "Pan right side");
         }
-        ui.label(if moving { "Pan •" } else { "Pan" });
+        ui.label(if moving.contains(&true) {
+            "Pan •"
+        } else {
+            "Pan"
+        });
     });
     held
 }

@@ -509,6 +509,7 @@ fn after(bus: &mut Track, clips: &mut [Clip], span: &Range<u64>, printed: bool) 
                 mute_points: Arc::default(),
                 surround: None,
                 still: None,
+                suspended: Default::default(),
                 safe: false,
             });
         }

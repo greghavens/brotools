@@ -376,7 +376,7 @@ impl Window {
         } else {
             // What moves over time gets a point where the cursor stands.
             for (axis, spot) in rides {
-                match own.line(axis).is_empty() {
+                match own.suspended.contains(&axis) || own.line(axis).is_empty() {
                     true => own.set_spot(axis, spot),
                     false => own.keep(axis, cursor, spot),
                 }
@@ -394,7 +394,7 @@ impl Window {
             );
             if point.clicked() {
                 for axis in [Axis::Front, Axis::Depth, Axis::Height] {
-                    own.keep(axis, cursor, to.spot(axis));
+                    if !own.suspended.contains(&axis) { own.keep(axis, cursor, to.spot(axis)); }
                 }
                 settled = true;
             }
