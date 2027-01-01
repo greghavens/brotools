@@ -97,11 +97,13 @@ pub struct SessionRow {
     names: Vec<String>,
     /// How many takes are heard at once.
     heard: usize,
+    /// The surround format of a Master Fader, which goes with that of its path.
+    wide: Option<Layout>,
 }
 impl SessionRow {
     /// Only such tracks can take each other's data.
     pub fn fits(&self, other: &Self) -> bool {
-        (self.kind, self.width) == (other.kind, other.width)
+        (self.kind, self.width, self.wide) == (other.kind, other.width, other.wide)
     }
     fn all(&self, lanes: bool) -> impl Iterator<Item = usize> {
         let more = self.lanes.iter().filter(move |_| lanes);
@@ -148,7 +150,9 @@ impl Session {
         for (i, track) in self.tracks.iter().enumerate() {
             let kind = track.kind();
             let Some(take) = track.take else {
+                let master = track.routing.master.as_ref();
                 let mono = track.pan.is_some_and(|p| p.right.is_none());
+                let mono = master.map_or(mono, |m| m.mono);
                 rows.push(SessionRow {
                     name: track.name.clone(),
                     kind,
@@ -157,6 +161,7 @@ impl Session {
                     lanes: vec![],
                     names: vec![track.name.clone()],
                     heard: 1,
+                    wide: track.routing.wide.filter(|_| master.is_some()),
                 });
                 continue;
             };
@@ -194,6 +199,7 @@ impl Session {
                 tracks,
                 lanes: lanes.into_values().flatten().collect(),
                 names,
+                wide: None,
             });
         }
         rows
@@ -906,6 +912,8 @@ impl<'a> Import<'a> {
         let count = self.doc.tracks.len();
         let mut made = Vec::new();
         let mut anchors = Vec::new();
+        // The Master Faders here, with those of the source that they get their paths from.
+        let mut masters = Vec::new();
         let last = count.saturating_sub(1);
         let after = self.what.after.filter(|&i| i < count).unwrap_or(last);
         let after = self.doc.sides(after).last().copied().unwrap_or(after);
@@ -938,6 +946,7 @@ impl<'a> Import<'a> {
                             new.mute = true;
                         }
                         new.props.within = self.around(i);
+                        masters.push((count + made.len(), i));
                         made.push(new);
                         anchors.push(after);
                     }
@@ -946,6 +955,7 @@ impl<'a> Import<'a> {
                     let to = self.own[n].tracks.clone();
                     for (&i, &target) in row.tracks.iter().zip(&to) {
                         self.replace(i, target)?;
+                        masters.push((target, i));
                     }
                     if !lanes || row.lanes.is_empty() {
                         continue;
@@ -984,11 +994,38 @@ impl<'a> Import<'a> {
             }
         }
         self.doc.tracks.extend(made);
+        for (to, from) in masters {
+            self.lead(to, from);
+        }
         if count == 0 {
             let places = self.doc.arrange();
             return Ok(places.into_iter().collect());
         }
         Ok(self.doc.weave(count, &anchors))
+    }
+    /// Gives a Master Fader the path that one of the source has, if that is free here and
+    /// has its channels. Otherwise it keeps its own.
+    fn lead(&mut self, to: usize, from: usize) {
+        let Some(master) = &self.src.tracks[from].routing.master else {
+            return;
+        };
+        if !self.has(TrackData::Output) || master.path == MasterPath::Nothing {
+            return;
+        }
+        let name = master.path.name();
+        let path = match &master.path {
+            MasterPath::To(name) => self.bus(name).map(MasterPath::To),
+            path => Some(path.clone()),
+        };
+        let done = path
+            .ok_or_else(|| format!("{name} is not here").into())
+            .and_then(|path| self.doc.lead_path(to, path));
+        if let Err(why) = done {
+            let own = &self.doc.tracks[to];
+            let kept = own.routing.master.as_ref().map_or("", |m| m.path.name());
+            self.notes
+                .push(format!("{}: its path stays {kept}, as {why}", own.name));
+        }
     }
     /// Free names for whole lanes, with both sides of each together.
     fn name_lanes(
@@ -1346,31 +1383,7 @@ impl<'a> Import<'a> {
         if has(TrackData::Active) {
             t.props.inactive = from.props.inactive;
         }
-        if let Some(master) = &from.routing.master
-            && has(TrackData::Output)
-        {
-            let to = match &master.path {
-                MasterPath::To(name) => self.bus(name).map_or(MasterPath::Nothing, MasterPath::To),
-                path => path.clone(),
-            };
-            let own = t.routing.master.as_ref().is_some_and(|m| m.path == to);
-            match self.doc.master_of(&to) {
-                Some(has) if !own => lost.push(format!(
-                    "{label}: has no path, as {} is the Master Fader of {} here",
-                    self.doc.tracks[has].name,
-                    to.name()
-                )),
-                _ => {
-                    if to != master.path && to == MasterPath::Nothing {
-                        let name = master.path.name();
-                        lost.push(format!("{label}: has no path, as {name} is not here"));
-                    }
-                    if let Some(own) = &mut t.routing.master {
-                        own.path = to;
-                    }
-                }
-            }
-        } else if has(TrackData::Output) {
+        if has(TrackData::Output) && !from.is_master() {
             let bus = from.routing.output.as_ref();
             let here = bus.and_then(|b| self.bus(b));
             match bus.filter(|_| here.is_none()) {
