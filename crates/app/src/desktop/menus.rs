@@ -308,10 +308,13 @@ impl Studio {
                     self.choose_thru(on);
                 }
                 ui.menu_button("Edit Window Scrolling", |ui| {
+                    let mut choice = self.scrolling.mode;
                     for (mode, name) in scrolling::Mode::ALL {
-                        skin::radio_value(ui, &mut self.scrolling.mode, mode, name);
+                        skin::radio_value(ui, &mut choice, mode, name);
                     }
-                    later(ui, &["Center Playhead"]);
+                    if choice != self.scrolling.mode {
+                        self.choose_scrolling(choice);
+                    }
                 });
                 let mut on = self.doc.as_ref().is_none_or(Session::is_compensated);
                 let tick = egui::Checkbox::new(&mut on, "Delay Compensation");
