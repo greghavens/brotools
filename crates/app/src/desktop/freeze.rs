@@ -691,6 +691,57 @@ impl Studio {
         (self.freezer.sources, self.freezer.offered) = (sources, offered);
         self.freezer.open = Some(Dialog::Mix);
     }
+    pub(super) fn ask_movie_bounce(&mut self) {
+        if let Err(e) = self.save_movie_mix() {
+            self.status = format!("Movie bounce · {e}");
+        }
+    }
+    fn save_movie_mix(&mut self) -> Result<()> {
+        self.may_render()?;
+        if self.needs_real_time() {
+            return Err("movie bounce requires an offline mix".into());
+        }
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let track = doc
+            .video
+            .as_ref()
+            .filter(|v| !v.offline)
+            .ok_or("bring a video track online")?;
+        let selected = self.timeline_range();
+        let scope = if selected.is_some() {
+            "Timeline Selection"
+        } else {
+            "Through Video End"
+        };
+        let range = selected.unwrap_or(0..track.end(doc.sample_rate));
+        let rate = if doc.sample_rate > 65535 {
+            48000
+        } else {
+            doc.sample_rate
+        };
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let Some(mut destination) = FileDialog::new()
+            .set_title(format!(
+                "Bounce {scope} · PNG + Master 24-bit stereo {rate} Hz"
+            ))
+            .add_filter("QuickTime", &["mov"])
+            .set_file_name(format!("{stem} Mix.mov"))
+            .save_file()
+        else {
+            return Ok(());
+        };
+        if destination.extension().is_none() {
+            destination.set_extension("mov");
+        }
+        self.render("Bounce Movie", move |doc, path, pool, reserved, watch| {
+            let made =
+                crate::movie::bounce::write(doc, path, pool, reserved, watch, &destination, range)?;
+            Ok(Committed {
+                files: vec![made],
+                ..Default::default()
+            })
+        })
+    }
     /// A single source as one file, for a script.
     pub(super) fn bounce_to(
         &mut self,
@@ -1010,11 +1061,19 @@ impl Studio {
             ui.set_width(320.);
             ui.heading(job.title);
             ui.label(match job.heard {
+                None if job.title == "Bounce Movie" && job.watch.share() >= 1. => {
+                    "Finished master mix"
+                }
                 Some(_) => "Playing in real time…",
                 None => "Rendering audio…",
             });
-            let bar = egui::ProgressBar::new(job.watch.share()).show_percentage();
-            ui.add(bar.fill(PICKED));
+            if job.title == "Bounce Movie" && job.watch.share() >= 1. {
+                ui.spinner();
+                ui.label("Writing pictures and audio…");
+            } else {
+                let bar = egui::ProgressBar::new(job.watch.share()).show_percentage();
+                ui.add(bar.fill(PICKED));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let size = vec2(78., 17.);
                 stop |= ui.add(egui::Button::new("Cancel").min_size(size)).clicked();
