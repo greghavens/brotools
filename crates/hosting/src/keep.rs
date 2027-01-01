@@ -113,6 +113,8 @@ pub(crate) struct Faults {
     missed: AtomicU64,
     /// How often one has failed, and why the last time.
     last: Mutex<(u64, String)>,
+    /// The longest tail in frames that any has told while it played.
+    tail: AtomicU32,
 }
 /// What a plug-in is up to in one place that plays it. Anyone may read it at any time.
 #[derive(Debug, Default)]
@@ -479,7 +481,10 @@ fn hear(
             }
             Ok(Answer::Knobs(knobs)) => settings.with(|l| l.rescanned(own.generation, knobs)),
             // Only matters where it goes into a file.
-            Ok(Answer::Tail(tail)) => _ = own.status.tail.fetch_max(tail, Relaxed),
+            Ok(Answer::Tail(tail)) => {
+                own.status.tail.fetch_max(tail, Relaxed);
+                own.status.faults.tail.fetch_max(tail, Relaxed);
+            }
             Ok(Answer::Refused(why)) => {
                 own.status.fail(why);
                 return from;
@@ -1242,7 +1247,8 @@ impl Host for Hosting {
         LEAD * BLOCK + self.latency as usize
     }
     fn tail(&self) -> f64 {
-        self.tail
+        let told = self.faults.tail.load(Relaxed);
+        self.tail.max(seconds(told, self.rate))
     }
     fn start(&self, rate: u32) -> Box<dyn Outside> {
         let (to, asks) = RingBuffer::new(ROOM);

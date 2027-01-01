@@ -160,8 +160,8 @@ struct Work<'a> {
     /// The tempo and the meter of the session, if it goes by them, and one to ask how
     /// long it rings where.
     map: Option<(Arc<plugins::Map>, std::cell::RefCell<Rack>)>,
-    /// One of others takes a while to open, so it is used again for all that it prints.
-    rack: std::cell::RefCell<Option<Rack>>,
+    /// The most blank time that echoes could run on into.
+    blank: std::cell::Cell<u64>,
 }
 
 impl AudioSuite {
@@ -181,6 +181,19 @@ impl AudioSuite {
             (Files::Individual, Pass::Selection, _) => None,
             (Files::Continuous, _, Handles::WholeFile) => Some(Handles::Frames(0)),
             (_, _, handles) => Some(handles),
+        }
+    }
+    /// Frames for which one of others rings on, by all that it has said so far.
+    fn told(&self, rate: u32) -> u64 {
+        let tail = self.insert.outside.as_ref().map_or(0., |o| o.0.tail());
+        (tail.clamp(0., plugins::MAX_TAIL) * f64::from(rate)).ceil() as u64
+    }
+    /// An error if it has said more than was known of it when its room was laid out, and
+    /// there is more room.
+    fn rung_out(&self, rate: u32, (ring, blank): (u64, u64)) -> Result<()> {
+        match self.insert.outside.is_some() && self.told(rate) > ring && blank > ring {
+            true => Err(super::render::Longer.into()),
+            false => Ok(()),
         }
     }
     fn check(&self, rate: u32) -> Result<&'static Spec> {
@@ -224,7 +237,9 @@ impl AudioSuite {
         }
         let folder = parent(project).canonicalize()?;
         let doc = prepared(doc, target)?;
-        self.render_into(&folder, &doc, project, pool, target, progress)
+        super::render::whole(None, || {
+            self.render_into(&folder, &doc, project, pool, target, progress)
+        })
     }
     fn render_into(
         &self,
@@ -250,6 +265,7 @@ impl AudioSuite {
                 work.lane(&mut next, *lane, folder, &mut files, &share)?;
             }
             share.at(1.)?;
+            self.rung_out(doc.sample_rate, (work.ring, work.blank.get()))?;
             // Nothing is handed over that could not be opened again.
             next.audition(project, work.pool)?;
             doc.check_frozen(&next)?;
@@ -293,6 +309,19 @@ impl AudioSuite {
         folder: &Path,
         progress: &Progress,
     ) -> Result<(Session, u64)> {
+        super::render::whole(None, || {
+            self.preview_once(doc, project, pool, target, folder, progress)
+        })
+    }
+    fn preview_once(
+        &self,
+        doc: &Session,
+        project: &Path,
+        pool: &mut MediaPool,
+        target: &Target,
+        folder: &Path,
+        progress: &Progress,
+    ) -> Result<(Session, u64)> {
         // Listening changes nothing, so no lock is in its way.
         let mut open = doc.clone();
         open.allow_locked(|doc| {
@@ -318,6 +347,7 @@ impl AudioSuite {
                 behind = after(&mut bus, &mut piece.clips, &span, room.grow != [0; 2]);
             }
         }
+        let known = (work.ring, work.blank.get());
         // What goes in, in the session and from the start of the preview.
         let sides = lane.tracks();
         let input = |n: usize| pieces.iter().map(move |p| p.clips[n].clone());
@@ -356,6 +386,7 @@ impl AudioSuite {
                 clip: None,
             };
             let made = self.render_into(folder, &one, project, pool, &lone, progress)?;
+            self.rung_out(doc.sample_rate, known)?;
             for (n, &(track, side)) in sides.iter().enumerate() {
                 let clips = made.0.tracks[track].clips.clone();
                 list.push(part(format!("Print {}", n + 1), side, clips));
@@ -577,9 +608,8 @@ impl<'a> Work<'a> {
             (map, std::cell::RefCell::new(rack))
         });
         let mut ring = 0;
-        if let Some(outside) = &job.insert.outside {
-            let tail = outside.0.tail().clamp(0., plugins::MAX_TAIL);
-            ring = (tail * f64::from(doc.sample_rate)).ceil() as u64;
+        if job.insert.outside.is_some() {
+            ring = job.told(doc.sample_rate);
         }
         if rings(spec) && map.is_none() {
             let mut lone = job.insert.clone();
@@ -596,7 +626,7 @@ impl<'a> Work<'a> {
             only: target.clip,
             ring,
             map,
-            rack: Default::default(),
+            blank: Default::default(),
         })
     }
     /// How long it rings on, in frames, behind input that ends at this frame of the
@@ -766,9 +796,6 @@ impl<'a> Work<'a> {
             true => piece.start.into(),
             false => piece.end.into(),
         });
-        if ring == 0 {
-            return room;
-        }
         // Echoes run on into blank time, and backwards when reversed.
         if self.job.reverse {
             let ends = pieces.iter().map(|p| p.end).filter(|e| *e <= piece.start);
@@ -776,6 +803,7 @@ impl<'a> Work<'a> {
             let covered = pieces.iter().enumerate();
             let mut covered = covered.filter(|(n, p)| *n != index && p.start < piece.start);
             if !covered.any(|(_, p)| p.end > piece.start) {
+                self.blank.set(blank.max(self.blank.get()));
                 room.grow[0] = blank.min(ring);
             }
         } else {
@@ -784,6 +812,7 @@ impl<'a> Work<'a> {
             let covered = pieces.iter().enumerate();
             let mut covered = covered.filter(|(n, p)| *n != index && p.end > piece.end);
             if !covered.any(|(_, p)| p.start < piece.end) {
+                self.blank.set(blank.max(self.blank.get()));
                 room.grow[1] = blank.min(ring);
             }
         }
@@ -994,6 +1023,12 @@ impl<'a> Work<'a> {
                     continue;
                 };
                 let end = all().map(|c| c.start + c.frames).max().unwrap_or(start);
+                let blank = if self.job.reverse {
+                    start
+                } else {
+                    total.saturating_sub(end)
+                };
+                self.blank.set(blank.max(self.blank.get()));
                 let (from, to) = if self.job.reverse {
                     let ring = self.rings_at(origin + i128::from(start));
                     (start.saturating_sub(ring), end)
@@ -1169,9 +1204,8 @@ impl<'a> Work<'a> {
         insert.bypass = false;
         let rate = self.doc.sample_rate;
         let late = Plan::new(std::slice::from_ref(&insert), "AudioSuite", rate, &mut 0)?.latency;
-        let others = insert.outside.is_some();
-        let old = self.rack.take();
-        let mut rack = old.unwrap_or_else(|| Rack::build(&[insert], rate, &mut 0, 0).0);
+        // One of others is opened again for each pass, and begins as it was captured.
+        let (mut rack, _) = Rack::build(&[insert], rate, &mut 0, 0);
         if let Some((map, _)) = &self.map {
             rack.attach_tempo(map);
         }
@@ -1202,7 +1236,6 @@ impl<'a> Work<'a> {
                 return Err(why.into());
             }
         }
-        self.rack.replace(others.then_some(rack));
         Ok(())
     }
     /// Under the first free name after the clip and the plug-in.
