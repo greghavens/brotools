@@ -14,6 +14,7 @@ pub(super) enum Special {
     },
     /// Add copied notes and controllers to those that are there.
     Merge,
+    Markers,
     Thin,
     /// Put what was copied in a lane into the one that is selected.
     ToCurrent,
@@ -220,6 +221,40 @@ impl Studio {
             }
             // It goes through the lanes and never gets here.
             Special::ToCurrent => return Err("click in an automation lane first".into()),
+            Special::Markers => {
+                use brotools_engine::Location;
+                let markers = self
+                    .clipboard
+                    .as_ref()
+                    .map(clipboard::Audio::markers)
+                    .unwrap_or_default();
+                if markers.is_empty() {
+                    return Err("copy a time selection containing markers first".into());
+                }
+                let at = self
+                    .span
+                    .as_ref()
+                    .map_or_else(|| self.insertion(), |span| span.range().start);
+                let used = doc
+                    .locations
+                    .iter()
+                    .map(|l| l.number)
+                    .collect::<BTreeSet<_>>();
+                let mut available = (1..=u32::MAX).filter(|number| !used.contains(number));
+                let mut draft = doc.locations.clone();
+                for mut marker in markers.iter().cloned() {
+                    marker.number = available.next().ok_or("no free marker number")?;
+                    marker.start = at
+                        .checked_add(marker.start)
+                        .ok_or("marker exceeds the timeline")?;
+                    draft.push(marker);
+                }
+                Location::validate(&draft)?;
+                Location::check_latest(&doc.locations, &draft)?;
+                draft.sort_by_key(|m| (m.start, m.number));
+                doc.locations = draft;
+                "Merged markers"
+            }
             Special::Merge => {
                 let held = self.clipboard.as_ref().ok_or("copy notes first")?;
                 if let clipboard::Audio::Curves(held) = held {
