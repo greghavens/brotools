@@ -187,6 +187,7 @@ pub(super) enum Ask {
     Timebase(Timebase),
     /// Shows a control on the track itself, or its clips alone again.
     View(Option<riding::What>),
+    PlugAutomation,
     Routes,
     High(f32),
     Every(f32),
@@ -455,6 +456,14 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
             .view
             .map(|what| what.name(&look.doc.tracks[look.track]));
         let press = field(ui, place, "Track View", "", true);
+        if press.clicked()
+            && start::exact(
+                window::click_keys(&press),
+                egui::Modifiers::COMMAND | egui::Modifiers::ALT | start::START,
+            )
+        {
+            return Some(Ask::PlugAutomation);
+        }
         let room = Rect::from_min_max(place.min, place.max - vec2(12., 0.));
         let label = shown.as_deref().unwrap_or(name);
         fitted(ui, room.shrink2(vec2(4., 0.)), 10., C::WHITE, label);
