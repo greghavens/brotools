@@ -369,6 +369,12 @@ pub(super) trait Process: Send {
     /// Values in catalog order.
     fn set(&mut self, params: &[f32]);
     fn sequence(&mut self, _: &Sequence) {}
+    fn live(&mut self, act: Act) {
+        self.cue(act);
+    }
+    fn release_live(&mut self) {
+        self.hush();
+    }
     /// See `Outside::ride`.
     fn ride(&mut self, _n: usize, _spot: f32) {}
     /// Returns the largest gain reduction in dB, zero or negative.
@@ -1080,11 +1086,11 @@ impl Rack {
     /// Something is played by hand, now: for ours, or for those of others.
     pub fn cue(&mut self, others: bool, act: Act) {
         let all = self.players().filter(|s| s.hears_all == others);
-        all.for_each(|s| s.process.cue(act));
+        all.for_each(|s| s.process.live(act));
     }
     /// Lets go of every note.
     pub fn hush(&mut self) {
-        self.players().for_each(|s| s.process.hush());
+        self.players().for_each(|s| s.process.release_live());
     }
     fn players(&mut self) -> impl Iterator<Item = &mut Slot> {
         let all = self.slots.iter_mut();
