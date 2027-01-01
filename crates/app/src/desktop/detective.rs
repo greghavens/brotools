@@ -132,12 +132,19 @@ struct Collection {
     passes: BTreeMap<u64, usize>,
 }
 /// The lines of each analysis in a collection.
-const INKS: [C; 5] = [
+const INKS: [C; 12] = [
     C::from_rgb(120, 190, 255),
     C::from_rgb(255, 190, 90),
     C::from_rgb(150, 230, 130),
     C::from_rgb(240, 130, 200),
     C::from_rgb(230, 230, 110),
+    C::from_rgb(100, 240, 235),
+    C::from_rgb(255, 120, 100),
+    C::from_rgb(190, 150, 255),
+    C::from_rgb(210, 255, 160),
+    C::from_rgb(255, 180, 170),
+    C::from_rgb(140, 145, 255),
+    C::from_rgb(100, 220, 170),
 ];
 struct Found {
     source: Source,
@@ -257,6 +264,8 @@ enum Press {
     Smooth,
     /// Put the beats that were found into the collection, all or only new ones.
     Collect(bool),
+    SaveCollection,
+    RecallCollection,
     /// Empty it.
     Forget,
     /// Go to the next beat, or the one before.
@@ -595,6 +604,49 @@ impl Studio {
             });
         }
     }
+    fn save_collection(&mut self, d: &Detective) -> Result<()> {
+        let own = d.collected.as_ref().ok_or("collect beats first")?;
+        if own.path != self.path || own.range != self.work()?.range {
+            return Err(CHANGED.into());
+        }
+        own.beats.pinned(&self.passage(d, own.range.clone())?)?;
+        self.arrange("Saved Beat Detective collection", |doc| {
+            let saved = own
+                .beats
+                .snapshot(own.range.clone(), doc.sample_rate, &own.passes)?;
+            doc.grouping.beat_collection = Some(saved.into());
+            Ok(())
+        })
+    }
+    fn recall_collection(&self, d: &mut Detective) -> Result<()> {
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let saved = doc
+            .grouping
+            .beat_collection
+            .as_ref()
+            .ok_or("no saved collection in this session")?;
+        if saved.sample_rate != doc.sample_rate {
+            return Err("collection has a different sample rate".into());
+        }
+        if self.work()?.range != saved.range {
+            return Err(format!(
+                "select frames {} to {} to recall this collection",
+                saved.range.start, saved.range.end
+            )
+            .into());
+        }
+        let (beats, passes) = saved.restore()?;
+        beats.pinned(&self.passage(d, saved.range.clone())?)?;
+        d.collected = Some(Collection {
+            path: self.path.clone(),
+            range: saved.range.clone(),
+            beats,
+            passes,
+        });
+        d.made = None;
+        d.draw();
+        Ok(())
+    }
     /// Adds the beats that show in Normal to the collection.
     fn collect_beats(&self, d: &mut Detective, unique: bool) -> Result<()> {
         let found = d.found.as_ref().ok_or("Analyze a track in Normal first")?;
@@ -738,6 +790,8 @@ impl Studio {
             Some(Press::Analyze) => self.analyze(&mut d),
             Some(Press::Tap(at)) => self.tap(&mut d, at),
             Some(Press::Collect(unique)) => self.collect_beats(&mut d, unique),
+            Some(Press::SaveCollection) => self.save_collection(&d),
+            Some(Press::RecallCollection) => self.recall_collection(&mut d),
             Some(Press::Extract) => self.groove_of(&d, "").map(|_| {
                 d.extract = Some(grooves::Extract::default());
             }),
@@ -1290,6 +1344,8 @@ impl Detective {
                     ("Add Unique", found, Press::Collect(true)),
                     ("Add All", found, Press::Collect(false)),
                     ("Clear All", self.collected.is_some(), Press::Forget),
+                    ("Save", self.collected.is_some(), Press::SaveCollection),
+                    ("Recall", true, Press::RecallCollection),
                 ] {
                     if ui.add_enabled(on, egui::Button::new(name)).clicked() {
                         press = Some(own);
