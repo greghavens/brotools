@@ -985,6 +985,23 @@ impl Id {
             })
     }
 }
+/// A file as it was at one moment.
+#[derive(Debug)]
+pub struct Noted(PathBuf, Id);
+impl Noted {
+    pub fn now(path: &Path) -> Result<Self> {
+        let path = path.canonicalize()?;
+        let id = Id::closed(&path.symlink_metadata()?, &path)?;
+        Ok(Self(path, id))
+    }
+    /// An error that names it if it is another one by now, or was written to.
+    pub fn check(&self) -> Result<()> {
+        match self.1.is(&self.0).unwrap_or(false) {
+            true => Ok(()),
+            false => Err(format!("{} was changed meanwhile", self.0.display()).into()),
+        }
+    }
+}
 impl std::ops::Deref for NewFile {
     type Target = Path;
     fn deref(&self) -> &Path {
