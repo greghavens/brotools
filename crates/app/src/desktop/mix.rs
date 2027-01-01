@@ -1087,6 +1087,18 @@ fn strip(
 }
 /// One knob, or one for each side, with their positions in numbers below.
 fn pans(ui: &mut egui::Ui, area: Rect, track: &Track) -> Option<Ask> {
+    if let Some(wide) = track.routing.wide {
+        // All of its channels keep their places.
+        text(
+            ui,
+            area.center(),
+            Align2::CENTER_CENTER,
+            12.,
+            LABEL,
+            wide.name(),
+        );
+        return None;
+    }
     let (mut balance, mut pan) = (track.balance, track.pan);
     let mut split = brotools_engine::Pan {
         left: balance,
