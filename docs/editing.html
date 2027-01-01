@@ -83,6 +83,7 @@
 <p>Musical positions follow the tempo map. Sessions without one use 120 BPM. Markers stay where they are.</p>
 <h3 id="track-timebase">Tracks by samples or by ticks</h3>
 <p>What happens to a track when the tempo changes depends on its timebase. Click the small clock or metronome in the track, choose <strong>Track Timebase</strong> in the menu of its name, or set it in <strong>Track → New…</strong>. The other tracks of its edit group go along. At first instrument tracks go by ticks and all others by samples.</p>
+<figure class="shot"><img src="img/timebase-760.webp" srcset="img/timebase-760.webp 760w" sizes="(max-width: 860px) 92vw, 720px" width="760" height="385" alt="The clock below the vocal track is clicked and offers Samples and Ticks." loading="lazy"></figure>
 <ul>
   <li><strong>Samples.</strong> Clips, notes and automation stay at their time and get other bars and beats.</li>
   <li><strong>Ticks.</strong> They keep their bars and beats. Notes get longer or shorter. A clip of audio keeps its length and goes by its start, or by its sync point. If clips then overlap, the later one is heard. A crossfade stays as long as it was, or goes if the clips come apart.</li>
@@ -260,6 +261,7 @@
 <li><strong>Edit → Automation</strong> turns clip gain into volume automation and back. <strong>Convert</strong> replaces what is there, and <strong>Coalesce</strong> goes on top of it. What moves leaves 0 dB behind. Volume ends at +12 dB.</li>
 </ul>
 <p>Right-click the fader icon at the lower left of a clip for the commands of that clip alone: bypass, clear or render its clip gain, show or hide the lines, or convert between clip gain and volume automation. <strong>View → Clip → Clip Gain Info</strong> shows the icon.</p>
+<figure class="shot"><img src="img/clip-gain-menu-1055.webp" srcset="img/clip-gain-menu-1055.webp 1055w" sizes="(max-width: 860px) 92vw, 720px" width="1055" height="530" alt="The menu of the clip gain icon: bypass, clear, render, show the line, and convert to volume automation or back." loading="lazy"></figure>
 <p>Hold <kbd>Control</kbd>+<kbd>Shift</kbd> on a Mac, or the <kbd>Windows</kbd> key and <kbd>Shift</kbd> on Windows and Linux, and press:</p>
 <ul>
 <li><kbd>Up</kbd> or <kbd>Down</kbd> to change the gain of the selection. <strong>Setup → Preferences → Editing → Nudge Clip Gain By</strong> says by how much, from 0.1 to 6 dB.</li>
@@ -297,9 +299,11 @@
 <li><strong>Real-Time Processing</strong> writes no file. Move a warp marker while the session plays, and you hear the change at once. Loops, scrubbing, bounces, Freeze and Commit play it as well.</li>
 </ul>
 <p>Both sound the same, and you can go from one to the other at any time. To save a track into a Pro Tools session (.ptx), choose <strong>Rendered Processing</strong> first.</p>
+<figure class="shot"><img src="img/elastic-menu-760.webp" srcset="img/elastic-menu-760.webp 760w" sizes="(max-width: 860px) 92vw, 720px" width="760" height="690" alt="The Elastic Audio menu of the kick track with Rhythmic and Real-Time Processing chosen." loading="lazy"></figure>
 <p>Files from earlier changes stay on the disk, as Undo needs them. Their clips stay in the <a href="#clip-list">Clip List</a>. Bro Tools never deletes these files.</p>
 <h3 id="elastic-ticks">Follow the tempo</h3>
 <p>Give a track with Elastic Audio the <a href="#track-timebase">timebase</a> Ticks, and its clips are stretched whenever the tempo changes. Every sound stays on its bar and beat, also where the tempo changes within a clip, and fades, sync points, clip gain and automation go along. Playlists that are not showing are stretched too. With <strong>Real-Time Processing</strong> you hear it at once while the session plays. With <strong>Rendered Processing</strong> the files are written right after.</p>
+<figure class="shot"><img src="img/elastic-tempo-1820.webp" srcset="img/elastic-tempo-1000.webp 1000w, img/elastic-tempo-1820.webp 1820w" sizes="(max-width: 860px) 92vw, 720px" width="1820" height="1174" alt="The same bars at 100 and at 80 beats a minute. The kick goes by ticks, is stretched and stays on its bars. The bass goes by samples and stays at its time." loading="lazy"></figure>
 <p>Sounds and tempo changes get warp markers by that, which you can move like any other. Go back to the earlier tempo before you edit the track, and its clips are as they were. A tempo that would stretch a clip to more than eight times its length, or to less than an eighth, is refused. A clip that you move to another place keeps its length until the tempo changes.</p>
 <h3>Quantize sounds within clips</h3>
 <p>Select clips or a range on tracks with Elastic Audio, choose <strong>Event &gt; MIDI Operations &gt; Quantize…</strong> and turn on <strong>Elastic Audio Events</strong>. The sound or warp marker nearest to each line of the grid goes there and becomes a warp marker, and the audio between them is stretched. Sounds that are not the nearest to a line move along with what lies around them. All options of the grid and the groove templates work as for notes, and selected notes are quantized in the same step. To take a groove from these sounds, use <a href="#beat-detective">Beat Detective</a>.</p>
