@@ -216,15 +216,16 @@ pub(super) fn show(
     });
     edit.on_hover_text("User offset · later, or earlier below zero");
 
-    let bypass = monitor.is_some_and(|l| (l.input || l.on || l.now || l.punch) && !l.aligned);
+    let bypass = monitor
+        .is_some_and(|l| (l.input || l.on || l.now || l.punch) && (!l.aligned || l.hw_bypassed));
     let frames = if bypass { 0 } else { view.waits.held };
-    let ink = if monitor.is_some_and(|l| l.aligned) {
+    let ink = if monitor.is_some_and(|l| l.aligned && !l.hw_bypassed) {
         toolbar::BLUE
     } else {
         NUMBER
     };
     let press = number(ui, 2, "cmp", color(bypass, ink), frames);
-    if let Some(lamp) = monitor {
+    if let Some(lamp) = monitor.filter(|l| view.on && !l.hw_bypassed) {
         let keys = window::click_keys(&press);
         let mut toggle = press.clicked() && keys.command && start::is_held(keys);
         press.context_menu(|ui| {
