@@ -1114,6 +1114,7 @@ fn a_groove_is_taken_kept_and_given_to_notes_and_clips() -> Result<()> {
     let before = doc(&mut w).clone();
     select(&mut w, 0..96_000, (track, track));
     let mut midi_only = Detective {
+        midi: true,
         mode: Mode::Groove,
         ..all()
     };
