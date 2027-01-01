@@ -177,6 +177,7 @@ impl Studio {
                             (&mut self.show.bars, "Bars|Beats"),
                             (&mut self.show.minutes, "Min:Secs"),
                             (&mut self.show.timecode, "Timecode"),
+                            (&mut self.show.feet, "Feet+Frames"),
                             (&mut self.show.samples, "Samples"),
                             (&mut self.show.tempo, "Tempo"),
                             (&mut self.show.keys, "Key Signatures"),
@@ -403,6 +404,13 @@ impl Studio {
                 {
                     ui.close();
                     self.setup.open = self.turned(self.setup.open);
+                }
+                if ui
+                    .add_enabled(open, egui::Button::new("Current Feet+Frames Position…"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.ask_film_position();
                 }
                 ui.menu_button("MIDI", |ui| {
                     if ui.button("Input Devices…").clicked() {
