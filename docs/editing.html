@@ -117,7 +117,7 @@
   <li><strong>Move Selected Clip to This Frame</strong>, on a right-click in the Video window, puts the selected audio clip where the picture begins.</li>
   <li>If the video runs at another rate than the timecode in <strong>Setup → Session</strong>, the track and the window say so.</li>
   <li>Bro Tools reads uncompressed video, Motion JPEG and PNG by itself. All others, such as H.264, HEVC and ProRes, need the free <code>ffmpeg</code> program on your computer. Without it the window says so.</li>
-  <li>A Pro Tools session cannot keep a video track here. Save it as a Bro Tools session first.</li>
+  <li>A PTX session cannot keep a video track here. Save it as a Bro Tools session first.</li>
 </ul>
 <h2 id="scrubber">Scrubber</h2>
 <p>Choose the Scrubber or press <kbd>F9</kbd>, and drag over an audio track to hear it under the mouse, forwards and backwards, up to the speed of the recording. Press near the edge between two tracks to hear both, or inside a selection to hear its first two.</p>
@@ -431,7 +431,7 @@
 <li><strong>Rendered Processing</strong> writes each change into a new file beside the recording, and a window shows the progress. This takes the least work while you play.</li>
 <li><strong>Real-Time Processing</strong> writes no file. Move a warp marker while the session plays, and you hear the change at once. Loops, scrubbing, bounces, Freeze and Commit play it as well.</li>
 </ul>
-<p>Both sound the same, and you can go from one to the other at any time. To save a track into a Pro Tools session (.ptx), choose <strong>Rendered Processing</strong> first.</p>
+<p>Both sound the same, and you can go from one to the other at any time. To save a track into a PTX session, choose <strong>Rendered Processing</strong> first.</p>
 <figure class="shot"><img src="img/elastic-menu-760.webp" srcset="img/elastic-menu-760.webp 760w" sizes="(max-width: 860px) 92vw, 720px" width="760" height="690" alt="The Elastic Audio menu of the kick track with Rhythmic and Real-Time Processing chosen." loading="lazy"></figure>
 <p>Files from earlier changes stay on the disk, as Undo needs them. Their clips stay in the <a href="#clip-list">Clip List</a>. Bro Tools never deletes these files.</p>
 <h3 id="elastic-ticks">Follow the tempo</h3>
@@ -455,7 +455,7 @@
 <p>New playlists are named after the track with a number: Kick, Kick.01, Kick.02. New recordings take the name of the playlist they are made on.</p>
 <p><kbd>Shift</kbd>+<kbd>Down</kbd> and <kbd>Shift</kbd>+<kbd>Up</kbd> show the next and the previous playlist of the selected tracks. <kbd>Windows</kbd>+<kbd>\</kbd> makes a new playlist on the first selected track and <kbd>Ctrl</kbd>+<kbd>Windows</kbd>+<kbd>\</kbd> duplicates the one that shows. Add <kbd>Alt</kbd> for every track, or <kbd>Alt</kbd>+<kbd>Shift</kbd> for all selected tracks. On a Mac use <kbd>Control</kbd> for the Windows key, <kbd>Command</kbd> for Ctrl and <kbd>Option</kbd> for Alt.</p>
 <p>Both sides of a stereo pair change together, and so do the tracks of an edit group that is on. A new playlist gets the same number on all of them. If you go back to Kick.01, every track of the group shows its own .01, and a track that joined later gets an empty one.</p>
-<p>All playlists are saved in the Bro Tools session and collected with it. When you save a Pro Tools session, the playlist that shows on each track goes into the file, and so do the others that the file already had. Bro Tools lists new ones before it saves and keeps them open. Save as a Bro Tools session to keep them all.</p>
+<p>All playlists are saved in the Bro Tools session and collected with it. When you save a PTX session, the playlist that shows on each track goes into the file, and so do the others that the file already had. Bro Tools lists new ones before it saves and keeps them open. Save as a Bro Tools session to keep them all.</p>
 <h2 id="zoom">Zoom</h2>
 <p>Use the upper or lower half of the MIDI zoom button to make note rows taller or shorter. The shortcuts are Ctrl+Shift+] and Ctrl+Shift+[. Press Ctrl+Start+Shift+[ (Command+Control+Shift+[ on Mac) to fit the lowest through highest notes on each track. Zoom Back restores the previous scale.</p>
 <p>The zoom buttons sit beside the edit modes. The outer two zoom out and in along the timeline. The one with the waveform makes every waveform higher or lower. Click for one step, or drag to zoom smoothly.</p>
@@ -516,7 +516,7 @@
   <li>In the ruler, double-click a marker to edit it, or hold <kbd>Ctrl</kbd> and click. <kbd>Alt</kbd>-click clears it.</li>
   <li>On the keypad, press <kbd>.</kbd>, the number and <kbd>.</kbd> again. <kbd>.</kbd> and <kbd>+</kbd> or <kbd>-</kbd> go to the next one or the one before, and <kbd>.</kbd> <kbd>.</kbd> once more to the last one.</li>
 </ul>
-<p>It knows the tracks and groups that were there, and follows when you rename a track or show another playlist. Later ones stay as they are. In a shared session others get its place, zoom and roll times, and what it says about tracks, groups and windows stays with you. All markers are on one ruler and keep their place in time when the tempo changes. Files for Pro Tools get the markers without the rest, and the list of what is left out says so.</p>
+<p>It knows the tracks and groups that were there, and follows when you rename a track or show another playlist. Later ones stay as they are. In a shared session others get its place, zoom and roll times, and what it says about tracks, groups and windows stays with you. All markers are on one ruler and keep their place in time when the tempo changes. PTX files get the markers without the rest, and the list of what is left out says so.</p>
 <h3 id="window-configurations">Window configurations</h3>
 <p>Put your windows where you like them and choose <strong>Window → Configurations → New Configuration…</strong>. It stores whether the Mix or the Edit window shows, which floating windows are open and where, and what the Edit, Mix and Transport windows show. You can have up to 99, and they are saved with the session.</p>
 <ul>
@@ -560,7 +560,7 @@
   </div>
   <footer class="foot">
     <div class="wrap">
-      <p>Bro Tools is free, open-source software under the MIT license. Pro Tools is a trademark of Avid Technology, Inc. Bro Tools is an independent project.</p>
+      <p>Bro Tools is free, open-source software under the MIT license. Bro Tools is an independent project.</p>
       <nav aria-label="Footer"><a href="getting-started.html">Documentation</a><a href="https://github.com/greghavens/brotools">GitHub</a><a href="https://github.com/greghavens/brotools/blob/main/LICENSE">License</a></nav>
     </div>
   </footer>
