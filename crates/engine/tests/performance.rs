@@ -277,6 +277,23 @@ fn duration_modes_follow_chords_and_limits() -> Result<()> {
     Ok(())
 }
 #[test]
+fn pitch_modes_preserve_the_played_keys_until_write() -> Result<()> {
+    use brotools_engine::MidiPitch;
+    let mut change = event(100, 0xff, &[1, 0]);
+    change.meta = Some(0x59);
+    let mut doc = session(&[(0, 20, 64, 80), (120, 180, 64, 80)], &[change]);
+    doc.tracks[0].props.midi_properties.pitch = MidiPitch::InKey(1);
+    assert_eq!(
+        notes(doc.heard()?.as_ref()),
+        [(0, 20, 65, 80), (120, 180, 66, 80)]
+    );
+    assert_eq!(notes(&doc)[0].2, 64);
+    doc.tracks[0].props.midi_properties.pitch = MidiPitch::To(36);
+    doc.write_midi_properties(0)?;
+    assert_eq!(notes(&doc), [(0, 20, 36, 80), (120, 180, 36, 80)]);
+    Ok(())
+}
+#[test]
 fn velocities_change_in_every_way() -> Result<()> {
     let mut live = session(&[(119, 219, 65, 110)], &[event(60, 0xb0, &[1, 50])]);
     let original = live.clone();
