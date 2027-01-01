@@ -121,6 +121,7 @@ impl Studio {
             ("tempo", &mut s.tempo),
             ("meter", &mut s.meter),
             ("markers", &mut s.markers),
+            ("ruler_lines", &mut s.ruler_lines),
             ("track_list", &mut s.tracks),
             ("clip_list", &mut s.clips),
         ]
