@@ -4,7 +4,9 @@ use super::*;
 use brotools_engine::Track;
 use brotools_engine::{
     audiosuite::{AudioSuite, Files, Handles, MAX_HANDLE, Pass, Progress, Target, rings, suits},
-    plugins::{CATALOG, Foreign, Hosted, Hosts as _, Insert, Place, Spec, Use, spec},
+    plugins::{
+        CATALOG, Foreign, Host, Hosted, Hosts as _, Insert, Outside, Place, Spec, Use, spec,
+    },
 };
 use brotools_hosting::Plugs;
 use egui::Pos2;
@@ -78,6 +80,22 @@ fn hosted(plugs: &Plugs, kept: &Foreign, rate: u32, how: Use, progress: &Progres
         },
     )
 }
+/// One of others, as long as it is known to ring in this preview.
+struct Rings(Hosted, f64);
+impl Host for Rings {
+    fn latency(&self) -> usize {
+        self.0.0.latency()
+    }
+    fn start(&self, rate: u32) -> Box<dyn Outside> {
+        self.0.0.start(rate)
+    }
+    fn tail(&self) -> f64 {
+        self.1
+    }
+    fn opens(&self) -> bool {
+        self.0.0.opens()
+    }
+}
 /// The controls of a plug-in and the size of a window around them.
 fn sized(s: &brotools_engine::plugins::Spec) -> (faces::Face, egui::Vec2) {
     let face = faces::Face::new(s);
@@ -143,6 +161,8 @@ pub(super) struct Suites {
     copied: Option<Insert>,
     /// What runs the plug-ins of others in these windows, apart from those of the session.
     plugs: Option<Plugs>,
+    /// For a preview that is about to begin again, as it rings for longer.
+    ring: f64,
 }
 struct Suite {
     id: u64,
@@ -179,8 +199,8 @@ struct Preview {
     job: AudioSuite,
     /// The state of the history it was made from.
     seen: (u64, PathBuf),
-    /// How long one of others was known to ring.
-    ring: f64,
+    /// What plays one of others, and the longest that it was known to ring here.
+    other: Option<(Hosted, f64)>,
     levels: [f32; 2],
     _folder: Option<tempfile::TempDir>,
 }
@@ -445,6 +465,7 @@ impl Studio {
         done
     }
     fn begin_audiosuite(&mut self, own: &Suite, preview: bool) -> Result<()> {
+        let ring = std::mem::take(&mut self.suites.ring);
         if !preview && self.in_lane() {
             return Err(lane_edit::CLIPS.into());
         }
@@ -491,13 +512,18 @@ impl Studio {
             if !job.reverse {
                 let folder = std::path::Path::new("");
                 let quick = Progress::default();
-                let mut live = job.clone();
+                let (mut live, id) = (job.clone(), own.id);
+                let mut own = None;
                 if let (Some(plugs), Some(kept)) = (&plugs, &other) {
-                    live.insert.outside = Some(hosted(plugs, kept, rate, Use::Play, &quick));
+                    let hosting = plugs.hosting(kept.instance);
+                    let ring = hosting.map_or(0., |h| h.rings()).max(ring);
+                    let played = hosted(plugs, kept, rate, Use::Play, &quick);
+                    live.insert.outside = Some(Hosted(Arc::new(Rings(played.clone(), ring))));
+                    own = Some((played, ring));
                 }
                 let doc =
                     live.preview_at(&before, &path, &mut self.pool, &target, folder, &quick)?;
-                return self.play_preview(own.id, job, doc, None);
+                return self.play_preview(id, job, doc, None, own);
             }
         }
         let progress = Arc::new(Progress::default());
@@ -561,15 +587,13 @@ impl Studio {
         job: AudioSuite,
         (doc, from): (Session, u64),
         folder: Option<tempfile::TempDir>,
+        other: Option<(Hosted, f64)>,
     ) -> Result<()> {
         let mut player = doc.metered(&self.path, &mut self.pool)?;
         if let Some(session) = &self.doc {
             player.follow_tempo_of(session, from)?;
         }
         player.set_loop(Some(0..player.end()))?;
-        let heard = doc.tracks.last().and_then(|t| t.inserts.first());
-        let outside = heard.and_then(|i| i.outside.as_ref());
-        let ring = outside.map_or(0., |o| o.0.tail());
         let play = if self.deaf() {
             None
         } else {
@@ -582,7 +606,7 @@ impl Studio {
             doc,
             job,
             seen: (self.history.revision(), self.path.clone()),
-            ring,
+            other,
             levels: [0.; 2],
             _folder: folder,
         });
@@ -665,7 +689,7 @@ impl Studio {
                 let job = own.map(|s| s.order(doc.0.sample_rate));
                 self.pool = pool;
                 job.map_or(Ok(()), |job| {
-                    self.play_preview(owner, job, doc, Some(folder))
+                    self.play_preview(owner, job, doc, Some(folder), None)
                 })
             }
             Ok(Done::Render(doc, files, pool)) => {
@@ -898,26 +922,26 @@ impl Studio {
             return;
         }
         // One of others was opened again, as it has another delay by now.
-        let played = preview.doc.tracks.last().and_then(|t| t.inserts.first());
-        let played = played.and_then(|i| i.outside.as_ref());
-        if let (Some(played), Some(plugs), Some(kept)) =
-            (played, &self.suites.plugs, &now.insert.foreign)
-            && plugs.hosting(kept.instance).is_some()
+        if let (Some((played, ring)), Some(plugs), Some(kept)) =
+            (&mut preview.other, &self.suites.plugs, &now.insert.foreign)
+            && let Some(hosting) = plugs.hosting(kept.instance)
         {
             let rate = preview.doc.sample_rate;
             let there = hosted(plugs, kept, rate, Use::Play, &Progress::default());
             let mut anew = there != *played;
-            let tail = played.0.tail();
-            if tail > preview.ring && now == preview.job {
-                preview.ring = tail;
+            let tail = hosting.rings();
+            if tail > *ring && now == preview.job {
+                *ring = tail;
                 let long = preview.doc.minimum_frames;
                 let mut live = now.clone();
-                live.insert.outside = Some(there);
+                live.insert.outside = Some(Hosted(Arc::new(Rings(there, tail))));
                 if let (Ok(at), Some(doc)) = (at, &self.doc) {
                     let (nowhere, quick) = (std::path::Path::new(""), Progress::default());
                     let pool = &mut self.pool;
                     let made = live.preview_at(doc, &self.path, pool, &at, nowhere, &quick);
-                    anew |= made.is_ok_and(|m| m.0.minimum_frames != long);
+                    if made.is_ok_and(|m| m.0.minimum_frames != long) {
+                        (anew, self.suites.ring) = (true, tail);
+                    }
                 }
             }
             if anew {

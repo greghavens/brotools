@@ -113,7 +113,7 @@ pub(crate) struct Faults {
     missed: AtomicU64,
     /// How often one has failed, and why the last time.
     last: Mutex<(u64, String)>,
-    /// The longest tail in frames that any has told while it played.
+    /// The tail in frames that was told last, by the settings of then.
     tail: AtomicU32,
 }
 /// What a plug-in is up to in one place that plays it. Anyone may read it at any time.
@@ -483,7 +483,7 @@ fn hear(
             // Only matters where it goes into a file.
             Ok(Answer::Tail(tail)) => {
                 own.status.tail.fetch_max(tail, Relaxed);
-                own.status.faults.tail.fetch_max(tail, Relaxed);
+                own.status.faults.tail.store(tail, Relaxed);
             }
             Ok(Answer::Refused(why)) => {
                 own.status.fail(why);
@@ -827,6 +827,7 @@ impl Keeper {
             self.settings.with(|l| l.abandon(base.generation));
             return Came::Late;
         }
+        self.status.faults.tail.store(ready.tail, Relaxed);
         let knobs = std::mem::take(&mut ready.knobs);
         let heard = |l: &mut Ledger| match l.heard(&base, knobs) {
             Heard::Stale if times < AGAIN => Some(l.again(base.generation)),
@@ -1053,6 +1054,10 @@ impl Hosting {
             rate,
             latency: ready.latency,
             tail: seconds(ready.tail, rate),
+            faults: Arc::new(Faults {
+                tail: ready.tail.into(),
+                ..Faults::default()
+            }),
             left: [ready.omitted as usize, lost],
             settings: Arc::new(settings),
             spare: Arc::new(Mutex::new(Spare {
@@ -1060,7 +1065,6 @@ impl Hosting {
                 ..Spare::default()
             })),
             all: Mutex::default(),
-            faults: Arc::default(),
             places: AtomicU64::new(0),
         }))
     }
@@ -1168,6 +1172,10 @@ impl Hosting {
         let (times, why) = lock(&self.faults.last).clone();
         (self.faults.missed.load(Relaxed), times, why)
     }
+    /// Seconds for which it rings on, as it told last. `Host::tail` is what it began with.
+    pub fn rings(&self) -> f64 {
+        seconds(self.faults.tail.load(Relaxed), self.rate)
+    }
     /// One for each place where it plays now, the oldest first.
     pub fn statuses(&self) -> Vec<Arc<Status>> {
         let mut all = lock(&self.all);
@@ -1204,6 +1212,7 @@ impl Hosting {
     fn refill(&self) {
         let (helper, id, rate) = (self.helper.clone(), self.id.clone(), self.rate);
         let (settings, latency) = (self.settings.clone(), self.latency);
+        let faults = self.faults.clone();
         let spare = Arc::downgrade(&self.spare);
         let thread = thread::Builder::new().name("plug-in spare".into());
         let begun = thread.spawn(move || {
@@ -1215,6 +1224,9 @@ impl Hosting {
             let ready = start(&helper, &id, rate, base, (false, false), &wanted).ok();
             if ready.as_ref().is_some_and(|r| r.latency != latency) {
                 settings.outdated.store(true, Relaxed);
+            }
+            if let Some(ready) = &ready {
+                faults.tail.store(ready.tail, Relaxed);
             }
             if let Some(spare) = spare.upgrade() {
                 let mut spare = lock(&spare);
@@ -1247,8 +1259,7 @@ impl Host for Hosting {
         LEAD * BLOCK + self.latency as usize
     }
     fn tail(&self) -> f64 {
-        let told = self.faults.tail.load(Relaxed);
-        self.tail.max(seconds(told, self.rate))
+        self.tail
     }
     fn start(&self, rate: u32) -> Box<dyn Outside> {
         let (to, asks) = RingBuffer::new(ROOM);
