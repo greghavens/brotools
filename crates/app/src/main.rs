@@ -1,6 +1,7 @@
 mod audio_io;
 mod desktop;
 mod listen;
+mod ltc;
 mod monitor;
 mod movie;
 mod multitrack;
@@ -782,10 +783,16 @@ impl Renderer {
             // Whatever the device needs to start, its first frame comes in time, or
             // those that are too late are left out.
             let heard = now + late;
-            self.wait = (due.saturating_duration_since(heard).as_secs_f64() * rate) as u64;
+            self.wait = (due.saturating_duration_since(heard).as_secs_f64() * rate).round() as u64;
             self.ctrl.waits.store(self.wait, Relaxed);
-            let gone = (heard.saturating_duration_since(due).as_secs_f64() * rate) as u64;
-            if gone > 0 {
+            let gone = (heard.saturating_duration_since(due).as_secs_f64() * rate).round() as u64;
+            if let Some(clock) = &self.clock {
+                // A take begins with its first frame in any case, and can tell.
+                clock.wait(self.wait, gone);
+                if let Some(cue) = &mut self.cue {
+                    cue.wait = self.wait;
+                }
+            } else if gone > 0 {
                 self.player
                     .seek(self.player.position().saturating_add(gone));
                 self.player.play();
