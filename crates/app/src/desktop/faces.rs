@@ -247,6 +247,26 @@ impl Face {
     }
     /// Shows everything and moves what the user moves. A control that changes
     /// the latency is handed back instead, once its new value is settled.
+    /// Hit test before drawing so a shortcut never switches the parameter itself.
+    pub fn automation_at(&self, ui: &egui::Ui, s: &Spec) -> Option<u32> {
+        let shift = ui.next_widget_position().to_vec2();
+        let index = |p: &Param| s.params.iter().position(|q| q.id == p.id).map(|n| n as u32);
+        for panel in &self.panels {
+            if let Some(on) = panel.on {
+                let place =
+                    Rect::from_min_size(panel.area.min + shift + vec2(PAD, 3.), vec2(26., 13.));
+                if ui.rect_contains_pointer(place) {
+                    return index(on);
+                }
+            }
+            for cell in &panel.cells {
+                if ui.rect_contains_pointer(cell.at.translate(shift)) {
+                    return index(cell.param);
+                }
+            }
+        }
+        None
+    }
     pub fn show(
         &self,
         ui: &mut egui::Ui,
