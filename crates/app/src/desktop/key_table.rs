@@ -629,6 +629,12 @@ const RUNS: &[(&str, &str, &str, Run)] = &[
     ("Edit", "Merge MIDI", "", |s| {
         s.does(Command::Special(Special::Merge));
     }),
+    ("Edit", "Trim to Current", "", |s| {
+        s.within(|s| s.snapshot(Shot::Trim, Which::Current))
+    }),
+    ("Edit", "Trim to All Enabled", "", |s| {
+        s.within(|s| s.snapshot(Shot::Trim, Which::Enabled))
+    }),
     ("Edit", "Thin", THIN, |s| {
         s.within(|s| s.snapshot(Shot::Thin, Which::Current));
     }),
