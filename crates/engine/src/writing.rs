@@ -382,26 +382,40 @@ pub fn level_at((gain, points): (f32, &[GainPoint]), frame: u64) -> f32 {
 macro_rules! controls {
     ($of:ty, $($still:ident).+, $($paused:ident).+) => {
         impl $of {
-            pub fn suspended(&self) -> Suspended { self.$($paused).+ }
+            pub fn suspended(&self) -> Suspended {
+                self.$($paused).+
+            }
+            /// Apply suspension only to a working copy prepared for playback.
             fn rest_suspended(&mut self) {
                 let paused = std::mem::take(&mut self.$($paused).+);
-                if paused.volume { self.gain_points = Default::default(); }
-                if paused.mute { self.mute_points = Default::default(); }
+                if paused.volume {
+                    self.gain_points = Default::default();
+                }
+                if paused.mute {
+                    self.mute_points = Default::default();
+                }
                 if (paused.left || paused.right) && let Some(pan) = self.pan {
                     if paused.left && (paused.right || pan.right.is_none()) {
                         self.pan_points = Default::default();
                     } else {
                         for point in Arc::make_mut(&mut self.pan_points) {
-                            if paused.left { point.left = pan.left; }
-                            if paused.right { point.right = pan.right; }
+                            if paused.left {
+                                point.left = pan.left;
+                            }
+                            if paused.right {
+                                point.right = pan.right;
+                            }
                         }
                     }
                 }
             }
             fn resume(&mut self, still: Still) {
-                if self.gain_points.is_empty() || self.suspended().volume { self.gain = still.gain; }
-                if self.pan_points.is_empty() { self.pan = still.pan; }
-                else if let (Some(fixed),Some(moving)) = (still.pan,self.pan) {
+                if self.gain_points.is_empty() || self.suspended().volume {
+                    self.gain = still.gain;
+                }
+                if self.pan_points.is_empty() {
+                    self.pan = still.pan;
+                } else if let (Some(fixed), Some(moving)) = (still.pan, self.pan) {
                     self.pan = Some(self.suspended().pan(fixed,moving));
                 }
             }
@@ -479,7 +493,10 @@ macro_rules! controls {
             pub fn place_at(&self, frame: u64) -> Option<Pan> {
                 match self.is_automation_off() {
                     true => self.place(),
-                    false => Some(self.suspended().pan(self.pan?,pan_at(self.pan, &self.pan_points, frame)?)),
+                    false => {
+                        let moving = pan_at(self.pan, &self.pan_points, frame)?;
+                        Some(self.suspended().pan(self.pan?, moving))
+                    }
                 }
             }
             /// The volume moves by itself.
@@ -511,8 +528,14 @@ macro_rules! controls {
             }
             /// The pan moves by itself. While automation is off it rests, and can be set.
             pub fn is_panned(&self) -> bool {
+                self.moving_sides().contains(&true)
+            }
+            /// The left and right sides can move independently on a shared path.
+            pub fn moving_sides(&self) -> [bool; 2] {
                 let paused = self.suspended();
-                !self.is_automation_off() && !self.pan_points.is_empty() && (!paused.left || (!paused.right && self.pan.is_some_and(|p|p.right.is_some())))
+                let moving = !self.is_automation_off() && !self.pan_points.is_empty();
+                let stereo = self.pan.is_some_and(|p| p.right.is_some());
+                [moving && !paused.left, moving && stereo && !paused.right]
             }
             pub fn volume(&self) -> Volume {
                 (self.gain, self.gain_points.clone())
