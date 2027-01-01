@@ -1,9 +1,22 @@
 //! Tempo changes are shared by all metrical tracks.
 use super::*;
+use brotools_engine::midi::TempoShape;
+const SHAPES: [(Option<TempoShape>, &str); 5] = [
+    (None, "Single event"),
+    (Some(TempoShape::Linear), "Linear"),
+    (Some(TempoShape::SCurve), "S-Curve"),
+    (Some(TempoShape::Exponential), "Exponential"),
+    (Some(TempoShape::Logarithmic), "Logarithmic"),
+];
 
 pub(super) struct Editor {
     tick: u64,
     bpm: f64,
+    shape: Option<TempoShape>,
+    end: u64,
+    last: f64,
+    intervals: u32,
+    end_typed: Option<times::Typing>,
     error: String,
     typed: Option<times::Typing>,
 }
@@ -17,10 +30,21 @@ impl Editor {
 impl Studio {
     pub(super) fn open_tempo(&mut self) {
         let Some(doc) = &self.doc else { return };
-        let tick = rulers::Bars::new(doc, &self.score).tick(self.insertion());
+        let bars = rulers::Bars::new(doc, &self.score);
+        let tick = bars.tick(self.insertion());
+        let end = self
+            .time_range()
+            .map(|r| bars.tick(r.end))
+            .filter(|&end| end > tick)
+            .unwrap_or_else(|| bars.measure(tick).end);
         self.tempo = Some(Editor {
             tick,
             bpm: 60_000_000. / f64::from(self.score.tempo_at_tick(tick)),
+            shape: None,
+            end,
+            last: 60_000_000. / f64::from(self.score.tempo_at_tick(end)),
+            intervals: 64,
+            end_typed: None,
             error: String::new(),
             typed: None,
         });
@@ -53,6 +77,26 @@ impl Studio {
             });
             ui.monospace(format!("{:.4} BPM effective",60_000_000./f64::from(self.score.tempo_at_tick(edit.tick))));
             ui.separator();
+            ui.horizontal(|ui|{
+                ui.label("Shape");
+                let label=SHAPES.iter().find(|s|s.0==edit.shape).unwrap().1;
+                egui::ComboBox::from_id_salt("tempo curve").selected_text(label).show_ui(ui,|ui|{
+                    for (shape,name) in SHAPES {ui.selectable_value(&mut edit.shape,shape,name);}
+                });
+                if edit.shape.is_some(){
+                    ui.label("Intervals");
+                    ui.add(egui::DragValue::new(&mut edit.intervals).range(1..=4096));
+                }
+            });
+            if edit.shape.is_some(){
+                ui.horizontal(|ui|{
+                    ui.label("End");
+                    let read=|units,text:&str|event_rows::read_place(units,text,&bars).ok();
+                    ui.push_id("tempo end",|ui|times::place_field(ui,&mut edit.end,&mut edit.end_typed,(self.units,1.),show,read));
+                    ui.label("BPM");
+                    ui.add(egui::DragValue::new(&mut edit.last).speed(0.1).range(3.576279..=60_000_000.).fixed_decimals(4));
+                });
+            }
             ui.label("Select a tempo event to edit");
             egui::ScrollArea::vertical().max_height(218.).show(ui, |ui|{
                 let song = doc.song.iter().map(|s| ("Session", &s.events));
@@ -68,16 +112,20 @@ impl Studio {
                     }
                 }
             });
-            ui.label("Apply replaces every tempo event at this place. Remove restores the prior tempo. Initial default is 120 BPM.");
+            if edit.shape.is_some(){
+                ui.label("Apply replaces all tempos from Start through End with MIDI tempo events, up to one per tick. The end tempo continues until the next change.");
+            }else{
+                ui.label("Apply replaces every tempo event at this place. Remove restores the prior tempo. Initial default is 120 BPM.");
+            }
             ui.horizontal(|ui|{
                 apply=ui.button("Apply tempo").clicked();
-                remove=ui.button("Remove tempo").clicked();
+                remove=edit.shape.is_none() && ui.button("Remove tempo").clicked();
                 close|=ui.button("Cancel").clicked();
             });
             // What cannot be read has to be put right first.
-            apply &= edit.typed.is_none();
+            apply &= edit.typed.is_none() && (edit.shape.is_none() || edit.end_typed.is_none());
             remove &= edit.typed.is_none();
-            let told = match &edit.typed {
+            let told = match edit.typed.as_ref().or_else(||edit.end_typed.as_ref().filter(|_|edit.shape.is_some())) {
                 Some(typed) => typed.told(),
                 None => Some(edit.error.clone()),
             };
@@ -93,7 +141,17 @@ impl Studio {
             let before = doc.clone();
             let mut next = before.clone();
             let micros = apply.then(|| (60_000_000. / edit.bpm).round() as u32);
-            let outcome = next.set_tempo(edit.tick, micros).and_then(|()| {
+            let change = match edit.shape {
+                Some(shape) => next.tempo_ramp(
+                    edit.tick,
+                    edit.end,
+                    [edit.bpm, edit.last],
+                    shape,
+                    edit.intervals,
+                ),
+                None => next.set_tempo(edit.tick, micros),
+            };
+            let outcome = change.and_then(|()| {
                 if next != before {
                     self.refresh(next, self.path.clone(), self.pool.clone())?;
                     self.history.record(before);
