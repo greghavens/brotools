@@ -423,15 +423,26 @@ impl Bin {
         item(ui, true, "Find…", Do::Find);
         item(ui, !self.find.is_empty(), "Clear Find", Do::ClearFind);
         ui.menu_button("Show", |ui| {
-            for (hidden, name) in [
+            let mut filters = [
                 (&mut self.hide_whole, "Whole File Clips"),
                 (&mut self.hide_parts, "Subclips"),
                 (&mut self.hide_audio, "Audio"),
                 (&mut self.hide_notes, "MIDI"),
-            ] {
-                let mut on = !*hidden;
-                if ui.checkbox(&mut on, name).changed() {
-                    *hidden = !on;
+            ];
+            let mut whole = None;
+            for (hidden, name) in &mut filters {
+                let mut on = !**hidden;
+                let press = ui.checkbox(&mut on, *name);
+                if press.changed() {
+                    **hidden = !on;
+                }
+                if menus::all(&press) {
+                    whole = Some(!on);
+                }
+            }
+            if let Some(hide) = whole {
+                for (hidden, _) in filters {
+                    *hidden = hide;
                 }
             }
             menus::later(ui, &["Video", "Groups", "Auto-Created", "File Name"]);
