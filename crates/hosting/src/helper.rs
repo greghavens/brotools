@@ -577,6 +577,7 @@ fn play(
         latency,
         tail,
         omitted: unit.omitted(),
+        accepts_notes: unit.accepts_notes(),
         key: unit.key(),
         knobs: unit.knobs(),
     }
