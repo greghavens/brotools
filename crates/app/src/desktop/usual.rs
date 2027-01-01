@@ -71,6 +71,7 @@ const CLIPS: [(ClipCoding, &str); 4] = [
 /// Milliseconds that a hand or the way back from it can take.
 const SLOWEST: u16 = 10_000;
 const MOST_BACKUPS: u16 = 999;
+const MOST_GAIN: u8 = 60;
 const MOST_OFFSET: i16 = 10_000;
 const FADES: [&str; 3] = ["Fade In", "Fade Out", "Crossfade"];
 
@@ -106,6 +107,8 @@ pub(super) struct Usual {
     pub thin: Option<Thin>,
     /// The backups of a session that stay when it is saved. Zero is for all.
     pub backups: u16,
+    /// Tenths of a decibel that a nudge changes clip gain by.
+    pub gain_step: u8,
 }
 impl Default for Usual {
     fn default() -> Self {
@@ -129,6 +132,7 @@ impl Default for Usual {
             smooths: false,
             thin: Some(Thin::default()),
             backups: 0,
+            gain_step: 5,
         }
     }
 }
@@ -182,7 +186,7 @@ pub(super) fn coding(ui: &mut egui::Ui, all: Rect, own: &mut Option<Coding>) {
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 21] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 22] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -235,6 +239,11 @@ impl Usual {
                 named(&THINS, self.thin).into(),
             ),
             ("operation", "most_recent_backups", self.backups.into()),
+            (
+                "editing",
+                "clip_gain_nudge_db",
+                (f64::from(self.gain_step) / 10.).into(),
+            ),
         ]
     }
     /// What cannot be read stays as it is.
@@ -261,6 +270,7 @@ impl Usual {
             smooths,
             thin,
             backups,
+            gain_step,
         ] = self.written().map(|(page, name, _)| &saved[page][name]);
         for (own, value) in [
             (&mut self.tips, tips),
@@ -285,6 +295,9 @@ impl Usual {
         self.peaks = known(&Lights::ALL, peaks, self.peaks);
         self.middle_c = known(&MIDDLES, middle_c, self.middle_c);
         self.thin = known(&THINS, thin, self.thin);
+        let tenths = gain_step.as_f64().map(|db| (db * 10.).round());
+        let tenths = tenths.map(|n| n.clamp(1., MOST_GAIN.into()) as u8);
+        self.gain_step = tenths.unwrap_or(self.gain_step);
         let offset = midi_offset.as_i64().and_then(|n| i16::try_from(n).ok());
         let offset = offset.map(|n| n.clamp(-MOST_OFFSET, MOST_OFFSET));
         self.midi_offset = offset.unwrap_or(self.midi_offset);
@@ -395,6 +408,15 @@ impl Usual {
                 name(ui, 362., "Levels of Undo:");
                 let value = egui::DragValue::new(&mut self.undo).range(1..=128);
                 ui.put(at(362., 262., 18., 70.), value);
+                name(ui, 384., "Nudge Clip Gain By:");
+                let value = egui::DragValue::new(&mut self.gain_step).range(1..=MOST_GAIN);
+                let value = value.custom_formatter(|n, _| format!("{:.1}", n / 10.));
+                let value = value.custom_parser(|text| {
+                    let text = text.trim().replace(',', ".");
+                    let text = text.trim_end_matches(|c: char| c.is_alphabetic());
+                    Some(text.trim().parse::<f64>().ok()? * 10.)
+                });
+                ui.put(at(384., 262., 18., 70.), value.suffix(" dB"));
             }
             Page::Mixing => {
                 head(ui, 40., "Setup");
