@@ -533,6 +533,14 @@ impl Project<'_> {
         let mut out = match route["output"].as_str() {
             Some(bus) => self.run(self.buses[bus], placed, at, goal, depth + 1),
             None if goal.is_some() => [0.; 2],
+            None if route["master"].is_null() => match self
+                .tracks
+                .iter()
+                .position(|row| row["routing"]["master"]["path"] == "main")
+            {
+                Some(master) => self.run(master, placed, at, goal, depth + 1),
+                None => placed,
+            },
             None => placed,
         };
         for send in list(route, "sends") {
@@ -885,6 +893,10 @@ fn behind_fader<'a>(
 ) -> &'a Value {
     let still = |points: &Points| points[..] == [(0., 0)];
     let resting = strip.on && still(&strip.main.volume) && still(&strip.main.mute);
+    if home["routing"]["master"].is_object() {
+        assert!(strip.kind == Kind::Master);
+        return home;
+    }
     if strip.kind != Kind::Master || strip.inserts.is_empty() || resting {
         return home;
     }
