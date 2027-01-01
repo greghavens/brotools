@@ -544,11 +544,12 @@ mod tests {
             block(3, 0),
             Ask::Save(4),
         ];
-        let all = say("test/shift/2/77", None, &asks, 0);
+        // It takes a while to say its state, so all of that is there by then.
+        let all = say("test/slowshift/2/250", None, &asks, 0);
         assert!(matches!(&all[2], Answer::Audio(b) if b.number == 1));
-        assert_eq!(all[3], Answer::Latency(77));
+        assert_eq!(all[3], Answer::Latency(64));
         assert!(!all[3..].iter().any(|a| matches!(a, Answer::Audio(_))));
-        assert_eq!(saves(&all).last(), Some(&(4, Saved::Nothing)));
+        assert_eq!(saves(&all).last(), Some(&(4, level(0.25))));
         assert_eq!(all.last(), Some(&Answer::Done));
         // It has also changed, and takes longer to say it than two looks.
         let asks = [block(0, 0), block(1, 0)];
