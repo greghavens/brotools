@@ -137,9 +137,13 @@ impl Piece {
     fn end(&self) -> u64 {
         self.clip.start + self.clip.frames
     }
-    /// Clips of one layer are heard together, so a silent one can give way.
-    fn sounds(&self) -> bool {
-        !self.clip.muted && self.clip.gain != 0.
+    /// Clips of one layer are heard together, so one that is silent between these can
+    /// give way there.
+    fn sounds(&self, from: u64, to: u64) -> bool {
+        let clip = &self.clip;
+        let place = |at: u64| at - clip.start + clip.offset;
+        let heard = || clip.props.line.is_empty() || average(clip, place(from), place(to)) != 0.;
+        !clip.muted && clip.gain != 0. && heard()
     }
     /// The part between these, without the fades that are not whole in there.
     fn part(&self, from: u64, to: u64) -> Option<Self> {
@@ -194,8 +198,9 @@ fn apart(all: Vec<Piece>, lost: &mut Losses) -> Vec<Piece> {
             continue;
         }
         lost.add(OVERLAPS);
+        let (from, to) = (clip.start(), last.end().min(clip.end()));
         let inside = last.end() > clip.end() || last.start() == clip.start();
-        let at = match last.sounds().cmp(&clip.sounds()) {
+        let at = match last.sounds(from, to).cmp(&clip.sounds(from, to)) {
             Ordering::Greater => last.end(),
             Ordering::Equal if !inside => clip.start() + shared / 2,
             _ => clip.start(),
@@ -214,9 +219,9 @@ fn apart(all: Vec<Piece>, lost: &mut Losses) -> Vec<Piece> {
     out
 }
 
-/// The average of a line over the frames of a clip, from the sum of each of its pieces.
-fn average(clip: &Clip) -> f32 {
-    let (from, to) = (clip.offset, clip.offset + clip.frames);
+/// The average of the line of a clip between two frames of the recording, from the sum of
+/// each of its pieces.
+fn average(clip: &Clip, from: u64, to: u64) -> f32 {
     let line = &clip.props.line;
     let mut sum = 0.;
     for n in 0..=line.len() {
@@ -237,7 +242,7 @@ fn average(clip: &Clip) -> f32 {
         };
         sum += (level(begin) + level(end - 1)) / 2. * (end - begin) as f64;
     }
-    (sum / clip.frames as f64) as f32
+    (sum / (to - from) as f64) as f32
 }
 
 /// The gain that the file can have. Zero is silence, and there is no other way to say that.
@@ -313,7 +318,7 @@ pub(super) fn clips(track: &mut Track, home: &Path, refusals: u8) -> Vec<String>
     let mut all = apart(all, &mut lost);
     for clip in all.iter_mut().map(|p| &mut p.clip) {
         if refusals > 0 && !clip.props.line.is_empty() {
-            clip.gain *= average(clip);
+            clip.gain *= average(clip, clip.offset, clip.offset + clip.frames);
             clip.props.line = Default::default();
             lost.add(LINES);
         }
