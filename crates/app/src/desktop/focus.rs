@@ -28,6 +28,7 @@ pub(super) enum Press {
     Code,
     Zoom(f32),
     Preset(usize),
+    AlternatePreset(usize),
     ZoomToggle,
     /// Whether the cursor stays where playback stops.
     Follow,
@@ -169,6 +170,11 @@ impl Studio {
                     // With Start it makes a playlist.
                     let taken = *key == Key::Backslash && !held.is_none();
                     let what = press(*key, shift).filter(|_| !taken)?;
+                    if let Press::Preset(n) = what
+                        && start::exact(*modifiers, with | Modifiers::COMMAND)
+                    {
+                        return Some((Press::AlternatePreset(n), *repeat));
+                    }
                     let what = start::exact(*modifiers, with).then_some(what)?;
                     Some((what, *repeat))
                 }
@@ -203,7 +209,13 @@ impl Studio {
             Press::Paste => Action::Paste,
             Press::Separate => self.separation(),
             Press::Zoom(factor) => return self.look(zooming::Look::Closer(factor)),
-            Press::Preset(n) => return self.look(zooming::Look::Preset(n)),
+            Press::Preset(n) | Press::AlternatePreset(n) => {
+                let alternate = matches!(what, Press::AlternatePreset(_));
+                if self.preferences.usual.effects_keys == alternate {
+                    return self.look(zooming::Look::Preset(n));
+                }
+                return self.apply_effects_slot(n);
+            }
             Press::Views(all) => {
                 let count = self.doc.as_ref().map_or(0, |d| d.tracks.len());
                 let tracks = match all {
