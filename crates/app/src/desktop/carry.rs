@@ -409,6 +409,38 @@ mod tests {
         w.studio.run(Action::Undo(false))?;
         assert_eq!(w.studio.doc, before);
         w.frame(vec![]);
+        let mut section = made()?;
+        section.studio.tool = tools::Tool::Grab;
+        section.studio.separation = true;
+        section
+            .studio
+            .mark(tools::Span::over(0..=0, &(2400..7200)))?;
+        section.frame(vec![]);
+        drag(&mut section, from, to, none);
+        assert_eq!(
+            all(&section),
+            [vec![0, 72], vec![0], vec![144], vec![], vec![]],
+            "{}",
+            section.studio.status
+        );
+        assert_eq!(
+            section.studio.doc.as_ref().unwrap().tracks[2].clips[0].frames,
+            4800
+        );
+        section.studio.run(Action::Undo(false))?;
+        assert_eq!(section.studio.doc, before);
+        let mut snap = made()?;
+        snap.studio.put_insertion(6000);
+        let same = snap.at(0.35, 0, 0.7);
+        drag(&mut snap, from, same, start::START);
+        assert_eq!(all(&snap)[0], [60], "{}", snap.studio.status);
+        snap.studio.mode = tools::Mode::Grid;
+        snap.studio.grid = brotools_engine::midi::Grid::Eighth;
+        snap.studio.relative_grid = true;
+        let from_grid = snap.at(0.2, 0, 0.7);
+        let to_grid = snap.at(0.46, 2, 0.7);
+        drag(&mut snap, from_grid, to_grid, none);
+        assert_eq!(all(&snap)[2], [180], "{}", snap.studio.status);
         // Both with one of them, and with Alt as copies.
         w.studio.mark(tools::Span::over(0..=1, &(0..12_000)))?;
         w.frame(vec![]);
