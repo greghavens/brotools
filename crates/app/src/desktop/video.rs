@@ -323,7 +323,7 @@ impl Studio {
     /// Import Video.
     pub(super) fn ask_video(&mut self) {
         if self.original.is_some() {
-            self.status = "Error · a Pro Tools session keeps no video track here. Save it as a \
+            self.status = "Error · a PTX session keeps no video track here. Save it as a \
                            Bro Tools session first"
                 .into();
             return;
