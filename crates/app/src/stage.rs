@@ -689,19 +689,21 @@ impl Stage {
                 .as_ref()
                 .filter(|p| p.wait == 0 && !p.retiring && !p.aside);
             let rolls = on.and_then(|p| p.player.rolls());
-            let late = on.map_or(0, |p| p.player.latency());
+            let plays = on.filter(|p| p.playing);
+            let plays = plays.map(|p| (p.player.latency(), p.player.end()));
             let coder = self.coder.as_deref_mut().and_then(Option::as_mut);
             let coder = coder.filter(|c| c.channel < self.channels);
             // Nothing else is heard there, and no bounce comes this way.
             let encode = |chunk: &mut [T]| {
                 let Some(coder) = coder else { return };
                 let own = chunk.iter_mut().skip(coder.channel).step_by(self.channels);
+                let Some((late, end)) = plays else {
+                    coder.rest();
+                    return own.for_each(|x| *x = T::EQUILIBRIUM);
+                };
                 for (n, x) in own.enumerate() {
-                    let level = rolls.as_ref().map_or(0., |r| {
-                        // Plug-ins hold back what is heard.
-                        coder.level(r.frame(n) as i64 - late as i64)
-                    });
-                    *x = T::from_sample(level);
+                    let place = rolls.as_ref().map(|r| r.frame(n)).filter(|at| *at < end);
+                    *x = T::from_sample(coder.next(place, late));
                 }
             };
             let (keys, cue) = match &mut self.now {
