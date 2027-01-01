@@ -139,7 +139,7 @@ pub(super) struct Live {
     /// Tracks whose inputs open with the take and close with it, if anything
     /// plays around it.
     cue: Option<stage::Gates>,
-    at: u64,
+    pub at: u64,
     /// Nothing of the take itself was heard yet.
     early: bool,
     /// The count-off is still heard.
@@ -310,7 +310,7 @@ impl Live {
     }
     /// Whether this is a pass that was never punched, or a take that ended
     /// before its start.
-    fn unused(&self) -> bool {
+    pub(super) fn unused(&self) -> bool {
         match self.button {
             Some(_) => !self.keys.any() && !self.lanes.iter().any(|l| l.punches.any()),
             None => self.early,
@@ -937,7 +937,7 @@ impl Studio {
             keylive::silence(&mut rest, self.arm.keys(), start..end.max(start))?;
         }
         // The loop may reach past the last clip, and so may the click and timecode.
-        let clicks = !click::clicking(&doc).is_empty() || self.sync.code_output().is_some();
+        let clicks = !click::clicking(&doc).is_empty() || self.sync.coded_output().is_some();
         let least = rest.minimum_frames;
         let own = rest.end()?;
         if looped || clicks {
@@ -1260,6 +1260,8 @@ impl Studio {
             let reserved =
                 doc.map_or_else(Default::default, |d| self.history.reserved(&self.path, d));
             let early = (take.empty() || cancelled).then(|| take.trouble());
+            let clock = self.playback.as_ref().and_then(|p| p.clock());
+            let late = clock.is_some_and(|c| c.before() < 0);
             live.written = Some(thread::spawn(move || {
                 let Reel::Audio(take) = take else {
                     return (
@@ -1281,6 +1283,10 @@ impl Studio {
                 let weave = |(take, clips): &Placed| {
                     let old = old.get(&take.track)?;
                     let new = clips.as_ref().ok()?.first()?;
+                    if late && take.lead < 0 {
+                        let why = "the take began too late, so the old file stays as it was";
+                        return Some((take.track, (old.clone(), Err(why.into()))));
+                    }
                     let one = overwrite::weave(old, new, take, &project, &reserved);
                     Some((take.track, (old.clone(), one.map_err(|e| e.to_string()))))
                 };
