@@ -142,6 +142,8 @@ impl Studio {
                     ui.checkbox(&mut self.show.timecode, "Timecode");
                     ui.checkbox(&mut self.show.samples, "Samples");
                     ui.checkbox(&mut self.show.tempo, "Tempo");
+                    ui.checkbox(&mut self.show.keys, "Key Signatures");
+                    ui.checkbox(&mut self.show.chords, "Chords");
                     ui.checkbox(&mut self.show.meter, "Meter");
                     ui.checkbox(&mut self.show.markers, "Markers");
                 });
@@ -171,6 +173,12 @@ impl Studio {
                 {
                     ui.close();
                     self.open_tempo();
+                }
+                for (chords, name) in [(false, "Key Signatures…"), (true, "Chord Symbols…")] {
+                    if ui.add_enabled(open, egui::Button::new(name)).clicked() {
+                        ui.close();
+                        self.open_harmony(chords);
+                    }
                 }
                 ui.menu_button("Time Operations", |ui| {
                     for (name, page) in [
