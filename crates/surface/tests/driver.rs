@@ -228,10 +228,13 @@ fn a_digi_002_and_a_003_are_read_and_drawn_on() {
     assert_eq!(events, [link(true), touch(true), fader(513. / 1023.)]);
     // The motor would take it back, so it is told where the hand left it.
     assert!(hear(&mut driver, &[0x90, 5, 0], 15_020).is_empty());
-    let out = drawn(&mut driver, &state, 15_020);
-    assert!(has(&out, &[0xb0, 0, 0x40, 0x20, 0x10]), "{out:x?}");
+    let out = std::mem::take(&mut devices[0].lock().unwrap().from_host);
+    assert_eq!(out, [0xb0, 0, 0x40, 0x20, 0x10]);
     drawn(&mut driver, &state, 15_200);
     assert_eq!(hear(&mut driver, &[], 15_201), [touch(false)]);
+    // Halves that do not belong together are no position.
+    let halves = [0x90, 5, 0x40, 0xb0, 0, 0x7f, 0xf6, 0xb0, 0x20, 0x70];
+    assert_eq!(hear(&mut driver, &halves, 15_300), [touch(true)]);
 
     let (devices, mut driver) = desk("digi003", 1);
     driver.poll(ms(0));
@@ -246,9 +249,11 @@ fn a_digi_002_and_a_003_are_read_and_drawn_on() {
     ] {
         assert!(has(&out, bytes), "{bytes:x?} in {out:x?}");
     }
-    // A fader, Play, and the sprung ring to the right and back.
+    // A fader, Play, and the sprung ring to the right and back, with Fast Forward
+    // pressed and let go meanwhile.
     let bytes = [
-        0x90, 3, 0x40, 0xb0, 0x38, 0x7f, 0x90, 3, 0, 10, 0x4e, 10, 0x0e, 0xb0, 0x5e, 9, 0x5e, 8,
+        0x90, 3, 0x40, 0xb0, 0x38, 0x7f, 0x90, 3, 0, 10, 0x4e, 10, 0x0e, 0xb0, 0x5e, 9, 0x90, 8,
+        0x4e, 8, 0x0e, 0xb0, 0x5e, 8,
     ];
     devices[0].lock().unwrap().to_host.extend(bytes);
     let events = driver.poll(ms(1));
