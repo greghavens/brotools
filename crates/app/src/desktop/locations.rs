@@ -22,6 +22,7 @@ impl Editor {
             end,
             name: format!("{kind} {number}"),
             comments: String::new(),
+            general: Default::default(),
         });
     }
 }
@@ -75,7 +76,8 @@ impl Studio {
         Ok(())
     }
     pub(super) fn recall(&mut self, location: &Location) {
-        if location.start > self.end || location.end.is_some_and(|end| end > self.end) {
+        let far = location.start > self.end || location.end.is_some_and(|end| end > self.end);
+        if far && !location.general.timeless {
             self.status = "Location is beyond the available session length".into();
             return;
         }
@@ -84,6 +86,11 @@ impl Studio {
         }
     }
     pub(super) fn go_to_location(&mut self, location: &Location) -> Result<()> {
+        self.memory.current = (location.number > 0).then_some(location.number);
+        self.recall_general(&location.general)?;
+        if location.general.timeless {
+            return Ok(());
+        }
         // Apart from the Timeline nothing else is chosen.
         if self.split.is_none() {
             self.picked();
@@ -202,6 +209,7 @@ impl Studio {
                                     end: None,
                                     name: cue.name.clone(),
                                     comments: String::new(),
+                                    general: Default::default(),
                                 });
                                 apply = true;
                             }
@@ -329,6 +337,7 @@ mod tests {
             end: Some(96_007),
             name: "Verse".into(),
             comments: String::new(),
+            general: Default::default(),
         }];
         studio.refresh(doc.clone(), studio.path.clone(), Default::default())?;
         for (units, typed, start) in [
