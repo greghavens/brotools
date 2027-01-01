@@ -378,6 +378,8 @@ struct Audio {
     omitted: u32,
     changes: Ours<Changes>,
     said: Ours<Changes>,
+    /// Where controls were moved to within the block.
+    rode: Vec<(u32, f64)>,
     context: Context,
     fails: u32,
     /// Why it cannot go on.
@@ -428,6 +430,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         omitted,
         changes: Ours::new(Changes::default()),
         said: Ours::new(Changes::default()),
+        rode: vec![],
         context: Context {
             rate: rate.into(),
             ..Context::default()
@@ -550,6 +553,9 @@ impl Audio {
             .process(BLOCK, [i, o], changes, &mut self.context);
         self.changes.clear();
         self.context.frame += BLOCK as i64;
+        for (id, value) in std::mem::take(&mut self.rode) {
+            self.pass(id, value);
+        }
         self.heard();
         match &self.buses[1].all[self.sides[1].main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
@@ -585,6 +591,17 @@ impl Unit for Audio {
             self.changes.set(id, value);
             self.pass(id, value);
         }
+    }
+    fn ride(&mut self, id: u32, at: usize, value: f64) {
+        let Some(knob) = self.knobs.iter_mut().find(|k| k.id == id) else {
+            return;
+        };
+        knob.now = value;
+        let value = normal(knob, value);
+        self.changes.ride(id, at as i32, value);
+        // The controller only hears where each block ends.
+        self.rode.retain(|r| r.0 != id);
+        self.rode.push((id, value));
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
         if let Some(why) = self.broken.take() {

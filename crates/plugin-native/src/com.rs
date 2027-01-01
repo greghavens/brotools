@@ -1121,7 +1121,7 @@ impl Give for Stream {
     };
 }
 
-/// Controls that are set in a block, in their order. Bro Tools sets each at its start.
+/// Controls that are set in a block, in their order.
 #[derive(Default)]
 pub struct Changes(Mutex<Vec<Ours<Queue>>>);
 pub struct Queue {
@@ -1136,6 +1136,24 @@ impl Changes {
             id,
             points: Mutex::new(vec![(0, value)]),
         }));
+    }
+    /// Goes there from this frame of the block on, behind all that it has been set to.
+    pub fn ride(&self, id: u32, at: i32, value: f64) {
+        let all = lock(&self.0);
+        match all.iter().find(|q| q.id == id) {
+            Some(queue) => {
+                let mut points = lock(&queue.points);
+                points.retain(|p| p.0 < at);
+                points.push((at, value));
+            }
+            None => {
+                drop(all);
+                self.set(id, value);
+                for queue in lock(&self.0).iter().filter(|q| q.id == id) {
+                    lock(&queue.points)[0].0 = at;
+                }
+            }
+        }
     }
     pub fn clear(&self) {
         lock(&self.0).clear();
