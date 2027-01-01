@@ -184,6 +184,56 @@ fn a_session_becomes_a_new_ptx_session() {
     );
     // Without a pan it was three decibels louder than one in the center.
     assert!((there.tracks[0].gain - 1.4125).abs() < 0.01);
+    // A duplicate does not get to take a later track's explicit name or output.
+    let mut duplicate = now.clone();
+    for (track, name) in duplicate.tracks.iter_mut().zip(["Lead", "Lead", "Lead 2"]) {
+        track.name = name.into();
+    }
+    duplicate.tracks[1].routing.output = Some("Room".into());
+    duplicate.tracks.push(Track::auxiliary("Room".into()));
+    let named = dir.path().join("Names");
+    let made = as_built(|| export(&duplicate, (&project, &MediaPool::default()), &named)).unwrap();
+    assert_eq!(made.missing.len(), 1, "{:?}", made.missing);
+    assert_eq!(made.missing[0].1, ["its name, which is Lead 3 there"]);
+    let saved = open(&made.finish().unwrap(), &Choices::default()).unwrap();
+    let leads = saved
+        .session
+        .tracks
+        .iter()
+        .take(3)
+        .map(|t| (t.name.as_str(), t.routing.output.as_deref()));
+    assert_eq!(
+        leads.collect::<Vec<_>>(),
+        [
+            ("Lead", None),
+            ("Lead 3", Some("Room")),
+            ("Lead 2", Some("Verb"))
+        ]
+    );
+    assert_eq!(duplicate.tracks[1].name, "Lead");
+
+    // The first audio track's attempted rename must not shadow the real bus.
+    let mut edited = saved.session.clone();
+    let mut more = edited.tracks[0].clone();
+    more.origin = None;
+    more.name = "Double".into();
+    more.routing.output = Some("Verb".into());
+    edited.tracks[0].name = "Verb".into();
+    edited.tracks.push(more);
+    let out = saved.original.unwrap().rewrite(&edited).unwrap();
+    let added = out.reopened.tracks.iter().find(|t| t.name == "Double");
+    assert_eq!(
+        added.and_then(|t| t.routing.output.as_deref()),
+        Some("Verb"),
+        "{:?}",
+        out.missing
+    );
+    assert!(
+        out.missing.iter().any(|s| s.contains("name")),
+        "{:?}",
+        out.missing
+    );
+
     let empty = Session {
         tracks: vec![],
         ..now.clone()
@@ -207,6 +257,69 @@ fn a_session_becomes_a_new_ptx_session() {
             .count(),
         0
     );
+
+    // Reopening an export invokes the ordinary writer. A model must
+    // come from this document and match both the width and depth.
+    let record = |path: &Path, channels, bits, fits| {
+        use super::recordings::{clip, take};
+        let raw = fs::read(path).unwrap();
+        let mut opened = open(path, &Choices::default()).unwrap();
+        let name = format!("Take-{channels}-{bits}.wav");
+        let file = path.parent().unwrap().join("Audio Files").join(&name);
+        take(
+            &file,
+            (channels, bits, hound::SampleFormat::Int),
+            opened.session.sample_rate,
+            480,
+        );
+        let mut cut = clip(&name, 960, 0, 480);
+        if channels == 1 {
+            let right = file.with_file_name("Right.wav");
+            take(
+                &right,
+                (1, bits, hound::SampleFormat::Int),
+                opened.session.sample_rate,
+                480,
+            );
+            cut.right = Some(brotools_engine::Side {
+                media: "Audio Files/Right.wav".into(),
+                sha256: None,
+            });
+        }
+        opened.session.tracks[0].clips.push(cut);
+        opened.session.bind_media(&opened.project).unwrap();
+        let out = opened.original.unwrap().rewrite(&opened.session).unwrap();
+        if fits {
+            assert!(out.missing.is_empty(), "{:?}", out.missing);
+            check::indexed(&out.bytes).unwrap();
+            let copy = path.with_file_name("With Take.ptx");
+            fs::write(&copy, &out.bytes).unwrap();
+            let again = open(&copy, &Choices::default()).unwrap();
+            let cuts = &again.session.tracks[0].clips;
+            assert_eq!(cuts.len(), 2);
+            assert_eq!(cuts[1].media, Path::new("Audio Files").join(name));
+            assert_eq!((cuts[1].start, cuts[1].frames), (960, 480));
+        } else {
+            let why =
+                format!("{name}: new recording, the session has none of the same kind to go by");
+            assert!(out.missing.contains(&why), "{:?}", out.missing);
+            assert!(out.bytes == raw);
+        }
+        assert!(fs::read(path).unwrap() == raw);
+    };
+    // The no-track export has a bus. Give this one an empty audio track.
+    let mut blank = now.clone();
+    blank.tracks = vec![now.tracks[1].clone()];
+    blank.tracks[0].clips.clear();
+    blank.tracks[0].pan = Some(Pan {
+        left: -1.,
+        right: Some(1.),
+        center: -3.,
+    });
+    let blank_path = dir.path().join("Armed");
+    let made = as_built(|| export(&blank, (&project, &MediaPool::default()), &blank_path)).unwrap();
+    assert_eq!(made.missing, []);
+    record(&made.finish().unwrap(), 2, 24, false);
 
     // A real recording can have the same name and length as an old template.
     for (folder, silent) in [("Short", false), ("Silent", true)] {
@@ -268,6 +381,9 @@ fn a_session_becomes_a_new_ptx_session() {
             expected[479] = [0., -0.5];
         }
         assert_eq!(frames, expected);
+        record(&path, 2, 24, true);
+        record(&path, 1, 24, false);
+        record(&path, 2, 16, false);
     }
 
     // Nothing is ever replaced.
