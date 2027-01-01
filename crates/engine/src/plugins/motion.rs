@@ -305,11 +305,13 @@ pub struct AutoPan {
     /// The session's tempo counts, and where its next sample lies once that is known.
     paced: bool,
     on: Option<Place>,
+    /// That is to come, and everything waits for it.
+    waits: bool,
     unit: Unit,
 }
 /// Anywhere between zero and one, the same each time for this cycle.
-fn chance(cycle: f64, meter: u32) -> f64 {
-    let mut n = (cycle as i64 as u64) ^ u64::from(meter) << 40 ^ 0x7a3d_91c5;
+fn chance(cycle: i128, meter: u32) -> f64 {
+    let mut n = (cycle as u64) ^ u64::from(meter) << 40 ^ 0x7a3d_91c5;
     n = n.wrapping_add(0x9e37_79b9_7f4a_7c15);
     n = (n ^ n >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     n = (n ^ n >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -342,7 +344,8 @@ impl AutoPan {
             glide: pole(0.001, rate),
             paced: false,
             on: None,
-            unit: Unit::Bars(1.),
+            waits: false,
+            unit: Unit::Bars(1),
         }
     }
 }
@@ -350,13 +353,13 @@ impl AutoPan {
 const LENGTHS: [f64; 7] = [0.25, 0.5, 1., 2., 4., 8., 16.];
 /// What they are in a session with other meters.
 const UNITS: [Unit; 7] = [
-    Unit::Quarters(0.25),
-    Unit::Quarters(0.5),
-    Unit::Beats(1.),
-    Unit::Beats(2.),
-    Unit::Bars(1.),
-    Unit::Bars(2.),
-    Unit::Bars(4.),
+    Unit::Parts(4),
+    Unit::Parts(2),
+    Unit::Beats(1),
+    Unit::Beats(2),
+    Unit::Bars(1),
+    Unit::Bars(2),
+    Unit::Bars(4),
 ];
 impl Process for AutoPan {
     // output, width, manual, source, path, tempo, duration, wave, single, trigger,
@@ -379,17 +382,24 @@ impl Process for AutoPan {
         self.release = pole(v(12) / 1000., self.rate);
     }
     fn pace(&mut self, place: Option<&Place>) {
-        if place.is_none() {
-            // The first sample is where it belongs at once.
-            self.place = -1.;
-        }
-        self.on = place.copied();
+        (self.on, self.waits) = (place.copied(), place.is_none());
     }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
+        if self.paced && self.waits {
+            // Nothing has arrived yet, so nothing has begun.
+            audio.fill([0.; 2]);
+            return 0.;
+        }
         let on = self.on.filter(|_| self.paced);
+        // Only notes are counted from their meter on.
+        let meter = match self.unit {
+            Unit::Parts(_) => on.map_or(0, |on| on.on.meter.number),
+            _ => 0,
+        };
+        let on = on.map(|on| on.wave(self.unit));
         // One that waits for its start runs by itself, at the tempo there is.
-        let step = on.map_or(self.step, |on| on.pace(self.unit).1);
-        let on = on.filter(|_| !(self.once || self.trigger));
+        let step = on.map_or(self.step, |on| on.pace());
+        let mut on = on.filter(|_| !(self.once || self.trigger));
         for (i, f) in audio.iter_mut().enumerate() {
             let over = db(peak(key.map_or(*f, |k| k[i]))) - self.threshold;
             // Twenty decibels over the threshold cross the whole field.
@@ -405,10 +415,10 @@ impl Process for AutoPan {
             } else if self.held < 1e-3 && over <= 0. {
                 self.armed = true;
             }
-            if let Some(on) = &on {
-                let at = on.cycles(self.unit, i);
-                self.random = chance(at.floor(), on.on.meter);
-                (self.phase, self.done) = (at - at.floor(), false);
+            if let Some(on) = &mut on {
+                self.random = chance(on.cycle, meter);
+                (self.phase, self.done) = (on.phase(), false);
+                on.go_on();
             } else if !self.done {
                 self.phase += step;
                 if self.phase >= 1. {
