@@ -248,6 +248,35 @@ fn velocity_limits_apply_to_preview_and_write() -> Result<()> {
     Ok(())
 }
 #[test]
+fn duration_modes_follow_chords_and_limits() -> Result<()> {
+    use brotools_engine::MidiLength::*;
+    for (mode, expected) in [
+        (Scale, 60),
+        (Set, 10),
+        (Add, 50),
+        (Subtract, 30),
+        (Gap, 110),
+        (Overlap, 130),
+    ] {
+        let mut doc = session(&[(0, 40, 60, 90), (0, 40, 64, 90), (120, 160, 62, 90)], &[]);
+        let p = &mut doc.tracks[0].props.midi_properties;
+        p.length_mode = mode;
+        p.duration = 150;
+        p.length_ticks = 20;
+        let preview = notes(doc.heard()?.as_ref());
+        assert_eq!((preview[0].1, preview[1].1), (expected, expected));
+        doc.write_midi_properties(0)?;
+        assert_eq!(notes(&doc), preview);
+    }
+    let mut doc = session(&[(0, 10, 60, 90), (120, 290, 64, 90)], &[]);
+    let p = &mut doc.tracks[0].props.midi_properties;
+    p.minimum_ticks = Some(60);
+    p.maximum_ticks = Some(120);
+    doc.write_midi_properties(0)?;
+    assert_eq!(notes(&doc), [(0, 30, 60, 90), (120, 180, 64, 90)]);
+    Ok(())
+}
+#[test]
 fn velocities_change_in_every_way() -> Result<()> {
     let mut live = session(&[(119, 219, 65, 110)], &[event(60, 0xb0, &[1, 50])]);
     let original = live.clone();
