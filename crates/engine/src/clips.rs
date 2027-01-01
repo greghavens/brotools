@@ -73,6 +73,9 @@ pub struct ClipProps {
     /// What it was stretched from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warp: Option<Box<elastic::Warp>>,
+    /// Added transients, measured in the file the clip plays.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub events: BTreeSet<u64>,
     #[serde(skip)]
     pub mark: ClipMark,
 }
