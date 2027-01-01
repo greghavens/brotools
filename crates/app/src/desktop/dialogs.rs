@@ -415,6 +415,43 @@ impl Studio {
         self.tell_inputs();
         Ok(())
     }
+    /// React only to a double-click in the unoccupied part of a track pane.
+    pub(super) fn aux_in_space(
+        &mut self,
+        ui: &egui::Ui,
+        mut area: Rect,
+        top: f32,
+        id: &'static str,
+    ) -> bool {
+        area.min.y = area.min.y.max(top);
+        if !area.is_positive() {
+            return false;
+        }
+        let press = ui.interact(area, ui.id().with(("new aux", id)), egui::Sense::click());
+        if !press.double_clicked() || !start::exact(window::click_keys(&press), start::START) {
+            return false;
+        }
+        if self.holds_back(!self.dialog_open()) {
+            return true;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        let (stereo, wide) = self
+            .last_width
+            .filter(|_| !doc.tracks.is_empty())
+            .unwrap_or((true, None));
+        let row = Row {
+            kind: Kind::Aux,
+            stereo,
+            wide,
+            ..Default::default()
+        };
+        if let Err(e) = self.add_tracks(&[row]) {
+            self.status = format!("Error · {e}");
+        }
+        true
+    }
     /// New tracks follow the picked one, or come last.
     /// The same for one track, whose kind is a word of `kind_word`.
     pub(super) fn add_track_of(
@@ -441,6 +478,13 @@ impl Studio {
     fn place_tracks(&mut self, mut made: Vec<Track>) -> Result<usize> {
         let before = self.doc.clone().ok_or("open a session")?;
         let count = made.len();
+        let width = made.iter().rev().find_map(|t| {
+            let stereo = t
+                .pan
+                .map(|p| p.right.is_some())
+                .or_else(|| t.routing.master.as_ref().map(|m| !m.mono))?;
+            Some((stereo, t.routing.wide))
+        });
         let picked = self.selection.map(|s| s.0).or(self.paste_target);
         // Both sides of a linked pair stay together.
         let at = picked
@@ -470,6 +514,7 @@ impl Studio {
         next.tracks.splice(at..at, made);
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
+        self.last_width = width.or(self.last_width);
         self.choose_made(BTreeSet::from([at]));
         self.reveal = Some(at);
         self.status = match count {
