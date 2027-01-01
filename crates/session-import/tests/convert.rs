@@ -231,14 +231,23 @@ fn marker_table_imports_sample_locations_and_reports_invalid_rows() -> Result<()
 fn distinct_edl_origins_cannot_silently_resolve_to_one_file() -> Result<()> {
     let dir = fixture()?;
     let info = dir.path().join("edit.txt");
-    fs::write(
-        &info,
-        TEXT.replace("Print\tAudio.wav", "Print\tA/Audio.wav\nOther\tB/Audio.wav")
-            .replace("Print\t0\t2", "Other\t0\t2"),
-    )?;
+    let listed = TEXT.replace("Print\tAudio.wav", "Print\tA/Audio.wav\nOther\tB/Audio.wav");
+    let inline = concat!(
+        "SAMPLE RATE:\t48000\nTRACK NAME:\tEdit\n",
+        "CLIP NAME\tSOURCE FILE\tSTART TIME\tDURATION\n",
+        "First\tA/Audio.wav\t0\t2\nSecond\tB\\AUDIO.WAV\t2\t2\n"
+    );
     let dest = dir.path().join("new");
-    assert!(convert(&info, dir.path(), &dest).is_err());
-    assert!(!dest.exists());
+    for edl in [
+        listed.replace("Print\t0\t2", "Other\t0\t2"),
+        inline.to_owned(),
+        listed,
+    ] {
+        fs::write(&info, &edl)?;
+        let err = convert(&info, dir.path(), &dest).unwrap_err().to_string();
+        assert!(err.contains("conflicting original WAV references"), "{err}");
+        assert!(!dest.exists());
+    }
     Ok(())
 }
 
@@ -338,6 +347,27 @@ fn trimmed_muted_events_and_static_gain_survive_restore() -> Result<()> {
         )
     };
     let bad = dir.path().join("rejected");
+    for (columns, values, field) in [
+        ("FILE NAME\tSOURCE FILE", "Pair.wav\tAudio.wav", "FILE NAME"),
+        (
+            "SOURCE OFFSET\tSOURCE OFFSET (SAMPLES)",
+            "1\t0",
+            "SOURCE OFFSET",
+        ),
+        (
+            "SOURCE CHANNEL\tFILE CHANNEL",
+            "Right\tLeft",
+            "SOURCE CHANNEL",
+        ),
+        ("STATE\tCLIP STATE", "Muted\tActive", "STATE"),
+        ("CLIP GAIN\tCLIP GAIN (DB)", "0 dB\t6", "CLIP GAIN"),
+        ("REGION NAME", "Spot", "CLIP NAME"),
+    ] {
+        fs::write(&info, pickup(columns, values))?;
+        let err = convert(&info, dir.path(), &bad).unwrap_err().to_string();
+        assert!(err.contains(&format!("ambiguous {field}")), "{err}");
+        assert!(!bad.exists());
+    }
     for invalid in [
         pickup("SOURCE OFFSET", "0"),
         pickup("FILE CHANNEL", "Left"),
