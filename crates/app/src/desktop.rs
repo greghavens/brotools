@@ -29,6 +29,7 @@ mod drum_steps;
 mod dynamic;
 mod edit_dialogs;
 mod edit_menus;
+mod edit_panels;
 mod edits;
 mod elastic;
 mod entry;
@@ -323,6 +324,7 @@ struct Studio {
     preflight: Option<brotools_engine::WavBatch>,
     locations: Option<locations::Editor>,
     memory: memory::Memory,
+    panels: edit_panels::Panels,
     project_notes: Option<String>,
     configurations: configurations::Configurations,
     routes: Option<routes::Editor>,
@@ -5401,11 +5403,7 @@ impl eframe::App for Studio {
                     });
             }
             if self.show.clips && self.view == mix::View::Edit {
-                egui::SidePanel::right("clip list")
-                    .frame(list)
-                    .default_width(150.)
-                    .width_range(81.0..=500.)
-                    .show(ctx, |ui| self.clip_list(ui));
+                self.edit_panels(ctx, list);
             }
         }
         if self.view == mix::View::Edit && self.doc.is_some() {
