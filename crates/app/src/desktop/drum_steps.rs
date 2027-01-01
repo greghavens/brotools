@@ -47,6 +47,14 @@ pub(super) fn bar(ui: &mut egui::Ui, insert: &Insert, shown: &mut Shown) -> Opti
         return Some(Sequence { on: !own.on, ..own });
     }
     if shown.steps {
+        let mut swing = own.swing;
+        let control = egui::DragValue::new(&mut swing)
+            .range(0..=100)
+            .prefix("Swing ")
+            .suffix("%");
+        if ui.put(at(338., 110.), control).changed() {
+            return Some(Sequence { swing, ..own });
+        }
         let press = tracks::field(ui, at(240., 90.), "Pattern", &name(shown.pattern), true);
         window::choices(&press, |ui| {
             for n in 0..PATTERNS {
