@@ -225,6 +225,37 @@ fn master_faders_set_the_level_of_their_paths_ahead_of_their_plug_ins() -> Resul
     let mut stems = options(dir.path(), "Stem", vec![MixSource::Master]);
     stems.stems = true;
     let parts = bounce(&doc, &path, &stems)?;
+    for (source, label, indices) in [
+        (MixSource::Output(1), "Cans", vec![1, 2]),
+        (MixSource::Bus(2), "Room", vec![0, 1]),
+    ] {
+        let dir = dir.path().join(label);
+        let file = doc.print_path_stems(
+            &path,
+            &dir,
+            source.clone(),
+            Some(100..1300),
+            &mut MediaPool::default(),
+        )?;
+        let printed = Session::load(&file)?;
+        assert_eq!(printed.tracks.len(), 2);
+        assert!(
+            printed
+                .tracks
+                .iter()
+                .all(|t| t.clips[0].frames == 1200 && t.clips[0].start == 0)
+        );
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("Stems.json"))?)?;
+        assert_eq!(data["source_track_indices"], serde_json::json!(indices));
+        assert_eq!(data["path"], label);
+        assert_eq!(data["start_frame"], 100);
+        assert!(
+            doc.print_path_stems(&path, &dir, source, None, &mut MediaPool::default())
+                .is_err()
+        );
+        assert_eq!(Session::load(&file)?, printed);
+    }
     assert_eq!(parts.len(), 2);
     let sum = (0..4_800).map(|n| [0, 1].map(|ch| parts[0][2 * n + ch] + parts[1][2 * n + ch]));
     near(&sum.collect::<Vec<_>>(), &plain[0]);
