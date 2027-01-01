@@ -25,13 +25,20 @@ impl Clip {
     }
     /// Those, and the ones that one which is stretched while it plays is cut by.
     pub(super) fn needs(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
-        self.files()
-            .chain(self.live().into_iter().flat_map(|(_, live)| live.files()))
+        self.files().chain(
+            self.live()
+                .into_iter()
+                .flat_map(|(warp, _)| warp.cut_files()),
+        )
     }
     /// Those, and what a stretched clip was made from.
     pub(super) fn sources(&self) -> impl Iterator<Item = (&Path, Option<&str>)> {
-        self.needs()
-            .chain(self.props.warp.iter().flat_map(|w| w.files()))
+        self.needs().chain(
+            self.props
+                .warp
+                .iter()
+                .flat_map(|w| w.files().chain(w.cut_files())),
+        )
     }
     pub(super) fn sources_mut(
         &mut self,
