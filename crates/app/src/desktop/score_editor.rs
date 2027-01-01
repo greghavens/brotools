@@ -2,7 +2,9 @@
 //! Editor with another view, so tools, keys and commands are the same.
 use super::*;
 use brotools_engine::midi::Score;
-use brotools_engine::notation::{self, Clef, Look, Piece, ScoreSetup, Sound, Spans, Time, WHOLE};
+use brotools_engine::notation::{
+    self, Clef, Long, Look, Piece, ScoreSetup, Sound, Spacing, Spans, Time, WHOLE,
+};
 use egui::{Button, Pos2, RichText};
 use midi_editor::Editor;
 use roll::{Did, Id, Pane, Rows, Value};
@@ -14,16 +16,21 @@ use std::{
     ops::Range,
 };
 
-/// The space between two lines of a staff, in points of the page.
+mod print;
+
+/// The space between two lines of a staff. All of a page is measured by it, and staves of
+/// another size make the page larger or smaller.
 const SPACE: f32 = 6.;
-const MARGIN: f32 = 40.;
-/// Between the lowest lines of two staves, and between two systems.
-const STAFF: f32 = 11. * SPACE;
-const SYSTEM: f32 = 15. * SPACE;
 /// Between two pages.
 const GAP: f32 = 14.;
 /// Empty bars behind the last note, where the score is not ended.
 const EMPTY: usize = 8;
+/// Where the composer ends below the margin, in points.
+const HEAD: f32 = 42.;
+/// What can be set, in points.
+const STAFF_SIZE: Range<f32> = 8.0..100.0;
+const APART: Range<f32> = 0.0..300.0;
+const MARGINS: Range<f32> = 0.0..200.0;
 const MOST_BARS: usize = 20_000;
 const PAPER: C = C::from_rgb(250, 249, 245);
 const INK: C = C::from_rgb(20, 20, 24);
@@ -84,6 +91,15 @@ struct Pages {
     staves: Vec<Stave>,
     systems: Vec<System>,
     size: egui::Vec2,
+    /// How large all of that is in points.
+    scale: f32,
+    /// Top, bottom, left and right.
+    margins: [f32; 4],
+    /// Between the lowest lines of two staves, and of two systems.
+    staff: f32,
+    system: f32,
+    /// From the lowest line of the composer to the first staff.
+    title: f32,
     count: usize,
     /// There are more bars than are shown.
     cut: bool,
@@ -101,6 +117,9 @@ pub(super) struct Sheet {
     /// The file is written once the pages are up to date.
     export: bool,
     draft: Option<Draft>,
+    /// Score Setup and Print Score were asked for.
+    pub asks: [bool; 2],
+    print: Option<print::Print>,
     /// The system that was played last, which the view has followed.
     played: Option<usize>,
 }
@@ -208,13 +227,13 @@ impl Pages {
         same && song && self.seen == *seen && !self.bars.is_empty()
     }
     fn new(doc: &Session, score: &Score, bars: &Bars, seen: Seen) -> Self {
-        let setup = &seen.setup;
-        let (wide, high) = if setup.a4 { (595., 842.) } else { (612., 792.) };
-        let size = if setup.landscape {
-            vec2(high, wide)
-        } else {
-            vec2(wide, high)
-        };
+        let [wide, high] = seen.setup.page().1;
+        let space = &seen.setup.spacing;
+        let points = |n: u32, range: Range<f32>| (n as f32 / 100.).clamp(range.start, range.end);
+        let scale = points(space.staff, STAFF_SIZE) / (4. * SPACE);
+        let apart = |n: u32| points(n, APART) / scale;
+        let [staff, system] = [space.staves, space.systems].map(|n| apart(n) + 4. * SPACE);
+        let margins = space.margins.map(|n| points(n, MARGINS) / scale);
         let midi = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
         let events = midi.map(|m| m.events.clone()).collect::<Vec<_>>();
         let song = doc.song.iter().flat_map(|s| &s.events);
@@ -335,7 +354,12 @@ impl Pages {
             bars: all,
             staves,
             systems: vec![],
-            size,
+            size: vec2(wide, high) / scale,
+            scale,
+            margins,
+            staff,
+            system,
+            title: apart(space.title),
             count: 1,
             cut,
             seen,
@@ -388,14 +412,18 @@ impl Pages {
             (self.bars[n].lead, self.bars[n].wide) = (lead, wide);
         }
         let titled = !self.seen.setup.title.is_empty() || !self.seen.setup.composer.is_empty();
-        let deep = self.staves.len().max(1) as f32 * STAFF + SYSTEM - STAFF;
-        let right = self.size.x - MARGIN;
-        let head = if titled { 70. } else { 10. };
-        let (mut page, mut top) = (0, MARGIN + head + 7. * SPACE);
+        let deep = self.staves.len().max(1) as f32 * self.staff + self.system - self.staff;
+        let [above, under, before, behind] = self.margins;
+        let right = self.size.x - behind;
+        let head = match titled {
+            true => HEAD / self.scale + self.title - 3. * SPACE,
+            false => 10.,
+        };
+        let (mut page, mut top) = (0, above + head + 7. * SPACE);
         let mut first = 0;
         while first < self.bars.len() {
             let names = if first == 0 { 64. } else { 0. };
-            let left = MARGIN + names + self.begins(first);
+            let left = before + names + self.begins(first);
             let room = right - left;
             let (mut lead, mut wide, mut last) = (0., 0., first);
             while let Some(bar) = self.bars.get(last) {
@@ -407,8 +435,8 @@ impl Pages {
             }
             if !self.systems.is_empty() {
                 top += deep;
-                if top + deep - SYSTEM + 5. * SPACE > self.size.y - MARGIN {
-                    (page, top) = (page + 1, MARGIN + 7. * SPACE);
+                if top + deep - self.system + 5. * SPACE > self.size.y - under {
+                    (page, top) = (page + 1, above + 7. * SPACE);
                 }
             }
             let fill = ((room - lead) / wide).max(0.1);
@@ -427,7 +455,54 @@ impl Pages {
         }
         self.count = page + 1;
         // Many staves make a page longer rather than disappear.
-        self.size.y = self.size.y.max(MARGIN * 2. + head + deep);
+        self.size.y = self.size.y.max(above + under + head + deep);
+    }
+    /// What is on a page beside the music. Its texts have sizes of their own.
+    fn paper(&self, p: &egui::Painter, corner: Pos2, page: usize, zoom: f32) {
+        let paper = Rect::from_min_size(corner, self.size * self.scale * zoom);
+        p.rect_filled(paper, 0., PAPER);
+        let font = |size: f32| FontId::proportional(size * zoom);
+        let [above, under, _, behind] = self.margins.map(|m| m * self.scale);
+        let foot = paper.center_bottom() - vec2(0., under / 2.) * zoom;
+        p.text(foot, Align2::CENTER_CENTER, page + 1, font(8.), INK);
+        if page == 0 {
+            let setup = &self.seen.setup;
+            let top = paper.center_top() + vec2(0., above) * zoom;
+            p.text(top, Align2::CENTER_TOP, &setup.title, font(20.), INK);
+            let at = paper.right_top() + vec2(-behind, above + 30.) * zoom;
+            p.text(at, Align2::RIGHT_TOP, &setup.composer, font(10.), INK);
+        }
+    }
+    /// The pages as they are shown, but black on white.
+    fn pdf(&self) -> Vec<u8> {
+        // Texts stand on whole dots, which are small then.
+        const FINE: f32 = 8.;
+        let size = self.size * self.scale;
+        let setup = &self.seen.setup;
+        let mut out = pdf::Pdf::new(size, FINE, [(INK, C::BLACK), (PAPER, C::WHITE)]);
+        let ctx = egui::Context::default();
+        for page in 0..self.count {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size * FINE)),
+                ..Default::default()
+            };
+            let drawn = ctx.run(input, |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                self.paper(&p, Pos2::ZERO, page, FINE);
+                for system in self.systems.iter().filter(|s| s.page == page) {
+                    let view = View {
+                        pages: self,
+                        system,
+                        edges: self.edges(system),
+                        page: Pos2::ZERO,
+                        zoom: FINE * self.scale,
+                    };
+                    view.paint(&p, &BTreeSet::new());
+                }
+            });
+            out.page(drawn.shapes.iter().map(|s| &s.shape));
+        }
+        out.finish(&setup.title, &setup.composer)
     }
     /// The voices of a staff in a bar: those that have notes, or one with a rest.
     fn engraved(&self, stave: &Stave, bar: usize) -> Vec<Vec<Piece>> {
@@ -479,7 +554,7 @@ impl View<'_> {
         self.page + vec2(x, y) * self.zoom
     }
     fn low(&self, stave: usize) -> f32 {
-        self.system.top + stave as f32 * STAFF
+        self.system.top + stave as f32 * self.pages.staff
     }
     /// The place on the page of a part of a bar.
     fn across(&self, bar: usize, part: f32) -> f32 {
@@ -517,14 +592,19 @@ impl View<'_> {
     fn area(&self) -> Rect {
         let low = self.low(self.pages.staves.len().max(1) - 1);
         Rect::from_min_max(
-            self.spot(MARGIN, self.system.top - 9. * SPACE),
-            self.spot(self.pages.size.x - MARGIN / 2., low + 5. * SPACE),
+            self.spot(self.pages.margins[2], self.system.top - 9. * SPACE),
+            self.spot(
+                self.pages.size.x - self.pages.margins[3] / 2.,
+                low + 5. * SPACE,
+            ),
         )
     }
     /// The staff that this place is nearest to.
     fn stave(&self, y: f32) -> usize {
         let y = (y - self.page.y) / self.zoom;
-        let n = ((y - self.system.top + 2. * SPACE) / STAFF).round().max(0.) as usize;
+        let n = ((y - self.system.top + 2. * SPACE) / self.pages.staff)
+            .round()
+            .max(0.) as usize;
         n.min(self.pages.staves.len().saturating_sub(1))
     }
     fn ruled(&self, stave: usize, heads: HashMap<Id, Pos2>) -> Ruled {
@@ -569,7 +649,8 @@ impl View<'_> {
         let right = *self.edges.last().unwrap_or(&system.left);
         let first = system.bars.start;
         let names = if first == 0 { 64. } else { 0. };
-        let left = MARGIN + names;
+        let before = pages.margins[2];
+        let left = before + names;
         let count = pages.staves.len();
         for (s, stave) in pages.staves.iter().enumerate() {
             let low = self.low(s);
@@ -590,7 +671,7 @@ impl View<'_> {
             if first == 0 && !stave.name.is_empty() {
                 let font = FontId::proportional(8. * self.zoom);
                 let galley = p.layout(stave.name.clone(), font, INK, 58. * self.zoom);
-                let at = self.spot(MARGIN, low - 2. * SPACE) - vec2(0., galley.size().y / 2.);
+                let at = self.spot(before, low - 2. * SPACE) - vec2(0., galley.size().y / 2.);
                 p.galley(at, galley, INK);
             }
             // Where ties begin whose other end is still to come.
@@ -628,7 +709,11 @@ impl View<'_> {
                     .staves
                     .get(s + 1)
                     .is_some_and(|n| n.track == stave.track);
-                let below = if next { low + STAFF - 4. * SPACE } else { low };
+                let below = if next {
+                    low + pages.staff - 4. * SPACE
+                } else {
+                    low
+                };
                 let line = |x: f32, wide: f32| {
                     let stroke = Stroke::new((wide * space).max(0.6), INK);
                     let y = low - 4. * SPACE;
@@ -975,18 +1060,22 @@ impl Studio {
         if std::mem::take(&mut sheet.export) {
             self.export_score(&sheet.pages);
         }
+        let [setup, print] = std::mem::take(&mut sheet.asks);
+        if let Some(doc) = self.doc.as_ref().filter(|_| setup) {
+            sheet.draft = Some(Draft::Setup(doc.grouping.score.clone()));
+        }
+        if print {
+            sheet.print = self.ask_print(ui.ctx(), &sheet.pages);
+        }
         self.score_draft(ui.ctx(), &mut sheet);
+        self.print_score(ui.ctx(), &mut sheet);
         ed.sheet = Some(sheet);
     }
     fn score_bar(&mut self, ui: &mut egui::Ui, bar: Rect, ed: &mut Editor, sheet: &mut Sheet) {
         ui.painter().rect_filled(bar, 0., PANEL);
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(6., 2.))));
         inner.horizontal_centered(|ui| {
-            if ui.button("Score Setup…").clicked()
-                && let Some(doc) = &self.doc
-            {
-                sheet.draft = Some(Draft::Setup(doc.grouping.score.clone()));
-            }
+            sheet.asks[0] |= ui.button("Score Setup…").clicked();
             let track = ed.pencil.first().or(ed.shown.first()).copied();
             let settings = Button::new("Track Settings…");
             if ui.add_enabled(track.is_some(), settings).clicked() {
@@ -995,6 +1084,8 @@ impl Studio {
             ui.checkbox(&mut sheet.ended, "Double Bar");
             let export = Button::new("Export MusicXML…");
             sheet.export = ui.add_enabled(!ed.shown.is_empty(), export).clicked();
+            let print = Button::new("Print Score…").shortcut_text("Ctrl+P");
+            sheet.asks[1] |= ui.add_enabled(!ed.shown.is_empty(), print).clicked();
             ui.separator();
             for (name, by) in [("−", 0.8), ("+", 1.25)] {
                 let press = ui.button(name);
@@ -1044,13 +1135,13 @@ impl Studio {
         if !sheet.pages.fits(doc, &seen) {
             sheet.pages = Pages::new(doc, &self.score, &bars, seen);
         }
-        let zoom = ed.scale();
+        let zoom = ed.scale() * sheet.pages.scale;
         let now = self.editors.insertion(self.cursor, &bars);
         let playing = self.playback.is_some() && !self.paused;
         let system = sheet.pages.system_at(now);
         let follows = playing && ed.follows() && system != sheet.played;
         sheet.played = system.filter(|_| playing);
-        let pages = &sheet.pages;
+        let (pages, asks) = (&sheet.pages, &mut sheet.asks);
         let step = pages.size.y * zoom + GAP;
         let whole = vec2(
             pages.size.x * zoom + 2. * GAP,
@@ -1078,17 +1169,7 @@ impl Studio {
                 if !paper.intersects(seen) {
                     continue;
                 }
-                p.rect_filled(paper, 0., PAPER);
-                let font = |size: f32| FontId::proportional(size * zoom);
-                let foot = paper.center_bottom() - vec2(0., MARGIN / 2.) * zoom;
-                p.text(foot, Align2::CENTER_CENTER, page + 1, font(8.), INK);
-                if page == 0 {
-                    let setup = &pages.seen.setup;
-                    let top = paper.center_top() + vec2(0., MARGIN) * zoom;
-                    p.text(top, Align2::CENTER_TOP, &setup.title, font(20.), INK);
-                    let at = paper.right_top() + vec2(-MARGIN, MARGIN + 30.) * zoom;
-                    p.text(at, Align2::RIGHT_TOP, &setup.composer, font(10.), INK);
-                }
+                pages.paper(&p, corner(page), page, zoom / pages.scale);
             }
             let views = pages.systems.iter().map(|system| View {
                 pages,
@@ -1162,7 +1243,16 @@ impl Studio {
                 let spot = ed.mode == tools::Mode::Spot;
                 did.extend(ed.hand.touch(ui, &press, &pane, spot));
             }
-            egui::Popup::context_menu(&press).show(|ui| menu(ui, ed));
+            egui::Popup::context_menu(&press).show(|ui| {
+                for (ask, name) in asks.iter_mut().zip(["Score Setup…", "Print Score…"]) {
+                    if ui.button(name).clicked() {
+                        *ask = true;
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                menu(ui, ed);
+            });
         });
         did
     }
@@ -1187,8 +1277,16 @@ impl Studio {
                         }
                         ui.label("Page Size:");
                         ui.horizontal(|ui| {
-                            ui.radio_value(&mut own.a4, false, "Letter");
-                            ui.radio_value(&mut own.a4, true, "A4");
+                            for (name, long, a4) in [
+                                ("Letter", None, false),
+                                ("Legal", Some(Long::Legal), false),
+                                ("Tabloid", Some(Long::Tabloid), false),
+                                ("A4", None, true),
+                            ] {
+                                if ui.radio(own.page().0 == name, name).clicked() {
+                                    (own.long, own.a4) = (long, a4);
+                                }
+                            }
                         });
                         ui.end_row();
                         ui.label("Orientation:");
@@ -1197,6 +1295,7 @@ impl Studio {
                             ui.radio_value(&mut own.landscape, true, "Landscape");
                         });
                         ui.end_row();
+                        spacing_rows(ui, &mut own.spacing);
                     });
                 }
                 Draft::Track(track, own) => {
@@ -1309,6 +1408,51 @@ fn sign_columns<'a>(heads: impl Iterator<Item = &'a notation::Head>) -> HashMap<
         out.insert(head.id, column);
     }
     out
+}
+fn spacing_rows(ui: &mut egui::Ui, own: &mut Spacing) {
+    let (unit, each) = match own.millimeters {
+        true => (" mm", 72. / 25.4),
+        false => (" in", 72.),
+    };
+    let entry = |ui: &mut egui::Ui, value: &mut u32, range: &Range<f32>| {
+        let mut shown = f64::from(*value) / 100. / each;
+        let range = f64::from(range.start) / each..=f64::from(range.end) / each;
+        let (speed, digits) = if unit == " mm" { (0.1, 1) } else { (0.01, 2) };
+        let drag = egui::DragValue::new(&mut shown).range(range).speed(speed);
+        let press = ui.add(drag.fixed_decimals(digits).suffix(unit));
+        if press.changed() {
+            *value = (shown * each * 100.).round() as u32;
+        }
+        press
+    };
+    for (name, value, range) in [
+        ("Staff Size:", &mut own.staff, STAFF_SIZE),
+        ("Between Staves:", &mut own.staves, APART),
+        ("Between Systems:", &mut own.systems, APART),
+        ("Below Title and Composer:", &mut own.title, APART),
+    ] {
+        let label = ui.label(name);
+        entry(ui, value, &range).labelled_by(label.id);
+        ui.end_row();
+    }
+    ui.label("Page Margins:");
+    egui::Grid::new("margins").show(ui, |ui| {
+        let names = ["Top", "Bottom", "Left", "Right"];
+        for (n, (name, value)) in names.into_iter().zip(&mut own.margins).enumerate() {
+            let label = ui.label(name);
+            entry(ui, value, &MARGINS).labelled_by(label.id);
+            if n % 2 == 1 {
+                ui.end_row();
+            }
+        }
+    });
+    ui.end_row();
+    ui.label("Units:");
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut own.millimeters, false, "Inches");
+        ui.radio_value(&mut own.millimeters, true, "Millimeters");
+    });
+    ui.end_row();
 }
 fn look_rows(ui: &mut egui::Ui, own: &mut Look) {
     egui::ComboBox::from_label("Clef")
