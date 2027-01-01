@@ -152,9 +152,10 @@ impl Session {
                     }
                 }
             }
-            let path = &mut doc.grouping.listen.path;
-            if let Some(to) = path.as_ref().and_then(|p| names.get(p)) {
-                path.clone_from(to);
+            for path in [&mut doc.grouping.listen.path, &mut doc.grouping.audition] {
+                if let Some(to) = path.as_ref().and_then(|p| names.get(p)) {
+                    path.clone_from(to);
+                }
             }
             doc.outputs = new.iter().map(|(_, o)| o.clone()).collect();
             doc.check_mix()
