@@ -477,6 +477,7 @@ fn the_menu_hides_and_shows_groups() {
         ("Output Meters", Part::Meters),
         ("MIDI Input Display", Part::Input),
         ("Learn", Part::Learn),
+        ("Renderer", Part::Renderer),
     ] {
         let shown = bar.frame(vec![]);
         bar.click(place(&shown, name));
@@ -588,6 +589,7 @@ fn a_group_that_reaches_the_menu_button_wraps() {
                 | Part::Meters
                 | Part::Input
                 | Part::Learn
+                | Part::Renderer
         );
         assert_eq!(places.list[1].1.top() > 0., below, "{}", group.id);
     }
