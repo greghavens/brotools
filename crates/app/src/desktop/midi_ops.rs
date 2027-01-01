@@ -1423,7 +1423,7 @@ impl Studio {
             Err(e) => self.status = format!("Error · {e}"),
         }
     }
-    fn note_area(&self) -> Result<(BTreeSet<usize>, Range<u64>)> {
+    pub(super) fn note_area(&self) -> Result<(BTreeSet<usize>, Range<u64>)> {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let own = self.span.as_ref().zip(self.time_range());
         let (span, range) = own.ok_or("select notes on a MIDI track first")?;
