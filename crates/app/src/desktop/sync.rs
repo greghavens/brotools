@@ -14,7 +14,7 @@ use brotools_surface::{
 };
 use serde_json::{Value, json};
 use std::sync::{
-    Mutex, PoisonError,
+    Mutex, PoisonError, Weak,
     atomic::AtomicBool,
     mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
 };
@@ -261,23 +261,26 @@ struct Worker {
     say: SyncSender<Vec<u8>>,
     board: Arc<Mutex<Board>>,
     stop: Arc<AtomicBool>,
-    /// The machine that it serves: its port and its number.
-    to: (String, u8),
+    /// The port of its machine.
+    to: String,
 }
 impl Worker {
-    fn start(setup: Setup, mail: Mail, ctx: egui::Context) -> Result<Self> {
+    fn start(setup: Setup, others: Vec<Weak<AtomicBool>>, ctx: egui::Context) -> Result<Self> {
         let (tell, heard) = sync_channel(1024);
         let (say, said) = sync_channel(64);
         let board = Arc::new(Mutex::new(Board {
-            mail,
+            mail: Mail::new(setup.master_id),
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (theirs, ended) = (board.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("timecode".into());
-        let to = (setup.master_port.clone(), setup.master_id);
+        let to = setup.master_port.clone();
         thread.spawn(move || {
-            let mut machines = Port::new();
+            let mut machines = Machines {
+                port: Port::new(),
+                others,
+            };
             run(&setup, &tell, &said, &theirs, &ended, &ctx, &mut machines);
             // Nobody lets go of a machine that may still record.
             while open(&theirs).mail.owes() {
@@ -304,6 +307,12 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
     }
+}
+/// An older thread, which ends once it owes its machine nothing.
+struct Leaving {
+    board: Arc<Mutex<Board>>,
+    thread: Weak<AtomicBool>,
+    to: String,
 }
 /// One port that is opened again and again until it is there.
 struct Port<T> {
@@ -344,11 +353,20 @@ impl Port<Output> {
         self.lost |= self.open.is_none();
     }
 }
+/// The port of a machine, and the older threads that may still have it. Each of those
+/// sends what it owes before it ends, and only then another one takes the port.
+struct Machines {
+    port: Port<Output>,
+    others: Vec<Weak<AtomicBool>>,
+}
 /// Sends the machine all there is for it, one after the other, as an end can come between.
-fn deliver(setup: &Setup, machines: &mut Port<Output>, board: &Mutex<Board>) {
-    machines.look(setup.master && !setup.master_port.is_empty(), || {
-        Output::open(&setup.master_port)
-    });
+fn deliver(setup: &Setup, machines: &mut Machines, board: &Mutex<Board>) {
+    let free = machines.others.iter().all(|o| o.strong_count() == 0);
+    let machines = &mut machines.port;
+    machines.look(
+        free && setup.master && !setup.master_port.is_empty(),
+        || Output::open(&setup.master_port),
+    );
     loop {
         if machines.open.is_none() {
             return open(board).mail.absent();
@@ -374,7 +392,7 @@ fn run(
     board: &Mutex<Board>,
     stop: &AtomicBool,
     ctx: &egui::Context,
-    machines: &mut Port<Output>,
+    machines: &mut Machines,
 ) {
     let mut input = Port::<Input>::new();
     let mut code = Port::<Output>::new();
@@ -401,10 +419,10 @@ fn run(
         deliver(setup, machines, board);
         let (source, anew) = {
             let mut board = open(board);
-            let errors = [&input.error, &code.error, &machines.error];
+            let errors = [&input.error, &code.error, &machines.port.error];
             board.errors = errors.into_iter().flatten().cloned().collect();
-            board.machine = machines.error.clone();
-            for port in [&mut code, machines] {
+            board.machine = machines.port.error.clone();
+            for port in [&mut code, &mut machines.port] {
                 board.anew |= port.open.is_some() && std::mem::take(&mut port.lost);
             }
             (board.source.clone(), board.anew)
@@ -537,7 +555,7 @@ pub(super) struct Sync {
     told: Told,
     pub deck: Deck,
     /// Older threads, which still owe a machine its end.
-    leaving: Vec<Arc<Mutex<Board>>>,
+    leaving: Vec<Leaving>,
     /// Where the player of what begins now starts, and how much passes before that.
     start: Option<(u64, u64)>,
     #[cfg(test)]
@@ -555,18 +573,20 @@ impl Sync {
     fn connect(&mut self, ctx: &egui::Context) {
         self.leave_machine();
         self.deck.on &= self.setup.master;
-        let mut mail = Mail::new(self.setup.master_id);
         if let Some(old) = self.worker.take() {
-            let (port, last) = &old.to;
-            // Two threads cannot both have the port.
-            if self.setup.master && *port == self.setup.master_port && *last == self.setup.master_id
-            {
-                mail = old.board().mail.handed_on(self.setup.master_id);
-            }
-            self.leaving.push(old.board.clone());
+            self.leaving.push(Leaving {
+                board: old.board.clone(),
+                thread: Arc::downgrade(&old.stop),
+                to: old.to.clone(),
+            });
         }
+        let same = self
+            .leaving
+            .iter()
+            .filter(|l| l.to == self.setup.master_port);
+        let others = same.map(|l| l.thread.clone()).collect();
         if !self.setup.is_idle() {
-            match Worker::start(self.setup.clone(), mail, ctx.clone()) {
+            match Worker::start(self.setup.clone(), others, ctx.clone()) {
                 Ok(worker) => self.worker = Some(worker),
                 Err(e) => self.trouble = e.to_string(),
             }
@@ -711,7 +731,8 @@ impl Drop for Sync {
     /// The end of all. A machine that is there is told first.
     fn drop(&mut self) {
         self.leave_machine();
-        let all = self.worker.iter().map(|w| &w.board).chain(&self.leaving);
+        let all = self.worker.iter().map(|w| &w.board);
+        let all = all.chain(self.leaving.iter().map(|l| &l.board));
         let all = all.cloned().collect::<Vec<_>>();
         self.worker = None;
         let until = Instant::now() + Duration::from_millis(500);
@@ -731,10 +752,7 @@ impl Studio {
             self.action(Action::Stop);
         }
         self.sync.leave_machine();
-        self.sync.deck = Deck {
-            on: on && self.sync.setup.master,
-            ..Default::default()
-        };
+        (self.sync.deck.on, self.sync.deck.halts) = (on && self.sync.setup.master, false);
     }
     /// The choice at the Online button.
     pub(super) fn transport_choice(&mut self, ui: &mut egui::Ui) {
@@ -867,13 +885,14 @@ impl Studio {
     /// Tells what did not get through to a machine.
     fn hear_of_machines(&mut self) {
         let sync = &mut self.sync;
+        sync.with_deck(Deck::hear);
         let own = sync.worker.as_ref().and_then(|w| w.board().mail.told());
-        if own.is_some() {
-            (sync.deck.state, sync.deck.ready) = (State::Rests, false);
-        }
         // Their threads let go of them at the end.
-        sync.leaving.retain(|b| Arc::strong_count(b) > 1);
-        let old = sync.leaving.iter().filter_map(|b| open(b).mail.told());
+        sync.leaving.retain(|l| l.thread.strong_count() > 0);
+        let old = sync
+            .leaving
+            .iter()
+            .filter_map(|l| open(&l.board).mail.told());
         let all = old.chain(own).collect::<Vec<_>>();
         if all.contains(&true) {
             self.status = "Error · the machine could not be told to stop, and may still record. \
