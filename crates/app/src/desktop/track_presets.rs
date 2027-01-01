@@ -1,0 +1,282 @@
+//! Named track bundles. Use the session import preview to show routing and media changes.
+use super::*;
+use std::thread;
+use std::{collections::BTreeSet, fs, ops::Range, path::Path, sync::Arc};
+
+#[derive(Default)]
+pub(super) struct Presets {
+    category: String,
+    name: String,
+    tags: String,
+    query: String,
+    members: bool,
+    audio: bool,
+    midi: bool,
+    range: bool,
+    items: Vec<(String, PathBuf)>,
+    error: String,
+}
+fn home(root: &Path) -> Result<PathBuf> {
+    if root.as_os_str().is_empty() {
+        return Err("Choose a settings folder first".into());
+    }
+    let base = root
+        .parent()
+        .filter(|_| root.ends_with("Plug-In Settings"))
+        .unwrap_or(root);
+    Ok(base.join("Track Presets"))
+}
+fn catalog(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let shelf = home(root)?;
+    let mut out = Vec::new();
+    if !shelf.try_exists()? {
+        return Ok(out);
+    }
+    for category in fs::read_dir(shelf)? {
+        let category = category?;
+        if !category.file_type()?.is_dir() {
+            continue;
+        }
+        for item in fs::read_dir(category.path())? {
+            let item = item?;
+            if !item.file_type()?.is_dir() || item.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = item.path().join("Tracks.brotools");
+            if !path.is_file() {
+                continue;
+            }
+            let tags = fs::read_to_string(item.path().join("Tags.txt")).unwrap_or_default();
+            let label = format!(
+                "{} / {}   {}",
+                category.file_name().to_string_lossy(),
+                item.file_name().to_string_lossy(),
+                tags
+            );
+            out.push((label, path));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+impl Presets {
+    pub(super) fn extract(
+        &self,
+        mut doc: Session,
+        mut selected: BTreeSet<usize>,
+        range: Option<Range<u64>>,
+    ) -> Result<Session> {
+        if selected.is_empty() {
+            return Err("Select tracks first".into());
+        }
+        if self.members {
+            for i in selected.clone() {
+                selected.extend(doc.members(i));
+            }
+        }
+        for row in doc.session_rows() {
+            if row.tracks.iter().any(|i| selected.contains(i)) {
+                selected.extend(row.tracks);
+                selected.extend(row.lanes);
+            }
+        }
+        let gone = (0..doc.tracks.len())
+            .filter(|i| !selected.contains(i))
+            .collect::<BTreeSet<_>>();
+        if !gone.is_empty() {
+            doc.delete_tracks(&gone, false)?;
+        }
+        if doc.tracks.is_empty() {
+            return Err("No tracks to save".into());
+        }
+        doc.loose.clear();
+        doc.locations.clear();
+        doc.video = None;
+        doc.grouping.project_notes = Arc::default();
+        doc.minimum_frames = None;
+        let mut shown = Vec::new();
+        for (i, t) in doc.tracks.iter_mut().enumerate() {
+            if t.frozen.is_some() {
+                return Err("Unfreeze tracks before making a preset".into());
+            }
+            if let Some(keys) = &mut t.midi {
+                if !self.midi {
+                    t.clips.clear();
+                    t.props.notes_end = None;
+                    Arc::make_mut(&mut keys.events).retain(|e| e.status == 0xff);
+                } else if self.range {
+                    shown.push((i, t.props.note_clips));
+                    t.props.note_clips = true;
+                }
+            } else if !self.audio {
+                t.clips.clear();
+            }
+        }
+        if self.range {
+            let r = range
+                .filter(|r| !r.is_empty())
+                .ok_or("Select an edit range first")?;
+            if doc.tracks.iter().any(|t| t.props.aside) {
+                return Err("Choose the main playlist alone for an edit-range preset".into());
+            }
+            doc.settle_note_clips(None)?;
+            let before = doc.clone();
+            let all = (0..doc.tracks.len()).collect();
+            let end = doc.end()?;
+            if end > r.end {
+                doc.clear_range(&all, r.end..end, false)?;
+            }
+            if r.start > 0 {
+                doc.clear_range(&all, 0..r.start, false)?;
+            }
+            doc.settle_note_clips(Some(&before))?;
+            for (i, was) in shown {
+                doc.tracks[i].props.note_clips = was;
+            }
+        }
+        doc.loose.clear();
+        Ok(doc)
+    }
+    fn destination(&self, root: &Path) -> Result<PathBuf> {
+        let category = templates::file_name(&self.category)?;
+        let name = templates::file_name(&self.name)?;
+        let to = home(root)?.join(category).join(name);
+        if to.try_exists()? {
+            return Err("A preset with this name already exists".into());
+        }
+        Ok(to)
+    }
+}
+fn publish(
+    doc: &Session,
+    project: &Path,
+    pool: &MediaPool,
+    to: &Path,
+    tags: &str,
+) -> Result<PathBuf> {
+    let parent = to.parent().ok_or("missing preset category")?;
+    fs::create_dir_all(parent)?;
+    let stage = tempfile::tempdir_in(parent)?;
+    let bundle = stage.path().join("Bundle");
+    doc.collect_as(project, &bundle, "Tracks.brotools", None, Some(pool))?;
+    fs::write(bundle.join("Tags.txt"), tags)?;
+    brotools_engine::publish_folder(&bundle, to)?;
+    Ok(to.join("Tracks.brotools"))
+}
+impl Studio {
+    pub(super) fn open_track_presets(&mut self) {
+        let mut state = Presets {
+            category: "My Tracks".into(),
+            ..Default::default()
+        };
+        match catalog(self.rack.shelf.root()) {
+            Ok(v) => state.items = v,
+            Err(e) => state.error = e.to_string(),
+        }
+        self.track_presets = Some(state);
+    }
+    fn save_tracks(&mut self, w: &Presets) -> Result<()> {
+        if self.collection.is_some() || self.taken() {
+            return Err("Finish the current operation first".into());
+        }
+        self.commit_pending_mix();
+        let to = w.destination(self.rack.shelf.root())?;
+        let mut doc = self.doc.clone().ok_or("Open a session")?;
+        let selected = self.chosen();
+        let range = self.time_range();
+        let capture = self.hosts.capture(&doc);
+        let from = self.path.clone();
+        let pool = self.pool.clone();
+        let options = Presets {
+            audio: w.audio,
+            midi: w.midi,
+            members: w.members,
+            range: w.range,
+            ..Default::default()
+        };
+        let tags = w.tags.clone();
+        let job = move || {
+            capture.note(&mut doc, "Track Preset");
+            options
+                .extract(doc, selected, range)
+                .and_then(|tracks| publish(&tracks, &from, &pool, &to, &tags))
+                .map_err(|e| e.to_string())
+        };
+        self.collection = Some(
+            thread::Builder::new()
+                .name("track preset".into())
+                .spawn(job)?,
+        );
+        self.status = "Saving track preset".into();
+        Ok(())
+    }
+    pub(super) fn track_presets_window(&mut self, ctx: &egui::Context) {
+        let Some(mut w) = self.track_presets.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut recall = None;
+        egui::Window::new("Track Presets")
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.heading("Recall tracks");
+                ui.add(egui::TextEdit::singleline(&mut w.query).hint_text("Category, name or tag"));
+                let search = w.query.to_lowercase();
+                egui::ScrollArea::vertical()
+                    .max_height(175.)
+                    .show(ui, |ui| {
+                        for (label, path) in &w.items {
+                            if label.to_lowercase().contains(&search)
+                                && ui.selectable_label(false, label).clicked()
+                            {
+                                recall = Some(path.clone());
+                            }
+                        }
+                        if w.items.is_empty() {
+                            ui.label("No saved track presets.");
+                        }
+                    });
+                ui.separator();
+                ui.heading("Save selected tracks");
+                for (label, value) in [
+                    ("Category", &mut w.category),
+                    ("Name", &mut w.name),
+                    ("Tags", &mut w.tags),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        ui.text_edit_singleline(value);
+                    });
+                }
+                ui.checkbox(&mut w.members, "Include folder members");
+                ui.checkbox(&mut w.audio, "Include audio clips");
+                ui.checkbox(&mut w.midi, "Include MIDI clips");
+                ui.checkbox(&mut w.range, "Limit clips to edit selection");
+                ui.label("Audio clips copy their complete source files.");
+                save = ui
+                    .add_enabled(
+                        !self.chosen().is_empty(),
+                        egui::Button::new("Save Track Preset"),
+                    )
+                    .clicked();
+                if !w.error.is_empty() {
+                    ui.colored_label(C::LIGHT_RED, &w.error);
+                }
+            });
+        let done = if save {
+            self.save_tracks(&w)
+        } else if let Some(path) = recall {
+            self.recall_tracks(path)
+        } else {
+            if open {
+                self.track_presets = Some(w);
+            }
+            return;
+        };
+        if let Err(e) = done {
+            w.error = e.to_string();
+            self.track_presets = Some(w);
+        }
+    }
+}
