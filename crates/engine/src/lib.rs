@@ -16,7 +16,7 @@ mod clip_gain;
 pub use clip_gain::{Bypassed, CopiedGain};
 mod clips;
 pub use carry::Carry;
-pub use clips::{ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
+pub use clips::{ClipEffects, ClipProps, Clips, Lock, Locked, MAX_CLIP_GAIN};
 mod commit;
 pub use commit::{Bounce, Commit, Committed, Format, Source as CommitSource};
 mod masters;
@@ -653,6 +653,19 @@ impl Session {
                     .as_ref()
                     .map_or(audio.len(), |r| r.len().min(audio.len()));
                 let stop = validate_played(t, c, length as u64)?;
+                let (audio, right) = match c.props.effects.as_deref() {
+                    Some(fx) if !fx.bypass => (
+                        pool.processed_clip(
+                            &audio,
+                            right.as_ref(),
+                            c.props.channel,
+                            self.sample_rate,
+                            fx,
+                        )?,
+                        None,
+                    ),
+                    _ => (audio, right),
+                };
                 // A group or loop may go on in silence after its last clip.
                 let last = stop.max(c.span().end);
                 end = end.max(last.saturating_sub(t.routing.lead as u64));
@@ -963,6 +976,9 @@ fn validate_region(t: &Track, c: &Clip, shortest: u64) -> Result<u64> {
 }
 /// The same for how long that is itself.
 fn validate_played(t: &Track, c: &Clip, len: u64) -> Result<u64> {
+    if let Some(fx) = &c.props.effects {
+        fx.validate()?;
+    }
     let gain = t.gain * c.gain;
     if !gain.is_finite()
         || c.frames == 0
