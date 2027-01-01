@@ -13,6 +13,7 @@ mod codec;
 mod command8;
 mod console;
 mod digi;
+mod diginet;
 mod driver;
 mod generic;
 mod hui;
