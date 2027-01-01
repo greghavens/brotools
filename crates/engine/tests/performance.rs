@@ -135,7 +135,7 @@ fn velocities_change_in_every_way() -> Result<()> {
     let selection = all(&doc);
     doc.mute_notes(&selection, true)?;
     doc.settle_note_clips(Some(&before))?;
-    assert!(notes(&doc.heard()?).is_empty());
+    assert!(notes(doc.heard()?.as_ref()).is_empty());
     assert_eq!(notes(&doc), notes(&before));
     assert_eq!(doc.end()?, before.end()?);
     assert_eq!(doc.tracks[0].clips.len(), before.tracks[0].clips.len());
