@@ -1166,7 +1166,10 @@ impl Studio {
         });
         // The plug-ins have followed the edited session, and now go back.
         let (end, score, peaks) = made.inspect_err(|_| self.hosts.follow(self.doc.as_ref()))?;
-        let carry = carry && !self.paused && self.playback.is_some();
+        let carry = carry
+            && !self.paused
+            && self.playback.is_some()
+            && (!self.rack.editing_chain || Self::native_chain(&doc));
         // Nothing can fail from here on.
         self.hosts.install(plugs);
         match replaces {
