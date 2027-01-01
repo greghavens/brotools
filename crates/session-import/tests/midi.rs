@@ -229,6 +229,13 @@ fn manual_tempo_exports_only_when_the_midi_map_can_be_kept() -> Result<()> {
     let conflict = dir.path().join("conflict.mid");
     assert!(export_midi(&doc, &conflict).is_err());
     assert!(!conflict.exists());
+    doc.set_manual_tempo(None)?;
+    doc.connect_tempo(0, true)?;
+    let before = doc.clone();
+    let why = export_midi(&doc, &conflict).unwrap_err().to_string();
+    assert!(why.contains("continuous tempo"));
+    assert_eq!(doc, before);
+    assert!(!conflict.exists());
     Ok(())
 }
 #[test]

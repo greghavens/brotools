@@ -67,6 +67,8 @@ pub struct Tempo {
     ppq: u16,
     /// Ticks, and microseconds per quarter from there on.
     changes: Vec<(u64, u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    links: Vec<[u64; 2]>,
 }
 /// What has a home of its own.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -113,6 +115,15 @@ fn mark(of: &impl Serialize) -> Result<u64> {
     let all = serde_json::to_vec(of)?;
     Ok(all.iter().fold(0xcbf2_9ce4_8422_2325, next))
 }
+/// A session-independent tempo signature. The original two-element
+/// representation remains unchanged on stepped maps.
+#[derive(Serialize, PartialEq, Eq)]
+struct Heard(
+    u64,
+    Vec<(u64, u64, u32)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] Vec<[(u64, u64); 2]>,
+);
+
 impl Tempo {
     fn of(score: &Score, rate: u32) -> Self {
         let clock = score.timing(rate);
@@ -121,10 +132,11 @@ impl Tempo {
             rate,
             ppq: clock.ppq,
             changes: clock.segments.iter().map(|s| (s.0, s.2)).collect(),
+            links: clock.links,
         }
     }
     /// The same for all that are heard alike, however finely they count.
-    fn heard(&self) -> (u64, Vec<(u64, u64, u32)>) {
+    fn heard(&self) -> Heard {
         let ppq = u64::from(self.ppq);
         let least = |mut a: u64, mut b: u64| {
             while b > 0 {
@@ -137,8 +149,18 @@ impl Tempo {
             (tick / by, ppq / by, micros)
         });
         let mut all = all.collect::<Vec<_>>();
-        all.dedup_by_key(|c| c.2);
-        (self.start, all)
+        if self.links.is_empty() {
+            all.dedup_by_key(|c| c.2);
+        }
+        let reduce = |tick| {
+            let by = least(ppq, tick);
+            (tick / by, ppq / by)
+        };
+        Heard(
+            self.start,
+            all,
+            self.links.iter().map(|link| link.map(reduce)).collect(),
+        )
     }
     pub(super) fn is_sound(&self, rate: u32) -> bool {
         self.rate == rate && self.clock().is_ok()
@@ -158,12 +180,17 @@ impl Tempo {
         }
         let sound = segments.first().is_some_and(|s| s.0 == 0) && self.ppq > 0;
         match sound && segments.iter().all(|s| s.2 > 0) {
-            true => Ok(Clock {
-                start: self.start,
-                rate: self.rate,
-                ppq: self.ppq,
-                segments,
-            }),
+            true => {
+                let mut clock = Clock {
+                    start: self.start,
+                    rate: self.rate,
+                    ppq: self.ppq,
+                    segments,
+                    links: self.links.clone(),
+                };
+                clock.interpolate()?;
+                Ok(clock)
+            }
             false => Err("an earlier tempo makes no sense".into()),
         }
     }
@@ -381,6 +408,9 @@ impl Session {
         let mut lone = shared::blank(self.sample_rate);
         lone.song = Some(Arc::new(self.gathered()));
         lone.grouping.manual_tempo = self.grouping.manual_tempo;
+        lone.grouping
+            .tempo_links
+            .clone_from(&self.grouping.tempo_links);
         Ok(Tempo::of(&Score::compile(&lone)?, self.sample_rate))
     }
     fn known(&self) -> Result<BTreeMap<u64, Arc<Tempo>>> {
@@ -489,6 +519,7 @@ impl Session {
             for track in &mut old.tracks {
                 track.props.mark = tracks::Mark::fresh();
             }
+            old.grouping.tempo_links.clone_from(&from.links);
             old.song = Some(Arc::new(Song {
                 start: from.start,
                 ppq: from.ppq,
@@ -501,6 +532,9 @@ impl Session {
             song.ppq = self.ppq().unwrap_or(from.ppq);
             song.was = old.song.iter().flat_map(|s| s.was.clone()).collect();
             new.grouping.manual_tempo = self.grouping.manual_tempo;
+            new.grouping
+                .tempo_links
+                .clone_from(&self.grouping.tempo_links);
             new.put_song(song)?;
             new.settle_in(Some(&old), project, pool)?;
             was = new.song.iter().flat_map(|s| s.was.clone()).collect();
@@ -651,7 +685,9 @@ impl Session {
             return Ok(None);
         }
         let (old, new) = (Score::compile(before)?, Score::compile(self)?);
-        let other = (old.start(), old.tempos()) != (new.start(), new.tempos());
+        let other = (old.start(), old.tempos()) != (new.start(), new.tempos())
+            || ((old.interpolates() || new.interpolates())
+                && before.grouping.tempo_links != self.grouping.tempo_links);
         Ok(other.then_some((old, new)))
     }
     /// Whether `settle_in` takes tracks along with another tempo.
@@ -766,6 +802,7 @@ impl Session {
         }
         let start = |doc: &Self| doc.song.as_ref().map(|s| (s.start, s.ppq));
         self.manual_tempo() == other.manual_tempo()
+            && self.grouping.tempo_links == other.grouping.tempo_links
             && start(self) == start(other)
             && said(self).eq(said(other))
     }
@@ -774,6 +811,9 @@ impl Session {
     pub(super) fn check_manual_map(&self, before: &Session) -> Result<()> {
         if self.manual_tempo().is_none() || before.manual_tempo().is_none() {
             return Ok(());
+        }
+        if self.grouping.tempo_links != before.grouping.tempo_links {
+            return self.require_conductor();
         }
         if self.ppq() == before.ppq() && self.says_tempo(before) {
             return Ok(());
@@ -1061,10 +1101,20 @@ impl Session {
         let (new, last) = (go(start)?, go(end)?);
         let inside = &way.turns[way.turns.partition_point(|t| *t < start)..];
         let inside = &inside[..inside.partition_point(|t| *t < end)];
+        // Warp lines join markers with straight segments. Split only where
+        // the integrated midpoint differs by more than two source samples.
+        let mut curved = Vec::new();
+        if !way.from.links.is_empty() || !way.to.links.is_empty() {
+            let mut previous = start;
+            for edge in inside.iter().copied().chain([end]) {
+                refine(previous, edge, &go, &mut curved)?;
+                previous = edge;
+            }
+        }
         let by = new.wrapping_sub(start);
         let same = |frame: u64, to: u64| to.wrapping_sub(frame) == by;
         let straight = |b: &u64| go(*b).is_ok_and(|to| same(*b, to));
-        let whole = same(end, last) && inside.iter().all(straight);
+        let whole = same(end, last) && inside.iter().chain(&curved).all(straight);
         if whole {
             for (t, c) in &all {
                 self.tracks[*t].clips[*c].start = new;
@@ -1083,17 +1133,40 @@ impl Session {
             };
             to - new as i64 + file
         };
+        let turns = if curved.is_empty() {
+            &way.turns
+        } else {
+            curved.extend_from_slice(&way.turns);
+            curved.sort_unstable();
+            &curved
+        };
         let bend = Bend {
             start: new,
             goes: &goes,
             zero,
-            turns: &way.turns,
+            turns,
             sounds: &[],
         };
         let bent = self.bend_clip(project, pool, own, bend);
         bent.map_err(|e| format!("{named} cannot follow the tempo: {e}"))?;
         Ok(all)
     }
+}
+/// Each split halves a finite interval. This runs only while editing a clip.
+fn refine(a: u64, b: u64, go: &impl Fn(u64) -> Result<u64>, out: &mut Vec<u64>) -> Result<()> {
+    if b - a < 2 {
+        return Ok(());
+    }
+    let mid = a + (b - a) / 2;
+    let first = go(a)?;
+    let last = go(b)?;
+    let ahead = u128::from(last.saturating_sub(first)) * u128::from(mid - a) / u128::from(b - a);
+    if go(mid)?.abs_diff(first + ahead as u64) > 2 {
+        out.push(mid);
+        refine(a, mid, go, out)?;
+        refine(mid, b, go, out)?;
+    }
+    Ok(())
 }
 /// From the clock of a home to that of now, with the frames of the home where either of
 /// them changes its tempo, in order.
