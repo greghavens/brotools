@@ -644,7 +644,8 @@ fn tempos(c: &Container, rate: u32) -> Result<(Vec<Tempo>, u64)> {
     let mut at = 0;
     while let Some(found) = data[at..].windows(5).position(|w| w == b"TMS\x01\0") {
         let mut r = Cursor::new(&data[at + found..]);
-        r.skip(9)?;
+        r.skip(5)?;
+        let size = r.u32()?;
         let mark = r.take(2)?;
         let sample = r.u64()?;
         let tick = musical(r.uint(8)?)?;
@@ -658,6 +659,8 @@ fn tempos(c: &Container, rate: u32) -> Result<(Vec<Tempo>, u64)> {
         if out.is_empty()
             && tick > 0
             && rate == 48_000
+            && size == 20
+            && data[..found].ends_with(b"Const\x01\0\x2e\0\0\0")
             && mark == [0, 1]
             && second_mark == mark
             && data.starts_with(b"Tempo\x02\0")
