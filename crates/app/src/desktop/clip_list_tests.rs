@@ -330,6 +330,17 @@ fn compact_makes_new_media_and_keeps_the_original_and_undo() -> Result<()> {
     assert_eq!(std::fs::read(&existing)?, b"retain");
     std::fs::remove_file(existing)?;
     let named = [(row, "New".into())].into();
+    let mut invalid = renamed.clone();
+    invalid.loose[0].media = "invalid.wav".into();
+    let invalid_row = invalid.loose[0].row();
+    let bad = [(invalid_row, "Bad".into())].into();
+    std::fs::write(home.join("invalid.wav"), b"invalid")?;
+    assert!(
+        invalid
+            .name_recordings(&w.studio.path, &bad, &reserved)
+            .is_err()
+    );
+    assert!(!folder.join("Bad.wav").exists());
     let copies = renamed.name_recordings(&w.studio.path, &named, &reserved)?;
     assert_eq!(copies.len(), 1);
     assert_eq!(home.join(&renamed.loose[0].media), folder.join("New.wav"));
