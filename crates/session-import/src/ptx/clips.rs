@@ -1142,8 +1142,9 @@ mod tests {
             now: &now,
         };
         let all = (0..now.len()).collect::<Vec<_>>();
-        // Comparing all of them takes 400 million steps, and more than a second if nobody
-        // counts them. A busy machine can hold up one try, and not all three.
+        // Comparing all of them takes 400 million steps, and more than a minute if nobody
+        // counts them. The million that are allowed take a fifth of a second, and up to
+        // three on a busy machine. That can hold up one try, and not all three.
         let mut took = vec![];
         while took.len() < 3 {
             let mut left = LOOKS;
@@ -1151,7 +1152,7 @@ mod tests {
             let out = lane.parents(&all, &mut left);
             took.push(clock.elapsed());
             println!("{took:?}");
-            if took.last().unwrap().as_secs() < 1 {
+            if took.last().unwrap().as_secs() < 10 {
                 return (out, LOOKS - left);
             }
         }
