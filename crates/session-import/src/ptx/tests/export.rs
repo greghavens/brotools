@@ -194,7 +194,7 @@ fn a_session_becomes_a_new_ptx_session() {
     let named = dir.path().join("Names");
     let made = as_built(|| export(&duplicate, (&project, &MediaPool::default()), &named)).unwrap();
     assert_eq!(made.missing.len(), 1, "{:?}", made.missing);
-    assert_eq!(made.missing[0].1, ["name, which is Lead 3 there"]);
+    assert_eq!(made.missing[0].1, ["its name, which is Lead 3 there"]);
     let saved = open(&made.finish().unwrap(), &Choices::default()).unwrap();
     let leads = saved
         .session
