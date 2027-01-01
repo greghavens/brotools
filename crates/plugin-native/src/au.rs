@@ -142,11 +142,14 @@ impl Core {
             }
         }
         let mut why = None;
-        for channels in [[2, 2], [1, 2], [1, 1], [2, 1]] {
-            match self.unit.begin(self.rate, channels, self.keyed) {
+        let keyed = self.keyed && self.unit.elements(INPUT) > 1;
+        let keys = if keyed { &[2, 1][..] } else { &[0] };
+        let all = [[2, 2], [1, 2], [1, 1], [2, 1]].into_iter();
+        for (channels, key) in all.flat_map(|c| keys.iter().map(move |k| (c, *k))) {
+            match self.unit.begin(self.rate, channels, key) {
                 Ok(()) => {
                     *self.begun() = true;
-                    if self.unit.plays(self.rate, channels) {
+                    if self.unit.plays(self.rate, channels, keyed) {
                         return Ok(channels);
                     }
                     // Only a unit that has stopped can be told of other channels.

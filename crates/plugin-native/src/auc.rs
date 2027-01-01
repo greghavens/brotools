@@ -855,35 +855,6 @@ impl Instance {
         };
         Some(String::from_utf8_lossy(&name.unwrap_or_default()).into())
     }
-    /// Has the key input take audio, if it has one. One without a source is left alone, as
-    /// some go by what comes in there. It has to be stopped.
-    ///
-    /// # Safety
-    /// Nothing renders.
-    #[allow(unsafe_code)]
-    unsafe fn open_key(&self, rate: u32) -> Result<()> {
-        if self.elements(INPUT) < 2 {
-            return Ok(());
-        }
-        let from = Callback {
-            feed,
-            own: self.side.cast(),
-        };
-        for channels in [2, 1] {
-            let format = Format::of(rate, channels);
-            // SAFETY: both are what the headers say, and `side` lives until the unit has
-            // ended.
-            if unsafe { self.put_at(FORMAT, INPUT, 1, &format) } == 0 {
-                good(
-                    unsafe { self.put_at(CALLBACK, INPUT, 1, &from) },
-                    "its key input takes no audio",
-                )?;
-                self.sides.store(channels, Relaxed);
-                return Ok(());
-            }
-        }
-        Err("its key input has not one or two channels".into())
-    }
     /// How many inputs or outputs it has.
     pub fn elements(&self, scope: u32) -> u32 {
         // SAFETY: a number.
@@ -891,8 +862,9 @@ impl Instance {
         unsafe { self.get(ELEMENTS, scope, 0) }.unwrap_or(0)
     }
     /// Starts it with so many channels in and out. It has to be stopped before, and is so
-    /// after an error too. Whether it has them then is what `plays` tells.
-    pub fn begin(&self, rate: u32, channels: [u32; 2], keyed: bool) -> Result<()> {
+    /// after an error too. Whether it has them then is what `plays` tells. `key` is how many
+    /// its key input gets. Without any that is left alone, as some go by what comes in there.
+    pub fn begin(&self, rate: u32, channels: [u32; 2], key: u32) -> Result<()> {
         let ways = [INPUT, OUTPUT].into_iter().zip(channels);
         let ways = ways.map(|(scope, n)| (scope, Format::of(rate, n)));
         let from = Callback {
@@ -910,22 +882,33 @@ impl Instance {
             let status = self.put(MOST_FRAMES, GLOBAL, &(BLOCK as u32));
             good(status, "it does not take blocks of this length")?;
             good(self.put(CALLBACK, INPUT, &from), "it takes no audio")?;
-            if keyed {
-                self.open_key(rate)?;
+            if key > 0 {
+                let from = Callback {
+                    feed,
+                    own: self.side.cast(),
+                };
+                let why = "its key input does not play with these channels";
+                let format = Format::of(rate, key);
+                good(self.put_at(FORMAT, INPUT, 1, &format), why)?;
+                good(self.put_at(CALLBACK, INPUT, 1, &from), why)?;
             }
             good(AudioUnitInitialize(self.unit), "it does not start")?;
         }
         Ok(())
     }
-    /// Whether it plays with so many channels in and out.
-    pub fn plays(&self, rate: u32, channels: [u32; 2]) -> bool {
-        let mut ways = [INPUT, OUTPUT].into_iter().zip(channels);
-        ways.all(|(scope, n)| {
+    /// Whether it plays with so many channels in and out, and into its key input with one or
+    /// two if that is open. Those that it has by then are what it gets.
+    pub fn plays(&self, rate: u32, channels: [u32; 2], keyed: bool) -> bool {
+        let has = |scope, element, n| {
             // SAFETY: a format.
             #[allow(unsafe_code)]
-            let now = unsafe { self.get::<Format>(FORMAT, scope, 0) };
+            let now = unsafe { self.get::<Format>(FORMAT, scope, element) };
             now.is_ok_and(|now| now.is_like(&Format::of(rate, n)))
-        })
+        };
+        let key = [2, 1].into_iter().find(|n| keyed && has(INPUT, 1, *n));
+        self.sides.store(key.unwrap_or(0), Relaxed);
+        let mut ways = [INPUT, OUTPUT].into_iter().zip(channels);
+        ways.all(|(scope, n)| has(scope, 0, n)) && key.is_some() == keyed
     }
     /// Only after `begin`. After an error it may still be started.
     pub fn stop(&self) -> Result<()> {
