@@ -261,11 +261,16 @@ impl Outside for Near {
                 }
             }
             self.fill.number += 1;
+            self.fill.rides.clear();
         }
+    }
+    fn ride(&mut self, id: u32, spot: f32) -> bool {
+        self.fill.rides.add(id, self.at, spot)
     }
     fn reset(&mut self) {
         self.fill.turn = self.fill.turn.wrapping_add(1);
         self.fill.number += 1;
+        self.fill.rides.hasten();
         (self.at, self.made) = (0, [[0.; 2]; BLOCK]);
     }
     fn failed(&self) -> Option<String> {
