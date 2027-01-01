@@ -184,10 +184,11 @@ impl Warps {
             self.drag = from.map(|from| ((track, c), from, from));
             return (true, None);
         }
-        let alt = zooming::clicked_with(&touch.ctx).alt;
+        let held = zooming::clicked_with(&touch.ctx);
+        let (alt, start) = (held.alt, start::exact(held, start::START));
         let edit = match mark {
             Some(mark) if touch.clicked() && alt && inside(&mark) => Some(WarpEdit::Remove(mark)),
-            None if touch.double_clicked() => {
+            None if touch.double_clicked() || touch.clicked() && start && (hand.grabs)(at) => {
                 let to = event.unwrap_or((hand.frame)(at.x));
                 inside(&to).then_some(WarpEdit::Add(to))
             }
