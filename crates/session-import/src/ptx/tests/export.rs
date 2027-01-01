@@ -78,12 +78,20 @@ fn a_session_becomes_a_new_ptx_session() {
     let to = dir.path().join("Song v1.2");
     let mut annotated = now.clone();
     annotated.grouping.project_notes = "Keep this in the native session".into();
+    annotated.tracks[2].props.automation.suspended.volume = true;
     let staged = as_built(|| export(&annotated, (&project, &MediaPool::default()), &to)).unwrap();
     assert_eq!(
         staged.missing,
-        vec![("Session".into(), vec!["Project Notes".into()])]
+        vec![(
+            "Session".into(),
+            vec![
+                "Suspended automation lanes on Quiet".into(),
+                "Project Notes".into()
+            ]
+        )]
     );
     drop(staged);
+    assert!(annotated.tracks[2].suspended().volume);
     assert!(!to.exists());
     assert_eq!(
         &*annotated.grouping.project_notes,
