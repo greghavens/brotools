@@ -6,8 +6,8 @@
     <icon name="brotools"/>
     <glob pattern="*.brotools"/>
   </mime-type>
-  <mime-type type="application/x-protools-session">
-    <comment>Pro Tools session</comment>
+  <mime-type type="application/x-ptx-session">
+    <comment>PTX session</comment>
     <glob pattern="*.ptx"/>
   </mime-type>
 </mime-info>
