@@ -26,6 +26,21 @@ pub struct Routing {
     /// among them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wide: Option<crate::Layout>,
+    /// Its sound is that of these two channels of a surround bus, which go to the same
+    /// speakers. Set by a commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<(crate::Layout, u8)>,
+    /// Frozen audio of the other channels of a wide bus. Only set for playback.
+    #[serde(skip)]
+    pub(super) more: Vec<Vec<crate::Clip>>,
+    /// Only what key inputs hear of this wide bus, on two channels, under its fader. Only
+    /// set for playback.
+    #[serde(skip)]
+    pub(super) ear: Option<usize>,
+    /// The channels of this wide bus leave under this number, and go nowhere else. Only
+    /// set to write them to files.
+    #[serde(skip)]
+    pub(super) apart: Option<usize>,
     /// It is two more channels of this strip, and goes by the controls of that. Only
     /// set for playback.
     #[serde(skip)]
@@ -1040,7 +1055,7 @@ impl Graph {
                 nodes,
                 order,
                 led: (tracks.iter().enumerate())
-                    .filter_map(|(i, t)| Some([i, t.routing.led_by?]))
+                    .filter_map(|(i, t)| Some([i, t.routing.led_by.or(t.routing.ear)?]))
                     .collect(),
                 racks,
                 keys: vec![[[0.; 2]; TILE]; key_count],
