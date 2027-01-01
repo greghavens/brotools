@@ -120,15 +120,13 @@ impl Track {
             clip.frames -= cut;
         }
         self.clips.retain(|c| c.frames > 0);
-        let moves = |s: &Send| {
-            !(s.gain_points.is_empty() && s.mute_points.is_empty() && s.pan_points.is_empty())
-        };
         let still = !led
             && self.gain_points.is_empty()
             && self.mute_points.is_empty()
             && self.pan_points.is_empty()
             && !self.has_moving_plugins()
-            && !self.routing.sends.iter().any(moves);
+            && !self.props.surround.as_ref().is_some_and(|s| s.is_ridden())
+            && !self.routing.sends.iter().any(Send::rides);
         match kept == 0 || still {
             true => Ok(()),
             false => Err(format!(
