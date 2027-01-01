@@ -1,6 +1,10 @@
 //! Audio for files at the pace of a device, which plays it meanwhile. The callback renders
 //! what it plays anyway and copies it into a ring, and whoever writes the files empties it.
-use super::{render::Watch, routing::TILE, *};
+use super::{
+    render::{LONGEST, Watch},
+    routing::TILE,
+    *,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     ops::Range,
@@ -58,11 +62,27 @@ impl Print {
             processed,
         })
     }
-    /// Begins here instead, as far as that is ahead of the range.
-    fn begin_at(&mut self, at: u64) {
-        if self.processed {
-            self.at = at.min(self.player.end);
-            self.player.seek(self.at);
+    /// Why what was played so far cannot go into a file, if so.
+    fn sound(&self) -> Result<()> {
+        let graph = self.player.graph.as_ref();
+        let why = self.player.lost.fault.as_deref();
+        match why.or_else(|| graph.and_then(|g| g.fault())) {
+            Some(why) => Err(why.into()),
+            None => Ok(()),
+        }
+    }
+    fn rest(&mut self, on: bool) {
+        if let Some(graph) = &mut self.player.graph {
+            graph.rest(on);
+        }
+    }
+    /// Goes on for longer if a plug-in has told that it rings on for longer. Also for the
+    /// callback.
+    fn lengthen(&mut self, froms: &[Option<usize>]) {
+        if self.player.whole && self.processed {
+            let tail = self.player.tail_of(|output| froms.contains(&output), true);
+            let end = self.player.end + tail + self.late;
+            self.end = self.end.max(end.min(self.start + LONGEST));
         }
     }
     /// The next frames, or none at the end.
@@ -111,6 +131,8 @@ pub struct Pace {
     lost: AtomicU8,
     /// Frames that were handed on so far.
     done: AtomicU64,
+    /// All of them are with the writer, whatever becomes of the device.
+    whole: AtomicBool,
     /// How often the device did not get its audio in time, and after how many frames first.
     skips: AtomicU64,
     first: AtomicU64,
@@ -119,11 +141,14 @@ impl Pace {
     pub fn stop(&self) {
         self.stop.store(true, Relaxed);
     }
-    /// The device had a gap. What goes into the files has none.
-    pub fn skip(&self, count: u64) {
-        let now = self.done.load(Relaxed);
-        if self.skips.fetch_add(count, Relaxed) == 0 {
-            self.first.store(now, Relaxed);
+    /// Nothing of the device matters any more.
+    pub fn is_whole(&self) -> bool {
+        self.whole.load(Acquire)
+    }
+    /// The device had gaps in a block that began here. What goes into the files has none.
+    fn skip(&self, count: u64, at: u64) {
+        if count > 0 && self.skips.fetch_add(count, Relaxed) == 0 {
+            self.first.store(at, Relaxed);
         }
     }
     /// How often that happened, and after how many frames for the first time.
@@ -154,9 +179,17 @@ impl Pace {
 }
 /// What plays into an output beside the master.
 struct Side {
-    output: usize,
-    place: (u16, bool),
+    /// None for what is only noted for a file.
+    place: Option<(u16, bool)>,
     audio: Vec<Frame>,
+}
+/// Where the audio of a file comes from.
+#[derive(Clone, Copy)]
+enum From {
+    Master,
+    Side(usize),
+    /// Nothing plays into it.
+    Nowhere,
 }
 /// The callback's end. It takes no memory, frees none and never waits.
 pub struct Printing {
@@ -169,14 +202,29 @@ pub struct Printing {
     master: Vec<Frame>,
     sides: Vec<Side>,
     froms: Vec<Option<usize>>,
+    /// The same by their places here, and those of the outputs of the session.
+    takes: Vec<From>,
+    outputs: [Option<usize>; MOST_OUTPUTS],
     /// The frames of this block that go into the files.
     fresh: Range<usize>,
     over: bool,
+    /// By itself, with all that it has to play.
+    ends: bool,
     to: Producer<f32>,
     pace: Arc<Pace>,
+    /// After how many frames this block of the device began, and whether it was late.
+    block: u64,
+    late: bool,
 }
-/// Has a pass played, which then goes on by itself.
-pub type Start<'a> = &'a dyn Fn(Printing) -> Result<()>;
+/// What plays a pass.
+#[derive(Clone, Copy)]
+pub struct Device<'a> {
+    /// Has it begin. It then goes on by itself.
+    pub play: &'a dyn Fn(Printing) -> Result<()>,
+    pub channels: u16,
+    /// Frames it asks for at once at most.
+    pub most: usize,
+}
 
 impl Printing {
     /// For blocks of up to `most` frames.
@@ -190,9 +238,16 @@ impl Printing {
         let room = (SECONDS * player.rate as usize * width).min(SAMPLES.max(width * most * 4));
         let (to, from) = RingBuffer::new(room / width * width);
         let print = Print::new(player, range)?;
+        let numbers = print.player.placed().map(|(output, ..)| output);
+        let numbers = numbers.collect::<Vec<_>>();
+        let side = |output: usize| numbers.iter().position(|n| *n == output);
+        let takes = froms.iter().map(|from| match from {
+            None => From::Master,
+            Some(output) => side(*output).map_or(From::Nowhere, From::Side),
+        });
+        let takes = takes.collect();
         let sides = print.player.placed().map(|(output, place, _)| Side {
-            output,
-            place,
+            place: (!(MOST_OUTPUTS..surround::PAIRS).contains(&output)).then_some(place),
             audio: vec![[0.; 2]; most],
         });
         let sides = sides.collect();
@@ -205,10 +260,15 @@ impl Printing {
             master: vec![[0.; 2]; most],
             sides,
             froms: froms.to_vec(),
+            takes,
+            outputs: std::array::from_fn(side),
             fresh: 0..0,
             over: false,
+            ends: false,
             to,
             pace: Arc::default(),
+            block: 0,
+            late: false,
         };
         Ok((pass, from))
     }
@@ -218,9 +278,19 @@ impl Printing {
     pub fn rate(&self) -> u32 {
         self.print.player.rate
     }
-    /// The device had a gap.
-    pub fn skip(&self, count: u64) {
-        self.pace.skip(count);
+    /// The device had gaps in the last block. One that was late is known already.
+    pub fn skip(&mut self, count: u64) {
+        let known = u64::from(std::mem::take(&mut self.late));
+        self.pace.skip(count.saturating_sub(known), self.block);
+    }
+    /// A block of the device begins.
+    pub fn begin(&mut self) {
+        (self.block, self.late) = (self.pace.done.load(Relaxed), false);
+    }
+    /// That block was not there in time.
+    pub fn be_late(&mut self) {
+        self.late = true;
+        self.pace.skip(1, self.block);
     }
     /// Nothing more comes of it.
     pub fn is_over(&self) -> bool {
@@ -265,6 +335,14 @@ impl Printing {
                 self.fresh.end = at + n;
             }
             at += n;
+            // The last frame is known as such, unless something rings on for longer.
+            if self.used == self.have && self.print.at >= self.print.end {
+                self.print.lengthen(&self.froms);
+                self.over = self.print.at >= self.print.end;
+                if self.over {
+                    self.ends = true;
+                }
+            }
         }
     }
     /// The master of the last block.
@@ -273,15 +351,16 @@ impl Printing {
     }
     /// What goes to outputs of the device beside that, and where.
     pub fn placed(&self) -> impl Iterator<Item = ((u16, bool), &[Frame])> {
-        // What is only noted for a file is not heard by itself.
-        let heard = |s: &&Side| !(MOST_OUTPUTS..surround::PAIRS).contains(&s.output);
-        let all = self.sides.iter().filter(heard);
-        all.map(|s| (s.place, &*s.audio))
+        let all = self.sides.iter();
+        all.filter_map(|s| Some((s.place?, &*s.audio)))
     }
-    /// Live inputs are heard in this output as well.
+    /// Live inputs are heard in this output as well, and go into its file. Call it once the
+    /// device has the rest.
     pub fn add(&mut self, output: usize, frames: &[Frame]) {
-        let own = self.sides.iter_mut().filter(|s| s.output == output);
-        for (x, more) in own.flat_map(|s| s.audio.iter_mut().zip(frames)) {
+        let Some(n) = self.outputs.get(output).copied().flatten() else {
+            return;
+        };
+        for (x, more) in self.sides[n].audio.iter_mut().zip(frames) {
             *x = [x[0] + more[0], x[1] + more[1]];
         }
     }
@@ -298,23 +377,23 @@ impl Printing {
             self.pace.lose(Lost::Plugin);
         }
         if count > 0 {
-            let (froms, sides, fresh) = (&self.froms, &self.sides, self.fresh.clone());
+            let (takes, sides, fresh) = (&self.takes, &self.sides, self.fresh.clone());
             let all = fresh.flat_map(|n| {
-                froms.iter().flat_map(move |from| match from {
-                    None => master[n],
-                    Some(i) => {
-                        let own = sides.iter().find(|s| s.output == *i);
-                        own.map_or([0.; 2], |s| s.audio[n])
-                    }
+                takes.iter().flat_map(move |from| match from {
+                    From::Master => master[n],
+                    From::Side(i) => sides[*i].audio[n],
+                    From::Nowhere => [0.; 2],
                 })
             });
-            match self.to.write_chunk_uninit(2 * count * froms.len()) {
+            match self.to.write_chunk_uninit(2 * count * takes.len()) {
                 Ok(room) => _ = room.fill_from_iter(all),
                 Err(_) => self.pace.lose(Lost::Room),
             }
             self.pace.done.fetch_add(count as u64, Relaxed);
         }
         if self.over {
+            let well = self.ends && self.pace.lost.load(Relaxed) == Lost::Nothing as u8;
+            self.pace.whole.store(well, Release);
             self.pace.ended.store(true, Release);
         }
     }
@@ -344,12 +423,11 @@ pub(super) fn at_pace(
     player: Player,
     range: &Range<u64>,
     froms: &[Option<usize>],
-    start: Start,
+    device: Device,
     watch: &Watch,
     mut take: impl FnMut(usize, f32) -> Result<()>,
 ) -> Result<()> {
-    let fault = |p: &Player| p.graph.as_ref().and_then(|g| g.fault().map(str::to_owned));
-    let (mut pass, mut from) = Printing::new(player, range, froms, MOST_BLOCK)?;
+    let (mut pass, mut from) = Printing::new(player, range, froms, device.most)?;
     let begun = Instant::now();
     while !pass.print.player.ready() {
         watch.go_on()?;
@@ -358,37 +436,43 @@ pub(super) fn at_pace(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    if let Some(why) = fault(&pass.print.player) {
-        return Err(why.into());
-    }
+    pass.print.sound()?;
+    // Everything else settles at once, as the offline way has it. Plug-ins of others join
+    // in for the last seconds before the range, which pass at their pace.
     let outside = pass.print.player.graph.as_ref();
-    if outside.is_some_and(|g| g.keeps_pace()) {
-        let lead = LEAD * u64::from(pass.rate());
-        pass.print.begin_at(range.start.saturating_sub(lead));
-    } else {
-        // All others can settle at once.
-        while pass.print.at < pass.print.start && pass.print.next(&mut pass.tile[..]).is_some() {
-            watch.go_on()?;
-        }
+    let lead = match outside.is_some_and(|g| g.keeps_pace()) {
+        true => LEAD * u64::from(pass.rate()),
+        false => 0,
+    };
+    let from_here = pass.print.start.saturating_sub(lead);
+    pass.print.rest(true);
+    while pass.print.at < from_here && pass.print.next(&mut pass.tile[..]).is_some() {
+        watch.go_on()?;
+        pass.print.sound()?;
     }
+    pass.print.rest(false);
     pass.print.player.stream()?;
     let pace = pass.pace();
     let _ends = Ends(pace.clone());
-    start(pass)?;
+    (device.play)(pass)?;
     let width = 2 * froms.len();
     let total = (range.end - range.start).saturating_mul(width as u64);
     let (mut got, mut last) = (0u64, Instant::now());
-    while got < total {
+    loop {
         watch.go_on()?;
         pace.fault()?;
-        let ended = pace.ended.load(Acquire) || from.is_abandoned();
+        // Asked ahead of the ring, or the last frames could be missed.
+        let (whole, ended) = (pace.is_whole(), pace.ended.load(Acquire));
+        let ended = ended || from.is_abandoned();
         let count = from.slots() / width * width;
         if count > 0 {
             for (n, x) in from.read_chunk(count)?.into_iter().enumerate() {
                 take(n / 2 % froms.len(), x)?;
             }
             (got, last) = (got + count as u64, Instant::now());
-            watch.reach(got as f32 / total as f32 * SHARE)?;
+            watch.reach((got as f32 / total as f32).min(1.) * SHARE)?;
+        } else if whole {
+            break;
         } else if ended || last.elapsed() > PATIENCE {
             pace.fault()?;
             return Err("the audio device has stopped, so there is no file".into());
@@ -398,7 +482,5 @@ pub(super) fn at_pace(
     }
     pace.fault()
 }
-/// Frames a device asks for at once at most.
-const MOST_BLOCK: usize = 8192;
 /// How much of a bounce it is until all has been played.
 pub(super) const SHARE: f32 = 0.95;

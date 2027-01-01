@@ -2,7 +2,7 @@
 //! into them, written to files in one pass.
 use super::{
     commit::Format,
-    printing::{self, Start},
+    printing::{self, Device},
     render::{self, LONGEST, Mode, Piece, float},
     *,
 };
@@ -145,23 +145,25 @@ impl Session {
             own.mix_once(project, pool, options, reserved, (watch, None))
         })
     }
-    /// The same at the pace of a device, which is heard meanwhile. `start` has it played.
+    /// The same at the pace of a device, which is heard meanwhile. `device` plays it.
     pub fn bounce_heard(
         &self,
         project: &Path,
         pool: &mut MediaPool,
         options: &Mixdown,
         reserved: &Reserved,
-        (watch, start): (&Watch, Start),
+        (watch, device): (&Watch, Device),
     ) -> Result<Vec<NewFile>> {
+        // Each pair of speakers by itself, where the device has all of them.
+        let shown = self.for_width(Some(device.channels));
         let own = printing::once_open(watch, || {
-            let own = self.hosted(pool, plugins::Use::Play);
+            let own = shown.hosted(pool, plugins::Use::Play);
             let all = own.tracks.iter().flat_map(|t| &t.inserts);
             let mut all = all.filter_map(|i| i.outside.as_ref());
             let opens = all.any(|h| h.0.opens());
             (own, opens)
         })?;
-        own.mix_once(project, pool, options, reserved, (watch, Some(start)))
+        own.mix_once(project, pool, options, reserved, (watch, Some(device)))
     }
     fn mix_once(
         &self,
@@ -169,7 +171,7 @@ impl Session {
         pool: &mut MediaPool,
         options: &Mixdown,
         reserved: &Reserved,
-        (watch, start): (&Watch, Option<Start>),
+        (watch, start): (&Watch, Option<Device>),
     ) -> Result<Vec<NewFile>> {
         let base = render::base(&options.name)?;
         let count = options.sources.len();
@@ -320,7 +322,7 @@ impl Session {
         pool: &mut MediaPool,
         froms: &[Option<usize>],
         (range, folder): (Option<Range<u64>>, &Path),
-        (watch, start): (&Watch, Option<Start>),
+        (watch, start): (&Watch, Option<Device>),
     ) -> Result<(Vec<tempfile::TempPath>, Range<u64>)> {
         if range.as_ref().is_some_and(Range::is_empty) {
             return Err("select a range first".into());

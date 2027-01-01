@@ -63,7 +63,7 @@ pub use outputs::{HardwareOutput, MOST_OUTPUTS};
 mod groove;
 mod pan;
 mod printing;
-pub use printing::{Pace, Printing, Start};
+pub use printing::{Device, Pace, Printing};
 mod performance;
 pub use groove::{COMMENT as GROOVE_COMMENT, Feel, Groove};
 mod quantize;
