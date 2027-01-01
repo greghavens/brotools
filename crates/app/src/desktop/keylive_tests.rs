@@ -501,6 +501,43 @@ fn heard(room: &mut Room, all: Vec<Message>) -> bool {
 }
 #[test]
 fn a_take_keeps_what_ended_the_wait_and_all_after_it() -> Result<()> {
+    let mut virtual_room = Room::new()?;
+    virtual_room.0.studio.inputs.unplug();
+    virtual_room.0.studio.inputs.keyboard.open = true;
+    virtual_room.0.studio.run(Action::Wait)?;
+    virtual_room.0.studio.press_record()?;
+    virtual_room.0.studio.run(Action::Play)?;
+    assert!(virtual_room.0.studio.waiting());
+    let ctx = egui::Context::default();
+    let key = |r: &mut Room, pressed| {
+        let event = egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: Some(egui::Key::A),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![event],
+                ..Default::default()
+            },
+            |ctx| r.0.studio.inputs.perform(ctx, true),
+        );
+    };
+    key(&mut virtual_room, true);
+    virtual_room.0.rig = Rig::new(4, RATE, 256);
+    assert!(heard(&mut virtual_room, vec![]));
+    virtual_room.step(5);
+    key(&mut virtual_room, false);
+    virtual_room.0.studio.inputs.hear();
+    virtual_room.step(20);
+    virtual_room.stop()?;
+    assert_eq!(
+        virtual_room.notes().iter().map(|n| n.0).collect::<Vec<_>>(),
+        [60]
+    );
+    drop(virtual_room);
     for audio in [false, true] {
         let mut room = Room::new()?;
         if audio {
