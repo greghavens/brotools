@@ -392,7 +392,9 @@ impl Window {
                 (Axis::Lfe, "LFE", lfe, 0.),
                 (Axis::Width, "Width", &mut width, 0.),
             ] {
-                rides.extend(row(ui, name, value, from).0.then_some(axis));
+                let (moving, ended) = row(ui, name, value, from);
+                rides.extend(moving.then_some(axis));
+                settled |= ended;
             }
         });
         let to = Surround {
