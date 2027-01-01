@@ -111,8 +111,8 @@ pub(super) struct Mixer {
     pub strips: Vec<Strip>,
     /// Folders and the strips right inside, if all of them can be told.
     pub folders: Vec<order::Folder>,
-    /// There are some, and what is in them cannot be told.
-    pub unfolded: bool,
+    /// Otherwise the names of them and of what is in them, as far as there are some.
+    pub unfolded: Vec<String>,
     /// The numbers that the session calls them by, for their identifiers.
     pub numbers: BTreeMap<Id, u32>,
 }
@@ -155,6 +155,12 @@ impl Mixer {
                     .map_err(|e| format!("{name}: {e}").into())
             })
             .collect::<Result<Vec<_>>>()?;
+        // The list says the colors twice. One that is not the same there is not known.
+        let mut strips: Vec<Strip> = strips;
+        for (n, row) in names.of(0x251a).enumerate() {
+            let look = &mut strips[n % count].look;
+            look.color = look.color.filter(|_| looks::agrees(c, row, look.color));
+        }
         let ids = strips.iter().map(|s| s.id).collect::<Vec<_>>();
         let folders = order::folders(c, &ids).ok().filter(|all| {
             let is = |n: &usize, kinds: &[Kind]| kinds.contains(&strips[*n].kind);
@@ -167,7 +173,10 @@ impl Mixer {
                     .all(|f| is(&f.0, &[Kind::Folder, Kind::Auxiliary]))
                 && basic.all(held)
         });
-        let unfolded = folders.is_none();
+        let unfolded = match folders {
+            Some(_) => vec![],
+            None => order::in_folders(c, &strips),
+        };
         let folders = folders.unwrap_or_default();
         let numbers = numbers(folders.iter().map(|f| ids[f.0]).collect());
         Ok(Some(Self {
