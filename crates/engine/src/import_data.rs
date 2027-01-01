@@ -307,6 +307,7 @@ fn bare(i: &plugins::Insert) -> plugins::Insert {
         compatibility: i.compatibility.clone(),
         foreign: i.foreign.clone().map(|f| plugins::Foreign {
             values: Default::default(),
+            automated: Default::default(),
             state: None,
             ..f
         }),

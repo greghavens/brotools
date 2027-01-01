@@ -2,6 +2,7 @@
 //! where one does not come, the file fails and says why.
 use super::{
     Frame, Helper, Result as Done,
+    drive::Drive,
     keep::{Ear, Line, Ready, seconds, start},
     plugs::Finder,
     settings::{Base, lock},
@@ -139,6 +140,7 @@ impl Print {
                 number: 0,
                 ..Block::default()
             },
+            drive: Drive::default(),
             at: 0,
             tale: Tale::default(),
             made: [[0.; 2]; BLOCK],
@@ -204,6 +206,7 @@ struct Near {
     tail: Arc<AtomicU32>,
     known: u32,
     fill: Block,
+    drive: Drive,
     at: usize,
     tale: Tale,
     /// What came back for the block before.
@@ -254,6 +257,9 @@ impl Near {
 impl Outside for Near {
     fn run(&mut self, audio: &mut [Frame]) {
         for frame in audio {
+            if self.at == 0 {
+                self.drive.begin(&mut self.fill.rides);
+            }
             self.tale.step(self.at, &mut self.fill.places);
             self.fill.audio[self.at] = *frame;
             *frame = self.made[self.at];
@@ -270,7 +276,14 @@ impl Outside for Near {
                 }
             }
             self.fill.number += 1;
+            self.drive.end(&mut self.fill.rides, true);
         }
+    }
+    fn drive(&mut self, ids: &[u32]) {
+        self.drive = Drive::new(ids);
+    }
+    fn ride(&mut self, n: usize, spot: f32) {
+        self.drive.ride(&mut self.fill.rides, n, self.at, spot);
     }
     fn tell(&mut self, now: Option<&Now>) {
         self.tale.tell(now, self.at, &mut self.fill.places);
@@ -278,6 +291,8 @@ impl Outside for Near {
     fn reset(&mut self) {
         self.fill.turn = self.fill.turn.wrapping_add(1);
         self.fill.number += 1;
+        self.drive.end(&mut self.fill.rides, false);
+        self.drive.forget();
         (self.at, self.made) = (0, [[0.; 2]; BLOCK]);
     }
     fn failed(&self) -> Option<String> {

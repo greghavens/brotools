@@ -3,7 +3,8 @@ use super::host::{ENDED, Ports, Ready, Stopped, Tools, Wishes, Word, turn};
 use brotools_hosting::{
     Frame, Result, Unit,
     helper::News,
-    wire::{BLOCK, Knob, Places, Saved, Spot, accepted},
+    table::Table,
+    wire::{BLOCK, KNOBS, Knob, Places, Saved, Spot},
 };
 use clack_extensions::tail::{PluginTail, TailLength};
 use clack_host::{
@@ -18,10 +19,11 @@ use clack_host::{
     },
     utils::{BeatTime, SecondsTime},
 };
+use rtrb::Consumer;
 use std::{
     sync::{
         Arc,
-        atomic::Ordering::Relaxed,
+        atomic::Ordering::{Relaxed, Release},
         mpsc::{Receiver, Sender, TryRecvError, sync_channel},
     },
     thread,
@@ -31,6 +33,8 @@ use std::{
 /// a second. One that fails now and then goes on.
 const FAILS: u32 = 64;
 
+/// Room for so many events of a block from the start.
+const EVENTS: usize = 256;
 /// What CLAP wants to know of a place in the session, from this sample on.
 fn transport(at: u8, spot: &Spot, rate: f64) -> TransportEvent {
     let seconds = |frame: i64| SecondsTime::from_float(frame as f64 / rate);
@@ -85,13 +89,18 @@ pub(super) struct Clap {
     tail: u32,
     /// Frames so far. Goes on over a reset, as it may only ever grow.
     time: u64,
-    knobs: Vec<Knob>,
-    omitted: u32,
+    table: Arc<Table>,
+    /// Later ones, made by the main thread.
+    tables: Consumer<Arc<Table>>,
+    /// The last edit of a control. Whatever moves one is one.
+    edit: u64,
     /// Blocks that have failed, up to the last.
     fails: u32,
     news: Vec<News>,
     /// What is set with the next block.
     events: EventBuffer,
+    /// What moves later in it, in order.
+    moves: Vec<ParamValueEvent>,
     places: Places,
     rate: f64,
     said: EventBuffer,
@@ -104,7 +113,7 @@ impl Clap {
     pub(super) fn new(
         ready: Ready,
         rate: u32,
-        wishes: Arc<Wishes>,
+        (wishes, tables): (Arc<Wishes>, Consumer<Arc<Table>>),
         main: Sender<Word>,
     ) -> Result<Self> {
         let _ = wishes.audio.set(thread::current().id());
@@ -115,14 +124,16 @@ impl Clap {
             latency: ready.latency,
             tail: 0,
             time: 0,
-            knobs: ready.knobs,
-            omitted: ready.omitted,
+            table: ready.table,
+            tables,
+            edit: 0,
             fails: 0,
-            news: vec![],
-            events: EventBuffer::with_capacity(64),
+            news: Vec::with_capacity(KNOBS),
+            events: EventBuffer::with_capacity(EVENTS),
+            moves: Vec::with_capacity(EVENTS),
             places: Places::default(),
             rate: rate.into(),
-            said: EventBuffer::new(),
+            said: EventBuffer::with_capacity(EVENTS),
             saved: None,
             wishes,
             main,
@@ -158,22 +169,9 @@ impl Clap {
     }
     /// Takes the controls as they are by now. If only their places are others, the
     /// plug-in has moved them.
-    fn renew(&mut self, knobs: Vec<Knob>) {
-        let moved = knobs.iter().filter_map(|new| {
-            let old = self.knobs.iter().find(|k| k.id == new.id)?;
-            (old.now != new.now).then_some(News::Moved(new.id, new.now))
-        });
-        let moved = moved.collect::<Vec<_>>();
-        for (old, new) in self.knobs.iter_mut().zip(&knobs) {
-            if old.id == new.id {
-                old.now = new.now;
-            }
-        }
-        if self.knobs != knobs {
-            self.knobs.clone_from(&knobs);
-            self.news.push(News::Knobs(knobs));
-        }
-        self.news.extend(moved);
+    fn renew(&mut self, table: Arc<Table>) {
+        let old = std::mem::replace(&mut self.table, table);
+        self.table.follow(&old, &mut self.news);
     }
     /// Stops it and starts it again, as it has asked for.
     fn restart(&mut self) -> Result<()> {
@@ -185,8 +183,12 @@ impl Clap {
         self.input = Buffers::new(&ready.ports[0]);
         self.output = Buffers::new(&ready.ports[1]);
         self.latency = ready.latency;
-        self.omitted = ready.omitted;
-        self.renew(ready.knobs);
+        // A later one is taken up in its turn.
+        let number = ready.table.stamp.number;
+        while self.tables.peek().is_ok_and(|t| t.stamp.number < number) {
+            let _ = self.tables.pop();
+        }
+        self.renew(ready.table);
         let tail = self.tail;
         self.start(ready.audio)?;
         if self.tail != tail {
@@ -240,9 +242,16 @@ impl Clap {
         let mut places = self.places.all().iter();
         let now = places.next().filter(|p| p.0 == 0);
         let now = now.map(|(at, spot)| transport(*at, spot, self.rate));
+        // One after the other in time, and a place ahead of what moves there.
+        let mut moves = self.moves.iter().peekable();
         for (at, spot) in self.places.all().iter().filter(|p| p.0 > 0) {
+            while let Some(event) = moves.next_if(|e| e.time() < u32::from(*at)) {
+                self.events.push(event);
+            }
             self.events.push(&transport(*at, spot, self.rate));
         }
+        moves.for_each(|event| self.events.push(event));
+        self.moves.clear();
         let done = plugin.process(
             &input,
             &mut output,
@@ -260,12 +269,16 @@ impl Clap {
                 continue;
             };
             let id = event.param_id().map(|id| id.get());
-            let knob = self.knobs.iter_mut().find(|k| Some(k.id) == id);
-            if let Some(knob) = knob.filter(|k| k.now != event.value()) {
-                knob.now = event.value().clamp(knob.least, knob.most);
-                self.news.push(News::Moved(knob.id, knob.now));
+            let place = id.and_then(|id| self.table.place(id));
+            let place = place.filter(|n| self.table.now(*n) != event.value());
+            if let Some((n, knob)) = place.and_then(|n| Some((n, self.table.get(n)?))) {
+                let now = event.value().clamp(knob.least, knob.most);
+                self.edit += 1;
+                self.table.stand(n, now, self.edit);
+                self.news.push(News::Moved(knob.id, now));
             }
         }
+        self.wishes.had.store(self.edit, Release);
         done?;
         match &self.output.all[self.output.main][..] {
             [one] => audio.iter_mut().zip(one).for_each(|(f, x)| *f = [*x; 2]),
@@ -287,19 +300,31 @@ impl Unit for Clap {
         self.tail
     }
     fn knobs(&self) -> Vec<Knob> {
-        self.knobs.clone()
+        self.table.all()
     }
     fn omitted(&self) -> u32 {
-        self.omitted
+        self.table.omitted
     }
     fn set(&mut self, id: u32, value: f64) {
         // By the list as it is now, which Bro Tools may not have seen yet.
-        for (id, value) in accepted(&self.knobs, &[(id, value)]) {
-            if let Some(event) = turn(id, value) {
+        if let Some((place, value)) = self.table.accepts(id, value) {
+            if let Some(event) = turn(id, 0, value) {
                 self.events.push(&event);
             }
-            let knob = self.knobs.iter_mut().find(|k| k.id == id);
-            knob.into_iter().for_each(|k| k.now = value);
+            self.edit += 1;
+            self.table.stand(place, value, self.edit);
+        }
+    }
+    fn ride(&mut self, knob: usize, at: usize, value: f64) {
+        if let Some(own) = self.table.get(knob)
+            && let Some(event) = turn(own.id, at, value)
+        {
+            self.edit += 1;
+            self.table.stand(knob, value, self.edit);
+            match at {
+                0 => self.events.push(&event),
+                _ => self.moves.push(event),
+            }
         }
     }
     fn place(&mut self, places: &Places) {
@@ -347,15 +372,14 @@ impl Unit for Clap {
         self.saved = None;
         Some(saved)
     }
-    fn news(&mut self) -> Vec<News> {
+    fn news(&mut self, to: &mut Vec<News>) {
         if self.wishes.changed.swap(false, Relaxed) {
             self.news.push(News::State);
         }
-        if let Some((knobs, omitted)) = self.wishes.take_knobs() {
-            self.omitted = omitted;
-            self.renew(knobs);
+        while let Ok(table) = self.tables.pop() {
+            self.renew(table);
         }
-        std::mem::take(&mut self.news)
+        to.append(&mut self.news);
     }
 }
 impl Drop for Clap {

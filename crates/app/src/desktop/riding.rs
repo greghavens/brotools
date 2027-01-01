@@ -54,8 +54,9 @@ pub(super) enum What {
     SendPan(u8, PanSide),
     Mute,
     SendMute(u8),
-    /// The control at this place of the plug-in in this slot.
-    Plugin(u8, u8),
+    /// The control at this place of the plug-in in this slot, or the one with this id of a
+    /// plug-in of others.
+    Plugin(u8, u32),
     /// A control of the surround panner of the track, or of the send in this slot.
     Room(Option<u8>, Axis),
 }

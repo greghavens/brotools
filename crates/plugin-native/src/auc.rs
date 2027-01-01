@@ -756,11 +756,19 @@ impl Instance {
         }
         OPEN.fetch_sub(1, Relaxed);
     }
-    /// What has changed since the last time.
-    pub fn heard(&self) -> u32 {
+    /// These are to be looked at later.
+    pub fn tell(&self, of: u32) {
         // SAFETY: it lives until `end`, which takes the instance for itself.
         #[allow(unsafe_code)]
-        unsafe { &*self.heard }.swap(0, Relaxed)
+        let heard = unsafe { &*self.heard };
+        heard.fetch_or(of, Relaxed);
+    }
+    /// Which of these have changed since the last time.
+    pub fn heard(&self, of: u32) -> u32 {
+        // SAFETY: it lives until `end`, which takes the instance for itself.
+        #[allow(unsafe_code)]
+        let heard = unsafe { &*self.heard };
+        heard.fetch_and(!of, Relaxed) & of
     }
 
     /// Reads a property.
@@ -925,11 +933,11 @@ impl Instance {
             ids.len() as u32,
         )
     }
-    /// Sets a control, from the next block on.
-    pub fn set(&self, id: u32, value: f32) -> Result<()> {
+    /// Sets a control, from this frame of the next block on.
+    pub fn set(&self, id: u32, value: f32, at: u32) -> Result<()> {
         // SAFETY: the unit is there. This may be called from any thread.
         #[allow(unsafe_code)]
-        let status = unsafe { AudioUnitSetParameter(self.unit, id, GLOBAL, 0, value, 0) };
+        let status = unsafe { AudioUnitSetParameter(self.unit, id, GLOBAL, 0, value, at) };
         good(status, "a control cannot be set")
     }
 

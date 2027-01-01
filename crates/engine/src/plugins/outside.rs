@@ -8,6 +8,11 @@ use std::{borrow::Cow, fmt, sync::Arc};
 pub trait Outside: Send {
     /// Replaces the audio with what was made of it, as late as `Host::latency`.
     fn run(&mut self, audio: &mut [Frame]);
+    /// The controls that `ride` counts. Called once, ahead of the audio.
+    fn drive(&mut self, _ids: &[u32]) {}
+    /// Has this one of them go to this place between its least and its most value, from the
+    /// next sample on, and stay there until it is told another.
+    fn ride(&mut self, _n: usize, _spot: f32) {}
     /// Where the samples of the next `run` lie in the session, one after the other in the
     /// same tempo. Nothing if they come from nowhere in it.
     fn tell(&mut self, _: Option<&Now>) {}
@@ -232,6 +237,9 @@ impl Process for Far {
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         self.own.run(audio);
         0.
+    }
+    fn ride(&mut self, n: usize, spot: f32) {
+        self.own.ride(n, spot);
     }
     fn tell(&mut self, now: Option<&Now>) {
         self.own.tell(now);
