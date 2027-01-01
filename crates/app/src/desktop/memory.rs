@@ -78,7 +78,7 @@ pub(super) struct Draft {
     number: u32,
     name: String,
     comments: String,
-    time: Has,
+    pub time: Has,
     captured: Option<u64>,
     marker_folder: Option<String>,
     marker_track: Option<String>,
