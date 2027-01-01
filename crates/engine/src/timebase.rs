@@ -380,6 +380,7 @@ impl Session {
     pub(super) fn tempo_now(&self) -> Result<Tempo> {
         let mut lone = shared::blank(self.sample_rate);
         lone.song = Some(Arc::new(self.gathered()));
+        lone.grouping.manual_tempo = self.grouping.manual_tempo;
         Ok(Tempo::of(&Score::compile(&lone)?, self.sample_rate))
     }
     fn known(&self) -> Result<BTreeMap<u64, Arc<Tempo>>> {
@@ -499,6 +500,7 @@ impl Session {
             let mut song = self.gathered();
             song.ppq = self.ppq().unwrap_or(from.ppq);
             song.was = old.song.iter().flat_map(|s| s.was.clone()).collect();
+            new.grouping.manual_tempo = self.grouping.manual_tempo;
             new.put_song(song)?;
             new.settle_in(Some(&old), project, pool)?;
             was = new.song.iter().flat_map(|s| s.was.clone()).collect();
@@ -664,6 +666,7 @@ impl Session {
         let Some(before) = before else {
             return self.settle_note_clips(None);
         };
+        self.check_manual_map(before)?;
         // Those have other bars by now than at home.
         let mut placed = BTreeSet::new();
         for (t, track) in self.tracks.iter_mut().enumerate() {
@@ -762,7 +765,35 @@ impl Session {
             all.map(|e| (e.tick, &e.data[..]))
         }
         let start = |doc: &Self| doc.song.as_ref().map(|s| (s.start, s.ppq));
-        start(self) == start(other) && said(self).eq(said(other))
+        self.manual_tempo() == other.manual_tempo()
+            && start(self) == start(other)
+            && said(self).eq(said(other))
+    }
+    /// Meter edits may consolidate track events into the song. Compare
+    /// by tick, retaining the order of all simultaneous tempo changes.
+    pub(super) fn check_manual_map(&self, before: &Session) -> Result<()> {
+        if self.manual_tempo().is_none() || before.manual_tempo().is_none() {
+            return Ok(());
+        }
+        if self.ppq() == before.ppq() && self.says_tempo(before) {
+            return Ok(());
+        }
+        fn tempos(doc: &Session) -> Vec<(u64, &[u8])> {
+            let song = doc.song.iter().flat_map(|s| &s.events);
+            let midi = doc.tracks.iter().filter_map(|t| t.midi.as_ref());
+            let mut tempos = song
+                .chain(midi.flat_map(|m| m.events.iter()))
+                .filter(|e| e.meta == Some(0x51))
+                .map(|e| (e.tick, e.data.as_slice()))
+                .collect::<Vec<_>>();
+            tempos.sort_by_key(|t| t.0);
+            tempos
+        }
+        let fixed = tempos(before);
+        if fixed != tempos(self) || (!fixed.is_empty() && self.ppq() != before.ppq()) {
+            return self.require_conductor();
+        }
+        Ok(())
     }
     /// Takes all tracks from one tempo to another.
     fn retime(
@@ -790,7 +821,11 @@ impl Session {
             }
         }
         // Tracks may hold the tempo in events of their own, which do not go along with it.
-        if self.song.is_none() && !parts.is_empty() {
+        if self.song.is_none()
+            && !parts.is_empty()
+            && self.manual_tempo().is_none()
+            && before.manual_tempo().is_none()
+        {
             self.put_song(self.gathered())?;
         }
         let around = |doc: &Self| -> Around {
@@ -867,6 +902,20 @@ impl Session {
                 home.made = Places::of(track, part)?.seal()?;
                 kept |= Arc::ptr_eq(&tempo, &last);
                 *track.home(part) = Some(Box::new(home));
+            }
+        }
+        if kept && self.song.is_none() {
+            // Manual Tempo leaves every MIDI event on its original track.
+            // Only create a song if a track needs retiming history.
+            self.song = Some(Arc::new(Song {
+                ppq: self.ppq().unwrap_or(960),
+                start: 0,
+                events: vec![],
+                spread: vec![],
+                was: vec![],
+            }));
+            for midi in self.tracks.iter_mut().filter_map(|t| t.midi.as_mut()) {
+                midi.format = 1;
             }
         }
         if let Some(song) = self.song.as_mut().filter(|_| kept)

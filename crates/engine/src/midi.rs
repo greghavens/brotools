@@ -187,12 +187,16 @@ impl Clock {
     fn new(doc: &Session) -> Result<Option<Self>> {
         let mut division = None;
         let mut count = 0;
-        let mut changes = BTreeMap::from([(0, 500_000)]);
+        doc.grouping.manual_tempo.validate()?;
+        let fixed = doc.manual_tempo();
+        let mut changes = BTreeMap::from([(0, fixed.unwrap_or(500_000))]);
         if let Some(song) = &doc.song {
             song.validate()?;
             division = Some((1, song.ppq));
-            for event in song.events.iter().filter(|e| e.meta == Some(0x51)) {
-                changes.insert(event.tick, event.tempo());
+            if fixed.is_none() {
+                for event in song.events.iter().filter(|e| e.meta == Some(0x51)) {
+                    changes.insert(event.tick, event.tempo());
+                }
             }
         }
         for track in &doc.tracks {
@@ -216,13 +220,17 @@ impl Clock {
                     return Err(format!("invalid MIDI event {} in {}", i + 1, track.name).into());
                 }
                 previous = event.tick;
-                if event.meta == Some(0x51) {
+                if fixed.is_none() && event.meta == Some(0x51) {
                     changes.insert(event.tick, event.tempo());
                 }
             }
             if m.events.is_empty() {
                 return Err("MIDI track lacks end event".into());
             }
+        }
+        // Audio-only sessions can also use a manual clock.
+        if fixed.is_some() {
+            division.get_or_insert((1, 960));
         }
         let Some((format, ppq)) = division else {
             return Ok(None);
@@ -918,6 +926,65 @@ impl Session {
         Ok(())
     }
 }
+/// A transport setting independent of the song and MIDI conductor events.
+/// Retain the last value when the conductor is re-enabled.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManualTempo {
+    micros: u32,
+    enabled: bool,
+}
+impl Default for ManualTempo {
+    fn default() -> Self {
+        Self {
+            micros: 500_000,
+            enabled: false,
+        }
+    }
+}
+impl ManualTempo {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn micros(self) -> u32 {
+        self.micros
+    }
+    pub(super) fn validate(self) -> Result<()> {
+        if !(60_000..=12_000_000).contains(&self.micros) {
+            return Err("Manual Tempo must be between 5 and 1000 BPM".into());
+        }
+        Ok(())
+    }
+}
+impl Session {
+    /// Explicit conductor events, including those ignored in manual mode.
+    pub fn has_tempo_events(&self) -> bool {
+        events(self).any(|e| e.meta == Some(0x51))
+    }
+    /// Microseconds per quarter note when the conductor is off.
+    pub fn manual_tempo(&self) -> Option<u32> {
+        let manual = self.grouping.manual_tempo;
+        manual.enabled.then_some(manual.micros)
+    }
+    /// Pass None to play the conductor map again. As for tempo edits,
+    /// settle the session against the old one to move tick-based clips.
+    pub fn set_manual_tempo(&mut self, micros: Option<u32>) -> Result<()> {
+        let manual = ManualTempo {
+            enabled: micros.is_some(),
+            micros: micros.unwrap_or(self.grouping.manual_tempo.micros),
+        };
+        manual.validate()?;
+        self.grouping.manual_tempo = manual;
+        Ok(())
+    }
+    pub fn require_conductor(&self) -> Result<()> {
+        if self.manual_tempo().is_some() {
+            return Err("Enable the Conductor in MIDI Controls to edit tempo events".into());
+        }
+        Ok(())
+    }
+}
+
 /// Shape in beats per minute as a function of musical position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TempoShape {
@@ -989,6 +1056,7 @@ impl Session {
         range: std::ops::RangeInclusive<u64>,
         changes: &[Event],
     ) -> Result<()> {
+        self.require_conductor()?;
         let conductor = self
             .tracks
             .iter()

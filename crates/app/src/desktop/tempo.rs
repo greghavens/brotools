@@ -9,7 +9,32 @@ const SHAPES: [(Option<TempoShape>, &str); 5] = [
     (Some(TempoShape::Logarithmic), "Logarithmic"),
 ];
 
+/// Use the span of the last eight presses, with no key repeats.
+#[derive(Default)]
+struct Taps(std::collections::VecDeque<f64>);
+impl Taps {
+    fn push(&mut self, now: f64) -> Option<f64> {
+        if self
+            .0
+            .back()
+            .is_some_and(|&last| now <= last || now - last > 12.)
+        {
+            self.0.clear();
+        }
+        if self.0.len() == 8 {
+            self.0.pop_front();
+        }
+        self.0.push_back(now);
+        if self.0.len() < 2 {
+            return None;
+        }
+        let bpm = 60. * (self.0.len() - 1) as f64 / (now - self.0[0]);
+        Some(bpm.clamp(5., 1000.))
+    }
+}
+
 pub(super) struct Editor {
+    taps: Option<Taps>,
     tick: u64,
     harmony: Option<brotools_engine::midi::Harmony>,
     bpm: f64,
@@ -29,7 +54,115 @@ impl Editor {
     }
 }
 impl Studio {
+    pub(super) fn conductor(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|doc| doc.manual_tempo().is_none())
+    }
+    pub(super) fn turn_conductor(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let to = self
+            .conductor()
+            .then_some(doc.grouping.manual_tempo.micros());
+        if let Err(e) = self.change_tempo_mode(to)
+            && !e.is::<elastic::Later>()
+        {
+            self.status = format!("Error · {e}");
+        }
+    }
+    fn change_tempo_mode(&mut self, to: Option<u32>) -> Result<()> {
+        if self.takes() || self.waiting() {
+            return Err("Finish recording or countoff before changing tempo".into());
+        }
+        self.commit_pending_mix();
+        let before = self.doc.clone().ok_or("Open a session")?;
+        if to == before.manual_tempo() {
+            return Ok(());
+        }
+        let mut next = before.clone();
+        next.set_manual_tempo(to)?;
+        self.refresh(next, self.path.clone(), self.pool.clone())?;
+        self.history.record(before);
+        self.status = match to {
+            Some(value) => format!("Manual Tempo · {:.4} BPM", 60e6 / f64::from(value)),
+            None => "Conductor · Following the tempo map".into(),
+        };
+        Ok(())
+    }
+    pub(super) fn open_manual(&mut self) {
+        self.begin_tempo_editor();
+        if let (Some(edit), Some(doc)) = (&mut self.tempo, &self.doc) {
+            edit.taps = Some(Taps::default());
+            edit.bpm = 60e6 / f64::from(doc.grouping.manual_tempo.micros());
+        }
+    }
+    fn edit_manual(&mut self, ctx: &egui::Context, mut edit: Editor) {
+        let mut apply = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let tapped = ctx.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key {
+                    key: egui::Key::T,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.is_none())
+            })
+        });
+        egui::Modal::new("manual tempo".into()).show(ctx, |ui| {
+            ui.set_width(330.);
+            ui.heading("Manual Tempo");
+            ui.label("Play at one tempo until you enable the Conductor. The tempo map stays in the session.");
+            ui.horizontal(|ui| {
+                ui.label("Quarter notes per minute");
+                let field = egui::DragValue::new(&mut edit.bpm)
+                    .range(5.0..=1000.)
+                    .speed(0.1)
+                    .fixed_decimals(4);
+                ui.add(field);
+            });
+            let slider = egui::Slider::new(&mut edit.bpm, 5.0..=1000.)
+                .logarithmic(true)
+                .show_value(false);
+            ui.add(slider);
+            if let Some(taps) = &mut edit.taps
+                && (ui.button("Tap Tempo  (T)").clicked() || tapped)
+                && let Some(bpm) = taps.push(ctx.input(|i| i.time))
+            {
+                edit.bpm = bpm;
+            }
+            if !edit.error.is_empty() {
+                ui.colored_label(C::LIGHT_RED, &edit.error);
+            }
+            ui.horizontal(|ui| {
+                apply |= ui.button("Apply").clicked();
+                close |= ui.button("Cancel").clicked();
+            });
+        });
+        if close {
+            return;
+        }
+        if apply {
+            let micros = (60e6 / edit.bpm).round() as u32;
+            match self.change_tempo_mode(Some(micros)) {
+                Ok(()) => return,
+                Err(e) if e.is::<elastic::Later>() => return,
+                Err(e) => edit.error = e.to_string(),
+            }
+        }
+        self.tempo = Some(edit);
+    }
     pub(super) fn open_tempo(&mut self) {
+        if let Some(doc) = &self.doc
+            && let Err(e) = doc.require_conductor()
+        {
+            self.status = format!("Error · {e}");
+            return;
+        }
+        self.begin_tempo_editor();
+    }
+    fn begin_tempo_editor(&mut self) {
         let Some(doc) = &self.doc else { return };
         let bars = rulers::Bars::new(doc, &self.score);
         let tick = bars.tick(self.insertion());
@@ -39,6 +172,7 @@ impl Studio {
             .filter(|&end| end > tick)
             .unwrap_or_else(|| bars.measure(tick).end);
         self.tempo = Some(Editor {
+            taps: None,
             harmony: None,
             tick,
             bpm: 60_000_000. / f64::from(self.score.tempo_at_tick(tick)),
@@ -57,7 +191,7 @@ impl Studio {
     }
     pub(super) fn harmony_at(&mut self, chords: bool, tick: Option<u64>) {
         use brotools_engine::midi::Harmony;
-        self.open_tempo();
+        self.begin_tempo_editor();
         if let (Some(edit), Some(doc)) = (&mut self.tempo, &self.doc) {
             if let Some(tick) = tick {
                 edit.tick = tick;
@@ -224,6 +358,9 @@ impl Studio {
         let Some(mut edit) = self.tempo.take() else {
             return;
         };
+        if edit.taps.is_some() {
+            return self.edit_manual(ctx, edit);
+        }
         if edit.harmony.is_some() {
             return self.edit_harmony(ctx, edit);
         }
@@ -339,5 +476,23 @@ impl Studio {
             }
         }
         self.tempo = Some(edit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tap_tempo_forgets_earlier_presses_and_starts_over_after_a_pause() {
+        let mut taps = Taps::default();
+        assert_eq!(taps.push(0.), None);
+        assert_eq!(taps.push(1.), Some(60.));
+        assert_eq!(taps.push(1.5), Some(80.));
+        for n in 4..9 {
+            taps.push(f64::from(n) / 2.);
+        }
+        assert_eq!(taps.push(4.5), Some(120.));
+        assert_eq!(taps.push(30.), None);
+        assert_eq!(taps.push(30.75), Some(80.));
     }
 }

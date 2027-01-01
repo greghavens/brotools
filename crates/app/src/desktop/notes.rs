@@ -133,7 +133,10 @@ impl Studio {
                         }
                     }
                 });
-                if ui.button("Edit tempo map…").clicked() {
+                if ui
+                    .add_enabled(self.conductor(), egui::Button::new("Edit tempo map…"))
+                    .clicked()
+                {
                     self.open_tempo();
                     ui.close();
                 }
