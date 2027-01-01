@@ -42,6 +42,7 @@ pub(super) enum Do {
     /// Steps of the scale of the key signature.
     InKey(i8, bool),
     Louder(i32),
+    Nudge(bool),
     /// Move the end, or else the start, one grid step or the next larger one.
     Trim {
         end: bool,
@@ -455,6 +456,30 @@ impl Studio {
                     .into_iter()
                     .map(|((t, on), n)| (t, plain((Some(on), Some(roll::louder(n, by)))))),
             ),
+            Do::Nudge(later) => {
+                let Some(first) = notes.iter().map(|(_, n)| n.tick).min() else {
+                    return Ok(());
+                };
+                let frame = score.frame_at_tick(first)?;
+                let to = self
+                    .nudge_value()
+                    .from(frame, later, &bars)
+                    .filter(|f| *f >= score.start())
+                    .ok_or("the nudge leaves the MIDI timeline")?;
+                let delta =
+                    i128::from(score.tick_at_frame(to)?) - i128::from(score.tick_at_frame(frame)?);
+                if delta == 0 || (delta > 0) != later {
+                    return Err("choose a nudge of at least one MIDI tick".into());
+                }
+                for ((t, on), mut note) in notes {
+                    note.tick = u64::try_from(i128::from(note.tick) + delta)?;
+                    note.tick
+                        .checked_add(note.length)
+                        .filter(|v| *v <= Bars::LAST)
+                        .ok_or("the nudge leaves the MIDI timeline")?;
+                    edits.push((t, plain((Some(on), Some(note)))));
+                }
+            }
             Do::Trim { end, later, large } => {
                 let grid = match large {
                     true => reach.grid.step(true),
