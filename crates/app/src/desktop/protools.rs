@@ -488,12 +488,14 @@ impl Studio {
         for wrong in wrong(&out) {
             said += &format!(" · {wrong}");
         }
+        let mut old = None;
         let (mut doc, mut reopened) = match to {
             None => {
                 let reopened = out.reopened.clone();
                 let backup = original.replace(out)?;
                 if let Some(backup) = backup {
                     said += &format!(" · Previous version in {}", backup.display());
+                    old = Some((original.path().to_owned(), backup));
                 }
                 (doc, reopened)
             }
@@ -543,6 +545,9 @@ impl Studio {
             self.recovery.changed();
         }
         self.status = said;
+        if let Some((path, newest)) = old {
+            self.prune_backups(&path, &newest);
+        }
         Ok(())
     }
     /// Opens the file again, dropping every edit since the last save. False if

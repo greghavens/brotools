@@ -998,6 +998,7 @@ impl Studio {
         }
         let plugs = self.hosts.next(replaces);
         hosts::Hosts::equip(plugs.as_ref(), &mut pool);
+        pool.midi_offset = self.preferences.usual.midi_offset.into();
         if let Some(plugs) = &plugs {
             plugs.settle(&mut doc, self.doc.as_ref().filter(|_| !replaces));
         }
@@ -2357,7 +2358,8 @@ impl Studio {
         let fresh = self.ears.peak();
         self.meters.hear(fresh);
         let usual = self.preferences.usual;
-        if self.meters.put_out(usual.lights.time()) {
+        self.follow_usual();
+        if self.meters.put_out(usual.lights.time()) | self.meters.falls() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.limit_undo();
@@ -4105,6 +4107,15 @@ impl Studio {
         }
         made
     }
+    /// Leaves as many backups as the preferences say.
+    pub(crate) fn prune_backups(&mut self, path: &std::path::Path, newest: &std::path::Path) {
+        let most = usize::from(self.preferences.usual.backups);
+        if most > 0
+            && let Err(e) = brotools_engine::prune_backups(path, newest, most)
+        {
+            self.status += &format!(" · Older backups are still there: {e}");
+        }
+    }
     /// The open session as it is. What was edited `later` follows it to another place.
     fn write_session(&mut self, copy: bool, later: &mut Option<Session>) -> Result<()> {
         if self.original.is_some() {
@@ -4118,6 +4129,7 @@ impl Studio {
             let old = self.disk.as_ref().unwrap_or(old);
             let backup = doc.save_revision(&self.path, old, &mut self.pool)?;
             self.status = format!("Saved · Previous version in {}", backup.display());
+            self.prune_backups(&self.path.clone(), &backup);
             self.tell_loose();
         } else {
             let mut dialog =
