@@ -86,7 +86,7 @@ mod plugins;
 mod preferences;
 mod preflight;
 mod presets;
-mod protools;
+mod ptx;
 mod quantize_bar;
 mod rates;
 mod recovery;
@@ -353,10 +353,10 @@ struct Studio {
     disk: Option<Session>,
     /// Opened from another format and never saved as a Bro Tools project.
     unsaved: bool,
-    /// The Pro Tools file this session came from and is saved to.
+    /// The PTX file this session came from and is saved to.
     original: Option<brotools_session_import::Original>,
     /// Edits that file cannot take, waiting for an answer.
-    unwritten: Option<protools::Unwritten>,
+    unwritten: Option<ptx::Unwritten>,
     /// What saves call new tracks, by their marks, for every step of the history.
     origins: std::collections::BTreeMap<u64, u64>,
     left_out: Vec<String>,
@@ -829,8 +829,7 @@ impl Studio {
     fn dirty(&self) -> bool {
         self.doc != self.saved || self.riding.waits() || self.monitors_anew()
     }
-    /// Whether other tracks are in Input Only than in the file. One of Pro Tools does
-    /// not take that.
+    /// Whether other tracks are in Input Only than in the file. PTX cannot store this change.
     fn monitors_anew(&self) -> bool {
         let both = self.doc.as_ref().zip(self.saved.as_ref());
         self.original.is_none() && both.is_some_and(|(doc, saved)| !arm::alike(doc, saved))
@@ -1740,7 +1739,7 @@ impl Studio {
                     self.editing.replaces = true;
                     self.take_up(opened.session, opened.project, MediaPool::default())?;
                 } else if snapshot {
-                    let found = protools::recovered(&p, Session::load(&p)?);
+                    let found = ptx::recovered(&p, Session::load(&p)?);
                     (original, note) = (found.original, found.note);
                     self.editing.replaces = true;
                     self.take_up(found.session, found.project, MediaPool::default())?;
@@ -3017,7 +3016,7 @@ impl Studio {
                 ui.label(RichText::new("Start a session").size(32.).strong());
                 ui.label(
                     RichText::new(
-                        "Drop WAV or MIDI files here, or open a Bro Tools or Pro Tools session.",
+                        "Drop WAV or MIDI files here, or open a Bro Tools or PTX session.",
                     )
                     .size(16.)
                     .color(DIM),
@@ -4675,7 +4674,7 @@ impl Studio {
     /// The open session as it is. What was edited `later` follows it to another place.
     fn write_session(&mut self, copy: bool, later: &mut Option<Session>) -> Result<()> {
         if self.original.is_some() {
-            return self.save_pro_tools(copy);
+            return self.save_ptx(copy);
         }
         let Some(doc) = &self.doc else { return Ok(()) };
         if !copy
