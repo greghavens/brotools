@@ -825,6 +825,26 @@ impl Studio {
                 .enabled(open),
         );
         icons::mark(ui, place, art, if lit { C::WHITE } else { NUMBER });
+        press.context_menu(|ui| {
+            let mut dynamic = self.dynamic.on;
+            if ui
+                .add_enabled(
+                    !rolling,
+                    egui::Checkbox::new(&mut dynamic, "Dynamic Transport"),
+                )
+                .changed()
+            {
+                self.turn_dynamic();
+            }
+            let mut repeat = self.cycle.enabled;
+            let enabled = !rolling && !playing && (repeat || self.loopable().is_some());
+            if ui
+                .add_enabled(enabled, egui::Checkbox::new(&mut repeat, "Loop Playback"))
+                .changed()
+            {
+                self.turn_loop();
+            }
+        });
         // Play also ends a running take.
         let held = zooming::clicked_with(ui.ctx());
         if press.clicked() && start::is_held(held) {
