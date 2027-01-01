@@ -78,8 +78,22 @@ const MOST_GAIN: u8 = 60;
 const MOST_OFFSET: i16 = 10_000;
 const FADES: [&str; 3] = ["Fade In", "Fade Out", "Crossfade"];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Coalesce {
+    Pass,
+    Exit,
+    Manual,
+}
+impl Coalesce {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Pass, "After Every Pass"),
+        (Self::Exit, "On Exiting Trim Mode"),
+        (Self::Manual, "Manually"),
+    ];
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Usual {
+    pub coalesce: Coalesce,
     pub tips: bool,
     /// More than one track can be armed.
     pub latch: bool,
@@ -120,6 +134,7 @@ pub(super) struct Usual {
 impl Default for Usual {
     fn default() -> Self {
         Self {
+            coalesce: Coalesce::Pass,
             tips: true,
             latch: true,
             undo: 128,
@@ -195,7 +210,7 @@ pub(super) fn coding(ui: &mut egui::Ui, all: Rect, own: &mut Option<Coding>) {
 }
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 24] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 25] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -210,6 +225,11 @@ impl Usual {
             ("editing", "default_fade_out", shape(1)),
             ("editing", "default_crossfade", shape(2)),
             ("editing", "punch_crossfade_ms", self.punch.into()),
+            (
+                "mixing",
+                "coalesce_trim",
+                named(&Coalesce::ALL, self.coalesce).into(),
+            ),
             ("mixing", "sends_default_to_inf", self.quiet_sends.into()),
             (
                 "mixing",
@@ -275,6 +295,7 @@ impl Usual {
             last,
             cross,
             punch,
+            coalesce,
             quiet,
             pan,
             lights,
@@ -293,6 +314,7 @@ impl Usual {
             copies,
             quality,
         ] = self.written().map(|(page, name, _)| &saved[page][name]);
+        self.coalesce = known(&Coalesce::ALL, coalesce, self.coalesce);
         for (own, value) in [
             (&mut self.tips, tips),
             (&mut self.latch, latch),

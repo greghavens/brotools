@@ -334,6 +334,31 @@ impl What {
             Some(side) => own.place_at(frame).and_then(|pan| At::side(side, pan)),
         })?
     }
+    /// A deferred Trim pass writes the relative fader, leaving the main
+    /// automation underneath it untouched.
+    fn pass_line(self, track: &Track, separate: bool) -> Option<Line> {
+        if !separate {
+            return self.line(track);
+        }
+        owner!(self,track,get,own=>Line::Volume((1.,own.trim_points().clone())))
+    }
+    fn give_pass(self, track: &mut Track, line: Line, separate: bool) {
+        if !separate {
+            return self.give(track, line);
+        }
+        if let Line::Volume((_, points)) = line {
+            let points = if points.iter().all(|p| p.gain == 1.) {
+                Points::default()
+            } else {
+                points
+            };
+            owner!(self,track,get_mut,own=>own.set_trim_points(points));
+        }
+    }
+    fn has_trim(self, track: &Track) -> bool {
+        matches!(self, Self::Volume | Self::Send(_))
+            && owner!(self,track,get,own=>!own.trim_points().is_empty()).unwrap_or(false)
+    }
     fn line(self, track: &Track) -> Option<Line> {
         if self.is_spot() {
             return self.plug_line(track);
@@ -758,6 +783,8 @@ impl Moves {
 /// A control that is being written, or was and waits for the session.
 #[derive(Clone)]
 struct Hold {
+    /// The target of a pass is fixed when it starts, even if preferences change.
+    separate: bool,
     track: usize,
     what: What,
     /// Where the control stands.
@@ -881,7 +908,12 @@ impl Hold {
             }
             None => now.clone(),
         };
-        let done = base.write(now, &ride, back)?;
+        let done = match (&base, &ride) {
+            (Line::Volume(line), Moves::Trim(pass)) if self.separate => {
+                Line::Volume(write(line, pass, back)?)
+            }
+            _ => base.write(now, &ride, back)?,
+        };
         Ok((base, ride, done))
     }
 }
@@ -912,7 +944,7 @@ impl Stream {
     }
 }
 /// What was written of a control, and whether that goes on.
-type Tail = ((usize, What), bool, Moves);
+type Tail = ((usize, What), bool, bool, Moves);
 /// Marks that were heard on a strip, with the frame and the turn of each.
 type Heard = Vec<[u64; 3]>;
 #[derive(Clone, Default)]
@@ -1163,9 +1195,12 @@ impl Riding {
         }
     }
     /// Begins to hold a control, once that is heard.
-    fn hold(&mut self, track: usize, what: What, level: At, at: u64) {
+    fn hold(&mut self, doc: &Session, track: usize, what: What, level: At, at: u64) {
         self.marks += 1;
         self.holds.push(Hold {
+            separate: matches!(level, At::Trim(_))
+                && (self.usual.coalesce != usual::Coalesce::Pass
+                    || what.has_trim(&doc.tracks[track])),
             fresh: true,
             waits: vec![(self.marks, level)],
             ..new(track, what, level, at)
@@ -1197,8 +1232,15 @@ impl Riding {
     }
     /// A control of a track with all moves that are over.
     fn line(&self, doc: &Session, i: usize, what: What) -> Option<Line> {
-        let mut now = what.line(&doc.tracks[i])?;
-        for hold in self.holds.iter().filter(|h| !h.open && h.is(i, what)) {
+        self.pass_line(doc, i, what, false)
+    }
+    fn pass_line(&self, doc: &Session, i: usize, what: What, separate: bool) -> Option<Line> {
+        let mut now = what.pass_line(&doc.tracks[i], separate)?;
+        for hold in self
+            .holds
+            .iter()
+            .filter(|h| !h.open && h.is(i, what) && h.separate == separate)
+        {
             if let Ok((.., done)) = hold.over(&now, self.back(doc)) {
                 now = done;
             }
@@ -1236,8 +1278,18 @@ impl Riding {
         if let Some(hold) = self.open(i, what) {
             return Some(hold.level);
         }
+        let track = &doc.tracks[i];
         if self.trims(doc, i, what) {
-            return Some(At::Trim(1.));
+            let line = self.pass_line(doc, i, what, true)?;
+            let At::Level(level) = line.at(at)? else {
+                return None;
+            };
+            return Some(At::Trim(level));
+        }
+        // In regular automation modes a fader writes its own playlist.
+        // Playback applies any uncoalesced Trim on top exactly once.
+        if what.has_trim(track) && !track.is_automation_off() && !what.suspended(track) {
+            return self.line(doc, i, what)?.at(at);
         }
         if !self.holds.iter().any(|h| h.is(i, what)) {
             return what.at(&doc.tracks[i], at);
@@ -1258,7 +1310,7 @@ impl Riding {
     pub fn fader(&self, doc: &Session, i: usize, at: u64) -> f32 {
         // It shows by how much it changes what is there.
         if self.trims(doc, i, What::Volume) {
-            let level = self.open(i, What::Volume).map(|h| h.level);
+            let level = self.own(doc, i, What::Volume, at);
             return match level {
                 Some(At::Trim(level)) => level,
                 _ => 1.,
@@ -1266,7 +1318,9 @@ impl Riding {
         }
         doc.fader_with(i, |n| match self.own(doc, n, What::Volume, at) {
             Some(At::Level(level)) => level,
-            Some(At::Trim(level)) => level * doc.tracks[n].level_at(at),
+            Some(At::Trim(level)) => {
+                level * level_at((doc.tracks[n].gain, &doc.tracks[n].gain_points), at)
+            }
             _ => doc.tracks[n].level_at(at),
         })
     }
@@ -1344,6 +1398,9 @@ impl Riding {
     /// The curve below one that is trimmed.
     fn below(&self, doc: &Session, hold: &Hold) -> Option<Line> {
         let now = self.line(doc, hold.track, hold.what)?;
+        if hold.separate {
+            return Some(now);
+        }
         Some(match &hold.wrote {
             Some((base, done)) if *done == now => base.clone(),
             _ => now,
@@ -1398,6 +1455,17 @@ impl Riding {
         for (i, what) in held.collect::<BTreeSet<_>>() {
             let track = &mut out.tracks[i];
             match self.open(i, what) {
+                Some(hold) if hold.separate => {
+                    if let At::Trim(gain) = hold.level {
+                        let points = vec![GainPoint {
+                            frame: 0,
+                            gain,
+                            step: true,
+                        }]
+                        .into();
+                        what.give_pass(track, Line::Volume((1., points)), true);
+                    }
+                }
                 Some(hold) if matches!(hold.level, At::Trim(_)) => {
                     if let (At::Trim(by), Some(Line::Volume((gain, points)))) =
                         (hold.level, self.below(doc, hold))
@@ -1420,6 +1488,11 @@ impl Riding {
                     }
                 }
                 None => {
+                    if self.holds.iter().any(|h| h.is(i, what) && h.separate)
+                        && let Some(line) = self.pass_line(doc, i, what, true)
+                    {
+                        what.give_pass(track, line, true);
+                    }
                     if let Some(line) = self.line(doc, i, what) {
                         what.put(track, line);
                     }
@@ -1595,7 +1668,7 @@ impl Studio {
                 let Some(level) = self.riding.own(doc, n, what, at) else {
                     continue;
                 };
-                self.riding.hold(n, what, level, at);
+                self.riding.hold(doc, n, what, level, at);
                 began = true;
             }
             let mut open = self.riding.holds.iter_mut().filter(|h| h.open);
@@ -2082,7 +2155,7 @@ impl Studio {
                 // What was trimmed is in the curve now, and is not trimmed again.
                 let (trims, hands): (Vec<_>, _) = hands
                     .into_iter()
-                    .partition(|h| matches!(h.level, At::Trim(_)));
+                    .partition(|h| !h.separate && matches!(h.level, At::Trim(_)));
                 // A move that nobody has heard yet begins another change there, unless
                 // that is too loud over what was just written.
                 let (goes_on, over): (Vec<_>, _) = trims.into_iter().partition(|h| {
@@ -2111,6 +2184,7 @@ impl Studio {
                 }
                 for held in hands {
                     let mut hold = new(held.track, held.what, held.heard, range.start);
+                    hold.separate = held.separate;
                     // What nobody has heard begins with the turn that has it.
                     hold.fresh = held.hands.is_empty();
                     hold.moved = hold.fresh;
@@ -2276,7 +2350,7 @@ impl Studio {
             if self.riding.open(i, what).is_none()
                 && let Some(level) = self.riding.own(&before, i, what, at)
             {
-                self.riding.hold(i, what, level, at);
+                self.riding.hold(&before, i, what, level, at);
             }
             let mut open = self.riding.holds.iter_mut().filter(|h| h.open);
             let Some(hold) = open.find(|h| h.is(i, what)) else {
@@ -2339,7 +2413,7 @@ impl Studio {
                 if self.riding.open(i, what).is_none()
                     && let Some(level) = self.riding.own(doc, i, what, from)
                 {
-                    self.riding.hold(i, what, level, from);
+                    self.riding.hold(doc, i, what, level, from);
                     began = true;
                 }
             }
@@ -2502,28 +2576,54 @@ impl Studio {
             // The edit may have put its sends into other slots.
             let all = all.filter_map(|what| {
                 let now = what.moved(self.rack.plan.as_ref(), i, was, track)?;
-                Some((what, now, now.line(track) == what.line(was)))
+                let separate = tails.iter().any(|t| t.0 == (i, what) && t.2);
+                Some((
+                    what,
+                    now,
+                    separate,
+                    now.pass_line(track, separate) == what.pass_line(was, separate),
+                ))
             });
-            for (what, now, alike) in all.collect::<Vec<_>>() {
+            for (what, now, separate, alike) in all.collect::<Vec<_>>() {
                 if alike {
-                    if let Some(line) = what.line(is).filter(|_| wrote) {
+                    // A pass completed over a previously deferred playlist can
+                    // have merged both levels while this edit was prepared.
+                    if separate
+                        && wrote
+                        && !what.has_trim(is)
+                        && now.line(track) == what.line(was)
+                        && let Some(line) = what.line(is)
+                    {
                         now.give(track, line);
+                    }
+                    if let Some(line) = what.pass_line(is, separate).filter(|_| wrote) {
+                        now.give_pass(track, line, separate);
                     }
                     continue;
                 }
                 // The edit has moved or set some of it itself, and this goes on
                 // top.
-                let edited = now.line(track);
-                for (.., moves) in tails.iter().filter(|t| wrote && t.0 == (i, what)) {
-                    let done = now.line(track).map(|line| line.write(&line, moves, back));
+                let edited = now.pass_line(track, separate);
+                for (.., moves) in tails
+                    .iter()
+                    .filter(|t| wrote && t.0 == (i, what) && t.2 == separate)
+                {
+                    let done = now
+                        .pass_line(track, separate)
+                        .map(|line| match (&line, moves) {
+                            (Line::Volume(base), Moves::Trim(pass)) if separate => {
+                                write(base, pass, back).map(Line::Volume)
+                            }
+                            _ => line.write(&line, moves, back),
+                        });
                     if let Some(Ok(done)) = done {
-                        now.give(track, done);
+                        now.give_pass(track, done, separate);
                     }
                 }
                 let mut holds = self.riding.holds.iter_mut();
                 if let Some(hold) = holds.find(|h| h.is(i, what) && !h.fresh)
-                    && let (Some(was), Some(edited)) = (what.line(was), edited)
-                    && let Some(done) = now.line(track)
+                    && let (Some(was), Some(edited)) = (what.pass_line(was, separate), edited)
+                    && let Some(done) = now.pass_line(track, separate)
                 {
                     hold.part(&was, &edited, &done);
                 }
@@ -2606,7 +2706,7 @@ impl Studio {
             }
             let hold = &mut self.riding.holds[n];
             let track = &mut doc.tracks[hold.track];
-            let Some(now) = hold.what.line(track) else {
+            let Some(now) = hold.what.pass_line(track, hold.separate) else {
                 hold.open = false;
                 continue;
             };
@@ -2619,10 +2719,30 @@ impl Studio {
             match hold.over(&now, back) {
                 Ok((base, ride, done)) => {
                     changed |= done != now;
-                    hold.what.give(track, done.clone());
+                    // A session may already contain separate moves when the
+                    // preference changes back to After Every Pass.
+                    let merge =
+                        hold.separate && !hold.open && usual.coalesce == usual::Coalesce::Pass;
+                    let apply = |track: &mut Track| -> Result<()> {
+                        hold.what.give_pass(track, done.clone(), hold.separate);
+                        if merge
+                            && let Some(result) =
+                                owner!(hold.what,track,get_mut,own=>own.coalesce_level_trim())
+                        {
+                            result?;
+                        }
+                        Ok(())
+                    };
+                    changed |= merge && hold.what.has_trim(track);
+                    if let Err(e) = apply(track) {
+                        self.status = format!("Error · {e}");
+                    }
                     let old = mix.as_mut().and_then(|d| d.tracks.get_mut(hold.track));
-                    if let Some(old) = old.filter(|t| hold.what.line(t).as_ref() == Some(&now)) {
-                        hold.what.give(old, done.clone());
+                    if let Some(old) =
+                        old.filter(|t| hold.what.pass_line(t, hold.separate).as_ref() == Some(&now))
+                        && let Err(e) = apply(old)
+                    {
+                        self.status = format!("Error · {e}");
                     }
                     // What the other side wrote is still there.
                     if let (Line::Pan(_, was), Line::Pan(_, new)) = (&now, &done) {
@@ -2646,7 +2766,7 @@ impl Studio {
                     let key = (hold.track, hold.what);
                     let own = |t: &&Tail| t.0 == key && t.1;
                     let same = tails.iter().rposition(|t| own(&t));
-                    let tail = (key, hold.open, hold.rest.clone());
+                    let tail = (key, hold.open, hold.separate, hold.rest.clone());
                     match same {
                         Some(n) => tails[n] = tail,
                         None => tails.push(tail),
@@ -2737,6 +2857,31 @@ impl Studio {
             self.overtake();
         }
     }
+    /// Merge every selected track and its sends in a single undo step.
+    pub(super) fn coalesce_trim(&mut self, tracks: &BTreeSet<usize>) -> Result<()> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
+        self.advance();
+        self.commit_pending_mix();
+        if self.riding.holds.iter().any(|h| tracks.contains(&h.track)) {
+            return Err("Stop writing automation before coalescing Trim".into());
+        }
+        let mut next = self.doc.clone().ok_or("open a session")?;
+        for &i in tracks {
+            next.tracks
+                .get_mut(i)
+                .ok_or("select a track first")?
+                .coalesce_trim()?;
+        }
+        self.status = if self.put_curves(next)? {
+            "Trim automation coalesced"
+        } else {
+            "No separate Trim automation"
+        }
+        .into();
+        Ok(())
+    }
     /// Turns trim mode of a track and its group on or off.
     pub(super) fn set_trim(&mut self, i: usize, on: bool) -> Result<()> {
         if self.tape.live.is_some() {
@@ -2750,8 +2895,13 @@ impl Studio {
             return Err("stop writing automation before you enter or leave trim mode".into());
         }
         let mut next = before.clone();
+        let exit = !on && self.riding.usual.coalesce == usual::Coalesce::Exit;
         for &n in &own {
-            next.tracks[n].props.automation.trim = on;
+            let track = &mut next.tracks[n];
+            if exit && track.props.automation.trim {
+                track.coalesce_trim()?;
+            }
+            track.props.automation.trim = on;
         }
         if next == before {
             return Ok(());
@@ -2847,6 +2997,7 @@ fn trimmed((gain, points): Volume, by: f32) -> Volume {
 fn new(track: usize, what: What, level: At, at: u64) -> Hold {
     let ride = Moves::new(at, level);
     Hold {
+        separate: false,
         track,
         what,
         level,

@@ -1224,7 +1224,7 @@ fn write_edits(
     playlists::unfold(&mut now, &joined, &doc)?;
     let (now, aside) = now.without_playlists()?;
     let mut user = now.into_owned();
-    let views = without_views(&mut user);
+    let views = without_views(&mut user)?;
     settle_paths(&mut user, project);
     // The document keeps the sides of a stereo track apart.
     let whole = user.whole_tracks(&before.session);
@@ -1455,7 +1455,7 @@ fn write_edits(
 }
 /// Takes out what windows look like and what memory locations recall beside their place,
 /// which no file here was seen to have, and names it.
-fn without_views(session: &mut Session) -> Vec<String> {
+fn without_views(session: &mut Session) -> Result<Vec<String>> {
     let mut out = Vec::new();
     session.locations.retain_mut(|place| {
         let name = &place.name;
@@ -1471,6 +1471,13 @@ fn without_views(session: &mut Session) -> Vec<String> {
     for track in &mut session.tracks {
         if !std::mem::take(&mut track.props.midi_properties).is_plain() {
             out.push(format!("MIDI Real-Time Properties on {}", track.name));
+        }
+        if track.has_trim() {
+            track.coalesce_trim()?;
+            out.push(format!(
+                "Separate Trim automation on {} (coalesced)",
+                track.name
+            ));
         }
         if track.has_suspended_lanes() {
             out.push(format!("Suspended automation lanes on {}", track.name));
@@ -1489,7 +1496,7 @@ fn without_views(session: &mut Session) -> Vec<String> {
     if !std::mem::take(&mut session.grouping.configurations).is_empty() {
         out.push("Window configurations".into());
     }
-    out
+    Ok(out)
 }
 /// Some recordings were only refused next to others that are not written now.
 /// Those that are in the session are not named as lost.

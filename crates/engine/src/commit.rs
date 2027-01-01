@@ -75,6 +75,7 @@ impl Track {
         track.props.mark = Mark::default();
         track.props.folder = None;
         if options.volume {
+            track.set_trim_points(Default::default());
             (track.gain, track.gain_points) = (1., Default::default());
             (track.mute, track.mute_points) = (false, Default::default());
             if let Some(still) = &mut track.props.automation.still {

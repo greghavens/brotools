@@ -60,6 +60,9 @@ pub struct Automated {
     /// not take its place.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub trim: bool,
+    /// Uncoalesced volume Trim, relative to the main fader (unity is 0 dB).
+    #[serde(skip_serializing_if = "<[GainPoint]>::is_empty")]
+    pub trim_points: Points,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -380,14 +383,50 @@ pub fn level_at((gain, points): (f32, &[GainPoint]), frame: u64) -> f32 {
 /// A track and a send have a level and a pan alike, with points that move them
 /// and a place where they rest while automation is off.
 macro_rules! controls {
-    ($of:ty, $($still:ident).+, $($paused:ident).+) => {
+    ($of:ty, $($still:ident).+, $($paused:ident).+, $($trim:ident).+) => {
         impl $of {
+            pub fn trim_points(&self) -> &Points {
+                &self.$($trim).+
+            }
+            pub fn set_trim_points(&mut self, points: Points) {
+                self.$($trim).+ = points;
+            }
+            pub fn trim_at(&self, frame: u64) -> f32 {
+                Curve::new(self.trim_points(), frame).sample()
+            }
+            /// Merge only this fader's Trim, keeping other pending levels.
+            pub fn coalesce_level_trim(&mut self) -> Result<()> {
+                self.merge_trim(&mut crate::automation::Products::default())
+            }
+            pub(super) fn merge_trim(&mut self, made: &mut crate::automation::Products) -> Result<()> {
+                if self.trim_points().is_empty() {
+                    return Ok(());
+                }
+                if !crate::automation::valid(self.trim_points(), MAX_GAIN)
+                    || !crate::automation::valid(&self.gain_points, MAX_GAIN)
+                {
+                    return Err("invalid volume or Trim automation".into());
+                }
+                let lanes = [&self.gain_points, self.trim_points()].into_iter()
+                    .filter(|p| !p.is_empty()).cloned().collect();
+                let (share, points) = made.of(lanes)?;
+                let gain = self.gain * share;
+                if !gain.is_finite() || gain > MAX_GAIN {
+                    return Err("Trim exceeds the volume automation range".into());
+                }
+                (self.gain, self.gain_points) = (gain, points);
+                self.set_trim_points(Points::default());
+                Ok(())
+            }
             pub fn suspended(&self) -> Suspended {
                 self.$($paused).+
             }
             /// Apply suspension only to a working copy prepared for playback.
             fn rest_suspended(&mut self) {
                 let paused = std::mem::take(&mut self.$($paused).+);
+                if paused.volume || self.is_automation_off() {
+                    self.set_trim_points(Points::default());
+                }
                 if paused.volume {
                     self.gain_points = Default::default();
                 }
@@ -410,7 +449,7 @@ macro_rules! controls {
                 }
             }
             fn resume(&mut self, still: Still) {
-                if self.gain_points.is_empty() || self.suspended().volume {
+                if (self.gain_points.is_empty() && self.trim_points().is_empty()) || self.suspended().volume {
                     self.gain = still.gain;
                 }
                 if self.pan_points.is_empty() {
@@ -442,7 +481,7 @@ macro_rules! controls {
             pub fn level_at(&self, frame: u64) -> f32 {
                 match self.is_automation_off() || self.suspended().volume {
                     true => self.level(),
-                    false => level_at((self.gain, &self.gain_points), frame),
+                    false => level_at((self.gain, &self.gain_points), frame) * self.trim_at(frame),
                 }
             }
             /// The pan without its automation.
@@ -501,7 +540,8 @@ macro_rules! controls {
             }
             /// The volume moves by itself.
             pub fn is_ridden(&self) -> bool {
-                !self.is_automation_off() && !self.suspended().volume && !self.gain_points.is_empty()
+                !self.is_automation_off() && !self.suspended().volume
+                    && !(self.gain_points.is_empty() && self.trim_points().is_empty())
             }
             /// It is muted and opened by automation, and not by its button.
             pub fn is_switched(&self) -> bool {
@@ -547,8 +587,13 @@ macro_rules! controls {
         }
     };
 }
-controls!(Track, props.automation.still, props.automation.suspended);
-controls!(Send, still, suspended);
+controls!(
+    Track,
+    props.automation.still,
+    props.automation.suspended,
+    props.automation.trim_points
+);
+controls!(Send, still, suspended, trim_points);
 
 impl Send {
     /// Play at this level and nothing else. Louder than the control alone can be,
@@ -567,6 +612,26 @@ impl Send {
     }
 }
 impl Track {
+    pub fn has_trim(&self) -> bool {
+        !self.trim_points().is_empty()
+            || self.routing.sends.iter().any(|s| !s.trim_points.is_empty())
+    }
+    /// Merge every level on a working copy. A failed send leaves the source intact.
+    pub fn coalesce_trim(&mut self) -> Result<()> {
+        if self.has_trim() {
+            let mut next = self.clone();
+            next.merge_trims(&mut crate::automation::Products::default())?;
+            *self = next;
+        }
+        Ok(())
+    }
+    pub(super) fn merge_trims(&mut self, made: &mut crate::automation::Products) -> Result<()> {
+        self.merge_trim(made)?;
+        for send in &mut self.routing.sends {
+            send.merge_trim(made)?;
+        }
+        Ok(())
+    }
     pub fn has_suspended_lanes(&self) -> bool {
         !self.suspended().is_empty()
             || self.inserts.iter().any(|i| !i.suspended.is_empty())

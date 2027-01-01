@@ -383,7 +383,7 @@ pub fn export(
     if timed && session.manual_tempo().is_some() && session.has_tempo_events() {
         missing.push("Inactive conductor tempo map".to_owned().into());
     }
-    let views = super::without_views(&mut now).into_iter();
+    let views = super::without_views(&mut now)?.into_iter();
     missing.extend(views.map(Into::into));
     let mut markers = Vec::new();
     for mut place in std::mem::take(&mut now.locations) {

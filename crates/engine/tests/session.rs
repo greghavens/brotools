@@ -1749,6 +1749,7 @@ fn pans_and_sends_move_over_time() -> Result<()> {
     doc.tracks.push(Track::auxiliary("Bus".into()));
     doc.tracks[0].routing.sends = vec![Send {
         suspended: Default::default(),
+        trim_points: Default::default(),
         surround: None,
         mute_points: Default::default(),
         mark: Default::default(),

@@ -96,6 +96,120 @@ fn trim_changes_the_curve_that_is_there() -> Result<()> {
     Ok(())
 }
 #[test]
+fn deferred_trim_preserves_the_main_curve_until_exit_or_a_manual_merge() -> Result<()> {
+    for policy in [usual::Coalesce::Manual, usual::Coalesce::Exit] {
+        let mut room = Room::new()?;
+        room.studio.preferences.usual.coalesce = policy;
+        room.studio.follow_usual();
+        let ramp = points(&[(0, 1., false), (48_000, 0.5, false)]);
+        change(&mut room, |doc| doc.tracks[0].gain_points = ramp.clone())?;
+        mode(&mut room, 0, AutomationMode::Touch);
+        room.studio.set_trim(0, true)?;
+        room.play()?;
+        room.step(10);
+        let from = room.studio.cursor;
+        pull(&mut room, 0, 0.5);
+        let is = heard(&mut room, 0);
+        let expected = |at: u64| level_at((1., &ramp), at) * 0.5;
+        near(is, expected(room.studio.cursor));
+        assert!(room.studio.coalesce_trim(&[0].into()).is_err());
+        room.step(20);
+        release(&mut room);
+        room.step(3);
+        room.studio.run(Action::Stop)?;
+        let at = from + 2_000;
+        let track = &doc(&room).tracks[0];
+        assert!(track.has_trim());
+        assert_eq!(track.gain_points, ramp);
+        near(track.level_at(at), expected(at));
+        near(track.trim_at(at), 0.5);
+        assert_eq!(
+            serde_json::from_str::<Session>(&serde_json::to_string(doc(&room))?)?,
+            *doc(&room)
+        );
+        room.studio.run(Action::Seek(at))?;
+        near(shown(&room, 0), 0.5);
+        room.play()?;
+        let is = heard(&mut room, 0);
+        near(is, expected(room.studio.cursor));
+        room.studio.run(Action::Stop)?;
+        room.studio.set_trim(0, false)?;
+        if policy == usual::Coalesce::Manual {
+            assert!(doc(&room).tracks[0].has_trim());
+            room.studio.track_do_on(0, board::Do::CoalesceTrim);
+        }
+        let track = &doc(&room).tracks[0];
+        assert!(!track.has_trim());
+        near(track.level_at(at), expected(at));
+        near(track.trim_at(at), 1.);
+        room.studio.run(Action::Undo(false))?;
+        let track = &doc(&room).tracks[0];
+        assert!(track.has_trim());
+        assert_eq!(track.gain_points, ramp);
+        assert_eq!(track.props.automation.trim, policy == usual::Coalesce::Exit);
+        room.studio.run(Action::Undo(true))?;
+        assert!(!doc(&room).tracks[0].has_trim());
+    }
+    Ok(())
+}
+#[test]
+fn a_new_trim_pass_replaces_the_previous_factor_and_can_merge_on_release() -> Result<()> {
+    for policy in [usual::Coalesce::Pass, usual::Coalesce::Manual] {
+        let mut room = Room::new()?;
+        room.studio.preferences.usual.coalesce = policy;
+        room.studio.follow_usual();
+        change(&mut room, |doc| {
+            let own = &mut doc.tracks[0];
+            own.gain = 0.8;
+            own.set_trim_points(points(&[(0, 0.5, false)]));
+        })?;
+        mode(&mut room, 0, AutomationMode::Touch);
+        room.studio.set_trim(0, true)?;
+        room.play()?;
+        near(heard(&mut room, 0), 0.4);
+        near(shown(&room, 0), 0.5);
+        let at = room.studio.cursor + 1000;
+        pull(&mut room, 0, 0.75);
+        near(heard(&mut room, 0), 0.6);
+        release(&mut room);
+        room.step(8);
+        room.studio.run(Action::Stop)?;
+        let track = &doc(&room).tracks[0];
+        near(track.level_at(0), 0.4);
+        near(track.level_at(at), 0.6);
+        assert_eq!(track.has_trim(), policy == usual::Coalesce::Manual);
+        near(track.level_at(40_000), 0.4);
+    }
+    Ok(())
+}
+#[test]
+fn trim_exit_coalesces_only_followers_in_one_history_step() -> Result<()> {
+    let mut room = Room::new()?;
+    room.studio.preferences.usual.coalesce = usual::Coalesce::Exit;
+    room.studio.follow_usual();
+    change(&mut room, |doc| {
+        doc.grouping.groups.push(Group::new(1, "Band"));
+        for (n, track) in doc.tracks.iter_mut().enumerate() {
+            if n < 2 {
+                track.props.groups.insert(1);
+            }
+            track.props.automation.trim = true;
+            track.set_trim_points(points(&[(0, 0.5, true)]));
+        }
+    })?;
+    room.studio.set_trim(0, false)?;
+    let tracks = &doc(&room).tracks;
+    assert!(!tracks[0].has_trim() && !tracks[1].has_trim() && tracks[2].has_trim());
+    room.studio.run(Action::Undo(false))?;
+    assert!(doc(&room).tracks.iter().all(Track::has_trim));
+    room.studio.coalesce_trim(&[0, 2].into())?;
+    let tracks = &doc(&room).tracks;
+    assert!(!tracks[0].has_trim() && tracks[1].has_trim() && !tracks[2].has_trim());
+    assert!(tracks[0].props.automation.trim);
+    near(shown(&room, 0), 1.);
+    Ok(())
+}
+#[test]
 fn touch_writes_while_the_fader_is_held() -> Result<()> {
     let mut room = Room::new()?;
     mode(&mut room, 0, AutomationMode::Touch);
