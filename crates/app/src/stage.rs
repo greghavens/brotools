@@ -367,6 +367,7 @@ pub struct Stage {
     turning: [Option<Turning>; PLAYERS],
     inputs: Slot<MonitorOut>,
     heard: Option<MonitorOut>,
+    gear: gear::Playing,
     voices: Slot<Box<Voice>>,
     voice: Option<Box<Voice>>,
     /// Fades while the new one starts, on the same inputs.
@@ -616,9 +617,13 @@ impl Stage {
     ) {
         // Whatever happened since the last block, happened to the last player.
         let now_playing = &self.now;
+        let gear = &mut self.gear;
         self.line.trouble.take(|kind, count| {
             if let Some(p) = now_playing {
                 p.trouble(kind, count);
+            }
+            if kind == cpal::ErrorKind::Xrun {
+                gear.slip();
             }
             if let Some(p) = &mut self.pass
                 && self.alone
@@ -686,6 +691,9 @@ impl Stage {
         if let Some(heard) = &mut self.heard {
             heard.begin(count);
         }
+        let late = time.playback.duration_since(time.callback);
+        self.gear.block(now, late, count, self.heard.as_ref());
+        let gear = &self.gear.gear;
         let mut peak = [0f32; 2];
         let [mix, other, live, buses, one, two] = &mut *self.scratch;
         let mut rest = out;
@@ -716,6 +724,8 @@ impl Stage {
                 let (width, way) = (h.channels, h.way);
                 h.read(count).map(|all| (all, width, way))
             });
+            let back = heard.map(|(all, width, _)| (all, width));
+            gear.begin(count, back, self.voice.is_some());
             // Ahead of its first frame, and for what is tried, nothing rolls.
             let on = self
                 .now
@@ -748,6 +758,7 @@ impl Stage {
             let voices = [(&mut self.voice, true), (&mut self.before, false)];
             for ((voice, into), feed) in voices.into_iter().zip(&mut feeds) {
                 if let Some(voice) = voice {
+                    gear.turn_to(true, !into);
                     (voice.strips.rolls, voice.strips.records) = (rolls, records);
                     let spare = [&mut one[..count], &mut two[..count]];
                     voice
@@ -763,11 +774,15 @@ impl Stage {
                 _ => &[],
             };
             match &mut self.now {
-                Some(p) => p.fill(frames, feeds),
+                Some(p) => {
+                    gear.turn_to(false, p.retiring);
+                    p.fill(frames, feeds);
+                }
                 None => frames.fill([0.; 2]),
             }
             if let Some(p) = &mut self.leaving {
                 let old = &mut other[..count];
+                gear.turn_to(false, true);
                 p.fill(old, &[]);
                 for (x, old) in frames.iter_mut().flatten().zip(old.iter().flatten()) {
                     *x += old;
@@ -775,6 +790,7 @@ impl Stage {
             }
             let mut pass = self.pass.as_mut().filter(|_| self.alone).map(|p| &mut p.1);
             if let Some(p) = &mut pass {
+                gear.turn_to(false, false);
                 p.fill(count);
                 for (x, own) in frames.iter_mut().flatten().zip(p.master().iter().flatten()) {
                     *x += own;
@@ -793,6 +809,7 @@ impl Stage {
             peak = [0, 1].map(|side| peak[side].max(fresh[side]));
             let plain = players.clone().all(|p| p.placed().next().is_none());
             let plain = plain && pass.iter().all(|p| p.placed().next().is_none());
+            let plain = plain && !gear.sends();
             if plain && voices.clone().all(|v| v.strips.placed().next().is_none()) {
                 encode(chunk);
                 if let Some(p) = pass {
@@ -827,6 +844,7 @@ impl Stage {
                 });
                 audio_io::add(wide, self.channels, pick(to), own);
             }
+            gear.add_to(wide, self.channels);
             audio_io::send(chunk, wide);
             encode(chunk);
             if let Some(p) = pass {
@@ -864,6 +882,8 @@ pub struct Out {
     pub set: u64,
     /// For the keyboards, until they take it.
     pub wire: Option<thru::Wire>,
+    /// Leads to equipment outside.
+    pub gear: gear::Gear,
     codes: Feed<Coding>,
     /// How many of them were sent, and for what latency the last one is.
     codings: u64,
@@ -917,7 +937,9 @@ impl Out {
         let (voices, voice) = slot();
         let (wire, hands) = thru::wire();
         let (codes, code) = slot();
+        let gear = gear::Gear::new(channels);
         let stage = Stage {
+            gear: gear::Playing::new(gear.clone()),
             programs: next,
             now: None,
             leaving: None,
@@ -963,6 +985,7 @@ impl Out {
             voices,
             set: 0,
             wire: Some(wire),
+            gear,
             codes,
             codings: 0,
             late: [0; 2],
@@ -1074,6 +1097,7 @@ impl Out {
         let (sender, heard) = overdub::monitor(frames, channels);
         let way = heard.way;
         self.inputs.send(heard)?;
+        self.gear.open(rate, channels);
         Ok((sender, way))
     }
     /// Changes over to these strips, for the channels that come by this way.
