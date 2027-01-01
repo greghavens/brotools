@@ -41,6 +41,8 @@ struct Inner {
     pane: Pane,
     /// Counts every opening and closing.
     number: u64,
+    /// Where it was last, for the one that is opened in its place.
+    at: Option<[i32; 2]>,
     /// The last opening, and when that was.
     opened: (u64, Option<Instant>),
 }
@@ -73,7 +75,8 @@ impl Window {
         own.opened = (own.number, Some(Instant::now()));
         own.pane = Pane::Coming;
         let number = own.number;
-        own.asks.push(Ask::Show(Show { number, ..show }));
+        let at = own.at;
+        own.asks.push(Ask::Show(Show { number, at, ..show }));
         self.asked.store(true, Relaxed);
         self.live.store(true, Relaxed);
     }
@@ -132,6 +135,9 @@ impl Window {
         if own.is_host(host) {
             self.end(&mut own, pane);
         }
+    }
+    pub fn stands(&self, at: [i32; 2]) {
+        lock(&self.inner).at = Some(at);
     }
     pub fn hand(&self, hand: HandMove) {
         let mut own = lock(&self.inner);
