@@ -98,11 +98,13 @@ impl CopyFormat {
         if !wav.ours(wav) {
             return Err("the bounced WAV changed during encoding".into());
         }
-        let file = std::fs::File::open(&temp)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&temp)?;
         file.sync_all()?;
-        drop(file);
         tempfile::TempPath::try_from_path(temp)?.persist_noclobber(&path)?;
-        Ok(NewFile::made(path.clone(), std::fs::File::open(path).ok()))
+        Ok(NewFile::made(path, Some(file)))
     }
     pub(super) fn append(
         self,
