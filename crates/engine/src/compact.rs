@@ -153,6 +153,110 @@ impl Copies<'_> {
     }
 }
 impl Session {
+    /// Give each selected row a recording of its own. Keep previous paths usable
+    /// by saved sessions, other placements and undo history.
+    pub fn name_recordings(
+        &mut self,
+        project: &Path,
+        named: &BTreeMap<Row, String>,
+        reserved: &Reserved,
+    ) -> Result<Vec<NewFile>> {
+        let root = parent(project).canonicalize()?;
+        let folder = root.join("Audio Files");
+        std::fs::create_dir_all(&folder)?;
+        let folder = folder.canonicalize()?;
+        let mut next = self.clone();
+        next.rename_listed(named)?;
+        let all = self.clip_list();
+        let mut files = vec![];
+        let mut taken = BTreeSet::new();
+        let mut run = || -> Result<()> {
+            for (row, name) in named {
+                let name = name.trim();
+                if name.is_empty()
+                    || name.ends_with('.')
+                    || !name
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || " _-().".contains(c))
+                {
+                    return Err(format!("choose a portable file name for {name}").into());
+                }
+                let item = all.get(row).ok_or("clip is no longer listed")?;
+                let mut made = BTreeMap::<PathBuf, (PathBuf, String)>::new();
+                let mut copy = |path: &mut PathBuf, hash: &mut Option<String>| -> Result<()> {
+                    if !made.contains_key(path) {
+                        let suffix = if row.right.as_ref().is_none_or(|r| r == &row.media) {
+                            ""
+                        } else if path == &row.media {
+                            ".L"
+                        } else {
+                            ".R"
+                        };
+                        let ext = path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .filter(|e| {
+                                !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric())
+                            })
+                            .ok_or("recording needs a file extension")?;
+                        let to = folder.join(format!("{name}{suffix}.{ext}"));
+                        if reserved.contains(&to)
+                            || !taken.insert(to.to_string_lossy().to_lowercase().to_uppercase())
+                        {
+                            return Err(format!(
+                                "recording name is already in use: {}",
+                                to.display()
+                            )
+                            .into());
+                        }
+                        let from = root.join(&*path);
+                        let mut tmp = tempfile::NamedTempFile::new_in(&folder)?;
+                        let digest =
+                            assets::drain(&std::fs::File::open(&from)?, &from, tmp.as_file_mut())?;
+                        tmp.as_file().sync_all()?;
+                        let file = NewFile::publish(tmp, to).map_err(|e| e.error)?;
+                        made.insert(path.clone(), (portable_path(&file, &root), digest));
+                        files.push(file);
+                    }
+                    let (to, digest) = made.get(path).ok_or("missing recording copy")?;
+                    if hash.as_ref().is_some_and(|h| h != digest) {
+                        return Err("recording has changed".into());
+                    }
+                    path.clone_from(to);
+                    *hash = Some(digest.clone());
+                    Ok(())
+                };
+                let mut change = |clip: &mut Clip| -> Result<()> {
+                    clip.editable()?;
+                    if clip.holds_notes() || clip.props.warp.is_some() {
+                        return Err("choose audio clips without Elastic Audio".into());
+                    }
+                    clip.props.name = Some(name.into());
+                    copy(&mut clip.media, &mut clip.sha256)?;
+                    if let Some(right) = &mut clip.right {
+                        copy(&mut right.media, &mut right.sha256)?;
+                    }
+                    Ok(())
+                };
+                for &(i, j) in item.spots.iter().chain(&item.aside) {
+                    self.tracks[i].thawed()?;
+                    change(&mut next.tracks[i].clips[j])?;
+                }
+                for &i in &item.loose {
+                    change(&mut next.loose[i])?;
+                }
+            }
+            if files.is_empty() || next.clip_list().len() != all.len() {
+                return Err("choose recordings that keep the same clip grouping".into());
+            }
+            Ok(())
+        };
+        if let Err(error) = run() {
+            return Err(discard(&files, error));
+        }
+        *self = next;
+        Ok(files)
+    }
     /// Preserve all source material needed by fades, sync points and clip gain.
     pub fn compact_listed(
         &mut self,
