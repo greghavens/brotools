@@ -182,6 +182,7 @@ fn preferences_take_effect_with_ok_only() {
         monitor: false,
         send_meters: true,
         points: true,
+        locations: Default::default(),
         insertion: false,
         delay_ms: false,
         zoom: Choices::default(),
