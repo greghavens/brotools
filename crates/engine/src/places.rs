@@ -3,6 +3,72 @@
 use super::*;
 use std::{collections::BTreeSet, ops::RangeInclusive};
 
+/// Older locations listed only hidden tracks and enabled groups. Expand them
+/// before later edits can add tracks to the session.
+pub(super) fn legacy(path: &Path) -> Result<Option<Session>> {
+    use serde_json::Value;
+    #[derive(Deserialize, Default)]
+    #[serde(default, deny_unknown_fields)]
+    struct Sets {
+        edit: BTreeSet<u8>,
+        mix: BTreeSet<u8>,
+    }
+    let mut doc: Value = serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
+    let Some(locations) = doc.get_mut("locations").and_then(Value::as_array_mut) else {
+        return Ok(None);
+    };
+    let mut old = vec![];
+    for (i, l) in locations.iter_mut().enumerate() {
+        let Some(g) = l.get_mut("general") else {
+            continue;
+        };
+        let hidden = if g["hidden"].is_array() {
+            Some(serde_json::from_value::<BTreeSet<String>>(
+                g["hidden"].take(),
+            )?)
+        } else {
+            None
+        };
+        let groups = if g["groups"].get("edit").is_some() || g["groups"].get("mix").is_some() {
+            Some(serde_json::from_value::<Sets>(g["groups"].take())?)
+        } else {
+            None
+        };
+        if hidden.is_some() || groups.is_some() {
+            old.push((i, hidden, groups));
+        }
+    }
+    if old.is_empty() {
+        return Ok(None);
+    }
+    let mut session: Session = serde_json::from_value(doc)?;
+    for (i, hidden, groups) in old {
+        let g = &mut session.locations[i].general;
+        if let Some(names) = hidden {
+            g.hidden = Some(
+                session
+                    .tracks
+                    .iter()
+                    .filter(|t| !t.props.aside)
+                    .map(|t| (t.name.clone(), names.contains(&t.name)))
+                    .collect(),
+            );
+        }
+        if let Some(on) = groups {
+            g.groups = Some(
+                session
+                    .grouping
+                    .groups
+                    .iter()
+                    .map(|g| g.id)
+                    .chain([0])
+                    .map(|id| (id, [on.edit.contains(&id), on.mix.contains(&id)]))
+                    .collect(),
+            );
+        }
+    }
+    Ok(Some(session))
+}
 /// Most window configurations of a session.
 pub const MOST_CONFIGURATIONS: u8 = 99;
 /// How high a track can be drawn.
