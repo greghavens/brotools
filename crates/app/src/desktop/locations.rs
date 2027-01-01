@@ -283,6 +283,10 @@ mod tests {
         studio.run(Action::Undo(true))?;
         assert_eq!(studio.doc.as_ref().unwrap().locations[1], range);
         let temp = tempfile::tempdir()?;
+        let legacy = temp.path().join("Legacy.brotools");
+        std::fs::write(&legacy,br#"{"version":1,"sample_rate":48000,"tracks":[],"grouping":{"suspended":true,"groups":[]}}"#)?;
+        let old = Session::load(&legacy)?;
+        assert!(old.grouping.suspended && old.grouping.project_notes.is_empty());
         let first = temp.path().join("First.brotools");
         let next = temp.path().join("Next.brotools");
         let doc = studio.doc.as_mut().unwrap();
