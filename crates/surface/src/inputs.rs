@@ -37,6 +37,10 @@ impl Inputs {
         self.forget();
         self.called.names(listed)
     }
+    #[cfg(target_os = "linux")]
+    pub fn departed(&mut self, ids: &BTreeSet<String>) {
+        self.latest.retain(|p, _| !ids.contains(&p.1));
+    }
     /// The number of the list since which a port has been there.
     pub fn since(&self, port: &Port) -> Option<u64> {
         self.latest.get(port).copied()
