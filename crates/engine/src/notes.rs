@@ -360,6 +360,27 @@ impl Session {
         events.filter(own).cloned().collect()
     }
 
+    /// Insert a single non-note message from the MIDI Event List.
+    pub fn insert_message(&mut self, track: usize, event: Event) -> Result<usize> {
+        let exclusive = event.status == 0xf0
+            && event.data.len() >= 2
+            && event.data.last() == Some(&0xf7)
+            && event.data[..event.data.len() - 1].iter().all(|v| *v < 128);
+        if !event.valid() || !(exclusive || (0xa0..0xf0).contains(&event.status)) {
+            return Err("expected a complete MIDI controller or system exclusive event".into());
+        }
+        let mut index = 0;
+        self.replace_events(
+            track,
+            |_| false,
+            |events| {
+                index = place_for(events, event.tick);
+                events.insert(index, event);
+            },
+        )?;
+        Ok(index)
+    }
+
     /// Add events copied from a range, sorted by tick. Each goes ahead of the
     /// notes at the same moment.
     pub fn add_events(&mut self, track: usize, added: Vec<Event>) -> Result<()> {
