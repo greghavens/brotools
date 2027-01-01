@@ -150,8 +150,11 @@ struct Work<'a> {
     pool: &'a mut MediaPool,
     range: Range<u64>,
     only: Option<usize>,
-    /// How long the plug-in rings, in frames.
+    /// How long the plug-in rings, in frames, unless that depends on the tempo.
     ring: u64,
+    /// The tempo and the meter of the session, if it goes by them, and one to ask how
+    /// long it rings where.
+    map: Option<(Arc<plugins::Map>, std::cell::RefCell<Rack>)>,
 }
 
 impl AudioSuite {
@@ -268,6 +271,20 @@ impl AudioSuite {
         folder: &Path,
         progress: &Progress,
     ) -> Result<Session> {
+        let made = self.preview_at(doc, project, pool, target, folder, progress);
+        made.map(|m| m.0)
+    }
+    /// The same, with the frame of the session that it begins at. Its player needs that
+    /// for plug-ins that follow the tempo, see `Player::follow_tempo_of`.
+    pub fn preview_at(
+        &self,
+        doc: &Session,
+        project: &Path,
+        pool: &mut MediaPool,
+        target: &Target,
+        folder: &Path,
+        progress: &Progress,
+    ) -> Result<(Session, u64)> {
         // Listening changes nothing, so no lock is in its way.
         let mut open = doc.clone();
         open.allow_locked(|doc| {
@@ -362,7 +379,7 @@ impl AudioSuite {
         list.extend(behind);
         // Whoever plays it finds the plug-in at the end.
         list.push(bus);
-        Ok(Session {
+        let made = Session {
             grouping: Default::default(),
             timecode: Default::default(),
             pan_depth: Default::default(),
@@ -379,7 +396,8 @@ impl AudioSuite {
             minimum_frames: Some(span.end - span.start),
             sample_rate: doc.sample_rate,
             tracks: list,
-        })
+        };
+        Ok((made, span.start))
     }
 }
 const NOTHING: &str = "Select the audio clips to process first.";
@@ -537,20 +555,19 @@ impl<'a> Work<'a> {
         }
         // Also loads every recording and checks the clips.
         doc.audition(project, pool)?;
+        let mut insert = job.insert.clone();
+        insert.bypass = false;
+        let map = tempo_of(doc, &insert)?.map(|map| {
+            let (mut rack, _) = Rack::build(&[insert], doc.sample_rate, &mut 0, 0);
+            rack.attach_tempo(&map);
+            (map, std::cell::RefCell::new(rack))
+        });
         let mut ring = 0;
-        if rings(spec) {
+        if rings(spec) && map.is_none() {
             let mut lone = job.insert.clone();
             lone.bypass = false;
-            let map = tempo_of(doc, &lone)?;
-            let (mut rack, _) = Rack::build(&[lone], doc.sample_rate, &mut 0, 0);
-            let tail = match &map {
-                Some(map) => {
-                    rack.attach_tempo(map);
-                    rack.foresee(range.end, 0., doc.sample_rate)
-                }
-                None => rack.tail(),
-            };
-            ring = (tail * f64::from(doc.sample_rate)).ceil() as u64;
+            let (rack, _) = Rack::build(&[lone], doc.sample_rate, &mut 0, 0);
+            ring = (rack.tail() * f64::from(doc.sample_rate)).ceil() as u64;
         }
         Ok(Self {
             job,
@@ -560,7 +577,26 @@ impl<'a> Work<'a> {
             range,
             only: target.clip,
             ring,
+            map,
         })
+    }
+    /// How long it rings on, in frames, behind input that ends at this frame of the
+    /// session, or begins there if it goes in backwards.
+    fn rings_at(&self, edge: i128) -> u64 {
+        let Some((_, rack)) = self.map.as_ref().filter(|_| {
+            let spec = plugins::spec(&self.job.insert.plugin);
+            spec.is_some_and(rings)
+        }) else {
+            return self.ring;
+        };
+        let (hz, edge) = (self.doc.sample_rate, edge as i64);
+        // The last sample that goes in.
+        let (last, step) = match self.job.reverse {
+            true => (edge, -1),
+            false => (edge - 1, 1),
+        };
+        let seconds = rack.borrow_mut().rings_from(last, step, hz);
+        (seconds * f64::from(hz)).ceil() as u64
     }
     fn heard(&self, track: usize) -> Result<Vec<Clip>> {
         heard(&self.doc.tracks[track], &self.range, self.only)
@@ -706,7 +742,11 @@ impl<'a> Work<'a> {
             hidden: self.hidden(piece),
             ..Room::default()
         };
-        if self.ring == 0 {
+        let ring = self.rings_at(match self.job.reverse {
+            true => piece.start.into(),
+            false => piece.end.into(),
+        });
+        if ring == 0 {
             return room;
         }
         // Echoes run on into blank time, and backwards when reversed.
@@ -716,7 +756,7 @@ impl<'a> Work<'a> {
             let covered = pieces.iter().enumerate();
             let mut covered = covered.filter(|(n, p)| *n != index && p.start < piece.start);
             if !covered.any(|(_, p)| p.end > piece.start) {
-                room.grow[0] = blank.min(self.ring);
+                room.grow[0] = blank.min(ring);
             }
         } else {
             let starts = pieces.iter().map(|p| p.start).filter(|s| *s >= piece.end);
@@ -724,7 +764,7 @@ impl<'a> Work<'a> {
             let covered = pieces.iter().enumerate();
             let mut covered = covered.filter(|(n, p)| *n != index && p.end > piece.end);
             if !covered.any(|(_, p)| p.start < piece.end) {
-                room.grow[1] = blank.min(self.ring);
+                room.grow[1] = blank.min(ring);
             }
         }
         for n in 0..2 {
@@ -935,9 +975,11 @@ impl<'a> Work<'a> {
                 };
                 let end = all().map(|c| c.start + c.frames).max().unwrap_or(start);
                 let (from, to) = if self.job.reverse {
-                    (start.saturating_sub(self.ring), end)
+                    let ring = self.rings_at(origin + i128::from(start));
+                    (start.saturating_sub(ring), end)
                 } else {
-                    (start, end.saturating_add(self.ring).min(total))
+                    let ring = self.rings_at(origin + i128::from(end));
+                    (start, end.saturating_add(ring).min(total))
                 };
                 let every = lists.iter_mut().flatten();
                 every.for_each(|clip| clip.start -= from);
@@ -1040,7 +1082,12 @@ impl<'a> Work<'a> {
             }
         }
         let stereo = matches!(lane, Lane::Whole(_)) && wide;
-        let from = u64::try_from(origin.max(0))?;
+        // Each sample keeps its place in the session, also backwards.
+        let from = match self.job.reverse {
+            true => (origin + i128::from(total) - 1, -1),
+            false => (origin, 1),
+        };
+        let from = (i64::try_from(from.0)?, from.1);
         if stereo && !self.job.multi {
             let mut right = audio.clone();
             right.iter_mut().for_each(|x| x[0] = x[1]);
@@ -1089,24 +1136,24 @@ impl<'a> Work<'a> {
         })?;
         Ok(out)
     }
-    /// `from` is where it begins in the session, for what follows the tempo.
+    /// `from` is the place of its first sample in the session and the step to the next,
+    /// for what follows the tempo.
     fn process(
         &self,
         audio: &mut [Frame],
         key: Option<&[Frame]>,
-        from: u64,
+        (from, step): (i64, i64),
         share: &Share<'_>,
     ) -> Result<()> {
         let mut insert = self.job.insert.clone();
         insert.bypass = false;
         let rate = self.doc.sample_rate;
         let late = Plan::new(std::slice::from_ref(&insert), "AudioSuite", rate, &mut 0)?.latency;
-        let map = tempo_of(self.doc, &insert)?;
         let (mut rack, _) = Rack::build(&[insert], rate, &mut 0, 0);
-        if let Some(map) = &map {
+        if let Some((map, _)) = &self.map {
             rack.attach_tempo(map);
         }
-        rack.reset(from);
+        rack.reset(0);
         let mut tile = [[0.; 2]; TILE];
         let mut keys = [[[0.; 2]; TILE]];
         let last = audio.len() + late;
@@ -1120,7 +1167,8 @@ impl<'a> Work<'a> {
                 tile[n] = audio.get(at + n).copied().unwrap_or_default();
                 keys[0][n] = key.and_then(|k| k.get(at + n)).copied().unwrap_or_default();
             }
-            rack.run(&mut tile[..count], &keys, &[], (from + at as u64, None));
+            rack.place((at..at + count).map(|n| from + n as i64 * step));
+            rack.run(&mut tile[..count], &keys, &[], (at as u64, None));
             // The output trails what was read, so nothing is overwritten early.
             for (n, x) in tile[..count].iter().enumerate() {
                 if let Some(to) = (at + n).checked_sub(late) {
