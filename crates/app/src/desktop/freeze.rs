@@ -429,6 +429,23 @@ impl Studio {
             })
         })
     }
+    /// Nothing else is under way.
+    pub(super) fn may_render(&mut self) -> Result<()> {
+        if self.freezer.job.is_some()
+            || self.recording.is_some()
+            || self.tape.live.is_some()
+            || self.collection.is_some()
+        {
+            return Err("wait for the running render or recording".into());
+        }
+        if self.path.as_os_str().is_empty() {
+            return Err("save the session first".into());
+        }
+        self.commit_pending_mix();
+        // It can be over before anyone looks.
+        self.rest_rides();
+        Ok(())
+    }
     /// Run a render beside the window. It works on copies of the session.
     pub(super) fn render(
         &mut self,
@@ -443,19 +460,7 @@ impl Studio {
         + Send
         + 'static,
     ) -> Result<()> {
-        if self.freezer.job.is_some()
-            || self.recording.is_some()
-            || self.tape.live.is_some()
-            || self.collection.is_some()
-        {
-            return Err("wait for the running render or recording".into());
-        }
-        if self.path.as_os_str().is_empty() {
-            return Err("save the session first".into());
-        }
-        self.commit_pending_mix();
-        // It can be over before anyone looks.
-        self.rest_rides();
+        self.may_render()?;
         let before = self.doc.clone().ok_or("open a session")?;
         let mut doc = before.clone();
         let (path, mut pool) = (self.path.clone(), self.pool.clone());
@@ -578,7 +583,7 @@ impl Studio {
         }
     }
     /// Take the session over, with the new tracks chosen if there are any.
-    fn rendered(
+    pub(super) fn rendered(
         &mut self,
         before: Session,
         next: Session,
