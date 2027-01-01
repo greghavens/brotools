@@ -28,6 +28,8 @@ pub(super) struct Editors {
     /// The insertion point as a tick, and the cursor that stands for it. The
     /// cursor itself cannot leave the session, but new notes may.
     pub mark: Option<(u64, u64)>,
+    /// A score that is on its way to a file or a printer.
+    pub printing: Option<score_editor::print::Job>,
     /// Notes stay quiet while they are edited, in every window.
     pub silent: bool,
     /// Sounding notes and when they began.
