@@ -17,6 +17,7 @@ fn draft(follows: bool) -> Draft {
         delay_ms: false,
         zoom: Choices::default(),
         usual: Default::default(),
+        coding: None,
     }
 }
 #[test]
@@ -94,6 +95,14 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
         f11: false,
         cache: 4096,
         scrubs: false,
+        peaks: usual::Lights::Seconds,
+        middle_c: brotools_engine::MiddleC::C5,
+        midi_offset: -10_000,
+        touch: 10,
+        auto_match: 2_000,
+        smooths: true,
+        thin: None,
+        backups: 3,
     };
     studio.take_preferences(was, now);
     assert_eq!(studio.preferences.usual, now.usual);
@@ -121,6 +130,129 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
     desk.studio.rewire(mix::Wire::Bus(0))?;
     let send = desk.studio.doc.as_ref().unwrap().tracks[0].routing.sends[0].clone();
     assert!(send.gain == 1. && send.pan.is_some());
+    Ok(())
+}
+/// Names, colors, the time of notes, what a pass leaves and the backups.
+#[test]
+fn what_is_chosen_changes_what_it_is_for_and_nothing_else() -> Result<()> {
+    use brotools_engine::{
+        ClipCoding, Coding, GainPoint, MiddleC, Ride, Session, Thin, Track, TrackCoding,
+        midi::{Event, MidiTrack},
+    };
+    let mut desk = Window::new()?;
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    let mut keys = Track::auxiliary("Keys".into());
+    keys.routing.auxiliary = false;
+    let event = |tick, status: u8, data: &[u8]| Event {
+        tick,
+        status,
+        meta: (status == 0xff).then_some(0x2f),
+        data: data.to_vec(),
+        was: None,
+    };
+    keys.midi = Some(MidiTrack {
+        patch: Default::default(),
+        format: 1,
+        ppq: 480,
+        events: vec![
+            event(480, 0x90, &[60, 100]),
+            event(960, 0x80, &[60, 0]),
+            event(960, 0xff, &[]),
+        ]
+        .into(),
+    });
+    doc.tracks.iter_mut().for_each(|t| t.mute = true);
+    doc.tracks.push(keys);
+    let i = doc.tracks.len() - 1;
+    studio.refresh(doc, studio.path.clone(), studio.pool.clone())?;
+    let first = |studio: &mut Studio| -> Result<Option<usize>> {
+        let doc = studio.doc.clone().unwrap();
+        let mut player = doc.compile(&studio.path, &mut studio.pool)?;
+        let mut out = vec![[0.; 2]; 2 * doc.sample_rate as usize];
+        player.play();
+        player.render(&mut out);
+        Ok(out.iter().position(|f| f[0].abs() > 1e-4))
+    };
+    let color = |studio: &Studio| tracks::color(studio.doc.as_ref().unwrap(), i);
+    let (at, own) = (first(studio)?.ok_or("silent")?, color(studio));
+    assert_eq!(roll::key_name(60, false), "C3");
+    let plain = serde_json::to_string(studio.doc.as_ref().unwrap())?;
+    assert!(!plain.contains("coding"));
+    let old: Session = serde_json::from_str(&plain)?;
+
+    studio.preferences.file = Some(tempfile::tempdir()?.path().join(FILE));
+    studio.open_preferences();
+    let (was, mut now) = studio.preferences.open.ok_or("not open")?;
+    now.usual.middle_c = MiddleC::C4;
+    now.usual.midi_offset = 300;
+    now.coding = Some(Coding {
+        tracks: TrackCoding::None,
+        clips: ClipCoding::Track,
+    });
+    studio.take_preferences(was, now);
+    assert_eq!(roll::key_name(60, false), "C4");
+    assert_eq!(midi_editor::key_number("c4"), Some(60));
+    assert_eq!(first(studio)?, Some(at + 300));
+    assert_ne!(color(studio), own);
+    assert_ne!(studio.doc.as_ref(), Some(&old));
+    studio.action(Action::Undo(false));
+    assert_eq!((studio.doc.as_ref(), color(studio)), (Some(&old), own));
+
+    // A hand that shakes between points that were there before.
+    let point = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    let before = [0, 500, 90_000, 95_000].map(|n| point(n, 0.2 + n as f32 / 1e6));
+    let mut ride = Ride::default();
+    for n in 0..60u32 {
+        let shakes = if n % 2 == 0 { 0.02 } else { -0.02 };
+        ride.note(1_000 + u64::from(n) * 800, 0.5 + n as f32 / 200. + shakes);
+    }
+    let write =
+        |ride: &Ride| brotools_engine::write(&(1., before.into()), ride, 1_000).map(|w| w.1);
+    let raw = write(&ride)?;
+    let mut smooth = ride.clone();
+    smooth.smooth(4_800, None);
+    let even = write(&smooth)?;
+    smooth.smooth(4_800, Some(Thin::More));
+    let thin = write(&smooth)?;
+    let rough = |all: &[GainPoint]| {
+        let inside = all.iter().filter(|p| (2_000..48_000).contains(&p.frame));
+        let off = |p: &GainPoint| (p.gain - 0.5 - (p.frame - 1_000) as f32 / 160_000.).abs();
+        inside.map(off).fold(0., f32::max)
+    };
+    assert!(rough(&even) < rough(&raw) / 2. && thin.len() < raw.len() / 4);
+    for all in [&raw, &even, &thin] {
+        assert!(before.iter().all(|p| all.contains(p)), "{all:?}");
+    }
+
+    // Only backups go that were made here and are still the same.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Song.json");
+    std::fs::write(dir.path().join("brotools-backup-abcdef.json"), "other")?;
+    std::fs::write(&path, "0")?;
+    let mut made = vec![];
+    for n in 0..6 {
+        let (old, new) = (n.to_string(), (n + 1).to_string());
+        let (old, new) = (old.as_bytes(), new.as_bytes());
+        made.push(brotools_engine::replace_keeping(
+            &path, old, new, ".json", 2,
+        )?);
+        match n {
+            // One is a session of its own by now, and another has a second name.
+            0 => std::fs::write(&made[0], "A")?,
+            1 => std::fs::hard_link(&made[1], dir.path().join("link"))?,
+            _ => {}
+        }
+    }
+    let left = made.iter().map(|p| std::fs::read_to_string(p).ok());
+    let left = left.collect::<Vec<_>>();
+    let is = |text: &str| Some(text.to_owned());
+    assert_eq!(left, [is("A"), is("1"), None, None, is("4"), is("5")]);
+    assert!(dir.path().join("brotools-backup-abcdef.json").exists());
     Ok(())
 }
 #[test]

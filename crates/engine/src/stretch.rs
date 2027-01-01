@@ -389,6 +389,26 @@ impl Thin {
             Self::Most => 0.1,
         }
     }
+    /// Of a line of levels, or of places in a field.
+    pub(super) fn thin(self, line: &[(u64, f32)], field: bool) -> Vec<(u64, f32)> {
+        let all = 0..u64::MAX;
+        let (share, step) = (self.slack(), false);
+        if field {
+            let point = |&(frame, left): &(u64, f32)| PanPoint {
+                frame,
+                left,
+                right: None,
+                step,
+            };
+            let points = line.iter().map(point).collect::<Vec<_>>();
+            let thin = thinned(&points, &all, share).into_iter();
+            return thin.map(|p| (p.frame, p.left)).collect();
+        }
+        let point = |&(frame, gain): &(u64, f32)| GainPoint { frame, gain, step };
+        let points = line.iter().map(point).collect::<Vec<_>>();
+        let thin = thinned(&points, &all, share).into_iter();
+        thin.map(|p| (p.frame, p.gain)).collect()
+    }
 }
 
 pub(super) trait Point: Copy {

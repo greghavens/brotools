@@ -286,6 +286,8 @@ type Prepared = (
     Option<audio_io::Pick>,
     // See `hosts::Hosts::stamp`.
     u64,
+    // See `MediaPool::midi_offset`.
+    i64,
 );
 #[derive(Default)]
 struct Studio {
@@ -998,6 +1000,7 @@ impl Studio {
         }
         let plugs = self.hosts.next(replaces);
         hosts::Hosts::equip(plugs.as_ref(), &mut pool);
+        (pool.midi_offset, pool.backups) = (self.pool.midi_offset, self.pool.backups);
         if let Some(plugs) = &plugs {
             plugs.settle(&mut doc, self.doc.as_ref().filter(|_| !replaces));
         }
@@ -2108,6 +2111,7 @@ impl Studio {
             self.io.block,
             self.io.output_pick,
             self.hosts.stamp(),
+            self.pool.midi_offset,
         )
     }
     /// Whether the input of a track is heard in place of its recording.
@@ -2357,7 +2361,8 @@ impl Studio {
         let fresh = self.ears.peak();
         self.meters.hear(fresh);
         let usual = self.preferences.usual;
-        if self.meters.put_out(usual.lights.time()) {
+        self.follow_usual();
+        if self.meters.put_out(usual.lights.time()) | self.meters.falls() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.limit_undo();

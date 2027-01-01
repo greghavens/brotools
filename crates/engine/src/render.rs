@@ -334,7 +334,7 @@ impl Session {
     }
     /// The same tracks in the same places, with only this one going to the
     /// master and nothing playing that does not reach it.
-    fn alone(&self, job: &Job) -> Result<Self> {
+    fn alone(&self, job: &Job, later: i64) -> Result<Self> {
         let mut reached = self.feeding(job, true).into_iter().chain([job.track]);
         if let Some(bus) = reached.find(|&i| self.tracks[i].routing.wide.is_some()) {
             return Err(format!(
@@ -411,7 +411,7 @@ impl Session {
             t.clips.clear();
             t.frozen = None;
         }
-        let end = self.end()?;
+        let end = self.heard_end(later)?;
         // It goes straight to the master, which frozen audio has to know.
         doc.tracks[job.track].routing.output = None;
         doc.tracks[job.track].routing.sends.clear();
@@ -461,7 +461,7 @@ impl Session {
     }
     /// Where the clips of one track play, its notes counting as one clip.
     /// For one piece, the silence inside clip groups counts as well.
-    fn clip_spans(&self, i: usize, score: &midi::Score, whole: bool) -> Vec<Range<u64>> {
+    fn clip_spans(&self, i: usize, notes: &[Range<u64>], whole: bool) -> Vec<Range<u64>> {
         let track = &self.tracks[i];
         let layers = clips::Layers::new(&track.clips);
         let sounds = |c: &&Clip| !c.muted && !c.holds_notes();
@@ -473,17 +473,16 @@ impl Session {
         if whole {
             spans.extend(track.clips.iter().filter(sounds).map(Clip::span));
         }
-        let notes = score.notes[i].iter().filter(|n| n.stop > n.start);
-        let first = notes.clone().map(|n| n.start).min();
-        let last = notes.map(|n| n.stop).max();
+        let first = notes.iter().map(|n| n.start).min();
+        let last = notes.iter().map(|n| n.end).max();
         spans.extend(first.zip(last).map(|(from, to)| from..to));
         spans
     }
-    fn spans(&self, job: &Job) -> Result<Vec<Range<u64>>> {
+    fn spans(&self, job: &Job, later: i64) -> Result<Vec<Range<u64>>> {
         if job.detect {
             return Ok(vec![]);
         }
-        let score = midi::Score::compile(self)?;
+        let notes = self.note_places(later)?;
         let sources = self.feeding(job, false);
         let sources = sources.into_iter();
         let shut = takes::shut(&self.tracks);
@@ -492,7 +491,7 @@ impl Session {
             let track = &self.tracks[i];
             i == job.track || !shut[i] && (!track.stays_mute() || ahead(track))
         });
-        let spans = heard.flat_map(|i| self.clip_spans(i, &score, job.whole));
+        let spans = heard.flat_map(|i| self.clip_spans(i, &notes[i], job.whole));
         let spans = spans.collect();
         let mut spans = neighbours(spans);
         if let Some(range) = &job.range {
@@ -538,8 +537,8 @@ impl Session {
         root: &Path,
         progress: &impl Fn(f32) -> Result<()>,
     ) -> Result<(Vec<Piece>, u64)> {
-        let doc = self.alone(job)?;
-        let spans = doc.spans(job)?;
+        let doc = self.alone(job, pool.midi_offset)?;
+        let spans = doc.spans(job, pool.midi_offset)?;
         let track = &doc.tracks[job.track];
         let mut tape = Tape {
             root,
@@ -882,7 +881,7 @@ struct Id {
 /// What tells a file from others while nobody has it open: when it was made, and
 /// where the disk has it, if the system says so.
 type Mark = (Option<SystemTime>, Option<(u64, u64)>);
-fn mark(now: &std::fs::Metadata, path: &Path) -> Mark {
+pub(super) fn mark(now: &std::fs::Metadata, path: &Path) -> Mark {
     #[cfg(unix)]
     let place = Some({
         use std::os::unix::fs::MetadataExt;
@@ -1141,7 +1140,7 @@ mod tests {
         doc.set_active(&BTreeSet::from([1]), false)?;
         let folder = doc.move_to_new_folder(&BTreeSet::from([2]), "F", false, false)?;
         doc.set_active(&BTreeSet::from([folder]), false)?;
-        let alone = doc.alone(&Job::new(0, 0))?;
+        let alone = doc.alone(&Job::new(0, 0), 0)?;
         let active = (0..doc.tracks.len()).filter(|&i| alone.is_active(i));
         assert_eq!(active.collect::<Vec<_>>(), [0]);
         Ok(())

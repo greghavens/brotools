@@ -179,7 +179,7 @@ impl Session {
         aim: &Arc<Aim>,
     ) -> Result<Player> {
         let own = self.linked(tracks.iter().copied());
-        let end = self.end()?;
+        let end = self.heard_end(pool.midi_offset)?;
         let mut doc = self.clone();
         // It never comes to the end of this one.
         doc.minimum_frames = Some(end + u64::from(self.sample_rate));

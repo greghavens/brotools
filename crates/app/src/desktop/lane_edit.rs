@@ -588,6 +588,7 @@ impl Studio {
                 Command::Clock(..) | Command::Depth(_) | Command::Bits(_) => false,
                 Command::Interleaved(_) | Command::Container(_) => false,
                 Command::Compensate(_) | Command::Delay(..) | Command::Video(_) => false,
+                Command::Coding(_) => false,
                 Command::Meter(..) | Command::SongStart(..) | Command::Renumber(..) => false,
                 Command::InsertTime(..) | Command::CutTime(..) => false,
                 Command::InsertFrames(..) | Command::CutFrames(..) => false,
