@@ -49,7 +49,7 @@ impl Sequence {
         rows.retain(|_, row| *row != [0; STEPS]);
         self.patterns.retain(|_, rows| !rows.is_empty());
     }
-    pub(super) fn is_sound(&self) -> bool {
+    pub fn is_sound(&self) -> bool {
         self.swing <= 100
             && self.patterns.iter().all(|(n, rows)| {
                 let fits = |(pad, row): (&u8, &Row)| {
