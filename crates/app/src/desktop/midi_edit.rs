@@ -446,6 +446,9 @@ impl Studio {
                     };
                     edits.push((t, write));
                 }
+                if in_key.is_some() && clash(doc, score, &edits) {
+                    return Err("two notes would be at one pitch at once".into());
+                }
             }
             Do::Louder(by) => edits.extend(
                 notes
@@ -781,6 +784,40 @@ fn copied(new: Option<NoteEdit>, (ends, was): Kin) -> NoteWrite {
 }
 fn plain(change: NoteChange) -> NoteWrite {
     (change, None, Past::Own)
+}
+/// Whether a note that is written sounds at once with another of its pitch and channel, be
+/// that written as well or there already.
+fn clash(doc: &Session, score: &Score, edits: &[(usize, NoteWrite)]) -> bool {
+    let gone = edits.iter().filter_map(|(t, w)| Some((*t, w.0.0?)));
+    let gone = gone.collect::<BTreeSet<Id>>();
+    let tracks = edits.iter().map(|e| e.0).collect::<BTreeSet<_>>();
+    let rest = tracks.into_iter().flat_map(|t| {
+        let all = score.notes.get(t).into_iter().flatten();
+        all.map(move |n| (t, n.on))
+    });
+    let rest = rest.filter(|id| !gone.contains(id));
+    let rest = rest.filter_map(|id| Some((id.0, roll::read(doc, score, id)?, false)));
+    let new = edits.iter().filter_map(|(t, w)| Some((*t, w.0.1?, true)));
+    let all = new.chain(rest).map(|(t, n, new)| {
+        let end = n.tick + n.length.max(1);
+        ((t, n.channel, n.key), n.tick, end, new)
+    });
+    let mut all = all.collect::<Vec<_>>();
+    all.sort_unstable();
+    // The last end so far of any note, and of a written one.
+    let mut last = [0; 2];
+    let mut pitch = None;
+    all.into_iter().any(|(own, start, end, new)| {
+        if pitch.replace(own) != Some(own) {
+            last = [0; 2];
+        }
+        let hit = start < last[usize::from(!new)];
+        last[0] = last[0].max(end);
+        if new {
+            last[1] = last[1].max(end);
+        }
+        hit
+    })
 }
 fn write_all(
     doc: &mut Session,
