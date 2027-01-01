@@ -242,8 +242,9 @@ impl Look<'_> {
             }
             let shapes = self.label(p, clip, part);
             let after = free.iter().any(|f| f.1);
-            let bounds = shapes.iter().map(egui::Shape::visual_bounding_rect);
-            let bounds = bounds.filter(|_| after).collect::<Vec<_>>();
+            let bounds = shapes.iter().filter(|_| after);
+            let bounds = bounds.map(egui::Shape::visual_bounding_rect);
+            let bounds = bounds.collect::<Vec<_>>();
             for (free, after) in free {
                 let free = Rect::from_x_y_ranges(*free, part.y_range());
                 let p = p.with_clip_rect(free.intersect(rect.shrink(1.)).intersect(p.clip_rect()));
