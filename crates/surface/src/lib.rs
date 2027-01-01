@@ -1,5 +1,5 @@
 //! Control surfaces of any brand, reached through Mackie Control, HUI, the
-//! Command|8's own protocol, plain MIDI messages or OSC.
+//! Command|8's own protocol, plain MIDI messages, also over the network, or OSC.
 //!
 //! The application sees tracks and buttons, never bytes. Call
 //! [`Driver::poll`], apply the events to the session, then pass the resulting
@@ -23,6 +23,7 @@ mod motor;
 mod osc;
 mod profile;
 mod surface;
+mod tcp;
 pub mod timecode;
 mod udp;
 mod wire;
@@ -35,4 +36,5 @@ pub use model::{Bond, Counter, Event, Knob, On, Pot, State, StripKey, Target, Tr
 pub use osc::Map;
 pub use profile::{Profile, Protocol, Status, built_in};
 pub use surface::Surface;
+pub use tcp::Tcp;
 pub use udp::Udp;
