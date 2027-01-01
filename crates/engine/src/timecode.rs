@@ -364,7 +364,7 @@ impl Session {
             for point in moves.flat_map(Arc::make_mut) {
                 late(&mut point.frame)?;
             }
-            let frozen = track.frozen.iter_mut().flat_map(|f| &mut f.clips);
+            let frozen = track.frozen.iter_mut().flat_map(|f| f.every_mut());
             for clip in track.clips.iter_mut().chain(frozen) {
                 late(&mut clip.start)?;
                 let end = clip.start.checked_add(clip.frames);
