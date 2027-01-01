@@ -4777,12 +4777,7 @@ impl eframe::App for Studio {
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.note_window(frame);
-        if ctx.input(|i| !i.focused || !i.pointer.primary_down())
-            && let Some(doc) = self.doc.as_ref()
-            && self.solo.release(doc)
-        {
-            self.mix();
-        }
+        self.poll_solo(ctx);
         let asked = std::mem::take(&mut self.floats.asked);
         self.floats.hidden = window::begin(ctx, asked);
         self.mark_blocked();
