@@ -70,6 +70,16 @@ impl Studio {
                 item(ui, open, "Save", "Ctrl+S", Action::Save(false));
                 item(ui, open, "Save As…", "Ctrl+Shift+S", Action::Save(true));
                 item(ui, open, "Save Copy In…", "", Action::RecoveryCopy);
+                if ui
+                    .add_enabled(
+                        open && !self.unsaved && self.original.is_none(),
+                        egui::Button::new("Revision History…"),
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_revisions();
+                }
                 let template = egui::Button::new("Save As Template…");
                 if ui.add_enabled(open, template).clicked() {
                     ui.close();
@@ -148,6 +158,7 @@ impl Studio {
                             (&mut self.show.more_inserts, "Inserts F-J"),
                             (&mut self.show.sends, "Sends A-E"),
                             (&mut self.show.more_sends, "Sends F-J"),
+                            (&mut self.show.midi_properties, "Real-Time Properties"),
                             (&mut self.show.io, "I/O"),
                             (&mut self.show.color, "Track Color"),
                         ],

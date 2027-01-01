@@ -219,6 +219,18 @@ fn notes_reach_a_port_in_time_and_none_hangs() -> Result<()> {
         heart.play(&keys, Some([0x80, 70, 9]))?;
         assert!(port.got().contains(&vec![0x85, 58, 9]));
     }
+    {
+        let (port, mut heart) = (Port::default(), Heart::new("Module"));
+        let mut source = doc.clone();
+        source.tracks[0].props.midi_properties.transpose = 12;
+        source.tracks[0].props.midi_properties.velocity = -10;
+        let mut lane = view(&source, true)?;
+        lane.hears.clear();
+        heart.take(lane)?;
+        heart.open(port.sink(), None)?;
+        heart.turn(Some((line(1, 0, None), 500.)))?;
+        assert!(port.got().contains(&vec![0x95, 72, 90]));
+    }
     // Pulled out while it sounds: the end is owed, and goes first once the port is back.
     port.pull(true);
     assert!(heart.turn(None).is_err());

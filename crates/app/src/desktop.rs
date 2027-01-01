@@ -95,6 +95,7 @@ mod ptx;
 mod quantize_bar;
 mod rates;
 mod recovery;
+mod revisions;
 mod riding;
 mod roll;
 mod rolls;
@@ -328,6 +329,7 @@ struct Studio {
     memory: memory::Memory,
     panels: edit_panels::Panels,
     project_notes: Option<String>,
+    revisions: Option<revisions::Window>,
     configurations: configurations::Configurations,
     routes: Option<routes::Editor>,
     recovery: recovery::Recovery,
@@ -1317,6 +1319,7 @@ impl Studio {
             self.videos.reset();
             self.memory.reset();
             self.project_notes = None;
+            self.revisions = None;
             self.configurations.reset();
         }
         self.videos.let_go();
@@ -3521,7 +3524,14 @@ impl Studio {
             .racks()
             .into_iter()
             .map(|(on, name)| (on, name, 75.));
-        let columns = columns.chain([(self.show.io, "I / O", 85.)]);
+        let columns = columns.chain([
+            (
+                self.show.midi_properties,
+                "REAL-TIME PROPERTIES",
+                tracks::PROPERTIES,
+            ),
+            (self.show.io, "I / O", 85.),
+        ]);
         for (on, name, wide) in columns.rev() {
             if on {
                 column -= wide;
@@ -5289,6 +5299,8 @@ impl eframe::App for Studio {
             self.location_editor(ctx);
         } else if self.candidates.is_some() {
             self.candidates_dialog(ctx);
+        } else if self.revisions.is_some() {
+            self.revision_dialog(ctx);
         } else if self.project_notes.is_some() {
             self.project_notes_dialog(ctx);
         } else if self.memory.dialog.is_some() {
@@ -5489,6 +5501,7 @@ impl Studio {
             || self.editing.strip.as_ref().is_some_and(strip::Window::asks)
             || self.locations.is_some()
             || self.candidates.is_some()
+            || self.revisions.is_some()
             || self.project_notes.is_some()
             || self.memory.dialog.is_some()
             || self.configurations.dialog.is_some()

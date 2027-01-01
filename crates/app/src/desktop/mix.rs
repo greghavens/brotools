@@ -797,6 +797,12 @@ impl Studio {
             }
             Ask::Roll => self.open_midi_editor(i),
             Ask::Dock => self.dock_midi([i].into()),
+            Ask::PropertiesWindow => self.editors.properties = Some(i),
+            Ask::Properties(value) => {
+                if let Err(e) = self.set_midi_properties(i, value, false) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Ask::Score => self.open_score_editor(i),
             Ask::Curve => {
                 let points = &doc.tracks[i].gain_points;

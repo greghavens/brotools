@@ -32,6 +32,29 @@ impl Studio {
         self.editing.carry = false;
         changed.map(|_| ())
     }
+    fn set_clip_properties(
+        &mut self,
+        track: usize,
+        index: usize,
+        value: Option<MidiProperties>,
+    ) -> brotools_engine::Result<()> {
+        if self.takes() || self.waiting() {
+            return Err(live::BUSY.into());
+        }
+        self.editing.carry = true;
+        let result = self.edit_midi(|doc| {
+            let t = doc
+                .tracks
+                .get_mut(track)
+                .filter(|t| t.midi.is_some() && t.frozen.is_none())
+                .ok_or("choose an unfrozen MIDI track")?;
+            let clip = t.clips.get_mut(index).ok_or("choose a MIDI clip")?;
+            clip.set_midi_override(value)?;
+            Ok(Default::default())
+        });
+        self.editing.carry = false;
+        result.map(|_| ())
+    }
     pub(super) fn properties_window(&mut self, ctx: &egui::Context) {
         let Some(mut track) = self.editors.properties else {
             return;
@@ -46,6 +69,7 @@ impl Studio {
         }
         let mut open = true;
         let mut change = None;
+        let mut clip_change = None;
         egui::Window::new("MIDI Real-Time Properties")
             .open(&mut open)
             .resizable(false)
@@ -63,10 +87,34 @@ impl Studio {
                         }
                     });
                 let t = &doc.tracks[track];
-                let mut controls = t.props.midi_properties;
+                let selected =
+                    self.selection
+                        .filter(|(i, _)| *i == track)
+                        .and_then(|(_, index)| {
+                            let notes = t.clips.get(index)?.props.notes.as_ref()?;
+                            Some((index, notes.properties))
+                        });
+                let current = selected
+                    .and_then(|s| s.1)
+                    .unwrap_or(t.props.midi_properties);
+                let mut controls = current;
                 ui.add_enabled_ui(
                     t.frozen.is_none() && !self.takes() && !self.waiting(),
                     |ui| {
+                        if let Some((index, properties)) = selected {
+                            let mut enabled = properties.is_some();
+                            if ui
+                                .checkbox(&mut enabled, "Override track for selected clip")
+                                .changed()
+                            {
+                                clip_change = Some((index, enabled.then_some(current)));
+                            }
+                        }
+                        ui.label(if selected.is_some_and(|s| s.1.is_some()) {
+                            "Selected clip"
+                        } else {
+                            "Track settings"
+                        });
                         let grid = |n| {
                             if n == 0 {
                                 String::from("Off")
@@ -102,14 +150,24 @@ impl Studio {
                             if ui.button("Clear").clicked() {
                                 controls = Default::default();
                             }
-                            let write = ui
+                            if let Some((index, Some(_))) = selected {
+                                if controls != current {
+                                    clip_change = Some((index, Some(controls)));
+                                }
+                            } else if controls != current {
+                                change = Some((controls, false));
+                            }
+                            if ui
                                 .add_enabled(
-                                    !controls.is_plain(),
+                                    !t.props.midi_properties.is_plain() || t.has_clip_properties(),
                                     egui::Button::new("Write to Track"),
                                 )
-                                .clicked();
-                            if write || controls != t.props.midi_properties {
-                                change = Some((controls, write));
+                                .on_hover_text(
+                                    "Apply track settings and all clip overrides to the notes",
+                                )
+                                .clicked()
+                            {
+                                change = Some((t.props.midi_properties, true));
                             }
                         });
                     },
@@ -119,7 +177,11 @@ impl Studio {
                 }
             });
         self.editors.properties = open.then_some(track);
-        if let Some((controls, write)) = change
+        if let Some((index, properties)) = clip_change {
+            if let Err(e) = self.set_clip_properties(track, index, properties) {
+                self.status = format!("Error · {e}");
+            }
+        } else if let Some((controls, write)) = change
             && let Err(e) = self.set_midi_properties(track, controls, write)
         {
             self.status = format!("Error · {e}");
