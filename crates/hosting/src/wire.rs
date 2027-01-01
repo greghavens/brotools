@@ -223,32 +223,22 @@ pub struct Rides {
     count: u8,
 }
 impl Rides {
-    /// Returns whether there was room.
-    pub fn add(&mut self, id: u32, at: usize, spot: f32) -> bool {
-        let count = usize::from(self.count);
-        let same = |m: &(u32, u8, f32)| m.0 == id && usize::from(m.1) == at;
-        if let Some(old) = self.all[..count].iter_mut().rev().find(|m| same(m)) {
-            old.2 = spot;
-            return true;
-        }
-        if count == MOVES {
-            return false;
-        }
-        self.all[count] = (id, at as u8, spot);
+    /// Returns its place among them, if there is room.
+    pub fn add(&mut self, id: u32, at: usize, spot: f32) -> Option<usize> {
+        let place = usize::from(self.count);
+        *self.all.get_mut(place)? = (id, at as u8, spot);
         self.count += 1;
-        true
+        Some(place)
+    }
+    /// Has this one of them go elsewhere.
+    pub fn turn(&mut self, place: usize, spot: f32) {
+        self.all[place].2 = spot;
     }
     pub fn all(&self) -> &[(u32, u8, f32)] {
         &self.all[..self.count.into()]
     }
     pub fn clear(&mut self) {
         self.count = 0;
-    }
-    /// The block that they were for goes nowhere, so the next one begins with them.
-    pub fn hasten(&mut self) {
-        self.all[..self.count.into()]
-            .iter_mut()
-            .for_each(|m| m.1 = 0);
     }
 }
 impl Default for Block {
@@ -412,7 +402,7 @@ impl Body {
             let spot = f32::from_le_bytes(self.part(at + 5)?);
             let last = own.all().last().map_or(0, |m| m.1);
             let good = (0. ..=1.).contains(&spot) && (last..BLOCK as u8).contains(&place);
-            if !good || !own.add(id, place.into(), spot) {
+            if !good || own.add(id, place.into(), spot).is_none() {
                 return Err("a move of a control makes no sense".into());
             }
         }
