@@ -105,6 +105,15 @@ fn manual_tempo_leaves_the_conductor_map_ready_to_resume() -> Result<()> {
     assert!(doc.mark_beats(&[], Default::default(), false).is_err());
     assert_eq!(doc, fixed);
     let dir = tempfile::tempdir()?;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: doc.sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut wav = hound::WavWriter::create(dir.path().join("a.wav"), spec)?;
+    (0..1100).try_for_each(|_| wav.write_sample(0_i16))?;
+    wav.finalize()?;
     let path = dir.path().join("manual.brotools");
     doc.save_new(&path)?;
     let mut reopened = Session::load(&path)?;
