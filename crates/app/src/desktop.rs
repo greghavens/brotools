@@ -4275,6 +4275,7 @@ impl eframe::App for Studio {
         let [first, played] = self.part_played(played);
         self.editing.steps.hear(played);
         self.editors.sweep();
+        self.poll_print(ctx);
         self.poll_scrub(ctx);
         let free = !self.dialog_open();
         self.poll_sync(ctx, free);
