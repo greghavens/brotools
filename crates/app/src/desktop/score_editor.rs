@@ -1231,7 +1231,7 @@ impl Studio {
             sheet.pages = Arc::new(Pages::new(doc, &self.score, &bars, seen));
         }
         let zoom = ed.scale() * sheet.pages.scale;
-        let now = self.editors.insertion(self.cursor, &bars);
+        let now = self.editors.insertion(self.shown_place(), &bars);
         let playing = self.playback.is_some() && !self.paused;
         let system = sheet.pages.system_at(now);
         let follows = playing && ed.follows() && system != sheet.played;
