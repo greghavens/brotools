@@ -618,6 +618,9 @@ const RUNS: &[(&str, &str, &str, Run)] = &[
         "Ctrl+Alt+J",
         Studio::turn_configurations,
     ),
+    ("Edit", "Copy to Send", "", |s| {
+        s.within(Studio::ask_copy_send)
+    }),
     ("Edit", "Space Clips", "", |s| s.within(Studio::ask_space)),
     ("Edit", "Shift", "", |s| s.within(Studio::ask_shift)),
     ("Edit", "Repeat to Fill Selection", "", |s| {
