@@ -30,6 +30,11 @@ pub trait Unit: Send {
     }
     /// Sets one of them, from the next block on. Called just ahead of one.
     fn set(&mut self, _id: u32, _value: f64) {}
+    /// The same from this sample of the next block on, in the order of those. Who has no
+    /// places within a block is set to the last one for all of it.
+    fn ride(&mut self, id: u32, _at: usize, value: f64) {
+        self.set(id, value);
+    }
     /// An error is the end of it. If only this block has failed, it is no number.
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()>;
     fn reset(&mut self) {}
@@ -71,8 +76,9 @@ pub(crate) struct Test {
     when: u64,
     at: At,
     count: u64,
-    /// What it multiplies by.
+    /// What it multiplies by, and what it will from these samples of the next block on.
     level: f64,
+    rides: VecDeque<(usize, f64)>,
     /// It is as large as this, if it says its state.
     state: Option<usize>,
     news: Vec<News>,
@@ -104,6 +110,11 @@ impl Unit for Test {
     fn set(&mut self, id: u32, value: f64) {
         if id == LEVEL {
             self.level = value;
+        }
+    }
+    fn ride(&mut self, id: u32, at: usize, value: f64) {
+        if id == LEVEL {
+            self.rides.push_back((at, value));
         }
     }
     fn latency(&self) -> u32 {
@@ -161,7 +172,10 @@ impl Unit for Test {
             }
         }
         self.count += 1;
-        for frame in audio {
+        for (n, frame) in audio.iter_mut().enumerate() {
+            while let Some(ride) = self.rides.pop_front_if(|r| r.0 <= n) {
+                self.level = ride.1;
+            }
             self.late.push_back(frame.map(|x| x * self.level as f32));
             *frame = self.late.pop_front().unwrap_or_default();
         }
@@ -245,6 +259,7 @@ pub(crate) fn open(id: &str) -> Result<Box<Test>> {
         at,
         count: 0,
         level: 0.5,
+        rides: VecDeque::new(),
         state: match what {
             "learn" | "moves" | "slowshift" | "heavy" => Some(8),
             "large" => Some(usize::try_from(number(0))?),
