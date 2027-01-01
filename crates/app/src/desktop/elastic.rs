@@ -84,6 +84,8 @@ pub(super) struct Warps {
     sought: Option<u64>,
     /// What the render under way has to say beside what it does.
     pub said: Option<String>,
+    /// What is selected once it is done.
+    pub fits: Option<tools::Span>,
     /// The Trim tool stretches clips.
     pub tce: bool,
 }
@@ -382,6 +384,26 @@ impl Studio {
             doc.warp_clips(path, pool, &edits, reserved, watch)
         })
     }
+    /// Stretches the Edit selection until it is as long as the Timeline selection.
+    pub(super) fn fit_to_timeline(&mut self) {
+        if let Err(e) = self.try_fit() {
+            self.status = format!("Error · {e}");
+        }
+    }
+    fn try_fit(&mut self) -> Result<()> {
+        let to = self.timeline_range().filter(|_| self.split.is_some());
+        let to = to.ok_or("unlink the selections and select a range in a ruler first")?;
+        let area = self.work()?;
+        let (tracks, range, frames) = (area.tracks.clone(), area.range.clone(), to.end - to.start);
+        let last = range.start.checked_add(frames);
+        let last = last.ok_or("the selection would leave the session")?;
+        let span = tools::Span::over(area.span().tracks(), &(range.start..last));
+        self.stretch_by(false, move |doc, path, pool, reserved, watch| {
+            doc.fit_range(path, pool, (&tracks, range, frames), reserved, watch)
+        })?;
+        self.warps.fits = Some(span);
+        Ok(())
+    }
     fn search_for(
         &self,
         doc: &Session,
@@ -511,6 +533,7 @@ impl Studio {
         + Send
         + 'static,
     ) -> Result<()> {
+        self.warps.fits = None;
         if !now {
             self.warps.said = None;
             return self.render(NAME, move |doc, path, pool, reserved, watch| {
