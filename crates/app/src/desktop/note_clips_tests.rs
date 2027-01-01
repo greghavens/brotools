@@ -107,8 +107,8 @@ fn midi_clips_take_the_commands_of_audio_clips() -> Result<()> {
     )?;
     s.batch_properties(true, Batch::Write)?;
     assert_eq!(notes(&s), [(192, 63), (216, 64), (240, 65), (264, 66)]);
-    s.run(Action::Undo)?;
-    s.run(Action::Undo)?;
+    s.run(Action::Undo(false))?;
+    s.run(Action::Undo(false))?;
     assert_eq!(s.doc, initial);
     (s.selection, s.span) = (None, Some(tools::Span::over(0..=0, &(192_000..288_000))));
     s.run(Action::Command(Command::Heal))?;
