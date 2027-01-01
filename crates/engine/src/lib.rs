@@ -457,7 +457,11 @@ impl Session {
         if is("ptx") {
             return Err("This is not a Bro Tools project. Open it from the app.".into());
         }
-        let session: Self = serde_json::from_reader(std::io::BufReader::new(File::open(path)?))?;
+        let session: Self =
+            match serde_json::from_reader(std::io::BufReader::new(File::open(path)?)) {
+                Ok(s) => s,
+                Err(err) => places::legacy(path)?.ok_or(err)?,
+            };
         if session.version != 1 {
             return Err("unsupported session version".into());
         }
@@ -881,7 +885,11 @@ impl Session {
         });
         let [ours, others] = both;
         let plays = inserts.iter().any(plugins::Insert::plays);
-        let notes = if plays || self.tracks[track].speaks_alone() { vec![] } else { notes };
+        let notes = if plays || self.tracks[track].speaks_alone() {
+            vec![]
+        } else {
+            notes
+        };
         Ok((notes, [ours?, others?]))
     }
     /// After edits that take something away. That can ask for more as well, but
@@ -894,6 +902,13 @@ impl Session {
     }
     /// After edits that can put more to work than fits. Opens no files.
     fn check_mix(&self) -> Result<()> {
+        if let Some(l) = self
+            .locations
+            .iter()
+            .find(|l| !l.general.fits(self.sample_rate))
+        {
+            return Err(format!("memory location {} has too long a roll", l.number).into());
+        }
         self.check_tracks()?;
         let heard = self.heard()?;
         heard.check_strips()?;
