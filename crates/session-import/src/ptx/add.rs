@@ -172,6 +172,15 @@ pub(super) fn identifier(seed: &str) -> Id {
     number.to_be_bytes()
 }
 
+/// Where a row about a track has the identifier of it. Newer sessions repeat it there.
+fn marked<'a>(c: &'a Container, row: &Block, id: &'a Id) -> impl Iterator<Item = usize> + 'a {
+    let (start, mark) = (row.body.start, TAG.to_le_bytes());
+    let all = c.data()[row.body.clone()].windows(mark.len() + id.len());
+    let own = all
+        .enumerate()
+        .filter(move |(_, w)| w.strip_prefix(&mark) == Some(id));
+    own.map(move |(at, _)| start + at + mark.len())
+}
 fn track_list(c: &Container, ids: &[Id], model: usize, out: &mut Pieces) -> Result<()> {
     let list = c.top(0x2519)?.ok_or_else(unknown)?;
     let rows = list.of(0x251a).collect::<Vec<_>>();
@@ -191,7 +200,7 @@ fn track_list(c: &Container, ids: &[Id], model: usize, out: &mut Pieces) -> Resu
     let mut changes = vec![(short[model].at, u16::try_from(own)?.to_le_bytes().to_vec())];
     for half in [model, model + all] {
         let at = order::number_in(c, rows[half], &ids[model], shown[model])?;
-        out.own.push(at - ids[model].len());
+        out.own.extend(marked(c, rows[half], &ids[model]));
         changes.push((at, own.to_le_bytes().to_vec()));
     }
     let (first, second) = rows.split_at(all);
@@ -210,7 +219,7 @@ fn track_list(c: &Container, ids: &[Id], model: usize, out: &mut Pieces) -> Resu
     out.rows(c, list, second, &[model], &changes)
 }
 /// The row of the track and those of its playlists, which nothing else has.
-fn audio(c: &Container, doc: &Document, own: usize, out: &mut Pieces) -> Result<()> {
+fn audio(c: &Container, doc: &Document, own: usize, seed: &str, out: &mut Pieces) -> Result<()> {
     let list = c.top(0x1015)?.ok_or_else(unknown)?;
     let rows = c.list(list, 0x1014)?;
     let (row, track) = (rows[own], &doc.tracks[own]);
@@ -239,11 +248,17 @@ fn audio(c: &Container, doc: &Document, own: usize, out: &mut Pieces) -> Result<
     if r.u32()? != TAG {
         return Err(unknown());
     }
-    out.own.push(row.body.end - r.rest().len());
-    r.skip(8 + 7)?;
+    let id = row.body.end - r.rest().len();
+    let own_id = r.take(size_of::<Id>())? == out.ids[0];
+    r.skip(7)?;
     let again = row.body.end - r.rest().len();
     let twice = !r.rest().is_empty();
     let mut changes = Vec::new();
+    match own_id {
+        true => out.own.push(id),
+        // In real sessions no two of these rows share theirs.
+        false => changes.push((id, identifier(&format!("{seed} playlists")).to_vec())),
+    }
     for (n, &old) in track.channels.iter().enumerate() {
         let new = doc.playlists.len() + n;
         changes.push((first + 2 * n, u16::try_from(new)?.to_le_bytes().to_vec()));
@@ -399,6 +414,7 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     r.text()?;
     r.skip(7)?;
     out.identified(&mut r, title.body.end)?;
+    out.own.extend(marked(c, title, &ids[model]));
     if sounds {
         out.own.extend(numbers::listed(c, rows[model])?);
     }
@@ -417,7 +433,7 @@ pub(super) fn copied(raw: &[u8], doc: &Document, model: usize, seed: &str) -> Re
     changes.extend(own_marks(c, &rows, model, seed)?);
     out.rows(c, strips, &rows, &[model], &changes)?;
     if sounds {
-        audio(c, doc, own, &mut out)?;
+        audio(c, doc, own, seed, &mut out)?;
     }
     let mut markers = Vec::new();
     for (list, rows) in order::marks_and_layouts(c, all)? {
