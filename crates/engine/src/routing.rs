@@ -1135,9 +1135,9 @@ impl Graph {
         }
     }
     /// Notes of each strip and the beats of the session.
-    pub fn attach(&mut self, notes: &[Cues], beats: &Cues) {
+    pub fn attach(&mut self, notes: &[Cues], beats: &Cues, paces: &Cues) {
         for (rack, notes) in self.racks.iter_mut().zip(notes) {
-            rack.attach(notes, beats);
+            rack.attach(notes, beats, paces);
         }
     }
     /// How each strip was prepared, and whether anything of these tracks gets
