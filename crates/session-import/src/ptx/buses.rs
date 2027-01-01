@@ -265,6 +265,19 @@ pub(super) fn listed(name: &str, id: &Id, first: u16) -> Node {
     Node::new(0x1021, 16, out)
 }
 
+/// The list that numbers all paths. Each is in there twice, one list after the other.
+pub(super) fn numbered(rows: Vec<Node>) -> Result<Node> {
+    let count = u32::try_from(rows.len())?.to_le_bytes();
+    let rows = rows.into_iter().map(Part::Node).collect::<Vec<_>>();
+    let list = [
+        vec![bytes(count)],
+        rows.clone(),
+        vec![bytes([&[0; 4][..], &count].concat())],
+        rows,
+    ];
+    Ok(node(0x1022, 3, list.concat()))
+}
+
 fn strips(doc: &Document) -> Result<&[Strip]> {
     let mixer = doc.mixer.as_ref().ok().and_then(|m| m.as_ref());
     Ok(&mixer.ok_or("the file has no mixer")?.strips)
@@ -326,16 +339,7 @@ pub(super) fn places(
         buses.push(bus);
     }
     tree.table(0x2603)?.refill(0, 0x2602, paths, false)?;
-    // Each is in there twice, one list after the other.
-    let count = u32::try_from(rows.len())?.to_le_bytes();
-    let rows = rows.into_iter().map(Part::Node).collect::<Vec<_>>();
-    let list = [
-        vec![bytes(count)],
-        rows.clone(),
-        vec![bytes([&[0; 4][..], &count].concat())],
-        rows,
-    ];
-    tree.table(0x1022)?.parts = list.concat();
+    *tree.table(0x1022)? = numbered(rows)?;
     let ids = doc
         .mixer
         .iter()
@@ -379,7 +383,7 @@ fn centered(pan: Pan, rests: bool) -> Option<(f32, Pan)> {
     }
     let sides = |p: Pan| p.spread().concat();
     let both = sides(pan).into_iter().zip(sides(new));
-    let more = both.filter(|b| b.1 > 1e-3).map(|(a, b)| a / b);
+    let more = both.filter(|b| b.0.max(b.1) > 1e-3).map(|(a, b)| a / b);
     let more = more.collect::<Vec<_>>();
     let first = *more.first()?;
     let even = more.iter().all(|m| (m / first - 1.).abs() < 1e-3);
