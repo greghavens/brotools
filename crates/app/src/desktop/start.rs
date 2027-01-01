@@ -473,7 +473,7 @@ mod tests {
             let mut w = tools::tests::Window::new()?;
             w.studio.doc.as_mut().unwrap().tracks[0]
                 .inserts
-                .push(brotools_engine::plugins::Insert::new("trim"));
+                .extend(["notestack", "trim"].map(brotools_engine::plugins::Insert::new));
             w.studio.heights.insert(0, 193.);
             w.frame(vec![]);
             let pos = w
@@ -506,8 +506,20 @@ mod tests {
                 "{}",
                 w.studio.status
             );
-            assert!(w.studio.ask_automation(0).is_err());
+            assert_eq!(w.studio.rack.open[0].slot, 1);
+            w.studio.ask_automation(0)?;
             assert_eq!(w.studio.rack.open.len(), 1);
+            w.studio.rack.open.clear();
+            w.studio.rack.beside(0, 0);
+            w.studio.rack.open[0].question = Some(plugins::Question::Name {
+                typed: "pending".into(),
+                error: String::new(),
+            });
+            w.studio.ask_automation(0)?;
+            assert_eq!(w.studio.rack.open.len(), 2);
+            assert!(
+                matches!(&w.studio.rack.open[0].question,Some(plugins::Question::Name{typed,..}) if typed=="pending")
+            );
         }
         // With the Grabber a clip goes to the cursor.
         w.studio.tool = tools::Tool::Grab;
