@@ -562,6 +562,21 @@ fn what_is_written_goes_on_to_the_start_and_the_next_point_and_over_a_selection(
     }
     assert_eq!(heard.pan_points, first.tracks[0].pan_points);
     room.studio.run(Action::Undo(false))?;
+    room.studio.snapshot(Shot::Trim, Which::Enabled);
+    let heard = read(&room)?;
+    let scale = 0.1 / first.tracks[0].level_at(range.start);
+    for frame in [9999, 10000, 13500, 19999, 20000, 21000] {
+        let original = first.tracks[0].level_at(frame);
+        near(
+            heard.level_at(frame),
+            if range.contains(&frame) {
+                original * scale
+            } else {
+                original
+            },
+        );
+    }
+    room.studio.run(Action::Undo(false))?;
     room.studio.snapshot(Shot::Glide, Which::Enabled);
     let heard = read(&room)?;
     near(heard.level_at(10_000), first.tracks[0].level_at(10_000));
