@@ -341,6 +341,30 @@ pub(super) fn is_part(exit: usize, output: Option<usize>) -> bool {
     (PAIRS..NOWHERE).contains(&exit) && Some(exit % PAIRS) == output
 }
 
+impl Track {
+    /// Whether it can stand somewhere among the speakers, and so be an object. A surround
+    /// bus has its channels there already.
+    pub fn has_place(&self) -> bool {
+        self.routing.wide.is_none() && !self.is_control()
+    }
+    /// For playback: this pan in place of its own, also where it rests without automation.
+    fn lay(&mut self, pan: Option<Pan>, send: Option<usize>) {
+        let (own, points, still) = match send {
+            Some(n) => {
+                let send = &mut self.routing.sends[n];
+                (&mut send.pan, &mut send.pan_points, &mut send.still)
+            }
+            None => {
+                let still = &mut self.props.automation.still;
+                (&mut self.pan, &mut self.pan_points, still)
+            }
+        };
+        (*own, *points) = (pan, Default::default());
+        if let Some(still) = still {
+            still.pan = pan;
+        }
+    }
+}
 impl Session {
     /// A strip behind the tracks, with a name that nothing else has.
     fn behind(&mut self, like: &str) -> usize {
@@ -460,10 +484,9 @@ impl Session {
         let count = layout.speakers().len() / 2;
         // Nothing of it has a place beside that of its channels.
         let track = &mut self.tracks[bus];
-        (track.pan, track.balance, track.pan_points) = (None, 0., Default::default());
-        for send in &mut track.routing.sends {
-            (send.pan, send.pan_points) = (None, Default::default());
-        }
+        track.balance = 0.;
+        track.lay(None, None);
+        (0..track.routing.sends.len()).for_each(|n| track.lay(None, Some(n)));
         let name = track.name.clone();
         let noted = track.routing.noted;
         let more = (1..count).map(|k| {
@@ -576,10 +599,9 @@ impl Session {
                 };
                 let to = self.tracks[into].name.clone();
                 let sides = whole(&self.tracks[t], String::new()).pan;
-                let send = &mut self.tracks[t].routing.sends[n];
-                send.bus = to;
+                self.tracks[t].routing.sends[n].bus = to;
                 if own.is_some() {
-                    (send.pan, send.pan_points) = (sides, Default::default());
+                    self.tracks[t].lay(sides, Some(n));
                 }
             }
         }
