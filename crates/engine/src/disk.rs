@@ -7,7 +7,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     ops::Range,
     path::{Path, PathBuf},
     sync::{
@@ -17,6 +17,32 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// A user-local directory for disposable decoded audio. The operating
+/// system closes and removes each anonymous file with its last player.
+pub fn audio_cache_directory() -> Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let root = std::env::home_dir().map(|p| p.join("Library/Caches"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|p| p.join(".cache")));
+    let dir = root
+        .filter(|p| p.is_absolute())
+        .ok_or("no local audio cache directory")?
+        .join("Brotools/Audio");
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(&dir)?;
+    Ok(dir)
+}
 
 /// Frames of a page, which is read and kept as a whole.
 const PAGE: usize = 8192;
@@ -108,13 +134,22 @@ impl Media {
         let filed = |media: &Self| match &media.kind {
             Kind::Disk(own) => match &own.from {
                 From::File(own) => Some((own.frames, own.sound, own.spec)),
-                From::Warp(..) => None,
+                From::Warp(..) | From::Decoded(..) => None,
             },
             Kind::Held(_) => None,
         };
         Ok(match (filed(self), filed(other)) {
             (Some(a), Some(b)) => a == b,
-            _ => self.whole()? == other.whole()?,
+            _ if self.len() != other.len() => false,
+            _ => {
+                for start in (0..self.len()).step_by(PAGE) {
+                    let range = start..(start + PAGE).min(self.len());
+                    if self.part(range.clone())? != other.part(range)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
         })
     }
     pub fn summary(&self) -> Arc<sound::Summary> {
@@ -122,6 +157,7 @@ impl Media {
             Kind::Held(audio) => Arc::new(sound::Summary::new(audio)),
             Kind::Disk(own) => match &own.from {
                 From::File(own) => own.summary.clone(),
+                From::Decoded(_, summary) => summary.clone(),
                 // Nothing draws these. What their recordings have is drawn.
                 From::Warp(..) => Arc::new(sound::Summary::new(&[])),
             },
@@ -173,6 +209,9 @@ struct Filed {
 }
 enum From {
     File(Filed),
+    /// A sequential source decoded once. Only the disk worker or an
+    /// offline consumer reads the file. The audio callback reads pages.
+    Decoded(Mutex<File>, Arc<sound::Summary>),
     /// One of several that are stretched.
     Warp(Arc<Sounds>, usize),
 }
@@ -206,24 +245,64 @@ impl Recording {
     pub fn warped(sounds: &Arc<Sounds>, own: usize, cache: &Arc<Cache>) -> Media {
         Self::media(From::Warp(sounds.clone(), own), sounds.length, cache)
     }
-    /// Also whether it has two channels. None if it has to be decoded as a whole.
-    /// `expected` is its identity.
-    pub fn open(
+    /// Prepare a long recording. Byte-aligned WAV stays in place. For
+    /// sequential formats, including AIFF and compressed audio, store
+    /// decoded samples privately so seeks never decode the whole file.
+    pub fn verified(
         path: &Path,
         hz: u32,
-        expected: Option<&str>,
+        verified: assets::Verified,
         cache: &Arc<Cache>,
-    ) -> Result<Option<(Media, bool)>> {
-        let (hash, verified) = assets::Verified::new(File::open(path)?, path, &|| false)?;
-        if expected.is_some_and(|e| *e != hash) {
-            return Err(super::mismatch(path).into());
+        most: u64,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(Media, bool)> {
+        let fits = |frames: usize| -> Result<()> {
+            if frames as u64 > most {
+                return Err("this file is too long to be played here".into());
+            }
+            Ok(())
+        };
+        if wav::layout(File::open(path)?)?.is_none() {
+            let reader = wav::stream(verified)?;
+            let frames = reader.duration() as usize;
+            fits(frames)?;
+            let file = tempfile::tempfile_in(audio_cache_directory()?)?;
+            let mut out = std::io::BufWriter::with_capacity(PAGE * 8, file);
+            let mut summary = sound::Gathering::default();
+            let mut block = Vec::with_capacity(PAGE);
+            let mut count = 0;
+            let wide = super::sample_frames(reader, hz, stop, |frame| {
+                for sample in frame {
+                    out.write_all(&sample.to_le_bytes())?;
+                }
+                count += 1;
+                block.push(frame);
+                if block.len() == PAGE {
+                    summary.add(&block);
+                    block.clear();
+                }
+                Ok(())
+            })?;
+            if count != frames {
+                return Err("decoded recording length changed".into());
+            }
+            if !block.is_empty() {
+                summary.add(&block);
+            }
+            out.flush()?;
+            let file = out.into_inner().map_err(|e| e.into_error())?;
+            let from = From::Decoded(Mutex::new(file), Arc::new(summary.finish()));
+            return Ok((Self::media(from, frames, cache), wide));
         }
         let blocks = verified.blocks();
         // Of the very bytes that were hashed.
         let fits = |l: &wav::Layout| l.spec.sample_rate == hz && matches!(l.spec.channels, 1 | 2);
-        let Some(layout) = wav::layout(verified)?.filter(fits) else {
-            return Ok(None);
-        };
+        let layout = wav::layout(verified)?
+            .filter(fits)
+            .ok_or("expected mono or stereo WAV at the rate of the session")?;
+        if layout.frames as u64 > most {
+            return Err("this file is too long to be played here".into());
+        }
         let mut own = Filed {
             path: path.into(),
             at: layout.at,
@@ -236,6 +315,9 @@ impl Recording {
         };
         let (mut sound, mut summary) = (Sha256::new(), sound::Gathering::default());
         for from in (0..own.frames).step_by(PAGE) {
+            if stop() {
+                return Err("no longer wanted".into());
+            }
             let bytes = own.bytes(from..(from + PAGE).min(own.frames))?;
             sound.update(&bytes);
             let frames = own.decode(&bytes);
@@ -246,11 +328,27 @@ impl Recording {
         }
         (own.sound, own.summary) = (sound.finalize().into(), Arc::new(summary.finish()));
         let media = Self::media(From::File(own), layout.frames, cache);
-        Ok(Some((media, layout.spec.channels == 2)))
+        Ok((media, layout.spec.channels == 2))
     }
     fn read(&self, range: Range<usize>) -> Result<Vec<Frame>> {
         match &self.from {
             From::File(own) => own.read(range),
+            From::Decoded(file, _) => {
+                let mut bytes = vec![0; range.len() * 8];
+                let mut file = lock(file);
+                file.seek(SeekFrom::Start(size(range.start)))?;
+                file.read_exact(&mut bytes)?;
+                drop(file);
+                Ok(bytes
+                    .chunks_exact(8)
+                    .map(|b| {
+                        [
+                            f32::from_le_bytes(b[..4].try_into().unwrap()),
+                            f32::from_le_bytes(b[4..].try_into().unwrap()),
+                        ]
+                    })
+                    .collect())
+            }
             From::Warp(sounds, own) => sounds.read(*own, range),
         }
     }
