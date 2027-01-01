@@ -1,0 +1,228 @@
+//! Clip List compaction. All placements of a row share the same new recording.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+struct Copies<'a> {
+    root: PathBuf,
+    folder: PathBuf,
+    rate: u32,
+    reserved: &'a Reserved,
+    files: Vec<NewFile>,
+    made: BTreeMap<(PathBuf, u64, u64), (PathBuf, String, String)>,
+}
+impl Copies<'_> {
+    fn slice(
+        &mut self,
+        media: &mut PathBuf,
+        hash: &mut Option<String>,
+        start: u64,
+        end: u64,
+    ) -> Result<()> {
+        let source = self.root.join(&*media);
+        let id = (source.clone(), start, end);
+        if !self.made.contains_key(&id) {
+            let before = file_sha256(&source)?;
+            if hash.as_ref().is_some_and(|h| h != &before) {
+                return Err("source recording has changed".into());
+            }
+            let mut reader = wav::open(&source)?;
+            let spec = reader.spec();
+            if spec.sample_rate != self.rate
+                || !(1..=2).contains(&spec.channels)
+                || end > u64::from(reader.duration())
+                || start >= end
+            {
+                return Err("the compacted range does not fit its recording".into());
+            }
+            if start == 0 && end == u64::from(reader.duration()) {
+                return Ok(());
+            }
+            let depth = match (spec.sample_format, spec.bits_per_sample) {
+                (hound::SampleFormat::Int, 16) => Depth::Int16,
+                (hound::SampleFormat::Int, 24) => Depth::Int24,
+                (hound::SampleFormat::Float, 32) => Depth::Float,
+                _ => return Err("Compact needs 16 or 24 bit PCM or 32 bit float audio".into()),
+            };
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.folder)?;
+            let mut writer =
+                WavTake::with_depth(tmp.as_file_mut(), spec.channels, self.rate, depth)?;
+            let count = u64::from(spec.channels);
+            let mut samples: Box<dyn Iterator<Item = hound::Result<f32>> + '_> =
+                match spec.sample_format {
+                    hound::SampleFormat::Float => Box::new(reader.samples::<f32>()),
+                    hound::SampleFormat::Int => {
+                        let scale = 2f32.powi(1 - i32::from(spec.bits_per_sample));
+                        Box::new(
+                            reader
+                                .samples::<i32>()
+                                .map(move |v| v.map(|n| n as f32 * scale)),
+                        )
+                    }
+                };
+            for n in 0..end * count {
+                let value = samples.next().ok_or("recording ended too early")??;
+                if n >= start * count {
+                    if !value.is_finite() {
+                        return Err("non-finite audio".into());
+                    }
+                    writer.write_sample(value)?;
+                }
+            }
+            writer.finalize()?;
+            drop(writer);
+            if let Some(stamp) = wav::time_reference(&source)? {
+                let day = wav::day(self.rate);
+                if stamp >= day {
+                    return Err("invalid original time stamp".into());
+                }
+                wav::stamp(tmp.as_file(), (stamp + start) % day)?;
+            }
+            if file_sha256(&source)? != before {
+                return Err("source changed while compacting".into());
+            }
+            tmp.as_file().sync_all()?;
+            let digest = file_sha256(tmp.path())?;
+            let stem = media.file_stem().unwrap_or_default().to_string_lossy();
+            for n in 1..=100000 {
+                let path = self.folder.join(format!("{stem}-Compact-{n:02}.wav"));
+                if self.reserved.contains(&path) {
+                    continue;
+                }
+                match NewFile::publish(tmp, path) {
+                    Ok(file) => {
+                        self.made.insert(
+                            id.clone(),
+                            (portable_path(&file, &self.root), digest, before),
+                        );
+                        self.files.push(file);
+                        break;
+                    }
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = e.file,
+                    Err(e) => return Err(e.error.into()),
+                }
+            }
+        }
+        let (path, digest, before) = self
+            .made
+            .get(&id)
+            .ok_or("no free name for compacted recording")?;
+        if hash.as_ref().is_some_and(|h| h != before) {
+            return Err("conflicting source identities".into());
+        }
+        media.clone_from(path);
+        *hash = Some(digest.clone());
+        Ok(())
+    }
+    fn change(&mut self, clip: &mut Clip, start: u64, end: u64) -> Result<()> {
+        clip.editable()?;
+        if clip.holds_notes() || clip.props.warp.is_some() {
+            return Err("choose audio clips without Elastic Audio".into());
+        }
+        let name = clip.listed_name();
+        let old = clip.media.clone();
+        let other = clip.right.clone();
+        self.slice(&mut clip.media, &mut clip.sha256, start, end)?;
+        if let Some(r) = &mut clip.right {
+            self.slice(&mut r.media, &mut r.sha256, start, end)?;
+        }
+        if old == clip.media && other == clip.right {
+            return Ok(());
+        }
+        clip.props.name = Some(name);
+        clip.offset -= start;
+        if let Some(f) = &mut clip.fades {
+            f.first -= start;
+            f.end -= start;
+        }
+        if let Some(sync) = &mut clip.props.sync {
+            *sync -= start;
+        }
+        if let Some(stamp) = &mut clip.props.user_stamp {
+            let day = wav::day(self.rate);
+            *stamp = (*stamp % day + start) % day;
+        }
+        for p in Arc::make_mut(&mut clip.props.line) {
+            p.frame -= start;
+        }
+        if let Some(b) = &mut clip.props.bypassed {
+            for p in Arc::make_mut(&mut b.line) {
+                p.frame -= start;
+            }
+        }
+        Ok(())
+    }
+}
+impl Session {
+    /// Preserve all source material needed by fades, sync points and clip gain.
+    pub fn compact_listed(
+        &mut self,
+        project: &Path,
+        rows: &BTreeSet<Row>,
+        reserved: &Reserved,
+    ) -> Result<Vec<NewFile>> {
+        let root = parent(project).canonicalize()?;
+        let folder = root.join("Audio Files");
+        std::fs::create_dir_all(&folder)?;
+        let mut copies = Copies {
+            root,
+            folder: folder.canonicalize()?,
+            rate: self.sample_rate,
+            reserved,
+            files: vec![],
+            made: BTreeMap::new(),
+        };
+        let mut next = self.clone();
+        let all = self.clip_list();
+        let mut run = || -> Result<()> {
+            for row in rows {
+                let item = all
+                    .get(row)
+                    .ok_or("the selected clip is no longer listed")?;
+                let places = || item.spots.iter().chain(&item.aside);
+                let clips = places()
+                    .map(|&(t, c)| &self.tracks[t].clips[c])
+                    .chain(item.loose.iter().map(|&n| &self.loose[n]));
+                let (mut start, mut end) = (
+                    row.offset,
+                    row.offset
+                        .checked_add(row.frames)
+                        .ok_or("source range overflow")?,
+                );
+                for clip in clips {
+                    if let Some(f) = clip.fades {
+                        start = start.min(f.first);
+                        end = end.max(f.end);
+                    }
+                    let points = clip
+                        .props
+                        .line
+                        .iter()
+                        .chain(clip.props.bypassed.iter().flat_map(|b| b.line.iter()));
+                    for at in points.map(|p| p.frame).chain(clip.props.sync) {
+                        start = start.min(at);
+                        end = end.max(at.saturating_add(1));
+                    }
+                }
+                for &(i, j) in places() {
+                    self.tracks[i].thawed()?;
+                    copies.change(&mut next.tracks[i].clips[j], start, end)?;
+                }
+                for &n in &item.loose {
+                    copies.change(&mut next.loose[n], start, end)?;
+                }
+            }
+            if copies.files.is_empty() {
+                return Err("the selected clips already use their full recordings".into());
+            }
+            if next.clip_list().len() != all.len() {
+                return Err("compacting would change the clip list grouping".into());
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            return Err(discard(&copies.files, e));
+        }
+        *self = next;
+        Ok(copies.files)
+    }
+}
