@@ -1109,13 +1109,10 @@ impl Studio {
             _ => return Ok(true),
         }
         if let Some(preset) = taken {
-            self.settle(
-                rack,
-                preset.params.clone(),
-                preset.sequence.clone().or(steps),
-                timed,
-            )?;
+            let sequence = preset.sequence.clone().or(steps);
+            self.settle(rack, preset.params.clone(), sequence.clone(), timed)?;
             origin = Shelf::start(s.id, preset);
+            origin.baseline = sequence;
         }
         self.rack.shelf.came_from((at, slot), origin);
         Ok(true)
