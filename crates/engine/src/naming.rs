@@ -324,6 +324,10 @@ impl Session {
                 }
             }
         }
+        for place in &mut self.locations {
+            let now = |n: &str| Some(keys.get(n).cloned().unwrap_or_else(|| n.into()));
+            place.general.rename(now);
+        }
         for (i, name) in new {
             self.tracks[i].name = name;
         }
