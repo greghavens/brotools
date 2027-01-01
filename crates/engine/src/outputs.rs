@@ -55,14 +55,27 @@ impl Session {
         let buses = routing().enumerate();
         let buses = buses.filter_map(|(i, r)| Some((i, r.wide?)));
         let buses = buses.collect::<Vec<_>>();
+        let pairs = routing().enumerate();
+        let pairs = pairs.filter_map(|(i, r)| Some((i, r.pair?)));
+        let pairs = pairs.collect::<Vec<_>>();
         let mut reached = doc.reached();
         reached.extend(doc.grouping.listen.output(&doc.outputs));
-        if there || reached.is_empty() && buses.is_empty() {
+        if there || reached.is_empty() && buses.is_empty() && pairs.is_empty() {
             return doc;
         }
         let mut doc = doc.into_owned();
         let count = doc.tracks.len();
         let (mut wide, mut ways) = (BTreeMap::new(), Vec::new());
+        for (i, pair) in pairs {
+            ways.extend(doc.leave_pair(i, pair));
+        }
+        for &(i, _) in &buses {
+            let name = &doc.tracks[i].name;
+            let mut keys = doc.tracks.iter().flat_map(|t| &t.inserts);
+            if keys.any(|insert| insert.key.as_ref() == Some(name)) {
+                doc.lend_ear(i);
+            }
+        }
         for &(i, layout) in &buses {
             let (pairs, leave) = doc.widen_bus(i, layout);
             ways.extend(leave);
