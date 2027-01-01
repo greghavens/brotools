@@ -1,5 +1,5 @@
 //! Track inserts. Processors are original designs identified by a Bro Tools id.
-//! A compatibility identity records which Pro Tools plug-in an insert stands for.
+//! A compatibility identity records which PTX plug-in an insert stands for.
 mod beats;
 mod catalog;
 mod channels;
