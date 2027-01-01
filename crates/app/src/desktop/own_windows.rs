@@ -94,7 +94,7 @@ impl Studio {
             let [a, b] = [old, doc].map(|d| self.riding.insert_now(d, *i, *n, self.cursor));
             let own = b.foreign.as_ref()?;
             let before = &a.foreign.as_ref()?.values;
-            let rests = |id: &&u32| !b.moves.contains_key(&id.to_string());
+            let rests = |id: &&u32| b.moves.get(&id.to_string()).is_none_or(|p| p.is_empty());
             let ids = own.automated.keys().filter(rests);
             let ids = ids.filter(|id| before.get(**id) != own.values.get(**id));
             let known = |id: &u32| own.values.get(*id).map(|_| *id);
