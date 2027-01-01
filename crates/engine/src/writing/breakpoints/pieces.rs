@@ -473,6 +473,63 @@ impl Session {
         }
         Ok(apart)
     }
+    /// Puts these points, counted from its start and with the values that are seen, in place
+    /// of what is in this range. All else keeps its values, but nothing goes on behind it if
+    /// it is `open`.
+    pub fn lay_curve(
+        &mut self,
+        track: usize,
+        curve: CurveOf,
+        (range, open): (Range<u64>, bool),
+        points: &[GainPoint],
+    ) -> Result<()> {
+        check(&range)?;
+        let inside = points
+            .last()
+            .is_some_and(|p| p.frame < range.end - range.start);
+        if !inside || !points.windows(2).all(|p| p[0].frame < p[1].frame) {
+            return Err(WRONG.into());
+        }
+        let track = self.tracks.get_mut(track).ok_or("unknown track")?;
+        let own = Own::of(track, curve).ok_or("this track has no such control")?;
+        let steps = match &own {
+            Own::Switch(..) => true,
+            Own::Spot(own) => own.switch,
+            _ => false,
+        };
+        let point = |p: &GainPoint| ((p.frame, [p.gain; 2]), p.step || steps);
+        let mut own = own.laid(range.clone(), points.iter().map(point).collect())?;
+        if open && own.has_any(range.end, u64::MAX) {
+            own = own.turned(&Place::Delete(range.end, u64::MAX), Turn::Same)?;
+        }
+        own.put(track, curve);
+        Ok(())
+    }
+    /// Takes points of this curve out of this range that hardly change it. Each point of a
+    /// switch turns it, so these stay. The other side of a pan stays as it is.
+    pub fn thin_curve(
+        &mut self,
+        track: usize,
+        curve: CurveOf,
+        range: &Range<u64>,
+        degree: crate::Thin,
+    ) -> Result<()> {
+        check(range)?;
+        let track = self.tracks.get_mut(track).ok_or("unknown track")?;
+        let share = degree.slack();
+        let thin = |points: &Points| stretch::thinned(points, range, share).into();
+        let own = match Own::of(track, curve).ok_or("this track has no such control")? {
+            Own::Level((own, points)) => Own::Level((own, thin(&points))),
+            Own::Spot(own) if !own.switch => Own::Spot(Spot {
+                points: thin(&own.points),
+                ..own
+            }),
+            own @ Own::Side(..) => own.turned(&Place::Thin(range.clone(), share), Turn::Same)?,
+            Own::Switch(..) | Own::Spot(_) => return Ok(()),
+        };
+        own.put(track, curve);
+        Ok(())
+    }
     /// Puts pieces in place of what is in this range of these curves, each as
     /// often as it takes to fill it. All else keeps its values. If one of them
     /// cannot go there, nothing changes.

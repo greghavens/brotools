@@ -452,3 +452,122 @@ fn the_buttons_turn_what_they_name() -> Result<()> {
     assert_eq!(window.studio.riding.writing, Writing::default());
     Ok(())
 }
+
+#[test]
+fn what_is_written_goes_on_to_the_start_and_the_next_point_and_over_a_selection() -> Result<()> {
+    use riding::to::{Shot, To, Which};
+    let mut room = Room::new()?;
+    let ramp = points(&[(0, 1., false), (40_000, 0.5, false), (48_000, 0.8, false)]);
+    let pan = |at| Pan {
+        left: at,
+        right: None,
+        center: 0.,
+    };
+    change(&mut room, |doc| {
+        let track = &mut doc.tracks[0];
+        track.gain_points = ramp.clone();
+        track.pan = Some(pan(-0.5));
+        track.pan_points = [(0, -0.5), (48_000, 0.5)]
+            .map(|(frame, left)| brotools_engine::PanPoint {
+                frame,
+                left,
+                right: None,
+                step: false,
+            })
+            .into();
+    })?;
+    let first = doc(&room).clone();
+    mode(&mut room, 0, AutomationMode::Latch);
+    let done = steps(&room);
+    room.play()?;
+    room.step(10);
+    pull(&mut room, 0, 0.25);
+    release(&mut room);
+    room.step(20);
+    // It goes on being written after the one, and no longer after the other.
+    // What was written ahead of a selection stays.
+    let punched = room.studio.cursor - 4_000;
+    let late = punched + 2_000..47_000;
+    room.studio.mark(tools::Span::over(0..=0, &late))?;
+    room.studio.write_to(To::Start, false);
+    near(doc(&room).tracks[0].level_at(punched), 0.25);
+    near(doc(&room).tracks[0].level_at(0), 1.);
+    room.studio.span = None;
+    room.studio.write_to(To::Start, false);
+    near(doc(&room).tracks[0].level_at(0), 0.25);
+    assert!(room.studio.riding.writes_now(|w| w == What::Volume));
+    room.step(10);
+    room.studio.write_to(To::Next, false);
+    assert!(!room.studio.riding.writes_now(|_| true));
+    let at = room.studio.cursor;
+    assert!(at < 39_000, "{at}");
+    room.step(4);
+    near(shown(&room, 0), 0.25);
+    room.studio.run(Action::Stop)?;
+    let track = doc(&room).tracks[0].clone();
+    for frame in (0..40_000).step_by(999) {
+        near(track.level_at(frame), 0.25);
+    }
+    for frame in [40_000, 44_000, 48_000, 60_000] {
+        near(track.level_at(frame), first.tracks[0].level_at(frame));
+    }
+    assert_eq!(track.pan_points, first.tracks[0].pan_points);
+    assert_eq!(steps(&room), done + 1);
+    room.studio.run(Action::Undo(false))?;
+    assert_eq!(doc(&room).tracks[0].gain_points, ramp);
+    // Once a pass is over, from where it ends on.
+    room.studio.riding.on_stop = Some((To::End, false));
+    room.play()?;
+    room.step(10);
+    pull(&mut room, 0, 0.3);
+    release(&mut room);
+    room.step(10);
+    room.studio.run(Action::Stop)?;
+    near(
+        doc(&room).tracks[0].level_at(100),
+        first.tracks[0].level_at(100),
+    );
+    near(doc(&room).tracks[0].level_at(60_000), 0.3);
+    assert_eq!(room.studio.riding.on_stop, None);
+    room.studio.run(Action::Undo(false))?;
+
+    let read = |room: &Room| -> Result<Track> {
+        let mut doc = doc(room).clone();
+        doc.set_automation(0, AutomationMode::Read, 0)?;
+        Ok(doc.tracks[0].clone())
+    };
+    // While its automation is off the controls can be set to what is to be there.
+    mode(&mut room, 0, AutomationMode::Off);
+    let mut next = doc(&room).tracks[0].clone();
+    next.gain = 0.1;
+    room.studio.answer(0, tracks::Ask::Mix(Box::new(next)));
+    room.studio.commit_pending_mix();
+    let range = 10_000..20_000;
+    room.studio.mark(tools::Span::over(0..=0, &range))?;
+    room.studio.set_writing(only(&[Type::Pan]));
+    room.studio.snapshot(Shot::Write, Which::Enabled);
+    assert!(
+        room.studio.status.contains("1 control left"),
+        "{}",
+        room.studio.status
+    );
+    room.studio.set_writing(only(&[]));
+    let heard = read(&room)?;
+    for frame in (0..60_000).step_by(499) {
+        let old = first.tracks[0].level_at(frame);
+        near(
+            heard.level_at(frame),
+            if range.contains(&frame) { 0.1 } else { old },
+        );
+    }
+    assert_eq!(heard.pan_points, first.tracks[0].pan_points);
+    room.studio.run(Action::Undo(false))?;
+    room.studio.snapshot(Shot::Glide, Which::Enabled);
+    let heard = read(&room)?;
+    near(heard.level_at(10_000), first.tracks[0].level_at(10_000));
+    near(heard.level_at(20_000), 0.1);
+    // It stays there up to the next point.
+    near(heard.level_at(39_999), 0.1);
+    near(heard.level_at(40_000), 0.5);
+    Ok(())
+}
