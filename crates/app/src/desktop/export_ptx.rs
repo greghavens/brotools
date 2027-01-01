@@ -6,6 +6,7 @@ use brotools_session_import::{Export, export_pro_tools};
 pub(super) enum Exporting {
     Writing(thread::JoinHandle<std::result::Result<Export, String>>),
     Asking(Export),
+    Clips(thread::JoinHandle<std::result::Result<String, String>>),
 }
 impl Studio {
     pub(super) fn ask_export(&mut self) {
@@ -37,12 +38,31 @@ impl Studio {
         Ok(())
     }
     pub(super) fn is_exporting(&self) -> bool {
-        matches!(self.exporting, Some(Exporting::Writing(_)))
+        matches!(
+            self.exporting,
+            Some(Exporting::Writing(_) | Exporting::Clips(_))
+        )
     }
     pub(super) fn export_window(&mut self, ctx: &egui::Context) {
         let fresh = self.is_exporting();
         let made = match self.exporting.take() {
             None => return,
+            Some(Exporting::Clips(job)) => {
+                if job.is_finished() {
+                    self.status = match job.join() {
+                        Ok(Ok(message)) => message,
+                        Ok(Err(error)) => format!("Error · {error}"),
+                        Err(_) => "Error · clip export stopped".into(),
+                    };
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    egui::Modal::new("export clips".into()).show(ctx, |ui| {
+                        ui.heading("Exporting clips…");
+                    });
+                    self.exporting = Some(Exporting::Clips(job));
+                }
+                return;
+            }
             Some(Exporting::Writing(job)) if !job.is_finished() => {
                 ctx.request_repaint_after(Duration::from_millis(50));
                 egui::Modal::new("export".into()).show(ctx, |ui| {
