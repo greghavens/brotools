@@ -6,14 +6,23 @@
 //! nothing to lose.
 use brotools_hosting::{
     Result,
-    lv2::{FIXED, KEPT, OPTIONS, URID_MAP, URID_UNMAP},
+    lv2::{FIXED, KEPT, OPTIONS, URID_MAP, URID_UNMAP, WORKER},
 };
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_void},
     marker::PhantomData,
     path::Path,
     ptr::{NonNull, null, null_mut},
-    sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{
+            AtomicPtr, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Release},
+        },
+        mpsc::sync_channel,
+    },
+    thread::{self, ThreadId},
 };
 
 type This = *mut c_void;
@@ -52,6 +61,18 @@ pub struct Map {
 struct Unmap {
     own: This,
     unmap: unsafe extern "C" fn(This, u32) -> *const c_char,
+}
+type Respond = unsafe extern "C" fn(This, u32, *const c_void) -> i32;
+#[repr(C)]
+pub struct WorkerInterface {
+    pub work: Option<unsafe extern "C" fn(This, Respond, This, u32, *const c_void) -> i32>,
+    pub response: Option<unsafe extern "C" fn(This, u32, *const c_void) -> i32>,
+    pub end: Option<unsafe extern "C" fn(This) -> i32>,
+}
+#[repr(C)]
+struct Schedule {
+    own: This,
+    schedule: unsafe extern "C" fn(This, u32, *const c_void) -> i32,
 }
 #[repr(C)]
 struct Choice {
@@ -107,7 +128,7 @@ extern "C" fn unmap(_: This, number: u32) -> *const c_char {
         .map_or(null(), |n| n.as_ptr())
 }
 
-/// What every plug-in is given, ended by a null.
+/// What every plug-in is given, besides what is its own.
 struct Given(Vec<*const Feature>);
 // SAFETY: it leads only to what is made once, never changed and never let go of.
 #[allow(unsafe_code)]
@@ -115,7 +136,7 @@ unsafe impl Send for Given {}
 // SAFETY: the same.
 #[allow(unsafe_code)]
 unsafe impl Sync for Given {}
-fn given(rate: u32, block: u32) -> *const *const Feature {
+fn given(rate: u32, block: u32) -> &'static [*const Feature] {
     static GIVEN: OnceLock<Given> = OnceLock::new();
     fn keep<T>(own: T) -> *const T {
         Box::leak(Box::new(own))
@@ -170,10 +191,9 @@ fn given(rate: u32, block: u32) -> *const *const Feature {
             one(FIXED, null()),
         ];
         all.extend(KEPT.map(|uri| one(uri, null())));
-        all.push(null());
         Given(all)
     });
-    all.0.as_ptr()
+    &all.0
 }
 // SAFETY: it was leaked a moment ago, so it is there for good.
 #[allow(unsafe_code)]
@@ -261,6 +281,16 @@ impl Memory {
         let [a, b, c, d] = size.to_ne_bytes();
         let [e, f, g, h] = kind.to_ne_bytes();
         own.2 = u64::from_ne_bytes([a, b, c, d, e, f, g, h]);
+        own
+    }
+    /// With a copy of these, which lie where any kind of number can be read.
+    fn copy(bytes: &[u8]) -> Self {
+        let mut own = Self::new(bytes.len());
+        for (to, from) in own.places().iter_mut().zip(bytes.chunks(8)) {
+            let mut eight = [0; 8];
+            eight[..from.len()].copy_from_slice(from);
+            *to = u64::from_ne_bytes(eight);
+        }
         own
     }
     /// All of it as samples, the first of which is the value of a control.
@@ -404,11 +434,119 @@ unsafe extern "C" fn retrieve(
     one.4.0.as_ptr().cast::<c_void>().cast_const()
 }
 
+/// Has something done on the main thread, behind all that it was given before.
+pub type Main = Box<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+/// The most bytes of work and answers that may wait at once.
+const WORK: usize = 16 << 20;
+/// What a plug-in has done outside of its audio. It is always the main thread that does
+/// it, so nothing else that belongs there happens meanwhile. For a file the audio waits
+/// until it is done.
+struct Work {
+    plugin: AtomicPtr<c_void>,
+    table: OnceLock<&'static WorkerInterface>,
+    main: Main,
+    /// Which thread that is.
+    here: ThreadId,
+    offline: bool,
+    answers: Mutex<VecDeque<(usize, Memory)>>,
+    /// Bytes that wait, on the way there and on the way back.
+    waits: AtomicUsize,
+}
+/// What the plug-in is told of it.
+const DONE: i32 = 0;
+const FAILED: i32 = 1;
+const FULL: i32 = 2;
+impl Work {
+    /// Whether there is room for so many more bytes, which then count.
+    fn takes(&self, bytes: usize) -> bool {
+        // Each costs something, also an empty one.
+        let bytes = bytes + 64;
+        let before = self.waits.fetch_add(bytes, AcqRel);
+        let fits = before + bytes <= WORK;
+        if !fits {
+            self.gives(bytes - 64);
+        }
+        fits
+    }
+    fn gives(&self, bytes: usize) {
+        self.waits.fetch_sub(bytes + 64, AcqRel);
+    }
+    fn work(&self, size: usize, data: &Memory) -> i32 {
+        let plugin = self.plugin.load(Acquire);
+        let work = self.table.get().and_then(|t| t.work);
+        let done = match work.filter(|_| !plugin.is_null()) {
+            None => FAILED,
+            // SAFETY: only the main thread comes here, which ends the plug-in as well, and
+            // this does not go away meanwhile.
+            #[allow(unsafe_code)]
+            Some(work) => unsafe {
+                let own = (&raw const *self).cast_mut().cast();
+                let data = data.0.as_ptr().cast::<c_void>().cast_const();
+                work(plugin, respond, own, size as u32, data)
+            },
+        };
+        self.gives(size);
+        done
+    }
+}
+// SAFETY: a plug-in calls these two with the handle that came with them, which is there for
+// longer than the plug-in is, and with as many bytes as it says.
+#[allow(unsafe_code)]
+unsafe fn bytes(size: u32, data: *const c_void) -> Memory {
+    match data.is_null() {
+        true => Memory::new(size as usize),
+        false => Memory::copy(unsafe { std::slice::from_raw_parts(data.cast(), size as usize) }),
+    }
+}
+#[allow(unsafe_code)]
+unsafe extern "C" fn respond(this: This, size: u32, data: *const c_void) -> i32 {
+    let own = unsafe { &*this.cast_const().cast::<Work>() };
+    if !own.takes(size as usize) {
+        return FULL;
+    }
+    let data = unsafe { bytes(size, data) };
+    lock(&own.answers).push_back((size as usize, data));
+    DONE
+}
+#[allow(unsafe_code)]
+unsafe extern "C" fn schedule(this: This, size: u32, data: *const c_void) -> i32 {
+    let own = this.cast_const().cast::<Work>();
+    // SAFETY: the handle is that of an `Arc`, which has one more owner from here on.
+    let own = unsafe {
+        Arc::increment_strong_count(own);
+        Arc::from_raw(own)
+    };
+    if own.table.get().is_none() {
+        return FAILED;
+    }
+    let size = size as usize;
+    if !own.takes(size) {
+        return FULL;
+    }
+    let data = unsafe { bytes(size as u32, data) };
+    if thread::current().id() == own.here {
+        return own.work(size, &data);
+    }
+    let (say, said) = sync_channel(1);
+    let (work, offline) = (own.clone(), own.offline);
+    (own.main)(Box::new(move || {
+        let _ = say.send(work.work(size, &data));
+    }));
+    match offline {
+        true => said.recv().unwrap_or(FAILED),
+        false => DONE,
+    }
+}
+
 /// A plug-in that was made. Whoever has it says when what is called, and ends it last.
 pub struct Instance {
     found: Found,
     this: NonNull<c_void>,
-    given: *const *const Feature,
+    /// Ended by a null.
+    given: Vec<*const Feature>,
+    work: Arc<Work>,
+    /// What the last of `given` leads to.
+    _schedule: Box<(Feature, Schedule)>,
     _own: PhantomData<*mut c_void>,
 }
 // SAFETY: it may be used from any thread by the rules of LV2, as long as not two call what
@@ -429,8 +567,34 @@ macro_rules! call {
     }};
 }
 impl Instance {
-    pub fn make(found: Found, rate: u32, block: usize, bundle: &Path) -> Result<Self> {
-        let given = given(rate, block as u32);
+    /// On the main thread, which `main` leads to.
+    pub fn make(
+        found: Found,
+        (rate, block): (u32, usize),
+        bundle: &Path,
+        main: Main,
+        offline: bool,
+    ) -> Result<Self> {
+        let work = Arc::new(Work {
+            plugin: AtomicPtr::default(),
+            table: OnceLock::new(),
+            main,
+            here: thread::current().id(),
+            offline,
+            answers: Mutex::default(),
+            waits: AtomicUsize::new(0),
+        });
+        let own = Schedule {
+            own: Arc::as_ptr(&work).cast_mut().cast(),
+            schedule,
+        };
+        static NAME: OnceLock<CString> = OnceLock::new();
+        let uri = NAME.get_or_init(|| CString::new(WORKER).unwrap_or_default());
+        let uri = uri.as_ptr();
+        let mut own = Box::new((Feature { uri, data: null() }, own));
+        own.0.data = (&raw const own.1).cast();
+        let mut given = given(rate, block as u32).to_vec();
+        given.extend([&raw const own.0, null()]);
         // It has to end with a slash.
         let bundle = bundle.join("");
         let bundle = bundle
@@ -440,14 +604,28 @@ impl Instance {
         let make = found.table().make.ok_or("it cannot be made")?;
         // SAFETY: this is how LV2 wants it, with what it is given ended by a null.
         #[allow(unsafe_code)]
-        let this = unsafe { make(found.0.as_ptr(), rate.into(), bundle.as_ptr(), given) };
+        let this = unsafe {
+            make(
+                found.0.as_ptr(),
+                rate.into(),
+                bundle.as_ptr(),
+                given.as_ptr(),
+            )
+        };
         let this = NonNull::new(this).ok_or("it does not begin")?;
-        Ok(Self {
+        let made = Self {
             found,
             this,
             given,
+            work,
+            _schedule: own,
             _own: PhantomData,
-        })
+        };
+        if let Some(table) = made.worker() {
+            made.work.plugin.store(this.as_ptr(), Release);
+            let _ = made.work.table.set(table);
+        }
+        Ok(made)
     }
     /// The plug-in reads and writes there from now on. `None` leaves the port alone. The
     /// memory has to stay for as long as it plays.
@@ -462,7 +640,43 @@ impl Instance {
         call!(self, deactivate);
     }
     pub fn run(&self, frames: usize) {
+        self.answer();
         call!(self, run, frames as u32);
+        self.answer();
+        if let Some(end) = self.work.table.get().and_then(|t| t.end) {
+            // SAFETY: the plug-in is there, and this is where LV2 wants it called.
+            #[allow(unsafe_code)]
+            unsafe {
+                end(self.this.as_ptr());
+            }
+        }
+    }
+    /// Gives back what its work has answered by now.
+    fn answer(&self) {
+        let Some(response) = self.work.table.get().and_then(|t| t.response) else {
+            return;
+        };
+        loop {
+            let next = lock(&self.work.answers).pop_front();
+            let Some((size, data)) = next else { break };
+            self.work.gives(size);
+            // SAFETY: the same, and the bytes are there for longer than the call.
+            #[allow(unsafe_code)]
+            unsafe {
+                response(
+                    self.this.as_ptr(),
+                    size as u32,
+                    data.0.as_ptr().cast::<c_void>().cast_const(),
+                );
+            }
+        }
+    }
+    // SAFETY: what is at this name is a table of this kind, and stays.
+    #[allow(unsafe_code)]
+    fn worker(&self) -> Option<&'static WorkerInterface> {
+        let get = self.found.table().extension?;
+        let own = unsafe { get(c"http://lv2plug.in/ns/ext/worker#interface".as_ptr()) };
+        unsafe { own.cast::<WorkerInterface>().as_ref() }
     }
     // SAFETY: what is at this name is a table of this kind, and stays.
     #[allow(unsafe_code)]
@@ -483,7 +697,7 @@ impl Instance {
         let to = (&raw const kept).cast_mut().cast();
         // SAFETY: `kept` is there for longer than the call.
         #[allow(unsafe_code)]
-        let done = unsafe { save(self.this.as_ptr(), store, to, 1 | 2, self.given) };
+        let done = unsafe { save(self.this.as_ptr(), store, to, 1 | 2, self.given.as_ptr()) };
         let kept = kept.into_inner().unwrap_or_else(PoisonError::into_inner);
         match (kept.failed, done) {
             (Some(why), _) => Err(why.into()),
@@ -495,12 +709,7 @@ impl Instance {
         let restore = self.state().and_then(|s| s.restore);
         let restore = restore.ok_or("the plug-in takes back no state")?;
         let back = all.iter().map(|(key, kind, flags, bytes)| {
-            let mut own = Memory::new(bytes.len());
-            for (to, from) in own.places().iter_mut().zip(bytes.chunks(8)) {
-                let mut eight = [0; 8];
-                eight[..from.len()].copy_from_slice(from);
-                *to = u64::from_ne_bytes(eight);
-            }
+            let own = Memory::copy(bytes);
             (number_of(key), number_of(kind), *flags, bytes.len(), own)
         });
         let back = Back(back.collect());
@@ -510,7 +719,7 @@ impl Instance {
         let from = (&raw const back).cast_mut().cast();
         // SAFETY: `back` is there for longer than the call.
         #[allow(unsafe_code)]
-        let done = unsafe { restore(self.this.as_ptr(), retrieve, from, 0, self.given) };
+        let done = unsafe { restore(self.this.as_ptr(), retrieve, from, 0, self.given.as_ptr()) };
         match done {
             0 => Ok(()),
             _ => Err("it does not take back its state".into()),
@@ -518,6 +727,7 @@ impl Instance {
     }
     /// The last that is called.
     pub fn end(&self) {
+        self.work.plugin.store(null_mut(), Release);
         call!(self, cleanup);
     }
 }
