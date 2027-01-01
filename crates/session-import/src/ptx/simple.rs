@@ -276,9 +276,6 @@ pub(super) fn clips(track: &mut Track, home: &Path, refusals: u8) -> Vec<String>
     let mut all = Vec::new();
     let parts = track.audible_parts();
     for (mut clip, parts) in std::mem::take(&mut track.clips).into_iter().zip(parts) {
-        if clip.props.effects.take().is_some() {
-            lost.add("Clip Effects settings and processing, which should be rendered first");
-        }
         if clip.props.warp.iter().any(|w| w.live.is_some()) {
             lost.add(LIVE);
             continue;
