@@ -1508,7 +1508,7 @@ impl Give for Stream {
 }
 
 /// The most points of a control in one block. Of more the last one counts.
-const POINTS: usize = 64;
+const POINTS: usize = brotools_hosting::wire::BLOCK;
 /// Room for controls that are in no list.
 const SPARE: usize = 16;
 /// Controls that are set in a block. All of it is made ahead of the audio, and is only used
