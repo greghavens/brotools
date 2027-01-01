@@ -9,6 +9,7 @@ use skin::*;
 pub(super) enum Dialog {
     /// An action that needs leave to change locked clips.
     Locked(Box<edits::Waiting>),
+    NewAux(usize, Option<usize>, String),
     CopySend(sends::CopyMix),
     Space(u64),
     Repeat(u32),
@@ -40,6 +41,7 @@ impl Dialog {
     fn title(&self) -> &'static str {
         match self {
             Self::Locked(_) => "Bro Tools",
+            Self::NewAux(..) => "New Track",
             Self::CopySend(_) => "Copy to Send",
             Self::Space(_) => "Space Clips",
             Self::Repeat(_) => "Repeat",
@@ -244,6 +246,9 @@ impl Studio {
             false => self.open_edit(Dialog::Repeat(1)),
         }
     }
+    pub(super) fn ask_send_track(&mut self, i: usize, slot: Option<usize>) {
+        self.editing.dialog = Some(Dialog::NewAux(i, slot, String::new()));
+    }
     pub(super) fn ask_copy_send(&mut self) {
         if self.doc.is_none() {
             return;
@@ -375,6 +380,21 @@ impl Studio {
                     label(ui, place, Align2::LEFT_CENTER, "Allow this edit anyway?");
                     done |= press(ui, at(ui, 63., 152., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 63., 237., 17., 78.), "Allow", true);
+                }),
+                Dialog::NewAux(_, _, name) => sized(ui, 102., 300., |ui| {
+                    label(
+                        ui,
+                        at(ui, 9., 14., 18., 270.),
+                        Align2::LEFT_CENTER,
+                        "New auxiliary track name",
+                    );
+                    let edit = ui.put(
+                        at(ui, 32., 14., 20., 272.),
+                        egui::TextEdit::singleline(name),
+                    );
+                    first(ui, &edit);
+                    done |= press(ui, at(ui, 72., 120., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 72., 208., 17., 78.), "Create", true);
                 }),
                 Dialog::CopySend(own) => sized(ui, 187., 312., |ui| {
                     label(
@@ -619,6 +639,13 @@ impl Studio {
             Dialog::Beat(ask) => return self.identify(ask),
             Dialog::Number(from, to) => Command::Renumber(from, to),
             Dialog::Trigger { at, place } => return self.set_trigger(at, place),
+            Dialog::NewAux(i, slot, name) => {
+                if let Err(e) = self.rewire(mix::Wire::NewAux(i, slot, Some(name.clone()))) {
+                    self.status = format!("Error · {e}");
+                    self.editing.dialog = Some(Dialog::NewAux(i, slot, name));
+                }
+                return;
+            }
             Dialog::CopySend(options) => {
                 if let Err(e) = self.copy_mix(options) {
                     self.status = format!("Error · {e}");
