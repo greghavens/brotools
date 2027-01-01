@@ -173,3 +173,94 @@ fn one_lost_unit_leaves_the_others_working() {
     let wrong = Driver::new(Desk(vec![]), &profile("hui", 2), vec![Pair::default()]);
     assert!(wrong.is_err());
 }
+
+/// Against bytes written by hand from the published tables of messages.
+#[test]
+fn a_digi_002_and_a_003_are_read_and_drawn_on() {
+    let has = |out: &[u8], bytes: &[u8]| out.windows(bytes.len()).any(|w| w == bytes);
+    let button = |button, down| Event::Button { button, down };
+    let touch = |held| Event::Touch {
+        on: Target::Track(7),
+        held,
+    };
+    let fader = |position| Event::Fader {
+        on: Target::Track(7),
+        position,
+    };
+    let mut state = state();
+    state.tracks[0].name = "Track 1".into();
+    state.tracks[0].pot = Pot::Pan(0.);
+    state.tracks[0].solo = true;
+    state.lights.insert(Button::Play);
+
+    let (devices, mut driver) = desk("digi002", 1);
+    let drawn = |driver: &mut Driver<Desk>, state: &State, at| {
+        driver.show(state, ms(at));
+        std::mem::take(&mut devices[0].lock().unwrap().from_host)
+    };
+    let hear = |driver: &mut Driver<Desk>, bytes: &[u8], at| {
+        devices[0].lock().unwrap().to_host.extend(bytes);
+        driver.poll(ms(at))
+    };
+    // It may still fall asleep, and then takes a while to wake up.
+    for at in [0, 9999, 10_000, 10_001, 15_000] {
+        driver.poll(ms(at));
+        assert_eq!(devices[0].lock().unwrap().opened, usize::from(at >= 10_000));
+        assert!(drawn(&mut driver, &state, at).is_empty());
+    }
+    let out = drawn(&mut driver, &state, 15_001);
+    // Both halves of a position behind one status byte, or it is ignored.
+    for bytes in [
+        &[0xb0, 0, 0x7f, 0x20, 0x70][..],
+        b"\xf0\x13\x00\x40\x00\x78\x00Trc1\xf7",
+        &[0xf0, 0x13, 0, 0, 0, 1, 0, 0xf7],
+        &[0x90, 2, 0x40],
+        &[0x90, 10, 0x4e],
+    ] {
+        assert!(has(&out, bytes), "{bytes:x?} in {out:x?}");
+    }
+    assert!(drawn(&mut driver, &state, 15_002).is_empty());
+    let events = hear(
+        &mut driver,
+        &[0x90, 5, 0x40, 0xb0, 0, 0x40, 0x20, 0x10],
+        15_010,
+    );
+    assert_eq!(events, [link(true), touch(true), fader(513. / 1023.)]);
+    // The motor would take it back, so it is told where the hand left it.
+    assert!(hear(&mut driver, &[0x90, 5, 0], 15_020).is_empty());
+    let out = drawn(&mut driver, &state, 15_020);
+    assert!(has(&out, &[0xb0, 0, 0x40, 0x20, 0x10]), "{out:x?}");
+    drawn(&mut driver, &state, 15_200);
+    assert_eq!(hear(&mut driver, &[], 15_201), [touch(false)]);
+
+    let (devices, mut driver) = desk("digi003", 1);
+    driver.poll(ms(0));
+    driver.show(&state, ms(0));
+    let out = std::mem::take(&mut devices[0].lock().unwrap().from_host);
+    for bytes in [
+        &[0xb0, 0x38, 0x7f][..],
+        b"\xf0\x13\x02\x40\x10\x7f\x00Track 1\xf7",
+        &[0xf0, 0x13, 2, 0, 0, 0x20, 0xf7],
+        &[0x90, 1, 0x20],
+        &[0x90, 10, 0x2e],
+    ] {
+        assert!(has(&out, bytes), "{bytes:x?} in {out:x?}");
+    }
+    // A fader, Play, and the sprung ring to the right and back.
+    let bytes = [
+        0x90, 3, 0x40, 0xb0, 0x38, 0x7f, 0x90, 3, 0, 10, 0x4e, 10, 0x0e, 0xb0, 0x5e, 9, 0x5e, 8,
+    ];
+    devices[0].lock().unwrap().to_host.extend(bytes);
+    let events = driver.poll(ms(1));
+    let wanted = [
+        link(true),
+        touch(true),
+        fader(1.),
+        touch(false),
+        button(Button::Play, true),
+        button(Button::Play, false),
+        button(Button::Forward, true),
+        button(Button::Forward, false),
+    ];
+    assert_eq!(events, wanted);
+}
