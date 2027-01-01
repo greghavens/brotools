@@ -380,6 +380,8 @@ pub fn export(
     if fresh::has_meters(&session) {
         missing.push("Meters".to_owned().into());
     }
+    let views = super::without_views(&mut now).into_iter();
+    missing.extend(views.map(Into::into));
     let mut markers = Vec::new();
     for mut place in std::mem::take(&mut now.locations) {
         let name = &place.name;
