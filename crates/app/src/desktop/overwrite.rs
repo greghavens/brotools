@@ -36,6 +36,9 @@ pub(super) fn under(doc: &Session, tracks: &BTreeSet<usize>, at: u64) -> BTreeMa
         let here = clips.filter(|(_, c)| c.start <= at && at < end(c));
         let (_, top) = here.max_by_key(|(n, c)| (c.props.layer, *n))?;
         let plain = !top.muted && !top.props.lock.edit && top.props.groups.is_empty();
+        // One that is stretched while it plays has no file of its own.
+        let live = top.props.warp.iter().any(|w| w.live.is_some());
+        let plain = plain && !live;
         plain.then(|| top.clone())
     };
     let place = |c: &Clip| (c.start, c.frames, c.offset);
