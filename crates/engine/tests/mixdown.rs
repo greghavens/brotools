@@ -1,7 +1,7 @@
 //! Files of the master, outputs and buses.
 use brotools_engine::{
-    Cancelled, Depth, Format, GainPoint, HardwareOutput, MediaPool, MixSource, Mixdown, Pan,
-    Reserved, Result, Send, Session, Take, Track, Watch, plugins::Insert,
+    Cancelled, Depth, Format, GainPoint, HardwareOutput, MasterPath, MediaPool, MixSource, Mixdown,
+    Pan, Reserved, Result, Send, Session, Take, Track, Watch, plugins::Insert,
 };
 use std::path::{Path, PathBuf};
 
@@ -148,6 +148,68 @@ fn files_hold_what_the_master_and_the_outputs_play() -> Result<()> {
         names.collect::<Vec<_>>(),
         ["Master", "Desk", "Cans", "Room"]
     );
+    Ok(())
+}
+#[test]
+fn master_faders_set_the_level_of_their_paths_ahead_of_their_plug_ins() -> Result<()> {
+    let (dir, path, mut doc) = mix()?;
+    // It delays what it passes on, so the master gets its sound late.
+    doc.tracks[2].inserts = vec![with("gate", &[("look_ahead", 1.), ("threshold", -80.)])];
+    let mut plain = doc.clone();
+    for (track, n, gain) in [(0, 0, 0.25), (1, 1, 0.5)] {
+        plain.tracks[track].routing.sends[n].gain = gain;
+    }
+    let plain = play(&plain, &path, 4_800, 256)?;
+    let step = |frame, gain| GainPoint {
+        frame,
+        gain,
+        step: true,
+    };
+    let mut main = Track::master_fader("Main", false, None);
+    main.gain_points = [step(0, 1.), step(1_000, 0.25)].into();
+    main.inserts = vec![with("adjuster", &[("delay", 300.)])];
+    let mut room = Track::master_fader("Trim", false, None);
+    // It has no button that could silence it.
+    (room.gain, room.mute) = (0.5, true);
+    doc.tracks.extend([main, room]);
+    doc.set_master_path(3, MasterPath::Main)?;
+    doc.set_master_path(4, MasterPath::To("Room".into()))?;
+    let taken = doc.set_master_path(4, MasterPath::Main).unwrap_err();
+    assert!(taken.to_string().contains("already"));
+    let saved = serde_json::to_string(&doc)?;
+    let doc = serde_json::from_str::<Session>(&saved)?;
+    // The fader comes first, so its step is as late as the sound behind it.
+    let expected = (0..4_800usize).map(|n| {
+        let Some(from) = n.checked_sub(300) else {
+            return [0.; 2];
+        };
+        let gain = if from < 1_000 { 1. } else { 0.25 };
+        plain[0][from].map(|x| x * gain)
+    });
+    let expected = expected.collect::<Vec<_>>();
+    for block in [64, 256] {
+        let live = play(&doc, &path, 4_800, block)?;
+        near(&live[0], &expected);
+        near(&live[1], &plain[1]);
+    }
+    let sources = vec![MixSource::Master];
+    let file = bounce(&doc, &path, &options(dir.path(), "Mix", sources))?;
+    near(&frames(&file[0])[..4_800], &expected);
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let own = brotools_engine::Bounce {
+        tracks: [3].into(),
+        range: Some(0..4_800),
+        volume: true,
+        pan: true,
+        name: "Own".into(),
+        folder: dir.path().join("own"),
+        format: Format::Interleaved,
+        depth: Depth::Float,
+    };
+    doc.bounce_tracks(&path, &mut MediaPool::default(), &own, &reserved, &watch)?;
+    let all = hound::WavReader::open(dir.path().join("own/Own.wav"))?.into_samples::<f32>();
+    let all = all.collect::<std::result::Result<Vec<_>, _>>()?;
+    near(&frames(&all), &expected);
     Ok(())
 }
 #[test]
