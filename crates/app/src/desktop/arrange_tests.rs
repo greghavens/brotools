@@ -457,8 +457,10 @@ fn the_menu_hides_and_shows_groups() {
     assert!(!bar.studio.preferences.compact_transport);
     bar.click(place(&shown, "Expanded Transport"));
     assert!(bar.studio.preferences.compact_transport);
-    let mut read = preferences::Preferences::default();
-    read.file = Some(file);
+    let mut read = preferences::Preferences {
+        file: Some(file),
+        ..Default::default()
+    };
     read.load(&mut Default::default(), &mut false, &mut Default::default());
     assert!(read.compact_transport);
     let shown = bar.frame(vec![]);
