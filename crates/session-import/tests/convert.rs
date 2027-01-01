@@ -62,7 +62,8 @@ fn repeated_listed_offsets_are_absolute_and_diagnostics_name_the_event() -> Resu
             "line 7: source trim exceeds the recording for Phrase",
         ),
         (
-            edl.replace("Audio.wav\t2", "Audio.wav\t18446744073709551615"),
+            edl.replace("Audio.wav\t2", "Audio.wav\t18446744073709551615")
+                .replace("Phrase\t10\t1\t2", "Phrase\t10\t1\t18446744073709551615"),
             "line 6: source trim exceeds the recording for Phrase",
         ),
     ] {
