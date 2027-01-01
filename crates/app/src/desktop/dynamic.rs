@@ -61,10 +61,23 @@ impl Dynamic {
     }
 }
 impl Studio {
+    pub(super) fn choose_scrolling(&mut self, mode: scrolling::Mode) {
+        if mode == scrolling::Mode::Center && self.dynamic.on {
+            self.turn_dynamic();
+            if self.dynamic.on {
+                return;
+            }
+        }
+        self.scrolling.mode = mode;
+        self.scrolling.resume();
+    }
     pub(super) fn turn_dynamic(&mut self) {
         if self.tape.live.is_some() {
             self.status = format!("Error · {}", live::BUSY);
             return;
+        }
+        if !self.dynamic.on && self.scrolling.mode == scrolling::Mode::Center {
+            self.choose_scrolling(scrolling::Mode::Still);
         }
         self.dynamic.on ^= true;
         self.keep_dynamic();
