@@ -88,6 +88,14 @@ impl Studio {
     }
     fn try_write_to(&mut self, to: To, chosen: bool) -> Result<()> {
         const NONE: &str = "nothing is being written here now";
+        if self.riding.memory.auditioning() {
+            if self.taken() || self.asked() || to == To::Next {
+                return Err("Preview cannot write here".into());
+            }
+            self.commit_pending_mix();
+            self.follow_ride();
+            return self.write_preview(to, chosen);
+        }
         if !self.rides() {
             return Err(NONE.into());
         }
@@ -102,6 +110,56 @@ impl Studio {
         // The step of the pass goes on, whatever is over by now.
         self.write_rides();
         self.mix();
+        Ok(())
+    }
+    /// Preview has no held moves to commit. Only replace the requested interval.
+    fn write_preview(&mut self, to: To, chosen: bool) -> Result<()> {
+        let at = self.riding.place.map_or(self.cursor, |p| p.0);
+        let only = chosen.then(|| self.chosen());
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let mut next = doc.clone();
+        for (&(i, w), &value) in &self.riding.memory.preview {
+            if only.as_ref().is_some_and(|set| !set.contains(&i))
+                || !self.riding.eligible(doc, i, w, false)
+            {
+                continue;
+            }
+            let span = self.stretch_of(i);
+            let first = span.as_ref().map_or(0, |r| r.start);
+            let end = span.as_ref().map(|r| r.end);
+            let (range, open) = match to {
+                To::Start => (first..at.min(end.unwrap_or(at)), false),
+                To::All => (first..end.unwrap_or(1), end.is_none()),
+                To::End => {
+                    let from = at.max(first);
+                    (from..end.unwrap_or(from.saturating_add(1)), end.is_none())
+                }
+                To::Punch => (
+                    self.riding.memory.since.max(first)..at.min(end.unwrap_or(at)),
+                    false,
+                ),
+                To::Next => return Err("Next is unavailable during Preview".into()),
+            };
+            if range.is_empty() {
+                continue;
+            }
+            if let At::Trim(factor) = value {
+                let track = &mut next.tracks[i];
+                let Some(Line::Volume((_, base))) = w.pass_line(track, true) else {
+                    return Err("Trim requires a level".into());
+                };
+                let points = brotools_engine::lay_trim(&base, (range, open), factor)?;
+                w.give_pass(track, Line::Volume((1., points)), true);
+                let mut check = track.clone();
+                owner!(w,&mut check,get_mut,own=>own.coalesce_level_trim())
+                    .ok_or("the control is gone")??;
+            } else {
+                next.lay_curve(i, w.playlist(), (range, open), &[point(0, value.number())])?;
+            }
+        }
+        if !self.put_curves(next)? {
+            return Err("no preview automation to change here".into());
+        }
         Ok(())
     }
     /// A pass ends here, and was told to do that then.
