@@ -86,6 +86,11 @@ fn manual_tempo_leaves_the_conductor_map_ready_to_resume() -> Result<()> {
     doc.set_timebase(&[1].into(), Timebase::Ticks)?;
     doc.set_tempo(480, Some(600_000))?;
     doc.set_tempo(960, Some(400_000))?;
+    let raw = Arc::make_mut(&mut doc.tracks[0].midi.as_mut().unwrap().events);
+    let index = raw.iter().position(|e| e.meta == Some(0x51)).unwrap();
+    let mut hidden = raw[index].clone();
+    hidden.data = 500_000_u32.to_be_bytes()[1..].to_vec();
+    raw.insert(index, hidden);
     let original = doc.clone();
     let events = original.tracks[0].midi.as_ref().unwrap().events.clone();
     let notes = heard(&doc, 0)?;
@@ -97,6 +102,9 @@ fn manual_tempo_leaves_the_conductor_map_ready_to_resume() -> Result<()> {
     assert_eq!(Score::compile(&doc)?.tempo_events(), [(0, 0, 750_000)]);
     assert_eq!(doc.tracks[0].midi.as_ref().unwrap().events, events);
     let fixed = doc.clone();
+    let mut missing = fixed.clone();
+    Arc::make_mut(&mut missing.tracks[0].midi.as_mut().unwrap().events).remove(index);
+    assert!(missing.settle(Some(&fixed)).is_err());
     assert!(doc.set_tempo(480, None).is_err());
     assert!(
         doc.tempo_ramp(0, 480, [110., 140.], TempoShape::Linear, 10)
