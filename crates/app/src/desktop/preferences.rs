@@ -8,6 +8,69 @@ use std::path::Path;
 use usual::Usual;
 use zoom_toggle::{Choices, SIZE};
 
+const MAX_PRESET: u64 = 256 * 1024;
+
+pub(super) fn save_preset(path: &Path, preset: &impl serde::Serialize) -> Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec_pretty(preset)?;
+    if bytes.len() as u64 > MAX_PRESET {
+        return Err("Preset exceeds 256 KiB".into());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("No preset folder")?)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(path)?;
+    Ok(())
+}
+
+pub(super) fn load_preset<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    use std::io::Read;
+    if !path.is_file() {
+        return Err("Choose a preset file".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_PRESET + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PRESET {
+        return Err("Preset exceeds 256 KiB".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(super) fn preset_files<T: serde::Serialize + serde::de::DeserializeOwned>(
+    ui: &mut egui::Ui,
+    name: &str,
+    current: impl FnOnce() -> T,
+    status: &mut String,
+) -> Option<T> {
+    let file = || FileDialog::new().add_filter(name, &["json"]);
+    ui.horizontal(|ui| {
+        if ui.button("Save New…").clicked() {
+            let mut path = file().set_file_name(format!("{name}.json")).save_file()?;
+            if path.extension().is_none() {
+                path.set_extension("json");
+            }
+            *status = match save_preset(&path, &current()) {
+                Ok(()) => format!("Saved {}", path.display()),
+                Err(e) => format!("Cannot save {name} · {e}"),
+            };
+        }
+        if ui.button("Load Preset…").clicked() {
+            let path = file().pick_file()?;
+            match load_preset(&path) {
+                Ok(p) => {
+                    *status = format!("Loaded {}", path.display());
+                    return Some(p);
+                }
+                Err(e) => *status = format!("Cannot load {name} · {e}"),
+            }
+        }
+        None
+    })
+    .inner
+}
+
 pub(super) fn preset_buttons(ui: &mut egui::Ui, occupied: [bool; 5]) -> Option<(usize, bool)> {
     use egui::Key;
     let mut choice = None;
