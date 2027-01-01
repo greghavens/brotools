@@ -608,12 +608,14 @@ impl Studio {
                     self.action(Action::Record);
                     continue;
                 }
-                self.sync.hand();
-                if let Some(live) = &mut self.tape.live {
-                    // At once, so that no Record after it punches in.
-                    live.stop();
+                if !self.drives_machine(&Action::Stop) {
+                    self.sync.hand();
+                    if let Some(live) = &mut self.tape.live {
+                        // At once, so that no Record after it punches in.
+                        live.stop();
+                    }
+                    stop = true;
                 }
-                stop = true;
                 continue;
             }
             // Faders go on working through a take on armed tracks.
@@ -888,8 +890,12 @@ impl Studio {
         }
     }
     pub(super) fn button(&mut self, button: Button) {
-        let playing = self.playback.is_some() && !self.paused;
+        let rolls = self.sync.machine().is_some_and(|m| m.rolls);
+        let playing = rolls || self.playback.is_some() && !self.paused;
         if button == Button::Stop {
+            if self.drives_machine(&Action::Stop) {
+                return;
+            }
             self.sync.hand();
             self.quiet_auditions();
         }
