@@ -691,6 +691,13 @@ impl Moves {
             Self::Mute(ride) => Some(ride.last()),
         }
     }
+    fn smooth(&mut self, near: u64, degree: Option<brotools_engine::Thin>) {
+        match self {
+            Self::Level(ride) | Self::Trim(ride) => ride.smooth(near, degree),
+            Self::Pan(ride) => ride.smooth(near, degree),
+            Self::Mute(_) => {}
+        }
+    }
     fn restart(&mut self) {
         match self {
             Self::Level(ride) | Self::Trim(ride) => ride.restart(),
@@ -899,8 +906,18 @@ pub(super) struct Riding {
     pub loops: Vec<(Arc<Control>, Option<Range<u64>>)>,
     /// Whose controls are being moved.
     pub hand: Hand,
+    /// How controls are let go, and what happens to what they wrote.
+    pub usual: usual::Usual,
 }
 impl Riding {
+    /// The frames in which a control returns to its earlier automation.
+    fn back(&self, doc: &Session) -> u64 {
+        u64::from(doc.sample_rate) * u64::from(self.usual.auto_match) / 1_000
+    }
+    /// When a hand that is not felt is taken to be gone.
+    fn rest(&self) -> Instant {
+        Instant::now() + Duration::from_millis(self.usual.touch.into())
+    }
     /// A new stream plays by the curves of this session.
     pub fn fresh(&mut self, heard: &Session, delays: brotools_engine::Delays) {
         self.sent = Sent::of(&heard.tracks);
@@ -1103,7 +1120,7 @@ impl Riding {
     fn line(&self, doc: &Session, i: usize, what: What) -> Option<Line> {
         let mut now = what.line(&doc.tracks[i])?;
         for hold in self.holds.iter().filter(|h| !h.open && h.is(i, what)) {
-            if let Ok((.., done)) = hold.over(&now, back(doc)) {
+            if let Ok((.., done)) = hold.over(&now, self.back(doc)) {
                 now = done;
             }
         }
@@ -1431,10 +1448,6 @@ const END: u64 = u64::MAX - 1;
 fn fits(track: &Track) -> bool {
     track.kind() != Kind::Folder
 }
-/// A control returns to its earlier automation within a quarter of a second.
-fn back(doc: &Session) -> u64 {
-    u64::from(doc.sample_rate) / 4
-}
 /// A hand is followed in steps no longer than this while the window keeps up.
 fn near(doc: &Session) -> u64 {
     u64::from(doc.sample_rate) / 20
@@ -1478,15 +1491,13 @@ impl Studio {
         }
         let hand = self.riding.hand;
         let until = match hand {
-            Hand::Desk(desk, id) if !self.surfaces.feels(desk, id) => {
-                Some(Instant::now() + surfaces::REST)
-            }
+            Hand::Desk(desk, id) if !self.surfaces.feels(desk, id) => Some(self.riding.rest()),
             Hand::Fader(desk, bond) => {
                 let on = brotools_surface::Target::Bond(bond);
                 let rests = !self.surfaces.holds(desk, on);
-                rests.then(|| Instant::now() + surfaces::REST)
+                rests.then(|| self.riding.rest())
             }
-            Hand::Knob(..) | Hand::Turn(..) => Some(Instant::now() + surfaces::REST),
+            Hand::Knob(..) | Hand::Turn(..) => Some(self.riding.rest()),
             _ => None,
         };
         let mut began = false;
@@ -1514,10 +1525,11 @@ impl Studio {
     /// The hand is still where it was, on whatever it holds.
     pub(super) fn renew(&mut self, what: What) {
         let hand = self.riding.hand;
+        let rest = self.riding.rest();
         let open = self.riding.holds.iter_mut();
         for hold in open.filter(|h| h.open && h.what == what) {
             if let Some(Some(until)) = hold.hands.get_mut(&hand) {
-                *until = Instant::now() + surfaces::REST;
+                *until = rest;
             }
         }
     }
@@ -2378,7 +2390,7 @@ impl Studio {
         };
         let places = solo::Solo::places(&from, next);
         let pairs = from.tracks.iter().zip(&to.tracks).zip(places);
-        let back = back(next);
+        let back = self.riding.back(next);
         for (i, ((was, is), place)) in pairs.enumerate() {
             let Some(track) = place.and_then(|n| next.tracks.get_mut(n)) else {
                 continue;
@@ -2473,7 +2485,8 @@ impl Studio {
         // meanwhile was there before it.
         let mut mix = self.mix_before.as_mut();
         self.history.open(|| mix.as_deref().unwrap_or(doc).clone());
-        let back = back(doc);
+        let back = self.riding.back(doc);
+        let (usual, near) = (self.riding.usual, 2 * near(doc));
         let mut changed = false;
         for n in 0..self.riding.holds.len() {
             if self.riding.holds[n].fresh {
@@ -2485,6 +2498,12 @@ impl Studio {
                 hold.open = false;
                 continue;
             };
+            let switched = matches!(&now, Line::Spot(spots) if spots.switch);
+            if !hold.open && usual.smooths && !switched {
+                // Only the moves, so what was there before stays as it is.
+                hold.ride.smooth(near, usual.thin);
+                hold.rest.smooth(near, usual.thin);
+            }
             match hold.over(&now, back) {
                 Ok((base, ride, done)) => {
                     changed |= done != now;

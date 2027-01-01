@@ -42,13 +42,6 @@ fn sound(e: &Event) -> bool {
     e.meta.is_none()
         && (e.status >> 4 == 0xc || e.status >> 4 == 0xb && matches!(e.data[0], 0 | 32))
 }
-fn key_name(key: u8) -> String {
-    const NAMES: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    let name = NAMES[usize::from(key % 12)];
-    format!("{name}{}", i16::from(key / 12) - 2)
-}
 fn ordered<T: PartialOrd>(range: &Option<(T, T)>) -> bool {
     range.as_ref().is_none_or(|(low, high)| low <= high)
 }
@@ -182,8 +175,10 @@ impl Session {
                     copy.midi.as_mut().ok_or(GONE)?.events = Arc::new(events);
                     if let Some(key) = key {
                         names.remove(&copy.name);
-                        copy.name =
-                            tracks::free_name(&format!("{name} {}", key_name(*key)), &mut names);
+                        copy.name = tracks::free_name(
+                            &format!("{name} {}", key_name(*key, false)),
+                            &mut names,
+                        );
                     }
                 }
                 let mut left = old;

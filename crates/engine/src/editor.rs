@@ -422,6 +422,10 @@ pub struct MediaPool {
     /// Where the plug-ins of others come from, and what players are made for.
     pub hosts: Option<Arc<dyn plugins::Hosts>>,
     pub how: plugins::Use,
+    /// Frames that notes play later than they are written, or earlier below zero.
+    pub midi_offset: i64,
+    /// The backups that stay when a session is saved with this. Zero is for all.
+    pub backups: usize,
     /// Whoever waits for a file can give up on the plug-ins with this.
     pub watch: Option<Arc<Watch>>,
 }
@@ -908,7 +912,8 @@ impl Session {
         if &serde_json::from_slice::<Session>(&bytes)? != previous {
             return Err("project changed on disk, use Save As".into());
         }
-        replace_file(path, &bytes, &serde_json::to_vec_pretty(self)?, ".json")
+        let next = serde_json::to_vec_pretty(self)?;
+        replace_keeping(path, &bytes, &next, ".json", pool.backups)
     }
 }
 
@@ -942,7 +947,7 @@ pub(super) fn whole(path: &Path) -> PathBuf {
 
 /// Held while a file is replaced. Every window of this computer that saves to
 /// the same file waits for the same lock, which lies outside the user's folder.
-fn turn(path: &Path) -> Result<std::fs::File> {
+pub(super) fn turn(path: &Path) -> Result<std::fs::File> {
     let place = parent(path).canonicalize()?;
     let place = place.join(path.file_name().ok_or("missing file name")?);
     let name = assets::sha256(place.as_os_str().as_encoded_bytes());
@@ -958,12 +963,25 @@ fn turn(path: &Path) -> Result<std::fs::File> {
 /// Puts new contents in place of the known ones. The previous file becomes a
 /// backup next to it, which is returned.
 pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Result<PathBuf> {
+    replace_keeping(path, known, next, suffix, 0)
+}
+/// The same, and of the backups that were noted as made here only so many newest ones
+/// stay. Zero is for all, and notes nothing.
+pub fn replace_keeping(
+    path: &Path,
+    known: &[u8],
+    next: &[u8],
+    suffix: &str,
+    most: usize,
+) -> Result<PathBuf> {
     if path.symlink_metadata()?.is_symlink() {
         return Err("use Save As for symbolic links".into());
     }
+    // If this fails, the file is another one than was noted all the same.
+    let _ = backups::strike(path);
     // Trading places with the file turns this one into the backup.
     let mut temp = tempfile::Builder::new()
-        .prefix("brotools-backup-")
+        .prefix(".brotools-saving-")
         .suffix(suffix)
         .tempfile_in(std::path::absolute(parent(path))?)?;
     temp.write_all(next)?;
@@ -980,11 +998,30 @@ pub fn replace_file(path: &Path, known: &[u8], next: &[u8], suffix: &str) -> Res
     if std::fs::read(path)? != known {
         return Err("the file changed on disk, use Save As".into());
     }
-    match trade(&temp, path) {
-        Ok(()) => settle(temp, path, known, next),
+    let backup = match trade(&temp, path) {
+        Ok(()) => {
+            let old = settle(temp, path, known, next)?;
+            // It is a backup in any case, if only by this name.
+            set_aside(&old, suffix).unwrap_or(old)
+        }
         // Not every system and disk can do that.
-        Err(_) => step_aside(temp, path, known, suffix),
+        Err(_) => step_aside(temp, path, known, suffix)?,
+    };
+    if most > 0 {
+        // The file is saved. What goes wrong here leaves a backup too many.
+        let _ = backups::keep(path, &backup, known, most);
     }
+    Ok(backup)
+}
+/// Gives a file the name of a backup beside it.
+fn set_aside(file: &Path, suffix: &str) -> Result<PathBuf> {
+    let mut backup = tempfile::Builder::new();
+    let backup = backup.prefix("brotools-backup-").suffix(suffix);
+    let backup = backup.make_in(parent(file), |to| match to.symlink_metadata() {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(_) => std::fs::rename(file, to),
+    })?;
+    Ok(backup.into_temp_path().keep()?)
 }
 /// Exchanges two files in one step.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1031,13 +1068,7 @@ fn step_aside(
     known: &[u8],
     suffix: &str,
 ) -> Result<PathBuf> {
-    let mut backup = tempfile::Builder::new();
-    let backup = backup.prefix("brotools-backup-").suffix(suffix);
-    let backup = backup.make_in(parent(path), |to| match to.symlink_metadata() {
-        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
-        Err(_) => std::fs::rename(path, to),
-    })?;
-    let backup = backup.into_temp_path().keep()?;
+    let backup = set_aside(path, suffix)?;
     let refused = match std::fs::read(&backup) {
         Ok(was) if was == known => match next.persist_noclobber(path) {
             Ok(()) => return Ok(backup),

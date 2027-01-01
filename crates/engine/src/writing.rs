@@ -4,6 +4,7 @@ use super::{
     GainPoint, Pan, PanPoint, Result, Send, Session, Track,
     automation::{Curve, MAX_GAIN, MutePoint, Points, along, edges, mute_at, valid_pans},
     grouping::Attribute,
+    stretch::Thin,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
@@ -157,6 +158,34 @@ impl Ride {
     pub fn last(&self) -> Option<(u64, f32)> {
         self.now.last
     }
+    /// Evens out small steps that follow each other within `near` frames, and leaves
+    /// out points that hardly change the rest. It begins and ends as before.
+    pub fn smooth(&mut self, near: u64, degree: Option<Thin>) {
+        // Silence, and a pan all the way to a side, are heard as they are.
+        let field = self.slack.is_some();
+        let ends = |v: f32| if field { v.abs() == 1. } else { v == 0. };
+        let old = self.lines();
+        let mut all = old.clone();
+        for (w, own) in old.windows(3).zip(all.iter_mut().skip(1)) {
+            let [a, b, c] = [w[0], w[1], w[2]];
+            let close = b.0 - a.0 <= near && c.0 - b.0 <= near;
+            if close && ![a, b, c].iter().any(|p| ends(p.1)) {
+                own.1 = (b.1 + along(a.1, c.1, (b.0 - a.0, c.0 - a.0))) / 2.;
+            }
+        }
+        if let Some(degree) = degree {
+            all = all
+                .chunk_by(|a, b| ends(a.1) == ends(b.1))
+                .flat_map(|part| degree.thin(part, field))
+                .collect();
+        }
+        self.before = (0, End::default());
+        self.now = End {
+            last: all.last().copied(),
+            slopes: None,
+        };
+        self.corners = all;
+    }
     fn lines(&self) -> Vec<(u64, f32)> {
         let mut out = self.corners.clone();
         out.extend(self.now.last.filter(|l| self.corners.last() != Some(l)));
@@ -216,6 +245,10 @@ impl PanRide {
         }
         self.wrong[1] = !(-1.0..=1.0).contains(&at);
         self.ride.note(frame, at);
+    }
+    /// See `Ride::smooth`.
+    pub fn smooth(&mut self, near: u64, degree: Option<Thin>) {
+        self.ride.smooth(near, degree);
     }
     pub fn restart(&mut self) {
         self.ride.restart();

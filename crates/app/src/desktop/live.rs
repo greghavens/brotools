@@ -942,7 +942,7 @@ impl Studio {
         // The loop may reach past the last clip, and so may the click and timecode.
         let clicks = !click::clicking(&doc).is_empty() || self.sync.coded_output().is_some();
         let least = rest.minimum_frames;
-        let own = rest.end()?;
+        let own = rest.heard_end(self.pool.midi_offset)?;
         if looped || clicks {
             let most = record::riff_limit(multitrack::widest(&armed));
             let far = length.map_or(start.saturating_add(most), |_| end.saturating_add(after));

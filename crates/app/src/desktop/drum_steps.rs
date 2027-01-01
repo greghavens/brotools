@@ -33,8 +33,9 @@ pub(super) fn bar(ui: &mut egui::Ui, insert: &Insert, shown: &mut Shown) -> Opti
         }
     }
     let own = insert.sequence.as_deref().cloned().unwrap_or_default();
-    let help = "Keys from C3 up play the patterns for as long as they are held";
-    let face = Key::new("Sequencer", help).lit(own.on, PICKED);
+    let first = brotools_engine::key_name(60, false);
+    let help = format!("Keys from {first} up play the patterns for as long as they are held");
+    let face = Key::new("Sequencer", &help).lit(own.on, PICKED);
     if plate(
         ui,
         at(150., 80.),
@@ -61,11 +62,8 @@ pub(super) fn bar(ui: &mut egui::Ui, insert: &Insert, shown: &mut Shown) -> Opti
     None
 }
 fn name(pattern: u8) -> String {
-    const KEYS: [&str; 12] = [
-        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-    ];
-    let key = KEYS[usize::from(pattern % 12)];
-    format!("{} · {key}{}", pattern + 1, 3 + pattern / 12)
+    let key = brotools_engine::key_name(60 + pattern, false);
+    format!("{} · {key}", pattern + 1)
 }
 /// The steps of the pattern that is shown. Returns the patterns after a click.
 pub(super) fn grid(ui: &mut egui::Ui, insert: &Insert, shown: Shown) -> Option<Sequence> {

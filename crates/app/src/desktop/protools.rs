@@ -491,7 +491,7 @@ impl Studio {
         let (mut doc, mut reopened) = match to {
             None => {
                 let reopened = out.reopened.clone();
-                let backup = original.replace(out)?;
+                let backup = original.replace_keeping(out, self.pool.backups)?;
                 if let Some(backup) = backup {
                     said += &format!(" · Previous version in {}", backup.display());
                 }
