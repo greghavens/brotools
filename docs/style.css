@@ -220,8 +220,8 @@ kbd { font: 560 .84em/1.4 Archivo, system-ui, sans-serif; color: var(--text); ba
   .docs { display: block; }
 }
 @media (max-width: 640px) {
-  .doc table, .doc tbody, .doc tr, .doc tbody th, .doc td { display: block; width: auto; }
-  .doc thead { display: none; }
-  .doc tr { padding: 12px 0; border-top: 1px solid var(--line); }
-  .doc tbody th, .doc td { padding: 2px 0; border: 0; }
+  .doc table:not(.set), .doc table:not(.set) tbody, .doc table:not(.set) tr, .doc table:not(.set) tbody th, .doc table:not(.set) td { display: block; width: auto; }
+  .doc table:not(.set) thead { display: none; }
+  .doc table:not(.set) tr { padding: 12px 0; border-top: 1px solid var(--line); }
+  .doc table:not(.set) tbody th, .doc table:not(.set) td { padding: 2px 0; border: 0; }
 }
