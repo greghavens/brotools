@@ -47,6 +47,8 @@ pub(super) struct Lane {
     pub present: bool,
     /// There is a record, and its values have a width nothing is known about.
     pub odd: bool,
+    /// Values have four bytes.
+    pub long: bool,
     /// Points are musical, even if there is none yet.
     pub musical: bool,
     pub points: Vec<(Position, i32)>,
@@ -122,6 +124,8 @@ pub(super) struct Mixer {
     pub ungrouped: Option<Vec<String>>,
     /// The numbers that the session calls them by, for their identifiers.
     pub numbers: BTreeMap<Id, u32>,
+    /// Master Faders are Aux Inputs, as an earlier version had them.
+    pub unled: bool,
 }
 
 impl Mixer {
@@ -199,6 +203,7 @@ impl Mixer {
             groups,
             ungrouped,
             numbers,
+            unled: false,
         }))
     }
 }
@@ -453,6 +458,7 @@ fn lane(c: &Container, b: &Block, budget: &mut usize) -> Result<Lane> {
         // Without points any width gets by, and only these two can be written.
         present: matches!(width, 2 | 4),
         odd: !matches!(width, 2 | 4),
+        long: width == 4,
         musical: ticks,
         points,
     })
