@@ -151,6 +151,7 @@ fn prepare(ctx: &egui::Context) {
     tools::menus_first(ctx);
     window::space_once(ctx);
     window::note_modals(ctx);
+    window::lists_first(ctx);
     keypad::note_typing(ctx);
 }
 pub fn launch(path: Option<PathBuf>) -> Result<()> {
