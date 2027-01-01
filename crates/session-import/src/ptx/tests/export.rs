@@ -199,47 +199,66 @@ fn a_session_becomes_a_new_ptx_session() {
     );
 
     // A real recording can have the same name and length as an old template.
-    let name = "Blank stereo 24.wav";
-    let file = home.join(name);
-    let mut w = hound::WavWriter::create(
-        &file,
-        hound::WavSpec {
-            bits_per_sample: 24,
-            channels: 2,
-            sample_rate: 96_000,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )
-    .unwrap();
-    for i in 0..480 {
-        w.write_sample(if i == 7 { 2_097_152i32 } else { 0 })
+    for (folder, silent) in [("Short", false), ("Silent", true)] {
+        let name = "Blank stereo 24.wav";
+        let file = home.join(name);
+        let mut w = hound::WavWriter::create(
+            &file,
+            hound::WavSpec {
+                bits_per_sample: 24,
+                channels: 2,
+                sample_rate: 96_000,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..480 {
+            w.write_sample(if !silent && i == 7 { 2_097_152i32 } else { 0 })
+                .unwrap();
+            w.write_sample(if !silent && i == 479 {
+                -4_194_304i32
+            } else {
+                0
+            })
             .unwrap();
-        w.write_sample(if i == 479 { -4_194_304i32 } else { 0 })
-            .unwrap();
+        }
+        w.finalize().unwrap();
+        let mut short = Session::stems(&project, std::slice::from_ref(&file)).unwrap();
+        short.bind_media(&project).unwrap();
+        let target = dir.path().join(folder);
+        let made = as_built(|| export(&short, (&project, &MediaPool::default()), &target)).unwrap();
+        assert_eq!(made.missing, []);
+        let path = made.finish().unwrap();
+        let raw = fs::read(&path).unwrap();
+        check::indexed(&raw).unwrap();
+        let doc = Document::decode(&raw).unwrap();
+        assert_eq!((doc.media.len(), doc.clips.len()), (1, 2));
+        assert_eq!(doc.media[0].name, name);
+        assert_eq!(doc.media[0].rate, 96_000);
+        assert_eq!(fs::read_dir(target.join("Audio Files")).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(target.join("Audio Files").join(name)).unwrap(),
+            fs::read(&file).unwrap()
+        );
+        fs::remove_file(file).unwrap();
+        let opened = open(&path, &Choices::default()).unwrap();
+        let clip = &opened.session.tracks[0].clips[0];
+        assert_eq!(clip.media, Path::new("Audio Files").join(name));
+        assert_eq!(
+            (clip.start, clip.offset, clip.frames, clip.muted),
+            (0, 0, 480, false)
+        );
+        let mut player = opened.session.prepare(&opened.project).unwrap();
+        let mut frames = [[1.; 2]; 480];
+        player.play();
+        player.render(&mut frames);
+        let mut expected = [[0.; 2]; 480];
+        if !silent {
+            expected[7] = [0.25, 0.];
+            expected[479] = [0., -0.5];
+        }
+        assert_eq!(frames, expected);
     }
-    w.finalize().unwrap();
-    let mut short = Session::stems(&project, std::slice::from_ref(&file)).unwrap();
-    short.bind_media(&project).unwrap();
-    let target = dir.path().join("Short");
-    let made = as_built(|| export(&short, (&project, &MediaPool::default()), &target)).unwrap();
-    assert_eq!(made.missing, []);
-    let path = made.finish().unwrap();
-    let raw = fs::read(&path).unwrap();
-    check::indexed(&raw).unwrap();
-    let doc = Document::decode(&raw).unwrap();
-    assert_eq!((doc.media.len(), doc.clips.len()), (1, 2));
-    assert_eq!(doc.media[0].name, name);
-    assert_eq!(doc.media[0].rate, 96_000);
-    assert_eq!(fs::read_dir(target.join("Audio Files")).unwrap().count(), 1);
-    fs::remove_file(file).unwrap();
-    let opened = open(&path, &Choices::default()).unwrap();
-    let mut player = opened.session.prepare(&opened.project).unwrap();
-    let mut frames = [[0.; 2]; 480];
-    player.play();
-    player.render(&mut frames);
-    assert_eq!(frames[7], [0.25, 0.]);
-    assert_eq!(frames[479], [0., -0.5]);
-    assert!(frames[8..479].iter().all(|v| *v == [0.; 2]));
 
     // Nothing is ever replaced.
     assert!(export(&now, (&project, &MediaPool::default()), &to).is_err());
