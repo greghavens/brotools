@@ -167,6 +167,8 @@
   <li><strong>Clear…</strong> removes the selected clips from the list. Clips on tracks stay, and so do all audio files on the disk. Undo brings the clips back.</li>
   <li><strong>Rename…</strong> asks for a new name for each selected clip. Clips on tracks change along with the list.</li>
 </ul>
+<h3 id="batch-rename">Rename many clips at once</h3>
+<p>Select clips in the Clip List and choose <strong>Batch Rename…</strong> in its menu or with a right-click. The steps work from top to bottom: replace text, trim letters, add text, and number the clips by the timeline or by the list. It is one step to undo, and the audio files on the disk keep their names. For tracks, right-click a track name and choose <strong>Batch Rename…</strong></p>
 <h2 id="keyboard-focus">Keyboard Focus</h2>
 <p>The <strong>a–z</strong> buttons decide what the letters on your keyboard do. One of the three can be on at a time. Click its button, or press Ctrl+Alt+1 for the commands of the Edit window, Ctrl+Alt+2 for the Clip List or Ctrl+Alt+3 for the Groups List (Command+Option on a Mac).</p>
 <figure class="shot"><img src="img/keyboard-focus-1400.webp" srcset="img/keyboard-focus-1000.webp 1000w, img/keyboard-focus-1400.webp 1400w" sizes="(max-width: 860px) 92vw, 720px" width="1400" height="320" alt="The a–z button at the end of the ruler is lit. The one of the Clip List beside it is off." loading="lazy"></figure>
@@ -196,7 +198,8 @@
 <table>
 <tr><th scope="col">Keys</th><th scope="col">What they do</th></tr>
 <tr><td><kbd>Win Space</kbd></td><td>Pause</td></tr>
-<tr><td><kbd>Win Enter</kbd></td><td>Go to the song start</td></tr>
+<tr><td><kbd>Win Enter</kbd></td><td>Go to the song start. Add <kbd>Shift</kbd> to extend the selection to it.</td></tr>
+<tr><td><kbd>Win Tab</kbd>, <kbd>Ctrl Win Tab</kbd> or <kbd>Ctrl Win '</kbd>, <kbd>Ctrl Win L</kbd></td><td>Select the next or the previous clip. Add <kbd>Shift</kbd> to take it into the selection as well. On a Mac the previous clip is on <kbd>Control Option Tab</kbd>.</td></tr>
 <tr><td><kbd>Win 1</kbd> to <kbd>Win 9</kbd> on the keypad</td><td>Shuttle</td></tr>
 <tr><td><kbd>Ctrl Win P</kbd></td><td>Dynamic Transport</td></tr>
 <tr><td><kbd>Ctrl Win S</kbd></td><td>Save As</td></tr>
@@ -213,21 +216,27 @@
 <tr><td><kbd>Alt Win V</kbd></td><td>Copy the selection to the main playlist</td></tr>
 <tr><td><kbd>Alt Win +</kbd>, <kbd>-</kbd> on the keypad</td><td>Larger or smaller grid value, among the notes</td></tr>
 <tr><td><kbd>Win Up</kbd>, <kbd>Win Down</kbd></td><td>Higher or lower tracks and lanes</td></tr>
+<tr><td><kbd>Ctrl Alt Win Up</kbd>, <kbd>Down</kbd></td><td>Fit all shown tracks into the window</td></tr>
 <tr><td><kbd>Ctrl Win Left</kbd>, <kbd>Right</kbd></td><td>Previous or next Track View. Add <kbd>Alt</kbd> for every track.</td></tr>
 <tr><td><kbd>Ctrl Win [</kbd>, <kbd>]</kbd></td><td>Show the whole session, or the selection</td></tr>
 <tr><td><kbd>Win \</kbd></td><td>New playlist. Add <kbd>Ctrl</kbd> to duplicate the one that shows.</td></tr>
 <tr><td><kbd>Win =</kbd>, <kbd>Alt Win =</kbd></td><td>Open or close the MIDI Editor, or the Score Editor</td></tr>
 <tr><td><kbd>Win Left</kbd>, <kbd>Win Right</kbd></td><td>With notes selected, move where they start</td></tr>
+<tr><td><kbd>Win Up</kbd>, <kbd>Win Down</kbd></td><td>With notes selected, transpose them in key. Add <kbd>Alt</kbd> to copy them there and build chords.</td></tr>
+<tr><td><kbd>Win Shift R</kbd></td><td><a href="#batch-rename">Batch Rename</a> the clips selected in the Clip List</td></tr>
+<tr><td><kbd>Ctrl Alt Win W</kbd></td><td>Hide all floating windows, or show them again</td></tr>
 </table>
 <p>Hold the key and click:</p>
 <ul>
 <li><strong>Play</strong> to turn Loop Playback on or off, and <strong>Record</strong> to go to the next record mode.</li>
 <li>A clip with the Grabber to put its start at the cursor or at the start of the selection. Add <kbd>Shift</kbd> for its sync point or <kbd>Ctrl</kbd> for its end.</li>
 <li>An insert or a send to bypass or mute it and all below it. Add <kbd>Alt</kbd> for every track.</li>
+<li>The volume or pan of a track in the Edit window, with <kbd>Ctrl</kbd>, to show its automation.</li>
 <li>A track name, with <kbd>Shift</kbd>, to scroll to the track.</li>
 <li>A group in the Groups List to show its tracks only.</li>
 <li>A clip in the Clip List, with <kbd>Alt</kbd>, to put it at the cursor on the track you chose.</li>
 </ul>
+<p>Hold it while you trim a clip, and the edge stops at the clip beside it. <strong>Window → Hide All Floating Windows</strong> clears the screen of the Transport, plug-in windows and all others that float. They come back in the same places.</p>
 <p>Your system may keep some of these for itself, and then they never reach Bro Tools. Windows does so with <kbd>Win L</kbd>, <kbd>Win 1</kbd> to <kbd>9</kbd> of the number row, <kbd>Win Space</kbd>, <kbd>Win Tab</kbd>, <kbd>Win</kbd> with an arrow, <kbd>Win =</kbd>, <kbd>Win</kbd> with many letters, <kbd>Win</kbd> with a comma, a period or a semicolon, and <kbd>Ctrl Win Left</kbd>, <kbd>Right</kbd>, <kbd>D</kbd> and <kbd>F</kbd>. GNOME and KDE take <kbd>Super</kbd> with an arrow, <kbd>Tab</kbd>, <kbd>Space</kbd>, the numbers and some letters, and move a window when you drag or click it with <kbd>Super</kbd>. A Mac uses <kbd>Control Up</kbd>, <kbd>Down</kbd>, <kbd>Left</kbd> and <kbd>Right</kbd> for its desktops and <kbd>Control Space</kbd> for the keyboard layout. On Linux and on a Mac you can change them in the system settings. The menus, buttons and right-click menus of Bro Tools have almost all of it without these keys.</p>
 <h2 id="tab">Tab and Tab to Transients</h2>
 <p>Click in a track and press <kbd>Tab</kbd>. The cursor goes to the next start, end or sync point of a clip. To go back, press <kbd>Ctrl Tab</kbd>, or <kbd>Option Tab</kbd> on a Mac. Hold <kbd>Shift</kbd> as well to move the end of the selection instead.</p>
