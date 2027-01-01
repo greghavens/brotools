@@ -1041,6 +1041,38 @@ fn aux_inputs_and_sends_go_along_in_an_export() {
     echo.mute = true;
     one.pan = Some(pan(0., None));
     now.tracks.splice(1..1, [group, hall]);
+    // With gains present before assigning identifiers, the reader mistook
+    // the end of a bus ID for an extra block inside its Aux Input.
+    {
+        use super::super::{buses, export, tree};
+        let mut tree = tree::Document::read(&export::skeleton(48_000).unwrap()).unwrap();
+        tree.behind(0x2511, vec![tree::Node::new(0x2637, 1, vec![0; 4])])
+            .unwrap();
+        let raw = tree.anew().unwrap();
+        let raw =
+            super::super::fresh::write_tempos(&raw, &vec![(0, 500_000)], 0, (&home, &project))
+                .unwrap();
+        let names = ["Group", "Hall", "Echo"].map(|n| (n.to_owned(), true));
+        let (bytes, strips, buses) = buses::places(&raw, &names, &now).unwrap();
+        assert_eq!(strips.len(), 3);
+        check::indexed(&bytes).unwrap();
+        let mixer = Document::decode(&bytes).unwrap().mixer.unwrap().unwrap();
+        let mut ids = std::collections::BTreeSet::from([buses[0].id]);
+        let mut tree = tree::Document::read(&bytes).unwrap();
+        let tracks = tree.table(0x2624).unwrap();
+        for (n, bus) in strips.into_iter().zip(buses.iter().skip(1)) {
+            assert!(ids.insert(bus.id));
+            assert_eq!(mixer.strips[n].input, Some(bus.id));
+            assert!(mixer.paths.contains_key(&bus.id));
+            let body = tracks.nodes().nth(n).unwrap().child(0x261b).unwrap();
+            assert!(
+                !body.nodes().any(|b| b.kind == 0),
+                "unexpected block on {} {:?}",
+                bus.name,
+                bus.id
+            );
+        }
+    }
     let mut cinema = Track::auxiliary("Cinema".into());
     cinema.routing.wide = Some(brotools_engine::Layout::Five);
     now.tracks.extend([echo, one, cinema]);
