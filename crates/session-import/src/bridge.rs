@@ -81,8 +81,16 @@ fn span(item: &Value, clip: &Value) -> Result<(u64, u64, u64)> {
     Ok((start, offset.ok_or("no source interval")?, frames))
 }
 
-fn local_files(folder: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
-    let mut paths = BTreeMap::<String, Vec<PathBuf>>::new();
+type Recordings = BTreeMap<String, Vec<PathBuf>>;
+#[derive(Default)]
+struct Local {
+    files: Recordings,
+    folders: BTreeMap<String, PathBuf>,
+    opened: BTreeMap<String, Recordings>,
+}
+
+fn local_files(folder: &Path) -> Result<Local> {
+    let mut local = Local::default();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let path = entry.path();
@@ -92,10 +100,49 @@ fn local_files(folder: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
                 .is_some_and(|e| e.eq_ignore_ascii_case("wav") || e.eq_ignore_ascii_case("bwf"))
             && let Some(name) = path.file_name().and_then(|s| s.to_str())
         {
-            paths.entry(name.to_lowercase()).or_default().push(path);
+            local
+                .files
+                .entry(name.to_lowercase())
+                .or_default()
+                .push(path);
+        } else if entry.file_type()?.is_dir()
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+        {
+            // A snapshot never supplies a path to open. Only names enumerated
+            // directly in the chosen directory can select a child.
+            local.folders.insert(name.to_owned(), path);
         }
     }
-    Ok(paths)
+    Ok(local)
+}
+
+impl Local {
+    fn recordings(&mut self, folder: Option<&str>) -> Result<&Recordings> {
+        let Some(name) = folder else {
+            return Ok(&self.files);
+        };
+        let path = self
+            .folders
+            .get(name)
+            .ok_or("missing recording subfolder")?;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.opened.entry(name.to_owned())
+        {
+            if !path.symlink_metadata()?.is_dir()
+                || path.canonicalize()?.parent()
+                    != Some(
+                        path.parent()
+                            .unwrap_or(Path::new("."))
+                            .canonicalize()?
+                            .as_path(),
+                    )
+            {
+                return Err("recording subfolder must be inside the chosen folder".into());
+            }
+            entry.insert(local_files(path)?.files);
+        }
+        Ok(&self.opened[name])
+    }
 }
 
 fn read_snapshot(input: &Path) -> Result<(Value, Vec<u8>)> {
@@ -129,8 +176,9 @@ fn read_snapshot(input: &Path) -> Result<(Value, Vec<u8>)> {
 }
 
 struct Sources<'a> {
-    local: BTreeMap<String, Vec<PathBuf>>,
-    origins: BTreeMap<String, &'a str>,
+    local: Local,
+    subfolders: Option<&'a serde_json::Map<String, Value>>,
+    origins: BTreeMap<(Option<&'a str>, String), &'a str>,
     mapped: BTreeMap<PathBuf, PathBuf>,
     files: BTreeMap<&'a str, &'a Value>,
     clips: BTreeMap<&'a str, &'a Value>,
@@ -178,14 +226,22 @@ impl<'a> Sources<'a> {
             .ok_or_else(|| format!("missing file {fid}"))?;
         let origin = text(file, "path")?;
         let leaf = origin.rsplit(['/', '\\']).next().unwrap_or_default();
+        let folder = self
+            .subfolders
+            .and_then(|m| m.get(fid))
+            .and_then(Value::as_str);
         if self
             .origins
-            .insert(leaf.to_lowercase(), origin)
+            .insert((folder, leaf.to_lowercase()), origin)
             .is_some_and(|old| old != origin)
         {
             return Err(format!("ambiguous original paths for {leaf}").into());
         }
-        let Some([src]) = self.local.get(&leaf.to_lowercase()).map(Vec::as_slice) else {
+        let local = self
+            .local
+            .recordings(folder)
+            .map_err(|e| Trouble::Audio(format!("{leaf}: {e}")))?;
+        let Some([src]) = local.get(&leaf.to_lowercase()).map(Vec::as_slice) else {
             return Err(Trouble::Audio(format!("missing or ambiguous source {leaf}")).into());
         };
         let next = self.mapped.len() + 1;
@@ -331,10 +387,30 @@ pub(super) fn import(
             }
         }
     }
+    let subfolders = data
+        .get("source_media_subfolders")
+        .map(|map| map.as_object().ok_or("invalid recording subfolder map"))
+        .transpose()?;
+    if let Some(folders) = subfolders {
+        for (id, name) in folders {
+            let parent = files
+                .get(id.as_str())
+                .and_then(|f| f["path"].as_str())
+                .and_then(|origin| origin.rsplit(['/', '\\']).nth(1));
+            if !hashes.is_some_and(|m| m.contains_key(id))
+                || !name
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && Some(s) == parent)
+            {
+                return Err(format!("invalid recording subfolder for {id}").into());
+            }
+        }
+    }
     let local =
         local_files(folder).map_err(|e| Trouble::Audio(format!("{}: {e}", folder.display())))?;
     let mut sources = Sources {
         local,
+        subfolders,
         origins: Default::default(),
         mapped: Default::default(),
         hashes,
@@ -544,7 +620,7 @@ pub(super) fn import(
     doc.bind_media(&root.join("Session.brotools"))?;
     File::create_new(root.join("Source.ptbridge"))?.write_all(&bytes)?;
     let report = json!({"required_original_hashes":strict,"checked_capture_media":sources.verified,"playlists":lanes,"include_takes":takes,"source_sha256":data["source_sha256"],"events":events,"warnings":warnings,"sample_markers":doc.locations,
-        "limitations":"Experimental playlist assembly. Selected alternates are muted independent tracks. Confirm split mono L/R assignments by filename. Source matches use unique local WAV basenames. Verify against prints. Session text, plug-in metadata, unselected playlists, memory locations, folders and non-audio tracks remain in Source.ptbridge. No original effects, mix automation, pan, routing or clip gain inferred. Clip mute transfers independently of gain. Signed pre-roll, unequal playback boundaries, fades, grouped clips, mixed channel layouts and rate conversion require an alternate export."});
+        "limitations":"Experimental playlist assembly. Selected alternates are muted independent tracks. Confirm split mono L/R assignments by filename. WAV names must be unique within each folder. Subfolders require captured media hashes. Verify against prints. Session text, plug-in metadata, unselected playlists, memory locations, folders and non-audio tracks remain in Source.ptbridge. No original effects, mix automation, pan, routing or clip gain inferred. Clip mute transfers independently of gain. Signed pre-roll, unequal playback boundaries, fades, grouped clips, mixed channel layouts and rate conversion require an alternate export."});
     serde_json::to_writer_pretty(File::create_new(root.join("Import.json"))?, &report)?;
     Ok(doc)
 }
