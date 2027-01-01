@@ -336,6 +336,38 @@ impl Studio {
         self.mix();
         Ok(())
     }
+    pub(super) fn renderer_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(doc) = self.doc.as_ref() else { return };
+        let mut request = None;
+        if ui.button("Surround window…").clicked() {
+            self.open_surround();
+            ui.close();
+            return;
+        }
+        ui.separator();
+        if !doc.outputs.iter().any(|o| o.wide.is_some()) {
+            ui.label("Add a surround output in Setup > I/O.");
+        }
+        for (output, path) in doc.outputs.iter().enumerate() {
+            let Some(layout) = path.wide else { continue };
+            ui.menu_button(format!("{} · {}", path.name, layout.name()), |ui| {
+                for target in [Layout::Five, Layout::Seven, Layout::Dome] {
+                    if ui.button(format!("Render to {}", target.name())).clicked() {
+                        request = Some(Delivery {
+                            output,
+                            target: Some(target),
+                        });
+                        ui.close();
+                    }
+                }
+            });
+        }
+        if let Some(request) = request
+            && let Err(e) = self.export_surround(request)
+        {
+            self.status = format!("Error · {e}");
+        }
+    }
     fn export_surround(&mut self, Delivery { output, target }: Delivery) -> Result<()> {
         let suffix = target.map_or_else(
             || "ADM".to_owned(),
