@@ -364,7 +364,7 @@ impl Session {
         let mut line = own.clone();
         line.rest();
         line.routing.sends.clear();
-        line.mute = line.stays_mute() && job.mute;
+        line.mute = line.stays_mute() && job.mute && !own.is_master();
         let mut made = automation::Products::default();
         if job.masters {
             self.apply(&mut line, &self.masters(job.track), &mut made)?;
