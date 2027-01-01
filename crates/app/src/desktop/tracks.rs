@@ -642,14 +642,19 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
     }
     if look.show.midi_properties {
         if track.midi.is_some() && high >= 14. {
-            let mut controls = track.props.midi_properties;
-            let grid = if controls.grid == 0 {
+            let mut controls = track.props.midi_properties.clone();
+            let grid = if controls.groove.is_some() {
+                "Groove".into()
+            } else if controls.grid == 0 {
                 "Off".into()
             } else {
                 format!("1/{}", controls.grid)
             };
             let mut rows = [
-                (controls.grid != 0, format!("Quantize {grid}")),
+                (
+                    controls.grid != 0 || controls.groove.is_some(),
+                    format!("Quantize {grid}"),
+                ),
                 (
                     controls.duration != 100,
                     format!("Duration {}%", controls.duration),
@@ -699,7 +704,16 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
                                 } else {
                                     format!("1/{grid}")
                                 };
-                                ui.selectable_value(&mut controls.grid, grid, name);
+                                if ui
+                                    .selectable_label(
+                                        controls.groove.is_none() && controls.grid == grid,
+                                        name,
+                                    )
+                                    .clicked()
+                                {
+                                    controls.grid = grid;
+                                    controls.groove = None;
+                                }
                             }
                         });
                         ui.add(
