@@ -504,6 +504,42 @@ fn the_menu_hides_and_shows_groups() {
             );
         }
     }
+    assert!(bar.studio.preferences.compact_transport);
+    // View > Transport uses the floating Transport window's Parts menu.
+    let ctx = egui::Context::default();
+    let parts = &mut bar.studio.floats.parts;
+    let mut frame = |events| {
+        ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| parts.choices(ui));
+            },
+        )
+    };
+    let out = frame(vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Counters" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap();
+    frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: bar.mods,
+        }]);
+    }
+    assert!(parts.switches().into_iter().all(|(_, v)| *v));
     // What cannot be hidden is not in the menu.
     for name in ["Edit Modes", "Edit Tools", "Counters", "Grid"] {
         assert!(!shown.iter().any(|w| w.0 == name && w.1.y > HIGH));
