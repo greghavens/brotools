@@ -157,6 +157,9 @@ impl Mixer {
             .collect::<Result<Vec<_>>>()?;
         // The list says the colors twice. One that is not the same there is not known.
         let mut strips: Vec<Strip> = strips;
+        if count == 0 && names.of(0x251a).next().is_some() {
+            return Err("track list and mixer have different sizes".into());
+        }
         for (n, row) in names.of(0x251a).enumerate() {
             let look = &mut strips[n % count].look;
             look.color = look.color.filter(|_| looks::agrees(c, row, look.color));

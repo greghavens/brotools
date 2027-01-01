@@ -697,20 +697,17 @@ pub(super) fn in_folders(c: &Container, strips: &[Strip]) -> Vec<String> {
         let list = c.top(0x210c)?.ok_or_else(unknown)?;
         let mut r = c.read(list);
         for _ in 0..r.u32()? {
-            let mut left = 1;
-            let mut folder = true;
-            while left > 0 {
+            let mut next = |r: &mut Cursor| -> Result<()> {
                 r.skip(5)?;
                 if r.u32()? != TAG {
                     return Err(unknown());
                 }
                 found.push(r.take(size_of::<Id>())?.try_into()?);
-                left += if std::mem::take(&mut folder) {
-                    r.u32()?
-                } else {
-                    0
-                };
-                left -= 1;
+                Ok(())
+            };
+            next(&mut r)?;
+            for _ in 0..r.u32()? {
+                next(&mut r)?;
             }
         }
         Ok(())
