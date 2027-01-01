@@ -181,8 +181,6 @@ pub fn listen(channel: u16, hz: u32, wake: impl Fn() + Send + 'static) -> Result
 
 /// How loud the generated code is: -12 dB of full scale.
 const LEVEL: f32 = 0.25;
-/// What is given out now is heard this much later at most, in samples.
-const LATEST: usize = 1 << 18;
 /// Nothing of the timeline.
 const REST: u64 = u64::MAX;
 /// Works out the code for the output callback, one sample after the other.
@@ -193,18 +191,20 @@ pub struct Coder {
     hz: u32,
     /// The frame it is in: from where, up to where, and its wave.
     frame: Option<(u64, u64, Wave)>,
-    /// The places given out last, and how many there were since playback set out.
+    /// The places given out last, for as long as plug-ins hold them back, and how many
+    /// there were since playback set out.
     places: Box<[u64]>,
     given: u64,
 }
 impl Coder {
-    pub fn new(channel: u16, code: Timecode, hz: u32) -> Self {
+    /// What plays with it is heard `late` samples later at most.
+    pub fn new(channel: u16, code: Timecode, hz: u32, late: usize) -> Self {
         Self {
             channel: channel.into(),
             code,
             hz,
             frame: None,
-            places: vec![REST; LATEST].into(),
+            places: vec![REST; late + 1].into(),
             given: 0,
         }
     }
@@ -215,11 +215,10 @@ impl Coder {
     /// This place is given out now, or nothing behind the end. Plug-ins hold it back for
     /// so long, and the code is that of what is heard.
     pub fn next(&mut self, place: Option<u64>, late: usize) -> f32 {
-        let most = LATEST as u64;
+        let most = self.places.len() as u64;
         self.places[(self.given % most) as usize] = place.unwrap_or(REST);
         let heard = self.given.checked_sub(late as u64);
         self.given += 1;
-        let heard = heard.filter(|_| (late as u64) < most);
         match heard.map(|n| self.places[(n % most) as usize]) {
             Some(place) if place != REST => self.level(place),
             _ => 0.,
