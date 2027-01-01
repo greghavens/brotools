@@ -25,7 +25,7 @@
       <key>LSItemContentTypes</key><array><string>org.brotools.session</string></array>
     </dict>
     <dict>
-      <key>CFBundleTypeName</key><string>Pro Tools session</string>
+      <key>CFBundleTypeName</key><string>PTX session</string>
       <key>CFBundleTypeRole</key><string>Viewer</string>
       <key>LSHandlerRank</key><string>Alternate</string>
       <key>CFBundleTypeExtensions</key><array><string>ptx</string></array>
