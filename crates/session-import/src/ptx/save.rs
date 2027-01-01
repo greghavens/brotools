@@ -1414,7 +1414,11 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
     } = a;
     // The format has no place for them.
     let painted = a.clips.iter().any(|c| c.props.color.is_some());
-    let changed = |m: &MidiTrack| m.events.iter().any(|e| e.was.is_some());
+    let muted = a
+        .midi
+        .as_ref()
+        .is_some_and(|m| m.events.iter().any(|e| e.muted()));
+    let changed = |m: &MidiTrack| m.events.iter().any(|e| e.has_performance());
     let changed =
         a.midi.as_ref().is_some_and(changed) || a.clips.iter().any(|c| c.props.moved != 0);
     let (mut plain, mut b) = (a.clone(), b.clone());
@@ -1473,6 +1477,7 @@ fn differences(a: &Track, b: &Track, was: Option<&Track>, out: &mut Vec<Lost>) {
         ("clip colors", !painted),
         ("Automation Safe", !safe),
         ("performance to restore", !changed),
+        ("individual MIDI note mutes", !muted),
     ]
     .into_iter()
     .chain(states(&a.props, &b.props))
