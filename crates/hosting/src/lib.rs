@@ -5,6 +5,7 @@
 //! The threads speak with the helper over pipes, see `wire`. No code of a
 //! plug-in is loaded into Bro Tools itself.
 pub mod clap;
+mod drive;
 mod far;
 pub mod helper;
 mod keep;
@@ -15,6 +16,7 @@ mod plugs;
 mod print;
 pub mod scan;
 mod settings;
+pub mod table;
 mod told;
 mod turtle;
 mod units;

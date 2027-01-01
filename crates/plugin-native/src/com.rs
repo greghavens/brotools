@@ -6,14 +6,17 @@
 //! down. Nothing can prove that a plug-in keeps to them, so all this runs only in the
 //! helper, a process of its own that has nothing to lose.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ffi::{CStr, CString, c_char, c_void},
     ops::Deref,
     path::Path,
     ptr::{NonNull, null, null_mut},
     sync::{
         Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{
+            AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize,
+            Ordering::{self, Relaxed},
+        },
     },
 };
 
@@ -752,12 +755,17 @@ unsafe fn put<T>(to: *mut T, what: T) {
 pub struct Handler {
     /// Controls that it has moved.
     pub moved: Mutex<Vec<(u32, f64)>>,
+    /// Whether there are any, for a look without the lock.
+    any: AtomicBool,
     /// What it wants to be read again, by its bits.
     pub again: AtomicU32,
 }
 impl Handler {
     pub fn take(&self) -> Vec<(u32, f64)> {
-        std::mem::take(&mut lock(&self.moved))
+        match self.any.swap(false, Ordering::Acquire) {
+            true => std::mem::take(&mut lock(&self.moved)),
+            false => vec![],
+        }
     }
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
@@ -768,7 +776,9 @@ unsafe extern "system" fn nothing(_: This, _: u32) -> i32 {
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn perform(this: This, id: u32, value: f64) -> i32 {
-    lock(unsafe { &own::<Handler>(this).moved }).push((id, value));
+    let own = unsafe { own::<Handler>(this) };
+    lock(&own.moved).push((id, value));
+    own.any.store(true, Ordering::Release);
     OK
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
@@ -1121,41 +1131,137 @@ impl Give for Stream {
     };
 }
 
-/// Controls that are set in a block, in their order. Bro Tools sets each at its start.
-#[derive(Default)]
-pub struct Changes(Mutex<Vec<Ours<Queue>>>);
+/// The most points of a control in one block. Of more the last one counts.
+const POINTS: usize = 64;
+/// Room for controls that are in no list.
+const SPARE: usize = 16;
+/// Controls that are set in a block. All of it is made ahead of the audio, and is only used
+/// by the thread of that.
+pub struct Changes {
+    /// The place of each control that is known.
+    by: HashMap<u32, usize>,
+    all: Box<[Ours<Queue>]>,
+    /// The places of those that are in use, in their order, and how many there are.
+    used: Box<[AtomicUsize]>,
+    count: AtomicUsize,
+}
 pub struct Queue {
-    id: u32,
-    points: Mutex<Vec<(i32, f64)>>,
+    id: AtomicU32,
+    on: AtomicBool,
+    /// Which of those in use it is.
+    order: AtomicUsize,
+    count: AtomicUsize,
+    points: [(AtomicI32, AtomicU64); POINTS],
+}
+impl Queue {
+    fn point(&self, n: usize) -> Option<(i32, f64)> {
+        let (at, value) = self.points[..self.count.load(Relaxed)].get(n)?;
+        Some((at.load(Relaxed), f64::from_bits(value.load(Relaxed))))
+    }
+    fn put(&self, n: usize, (at, value): (i32, f64)) {
+        self.points[n].0.store(at, Relaxed);
+        self.points[n].1.store(value.to_bits(), Relaxed);
+    }
+    /// Goes there from this frame of the block on. Returns which point that is.
+    fn add(&self, at: i32, value: f64) -> usize {
+        let count = self.count.load(Relaxed);
+        let mut n = count;
+        while n > 0 && self.point(n - 1).is_some_and(|p| p.0 > at) {
+            n -= 1;
+        }
+        if n > 0 && self.point(n - 1).is_some_and(|p| p.0 == at) {
+            n -= 1;
+        } else if count == POINTS {
+            n = n.min(POINTS - 1);
+        } else {
+            self.count.store(count + 1, Relaxed);
+            for from in (n..count).rev() {
+                self.put(from + 1, self.point(from).unwrap_or_default());
+            }
+        }
+        self.put(n, (at, value));
+        n
+    }
 }
 impl Changes {
+    pub fn new(ids: impl Iterator<Item = u32>) -> Self {
+        let by = ids.enumerate().map(|(n, id)| (id, n));
+        let by = by.collect::<HashMap<_, _>>();
+        let count = by.len() + SPARE;
+        let queue = |_| {
+            Ours::new(Queue {
+                id: AtomicU32::new(0),
+                on: AtomicBool::new(false),
+                order: AtomicUsize::new(0),
+                count: AtomicUsize::new(0),
+                points: std::array::from_fn(|_| (AtomicI32::new(0), AtomicU64::new(0))),
+            })
+        };
+        Self {
+            by,
+            all: (0..count).map(queue).collect(),
+            used: (0..count).map(|_| AtomicUsize::new(0)).collect(),
+            count: AtomicUsize::new(0),
+        }
+    }
+    /// The one for this control, if there is room for another.
+    fn of(&self, id: u32) -> Option<&Queue> {
+        let own = self.by.get(&id).copied().or_else(|| {
+            let mut spare = self.by.len()..self.all.len();
+            let fits = |q: &Queue| !q.on.load(Relaxed) || q.id.load(Relaxed) == id;
+            spare.find(|n| fits(&self.all[*n]))
+        })?;
+        let queue = &*self.all[own];
+        if !queue.on.swap(true, Relaxed) {
+            let order = self.count.fetch_add(1, Relaxed);
+            self.used[order].store(own, Relaxed);
+            queue.id.store(id, Relaxed);
+            queue.order.store(order, Relaxed);
+            queue.count.store(0, Relaxed);
+        }
+        Some(queue)
+    }
+    /// From the first frame on, whatever it was set to before.
     pub fn set(&self, id: u32, value: f64) {
-        let mut all = lock(&self.0);
-        all.retain(|q| q.id != id);
-        all.push(Ours::new(Queue {
-            id,
-            points: Mutex::new(vec![(0, value)]),
-        }));
+        if let Some(queue) = self.of(id) {
+            queue.count.store(0, Relaxed);
+            queue.add(0, value);
+        }
+    }
+    /// From this frame on.
+    pub fn add(&self, id: u32, at: i32, value: f64) {
+        if let Some(queue) = self.of(id) {
+            queue.add(at, value);
+        }
+    }
+    fn nth(&self, n: usize) -> Option<&Ours<Queue>> {
+        let used = self.used[..self.count.load(Relaxed)].get(n)?;
+        self.all.get(used.load(Relaxed))
     }
     pub fn clear(&self) {
-        lock(&self.0).clear();
+        for queue in (0..self.count.load(Relaxed)).filter_map(|n| self.nth(n)) {
+            queue.on.store(false, Relaxed);
+        }
+        self.count.store(0, Relaxed);
     }
-    /// Where each of them ends.
-    pub fn last(&self) -> Vec<(u32, f64)> {
-        let all = lock(&self.0);
-        let last = |q: &Ours<Queue>| Some((q.id, lock(&q.points).last()?.1));
-        all.iter().filter_map(last).collect()
+    /// Each control with its points.
+    pub fn each(&self, mut tell: impl FnMut(u32, &mut dyn Iterator<Item = (i32, f64)>)) {
+        for queue in (0..self.count.load(Relaxed)).filter_map(|n| self.nth(n)) {
+            tell(
+                queue.id.load(Relaxed),
+                &mut (0..POINTS).map_while(|n| queue.point(n)),
+            );
+        }
     }
 }
 fn at(own: &Changes, n: i32) -> This {
-    let all = lock(&own.0);
-    let queue = usize::try_from(n).ok().and_then(|n| all.get(n));
+    let queue = usize::try_from(n).ok().and_then(|n| own.nth(n));
     queue.map_or(null_mut(), Ours::this)
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn changes_count(this: This) -> i32 {
-    lock(unsafe { &own::<Changes>(this).0 }).len() as i32
+    unsafe { own::<Changes>(this) }.count.load(Relaxed) as i32
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
@@ -1169,16 +1275,10 @@ unsafe extern "system" fn changes_add(this: This, id: *const u32, to: *mut i32) 
         return null_mut();
     }
     let (own, id) = unsafe { (own::<Changes>(this), *id) };
-    let mut all = lock(&own.0);
-    let there = all.iter().position(|q| q.id == id);
-    let place = there.unwrap_or_else(|| {
-        all.push(Ours::new(Queue {
-            id,
-            points: Mutex::default(),
-        }));
-        all.len() - 1
-    });
-    drop(all);
+    let Some(queue) = own.of(id) else {
+        return null_mut();
+    };
+    let place = queue.order.load(Relaxed);
     unsafe { put(to, place as i32) };
     at(own, place as i32)
 }
@@ -1194,18 +1294,18 @@ impl Give for Changes {
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn queue_id(this: This) -> u32 {
-    unsafe { own::<Queue>(this) }.id
+    unsafe { own::<Queue>(this) }.id.load(Relaxed)
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn queue_count(this: This) -> i32 {
-    lock(unsafe { &own::<Queue>(this).points }).len() as i32
+    unsafe { own::<Queue>(this) }.count.load(Relaxed) as i32
 }
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn queue_point(this: This, n: i32, at: *mut i32, to: *mut f64) -> i32 {
-    let all = lock(unsafe { &own::<Queue>(this).points });
-    let Some(point) = usize::try_from(n).ok().and_then(|n| all.get(n)) else {
+    let own = unsafe { own::<Queue>(this) };
+    let Some(point) = usize::try_from(n).ok().and_then(|n| own.point(n)) else {
         return NO;
     };
     unsafe {
@@ -1217,9 +1317,7 @@ unsafe extern "system" fn queue_point(this: This, n: i32, at: *mut i32, to: *mut
 // SAFETY: it is called by way of a table of ours, with pointers as VST3 says.
 #[allow(unsafe_code)]
 unsafe extern "system" fn queue_add(this: This, at: i32, value: f64, to: *mut i32) -> i32 {
-    let mut all = lock(unsafe { &own::<Queue>(this).points });
-    let place = all.partition_point(|p| p.0 <= at);
-    all.insert(place, (at, value));
+    let place = unsafe { own::<Queue>(this) }.add(at, value);
     unsafe { put(to, place as i32) };
     OK
 }

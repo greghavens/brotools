@@ -1051,3 +1051,94 @@ fn settings_have_files_and_drums_have_steps() -> Result<()> {
     assert!(loud(0.5) < first / 5. && loud(1.6) < soft);
     Ok(())
 }
+
+#[test]
+fn a_control_of_others_is_written_kept_and_bounced_to_the_sample() -> Result<()> {
+    use riding::What;
+    let (mut desk, plugs) = Desk::hosting_long(&["test/half"])?;
+    let hosting = desk.opened(&plugs, 0);
+    let what = What::Plugin(0, LEVEL);
+    desk.studio.enable_plugs(0, &[what], true)?;
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.5));
+    let track = |s: &Studio| s.doc.as_ref().unwrap().tracks[0].clone();
+    assert_eq!(what.name(&track(&desk.studio)), "A Echo Level");
+    // A hand turns it while the session plays, in latch.
+    let doc = desk.studio.doc.as_mut().unwrap();
+    doc.tracks[0].props.automation.mode = brotools_engine::AutomationMode::Latch;
+    desk.studio.run(Action::Play)?;
+    desk.until("plays", |s| {
+        s.cursor > 5_000 && !hosting.statuses().is_empty()
+    });
+    let mut next = track(&desk.studio).inserts[0].clone();
+    next.foreign.as_mut().unwrap().values.insert(LEVEL, 0.75);
+    desk.studio.turn_plugs(0, 0, &next);
+    let at = desk.studio.cursor;
+    desk.until("goes on", |s| s.cursor > at + 5_000);
+    desk.studio.run(Action::Stop)?;
+    desk.until("ends", |s| s.playback.is_none());
+    let key = LEVEL.to_string();
+    let points = track(&desk.studio).inserts[0].moves[&key].clone();
+    assert!(points.iter().any(|p| p.gain == 0.75), "{points:?}");
+    // Other points, in a file that is opened again and written as sound.
+    let doc = desk.studio.doc.as_mut().unwrap();
+    let point = |frame, gain| brotools_engine::GainPoint {
+        frame,
+        gain,
+        step: false,
+    };
+    let points = [point(3_000, 0.25), point(9_000, 1.), point(15_000, 0.)];
+    doc.tracks[0].inserts[0].moves = [(key, points.to_vec().into())].into();
+    let dir = tempfile::tempdir()?;
+    let [with, without, file] =
+        ["with.wav", "without.wav", "Kept.brotools"].map(|n| dir.path().join(n));
+    let text = serde_json::to_string(&*doc)?;
+    std::fs::write(&file, &text)?;
+    let mut doc = serde_json::from_str::<Session>(&text)?;
+    assert_eq!(doc.tracks[0].inserts, track(&desk.studio).inserts);
+    let (path, range) = (desk.studio.path.clone(), Some(0..20_000));
+    let mut pool = desk.studio.pool.clone();
+    pool.hosts = Some(Arc::new(plugs.clone()));
+    doc.bounce_file(&path, &mut pool, &with, range.clone())?;
+    doc.tracks[0].inserts.clear();
+    doc.bounce_file(&path, &mut pool, &without, range)?;
+    let read = |p| -> Result<Vec<f32>> {
+        Ok(hound::WavReader::open(p)?
+            .into_samples()
+            .collect::<std::result::Result<_, _>>()?)
+    };
+    let (with, without) = (read(with)?, read(without)?);
+    assert!(without.iter().any(|x| x.abs() > 0.1) && with.len() == without.len());
+    for (n, (x, plain)) in with.iter().zip(&without).enumerate() {
+        let frame = (n / 2) as f32;
+        let level = match frame {
+            f if f < 3_000. => 0.25,
+            f if f < 9_000. => 0.25 + (f - 3_000.) / 8_000.,
+            f => (1. - (f - 9_000.) / 6_000.).max(0.),
+        };
+        // It is looked at every 32 samples.
+        assert!(
+            (x - plain * level).abs() <= plain.abs() * 32. / 6_000. + 1e-4,
+            "{n} {x} {plain}"
+        );
+    }
+    // One that moves its control by itself, to half of the range, is brought back.
+    let mut insert = track(&desk.studio).inserts[0].clone();
+    let points = insert.moves.values_mut().next().unwrap();
+    *points = vec![point(0, 0.75)].into();
+    let own = insert.foreign.as_mut().unwrap();
+    (own.id, own.instance) = ("test/moves/20".into(), 0);
+    doc.tracks[0].inserts = vec![insert];
+    let again = dir.path().join("again.wav");
+    doc.bounce_file(&path, &mut pool, &again, Some(0..20_000))?;
+    let again = read(again)?;
+    for (n, (x, plain)) in again.iter().zip(&without).enumerate() {
+        let level = match n / 2 {
+            0..2_560 => 0.75,
+            2_560..2_688 => continue,
+            _ => 0.375,
+        };
+        assert!((x - plain * level).abs() < 1e-5, "{n} {x} {plain}");
+    }
+    assert_eq!(desk.kept(0).values.get(LEVEL), Some(0.5));
+    Ok(())
+}
