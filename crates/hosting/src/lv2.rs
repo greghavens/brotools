@@ -56,6 +56,8 @@ pub struct Port {
     pub side: i8,
     /// It is beside the way of the track.
     pub aside: bool,
+    /// The group that it is in, and what that is called.
+    pub group: Option<(String, String)>,
     /// It says how late the plug-in is.
     pub latency: bool,
     /// Its events can say where the session is.
@@ -101,6 +103,22 @@ impl Plugin {
         let mut own = own.map(|(n, p)| (p.side, n)).collect::<Vec<_>>();
         own.sort_by_key(|p| p.0);
         own.into_iter().map(|p| p.1).collect()
+    }
+}
+impl Plugin {
+    /// The one or two ports of its key input, the left one first, and what that is called.
+    /// Of several inputs beside the way of the track it is the first.
+    pub fn key(&self) -> Option<(Vec<usize>, &str)> {
+        let all = self.ports.iter().enumerate();
+        let own = all.filter(|(_, p)| p.kind == Kind::Audio && p.input && p.aside);
+        let mut own = own.collect::<Vec<_>>();
+        let first = own.first()?.1;
+        own.retain(|(_, p)| p.group == first.group);
+        own.truncate(2);
+        own.sort_by_key(|p| p.1.side);
+        let group = first.group.as_ref().map(|g| &*g.1);
+        let name = group.filter(|g| !g.is_empty()).unwrap_or(&first.name);
+        Some((own.into_iter().map(|p| p.0).collect(), name))
     }
 }
 /// A number for these bytes. A control has that of its symbol, which stays the same from
@@ -507,6 +525,10 @@ fn ports(facts: &Facts, of: &Term, names: &mut Room) -> Result<Vec<Port>> {
                 .take(LONG)
                 .collect(),
             aside: is("isSideChain") || aside,
+            group: facts.of(port, &member).next().map(|g| {
+                let name = facts.text(g, &core("name")).unwrap_or_default();
+                (format!("{g:?}"), name)
+            }),
             place: position,
             latency: is("reportsLatency") || for_host("latency"),
             least,
