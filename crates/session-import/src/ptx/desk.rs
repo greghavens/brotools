@@ -341,6 +341,10 @@ fn keyed(row: &PluginRef) -> bool {
 }
 
 struct Desk<'a> {
+    /// Bypasses that move: the strip, the slot there, and how.
+    turning: Vec<(usize, usize, &'a Lane)>,
+    /// How many controls of plug-ins move on each strip and are not applied.
+    moving: BTreeMap<usize, u64>,
     mixer: &'a Mixer,
     plugins: &'a [PluginRef],
     /// Bus name of each auxiliary with an input, in mixer order.
@@ -364,7 +368,7 @@ struct Desk<'a> {
     missing: BTreeMap<String, u64>,
     unread: BTreeMap<String, (u64, BTreeSet<String>)>,
 }
-impl Desk<'_> {
+impl<'a> Desk<'a> {
     fn channels(&self, id: &Id) -> &[u16] {
         self.mixer.paths.get(id).map_or(&[], |p| &p.channels)
     }
@@ -508,10 +512,8 @@ impl Desk<'_> {
 
     fn rack(
         &mut self,
-        strip: &Strip,
-        clock: &Clock,
+        (place, strip): (usize, &'a Strip),
         warnings: &mut Warnings,
-        budget: &mut usize,
     ) -> Result<Vec<Insert>> {
         let mut out = Vec::new();
         let (mut moving, mut inactive) = (0u64, 0u64);
@@ -525,14 +527,9 @@ impl Desk<'_> {
             insert.bypass = !slot.active || slot.control(BYPASS).is_some_and(|v| v != 0);
             inactive += u64::from(!slot.active);
             moving += slot.controls.values().filter(|l| l.moves()).count() as u64;
-            if let Some(lane) = slot
-                .controls
-                .get(BYPASS)
-                .filter(|l| slot.active && l.moves())
-                && let Some(points) = bypasses(lane, &insert, clock, budget)?
-            {
-                insert.moves.insert(plugins::BYPASS.into(), points);
-                moving -= 1;
+            let lane = slot.controls.get(BYPASS);
+            if let Some(lane) = lane.filter(|l| slot.active && l.moves()) {
+                self.turning.push((place, out.len(), lane));
             }
             out.push(insert);
         }
@@ -540,9 +537,27 @@ impl Desk<'_> {
             warnings.push(json!({"track":strip.name,"inactive_inserts":inactive}));
         }
         if moving > 0 {
-            warnings.push(json!({"track":strip.name,"plugin_automation":moving}));
+            self.moving.insert(place, moving);
         }
         Ok(out)
+    }
+    /// The moves of bypasses, once all else has its room. One that cannot be used costs
+    /// only itself.
+    fn turn(&mut self, homes: &Homes, tracks: &mut [Track], clock: &Clock, budget: &mut usize) {
+        for (place, n, lane) in std::mem::take(&mut self.turning) {
+            let home = homes.iter().find(|h| h.strip == place).map(|h| h.origin);
+            let own = [home, Some(origin(Origin::Rack, place))];
+            let mut tracks = tracks.iter_mut().filter(|t| own.contains(&t.origin));
+            let mut left = *budget;
+            if let Some(insert) = tracks.find_map(|t| t.inserts.get_mut(n))
+                && let Ok(Some(points)) = bypasses(lane, insert, clock, &mut left)
+                && let Some(moving) = self.moving.get_mut(&place)
+            {
+                insert.moves.insert(plugins::BYPASS.into(), points);
+                *moving -= 1;
+                *budget = left;
+            }
+        }
     }
     fn settings(&mut self, slot: &Slot, name: &str, insert: &mut Insert) {
         insert.original_state = Some(slot.state.iter().map(|b| format!("{b:02x}")).collect());
@@ -730,6 +745,8 @@ pub(super) fn build(
         outputs: BTreeSet::new(),
         missing: BTreeMap::new(),
         unread: BTreeMap::new(),
+        turning: vec![],
+        moving: BTreeMap::new(),
     };
     for strip in &mixer.strips {
         if let Some(why) = strip.look.unread {
@@ -808,7 +825,7 @@ pub(super) fn build(
         track.routing.auxiliary &= !basic;
         let inserts = match basic {
             true => vec![],
-            false => desk.rack(strip, clock, warnings, budget)?,
+            false => desk.rack((place, strip), warnings)?,
         };
         let pans = !basic && desk.fill(&mut track, strip, clock, warnings, budget)?;
         track.props.comments.clone_from(&strip.look.comments);
@@ -861,6 +878,11 @@ pub(super) fn build(
         let mut sink = Track::auxiliary(name);
         sink.mute = true;
         out.push(sink);
+    }
+    desk.turn(&homes, &mut out, clock, budget);
+    for (place, moving) in desk.moving.iter().filter(|m| *m.1 > 0) {
+        let name = &mixer.strips[*place].name;
+        warnings.push(json!({"track":name,"plugin_automation":moving}));
     }
     desk.report(warnings);
     Ok((out, homes))
