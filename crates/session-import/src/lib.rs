@@ -12,6 +12,7 @@ mod bridge;
 mod locations;
 mod ptx;
 mod smf;
+mod text_source;
 mod text_time;
 pub use ptx::{
     PluginRef,
@@ -174,11 +175,11 @@ const LIMITS: &str = "Whole-file events or explicit source offsets in samples, s
 #[derive(Serialize)]
 struct Event {
     line: usize,
-    offset: Option<u64>,
+    #[serde(flatten)]
+    source: text_source::Source,
     muted: bool,
     gain: f32,
     clip: String,
-    source: String,
     start: u64,
     frames: u64,
 }
@@ -257,7 +258,7 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
     let mut time_base = None;
     let mut declared = None;
     let mut columns = Vec::<String>::new();
-    let mut source_map = BTreeMap::<String, String>::new();
+    let mut source_map = BTreeMap::<String, text_source::Source>::new();
     let mut event_rows = false;
     let mut clip_rows = false;
     let mut marker_rows = false;
@@ -353,53 +354,32 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                 event_rows = false;
             }
             _ if event_rows || clip_rows => {
-                let get = |aliases: &[&str]| {
-                    columns
-                        .iter()
-                        .position(|v| aliases.contains(&v.as_str()))
-                        .and_then(|i| fields.get(i))
-                        .copied()
+                let row = text_source::Row {
+                    line: number,
+                    columns: &columns,
+                    fields: &fields,
                 };
-                let name = get(&["CLIP NAME", "REGION NAME"])
+                let name = row
+                    .column(&["CLIP NAME", "REGION NAME"])?
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| format!("line {number}: missing clip name"))?;
+                let source = row.source()?;
                 if clip_rows {
-                    let source = get(&["FILE NAME", "SOURCE FILE"])
-                        .filter(|v| !v.is_empty())
-                        .ok_or("missing source")?;
-                    if source_map
-                        .insert(name.into(), source.into())
-                        .is_some_and(|s| s != source)
+                    if let Some(earlier) = source_map.insert(name.into(), source.clone())
+                        && earlier != source
                     {
                         return Err(format!("line {number}: ambiguous source for {name}").into());
                     }
                     continue;
                 }
-                let column = |aliases: &[&str]| -> Result<Option<&str>> {
-                    let mut matches = columns
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, h)| aliases.contains(&h.as_str()));
-                    let Some((index, _)) = matches.next() else {
-                        return Ok(None);
-                    };
-                    if matches.next().is_some() {
-                        return Err(format!("line {number}: ambiguous {}", aliases[0]).into());
-                    }
-                    Ok(Some(*fields.get(index).ok_or_else(|| {
-                        format!("line {number}: missing {}", aliases[0])
-                    })?))
-                };
                 let hz = rate
                     .ok_or_else(|| format!("line {number}: missing sample rate before events"))?;
-                let required = |field: &str| -> Result<&str> {
-                    column(&[field])?
-                        .ok_or_else(|| format!("line {number}: missing {field}").into())
-                };
+                let first = row
+                    .column(&["START TIME"])?
+                    .ok_or_else(|| format!("line {number}: missing START TIME"))?;
                 let scale = match time_base {
                     Some(scale) => scale,
                     None => {
-                        let first = required("START TIME")?;
                         let scale = header
                             .scale(first, hz)
                             .map_err(|e| format!("line {number}: {e}"))?;
@@ -407,37 +387,39 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                         scale
                     }
                 };
-                let position = |field: &str| -> Result<u64> {
-                    scale
-                        .samples(required(field)?, hz, field == "DURATION")
-                        .map_err(|e| format!("line {number}: {field} {e}").into())
-                };
-                let start = position("START TIME")?;
-                let frames = position("DURATION")?;
-                if frames == 0 || start.checked_add(frames) != Some(position("END TIME")?) {
-                    return Err(format!("line {number}: inconsistent event boundaries").into());
-                }
-                if !matches!(scale, text_time::Scale::Samples)
-                    && column(&["SOURCE OFFSET"])?.is_some()
-                {
-                    return Err(format!(
-                        "line {number}: use SOURCE OFFSET (SAMPLES) to identify the offset unit"
-                    )
-                    .into());
-                }
-                let muted = match label(column(&["STATE", "CLIP STATE"])?.unwrap_or("")).as_str() {
-                    "MUTE" | "MUTED" => true,
-                    "" | "UNMUTED" | "ACTIVE" | "PLAY" => false,
-                    _ => return Err(format!("line {number}: unsupported event state").into()),
-                };
-                let offset = column(&["SOURCE OFFSET", "SOURCE OFFSET (SAMPLES)"])?
-                    .map(|v| {
-                        v.parse::<u64>().map_err(|_| {
-                            format!("line {number}: expected a source offset in samples")
+                let start = scale
+                    .samples(first, hz, false)
+                    .map_err(|e| format!("line {number}: START TIME {e}"))?;
+                let position = |field: &str| -> Result<Option<u64>> {
+                    row.column(&[field])?
+                        .filter(|v| !v.is_empty())
+                        .map(|v| {
+                            scale
+                                .samples(v, hz, field == "DURATION")
+                                .map_err(|e| format!("line {number}: {field} {e}").into())
                         })
+                        .transpose()
+                };
+                let end = position("END TIME")?;
+                let duration = position("DURATION")?;
+                let frames = duration
+                    .or_else(|| end?.checked_sub(start))
+                    .filter(|&length| {
+                        length > 0
+                            && start
+                                .checked_add(length)
+                                .is_some_and(|to| end.is_none_or(|e| e == to))
                     })
-                    .transpose()?;
-                let gain = match column(&["CLIP GAIN", "CLIP GAIN (DB)", "CLIP GAIN DB"])? {
+                    .ok_or_else(|| {
+                        format!("line {number}: missing or inconsistent event boundaries")
+                    })?;
+                let muted =
+                    match label(row.column(&["STATE", "CLIP STATE"])?.unwrap_or("")).as_str() {
+                        "MUTE" | "MUTED" => true,
+                        "" | "UNMUTED" | "ACTIVE" | "PLAY" => false,
+                        _ => return Err(format!("line {number}: unsupported event state").into()),
+                    };
+                let gain = match row.column(&["CLIP GAIN", "CLIP GAIN (DB)", "CLIP GAIN DB"])? {
                     None | Some("") => 1.,
                     Some(v) => {
                         let raw = v.trim_end_matches(|c: char| c.is_ascii_whitespace());
@@ -460,20 +442,13 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                         10f32.powf(db / 20.)
                     }
                 };
-                if get(&["CHANNEL"]).is_some_and(|v| !matches!(v, "1" | "")) {
-                    return Err(format!(
-                        "line {number}: channel mapping requires an interleaved print"
-                    )
-                    .into());
-                }
                 let track = tracks.last_mut().ok_or("event before track header")?;
                 track.events.push(Event {
                     line: number,
-                    offset,
+                    source,
                     muted,
                     gain,
                     clip: name.into(),
-                    source: String::new(),
                     start,
                     frames,
                 });
@@ -490,11 +465,16 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
     if declared.is_some_and(|count| count != tracks.len()) {
         return Err("audio track count mismatch".into());
     }
-    for event in tracks.iter_mut().flat_map(|t| &mut t.events) {
-        event.source = source_map.get(&event.clip).unwrap_or(&event.clip).clone();
-    }
     let sample_rate = rate.ok_or("missing sample rate")?;
     let time_base = time_base.ok_or("missing event time scale")?;
+    for event in tracks.iter_mut().flat_map(|t| &mut t.events) {
+        event.source.resolve(
+            &event.clip,
+            source_map.get(&event.clip),
+            time_base,
+            event.line,
+        )?;
+    }
     let (markers, marker_warnings) =
         locations::parse_positions(text, |v| time_base.samples(v, sample_rate, false).ok());
     Ok(Report {
@@ -675,6 +655,7 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
         for event in &playlist.events {
             let key = event
                 .source
+                .file
                 .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or_default()
@@ -682,47 +663,57 @@ fn import_text(info: &Path, media: &Path, destination: &Path) -> Result<Session>
             let Some([source]) = lookup.get(&key).map(Vec::as_slice) else {
                 return Err(Trouble::Audio(format!(
                     "line {}: missing or ambiguous WAV for {}",
-                    event.line, event.source
+                    event.line, event.source.file
                 ))
                 .into());
             };
             if origins
-                .insert(source, &event.source)
-                .is_some_and(|older| older != &event.source)
+                .insert(source, &event.source.file)
+                .is_some_and(|older| older != &event.source.file)
             {
                 return Err(
                     format!("line {}: conflicting original WAV references", event.line).into(),
                 );
             }
-            let meta = Session::stems(info, std::slice::from_ref(source))
-                .map_err(|e| Trouble::Audio(format!("{}: {e}", source.display())))?;
-            let mut clip = meta.tracks[0].clips[0].clone();
-            if meta.sample_rate != session.sample_rate
-                || match event.offset {
-                    Some(offset) => offset
-                        .checked_add(event.frames)
-                        .is_none_or(|n| n > clip.frames),
-                    None => clip.frames != event.frames,
-                }
-            {
+            let (spec, length) =
+                brotools_engine::inspect_wav(source).map_err(|e| source_error(source, e))?;
+            if spec.sample_rate != session.sample_rate {
                 return Err(Trouble::Audio(format!(
-                    "line {}: check the rate, source offset or whole-file duration for {}.",
+                    "line {}: sample rate mismatch for {}",
                     event.line, event.clip
                 ))
                 .into());
             }
+            let offset=match event.source.offset{
+                Some(offset) if offset.checked_add(event.frames).is_some_and(|end|end<=length)=>offset,
+                Some(_)=>return Err(Trouble::Audio(format!("line {}: source trim exceeds the recording for {}",event.line,event.clip)).into()),
+                None if length==event.frames=>0,
+                None=>return Err(Trouble::Audio(format!("line {}: {} has {} samples, but the event uses {}. Supply SOURCE OFFSET (SAMPLES) or a matching whole-file print",event.line,event.source.file,length,event.frames)).into()),
+            };
+            let channel = event.source.channel(spec.channels, event.line)?;
             let next = sources.len() + 1;
             let target = sources
                 .entry(source.clone())
                 .or_insert_with(|| PathBuf::from(format!("Audio/{next:06}.wav")));
-            clip.media = target.clone();
-            clip.start = event.start;
-            clip.frames = event.frames;
-            clip.offset = event.offset.unwrap_or(0);
-            clip.muted = event.muted;
-            clip.gain = event.gain;
-            report.media.insert(event.source.clone(), target.clone());
-            track.clips.push(clip);
+            report
+                .media
+                .insert(event.source.file.clone(), target.clone());
+            track.clips.push(brotools_engine::Clip {
+                media: target.clone(),
+                sha256: None,
+                right: None,
+                start: event.start,
+                frames: event.frames,
+                offset,
+                muted: event.muted,
+                gain: event.gain,
+                fades: None,
+                props: Box::new(brotools_engine::ClipProps {
+                    name: Some(event.clip.clone()),
+                    channel,
+                    ..Default::default()
+                }),
+            });
         }
         session.tracks.push(track);
     }
