@@ -67,6 +67,7 @@ impl std::error::Error for Later {}
 pub(super) struct Warps {
     /// The tracks that show their warp markers.
     shown: BTreeSet<u64>,
+    analysis: BTreeSet<u64>,
     events: Events,
     drag: Option<Drag>,
     /// Sounds to quantize once they are found.
@@ -94,6 +95,14 @@ fn marks(clip: &brotools_engine::Clip) -> Vec<u64> {
     inside.map(|m| m.at - clip.offset + clip.start).collect()
 }
 impl Warps {
+    pub fn analysing(&self, doc: &Session, track: usize) -> bool {
+        self.shows(doc, track)
+            && doc.tracks[track]
+                .props
+                .mark
+                .id()
+                .is_some_and(|id| self.analysis.contains(&id))
+    }
     pub fn shows(&self, doc: &Session, track: usize) -> bool {
         let props = &doc.tracks[track].props;
         let id = props.mark.id();
@@ -130,6 +139,7 @@ impl Warps {
         track: usize,
         clip: impl Fn(egui::Pos2) -> Option<usize>,
         hand: &detective::Hand,
+        pencil: bool,
     ) -> (bool, Option<Edit>) {
         if !self.shows(doc, track) {
             return (false, None);
@@ -179,6 +189,27 @@ impl Warps {
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             best.map(|b| b.1)
         };
+        if self.analysing(doc, track) {
+            let keys = zooming::clicked_with(&touch.ctx);
+            if !touch.clicked() {
+                return (true, None);
+            }
+            if keys.alt {
+                let events = own.props.events.range(own.offset..own.offset + own.frames);
+                let mut events = events.map(|&n| (n - own.offset) + own.start);
+                return (
+                    true,
+                    near(&mut events).map(|n| ((track, c), WarpEdit::Event(n, false))),
+                );
+            }
+            let add = pencil || touch.double_clicked() || start::exact(keys, start::START);
+            let frame = (hand.frame)(at.x);
+            let valid = (own.start..own.start + own.frames).contains(&frame);
+            return (
+                true,
+                (add && valid).then_some(((track, c), WarpEdit::Event(frame, true))),
+            );
+        }
         let mark = near(&mut marks(own).into_iter());
         let inside = |at: &u64| own.start < *at && *at < own.start + own.frames;
         let events = self.events.1.get(&track).into_iter().flatten().copied();
@@ -232,7 +263,7 @@ impl Warps {
         lane: Rect,
         x: impl Fn(u64) -> f32,
     ) {
-        if !self.shows(doc, track) {
+        if !self.shows(doc, track) || self.analysing(doc, track) {
             return;
         }
         let line = |at: u64, ink: C| {
@@ -321,9 +352,18 @@ impl Studio {
         self.warps.tce && self.tool == tools::Tool::Trim
     }
     pub(super) fn view_warps(&mut self, i: usize, on: bool) {
+        self.marker_view(i, on, false);
+    }
+    pub(super) fn marker_view(&mut self, i: usize, on: bool, analysis: bool) {
+        self.warps.let_go();
         let Some(doc) = &self.doc else { return };
         for t in doc.linked([i]) {
             if let Some(id) = doc.tracks[t].props.mark.id() {
+                if on && analysis {
+                    self.warps.analysis.insert(id);
+                } else {
+                    self.warps.analysis.remove(&id);
+                }
                 match on {
                     true => self.warps.shown.insert(id),
                     false => self.warps.shown.remove(&id),
@@ -387,7 +427,7 @@ impl Studio {
         let tracks = edits.iter().map(|e| e.0.0).collect();
         let now = edits
             .iter()
-            .all(|(_, e)| matches!(e, WarpEdit::Relocate(..)))
+            .all(|(_, e)| matches!(e, WarpEdit::Relocate(..) | WarpEdit::Event(..)))
             || self.stretch_live(&tracks);
         self.stretch_by(now, move |doc, path, pool, reserved, watch| {
             doc.warp_clips(path, pool, &edits, reserved, watch)
