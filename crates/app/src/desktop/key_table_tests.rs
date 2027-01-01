@@ -160,18 +160,42 @@ fn keys_go_by_the_table() -> Result<()> {
     assert!(keys.fate(chord("F13")?, true) == Fate::For(cancel));
     assert!(keys.fate(chord("Ctrl+S")?, true) == Fate::Same);
     // What a window has for itself is not given, and the window that waits for a key gets it.
-    for taken in ["Ctrl+D", "Ctrl+N", "Alt+E", "Ctrl+Up", "Ctrl+Shift+C", "Q"] {
+    for taken in [
+        "Ctrl+D",
+        "Ctrl+Alt+]",
+        "Alt+=",
+        "Alt+E",
+        "Ctrl+Up",
+        "Ctrl+Shift+C",
+        "Q",
+    ] {
         assert!(chord(taken)?.holder().is_some(), "{taken}");
     }
+    let shifted = press(chord("Ctrl+Shift+=")?.modifiers(), Key::Plus, true);
+    told(&ctx, shifted);
+    told(&ctx, press(Modifiers::NONE, Key::Equals, false));
+    assert!(shared(&ctx, |s| s.down.is_empty()));
     shared(&ctx, |s| s.listens = Some(egui::ViewportId::ROOT));
-    assert!(told(&ctx, press(held, Key::Period, true)).is_empty());
-    assert!(shared(&ctx, |s| s.caught.take()) == Some((chord("Ctrl+.")?, false)));
+    let paste = chord("Ctrl+Shift+V")?;
+    let mut events = vec![
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., -0.),
+            modifiers: paste.modifiers(),
+        },
+        Event::Paste("words".into()),
+        press(held, Key::Period, true),
+    ];
+    translate(&ctx, egui::ViewportId::ROOT, &mut events);
+    assert!(events.is_empty());
+    assert!(shared(&ctx, |s| s.caught.take()) == Some((paste, false)));
     // An exact key comes ahead of one that does not mind Shift, which Redo is for.
     let redo = chord("Ctrl+Alt+Shift+Z")?;
     keys.give(find("Restore Last Selection")?, None);
     assert!(keys.fate(redo, false) == Fate::Same);
     keys.give(find("Redo")?, None);
     assert!(keys.fate(redo, false) == Fate::Nothing);
+    assert!(reached(chord("Ctrl+Shift+J")?) == Some(find("Video Track Online")?));
     let twice = serde_json::json!([["File/Save", "F13"], ["File/Save", "F14"]]);
     assert!(Own::read(twice).is_err());
     Ok(())
