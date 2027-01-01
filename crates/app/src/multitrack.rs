@@ -1271,7 +1271,7 @@ impl Multitrack {
         self.early() && self.entered()
     }
     /// Playback came into the take.
-    fn entered(&self) -> bool {
+    pub fn entered(&self) -> bool {
         let before = self.shared.rolls().0.max(0) as u64;
         let into = |c: &Arc<Clock>| self.shared.span().min(c.asked()) > before;
         self.shared.clock.as_ref().is_some_and(into)
