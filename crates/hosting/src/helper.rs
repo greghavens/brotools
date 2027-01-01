@@ -158,16 +158,17 @@ pub fn run(
     to: impl Write,
     gone: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
-    serve(from, to, gone, |how| {
-        let mut unit = units::open(how.name)?;
-        if let Some(state) = how.state {
-            unit.load(state)?;
-        }
-        for (id, value) in accepted(&unit.knobs(), how.values) {
-            unit.set(id, value);
-        }
-        Ok(unit)
-    })
+    serve(from, to, gone, test_unit)
+}
+fn test_unit(how: Opening) -> Result<Box<dyn Unit>> {
+    let mut unit = units::open(how.name)?;
+    if let Some(state) = how.state {
+        unit.load(state)?;
+    }
+    for (id, value) in accepted(&unit.knobs(), how.values) {
+        unit.set(id, value);
+    }
+    Ok(unit)
 }
 /// Tells what a file has instead. `look` runs the code of the file, and whatever it
 /// does to this process then is the fault of the file. It begins once the other end has
@@ -496,20 +497,33 @@ mod tests {
     /// later nobody asks any more.
     fn say(id: &str, state: Option<&[u8]>, asks: &[Ask], wait: u64) -> Vec<Answer> {
         let mut all = vec![];
-        let open = Ask::Open {
+        open(id, state).write(&mut all).unwrap();
+        asks.iter().for_each(|a| a.write(&mut all).unwrap());
+        let mut out = vec![];
+        let _ = run(Slow(std::io::Cursor::new(all), wait), &mut out, || {});
+        let (mut from, mut inbox) = (&out[..], Inbox::default());
+        greeted(&mut from).unwrap();
+        std::iter::from_fn(|| inbox.read(&mut from).ok()).collect()
+    }
+    fn open(id: &str, state: Option<&[u8]>) -> Ask {
+        Ask::Open {
             version: VERSION,
             rate: 48_000,
             offline: false,
             id: id.into(),
             state: state.map(Into::into),
             values: vec![],
-        };
-        open.write(&mut all).unwrap();
-        asks.iter().for_each(|a| a.write(&mut all).unwrap());
+        }
+    }
+    /// The same where all of them have been read before the first is answered.
+    fn say_at_once(id: &str, asks: impl IntoIterator<Item = Ask>) -> Vec<Answer> {
+        let (ask, all) = sync_channel(256);
+        for next in [open(id, None)].into_iter().chain(asks) {
+            ask.send(Ok(next)).unwrap();
+        }
         let mut out = vec![];
-        let _ = run(Slow(std::io::Cursor::new(all), wait), &mut out, || {});
+        play(&all, &mut out, test_unit).unwrap();
         let (mut from, mut inbox) = (&out[..], Inbox::default());
-        greeted(&mut from).unwrap();
         std::iter::from_fn(|| inbox.read(&mut from).ok()).collect()
     }
     fn saves(all: &[Answer]) -> Vec<(u64, Saved)> {
@@ -544,7 +558,7 @@ mod tests {
             block(3, 0),
             Ask::Save(4),
         ];
-        let all = say("test/shift/2/77", None, &asks, 0);
+        let all = say_at_once("test/shift/2/77", asks);
         assert!(matches!(&all[2], Answer::Audio(b) if b.number == 1));
         assert_eq!(all[3], Answer::Latency(77));
         assert!(!all[3..].iter().any(|a| matches!(a, Answer::Audio(_))));
