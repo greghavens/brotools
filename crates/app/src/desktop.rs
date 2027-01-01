@@ -15,6 +15,7 @@ mod clip_list;
 mod clip_view;
 mod clipboard;
 mod collaboration;
+mod computer_keys;
 mod configurations;
 mod count;
 mod curves;
@@ -5072,6 +5073,10 @@ impl eframe::App for Studio {
         self.poll_hosts(ctx);
         self.poll_audiosuite(ctx);
         self.answer_scripts();
+        self.inputs.perform(
+            ctx,
+            self.doc.is_some() && !self.dialog_open() && !self.floats.hidden,
+        );
         let played = self.inputs.hear();
         let [first, played] = self.part_played(played);
         self.editing.steps.hear(played);
