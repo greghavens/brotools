@@ -52,6 +52,58 @@ fn drag(window: &mut Window, from: Pos2, far: f32) {
 }
 
 #[test]
+fn copy_mix_to_send_preserves_routing_and_refuses_partial_batches() -> Result<()> {
+    let mut w = window()?;
+    change(&mut w, |d| {
+        let t = &mut d.tracks[0];
+        t.gain = 0.5;
+        t.gain_points = vec![
+            brotools_engine::GainPoint {
+                frame: 0,
+                gain: 0.4,
+                step: false,
+            },
+            brotools_engine::GainPoint {
+                frame: 1000,
+                gain: 0.8,
+                step: false,
+            },
+        ]
+        .into();
+        t.mute = true;
+        d.tracks[1].routing.sends[0].safe = true;
+    })?;
+    let before = w.studio.doc.clone().unwrap();
+    let old = sent(&w, 0, 0);
+    let mut options = CopyMix {
+        number: 1,
+        level: true,
+        mute: true,
+        pan: false,
+        automation: true,
+    };
+    w.studio.span = Some(tools::Span::over(0..=1, &(1000..2000)));
+    assert!(w.studio.copy_mix(options).is_err());
+    assert_eq!(w.studio.doc.as_ref(), Some(&before));
+    w.studio.span = Some(tools::Span::over(0..=0, &(1000..2000)));
+    w.studio.copy_mix(options)?;
+    let copied = sent(&w, 0, 0);
+    assert_eq!(copied.bus, old.bus);
+    assert_eq!(copied.pan, old.pan);
+    assert_eq!(copied.pre_fader, old.pre_fader);
+    assert!(copied.mute);
+    assert_eq!(copied.gain_points, before.tracks[0].gain_points);
+    w.studio.run(Action::Undo(false))?;
+    assert_eq!(w.studio.doc.as_ref(), Some(&before));
+    options.automation = false;
+    w.studio.span = Some(tools::Span::over(0..=0, &(1000..2000)));
+    w.studio.copy_mix(options)?;
+    let snapshot = sent(&w, 0, 0);
+    assert_eq!(snapshot.gain, 0.4);
+    assert!(snapshot.gain_points.is_empty());
+    Ok(())
+}
+#[test]
 fn the_target_takes_the_next_send() {
     let mut sends = Sends::default();
     sends.show(0, 0);
