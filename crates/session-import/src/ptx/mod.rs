@@ -390,7 +390,7 @@ impl Clock {
     }
 }
 /// Divisions of a quarter note that edits snap to, and finally the smallest
-/// step Pro Tools shows.
+/// step shown in the source application.
 const GRID: [i64; 8] = [
     960_000, 480_000, 320_000, 240_000, 160_000, 120_000, 60_000, 1_000,
 ];
