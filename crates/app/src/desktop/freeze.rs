@@ -171,6 +171,8 @@ struct Job {
     before: Session,
     /// A script waits for it.
     told: bool,
+    /// What is selected once it has changed the session.
+    fits: Option<tools::Span>,
     /// Only of one at the pace of the device.
     heard: Option<Heard>,
     worker: Option<thread::JoinHandle<Work>>,
@@ -499,10 +501,17 @@ impl Studio {
             watch,
             before,
             told: false,
+            fits: None,
             heard: None,
             worker: Some(worker),
         });
         Ok(())
+    }
+    /// Selects this if the render under way succeeds.
+    pub(super) fn select_after(&mut self, span: tools::Span) {
+        if let Some(job) = &mut self.freezer.job {
+            job.fits = Some(span);
+        }
     }
     /// Take over what a finished render made.
     /// Returns the files it has written, or none if it was cancelled.
@@ -584,7 +593,7 @@ impl Studio {
                     elastic::NAME => format!("Warped{said}"),
                     _ => "Frozen".into(),
                 };
-                let fits = self.warps.fits.take();
+                let fits = job.fits.take();
                 let done = self.rendered(job.before.clone(), doc, made.pool, (made.tracks, &done));
                 if let (Ok(()), Some(span)) = (&done, fits) {
                     (self.selection, self.span) = (None, Some(span));
