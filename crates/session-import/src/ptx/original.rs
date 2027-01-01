@@ -198,6 +198,9 @@ struct Note {
     comments: bool,
     #[serde(default)]
     folders: bool,
+    /// And for the numbers of colors.
+    #[serde(default)]
+    colors: bool,
     #[serde(default)]
     next: u64,
 }
@@ -614,6 +617,7 @@ impl Original {
             controllers: !self.bare.controllers,
             comments: !self.bare.comments,
             folders: !self.bare.folders,
+            colors: !self.bare.colors,
             next: self.next,
         };
         publish(
@@ -653,6 +657,7 @@ impl Original {
                 controllers: !about.controllers,
                 comments: !about.comments,
                 folders: !about.folders,
+                colors: !about.colors,
             },
             next: about.next,
             ours: false,

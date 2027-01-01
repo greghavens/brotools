@@ -1,7 +1,7 @@
 //! Field decoding for the records Bro Tools understands. No conversion here.
 use super::{
     container::{Block, Container, Cursor},
-    gain,
+    gain, looks,
     mixer::{Mixer, TAG},
 };
 use brotools_engine::Result;
@@ -119,6 +119,7 @@ pub(crate) struct Unread {
     pub controllers: bool,
     pub comments: bool,
     pub folders: bool,
+    pub colors: bool,
 }
 /// The moves of a chunk of notes in time, and what is left out: other controllers by their
 /// numbers, and None for anything else.
@@ -221,13 +222,20 @@ impl Document {
             self.controls.fill(Controls::default());
         }
         if let Ok(Some(mixer)) = &mut self.mixer {
-            if unread.comments {
-                let looks = mixer.strips.iter_mut().map(|s| &mut s.look);
-                looks.for_each(|l| l.comments.clear());
+            let looks = mixer.strips.iter_mut().map(|s| &mut s.look);
+            for look in looks {
+                if unread.comments {
+                    look.comments.clear();
+                }
+                look.color = look.color.filter(|_| !unread.colors);
             }
             if unread.folders {
                 mixer.folders.clear();
             }
+        }
+        if unread.colors {
+            let events = self.playlists.iter_mut().flat_map(|p| &mut p.events);
+            events.for_each(|e| e.color = looks::NONE);
         }
         self
     }
