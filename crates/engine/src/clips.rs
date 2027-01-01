@@ -244,6 +244,13 @@ impl<'a> Layers<'a> {
     }
 }
 
+impl super::Track {
+    /// The parts of each clip that no higher layer hides, whatever that plays.
+    pub fn audible_parts(&self) -> Vec<Vec<Range<u64>>> {
+        let layers = Layers::new(&self.clips);
+        (0..self.clips.len()).map(|i| layers.audible(i)).collect()
+    }
+}
 impl Session {
     /// All of the edit or none of it.
     pub(super) fn staged<T>(&mut self, edit: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {

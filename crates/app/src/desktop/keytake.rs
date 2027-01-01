@@ -169,7 +169,7 @@ impl KeyTake {
             });
             match done {
                 Ok((new, why)) => {
-                    told.tracks += usize::from(rounds.iter().any(|r| !r.played.is_empty()));
+                    told.tracks += usize::from(new.any);
                     told.unmoved.extend(why.map(|why| format!("{name}: {why}")));
                     *doc = next;
                     told.written.notes += new.notes;
