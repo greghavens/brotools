@@ -636,8 +636,8 @@ impl MediaPool {
         };
         let wrong = || format!("{}: damaged warp markers", clip.title());
         let mut cuts = clip.files().take(1).collect::<Vec<_>>();
-        if !live.cuts.is_empty() {
-            cuts = live.files().collect();
+        if !warp.cuts.is_empty() {
+            cuts = warp.cut_files().collect();
         }
         let sides = cuts.iter().map(|(path, hash)| open(self, path, *hash));
         let sides = sides.collect::<Result<Vec<_>>>()?;
