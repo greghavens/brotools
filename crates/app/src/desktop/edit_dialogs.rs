@@ -9,6 +9,7 @@ use skin::*;
 pub(super) enum Dialog {
     /// An action that needs leave to change locked clips.
     Locked(Box<edits::Waiting>),
+    CopySend(sends::CopyMix),
     Space(u64),
     Repeat(u32),
     Shift(Shift),
@@ -39,6 +40,7 @@ impl Dialog {
     fn title(&self) -> &'static str {
         match self {
             Self::Locked(_) => "Bro Tools",
+            Self::CopySend(_) => "Copy to Send",
             Self::Space(_) => "Space Clips",
             Self::Repeat(_) => "Repeat",
             Self::Shift(_) => "Shift",
@@ -242,6 +244,15 @@ impl Studio {
             false => self.open_edit(Dialog::Repeat(1)),
         }
     }
+    pub(super) fn ask_copy_send(&mut self) {
+        self.open_edit(Dialog::CopySend(sends::CopyMix {
+            number: 1,
+            level: true,
+            mute: false,
+            pan: false,
+            automation: false,
+        }));
+    }
     pub(super) fn ask_space(&mut self) {
         self.open_edit(Dialog::Space(0));
     }
@@ -361,6 +372,47 @@ impl Studio {
                     label(ui, place, Align2::LEFT_CENTER, "Allow this edit anyway?");
                     done |= press(ui, at(ui, 63., 152., 17., 78.), "Cancel", false);
                     ok |= press(ui, at(ui, 63., 237., 17., 78.), "Allow", true);
+                }),
+                Dialog::CopySend(own) => sized(ui, 187., 312., |ui| {
+                    label(
+                        ui,
+                        at(ui, 12., 16., 18., 92.),
+                        Align2::LEFT_CENTER,
+                        "Send number",
+                    );
+                    let last = doc
+                        .tracks
+                        .iter()
+                        .map(|t| t.routing.sends.len())
+                        .max()
+                        .unwrap_or(1)
+                        .max(1);
+                    ui.put(
+                        at(ui, 12., 116., 18., 70.),
+                        egui::DragValue::new(&mut own.number).range(1..=last),
+                    );
+                    for (n, (flag, title)) in [
+                        (&mut own.level, "Volume"),
+                        (&mut own.mute, "Mute"),
+                        (&mut own.pan, "Pan"),
+                        (&mut own.automation, "Copy entire automation curves"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        ui.put(
+                            at(ui, 37. + n as f32 * 21., 16., 19., 280.),
+                            egui::Checkbox::new(flag, title),
+                        );
+                    }
+                    label(
+                        ui,
+                        at(ui, 124., 16., 18., 282.),
+                        Align2::LEFT_CENTER,
+                        "Replaces selected controls on the entire send.",
+                    );
+                    done |= press(ui, at(ui, 157., 135., 17., 78.), "Cancel", false);
+                    ok |= press(ui, at(ui, 157., 219., 17., 78.), "Copy", true);
                 }),
                 Dialog::Space(gap) => sized(ui, 87., 210., |ui| {
                     label(
@@ -564,6 +616,13 @@ impl Studio {
             Dialog::Beat(ask) => return self.identify(ask),
             Dialog::Number(from, to) => Command::Renumber(from, to),
             Dialog::Trigger { at, place } => return self.set_trigger(at, place),
+            Dialog::CopySend(options) => {
+                if let Err(e) = self.copy_mix(options) {
+                    self.status = format!("Error · {e}");
+                    self.editing.dialog = Some(Dialog::CopySend(options));
+                }
+                return;
+            }
             Dialog::Space(gap) => Command::Space(gap),
             Dialog::Repeat(times) => Command::Repeat(times),
             Dialog::Grid(ms) => Command::SeparateOnGrid(ms),
