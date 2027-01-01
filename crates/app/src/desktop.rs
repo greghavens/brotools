@@ -29,6 +29,7 @@ mod edit_menus;
 mod edits;
 mod elastic;
 mod entry;
+mod equipment;
 mod event_list;
 mod event_rows;
 mod event_typing;
@@ -1037,7 +1038,7 @@ impl Studio {
             return Err("wait until the session is saved".into());
         }
         let plugs = self.hosts.next(replaces);
-        hosts::Hosts::equip(plugs.as_ref(), &mut pool);
+        self.hosts.equip(plugs.as_ref(), &mut pool);
         (pool.midi_offset, pool.backups) = (self.pool.midi_offset, self.pool.backups);
         if let Some(plugs) = &plugs {
             plugs.settle(&mut doc, self.doc.as_ref().filter(|_| !replaces));
@@ -4605,6 +4606,7 @@ impl Studio {
         }
         lines.extend(self.missing_devices().into_iter().map(|told| (true, told)));
         lines.extend(self.silent_outputs().map(|told| (true, told)));
+        lines.extend(self.gear_words().into_iter().map(|told| (true, told)));
         if lines.is_empty() {
             return;
         }
