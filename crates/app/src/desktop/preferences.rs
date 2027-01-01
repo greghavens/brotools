@@ -12,6 +12,12 @@ const MAX_PRESET: u64 = 256 * 1024;
 
 pub(super) fn save_preset(path: &Path, preset: &impl serde::Serialize) -> Result<()> {
     use std::io::Write;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return Err("Use a .json file name for the preset".into());
+    }
     let bytes = serde_json::to_vec_pretty(preset)?;
     if bytes.len() as u64 > MAX_PRESET {
         return Err("Preset exceeds 256 KiB".into());
