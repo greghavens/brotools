@@ -60,6 +60,7 @@ pub(super) enum Command {
     Fade(bool),
     /// Fade the clips that overlap at the cursor into each other.
     Crossfade,
+    Space(u64),
     Snap(Snap),
     /// Frames, later or earlier.
     Shift(i64),
@@ -153,7 +154,7 @@ impl Command {
             | Self::Delay(..)
             | Self::Special(_)
             | Self::Notes(_) => true,
-            Self::Move(..) | Self::Snap(_) | Self::Quantize => true,
+            Self::Move(..) | Self::Snap(_) | Self::Space(_) | Self::Quantize => true,
             Self::Fade(_) | Self::Crossfade => true,
             Self::Rename(_) | Self::ClearGain | Self::Sync | Self::Unsync => true,
             Self::Gain(_) | Self::GainOf(..) => true,
@@ -833,7 +834,10 @@ impl Studio {
         let first = self.selection.or(first.map(|f| f.0));
         let lined = match &command {
             Command::Notes(midi_ops::Change::Quantize(how)) => how.audio && !how.notes(),
-            command => matches!(command, Command::Snap(_) | Command::Quantize),
+            command => matches!(
+                command,
+                Command::Snap(_) | Command::Space(_) | Command::Quantize
+            ),
         };
         let drawn = self.drawn() && !lined;
         let (span, selection) = (self.span.clone(), self.selection);
@@ -1344,6 +1348,19 @@ impl Studio {
                     doc.tracks[t].crossfade(at, self.preferences.usual.fades[2])?;
                 }
                 "Crossfaded".into()
+            }
+            Command::Space(gap) => {
+                let clips = self.work()?.whole()?.clone();
+                if follow {
+                    let moved = doc.carried(&doc.spacing_moves(&clips, *gap)?);
+                    doc.carry_automation(&moved)?;
+                }
+                doc.space_clips(&clips, *gap)?;
+                let mut done = Done::from("Spaced clips");
+                if self.ranged() {
+                    done.range = Some(doc.clip_range(&clips)?);
+                }
+                done
             }
             Command::Snap(to) => {
                 let clips = self.work()?.whole()?.clone();
