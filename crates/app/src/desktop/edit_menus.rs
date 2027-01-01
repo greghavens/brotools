@@ -527,7 +527,10 @@ impl Studio {
             p.item(ui, lane, "Write to Current", "Ctrl+/", write);
             let write = Do::Ask(|s| s.snapshot(Shot::Write, Which::Enabled));
             p.item(ui, open, "Write to All Enabled", "Ctrl+Alt+/", write);
-            later(ui, &["Trim to Current", "Trim to All Enabled"]);
+            let trim = Do::Ask(|s| s.snapshot(Shot::Trim, Which::Current));
+            p.item(ui, lane && ranged, "Trim to Current", "", trim);
+            let trim = Do::Ask(|s| s.snapshot(Shot::Trim, Which::Enabled));
+            p.item(ui, ranged, "Trim to All Enabled", "", trim);
             let glide = Do::Ask(|s| s.snapshot(Shot::Glide, Which::Current));
             p.item(ui, lane && ranged, "Glide to Current", "Alt+/", glide);
             let glide = Do::Ask(|s| s.snapshot(Shot::Glide, Which::Enabled));
