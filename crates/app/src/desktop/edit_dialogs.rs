@@ -179,6 +179,41 @@ pub(super) fn press(ui: &mut egui::Ui, place: Rect, name: &str, main: bool) -> b
     ui.put(place, button).clicked()
 }
 
+#[cfg(test)]
+#[test]
+fn curved_fade_commands_and_loop_default() -> Result<()> {
+    let mut w = tools::tests::Window::new()?;
+    let s = &mut w.studio;
+    s.rework("", |doc, _, _| {
+        let mut clip = doc.tracks[0].clips[0].clone();
+        clip.frames = 1000;
+        doc.tracks[0].clips = [0, 800, 1600]
+            .map(|start| brotools_engine::Clip {
+                start,
+                ..clip.clone()
+            })
+            .to_vec();
+        Ok(Default::default())
+    })?;
+    s.selection = Some((0, 0));
+    s.put_insertion(900);
+    s.preferences.usual.fades[2] = FadeShape::Slow;
+    s.ask_loop();
+    assert!(matches!(s.editing.dialog.take(),Some(Dialog::Loop(l)) if l.shape==FadeShape::Slow));
+    for batch in [false, true] {
+        s.run(Action::Crossfade {
+            batch,
+            shape: FadeShape::Fast,
+        })?;
+        let clips = &s.doc.as_ref().unwrap().tracks[0].clips;
+        assert_eq!(clips[0].fades.unwrap().out_shape, FadeShape::Fast);
+        assert_eq!(clips[1].fades.unwrap().in_shape, FadeShape::Fast);
+        assert_eq!(clips[2].fades.is_some(), batch);
+        s.run(Action::Undo(false))?;
+        s.selection = Some((0, 0));
+    }
+    Ok(())
+}
 impl Studio {
     fn open_edit(&mut self, dialog: Dialog) {
         if self.in_lane() {
@@ -227,7 +262,7 @@ impl Studio {
             fade: false,
             settings: false,
             ms: 10,
-            shape: FadeShape::EqualPower,
+            shape: self.preferences.usual.fades[2],
         }));
     }
     pub(super) fn ask_unloop(&mut self) {
