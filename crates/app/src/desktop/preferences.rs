@@ -238,6 +238,7 @@ pub(super) struct Draft {
 pub(super) struct Preferences {
     pub recent: Vec<PathBuf>,
     pub libraries: Vec<(String, PathBuf)>,
+    pub sound_tags: std::sync::Arc<BTreeMap<PathBuf, String>>,
     /// The cursor stays where playback stops, rather than going back to where
     /// it began.
     pub follows: bool,
@@ -299,6 +300,9 @@ impl Preferences {
             return;
         };
         let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
+        self.sound_tags = std::sync::Arc::new(
+            serde_json::from_value(saved["workspace"]["tags"].clone()).unwrap_or_default(),
+        );
         self.libraries.clear();
         for entry in saved["workspace"]["libraries"]
             .as_array()
