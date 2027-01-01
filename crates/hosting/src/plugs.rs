@@ -1,16 +1,18 @@
 //! The plug-ins of an open session: each is opened once, beside everything else,
 //! and is there for every way to play it.
 use super::{
-    Helper, Hosting, State,
+    Helper, Hosting, State as Stands,
     clap::FORMATS,
-    keep::Older,
+    keep::{Older, start},
+    presets::{self, Preset},
     print::Print,
     scan::{List, Placed},
-    settings::{Request, lock},
+    settings::{Base, Request, lock},
+    wire::{Saved, accepted},
 };
 use brotools_engine::{
     Session, Track,
-    plugins::{Absent, Foreign, Host, Hosted, Hosts, Outside, Place, Use},
+    plugins::{Absent, Foreign, Host, Hosted, Hosts, Outside, Place, State, Use},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -429,7 +431,7 @@ impl Plugs {
             }
             What::Open(hosting) => {
                 let states = hosting.statuses();
-                let bad = states.iter().find(|s| s.state() != State::Running);
+                let bad = states.iter().find(|s| s.state() != Stands::Running);
                 let worst = bad.or_else(|| states.iter().max_by_key(|s| s.missed()));
                 let told = worst.and_then(|s| s.told());
                 told.or_else(|| hosting.left_out())
@@ -477,6 +479,34 @@ impl Plugs {
         }
         number(doc, old);
         self.follow(doc);
+    }
+    /// What this brings along to choose from, by this list. Opens it for that, so it takes
+    /// a while.
+    pub fn presets(&self, list: &List, kept: &Foreign) -> Result<Vec<Preset>, String> {
+        let name = self.finder(list, kept)(&|| Ok(()))?;
+        presets::of(&self.0.helper, &name).map_err(|e| e.to_string())
+    }
+    /// Its state with all that was set since it said that, for a file that only has a state.
+    /// Opens it for that, with a key input or without, so it takes a while.
+    pub fn whole(&self, kept: &Foreign, rate: u32, keyed: bool) -> Result<State, String> {
+        let name = self.finder(&self.list(), kept)(&|| Ok(()))?;
+        let base = Base {
+            state: kept.state.as_ref().map(|s| s.0.clone()),
+            values: kept.values.all().to_vec(),
+            keyed,
+            ..Base::default()
+        };
+        let ready = start(&self.0.helper, &name, rate, base, (true, false), &|| Ok(()));
+        let mut ready = ready.map_err(|e| e.to_string())?;
+        let values = kept.values.all();
+        if accepted(&ready.knobs, values).len() != values.len() {
+            return Err("the plug-in does not take all of these settings".into());
+        }
+        match ready.saved.take() {
+            Some(Saved::State(state)) => Ok(State(state)),
+            Some(Saved::Failed(why)) => Err(why),
+            _ => Err("the plug-in has no state for a file".into()),
+        }
     }
     /// Sets the controls as the session has them. If that takes more than edits, the
     /// plug-in is opened again with what the session has.
@@ -580,7 +610,7 @@ impl Plugs {
             };
             let Some(hosting) = hosting else { continue };
             let states = hosting.statuses();
-            let bad = states.iter().filter(|s| s.state() != State::Running);
+            let bad = states.iter().filter(|s| s.state() != Stands::Running);
             let bad = bad.filter_map(|s| s.told()).collect::<Vec<_>>();
             // Every fault is told, also if whoever had it is well again or gone.
             let (missed, times, why) = hosting.faults();

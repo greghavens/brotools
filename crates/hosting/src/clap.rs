@@ -81,6 +81,8 @@ impl Found {
 #[serde(rename_all = "lowercase")]
 pub enum Told {
     Found(Vec<Found>),
+    /// What one of them brings along to choose from.
+    Presets(Vec<super::presets::Preset>),
     /// It cannot be opened, and this is why.
     Refused(String),
 }
