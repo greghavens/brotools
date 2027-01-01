@@ -106,7 +106,7 @@ pub fn suits(spec: &Spec) -> bool {
     spec.role == plugins::Role::Audio && !spec.impulse
 }
 
-/// Effects that ring on, which Pro Tools can also print backwards.
+/// Effects that ring on, which can also be printed backwards.
 pub fn rings(spec: &Spec) -> bool {
     matches!(spec.family, "reverb" | "delay")
 }
