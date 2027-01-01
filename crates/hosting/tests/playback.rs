@@ -212,8 +212,18 @@ fn a_crash_leaves_playback_running() -> Result<()> {
     let all = heard(&out, &room.music, late);
     // It is started again, and heard again, until that is of no use.
     assert!(count(&all, Heard::Made) > 0 && count(&all, Heard::Dry) > 0);
+    // Each new helper must process 100 blocks to trigger the next crash.
+    // Waiting in silence after four seconds can strand a late restart.
+    let since = Instant::now();
+    while status.state() != State::Off {
+        assert!(since.elapsed() < Duration::from_secs(30), "{status:?}");
+        player.seek(0);
+        player.play();
+        out.clear();
+        play(&mut player, &mut out, RATE as usize, 1.);
+        heard(&out, &room.music, late);
+    }
     assert!(status.missed() > 0 && status.restarts() > 0, "{status:?}");
-    until(&status, |s| s.state() == State::Off);
     assert_eq!(status.restarts(), 3);
     assert!(status.told().unwrap().contains("off"));
     // Somebody asks for it once more.
