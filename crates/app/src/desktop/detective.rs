@@ -35,8 +35,14 @@ const PULSES: [(Pulse, &str, f32); 3] = [
 ];
 
 /// A recording as it lies on the timeline: its files and channel, and how far
-/// it is behind its own start.
-type Tape = (PathBuf, Option<PathBuf>, Option<u8>, i128);
+/// it is behind its own start. Ones that are stretched in other ways are others.
+type Tape = (
+    PathBuf,
+    Option<PathBuf>,
+    Option<u8>,
+    i128,
+    Option<brotools_engine::Stretched>,
+);
 /// From where to where one plays, as long as it goes on, however many clips it
 /// is cut into. Ones that play at the same time stand each for itself.
 type Stretch = (Range<u64>, Tape);
@@ -87,7 +93,13 @@ enum Mode {
 }
 /// A clip as it was cut: its recording and channel, where it begins there, how
 /// long it is and where it lies.
-type Piece = (PathBuf, Option<PathBuf>, Option<u8>, [u64; 3]);
+type Piece = (
+    PathBuf,
+    Option<PathBuf>,
+    Option<u8>,
+    [u64; 3],
+    Option<brotools_engine::Stretched>,
+);
 fn pieces(track: &brotools_engine::Track, range: &Range<u64>) -> BTreeSet<Piece> {
     let clips = track.clips.iter();
     let inside = clips.filter(|c| c.start < range.end && range.start < c.start + c.frames);
@@ -96,7 +108,13 @@ fn pieces(track: &brotools_engine::Track, range: &Range<u64>) -> BTreeSet<Piece>
 fn piece(c: &Clip) -> Piece {
     let right = c.right.as_ref().map(|r| r.media.clone());
     let place = [c.offset, c.frames, c.start];
-    (c.media.clone(), right, c.props.channel, place)
+    (
+        c.media.clone(),
+        right,
+        c.props.channel,
+        place,
+        c.stretched(),
+    )
 }
 struct Cut {
     path: PathBuf,
@@ -257,7 +275,13 @@ fn heard(track: &brotools_engine::Track, range: &Range<u64>) -> Vec<(Stretch, us
         let clip: &Clip = &clips[part.clip];
         let behind = i128::from(part.at.start) - i128::from(part.from);
         let right = clip.right.as_ref().map(|r| r.media.clone());
-        let tape = (clip.media.clone(), right, clip.props.channel, behind);
+        let tape = (
+            clip.media.clone(),
+            right,
+            clip.props.channel,
+            behind,
+            clip.stretched(),
+        );
         let own = tapes.entry(tape).or_insert((part.clip, BTreeMap::new()));
         *own.1.entry(part.at.start).or_default() += 1;
         *own.1.entry(part.at.end).or_default() -= 1;
