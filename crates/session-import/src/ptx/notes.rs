@@ -1,18 +1,25 @@
 //! Instrument tracks of a new session, with the clips of their notes. All of it is laid
 //! out as real sessions have it. What was not seen in one is not written: there are notes,
-//! and neither controllers nor anything else that MIDI can say.
+//! the sustain pedal or the modulation wheel, and nothing else that MIDI can say.
 use super::{
     buses::{bytes, lane, node, text},
     clips::packed,
     container::Container,
-    document::{Document, TICK_ORIGIN, TICKS_PER_QUARTER},
+    document::{CONTROLS, Control, Document, TICK_ORIGIN, TICKS_PER_QUARTER},
     mixer::{Id, Kind, TAG},
     numbers::Numbers,
     tree::{self, Node, Part as Piece},
 };
-use brotools_engine::{HeardClip, Result, Session, midi::Score, sha256};
-use std::collections::BTreeMap;
+use brotools_engine::{
+    HeardClip, Result, Session,
+    midi::{MidiTrack, Score},
+    sha256,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
+/// The controllers that the format is known to have.
+const WHEEL: u8 = CONTROLS[0];
+const PEDAL: u8 = CONTROLS[1];
 /// A note as it plays, in ticks of the format.
 #[derive(Clone)]
 pub(super) struct Note {
@@ -22,6 +29,8 @@ pub(super) struct Note {
     velocity: u8,
     release: u8,
     channel: u8,
+    /// The frame where it is silent, which is later with the sustain pedal.
+    stop: u64,
 }
 /// A clip of notes.
 pub(super) struct Phrase {
@@ -29,11 +38,14 @@ pub(super) struct Phrase {
     at: u64,
     end: u64,
     notes: Vec<Note>,
+    /// Only those of one kind, as no real session has two.
+    controls: Vec<Control>,
 }
 /// What a track has in the file, and all notes that the engine plays.
 pub(super) struct Part {
     phrases: Vec<Phrase>,
     played: Vec<Note>,
+    controls: Vec<Control>,
 }
 fn fine(tick: u64, ppq: u64) -> Result<u64> {
     let fine = u128::from(tick) * u128::from(TICKS_PER_QUARTER) + u128::from(ppq / 2);
@@ -57,6 +69,7 @@ fn heard(session: &Session, score: &Score, track: usize) -> Result<(Vec<(u64, No
             velocity: n.velocity,
             release: n.off.map_or(0, |off| midi.events[off].data[1]),
             channel: n.channel,
+            stop: n.stop,
         };
         Ok((on, note))
     });
@@ -65,6 +78,83 @@ fn heard(session: &Session, score: &Score, track: usize) -> Result<(Vec<(u64, No
     all.retain(|(_, n)| n.at < n.end);
     let short = count - all.len();
     Ok((all, short))
+}
+
+/// A move of a controller and its tick.
+type Moves = Vec<(u64, Control)>;
+/// The moves of a controller that are the same for all channels with notes, or for all
+/// that have any if there are no notes, and whether others are left out.
+fn stream(midi: &MidiTrack, number: u8, ppq: u64) -> Result<(Moves, bool)> {
+    let all = midi.events.iter().filter(|e| e.meta.is_none());
+    let all = all.collect::<Vec<_>>();
+    let (mut own, mut notes) = (BTreeMap::<u8, Moves>::new(), BTreeSet::new());
+    let mut early = Vec::new();
+    for (n, e) in all.iter().enumerate() {
+        let channel = e.status & 15;
+        match e.status >> 4 {
+            9 if e.data[1] > 0 => _ = notes.insert(channel),
+            11 if e.data[0] == number => {
+                let at = i64::try_from(fine(e.tick, ppq)?)?;
+                let mut later = all[n + 1..].iter().take_while(|l| l.tick == e.tick);
+                let held = later.any(|l| {
+                    let up = l.status >> 4 == 8 || l.status >> 4 == 9 && l.data[1] == 0;
+                    up && l.status & 15 == channel
+                });
+                if number == PEDAL && held {
+                    early.push((e.tick, channel));
+                }
+                let value = e.data[1];
+                let own = own.entry(channel).or_default();
+                own.push((e.tick, Control { at, number, value }));
+            }
+            _ => {}
+        }
+    }
+    if notes.is_empty() {
+        notes.extend(own.keys().copied());
+    }
+    let mut all = notes
+        .iter()
+        .map(|c| own.get(c).cloned().unwrap_or_default());
+    let first = all.next().unwrap_or_default();
+    let same = all.all(|o| o == first);
+    let mut first = if same { first } else { vec![] };
+    let left = own.values().any(|o| *o != first);
+    // Opening lets go of keys ahead of all moves at the same tick. A pedal that was there
+    // before a key went up gets there one tick earlier, on all channels.
+    let early = early.into_iter().filter(|e| notes.contains(&e.1));
+    let early = early.map(|e| e.0).collect::<BTreeSet<_>>();
+    let one = super::REDUCE as i64;
+    for (_, c) in first
+        .iter_mut()
+        .filter(|m| m.1.at >= one && early.contains(&m.0))
+    {
+        c.at -= one;
+    }
+    Ok((first, left))
+}
+/// What the file has of the controllers of a track, and what not.
+fn streams(session: &Session, track: usize) -> Result<(Moves, Vec<String>)> {
+    let midi = session.tracks[track].midi.as_ref();
+    let midi = midi.ok_or("the track has no notes")?;
+    let ppq = u64::from(session.ppq().unwrap_or(midi.ppq));
+    let (wheel, apart) = stream(midi, WHEEL, ppq)?;
+    let (pedal, others) = stream(midi, PEDAL, ppq)?;
+    let both = !pedal.is_empty() && !wheel.is_empty();
+    let lost = [
+        (both, "modulation wheel, as the sustain pedal has its place"),
+        (
+            others,
+            "sustain pedal of some MIDI channels, which is not that of all",
+        ),
+        (
+            apart,
+            "modulation wheel of some MIDI channels, which is not that of all",
+        ),
+    ];
+    let lost = lost.into_iter().filter(|l| l.0).map(|l| l.1.to_owned());
+    let own = if pedal.is_empty() { wheel } else { pedal };
+    Ok((own, lost.collect()))
 }
 
 /// What the file has of a track, and what not. `parts` are its clips as they are heard.
@@ -79,24 +169,30 @@ pub(super) fn part(
     let midi = midi.ok_or("the track has no notes")?;
     let ppq = u64::from(plays.ppq().unwrap_or(midi.ppq));
     let (mut left, short) = heard(plays, score, track)?;
-    let played = left.iter().map(|n| n.1.clone()).collect();
+    let played = left.iter().map(|n| n.1.clone()).collect::<Vec<_>>();
+    let (mut moves, unmoved) = streams(plays, track)?;
+    let mut controls = moves.iter().map(|m| m.1).collect::<Vec<_>>();
     let mut all = Vec::new();
     for (clip, ticks) in parts {
         let (own, rest) = left.into_iter().partition(|n| ticks.contains(&n.0));
         left = rest;
+        let (moved, rest) = moves.into_iter().partition(|m| ticks.contains(&m.0));
+        moves = rest;
         let clip = &t.clips[*clip];
         all.push(phrase(
             clip.props.name.clone(),
             (fine(ticks.start, ppq)?, fine(ticks.end, ppq)?),
             own,
+            moved,
         ));
     }
     // What is in no clip, which is all of a track without any.
-    if !left.is_empty() {
-        let first = left.iter().map(|n| n.1.at).min().unwrap_or(0);
+    if !left.is_empty() || !moves.is_empty() {
         let clips = t.clips.iter().any(|c| c.holds_notes());
-        let from = if clips { first } else { 0 };
-        all.push(phrase(None, (from, from), left));
+        let first = left.iter().map(|n| n.1.at);
+        let first = first.chain(moves.iter().map(|m| m.1.at as u64)).min();
+        let from = first.filter(|_| clips).unwrap_or(0);
+        all.push(phrase(None, (from, from), left, moves));
     }
     all.sort_by_key(|p| p.at);
     let mut phrases = Vec::<Phrase>::new();
@@ -108,12 +204,34 @@ pub(super) fn part(
                 joined += 1;
                 last.end = last.end.max(next.end);
                 last.notes.extend(next.notes);
+                last.controls.extend(next.controls);
             }
             _ => phrases.push(next),
         }
     }
+    // Opening ends a track with its last move, and a pedal holds its notes to the end.
+    let tail = controls
+        .last()
+        .filter(|c| c.number == PEDAL && c.value >= 64);
+    let tail = tail.copied().zip(phrases.last_mut());
+    let tail = match tail.zip(midi.events.last()) {
+        Some(((down, last), end)) => {
+            let at = i64::try_from(fine(end.tick, ppq)?)?;
+            let up = Control {
+                at,
+                value: 0,
+                ..down
+            };
+            last.controls.push(up);
+            last.end = last.end.max(at as u64 + 1);
+            controls.push(up);
+            true
+        }
+        None => false,
+    };
     for (n, p) in phrases.iter_mut().enumerate() {
         p.notes.sort_by_key(|n| n.at);
+        p.controls.sort_by_key(|c| c.at);
         if p.name.is_empty() {
             p.name = format!("{}-{:02}", t.name, n + 1);
         }
@@ -123,11 +241,22 @@ pub(super) fn part(
         let mut all = midi.events.iter().filter(|e| e.meta.is_none());
         all.any(|e| of.contains(&(e.status >> 4)))
     };
+    let unknown = midi.events.iter().filter(|e| e.meta.is_none());
+    let unknown = unknown
+        .filter(|e| e.status >> 4 == 11)
+        .any(|e| !CONTROLS.contains(&e.data[0]));
     let other = |m: u8| matches!(m, 1 | 2 | 4..=7 | 0x54 | 0x59 | 0x7f);
     let changed = midi.events.iter().any(|e| e.was.is_some());
     let lost = [
         (true, "instrument. It is silent there until you insert one"),
-        (kinds(&[11]), "controllers, like the sustain pedal"),
+        (
+            unknown,
+            "controllers but the sustain pedal and the modulation wheel",
+        ),
+        (
+            tail,
+            "sustain pedal, which goes up there where the track ends",
+        ),
         (kinds(&[14]), "pitch bend"),
         (kinds(&[12]), "program changes"),
         (kinds(&[10, 13]), "aftertouch"),
@@ -148,16 +277,30 @@ pub(super) fn part(
         (joined, "edges between MIDI clips that a note rings across"),
         (muted.count(), "muted MIDI clips, which are left out"),
     ];
-    let lost = lost.chain(counts(&counted)).collect();
-    Ok((Part { phrases, played }, lost))
+    let lost = lost.chain(unmoved).chain(counts(&counted)).collect();
+    let part = Part {
+        phrases,
+        played,
+        controls,
+    };
+    Ok((part, lost))
 }
-fn phrase(name: Option<String>, (at, end): (u64, u64), notes: Vec<(u64, Note)>) -> Phrase {
+fn phrase(
+    name: Option<String>,
+    (at, end): (u64, u64),
+    notes: Vec<(u64, Note)>,
+    controls: Vec<(u64, Control)>,
+) -> Phrase {
+    let controls = controls.into_iter().map(|c| c.1).collect::<Vec<_>>();
+    // The end is not in the clip any more.
+    let last = controls.iter().map(|c| c.at as u64 + 1).max().unwrap_or(0);
     let notes = notes.into_iter().map(|n| n.1).collect::<Vec<_>>();
     Phrase {
         name: name.unwrap_or_default(),
-        at,
-        end: notes.iter().map(|n| n.end).max().unwrap_or(0).max(end),
+        at: controls.iter().map(|c| c.at as u64).fold(at, u64::min),
+        end: notes.iter().map(|n| n.end).fold(end.max(last), u64::max),
         notes,
+        controls,
     }
 }
 fn counts(all: &[(usize, &str)]) -> Vec<String> {
@@ -166,13 +309,25 @@ fn counts(all: &[(usize, &str)]) -> Vec<String> {
 }
 /// What of these notes does not come back from the file as it was played.
 pub(super) fn differences(opened: &Session, track: usize, part: &Part) -> Result<Vec<String>> {
-    let (there, _) = heard(opened, &Score::compile(opened)?, track)?;
+    let score = Score::compile(opened)?;
+    let (there, _) = heard(opened, &score, track)?;
+    let back = streams(opened, track)?.0.into_iter().map(|c| c.1);
+    let back = back.collect::<Vec<_>>();
+    let all = |all: &[Control]| {
+        let all = all.iter();
+        let all = all.map(|c| Ok((super::reduce(c.at)?, c.number, c.value)));
+        all.collect::<Result<Vec<_>>>()
+    };
+    let (moved, back) = (all(&part.controls)?, all(&back)?);
+    let strays = moved.iter().zip(&back).filter(|(a, b)| a != b).count();
+    let strays = strays + moved.len().abs_diff(back.len());
     // Places are as fine as opening has them, and tell which notes are the same.
     let sorted = |notes: Vec<Note>| -> Result<BTreeMap<_, Vec<_>>> {
         let mut all = BTreeMap::<_, Vec<_>>::new();
         for n in notes {
             let [at, end] = [n.at, n.end].map(|t| super::reduce(t as i64));
             let rest = [n.velocity, n.release, n.channel];
+            let rest = (rest, score.tick_at_frame(n.stop)?);
             all.entry((at?, n.key, end?)).or_default().push(rest);
         }
         all.values_mut().for_each(|all| all.sort_unstable());
@@ -180,19 +335,26 @@ pub(super) fn differences(opened: &Session, track: usize, part: &Part) -> Result
     };
     let own = sorted(part.played.clone())?;
     let mut there = sorted(there.into_iter().map(|n| n.1).collect())?;
-    let (mut missing, mut differ) = (0, [0; 3]);
+    let (mut missing, mut sounding, mut differ) = (0, 0, [0; 3]);
     for (place, own) in own {
         let back = there.remove(&place).unwrap_or_default();
         missing += own.len().saturating_sub(back.len());
         for (a, b) in own.iter().zip(back) {
-            (0..3).for_each(|n| differ[n] += usize::from(a[n] != b[n]));
+            (0..3).for_each(|n| differ[n] += usize::from(a.0[n] != b.0[n]));
+            // Frames and ticks are not the same places.
+            sounding += usize::from(a.1.abs_diff(b.1) > 2);
         }
     }
     Ok(counts(&[
         (missing, "notes, which are missing or end elsewhere there"),
+        (
+            sounding,
+            "notes that sound for another time, by the sustain pedal",
+        ),
         (differ[0], "notes with another velocity"),
         (differ[1], "release velocities, which do not come back"),
         (differ[2], "MIDI channels"),
+        (strays, "moves of controllers"),
     ]))
 }
 
@@ -228,11 +390,24 @@ fn chunk(phrase: &Phrase, id: &Id) -> Result<Vec<u8>> {
         let size = u32::try_from(body.len())?.to_le_bytes();
         Ok([name, &[version, 0], &size, &body].concat())
     };
-    // No controllers, and no name of a patch.
+    let rows = phrase.controls.iter().map(|c| {
+        let at = musical(TICK_ORIGIN + c.at as u64 - phrase.at);
+        [&at[..], &u32::from(c.value).to_le_bytes()].concat()
+    });
+    let count = u32::try_from(phrase.controls.len())?.to_le_bytes();
+    let rows = [count.to_vec(), rows.collect::<Vec<_>>().concat()].concat();
+    let moves = match phrase.controls.first() {
+        None => vec![0; 4],
+        Some(c) => {
+            let kind = framed(b"Mdss", 1, vec![2, c.number, 0, 0, 0])?;
+            let list = [kind, framed(b"MdCD", 1, rows)?].concat();
+            [vec![1, 0, 0, 0], framed(b"MdCDS", 2, list)?].concat()
+        }
+    };
     let end = framed(b"MdTEL", 1, vec![0; 4])?;
     let all = [
         framed(b"MdNLB", 3, list)?,
-        vec![0; 4],
+        moves,
         framed(b"MdES", 1, end)?,
         vec![0; 4],
         TAG.to_le_bytes().to_vec(),

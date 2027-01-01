@@ -428,7 +428,7 @@ impl Studio {
         let start = if place == Place::Start {
             0
         } else {
-            self.cursor
+            self.insertion()
         };
         if !sounds {
             self.commit_video(&movie, start, None);
@@ -884,7 +884,7 @@ impl Studio {
             self.videos.chosen = find(at).map(|c| c.0);
             action = Some(Action::Place(frame(at.x)));
         }
-        let (chosen, cursor) = (self.videos.chosen, self.cursor);
+        let (chosen, cursor) = (self.videos.chosen, self.insertion());
         let mut spots = false;
         touch.context_menu(|ui| {
             let mut one = |ui: &mut egui::Ui, on, name, what: Option<Cut>| {

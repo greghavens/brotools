@@ -158,7 +158,7 @@ impl Studio {
     pub(super) fn look(&mut self, how: Look) {
         let was = self.sight();
         match how {
-            Look::Closer(factor) => self.magnify(self.cursor, factor),
+            Look::Closer(factor) => self.magnify(self.insertion(), factor),
             Look::Taller(factor) => self.heighten(factor),
             Look::Whole(plain) => {
                 (self.zoom, self.scroll) = (1., 0.);
@@ -206,7 +206,7 @@ impl Studio {
     }
     fn set_density(&mut self, frames: f64) {
         let visible = frames * f64::from(self.zooming.width);
-        self.show_from(self.cursor as f64 - visible / 2., visible);
+        self.show_from(self.insertion() as f64 - visible / 2., visible);
     }
     fn heighten(&mut self, factor: f32) {
         self.zooming.tall = (self.zooming.tall * factor).clamp(*TALL.start(), *TALL.end());
@@ -369,7 +369,7 @@ impl Studio {
                     self.show_from(from.first, from.visible);
                     let factor = 2_f32.powf((way.x - way.y) / 30.);
                     if factor != 1. {
-                        self.magnify(self.cursor, factor);
+                        self.magnify(self.insertion(), factor);
                     }
                 }
                 _ => {}

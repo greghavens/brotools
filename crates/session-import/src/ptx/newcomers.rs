@@ -454,7 +454,7 @@ fn save_each(
     if !old.into_iter().any(|t| known(t.origin).is_some()) && !now.tracks.iter().any(comes) {
         return write_edits(raw, folder, chosen, project, now, earlier);
     }
-    let doc = Document::decode(raw)?;
+    let doc = Document::decode(raw)?.without_controls(earlier.bare);
     let before = assemble(&doc, folder, chosen, Place::Keep(project))?;
     // Tracks that an earlier save wrote are in the file it left.
     let ids = match earlier.last {

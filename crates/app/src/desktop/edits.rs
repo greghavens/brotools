@@ -760,7 +760,7 @@ impl Studio {
             self.editing.dialog = Some(edit_dialogs::Dialog::Locked(Box::new(Waiting {
                 action: again,
                 doc: self.doc.clone(),
-                cursor: self.cursor,
+                cursor: self.insertion(),
                 span: self.span.clone(),
                 selection: self.selection,
                 target: self.paste_target,
@@ -775,7 +775,7 @@ impl Studio {
             self.status = "Error · the session has changed. Try the edit again.".into();
             return;
         }
-        self.cursor = edit.cursor;
+        self.put_insertion(edit.cursor);
         self.span = edit.span;
         self.selection = edit.selection;
         self.paste_target = edit.target;
@@ -1152,14 +1152,14 @@ impl Studio {
                 };
                 for t in self.under_cursor()? {
                     if !own.iter().any(|c| c.0 == t) {
-                        let hit = top(&doc.tracks[t].clips, self.cursor);
+                        let hit = top(&doc.tracks[t].clips, self.insertion());
                         clips.extend(hit.map(|c| (t, c)));
                     }
                 }
                 if hidden(doc, &clips)? {
                     return Err(HIDDEN.into());
                 }
-                doc.separate_clips(&clips, self.cursor)?;
+                doc.separate_clips(&clips, self.insertion())?;
                 "Separated at the cursor".into()
             }
             Command::Move(track, clip, to) => {
@@ -1272,13 +1272,13 @@ impl Studio {
                     }
                     Cut::StartToInsertion | Cut::EndToInsertion => {
                         let tracks = self.under_cursor()?;
-                        let hit = |&t: &usize| Some((t, doc.top_clip(t, self.cursor)?));
+                        let hit = |&t: &usize| Some((t, doc.top_clip(t, self.insertion())?));
                         if hidden(doc, &tracks.iter().filter_map(hit).collect())? {
                             return Err(HIDDEN.into());
                         }
                         let to = match cut {
-                            Cut::StartToInsertion => Trim::StartTo(self.cursor),
-                            _ => Trim::EndTo(self.cursor),
+                            Cut::StartToInsertion => Trim::StartTo(self.insertion()),
+                            _ => Trim::EndTo(self.insertion()),
                         };
                         doc.trim_clips(&tracks, to)?;
                     }
@@ -1297,7 +1297,7 @@ impl Studio {
             }
             &Command::Fade(ahead) => {
                 let tracks = self.under_cursor()?;
-                let hit = |&t: &usize| Some((t, doc.top_clip(t, self.cursor)?));
+                let hit = |&t: &usize| Some((t, doc.top_clip(t, self.insertion())?));
                 let clips = tracks.iter().filter_map(hit).collect::<Clips>();
                 if clips.is_empty() {
                     return Err("place the cursor inside a clip".into());
@@ -1316,7 +1316,7 @@ impl Studio {
                         return Err(format!("{name} is frozen. Unfreeze it to edit it.").into());
                     }
                     let old = &mut doc.tracks[t].clips[c];
-                    let mut new = tools::fade_to(old, zone, self.cursor)?;
+                    let mut new = tools::fade_to(old, zone, self.insertion())?;
                     self.preferences.usual.shape(old, &mut new);
                     may_change(old, &new, self.editing.allow)?;
                     *old = new;
@@ -1324,7 +1324,7 @@ impl Studio {
                 "Faded".into()
             }
             Command::Crossfade => {
-                let at = Some(self.cursor);
+                let at = Some(self.insertion());
                 let tracks = self.under_cursor()?;
                 // Both sides of every pair, before either changes.
                 for &t in &tracks {
@@ -1509,7 +1509,7 @@ impl Studio {
                 }
             }
             Command::Sync => {
-                doc.set_sync_point(&self.under_cursor()?, self.cursor)?;
+                doc.set_sync_point(&self.under_cursor()?, self.insertion())?;
                 "Identified the sync point".into()
             }
             Command::Unsync => {
@@ -1772,7 +1772,7 @@ impl Studio {
         let derived = self.selection.is_some() || self.ranged() && !self.drawn();
         // The insertion point can be moved between tracks as well.
         let point = self.paste_target.filter(|_| self.selection.is_none());
-        let point = point.map(|t| tools::Span::new(t, self.cursor));
+        let point = point.map(|t| tools::Span::new(t, self.insertion()));
         let now = match &self.span {
             Some(span) => span.clone(),
             None => match self.area() {
@@ -1858,7 +1858,7 @@ impl Studio {
         self.paste_target = Some(first);
         self.board.pick(first);
         // While the session plays the cursor belongs to the playback.
-        if self.playback.is_none() || self.paused {
+        if self.rests() {
             self.run(Action::Place(span.range().start))?;
         }
         self.span = Some(span);
@@ -1868,19 +1868,19 @@ impl Studio {
     /// Where a paste goes: the range that is selected, or else the cursor, as it
     /// is drawn. While the session plays that moves on from where it was put.
     pub(super) fn paste_place(&self) -> Range<u64> {
-        let still = self.playback.is_none() || self.paused;
+        let still = self.rests();
         let range = self.span.as_ref().map(tools::Span::range);
         let range = range.filter(|r| still || !r.is_empty());
-        range.unwrap_or(self.cursor..self.cursor)
+        range.unwrap_or(self.insertion()..self.insertion())
     }
     /// An empty selection is the insertion point, which is where the cursor
     /// is. While the session plays the cursor belongs to the playback.
     pub(super) fn settle_point(&mut self) {
-        let still = self.playback.is_none() || self.paused;
+        let still = self.rests();
         if let Some(span) = self.span.as_ref().filter(|_| still)
             && span.range().is_empty()
         {
-            let at = self.cursor..self.cursor;
+            let at = self.insertion()..self.insertion();
             let to = tools::Span::over(span.tracks(), &at).in_lane(span.lane());
             self.zooming.toggle.carry_point(span, &to);
             self.span = Some(to);

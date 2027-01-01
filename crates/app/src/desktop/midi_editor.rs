@@ -1210,7 +1210,7 @@ impl Studio {
         let press = ui.interact(notes, ui.id().with("notes"), egui::Sense::click_and_drag());
         pane.paint(&p, &ed.hand, &tint, &label);
         did.extend(ed.hand.touch(ui, &press, &pane, ed.mode == Mode::Spot));
-        let play = x(self.editors.insertion(self.cursor, &bars));
+        let play = x(self.editors.insertion(self.shown_place(), &bars));
         let line = Stroke::new(1_f32, C::WHITE);
         ui.painter_at(below).vline(play, below.y_range(), line);
         ed.hover = pointer
@@ -1546,7 +1546,7 @@ impl Studio {
         }
         let red = C::from_rgb(254, 60, 60);
         ui.painter_at(field).vline(
-            x(self.editors.insertion(self.cursor, bars)),
+            x(self.editors.insertion(self.shown_place(), bars)),
             field.y_range(),
             (1., red),
         );
@@ -1939,19 +1939,12 @@ impl Studio {
         if press.clicked() {
             self.editors.silent = !self.editors.silent;
         }
-        for (left, name, art) in [
-            (381., "Mirrored MIDI Editing", "mirrored-midi"),
-            (
-                416.,
-                "Link Timeline and Edit Selection",
-                "link-timeline-edit",
-            ),
-        ] {
-            let place = at(o, 9., left, 20., 31.);
-            let help = format!("{name} · not available yet");
-            key(ui, place, Key::new(name, &help).enabled(false));
-            icons::mark(ui, place, art, LABEL.gamma_multiply(0.4));
-        }
+        let place = at(o, 9., 381., 20., 31.);
+        let name = "Mirrored MIDI Editing";
+        let help = format!("{name} · not available yet");
+        key(ui, place, Key::new(name, &help).enabled(false));
+        icons::mark(ui, place, "mirrored-midi", LABEL.gamma_multiply(0.4));
+        self.link_button(ui, at(o, 9., 416., 20., 31.));
     }
     fn midi_cursor(&self, ui: &mut egui::Ui, o: egui::Pos2, ed: &Editor) {
         well(ui, at(o, 9., 5., 22., 144.));
@@ -2001,7 +1994,7 @@ impl Studio {
         let (start, end) = match &ed.hand.span {
             Some(s) => (s.start, s.end),
             None => {
-                let now = self.editors.insertion(self.cursor, &bars);
+                let now = self.editors.insertion(self.insertion(), &bars);
                 (start.unwrap_or(now), end.unwrap_or(now))
             }
         };

@@ -1432,7 +1432,7 @@ impl Studio {
         let target = self.paste_target.ok_or("select a track first".into());
         let done = target.and_then(|onto| {
             let held = self.grip(self.clips_of_rows(&rows))?;
-            self.put_listed(&held, Some(onto), self.cursor)
+            self.put_listed(&held, Some(onto), self.insertion())
         });
         if let Err(e) = done {
             self.status = format!("Error · {e}");

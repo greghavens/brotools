@@ -422,7 +422,7 @@ mod tests {
         assert!(w.studio.auto_lanes.view(0).is_none());
         // With the Grabber a clip goes to the cursor.
         w.studio.tool = tools::Tool::Grab;
-        w.studio.cursor = 24_000;
+        w.studio.put_insertion(24_000);
         let at = w.at(0.5, 0, 0.5);
         w.frame(vec![Event::PointerMoved(at)]);
         for pressed in [true, false] {

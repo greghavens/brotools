@@ -1134,7 +1134,7 @@ impl Studio {
         self.sync.range = None;
         let at = if insertion {
             // It waits until the code comes there.
-            let range = self.time_range().filter(|_| !self.tape.mode.punches());
+            let range = self.timeline_range().filter(|_| !self.tape.mode.punches());
             let at = range.as_ref().map_or(self.cursor, |r| r.start);
             self.sync.range = range;
             if away(at) < LEAST.as_secs_f64() {
@@ -1228,13 +1228,17 @@ impl Studio {
         }
     }
     fn standing_for_others(&self) -> Told {
-        let plays = self.playback.is_some() && !self.paused;
+        // What a selection plays by itself is for nobody else.
+        let plays = self.playback.is_some() && !self.paused && self.alone.is_none();
         let live = self.tape.live.as_ref().map(live::Live::standing);
         Told {
             plays: plays && live.is_none_or(|l| l[1]),
             // What is counted or waited for ahead of it is no part of a recording.
             records: live.is_some_and(|l| l[0]),
-            cursor: self.cursor,
+            cursor: match self.alone {
+                Some(_) => self.sync.told.cursor,
+                None => self.cursor,
+            },
         }
     }
     /// Sends what the transport did since the last time. What finds no room is still owed,

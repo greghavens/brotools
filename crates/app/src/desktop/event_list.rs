@@ -471,9 +471,9 @@ impl Studio {
     }
     /// The insertion point as a tick. There is none ahead of the first bar.
     fn event_insertion(&self, bars: &Bars) -> Option<u64> {
-        let exact = self.editors.exact(self.cursor, bars);
-        let there = self.cursor >= bars.frame(0);
-        exact.or_else(|| there.then(|| bars.tick(self.cursor)))
+        let exact = self.editors.exact(self.insertion(), bars);
+        let there = self.insertion() >= bars.frame(0);
+        exact.or_else(|| there.then(|| bars.tick(self.insertion())))
     }
     /// The line at the insertion point.
     fn event_near(&self, table: &Table) -> Option<usize> {
@@ -635,7 +635,7 @@ impl Studio {
     fn heed_events(&mut self) {
         self.event_list.seen = self.event_seen();
         self.event_list.target_seen = self.paste_target;
-        self.event_list.cursor = self.stopped().then_some(self.cursor);
+        self.event_list.cursor = self.stopped().then_some(self.insertion());
     }
     /// Go where the Edit window went.
     fn follow_events(&mut self, track: usize) {
@@ -1912,7 +1912,7 @@ impl Studio {
         let bars = self.event_bars(doc);
         let how = self.event_how();
         let playing = self.playback.is_some() && !self.paused;
-        let now = table.reached(self.cursor, &bars);
+        let now = table.reached(self.shown_place(), &bars);
         let high = body.height();
         let (offset, count) = (self.event_list.offset, table.rows.len());
         let shown = |row: usize| {

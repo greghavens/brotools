@@ -47,9 +47,10 @@ pub(super) enum Press {
     },
     /// The last view of the tracks in use, or of all.
     Views(bool),
-    /// A key of this mode that has no command yet. It does nothing, rather
-    /// than what it does without the focus.
-    None,
+    /// Make the Edit selection that of the Timeline, or the other way round.
+    Match(bool),
+    /// Play the Edit selection, or that of the Timeline.
+    Play(bool),
 }
 /// The command of a key, with Shift or without.
 fn press(key: Key, shift: bool) -> Option<Press> {
@@ -101,7 +102,10 @@ fn press(key: Key, shift: bool) -> Option<Press> {
         },
         (Key::E, false) => Press::ZoomToggle,
         (Key::N, false) => Press::Follow,
-        (Key::O, false) => Press::None,
+        (Key::O, false) => Press::Match(false),
+        (Key::Num0, false) => Press::Match(true),
+        (Key::OpenBracket, false) => Press::Play(true),
+        (Key::CloseBracket, false) => Press::Play(false),
         _ => return None,
     })
 }
@@ -191,7 +195,7 @@ impl Studio {
             Press::Trim(cut) => Command::Trim(cut).into(),
             Press::Fade(ahead) => Command::Fade(ahead).into(),
             Press::Crossfade => Command::Crossfade.into(),
-            Press::Snap(to) => Command::Snap(to(self.cursor)).into(),
+            Press::Snap(to) => Command::Snap(to(self.insertion())).into(),
             Press::Track(how) => Action::Select(how),
             Press::Undo(again) => Action::Undo(again),
             Press::Copy(cut) if start => return self.copy_whole(cut),
@@ -209,11 +213,17 @@ impl Studio {
                 let turn = |i| self.do_lanes(i, auto_lanes::Do::LastView);
                 return tracks.into_iter().for_each(turn);
             }
+            Press::Match(true) => return self.edit_to_time(linking::Ends::Both),
+            Press::Match(false) => return self.time_to_edit(linking::Ends::Both),
+            Press::Play(true) => return self.play_edit(),
+            Press::Play(false) => return self.play_timeline(),
             Press::ZoomToggle => return self.look(zooming::Look::Toggle),
             Press::Follow => return self.follow_playback(!self.preferences.follows),
             Press::Show(ahead) => {
-                let range = self.time_range();
-                let range = range.or_else(|| Some(self.area().ok()?.span().range()));
+                // That of the Timeline, which a clip is as well while they are linked.
+                let clip = || Some(self.area().ok()?.span().range());
+                let clip = || clip().filter(|_| self.split.is_none());
+                let range = self.timeline_range().or_else(clip);
                 let range = range.unwrap_or(self.cursor..self.cursor);
                 return self.magnify(if ahead { range.start } else { range.end }, 1.);
             }
@@ -237,7 +247,6 @@ impl Studio {
                 self.status = "No timecode is coming in".into();
                 return;
             }
-            Press::None => return,
         };
         self.action(action);
     }

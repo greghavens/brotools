@@ -361,11 +361,14 @@ impl Studio {
         let part = self.part.take().map(|p| p.start..p.end.min(end));
         self.part = part.filter(|p| !p.is_empty());
         let past = |p: &Playback| p.ctrl.reached() >= end;
-        if self.playback.as_ref().is_some_and(past) {
+        if self.alone_is_over() {
+            self.leave_off("Stopped");
+        } else if self.playback.as_ref().is_some_and(past) {
             self.cursor = end;
             self.end_playback("End of session");
         }
         self.cursor = self.cursor.min(end);
+        self.clamp_split(end);
         self.dynamic.at = self.dynamic.at.min(end);
         self.ears.stale();
         self.prepare_again();
