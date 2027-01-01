@@ -1038,6 +1038,28 @@ fn a_groove_is_taken_kept_and_given_to_notes_and_clips() -> Result<()> {
     let file = dir.path().join("Grooves/Shuffle.brogroove");
     let groove = w.studio.editing.groove.clone().unwrap();
     assert_eq!(grooves::read(&file)?, *groove);
+    let root = dir.path().join("Grooves");
+    let nested = root.join("Drums/Live/Shuffle.brogroove");
+    let mut save = |name: &str| w.studio.keep_groove((*groove).clone(), Some(name));
+    save("Drums/Live/Shuffle")?;
+    assert_eq!(grooves::read(&nested)?, *groove);
+    for invalid in [
+        "Drums/Live/Shuffle",
+        "/Bad",
+        "../Bad",
+        "Drums//Bad",
+        "Drums/../Bad",
+        "One/Two/Three/Four/Five/Six/Seven/Eight/Nine/Bad",
+    ] {
+        assert!(save(invalid).is_err());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path(), root.join("Link"))?;
+        assert!(save("Link/Bad").is_err());
+        assert!(!dir.path().join("Bad.brogroove").exists());
+    }
+    assert_eq!(grooves::list(&root), [nested, file.clone()]);
     std::fs::write(&file, "{\"version\":1}")?;
     let told = grooves::read(&file).unwrap_err().to_string();
     assert_eq!(told, "the groove template “Shuffle”: it is damaged");
