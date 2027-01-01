@@ -76,7 +76,7 @@ impl Held {
 }
 
 /// Everything an instrument on this track plays, in order.
-/// Bends and wheels come so many frames later, as the notes do already.
+/// It comes so many frames later, or earlier below zero.
 pub fn cues(
     doc: &Session,
     track: usize,
@@ -92,6 +92,7 @@ pub fn cues(
     // Marks this far apart never take more memory than the cues themselves.
     let stride = most.max(64);
     let mut out = Vec::with_capacity(notes.len() * 2);
+    let place = |frame: u64| i128::from(frame) + i128::from(later);
     for (id, note) in notes.iter().enumerate().filter(|(_, n)| n.stop > n.start) {
         let id = u32::try_from(id)?;
         let on = Act::On {
@@ -100,14 +101,8 @@ pub fn cues(
             key: note.key,
             velocity: note.velocity,
         };
-        out.push(Cue {
-            frame: note.start,
-            act: on,
-        });
-        out.push(Cue {
-            frame: note.stop,
-            act: Act::Off { id },
-        });
+        out.push((place(note.start), on));
+        out.push((place(note.stop), Act::Off { id }));
     }
     for event in doc.tracks[track].midi.iter().flat_map(|m| m.events.iter()) {
         let channel = event.status & 15;
@@ -119,26 +114,29 @@ pub fn cues(
             (11, &[1, value]) => Act::Wheel(channel, f32::from(value) / 127.),
             _ => continue,
         };
-        out.push(Cue {
-            frame: score
-                .frame_at_tick(event.tick)?
-                .saturating_add_signed(later),
-            act,
-        });
+        out.push((place(score.frame_at_tick(event.tick)?), act));
     }
     // Ends come first, so a repeated key starts afresh.
-    out.sort_by_key(|c| {
-        let order = match c.act {
+    out.sort_by_key(|&(frame, act)| {
+        let order = match act {
             Act::Off { .. } => 0,
             Act::On { .. } | Act::Beat { .. } => 2,
             _ => 1,
         };
-        (c.frame, order)
+        (frame, order)
     });
+    // What is ahead of the session is found there as by playing from its middle.
+    let mut held = Held::default();
+    let ahead = out.partition_point(|c| c.0 < 0);
+    out.drain(..ahead).for_each(|c| held.take(c.1));
     // Of several moves of one controller at one moment only the last counts.
     let mut last = [None::<usize>; 32];
     let mut cues = Vec::<Cue>::with_capacity(out.len());
-    for cue in out {
+    for (frame, act) in out {
+        let cue = Cue {
+            frame: u64::try_from(frame)?,
+            act,
+        };
         if cues.last().is_some_and(|c| c.frame != cue.frame) {
             last = [None; 32];
         }
@@ -162,7 +160,6 @@ pub fn cues(
         let name = &doc.tracks[track].name;
         return Err(format!("too many notes at one moment on {name}").into());
     }
-    let mut held = Held::default();
     let mut marks = Vec::with_capacity(cues.len() / stride + 1);
     for (i, cue) in cues.iter().enumerate() {
         if i % stride == 0 {

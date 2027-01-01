@@ -8,6 +8,7 @@ mod assets;
 pub mod audiosuite;
 pub use assets::{file_sha256, publish_folder, sha256};
 mod automation;
+mod backups;
 pub use automation::{Curves, Delays, GainPoint, MutePoint, PanPoint, Points};
 mod clip_gain;
 pub use clip_gain::{Bypassed, CopiedGain};
@@ -137,7 +138,7 @@ pub use trim::{Edge, Trim};
 pub mod video;
 pub use video::{Cut, Shot, Video};
 mod wav;
-pub use editor::{History, MediaPool, Mixer, Reserved, Step, prune_backups, replace_file};
+pub use editor::{History, MediaPool, Mixer, Reserved, Step, replace_file, replace_keeping};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -496,7 +497,7 @@ impl Session {
         // An inactive clip may be the one that knows the identity of a file.
         let files = assets::listed(self)?;
         // What is inactive still takes its time.
-        let end = self.end()?;
+        let end = self.heard_end(pool.midi_offset)?;
         let heard = self.heard()?;
         let mut player = heard.plan_heard(path, pool, audition, &files, end)?;
         if let std::borrow::Cow::Owned(_) = self.hushed()? {
@@ -567,23 +568,22 @@ impl Session {
         let mut room = plugins::ROOM;
         let mut parts = Vec::with_capacity(self.tracks.len());
         let mut end = end;
-        // The last notes are heard to their ends.
-        if later > 0 && self.tracks.iter().any(|t| t.midi.is_some()) {
-            end = end.saturating_add_signed(later);
-        }
         for (index, t) in self.tracks.iter().enumerate() {
             let (notes, cues) = self.perform(index, &score, &scales, &mut room, later)?;
             parts.push(cues);
             for note in &notes {
+                let Some((place, age)) = moved(note, later) else {
+                    continue;
+                };
                 regions.push(Region {
                     source: Source::Synth(instrument.voice(
                         note,
                         self.sample_rate,
                         t.midi.as_ref().ok_or("instrument missing")?.patch,
                     )),
-                    start: note.start,
-                    stop: note.stop,
-                    offset: 0,
+                    start: place.start,
+                    stop: place.end,
+                    offset: age,
                     track: index,
                     gain: 1.,
                     fades: None,
@@ -766,7 +766,44 @@ impl Session {
         }
         Ok(())
     }
-    /// Notes for the built-in voice of a track, or for its own instrument. They
+    /// The notes of a track as they are played, where they are written.
+    fn played_notes(
+        &self,
+        track: usize,
+        score: &midi::Score,
+        scales: &[(u64, u16)],
+        room: &mut usize,
+    ) -> Result<Vec<midi::Note>> {
+        if !self.is_active(track) {
+            return Ok(vec![]);
+        }
+        let inserts = &self.tracks[track].inserts;
+        let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
+        plugins::sequenced(inserts, notes, score, room)
+    }
+    /// Where the notes of each track sound if they come so many frames later, or
+    /// earlier below zero.
+    fn note_places(&self, later: i64) -> Result<Vec<Vec<std::ops::Range<u64>>>> {
+        let score = midi::Score::compile(self)?;
+        let scales = score.scales(self)?;
+        let mut room = plugins::ROOM;
+        let places = |i| {
+            let notes = self.played_notes(i, &score, &scales, &mut room)?;
+            let places = notes.iter().filter_map(|n| moved(n, later));
+            Ok(places.map(|p| p.0).collect())
+        };
+        (0..self.tracks.len()).map(places).collect()
+    }
+    /// Where the session ends, or the last of its notes if they come so much later.
+    pub fn heard_end(&self, later: i64) -> Result<u64> {
+        let end = self.end()?;
+        if later <= 0 {
+            return Ok(end);
+        }
+        let notes = self.heard()?.played()?.note_places(later)?;
+        Ok(notes.iter().flatten().map(|n| n.end).fold(end, u64::max))
+    }
+    /// Notes for the built-in voice of a track, or cues for its own instrument, which
     /// come so many frames later, or earlier below zero.
     fn perform(
         &self,
@@ -780,16 +817,7 @@ impl Session {
             return Ok(Default::default());
         }
         let inserts = &self.tracks[track].inserts;
-        let notes = plugins::perform(inserts, &score.notes[track], scales, room)?;
-        let mut notes = plugins::sequenced(inserts, notes, score, room)?;
-        if later != 0 {
-            for note in &mut notes {
-                note.start = note.start.saturating_add_signed(later);
-                note.stop = note.stop.saturating_add_signed(later);
-            }
-            // These would be over before the session begins.
-            notes.retain(|n| n.stop > n.start);
-        }
+        let notes = self.played_notes(track, score, scales, room)?;
         if inserts.iter().any(plugins::Insert::plays) {
             return Ok((vec![], plugins::cues(self, track, &notes, score, later)?));
         }
@@ -825,6 +853,14 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Where a note sounds that comes so many frames later, and how much of it is over by
+/// then. None for one that ends ahead of the session.
+fn moved(note: &midi::Note, later: i64) -> Option<(std::ops::Range<u64>, u64)> {
+    let place = note.start.saturating_add_signed(later)..note.stop.saturating_add_signed(later);
+    let ahead = later.min(0).unsigned_abs();
+    (!place.is_empty()).then_some((place, ahead.saturating_sub(note.start)))
 }
 
 fn validate_region(t: &Track, c: &Clip, len: u64) -> Result<u64> {

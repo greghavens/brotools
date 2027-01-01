@@ -157,7 +157,7 @@ impl Session {
             options.tracks.extend(self.sides(i));
         }
         let options = &options;
-        let range = self.audible(options.range.as_ref())?;
+        let range = self.audible(options.range.as_ref(), pool.midi_offset)?;
         let mut jobs = Vec::new();
         for &i in &options.tracks {
             let track = self.source(i)?;
@@ -190,11 +190,11 @@ impl Session {
         }
     }
     /// The part of a selection that lies inside the session.
-    pub(super) fn audible(&self, range: Option<&Range<u64>>) -> Result<Option<Range<u64>>> {
+    fn audible(&self, range: Option<&Range<u64>>, later: i64) -> Result<Option<Range<u64>>> {
         let Some(range) = range else {
             return Ok(None);
         };
-        let range = range.start..range.end.min(self.end()?);
+        let range = range.start..range.end.min(self.heard_end(later)?);
         if range.is_empty() {
             return Err("select a range inside the session first".into());
         }
@@ -305,7 +305,7 @@ impl Session {
         watch: &Watch,
     ) -> Result<Vec<NewFile>> {
         let base = render::base(&options.name)?;
-        let range = self.audible(options.range.as_ref())?;
+        let range = self.audible(options.range.as_ref(), pool.midi_offset)?;
         let mut jobs = Vec::new();
         for (n, &i) in options.tracks.iter().enumerate() {
             let track = self.source(i)?;
