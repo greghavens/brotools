@@ -78,7 +78,7 @@ fn transport(at: u8, spot: &Spot, rate: f64) -> TransportEvent {
 fn sound(own: &Strike, hears: Hears, to: &mut EventBuffer) {
     let (at, channel, key) = (own.at.into(), own.channel.into(), own.key.into());
     let one = || Pckn::from_raw(0, channel, key, (own.id & i32::MAX as u32) as i32);
-    let value = f64::from(own.value);
+    let value = f64::from(own.part());
     let midi = own.midi().filter(|_| hears.midi);
     let express = |kind, pckn, value| NoteExpressionEvent::new(at, pckn, kind, value);
     let all = Pckn::from_raw(0, channel, -1, -1);
@@ -91,11 +91,15 @@ fn sound(own: &Strike, hears: Hears, to: &mut EventBuffer) {
         }
         _ if !hears.clap => {}
         // Two semitones up or down, as usual.
-        What::Bend => to.push(&express(NoteExpressionType::Tuning, all, value * 2.)),
-        What::Press => to.push(&express(NoteExpressionType::Pressure, all, value / 127.)),
+        What::Bend => to.push(&express(
+            NoteExpressionType::Tuning,
+            all,
+            f64::from(own.bend()) * 2.,
+        )),
+        What::Press => to.push(&express(NoteExpressionType::Pressure, all, value)),
         What::Touch => {
             let key = Pckn::from_raw(0, channel, key, -1);
-            to.push(&express(NoteExpressionType::Pressure, key, value / 127.));
+            to.push(&express(NoteExpressionType::Pressure, key, value));
         }
         _ => {}
     }
@@ -183,7 +187,8 @@ impl Clap {
             side: None,
             fails: 0,
             news: Vec::with_capacity(KNOBS),
-            events: EventBuffer::with_capacity(EVENTS),
+            // All that can be set and told of one block.
+            events: EventBuffer::with_capacity(KNOBS + EVENTS + ROOM),
             moves: Vec::with_capacity(EVENTS),
             notes: Vec::with_capacity(ROOM),
             hears: ready.hears,
@@ -440,7 +445,7 @@ impl Unit for Clap {
     fn strike(&mut self, own: &Strike) {
         self.notes.push(*own);
     }
-    fn knows_pedal(&self) -> bool {
+    fn knows_pedal(&self, _: u8) -> bool {
         self.hears.midi || !self.hears.clap
     }
     fn run(&mut self, audio: &mut [Frame; BLOCK]) -> Result<()> {
