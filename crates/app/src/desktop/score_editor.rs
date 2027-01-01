@@ -384,6 +384,11 @@ impl Pages {
         }
         let last = staves.iter().filter_map(|s| s.edges.last()).max();
         let last = last.map_or(1, |end| all.partition_point(|b| b.at < *end).max(1));
+        let labels = all
+            .iter()
+            .rposition(|bar| !bar.chords.is_empty())
+            .map_or(0, |i| i + 1);
+        let last = last.max(labels);
         let cut = tick < end || last > MOST_BARS;
         let count = if seen.ended { last } else { last + EMPTY };
         all.truncate(count.min(MOST_BARS));
