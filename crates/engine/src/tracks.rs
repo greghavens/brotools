@@ -501,6 +501,7 @@ impl Session {
                 track.routing.sends.clear();
                 track.routing.output = None;
                 track.gain_points = Default::default();
+                track.set_trim_points(Default::default());
                 track.pan_points = Default::default();
                 track.mute_points = Default::default();
                 continue;
@@ -1386,6 +1387,7 @@ fn one_sided(track: &Track, files: &BTreeMap<&Path, bool>, depth: PanDepth) -> [
             if right && send.pan.is_some_and(|p| p.right.is_none()) {
                 send.gain = 0.;
                 send.gain_points = Default::default();
+                send.trim_points = Default::default();
                 if let Some(still) = &mut send.still {
                     still.gain = 0.;
                 }
