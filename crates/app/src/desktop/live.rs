@@ -133,6 +133,7 @@ pub(super) struct Live {
     ctrl: Arc<Control>,
     /// What keyboards hold ends with the take, however long its files need.
     thru: thru::Thru,
+    mouth: midi_out::Mouth,
     lanes: Vec<Lane>,
     /// The tracks that record keyboards.
     pub keys: KeyLanes,
@@ -194,6 +195,7 @@ impl Live {
             }
             self.ctrl.command.store(PAUSE, SeqCst);
             self.thru.hush();
+            self.mouth.hush();
         }
     }
     /// The Record button or its key, with these tracks armed.
@@ -1001,6 +1003,8 @@ impl Studio {
             player => player?,
         };
         player.set_loop(range.filter(|_| looped))?;
+        // Equipment plays what the take is heard with.
+        let backing = rest.spoken()?;
         let records = Arc::new(brotools_engine::TakeSpan::default());
         player.record(&records);
         if rolled && !looped && length.is_some() {
@@ -1090,6 +1094,7 @@ impl Studio {
             take: Some(take),
             ctrl: playback.ctrl.clone(),
             thru: self.inputs.thru.clone(),
+            mouth: self.midi_out.mouth.clone(),
             lanes: lanes.collect(),
             keys,
             records,
@@ -1116,6 +1121,7 @@ impl Studio {
             written: None,
         });
         let stamp = playback.stamp;
+        self.midi_out.take_up(backing);
         self.playback = Some(playback);
         self.paused = false;
         self.aside = false;
