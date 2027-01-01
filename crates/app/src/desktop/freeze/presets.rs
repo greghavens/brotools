@@ -113,32 +113,29 @@ impl Freezer {
 }
 impl Studio {
     pub(super) fn mix_presets(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui|{
-ui.label("Presets");
-for (i,key) in [Button::Num1,Button::Num2,Button::Num3,Button::Num4,Button::Num5].into_iter().enumerate(){
-let slot=&self.preferences.bounce[i];
-let n=(i+1).to_string();
-let pressed=ui.button(&n).on_hover_text(if slot.is_some(){"Recall · Ctrl-click to replace"}else{"Empty · Ctrl-click to save"}).clicked();
-let shortcut=ui.input_mut(|s|{
-let hit=|e:&egui::Event|matches!(e,egui::Event::Key{key:k,pressed:true,repeat:false,modifiers,..} if *k==key && start::exact(*modifiers,start::START));
-let found=s.events.iter().any(hit);
-s.events.retain(|e|!hit(e));found
-});
-if pressed && ui.input(|s|s.modifiers.command){
-let p=self.freezer.preset();
-match serde_json::to_value(&p){
-Ok(value)=>{self.keep_preference("bounce",&n,value);self.preferences.bounce[i]=Some(p);}
-Err(e)=>self.status=format!("Cannot save bounce preset · {e}"),
-}
-}else if (pressed || shortcut) && let Some(p)=slot{
-self.status=match self.freezer.recall(p){
-Ok(true)=>format!("Bounce preset {n}"),
-Ok(false)=>format!("Bounce preset {n} · unavailable sources or location kept unchanged"),
-Err(e)=>format!("Error · {e}"),
-};
-}
-}
-});
+        let occupied = self.preferences.bounce.each_ref().map(Option::is_some);
+        let Some((i, store)) = preferences::preset_buttons(ui, occupied) else {
+            return;
+        };
+        let n = (i + 1).to_string();
+        if store {
+            let p = self.freezer.preset();
+            match serde_json::to_value(&p) {
+                Ok(value) => {
+                    self.keep_preference("bounce", &n, value);
+                    self.preferences.bounce[i] = Some(p);
+                }
+                Err(e) => self.status = format!("Cannot save bounce preset · {e}"),
+            }
+        } else if let Some(p) = &self.preferences.bounce[i] {
+            self.status = match self.freezer.recall(p) {
+                Ok(true) => format!("Bounce preset {n}"),
+                Ok(false) => {
+                    format!("Bounce preset {n} · unavailable sources or location kept unchanged")
+                }
+                Err(e) => format!("Error · {e}"),
+            };
+        }
     }
 }
 
