@@ -621,6 +621,18 @@ mod tests {
         w.studio.show.markers = false;
         assert_eq!(lines(&mut w), 0);
         let mut w = tools::tests::Window::new()?;
+        let name = w.studio.doc.as_ref().unwrap().tracks[0].name.clone();
+        w.studio.marker_at(12000, Some(name));
+        let labels = |w: &mut tools::tests::Window| {
+            w.shapes(vec![])
+                .iter()
+                .filter(|s| matches!(s,egui::Shape::Text(t) if t.galley.text()=="Marker 1"))
+                .count()
+        };
+        assert_eq!(labels(&mut w), 1);
+        w.studio.show.markers = false;
+        assert_eq!(labels(&mut w), 0);
+        let mut w = tools::tests::Window::new()?;
         let double = |w: &mut tools::tests::Window, pos, held| {
             w.time += 0.4;
             w.frame(vec![Event::PointerMoved(pos)]);
