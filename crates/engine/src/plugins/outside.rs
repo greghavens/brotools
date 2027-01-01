@@ -103,7 +103,11 @@ pub trait Hosts: Send + Sync {
     fn hardware(&self, path: &HardwarePath, place: &Place) -> Hosted {
         Absent::hosted(no_hardware(&path.name, place.track))
     }
-    /// Changes with everything that a player would have to be made anew for.
+    /// Interface generation, independent of the plug-in host.
+    fn hardware_stamp(&self) -> u32 {
+        0
+    }
+    /// Changes with the plug-ins that require a player to be made anew.
     fn stamp(&self) -> u64 {
         0
     }
