@@ -3844,6 +3844,7 @@ impl Studio {
                     loops: self.cycle.enabled,
                     view: self.auto_lanes.view(i),
                     warps: self.warps.shows(doc, i),
+                    analysis: self.warps.analysing(doc, i),
                 };
                 let ask = ui
                     .push_id(("track", i), |ui| {
@@ -3964,7 +3965,8 @@ impl Studio {
                 if self.drag.is_none() && !noted {
                     let tool = self.tool;
                     let pencil = tool == tools::Tool::Pencil
-                        && start::exact(start::pressed_with(ui.ctx()), start::START);
+                        && (self.warps.analysing(doc, i)
+                            || start::exact(start::pressed_with(ui.ctx()), start::START));
                     let hand = detective::Hand {
                         touch: &touch,
                         grabs: &|at| {
@@ -3976,7 +3978,7 @@ impl Studio {
                         rate: sample_rate,
                     };
                     let clip = |at| find(at).map(|h| h.0);
-                    let (meant, edit) = self.warps.touch(doc, i, clip, &hand);
+                    let (meant, edit) = self.warps.touch(doc, i, clip, &hand, pencil);
                     noted |= meant;
                     warped = edit.or(warped);
                 }
