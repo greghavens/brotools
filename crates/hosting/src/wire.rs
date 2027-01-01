@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -301,8 +301,10 @@ impl Default for Block {
     }
 }
 /// How the plug-in's own window is to be shown.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Show {
+    /// Every opening and closing has one, and each is larger than the last.
+    pub number: u64,
     pub title: String,
     /// The window of Bro Tools that it floats above, as its system numbers it. Zero if
     /// nobody knows that.
@@ -356,8 +358,10 @@ pub enum Ask {
     End,
     /// Opens its own window, or brings it to the front.
     Show(Show),
-    /// Closes that.
-    Hide,
+    /// Closes that. It is answered with the same number, whether there was one or not.
+    Hide(u64),
+    /// Another plays it from the next block on. What automation has moved goes back.
+    Anew,
 }
 /// What a plug-in wants to be given back when it is opened again.
 #[derive(Clone, Debug, PartialEq)]
@@ -394,7 +398,7 @@ pub enum Answer {
     /// All controls anew, as they are others now.
     Knobs(Vec<Knob>),
     /// Its own window has come or gone.
-    Window(Pane),
+    Window(u64, Pane),
     /// A hand has moved something in there.
     Hand(HandMove),
     /// What a file has, see `clap::Told`.
@@ -720,11 +724,13 @@ impl Ask {
             Self::Save(number) => send(to, 4, |all| all.extend(number.to_le_bytes())),
             Self::End => send(to, 5, |_| {}),
             Self::Show(show) => send(to, 6, |all| {
+                all.extend(show.number.to_le_bytes());
                 all.extend(show.above.to_le_bytes());
                 all.extend(show.scale.to_le_bytes());
                 all.extend(short(&show.title));
             }),
-            Self::Hide => send(to, 7, |_| {}),
+            Self::Hide(number) => send(to, 7, |all| all.extend(number.to_le_bytes())),
+            Self::Anew => send(to, 8, |_| {}),
         }
     }
     pub fn read(from: &mut impl Read) -> Result<Self> {
@@ -733,8 +739,9 @@ impl Ask {
             2 => length == AUDIO + PLACES + RIDES,
             3 => length == EDIT,
             4 => length == 8,
-            5 | 7 => length == 0,
-            6 => (12..=12 + TEXT).contains(&length),
+            5 | 8 => length == 0,
+            6 => (20..=20 + TEXT).contains(&length),
+            7 => length == 8,
             _ => false,
         };
         let (kind, body) = Body::read(from, fits)?;
@@ -764,18 +771,20 @@ impl Ask {
             4 => Self::Save(u64::from_le_bytes(body.part(0)?)),
             5 => Self::End,
             6 => {
-                let scale = f32::from_le_bytes(body.part(8)?);
+                let scale = f32::from_le_bytes(body.part(16)?);
                 Self::Show(Show {
-                    above: u64::from_le_bytes(body.part(0)?),
+                    number: u64::from_le_bytes(body.part(0)?),
+                    above: u64::from_le_bytes(body.part(8)?),
                     scale: if scale.is_finite() {
                         scale.clamp(0.5, 8.)
                     } else {
                         1.
                     },
-                    title: body.text(12)?,
+                    title: body.text(20)?,
                 })
             }
-            7 => Self::Hide,
+            7 => Self::Hide(u64::from_le_bytes(body.part(0)?)),
+            8 => Self::Anew,
             _ => {
                 let (id, value) = body.value(0)?;
                 Self::Set(id, value, u64::from_le_bytes(body.part(SET)?))
@@ -884,7 +893,8 @@ impl Answer {
                 put_value(all, (*id, *value));
                 all.extend(edit.to_le_bytes());
             }),
-            Self::Window(pane) => send(to, 9, |all| {
+            Self::Window(number, pane) => send(to, 9, |all| {
+                all.extend(number.to_le_bytes());
                 let (kind, why) = match pane {
                     Pane::Closed => (0, ""),
                     Pane::Coming => (1, ""),
@@ -922,7 +932,7 @@ impl Inbox {
                 5 => (HEAD..=HEAD + PART).contains(&length),
                 7 => length == EDIT,
                 8 => length == 0,
-                9 => (1..=1 + TEXT).contains(&length),
+                9 => (9..=9 + TEXT).contains(&length),
                 10 => length == 1 + SET,
                 _ => false,
             };
@@ -944,12 +954,15 @@ impl Inbox {
                     Answer::Moved(id, value, u64::from_le_bytes(body.part(SET)?))
                 }
                 8 => Answer::Done,
-                9 => Answer::Window(match body.part(0)? {
-                    [0] => Pane::Closed,
-                    [1] => Pane::Coming,
-                    [2] => Pane::Open,
-                    _ => Pane::None(body.text(1)?),
-                }),
+                9 => {
+                    let pane = match body.part(8)? {
+                        [0] => Pane::Closed,
+                        [1] => Pane::Coming,
+                        [2] => Pane::Open,
+                        _ => Pane::None(body.text(9)?),
+                    };
+                    Answer::Window(u64::from_le_bytes(body.part(0)?), pane)
+                }
                 10 => {
                     let (id, value) = body.value(1)?;
                     Answer::Hand(match body.part(0)? {
