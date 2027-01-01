@@ -304,9 +304,16 @@ fn ports(facts: &Facts, of: &Term) -> Result<Vec<Port>> {
             return Err(format!("two of its ports are called {symbol}").into());
         }
         let optional = is("connectionOptional");
+        let position = named(
+            "http://lv2plug.in/ns/ext/atom#supports",
+            "http://lv2plug.in/ns/ext/time#Position",
+        );
+        let wanted = position && input && room <= EVENTS;
         let kind = match kind {
             // It is left alone, wherever it leads.
-            None | Some(Kind::Events(_)) if optional => Kind::Events(0),
+            None | Some(Kind::Events(_)) if optional && !(wanted && kind.is_some()) => {
+                Kind::Events(0)
+            }
             Some(Kind::Events(room)) if room > EVENTS => {
                 return Err(format!("its port {symbol} asks for {room} bytes").into());
             }
@@ -347,10 +354,7 @@ fn ports(facts: &Facts, of: &Term) -> Result<Vec<Port>> {
                 .take(LONG)
                 .collect(),
             aside: is("isSideChain") || aside,
-            place: named(
-                "http://lv2plug.in/ns/ext/atom#supports",
-                "http://lv2plug.in/ns/ext/time#Position",
-            ),
+            place: position,
             latency: is("reportsLatency") || for_host("latency"),
             least,
             most,

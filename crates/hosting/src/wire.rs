@@ -163,10 +163,11 @@ impl Places {
         self.count = 0;
     }
     pub fn note(&mut self, at: usize, spot: Spot) {
-        let used = &mut self.all[..self.count.into()];
-        let same = used.last().is_some_and(|l| usize::from(l.0) == at);
-        if !same && usize::from(self.count) < SPOTS {
-            self.count += 1;
+        let same = self.all().last().is_some_and(|l| usize::from(l.0) == at);
+        match usize::from(self.count) {
+            _ if same => {}
+            SPOTS => self.all.rotate_left(1),
+            _ => self.count += 1,
         }
         self.all[usize::from(self.count) - 1] = (at as u8, spot);
     }
