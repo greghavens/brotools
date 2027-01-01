@@ -621,7 +621,8 @@ impl Session {
 
         if let Some(graph) = graph.as_mut().filter(|g| g.processed) {
             let beats = self.beats(&score, end)?;
-            graph.attach(&parts, &plugins::beats(&beats));
+            let paces = plugins::paces(&self.paces(&score, end)?);
+            graph.attach(&parts, &plugins::beats(&beats), &paces);
             for (i, t) in self.tracks.iter().enumerate() {
                 let files = t.inserts.iter().filter(|i| i.convolves());
                 let files = files
@@ -699,6 +700,14 @@ impl Session {
     fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
         match self.has_clicks() {
             true => score.beats(self, end),
+            false => Ok(vec![]),
+        }
+    }
+    /// What follows the tempo goes by these, if there is anything that does.
+    fn paces(&self, score: &midi::Score, end: u64) -> Result<Vec<midi::Beat>> {
+        let mut all = self.tracks.iter().flat_map(|t| &t.inserts);
+        match all.any(plugins::Insert::follows_tempo) {
+            true => score.each_beat(self, end),
             false => Ok(vec![]),
         }
     }
@@ -792,6 +801,7 @@ impl Session {
         let score = midi::Score::compile(&heard)?;
         let scales = score.scales(&heard)?;
         heard.beats(&score, end)?;
+        heard.paces(&score, end)?;
         let mut room = plugins::ROOM;
         for i in 0..heard.tracks.len() {
             heard.perform(i, &score, &scales, &mut room)?;
