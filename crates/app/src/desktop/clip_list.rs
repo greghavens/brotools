@@ -1,6 +1,8 @@
 //! The Clip List: its rows, the menu at its head, and dragging clips from it
 //! to tracks.
 use super::*;
+#[path = "fit_listed.rs"]
+mod fit_listed;
 use brotools_engine::{Clip, Laying, Noted, Row, Seat};
 use egui::{Button, Key, RichText};
 use skin::*;
@@ -133,6 +135,8 @@ type Outline = std::result::Result<Vec<Seat>, String>;
 #[derive(Default)]
 pub(super) struct Held {
     pub clips: Vec<(Clip, bool)>,
+    /// Duration of the row where the drag began, before list ordering.
+    anchor: Option<u64>,
     /// They are files that the session does not have yet.
     pub files: bool,
     /// The session is to have copies of these.
@@ -156,6 +160,7 @@ impl Held {
     pub fn linked(&self) -> Self {
         Self {
             clips: self.clips.clone(),
+            anchor: self.anchor,
             files: self.files,
             copies: false,
             converts: self.converts,
@@ -740,6 +745,7 @@ impl Studio {
         let with_width = |c: Clip| Ok((c.off_track(), c.is_wide(&self.path)?));
         Ok(Held {
             clips: clips.into_iter().map(with_width).collect::<Result<_>>()?,
+            anchor: None,
             files: false,
             copies: false,
             converts: false,
@@ -877,6 +883,7 @@ impl Studio {
         ui.spacing_mut().item_spacing.y = gap;
         if let Some((n, on)) = held {
             // All that is selected comes along, in the order of the list.
+            let anchor = rows[n].row.frames;
             let along = match on {
                 true => self.listed_rows(),
                 false => BTreeSet::from([rows[n].row.clone()]),
@@ -884,7 +891,10 @@ impl Studio {
             // A fader that was moved is an edit of its own ahead of this.
             self.commit_pending_mix();
             match self.grip(self.clips_of_rows(&along)) {
-                Ok(held) => self.held_clips = held,
+                Ok(mut held) => {
+                    held.anchor = Some(anchor);
+                    self.held_clips = held;
+                }
                 Err(e) => self.status = format!("Error · {e}"),
             }
         }
@@ -1524,7 +1534,19 @@ impl Studio {
                 studio.status = format!("Error · {why}");
             }
         };
-        let landing = if aligned {
+        let fit = if !self.held_clips.files
+            && start::exact(keys, egui::Modifiers::COMMAND | egui::Modifiers::ALT)
+        {
+            match self.fit_plan(onto) {
+                Ok(plan) => Some(plan),
+                Err(e) => return refuse(ui, self, &e.to_string()),
+            }
+        } else {
+            None
+        };
+        let landing = if let Some(plan) = &fit {
+            plan.seats[0].at
+        } else if aligned {
             let cursor = self.insertion();
             let selection = self.time_range().unwrap_or(cursor..cursor);
             if keys.command {
@@ -1556,7 +1578,9 @@ impl Studio {
         } else {
             to.1
         };
-        self.plan_outline(onto, landing);
+        if fit.is_none() {
+            self.plan_outline(onto, landing);
+        }
         if aligned
             && self.mode == tools::Mode::Shuffle
             && let Some((_, Ok(seats))) = &self.held_clips.outline
@@ -1578,7 +1602,11 @@ impl Studio {
             let edge = Stroke::new(2_f32, ink);
             p.rect_stroke(ghost, 0., edge, egui::StrokeKind::Inside);
         };
-        match self.held_clips.outline.as_ref().map(|o| &o.1) {
+        let outline = fit
+            .as_ref()
+            .map(|p| Ok(&p.seats))
+            .or_else(|| self.held_clips.outline.as_ref().map(|o| o.1.as_ref()));
+        match outline {
             Some(Ok(seats)) => {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 for seat in seats {
@@ -1607,7 +1635,13 @@ impl Studio {
             return;
         }
         let held = self.put_down(ui.ctx());
-        self.let_go_of(held, onto, landing);
+        if let Some(plan) = fit {
+            if let Err(e) = self.fit_listed(held, plan) {
+                self.status = format!("Error · {e}");
+            }
+        } else {
+            self.let_go_of(held, onto, landing);
+        }
     }
     /// Escape gives up a drag, and so does an edit that took place meanwhile.
     fn check_held(&mut self, ctx: &egui::Context) {
