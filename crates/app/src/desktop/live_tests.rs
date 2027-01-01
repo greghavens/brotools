@@ -2050,8 +2050,10 @@ fn a_cancelled_pass_returns_to_its_start_and_not_to_the_pre_roll() -> Result<()>
         if punched {
             punch(&mut desk, 20)?;
         }
+        let marker = desk.studio.dynamic.at;
         desk.studio.run(Action::Cancel)?;
         desk.land();
+        assert_eq!(desk.studio.dynamic.at, marker, "{follows} {punched}");
         assert_eq!(desk.studio.status == "Recording canceled", punched);
         assert_eq!(desk.studio.cursor, 10_000, "{follows} {punched}");
         // A mere Stop follows, also without a punch.

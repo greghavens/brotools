@@ -897,6 +897,7 @@ impl Studio {
     }
     /// One operation back, or on. Returns whether there was one.
     fn step(&mut self, redo: bool) -> Result<bool> {
+        self.end_hands(|_| true);
         // This can close a pass, which is an operation then.
         self.break_rides();
         let done = self.history.done();
@@ -1016,6 +1017,14 @@ impl Studio {
             return Err(live::BUSY.into());
         }
         doc.mark_clips();
+        // Other settings for plug-ins that are open, and nothing else. They play on.
+        // Where that could not be heard or waited for they are opened anew.
+        let goes = !self.takes() && (!self.paused || self.ears.is_quiet());
+        let laid = (goes && self.path == path && !self.editing.replaces)
+            .then(|| self.hosts.plugs().zip(self.doc.as_ref()))
+            .flatten()
+            .and_then(|(plugs, old)| plugs.lays(old, &doc));
+        let laid = laid.and_then(|places| Some((self.others_at_rest(&doc, &places)?, places)));
         let steady = std::mem::take(&mut self.editing.steady);
         let carry = std::mem::take(&mut self.editing.carry);
         let replaces = std::mem::take(&mut self.editing.replaces) || self.path != path;
@@ -1044,7 +1053,11 @@ impl Studio {
             old.recolored(&doc)
                 && places.filter(|(i, p)| *p == Some(*i)).count() == doc.tracks.len()
         };
-        if !replaces && self.doc.as_ref().is_some_and(still) {
+        if let (Some((rests, places)), Some(plugs), Some(old)) = (&laid, &plugs, &self.doc) {
+            plugs.lay(old, &doc, places, rests);
+            self.lay_owns(&doc, places);
+        }
+        if !replaces && (laid.is_some() || self.doc.as_ref().is_some_and(still)) {
             // Nothing that is playing or selected has changed.
             // Going through several steps can still have moved the windows.
             if let Some(old) = &self.doc {
@@ -1061,6 +1074,10 @@ impl Studio {
             self.doc = Some(doc);
             self.edits += 1;
             self.recovery.changed();
+            if laid.is_some() {
+                // What rests goes along.
+                self.update_inserts();
+            }
             return Ok(());
         }
         let made = doc.audition(&path, &mut pool).and_then(|plan| {
@@ -1323,6 +1340,9 @@ impl Studio {
     }
     /// Play, go on after a pause, or stop.
     fn turn_playback(&mut self) -> Result<()> {
+        if let Some(plugs) = self.hosts.plugs() {
+            plugs.still(false);
+        }
         // As it is now, before anything of it is settled.
         let kept = self.standing();
         let sought = std::mem::take(&mut self.dynamic.sought);
@@ -3160,13 +3180,12 @@ impl Studio {
         if self.show.markers {
             let row = ruler("Markers", C::from_gray(38), plain.1, &[]);
             let p = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
-            for (at, name) in self
-                .score
-                .cues
-                .iter()
-                .map(|c| (c.frame, &c.name))
-                .chain(doc.locations.iter().map(|l| (l.start, &l.name)))
-            {
+            let cues = self.score.cues.iter().map(|c| (c.frame, &c.name));
+            let all = cues.chain(doc.locations.iter().map(|l| (l.start, &l.name)));
+            let all = all.collect::<Vec<_>>();
+            let mut starts = all.iter().map(|m| m.0).collect::<Vec<_>>();
+            starts.sort_unstable();
+            for (at, name) in all {
                 let mark = Rect::from_min_size(pos2(x(at) - 5., row.top() + 2.), vec2(10., 13.));
                 if mark.right() < left || mark.left() > r.right() {
                     continue;
@@ -3183,7 +3202,11 @@ impl Studio {
                     yellow,
                     Stroke::NONE,
                 ));
-                p.text(
+                // The name ends where the next marker begins.
+                let next = starts.get(starts.partition_point(|&s| s <= at));
+                let end = next.map_or(row.right(), |&next| x(next) - 7.);
+                let room = Rect::from_min_max(row.min, pos2(end, row.bottom()));
+                p.with_clip_rect(room.intersect(p.clip_rect())).text(
                     pos2(mark.right() + 3., row.center().y),
                     Align2::LEFT_CENTER,
                     name,
