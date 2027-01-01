@@ -220,9 +220,9 @@ impl Track {
             )
             .into());
         }
-        if self.is_automation_off() {
+        if self.is_automation_off() || self.suspended().mute {
             return Err(format!(
-                "{} has its automation off and cannot take over mutes that move. Set it to read first.",
+                "{} has its mute automation off and cannot take over mutes that move. Set it to read first.",
                 self.name
             )
             .into());
@@ -291,6 +291,7 @@ impl TrackProps {
                 playlist: self.playlist,
                 automation: Automated {
                     mode: self.automation.mode,
+                    suspended: Default::default(),
                     still: None,
                     safe: self.automation.safe,
                     trim: self.automation.trim,
@@ -465,8 +466,9 @@ impl Session {
             let mut sends = t.routing.sends.iter();
             !t.mute_points.is_empty() || sends.any(|s| !s.mute_points.is_empty())
         };
-        let mut known =
-            known.map(|(&s, t)| s == t.routing.shut && t.props.is_silent() && !switched(t));
+        let mut known = known.map(|(&s, t)| {
+            s == t.routing.shut && t.props.is_silent() && !t.has_suspended_lanes() && !switched(t)
+        });
         if known.all(|same| same) {
             return Ok(Cow::Borrowed(self));
         }
@@ -569,9 +571,13 @@ impl Session {
             .zip(&self.tracks[i].routing.sends)
         {
             // With automation off there are none left, and it rests where it was.
-            if !own.mute_points.is_empty() && !self.tracks[i].is_automation_off() {
+            if own.is_switched() {
                 (to.mute, to.gain) = (own.mute, own.gain);
-                to.gain_points = own.gain_points.clone();
+                if own.is_ridden() {
+                    to.gain_points = own.gain_points.clone();
+                } else {
+                    to.gain_points = Default::default();
+                }
             }
         }
         out
