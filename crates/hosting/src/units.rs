@@ -3,10 +3,12 @@
 use super::{
     Frame, Result,
     helper::News,
+    table::{Stamp, Table},
     wire::{BLOCK, Kind, Knob, Places, STATE, Saved},
 };
 use std::{
     collections::VecDeque,
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -30,6 +32,14 @@ pub trait Unit: Send {
     }
     /// Sets one of them, from the next block on. Called just ahead of one.
     fn set(&mut self, _id: u32, _value: f64) {}
+    /// Automation sets the control at this place among `knobs` from this sample of the next
+    /// block on, in the order of those. The value is one that it can have. Called in the
+    /// midst of the audio.
+    fn ride(&mut self, _knob: usize, _at: usize, _value: f64) {}
+    /// Whether it takes them within a block. If not it only gets those for the first sample.
+    fn rides_within(&self) -> bool {
+        true
+    }
     /// Where the next block lies in the session. Called ahead of each.
     fn place(&mut self, _: &Places) {}
     /// An error is the end of it. If only this block has failed, it is no number.
@@ -40,10 +50,8 @@ pub trait Unit: Send {
     fn saved(&mut self) -> Option<Saved> {
         Some(Saved::Nothing)
     }
-    /// What it has done by itself since this was asked last.
-    fn news(&mut self) -> Vec<News> {
-        vec![]
-    }
+    /// Adds what it has done by itself since this was asked last.
+    fn news(&mut self, _to: &mut Vec<News>) {}
 }
 /// What happens at a block, counted from zero.
 enum At {
@@ -73,8 +81,9 @@ pub(crate) struct Test {
     when: u64,
     at: At,
     count: u64,
-    /// What it multiplies by.
+    /// What it multiplies by, and what it will from these samples of the next block on.
     level: f64,
+    rides: VecDeque<(usize, f64)>,
     /// It is as large as this, if it says its state.
     state: Option<usize>,
     news: Vec<News>,
@@ -108,6 +117,9 @@ impl Unit for Test {
         if id == LEVEL {
             self.level = value;
         }
+    }
+    fn ride(&mut self, _: usize, at: usize, value: f64) {
+        self.rides.push_back((at, value));
     }
     fn latency(&self) -> u32 {
         self.latency
@@ -158,13 +170,16 @@ impl Unit for Test {
                     self.news = vec![
                         News::Moved(LEVEL, self.level),
                         News::Tail(self.tail),
-                        News::Knobs(self.knobs()),
+                        News::Knobs(Arc::new(Table::new(self.knobs(), 0, Stamp::default()))),
                     ];
                 }
             }
         }
         self.count += 1;
-        for frame in audio {
+        for (n, frame) in audio.iter_mut().enumerate() {
+            while let Some(ride) = self.rides.pop_front_if(|r| r.0 <= n) {
+                self.level = ride.1;
+            }
             self.late.push_back(frame.map(|x| x * self.level as f32));
             *frame = self.late.pop_front().unwrap_or_default();
         }
@@ -188,8 +203,8 @@ impl Unit for Test {
         all[..8].copy_from_slice(&self.level.to_le_bytes());
         Some(Saved::State(all.into()))
     }
-    fn news(&mut self) -> Vec<News> {
-        std::mem::take(&mut self.news)
+    fn news(&mut self, to: &mut Vec<News>) {
+        to.append(&mut self.news);
     }
 }
 impl Test {
@@ -248,6 +263,7 @@ pub(crate) fn open(id: &str) -> Result<Box<Test>> {
         at,
         count: 0,
         level: 0.5,
+        rides: VecDeque::new(),
         state: match what {
             "learn" | "moves" | "slowshift" | "heavy" => Some(8),
             "large" => Some(usize::try_from(number(0))?),

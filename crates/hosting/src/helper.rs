@@ -2,13 +2,18 @@
 use super::{
     Result, Unit,
     clap::{Found, Told},
+    table::{Stamp, Table},
     units,
-    wire::{Answer, Ask, GREETING, Knob, Long, Saved, VERSION, accepted},
+    wire::{Answer, Ask, GREETING, KNOBS, Long, Rides, Saved, VERSION, accepted},
 };
+use brotools_engine::plugins::value_at;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
-    sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel},
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -25,7 +30,7 @@ pub(crate) const LAST: Duration = Duration::from_millis(1500);
 const AHEAD: u32 = 4;
 
 /// What a plug-in tells by itself.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum News {
     /// What it wants to be given back is something else now.
     State,
@@ -33,7 +38,108 @@ pub enum News {
     /// It has moved a control.
     Moved(u32, f64),
     /// Its controls are others.
-    Knobs(Vec<Knob>),
+    Knobs(Arc<Table>),
+}
+/// The controls that automation moves, on the side of the plug-in. Each stays where it was
+/// told to last, whatever the plug-in does with it. What it does is no edit.
+struct Driven {
+    knobs: Arc<Table>,
+    all: HashMap<u32, Aim>,
+    /// Those that are to be set again with the next block.
+    again: Vec<u32>,
+}
+struct Aim {
+    spot: f32,
+    /// To be set again, and noted for that.
+    again: bool,
+    noted: bool,
+}
+/// The place of a control that can be moved, and the value that it gets there.
+fn aimed(knobs: &Table, id: u32, spot: f32) -> Option<(usize, f64)> {
+    let place = knobs.place(id)?;
+    let knob = knobs.get(place)?;
+    let [least, most] = knob.range();
+    let moves = knob.kind.automated && !knob.kind.shows;
+    moves.then(|| (place, value_at(least, most, knob.kind.steps, spot)))
+}
+impl Driven {
+    fn new(knobs: Arc<Table>) -> Self {
+        // None is added in the midst of the audio that would need more room.
+        Self {
+            knobs,
+            all: HashMap::with_capacity(KNOBS),
+            again: Vec::with_capacity(KNOBS),
+        }
+    }
+    /// It has these by now, so each is set again.
+    fn renew(&mut self, knobs: Arc<Table>) {
+        self.knobs = knobs;
+        for (id, aim) in &mut self.all {
+            Self::note(&mut self.again, *id, aim);
+        }
+    }
+    fn note(list: &mut Vec<u32>, id: u32, aim: &mut Aim) {
+        aim.again = true;
+        if !std::mem::replace(&mut aim.noted, true) {
+            list.push(id);
+        }
+    }
+    /// The plug-in has this one there by now. Returns whether that is no edit.
+    fn holds(&mut self, id: u32, value: f64) -> bool {
+        let Some(aim) = self.all.get_mut(&id) else {
+            return false;
+        };
+        aim.again = false;
+        if let Some((place, wanted)) = aimed(&self.knobs, id, aim.spot) {
+            let way = self.knobs.get(place).map_or(0., |k| k.most - k.least);
+            if (wanted - value).abs() > 1e-6 * way {
+                Self::note(&mut self.again, id, aim);
+            }
+        }
+        true
+    }
+    /// Somebody has set this one where it stands without automation.
+    fn was_set(&mut self, id: u32) {
+        if let Some(aim) = self.all.get_mut(&id) {
+            Self::note(&mut self.again, id, aim);
+        }
+    }
+    /// Moves them for the next block.
+    fn ride(&mut self, unit: &mut dyn Unit, rides: &Rides) {
+        for id in self.again.drain(..) {
+            let Some(aim) = self.all.get_mut(&id) else {
+                continue;
+            };
+            aim.noted = false;
+            if std::mem::take(&mut aim.again)
+                && let Some((place, value)) = aimed(&self.knobs, id, aim.spot)
+            {
+                unit.ride(place, 0, value);
+            }
+        }
+        let within = unit.rides_within();
+        for &(id, at, spot) in rides.all() {
+            if self.all.len() >= KNOBS && !self.all.contains_key(&id) {
+                continue;
+            }
+            let aim = self.all.entry(id).or_insert(Aim {
+                spot,
+                again: false,
+                noted: false,
+            });
+            aim.spot = spot;
+            let Some((place, value)) = aimed(&self.knobs, id, spot) else {
+                continue;
+            };
+            if within || at == 0 {
+                unit.ride(place, at.into(), value);
+                aim.again = false;
+            } else {
+                // Not ahead of its time, so the next block begins with it.
+                Self::note(&mut self.again, id, aim);
+            }
+        }
+    }
 }
 /// How a plug-in is to be opened.
 pub struct Opening<'a> {
@@ -74,7 +180,6 @@ pub fn tell(mut to: impl Read + Write, look: impl FnOnce() -> Result<Vec<Found>>
     Answer::Told(serde_json::to_vec(&told)?.into()).write(&mut to)
 }
 /// What is on its way to Bro Tools beside the audio, and is never waited for by it.
-#[derive(Default)]
 struct Desk {
     /// The plug-in was asked for its state, for this number.
     asked: Option<u64>,
@@ -88,6 +193,10 @@ struct Desk {
     blocks: u32,
     /// The last edit that the plug-in has.
     edit: u64,
+    /// Where automation has its controls.
+    driven: Driven,
+    /// Used again for each look.
+    news: Vec<News>,
 }
 impl Desk {
     fn ask(&mut self, unit: &mut dyn Unit, number: u64) {
@@ -108,17 +217,28 @@ impl Desk {
     }
     /// Passes on what the plug-in has done by itself.
     fn hear(&mut self, unit: &mut dyn Unit, to: &mut impl Write) -> Result<()> {
-        for news in unit.news() {
+        unit.news(&mut self.news);
+        let mut all = std::mem::take(&mut self.news);
+        for news in all.drain(..) {
             match news {
                 News::State => self.changed = true,
                 News::Tail(tail) => Answer::Tail(tail).write(to)?,
+                // It echoes what it was told, or is brought back to that.
+                News::Moved(id, value) if self.driven.holds(id, value) => {}
                 News::Moved(id, value) => {
                     self.changed = true;
                     Answer::Moved(id, value, self.edit).write(to)?;
                 }
-                News::Knobs(knobs) => self.queue(&Answer::Knobs(knobs))?,
+                News::Knobs(knobs) => {
+                    match &knobs.body {
+                        Some(body) => self.long.push_back(Long::listed(body.clone())),
+                        None => eprintln!("brotools helper: the controls make no sense"),
+                    }
+                    self.driven.renew(knobs);
+                }
             }
         }
+        self.news = all;
         Ok(())
     }
     /// Takes what is there, and asks for what is due.
@@ -210,6 +330,19 @@ pub fn serve(
         }
         gone();
     })?;
+    // The plug-in is gone behind this.
+    let end = play(&asks, &mut to, open);
+    // Stays until Bro Tools has read the last word and cut the line. Windows can throw
+    // away what was not read yet when the one who said it ends.
+    let until = Instant::now() + Duration::from_secs(1);
+    while let Ok(Ok(_)) = asks.recv_timeout(until.saturating_duration_since(Instant::now())) {}
+    end
+}
+fn play(
+    asks: &Receiver<Result<Ask>>,
+    to: &mut impl Write,
+    open: impl FnOnce(Opening) -> Result<Box<dyn Unit>>,
+) -> Result<()> {
     let Ask::Open {
         version,
         rate,
@@ -227,10 +360,10 @@ pub fn serve(
     };
     if version != VERSION {
         let why = format!("the helper speaks version {VERSION}, not {version}");
-        return refuse(&mut to, why);
+        return refuse(to, why);
     }
     if rate == 0 {
-        return refuse(&mut to, "there is no rate of zero".into());
+        return refuse(to, "there is no rate of zero".into());
     }
     let mut unit = match open(Opening {
         name: &id,
@@ -240,7 +373,7 @@ pub fn serve(
         values: &values,
     }) {
         Ok(unit) => unit,
-        Err(e) => return refuse(&mut to, e.to_string()),
+        Err(e) => return refuse(to, e.to_string()),
     };
     drop(state);
     let (latency, mut tail) = (unit.latency(), unit.tail());
@@ -251,24 +384,35 @@ pub fn serve(
         omitted: unit.omitted(),
         knobs: unit.knobs(),
     }
-    .write(&mut to)?;
+    .write(to)?;
     let mut last = None;
-    let mut desk = Desk::default();
+    let mut desk = Desk {
+        asked: None,
+        next: None,
+        changed: false,
+        last: None,
+        // Room for what comes in the midst of the audio.
+        long: VecDeque::with_capacity(64),
+        blocks: 0,
+        edit: 0,
+        driven: Driven::new(Arc::new(Table::new(unit.knobs(), 0, Stamp::default()))),
+        news: Vec::with_capacity(KNOBS),
+    };
     let mut played = false;
     loop {
         // Before it plays Bro Tools does not listen, but it can ask.
         if played || desk.asked.is_some() {
-            desk.look(&mut *unit, &mut to, REST)?;
+            desk.look(&mut *unit, to, REST)?;
         }
         let long = !desk.long.is_empty();
         if long && desk.blocks >= AHEAD {
-            desk.step(&mut to)?;
+            desk.step(to)?;
         }
         let next = if long {
             match asks.try_recv() {
                 Ok(next) => next,
                 Err(TryRecvError::Empty) => {
-                    desk.step(&mut to)?;
+                    desk.step(to)?;
                     continue;
                 }
                 Err(TryRecvError::Disconnected) => return Ok(()),
@@ -285,6 +429,7 @@ pub fn serve(
             Ask::Audio(block) => block,
             Ask::Set(id, value, edit) => {
                 unit.set(id, value);
+                desk.driven.was_set(id);
                 desk.edit = edit;
                 continue;
             }
@@ -292,7 +437,7 @@ pub fn serve(
                 desk.ask(&mut *unit, number);
                 continue;
             }
-            Ask::End => return desk.close(&mut *unit, &asks, &mut to),
+            Ask::End => return desk.close(&mut *unit, asks, to),
             Ask::Open { .. } => return Err("a second plug-in was asked for".into()),
         };
         // Behind a jump or a gap nothing from before may come out.
@@ -301,24 +446,25 @@ pub fn serve(
         if last.replace(next).is_some_and(|l| !follows(l)) {
             unit.reset();
         }
+        desk.driven.ride(&mut *unit, &block.rides);
         unit.place(&block.places);
         if let Err(e) = unit.run(&mut block.audio) {
             // It cannot go on. A new helper may, and else somebody reads why.
-            return refuse(&mut to, e.to_string());
+            return refuse(to, e.to_string());
         }
         (played, desk.blocks) = (true, desk.blocks + 1);
         if unit.latency() != latency {
             // From here on the audio is in another place than was prepared for,
             // so none of it goes back.
-            Answer::Latency(unit.latency()).write(&mut to)?;
-            return desk.close(&mut *unit, &asks, &mut to);
+            Answer::Latency(unit.latency()).write(to)?;
+            return desk.close(&mut *unit, asks, to);
         }
         // Ahead of the sound, so that whoever has the last of that knows of it.
         if unit.tail() != tail {
             tail = unit.tail();
-            Answer::Tail(tail).write(&mut to)?;
+            Answer::Tail(tail).write(to)?;
         }
-        Answer::Audio(block).write(&mut to)?;
+        Answer::Audio(block).write(to)?;
     }
 }
 

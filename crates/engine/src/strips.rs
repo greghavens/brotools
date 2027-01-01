@@ -147,7 +147,7 @@ impl Session {
                 ..Track::auxiliary(track.name.clone())
             };
             // Who plays by hand is told where the controls are.
-            strip.inserts.iter_mut().for_each(|i| i.moves.clear());
+            strip.inserts.iter_mut().for_each(|i| i.calm());
             strip.props.mark = track.props.mark;
             strip.props.delay = track.props.delay;
             strip.routing.frozen = track.frozen.is_some();

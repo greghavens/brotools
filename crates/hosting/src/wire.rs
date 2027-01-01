@@ -14,7 +14,7 @@ use std::{
 };
 
 /// Both sides have to speak the same.
-pub const VERSION: u16 = 8;
+pub const VERSION: u16 = 9;
 /// Frames in each block of audio.
 pub const BLOCK: usize = 128;
 /// The helper says this first, once it is up and before it touches a plug-in.
@@ -30,6 +30,12 @@ const SPOT: usize = 72;
 pub const SPOTS: usize = 4;
 /// What plug-ins are told of the session, behind the audio.
 const PLACES: usize = 1 + SPOTS * SPOT;
+/// So many moves of controls go with one block.
+pub const MOVES: usize = 32;
+/// A move: its control, its sample and its place.
+const MOVE: usize = 9;
+/// All of them, behind the audio.
+const RIDES: usize = 1 + MOVES * MOVE;
 /// The most controls a plug-in may have.
 pub const KNOBS: usize = 8192;
 /// The longest name of one, in bytes. Longer ones are only shown shorter.
@@ -215,6 +221,33 @@ pub struct Block {
     pub turn: u32,
     pub audio: [Frame; BLOCK],
     pub places: Places,
+    pub rides: Rides,
+}
+/// Controls that move within a block, in the order of their samples. Each goes to a place
+/// between the least and the most that it has in the plug-in by then.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rides {
+    all: [(u32, u8, f32); MOVES],
+    count: u8,
+}
+impl Rides {
+    /// Returns its place among them, if there is room.
+    pub fn add(&mut self, id: u32, at: usize, spot: f32) -> Option<usize> {
+        let place = usize::from(self.count);
+        *self.all.get_mut(place)? = (id, at as u8, spot);
+        self.count += 1;
+        Some(place)
+    }
+    /// Has this one of them go elsewhere.
+    pub fn turn(&mut self, place: usize, spot: f32) {
+        self.all[place].2 = spot;
+    }
+    pub fn all(&self) -> &[(u32, u8, f32)] {
+        &self.all[..self.count.into()]
+    }
+    pub fn clear(&mut self) {
+        self.count = 0;
+    }
 }
 /// Where the samples of a block lie in the session. Each place counts from its sample up
 /// to the next one. Without any they lie nowhere.
@@ -263,6 +296,7 @@ impl Default for Block {
             turn: 0,
             audio: [[0.; 2]; BLOCK],
             places: Places::default(),
+            rides: Rides::default(),
         }
     }
 }
@@ -332,7 +366,7 @@ pub enum Answer {
 
 /// Writes a message at once, through a buffer that is used again.
 fn send(to: &mut impl Write, kind: u8, fill: impl FnOnce(&mut Vec<u8>)) -> Result<()> {
-    let mut all = Vec::with_capacity(5 + (AUDIO + PLACES).max(HEAD + PART));
+    let mut all = Vec::with_capacity(5 + (AUDIO + PLACES + RIDES).max(HEAD + PART));
     all.extend([kind, 0, 0, 0, 0]);
     fill(&mut all);
     let length = u32::try_from(all.len() - 5)?;
@@ -345,6 +379,17 @@ fn put_audio(all: &mut Vec<u8>, block: &Block) {
     all.extend(block.turn.to_le_bytes());
     let samples = block.audio.iter().flatten();
     all.extend(samples.flat_map(|x| x.to_le_bytes()));
+}
+/// Always as long, however many there are.
+fn put_rides(all: &mut Vec<u8>, rides: &Rides) {
+    let end = all.len() + RIDES;
+    all.push(rides.count);
+    for (id, at, spot) in rides.all() {
+        all.extend(id.to_le_bytes());
+        all.push(*at);
+        all.extend(spot.to_le_bytes());
+    }
+    all.resize(end, 0);
 }
 /// Always as long, whatever of it counts.
 fn put_places(all: &mut Vec<u8>, places: &Places) {
@@ -417,6 +462,22 @@ impl Body {
             }
         }
         Ok(block)
+    }
+    fn rides(&self, from: usize) -> Result<Rides> {
+        let [count] = self.part(from)?;
+        let mut own = Rides::default();
+        for n in 0..usize::from(count) {
+            let at = from + 1 + n * MOVE;
+            let id = u32::from_le_bytes(self.part(at)?);
+            let [place] = self.part(at + 4)?;
+            let spot = f32::from_le_bytes(self.part(at + 5)?);
+            let last = own.all().last().map_or(0, |m| m.1);
+            let good = (0. ..=1.).contains(&spot) && (last..BLOCK as u8).contains(&place);
+            if !good || own.add(id, place.into(), spot).is_none() {
+                return Err("a move of a control makes no sense".into());
+            }
+        }
+        Ok(own)
     }
     fn places(&self) -> Result<Places> {
         let [count] = self.part(AUDIO)?;
@@ -611,6 +672,7 @@ impl Ask {
             Self::Audio(block) => send(to, 2, |all| {
                 put_audio(all, block);
                 put_places(all, &block.places);
+                put_rides(all, &block.rides);
             }),
             Self::Set(id, value, edit) => send(to, 3, |all| {
                 put_value(all, (*id, *value));
@@ -623,7 +685,7 @@ impl Ask {
     pub fn read(from: &mut impl Read) -> Result<Self> {
         let fits = |kind, length| match kind {
             1 => (10..=14 + TEXT + STATE + KNOBS * SET).contains(&length),
-            2 => length == AUDIO + PLACES,
+            2 => length == AUDIO + PLACES + RIDES,
             3 => length == EDIT,
             4 => length == 8,
             5 => length == 0,
@@ -650,6 +712,7 @@ impl Ask {
             }
             2 => Self::Audio(Block {
                 places: body.places()?,
+                rides: body.rides(AUDIO + PLACES)?,
                 ..body.audio()?
             }),
             4 => Self::Save(u64::from_le_bytes(body.part(0)?)),
@@ -672,7 +735,23 @@ pub struct Long {
 fn most(what: u8) -> Option<usize> {
     [STATE, TEXT, 0, LIST, SAYS].get(usize::from(what)).copied()
 }
+/// The body of a list of controls. None if they make no sense or are too many.
+pub(crate) fn listed(knobs: &[Knob]) -> Option<Arc<[u8]>> {
+    let mut all = vec![];
+    if are_sound(knobs) {
+        put_knobs(&mut all, knobs);
+    }
+    (all.len() <= LIST && (knobs.is_empty() || !all.is_empty())).then(|| all.into())
+}
 impl Long {
+    pub(crate) fn listed(body: Arc<[u8]>) -> Self {
+        Self {
+            what: 3,
+            number: 0,
+            body,
+            at: 0,
+        }
+    }
     /// Writes its next part. Returns whether that was the last.
     pub fn step(&mut self, to: &mut impl Write) -> Result<bool> {
         let end = self.body.len().min(self.at + PART);

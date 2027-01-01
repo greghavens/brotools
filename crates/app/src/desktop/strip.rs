@@ -16,10 +16,17 @@ pub(super) struct Window {
     /// What was searched last, and with which settings.
     searched: Option<Key>,
     /// The search under way. The next one waits for it.
-    job: Option<(Key, thread::JoinHandle<Found>)>,
+    job: Option<(Key, thread::JoinHandle<Found>, Stop)>,
     error: String,
     /// What was found fits the selection and the settings.
     ready: bool,
+}
+/// Ends a search that nobody waits for any more.
+struct Stop(Arc<brotools_engine::Watch>);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 type Found = std::result::Result<Vec<Silence>, String>;
 /// Tracks, range, picked clips, revision and settings of a search.
@@ -81,7 +88,7 @@ impl Studio {
     fn search(&self, window: &mut Window, ctx: &egui::Context) {
         window.ready = false;
         if window.job.as_ref().is_some_and(|j| j.1.is_finished())
-            && let Some((key, job)) = window.job.take()
+            && let Some((key, job, _)) = window.job.take()
         {
             let found = job.join();
             let found = found.unwrap_or_else(|_| Err("the search for silence failed".into()));
@@ -118,12 +125,15 @@ impl Studio {
             window.searched = None;
         }
         window.ready = window.searched.as_ref() == Some(&key);
+        window.job.take_if(|j| !same(&j.0));
         if !window.ready
             && window.job.is_none()
             && let Some(doc) = self.doc.clone()
         {
             let quiet = self.quiet(window);
             let (path, mut pool) = (self.path.clone(), self.pool.clone());
+            let stop = Stop(Default::default());
+            pool.watch = Some(stop.0.clone());
             let (tracks, range, own) = (key.0.clone(), key.1.clone(), key.2.clone());
             let job = thread::Builder::new()
                 .name("strip-silence".into())
@@ -134,7 +144,7 @@ impl Studio {
                     Ok(found)
                 });
             match job {
-                Ok(job) => window.job = Some((key, job)),
+                Ok(job) => window.job = Some((key, job, stop)),
                 Err(e) => window.error = e.to_string(),
             }
         }

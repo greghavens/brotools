@@ -2316,6 +2316,7 @@ fn a_plug_in_that_is_missing_here_keeps_all_it_had() -> Result<()> {
         vendor: "Nobody".into(),
         version: "3.1".into(),
         values: [(9, 0.1 + 0.2), (4_000_000_000, -1e-300)].into(),
+        automated: Default::default(),
         state: Some(State((0..100_000).map(|n| (n % 251) as u8).collect())),
     };
     doc.tracks[0].inserts = vec![Insert {

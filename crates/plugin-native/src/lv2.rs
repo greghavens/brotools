@@ -158,6 +158,8 @@ struct Audio {
     latency: u32,
     tail: u32,
     knobs: Vec<Knob>,
+    /// The port of each of them.
+    lines: Vec<Option<usize>>,
     omitted: u32,
     saved: Option<Receiver<Saved>>,
     rate: f32,
@@ -205,6 +207,10 @@ fn knobs(plugin: &Plugin, rate: u32) -> (Vec<Knob>, u32) {
     let omitted = count - own.len();
     (own, omitted as u32)
 }
+fn port(plugin: &Plugin, id: u32) -> Option<usize> {
+    let mut all = plugin.ports.iter();
+    all.position(|p| p.id == id && p.input && p.kind == Kind::Control)
+}
 /// Opens one, for the thread of the audio.
 pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let (id, file) = parts_of(LV2, how.name).ok_or("this names no plug-in")?;
@@ -247,6 +253,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         ways: [plugin.main(true), plugin.main(false)],
         latency: 0,
         tail: if plugin.rings { rate * RINGS } else { 0 },
+        lines: all.iter().map(|k| port(&plugin, k.id)).collect(),
         plugin,
         knobs: all,
         omitted,
@@ -263,8 +270,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
 impl Audio {
     /// Where a control is by now.
     fn port(&self, id: u32) -> Option<usize> {
-        let mut all = self.plugin.ports.iter();
-        all.position(|p| p.id == id && p.input && p.kind == Kind::Control)
+        port(&self.plugin, id)
     }
     fn core(&self) -> Arc<Core> {
         self.core.clone().expect("it has not ended")
@@ -381,6 +387,17 @@ impl Unit for Audio {
                 self.ports[n].floats()[0] = value as f32;
             }
         }
+    }
+    fn ride(&mut self, knob: usize, _: usize, value: f64) {
+        let line = self.lines.get(knob).copied().flatten();
+        if let (Some(knob), Some(n)) = (self.knobs.get_mut(knob), line) {
+            knob.now = value;
+            self.ports[n].floats()[0] = value as f32;
+        }
+    }
+    fn rides_within(&self) -> bool {
+        // A port has one value for all of a block.
+        false
     }
     fn place(&mut self, places: &Places) {
         self.places = *places;

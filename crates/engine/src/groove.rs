@@ -4,7 +4,8 @@ use super::*;
 use beat_detective::Passage;
 use performance::Notes;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use transients::Transient;
 
 const QUARTER: f64 = 960.;
 /// The parts of a tick in which the clock of the session counts here.
@@ -235,6 +236,31 @@ impl Session {
             }
             let place = (new * ticks * PARTS as f64).round() as i128;
             Ok(clock.frame_at(place, PARTS)?.unwrap_or(0).max(ahead))
+        })
+    }
+    /// The same for the sounds within clips on Elastic Audio tracks, as
+    /// `quantize_events` has it.
+    pub fn groove_events<T: AsRef<[Transient]>>(
+        &self,
+        area: (&Clips, &std::ops::Range<u64>),
+        found: &BTreeMap<usize, Vec<Vec<T>>>,
+        groove: &Groove,
+        feel: &Feel,
+    ) -> Result<(WarpMoves, usize)> {
+        groove.check()?;
+        feel.check()?;
+        let clock = midi::Score::compile(self)?.timing(self.sample_rate);
+        let ticks = f64::from(self.gathered().ppq) / QUARTER;
+        let frame = |tick: f64| -> Result<u64> {
+            let place = (tick.max(0.) * ticks * PARTS as f64).round() as i128;
+            Ok(clock.frame_at(place, PARTS)?.unwrap_or(0))
+        };
+        self.events_to(area, found, |at| {
+            let place = clock.place(at, PARTS)? as f64 / PARTS as f64 / ticks;
+            let first = feel.first(place);
+            let line = (first / f64::from(groove.step)).round() as i128;
+            let to = groove.target(first).0;
+            Ok(Some((line, frame(to)?, frame(feel.moved(place, to))?)))
         })
     }
     pub fn groove_audio(&mut self, clips: &Clips, groove: &Groove, feel: &Feel) -> Result<()> {

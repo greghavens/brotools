@@ -73,6 +73,8 @@ const SYNCS: &str = "sync points";
 const GROUPS: &str = "clips in clip groups, which are on their own there";
 const BYPASSED: &str = "clips with bypassed clip gain, which have none there";
 const WARPS: &str = "stretched clips, which cannot be stretched anew there";
+const LIVE: &str =
+    "clips that are stretched in real time. Choose Rendered Processing for their tracks first";
 
 /// A clip with the lengths of its fades. Those are straight, and all of them is in the clip.
 #[derive(Clone)]
@@ -274,6 +276,10 @@ pub(super) fn clips(track: &mut Track, home: &Path, refusals: u8) -> Vec<String>
     let mut all = Vec::new();
     let parts = track.audible_parts();
     for (mut clip, parts) in std::mem::take(&mut track.clips).into_iter().zip(parts) {
+        if clip.props.warp.iter().any(|w| w.live.is_some()) {
+            lost.add(LIVE);
+            continue;
+        }
         if clip.props.channel.is_some() && two(&clip, home) {
             lost.add(SIDES);
             continue;

@@ -717,6 +717,10 @@ impl Studio {
             session: session.as_deref(),
             target: self.rack.target,
             copied: self.rack.hosted.is_some(),
+            knobs: insert.as_ref().and_then(|i| {
+                let hosting = plugs.as_ref()?.hosting(i.foreign.as_ref()?.instance);
+                Some(hosting?.knobs())
+            }),
         };
         let mut next = insert.clone();
         let (mut wish, mut held, mut alt) = (None, false, false);
@@ -1065,6 +1069,8 @@ struct Look<'a> {
     target: Option<u64>,
     /// Settings of a plug-in of somebody else were copied.
     copied: bool,
+    /// Its controls, as it is open now.
+    knobs: Option<Arc<Vec<brotools_hosting::wire::Knob>>>,
 }
 /// Plug-ins by what they do, as the families come in the catalog.
 pub(super) fn families(ui: &mut egui::Ui, picked: Option<&str>) -> Option<&'static str> {
@@ -1190,7 +1196,8 @@ impl Look<'_> {
             let ask = host_presets::header(ui, all, root, own, &self.rack.hosted, self.copied);
             wish = ask.map(Wish::Hosted).or(wish);
         }
-        let known = riding::plugs::choices(track, slot);
+        let knobs = self.knobs.as_ref().map(|k| &k[..]);
+        let known = riding::plugs::all_choices(track, slot, knobs);
         let any = known.iter().any(|c| c.2);
         let help = "Plug-In Automation: choose the controls that are written";
         let face = Key::new("Automation", help).lit(any, RED);
@@ -1204,7 +1211,8 @@ impl Look<'_> {
                 }
             }
             ui.separator();
-            for &(what, name, on) in &known {
+            for (what, name, on) in &known {
+                let (what, on) = (*what, *on);
                 if ui.selectable_label(on, name).clicked() {
                     wish = Some(Wish::Enable(vec![what], !on));
                 }
