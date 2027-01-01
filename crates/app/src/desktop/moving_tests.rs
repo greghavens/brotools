@@ -52,7 +52,10 @@ fn a_suspended_plug_in_control_needs_no_updates_from_the_window() -> Result<()> 
     let trim = trim(&[(0, -20.)]);
     room.studio.doc.as_mut().unwrap().tracks[0].inserts = vec![trim.clone()];
     room.play()?;
-    let low = level(&mut room, 0);
+    // The same backing plays on both tracks. Measure both on the same
+    // blocks because the backing level changes as the session plays.
+    let ratio = |room: &mut Room| level(room, 0) / room.level(1)[0][0];
+    near(ratio(&mut room), 0.1);
     let toggle = |room: &mut Room| {
         room.studio.answer(
             0,
@@ -60,12 +63,12 @@ fn a_suspended_plug_in_control_needs_no_updates_from_the_window() -> Result<()> 
         )
     };
     toggle(&mut room);
-    near(level(&mut room, 0), low * 10.);
+    near(ratio(&mut room), 1.);
     let doc = room.studio.doc.as_ref().unwrap();
     assert_eq!(doc.tracks[0].inserts[0].moves, trim.moves);
     assert!(!room.studio.riding.leads(doc));
     toggle(&mut room);
-    near(level(&mut room, 0), low);
+    near(ratio(&mut room), 0.1);
     Ok(())
 }
 #[test]
