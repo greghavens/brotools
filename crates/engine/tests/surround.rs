@@ -32,6 +32,36 @@ fn chunk<'a>(bytes: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
     }
 }
 #[test]
+fn directional_speakers_snap_and_width_leaves_legacy_positions_alone() -> Result<()> {
+    for (layout, _) in Layout::ALL {
+        for (n, speaker) in layout.speakers().iter().enumerate() {
+            let Some(at) = speaker.position() else {
+                assert_eq!(speaker.name, "LFE");
+                continue;
+            };
+            let gains = layout.gains(&at, 1., 0.);
+            assert_eq!(gains[n], 1.);
+            assert!(gains.iter().enumerate().all(|(i, g)| i == n || *g == 0.));
+        }
+    }
+    let mut own = Surround::default();
+    let at = Position {
+        x: 0.5,
+        y: -1.,
+        z: 0.2,
+    };
+    own.points = [SurroundPoint { frame: 100, at }].into();
+    assert!(own.line(Axis::Width).is_empty());
+    own.keep(Axis::Width, 0, 0.);
+    own.keep(Axis::Width, 200, 1.);
+    let mut loaded: Surround = serde_json::from_str(&serde_json::to_string(&own)?)?;
+    assert_eq!(loaded.now(100).width, 0.5);
+    assert_eq!(loaded.now(100).at, at);
+    loaded.suspended.insert(Axis::Width);
+    assert_eq!(loaded.now(100).width, 1.);
+    Ok(())
+}
+#[test]
 fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Song.brotools");

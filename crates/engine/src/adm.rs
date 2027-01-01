@@ -151,7 +151,8 @@ fn label(s: &Speaker) -> String {
 }
 impl Object {
     fn at(&self, frame: u64) -> Position {
-        self.how.side(self.how.at(frame), self.side)
+        let now = self.how.now(frame);
+        now.side(now.at, self.side)
     }
     /// Until when each block lasts, and where the object is by then.
     fn blocks(&self, range: &Range<u64>, rate: u32) -> Vec<(u64, Position)> {
@@ -174,7 +175,12 @@ impl Object {
         let step = u64::from(rate / 20).max(1);
         let least = range.start + u64::from(rate.div_ceil(100_000));
         let mut from = range.start;
-        for p in self.how.way().windows(2).filter(|p| p[0].at != p[1].at) {
+        for p in self
+            .how
+            .way()
+            .windows(2)
+            .filter(|p| self.at(p[0].frame) != self.at(p[1].frame))
+        {
             let (first, last) = (p[0].frame.max(range.start), p[1].frame.min(range.end));
             if first >= last {
                 continue;

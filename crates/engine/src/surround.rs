@@ -32,6 +32,13 @@ pub struct Speaker {
     /// Its bit in the channel mask of a WAV file.
     pub mask: u32,
 }
+impl Speaker {
+    /// Directional speakers have a location. The subwoofer has its own level.
+    pub fn position(&self) -> Option<Position> {
+        let [x, y, z] = self.place;
+        self.angles.map(|_| Position { x, y, z })
+    }
+}
 const fn speaker(
     name: &'static str,
     angles: Option<(i32, i32)>,
@@ -236,14 +243,16 @@ pub enum Axis {
     Height,
     Center,
     Lfe,
+    Width,
 }
 impl Axis {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Front,
         Self::Depth,
         Self::Height,
         Self::Center,
         Self::Lfe,
+        Self::Width,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -252,6 +261,7 @@ impl Axis {
             Self::Height => "pan height",
             Self::Center => "pan center %",
             Self::Lfe => "pan LFE",
+            Self::Width => "pan width",
         }
     }
 }
@@ -319,15 +329,16 @@ impl Surround {
     /// Where a control stands without its points, from zero to one. Left is up, as on
     /// other pans.
     pub fn spot(&self, axis: Axis) -> f32 {
-        Self::spot_of(axis, &self.at, [self.center, self.lfe])
+        Self::spot_of(axis, &self.at, [self.center, self.lfe, self.width])
     }
-    fn spot_of(axis: Axis, at: &Position, [center, lfe]: [f32; 2]) -> f32 {
+    fn spot_of(axis: Axis, at: &Position, [center, lfe, width]: [f32; 3]) -> f32 {
         match axis {
             Axis::Front => (1. - at.x) / 2.,
             Axis::Depth => (1. + at.y) / 2.,
             Axis::Height => at.z,
             Axis::Center => center,
             Axis::Lfe => lfe,
+            Axis::Width => width,
         }
     }
     pub fn set_spot(&mut self, axis: Axis, spot: f32) {
@@ -338,17 +349,18 @@ impl Surround {
             Axis::Height => self.at.z = spot,
             Axis::Center => self.center = spot,
             Axis::Lfe => self.lfe = spot,
+            Axis::Width => self.width = spot,
         }
     }
     /// The points of one control.
     pub fn line(&self, axis: Axis) -> Points {
-        let level = [Axis::Center, Axis::Lfe].contains(&axis);
+        let level = [Axis::Center, Axis::Lfe, Axis::Width].contains(&axis);
         if self.points.is_empty() || level {
             return self.lines.get(&axis).cloned().unwrap_or_default();
         }
         let point = |p: &SurroundPoint| GainPoint {
             frame: p.frame,
-            gain: Self::spot_of(axis, &p.at, [0.; 2]),
+            gain: Self::spot_of(axis, &p.at, [0.; 3]),
             step: false,
         };
         self.points.iter().map(point).collect()
@@ -395,7 +407,7 @@ impl Surround {
     /// It stays as it is at this frame. Its points are kept for later.
     pub(super) fn settle(&mut self, frame: u64) {
         let own = self.now(frame);
-        (self.at, self.center, self.lfe) = (own.at, own.center, own.lfe);
+        (self.at, self.center, self.lfe, self.width) = (own.at, own.center, own.lfe, own.width);
     }
     pub(super) fn rest_suspended(&mut self) {
         for axis in std::mem::take(&mut self.suspended) {
@@ -504,10 +516,10 @@ impl Surround {
             }
             out.extend((from.div_ceil(piece)..=to / piece).map(|n| n * piece));
         }
-        let goes_straight = |p: &[(u64, [f32; 5])]| {
+        let goes_straight = |p: &[(u64, [f32; Axis::ALL.len()])]| {
             let part = (p[1].0 - p[0].0) as f64 / (p[2].0 - p[0].0) as f64;
             let way = |n: usize| f64::from(p[2].1[n] - p[0].1[n]) * part;
-            (0..5).all(|n| (f64::from(p[1].1[n] - p[0].1[n]) - way(n)).abs() < 1e-6)
+            (0..Axis::ALL.len()).all(|n| (f64::from(p[1].1[n] - p[0].1[n]) - way(n)).abs() < 1e-6)
         };
         let bends = turns.windows(3).filter(|p| !goes_straight(p));
         out.extend(bends.map(|p| p[1].0));

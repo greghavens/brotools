@@ -237,7 +237,7 @@ impl Window {
                 }
             });
             ui.separator();
-            ui.vertical(|ui| done = self.panner(ui, doc, name, now));
+            ui.vertical(|ui| done = self.panner(ui,doc,name,layout,now));
         });
         (done, export)
     }
@@ -267,6 +267,7 @@ impl Window {
         ui: &mut egui::Ui,
         doc: &Session,
         name: &str,
+        layout: Layout,
         (cursor, plays): (u64, bool),
     ) -> Option<(Source, Surround)> {
         // One side of a pair stands for both.
@@ -316,25 +317,55 @@ impl Window {
         // With its automation off it stands where it was set, and its points rest.
         let live = if off { own.held() } else { own.now(cursor) };
         let mut at = live.at;
+        let mut width = live.width;
         let mut levels = [live.center, live.lfe];
-        let (pad, touch) = ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
-        ui.painter().rect_filled(pad, 2., WELL);
-        let thin = Stroke::new(1_f32, LABEL.gamma_multiply(0.4));
-        ui.painter().vline(pad.center().x, pad.y_range(), thin);
-        ui.painter().hline(pad.x_range(), pad.center().y, thin);
         let mut rides = Vec::new();
-        if let Some(mouse) = touch.interact_pointer_pos()
-            && (touch.dragged() || touch.clicked())
-        {
-            at.x = ((mouse.x - pad.center().x) / pad.width() * 2.).clamp(-1., 1.);
-            at.y = ((pad.center().y - mouse.y) / pad.height() * 2.).clamp(-1., 1.);
-            rides.extend([Axis::Front, Axis::Depth]);
-        }
-        let spot = pos2(
-            pad.center().x + at.x * pad.width() / 2.,
-            pad.center().y - at.y * pad.height() / 2.,
-        );
-        ui.painter().circle_filled(spot, 5., ACCENT);
+        ui.horizontal_top(|ui| {
+            let (pad, touch) =
+                ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(pad, 2., WELL);
+            let thin = Stroke::new(1_f32, LABEL.gamma_multiply(0.4));
+            ui.painter().vline(pad.center().x, pad.y_range(), thin);
+            ui.painter().hline(pad.x_range(), pad.center().y, thin);
+            if let Some(mouse) = touch.interact_pointer_pos()
+                && (touch.dragged() || touch.clicked())
+            {
+                at.x = ((mouse.x - pad.center().x) / pad.width() * 2.).clamp(-1., 1.);
+                at.y = ((pad.center().y - mouse.y) / pad.height() * 2.).clamp(-1., 1.);
+                rides.extend([Axis::Front, Axis::Depth]);
+            }
+            let spot = pos2(
+                pad.center().x + at.x * pad.width() / 2.,
+                pad.center().y - at.y * pad.height() / 2.,
+            );
+            ui.painter().circle_filled(spot, 5., ACCENT);
+            ui.vertical(|ui| {
+                ui.label("Snap to speaker");
+                let mut column = 0usize;
+                egui::Grid::new("snap speakers")
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for name in PANEL {
+                            let Some(speaker) = layout.speakers().iter().find(|s| s.name == name)
+                            else {
+                                continue;
+                            };
+                            let Some(place) = speaker.position() else {
+                                continue;
+                            };
+                            let button = egui::Button::new(name).selected(at == place);
+                            if ui.add_sized([35., 19.], button).clicked() {
+                                at = place;
+                                rides.extend([Axis::Front, Axis::Depth, Axis::Height]);
+                            }
+                            column += 1;
+                            if column.is_multiple_of(3) {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        });
         let mut settled = false;
         egui::Grid::new("surround panner").show(ui, |ui| {
             let row = |ui: &mut egui::Ui, name: &str, value: &mut f32, from: f32| {
@@ -359,15 +390,18 @@ impl Window {
                 (Axis::Height, "Height", &mut at.z, 0.),
                 (Axis::Center, "Center %", center, 0.),
                 (Axis::Lfe, "LFE", lfe, 0.),
+                (Axis::Width, "Width", &mut width, 0.),
             ] {
-                rides.extend(row(ui, name, value, from).0.then_some(axis));
+                let (moving, ended) = row(ui, name, value, from);
+                rides.extend(moving.then_some(axis));
+                settled |= ended;
             }
-            settled |= row(ui, "Width", &mut own.width, 0.).1;
         });
         let to = Surround {
             at,
             center: levels[0],
             lfe: levels[1],
+            width,
             ..live.clone()
         };
         let rides = rides.into_iter().map(|a| (a, to.spot(a)));
