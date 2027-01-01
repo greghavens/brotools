@@ -78,7 +78,10 @@ impl Made {
 }
 fn read(list: &Path) -> Result<Vec<Made>> {
     match list.symlink_metadata() {
-        Ok(now) if now.is_file() => Ok(serde_json::from_slice(&std::fs::read(list)?)?),
+        // What a list does not say plainly is not ours to remove, so a new one begins.
+        Ok(now) if now.is_file() => {
+            Ok(serde_json::from_slice(&std::fs::read(list)?).unwrap_or_default())
+        }
         Ok(_) => Err("the list of backups is no file".into()),
         Err(_) => Ok(vec![]),
     }
