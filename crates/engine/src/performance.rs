@@ -234,7 +234,7 @@ impl Session {
     }
     /// Play notes higher or lower.
     pub fn transpose_notes(&mut self, notes: &Notes, to: Pitch) -> Result<Notes> {
-        let keys = self.scales_by_tick();
+        let in_key = self.steps_in_key();
         self.perform_on(notes, |name, _, sheet, all| {
             for &n in all {
                 let note = &mut sheet.notes[n];
@@ -242,10 +242,7 @@ impl Session {
                 let key = match to {
                     Pitch::By(by) => key + i32::from(by),
                     Pitch::To(key) => i32::from(key),
-                    Pitch::InKey(steps) => {
-                        let tonic = keys.range(..=note.start).next_back();
-                        stepped(key, tonic.map_or(0, |k| *k.1), i32::from(steps))
-                    }
+                    Pitch::InKey(steps) => in_key(key, note.start, i32::from(steps)),
                 };
                 note.key.1 = u8::try_from(key).ok().filter(|k| *k < 128).ok_or_else(|| {
                     format!("a note on {name} would be out of the range of MIDI notes")
@@ -253,6 +250,15 @@ impl Session {
             }
             Ok(())
         })
+    }
+    /// Where a key goes by so many steps of the scale that is in force at a tick. Without a
+    /// key signature that is C major.
+    pub fn steps_in_key(&self) -> impl Fn(i32, u64, i32) -> i32 + use<> {
+        let keys = self.scales_by_tick();
+        move |key, tick, steps| {
+            let tonic = keys.range(..=tick).next_back();
+            stepped(key, tonic.map_or(0, |k| *k.1), steps)
+        }
     }
     /// The tonic of the major scale with the signs of the key, from each tick.
     fn scales_by_tick(&self) -> BTreeMap<u64, i32> {
