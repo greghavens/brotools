@@ -350,6 +350,10 @@ impl Ears {
         let sound = self.sound.as_ref().filter(|s| s.holds(track))?;
         sound.live.controls.get(track)
     }
+    /// No input is heard, nor about to be.
+    pub fn is_quiet(&self) -> bool {
+        self.on.is_empty() && self.past.is_empty()
+    }
     /// The session changed, so its strips may have.
     pub fn stale(&mut self) {
         self.unmade = None;

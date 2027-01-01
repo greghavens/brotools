@@ -1331,6 +1331,9 @@ impl Studio {
     }
     /// Play, go on after a pause, or stop.
     fn turn_playback(&mut self) -> Result<()> {
+        if let Some(plugs) = self.hosts.plugs() {
+            plugs.still(false);
+        }
         // As it is now, before anything of it is settled.
         let kept = self.standing();
         let sought = std::mem::take(&mut self.dynamic.sought);

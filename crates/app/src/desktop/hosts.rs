@@ -597,6 +597,7 @@ impl Studio {
         };
         let waits = self.rendering() || self.collection.is_some() || self.suites.busy();
         let Some(doc) = &mut self.doc else { return };
+        plugs.still(self.paused && self.ears.is_quiet());
         // Whatever goes on, they are looked after and what is wrong is told.
         let mut told = plugs.poll(doc);
         let takes = self.tape.live.is_some() || self.recording.is_some();
