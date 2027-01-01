@@ -469,6 +469,46 @@ mod tests {
         assert!(w.studio.auto_lanes.view(0).is_some());
         press(&mut w, Key::ArrowLeft, all);
         assert!(w.studio.auto_lanes.view(0).is_none());
+        {
+            let mut w = tools::tests::Window::new()?;
+            w.studio.doc.as_mut().unwrap().tracks[0]
+                .inserts
+                .push(brotools_engine::plugins::Insert::new("trim"));
+            w.studio.heights.insert(0, 193.);
+            w.frame(vec![]);
+            let pos = w
+                .shapes(vec![])
+                .into_iter()
+                .find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.text() == "waveform" => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .ok_or("missing Track View")?;
+            w.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                send(
+                    &mut w,
+                    vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: all | alt,
+                    }],
+                );
+            }
+            assert!(
+                matches!(
+                    w.studio.rack.open.first().and_then(|r| r.question.as_ref()),
+                    Some(plugins::Question::Automation(_))
+                ),
+                "{}",
+                w.studio.status
+            );
+            assert!(w.studio.ask_automation(0).is_err());
+            assert_eq!(w.studio.rack.open.len(), 1);
+        }
         // With the Grabber a clip goes to the cursor.
         w.studio.tool = tools::Tool::Grab;
         w.studio.put_insertion(24_000);
