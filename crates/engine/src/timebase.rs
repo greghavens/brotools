@@ -1,11 +1,13 @@
 //! Tracks by samples or by ticks. What is on a track by ticks keeps its bars and beats when
-//! the tempo changes, and the rest stays at its time. Audio keeps its length either way.
+//! the tempo changes, and the rest stays at its time. Audio keeps its length either way,
+//! but with Elastic Audio it is stretched, so that all of it stays on its bars and beats.
 //!
 //! Everything in a session has its place in frames, or notes in ticks. Going to another
 //! tempo rounds that. So a track remembers its places as they were before, which are its
 //! home. What it has now is always worked out from there, never from the last result, and
 //! back in the tempo of its home it is exactly what it was. An edit makes a home void.
 use super::*;
+use elastic::Bend;
 use midi::{Clock, Event, Score};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -39,6 +41,14 @@ pub struct Home {
     /// Tells whether the track is still what was made of these places.
     made: u64,
 }
+impl Home {
+    pub(super) fn clips_mut(&mut self) -> &mut [Clip] {
+        match &mut self.places {
+            Places::Stretched(clips) => clips,
+            _ => &mut [],
+        }
+    }
+}
 /// A tempo that a session had.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -56,6 +66,8 @@ enum Part {
     Notes,
     /// Of audio.
     Clips,
+    /// Of audio that is stretched.
+    Stretched,
 }
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -69,6 +81,8 @@ enum Places {
         end: Option<u64>,
     },
     Clips(Vec<Shape>),
+    /// Of audio that is stretched, with their files.
+    Stretched(Vec<Clip>),
 }
 /// All of a clip of audio that another tempo can change, and what it goes by.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -131,9 +145,66 @@ fn there(from: &Clock, to: &Clock, frame: u64) -> Result<u64> {
     let place = from.place(frame, b)?;
     Ok(to.frame_at(place, a)?.unwrap_or(0))
 }
+/// What stretching changes of a clip goes from one to another.
+fn lend(from: &Clip, to: &mut Clip) {
+    (to.start, to.offset, to.frames) = (from.start, from.offset, from.frames);
+    to.media.clone_from(&from.media);
+    to.sha256.clone_from(&from.sha256);
+    to.right.clone_from(&from.right);
+    to.fades = from.fades;
+    let (own, new) = (&from.props, &mut to.props);
+    (new.layer, new.sync) = (own.layer, own.sync);
+    new.groups.clone_from(&own.groups);
+    new.line.clone_from(&own.line);
+    new.bypassed.clone_from(&own.bypassed);
+    new.warp.clone_from(&own.warp);
+}
 impl Places {
+    /// Tells them from others. A stretched clip is the same one in a file as while it
+    /// plays, and wherever its recordings are.
+    fn seal(&self) -> Result<u64> {
+        let Self::Stretched(all) = self else {
+            return mark(self);
+        };
+        let bare = |clip: &Clip| {
+            let mut own = clip.clone();
+            if let Some(warp) = &mut own.props.warp {
+                own.media.clone_from(&warp.media);
+                own.sha256.clone_from(&warp.sha256);
+                own.right.clone_from(&warp.right);
+                warp.live = None;
+                warp.cuts.clear();
+            }
+            for (path, hash) in own.sources_mut() {
+                if hash.is_some() {
+                    *path = PathBuf::new();
+                }
+            }
+            own
+        };
+        mark(&all.iter().map(bare).collect::<Vec<_>>())
+    }
     fn of(track: &mut Track, part: Part) -> Result<Self> {
         Ok(match part {
+            Part::Stretched => {
+                let own = |c: &Clip| {
+                    let mut out = Clip {
+                        muted: false,
+                        sha256: None,
+                        media: PathBuf::new(),
+                        right: None,
+                        start: 0,
+                        offset: 0,
+                        frames: 0,
+                        fades: None,
+                        gain: 1.,
+                        props: Default::default(),
+                    };
+                    lend(c, &mut out);
+                    out
+                };
+                Self::Stretched(track.clips.iter().map(own).collect())
+            }
             Part::Notes => {
                 let midi = track.midi.as_ref().ok_or("not a MIDI track")?;
                 Self::Notes {
@@ -167,6 +238,7 @@ impl Places {
         match self {
             Self::Automation(lines) => lines.is_empty(),
             Self::Clips(clips) => clips.is_empty(),
+            Self::Stretched(clips) => clips.is_empty(),
             Self::Notes { events, clips, .. } => clips.is_empty() && events.len() < 2,
         }
     }
@@ -185,6 +257,10 @@ impl Places {
                     (clip.props.layer, clip.fades) = (shape.layer, shape.fades);
                     clip.props.groups.clone_from(&shape.groups);
                 }
+            }
+            Self::Stretched(all) => {
+                let both = all.iter().zip(&mut track.clips);
+                both.for_each(|(from, to)| lend(from, to));
             }
             Self::Automation(lines) => {
                 let mut lines = lines.iter();
@@ -207,9 +283,17 @@ impl Track {
     }
     fn home(&mut self, part: Part) -> &mut Option<Box<Home>> {
         match part {
-            Part::Clips => &mut self.props.clips_home,
+            Part::Clips | Part::Stretched => &mut self.props.clips_home,
             _ => &mut self.props.home,
         }
+    }
+    /// The clips that it has at home, with files that it then plays again.
+    pub(super) fn at_home(&self) -> impl Iterator<Item = &Clip> {
+        let home = self.props.clips_home.iter();
+        home.flat_map(|h| match &h.places {
+            Places::Stretched(clips) => clips.as_slice(),
+            _ => &[],
+        })
     }
     fn homeless(&mut self) {
         (self.props.home, self.props.clips_home) = (None, None);
@@ -220,14 +304,26 @@ type Homes = BTreeMap<(usize, Part), (Home, Arc<Tempo>)>;
 /// The groups around each clip of each track, and where the clip is.
 type Around = Vec<Vec<(Vec<[i128; 4]>, Range<u64>)>>;
 impl Session {
-    /// The choice is on the main lane. All lanes and sides of a track go by it.
-    pub fn timebase(&self, track: usize) -> Timebase {
+    /// The main lane of a track, which says what counts for all of its lanes and sides.
+    fn main_lane(&self, track: usize) -> &Track {
         let own = &self.tracks[track];
         let first = own.take.and_then(|take| {
             let mut all = self.tracks.iter();
             all.find(|t| t.take.is_some_and(|t| (t.group, t.lane) == (take.group, 0)))
         });
-        let own = first.unwrap_or(own);
+        first.unwrap_or(own)
+    }
+    /// The Elastic Audio of a track, and whether it is made while it plays. Playlists have
+    /// that of their track.
+    pub(super) fn elastic(&self, track: usize) -> (Option<Elastic>, bool) {
+        let own = match self.is_aside(track) {
+            true => self.main_lane(track),
+            false => &self.tracks[track],
+        };
+        (own.props.elastic, own.props.real_time)
+    }
+    pub fn timebase(&self, track: usize) -> Timebase {
+        let own = self.main_lane(track);
         own.props.timebase.unwrap_or(own.usual_timebase())
     }
     fn by_ticks(&self, track: usize) -> bool {
@@ -244,9 +340,6 @@ impl Session {
                     continue;
                 }
                 track.thawed()?;
-                if to == Timebase::Ticks && track.props.elastic.is_some() {
-                    return Err("Elastic Audio tracks stay by samples".into());
-                }
                 let main = lane.is_none_or(|t| t.lane == 0);
                 let own = Some(to).filter(|to| main && *to != track.usual_timebase());
                 track.props.timebase = own;
@@ -268,8 +361,36 @@ impl Session {
     }
     /// Brings everything together after an edit: clips of notes with their notes, and if
     /// the tempo changed, tracks by ticks with the bars and notes by samples with their
-    /// time.
+    /// time. Clips that are stretched need `settle_in`.
     pub fn settle(&mut self, before: Option<&Self>) -> Result<()> {
+        self.settle_by(before, None)
+    }
+    /// The same with the recordings of an open session. What is stretched is made while it
+    /// plays, also on tracks that write it into files. `to_render` tells of those.
+    pub fn settle_in(
+        &mut self,
+        before: Option<&Self>,
+        project: &Path,
+        pool: &mut MediaPool,
+    ) -> Result<()> {
+        self.settle_by(before, Some((project, pool)))
+    }
+    /// Clips of tracks by ticks that wait for `process_clips` to write their files.
+    pub fn to_render(&self) -> Vec<(usize, usize)> {
+        let waits = |t: &usize| {
+            let (how, real_time) = self.elastic(*t);
+            how.is_some() && !real_time && self.by_ticks(*t) && self.tracks[*t].frozen.is_none()
+        };
+        let tracks = (0..self.tracks.len()).filter(waits);
+        let clips = tracks.flat_map(|t| self.elastic_clips(t));
+        let live = |&(t, c): &(usize, usize)| self.tracks[t].clips[c].stretched().is_some();
+        clips.filter(live).collect()
+    }
+    fn settle_by(
+        &mut self,
+        before: Option<&Self>,
+        media: Option<(&Path, &mut MediaPool)>,
+    ) -> Result<()> {
         let Some(before) = before else {
             return self.settle_note_clips(None);
         };
@@ -291,18 +412,42 @@ impl Session {
         };
         if let Some((old, new)) = scores.filter(|s| other(&s.0, &s.1)) {
             let mut doc = self.clone();
-            doc.retime(before, &placed, &old, &new)?;
+            doc.retime(before, &placed, (&old, &new), media)?;
             *self = doc;
         } else {
             self.settle_note_clips(Some(before))?;
         }
         self.leave_homes(before)
     }
+    /// An edit after which stretched clips sound as before, so they keep their home.
+    pub(super) fn stay_at_home<R>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> Result<R>,
+    ) -> Result<R> {
+        let seal = |track: &mut Track| Places::of(track, Part::Stretched)?.seal();
+        let mut own = Vec::new();
+        for (t, track) in self.tracks.iter_mut().enumerate() {
+            let made = track.props.clips_home.as_ref().map(|h| h.made);
+            if track.at_home().next().is_some() && made == Some(seal(track)?) {
+                own.push(t);
+            }
+        }
+        let done = edit(self)?;
+        for t in own {
+            let made = seal(&mut self.tracks[t])?;
+            self.tracks[t]
+                .props
+                .clips_home
+                .iter_mut()
+                .for_each(|h| h.made = made);
+        }
+        Ok(done)
+    }
     /// Gives up homes that an edit has made void, and tempos that are nobody's home.
     fn leave_homes(&mut self, before: &Self) -> Result<()> {
         let mut used = BTreeSet::new();
         for t in 0..self.tracks.len() {
-            let parts = [self.part(t), Part::Clips];
+            let parts = [self.part(t), self.clips_part(t)];
             let track = &mut self.tracks[t];
             if track.props.home.is_none() && track.props.clips_home.is_none() {
                 continue;
@@ -312,7 +457,7 @@ impl Session {
                 let Some(made) = track.home(part).as_ref().map(|h| h.made) else {
                     continue;
                 };
-                if !same && made != mark(&Places::of(track, part)?)? {
+                if !same && made != Places::of(track, part)?.seal()? {
                     *track.home(part) = None;
                 }
                 used.extend(track.home(part).as_ref().map(|h| h.tempo));
@@ -338,6 +483,13 @@ impl Session {
             false => Part::Automation,
         }
     }
+    /// What `TrackProps::clips_home` is for.
+    fn clips_part(&self, t: usize) -> Part {
+        match self.elastic(t).0 {
+            Some(_) => Part::Stretched,
+            None => Part::Clips,
+        }
+    }
     /// Whether the tempo is written in both in the very same way.
     fn says_tempo(&self, other: &Self) -> bool {
         fn said(doc: &Session) -> impl Iterator<Item = (u64, &[u8])> {
@@ -355,8 +507,8 @@ impl Session {
         &mut self,
         before: &Self,
         placed: &BTreeSet<usize>,
-        old: &Score,
-        new: &Score,
+        (old, new): (&Score, &Score),
+        mut media: Option<(&Path, &mut MediaPool)>,
     ) -> Result<()> {
         let mut parts = Vec::new();
         for t in 0..self.tracks.len() {
@@ -372,7 +524,7 @@ impl Session {
             }
             parts.push((t, self.part(t)));
             if track.midi.is_none() {
-                parts.push((t, Part::Clips));
+                parts.push((t, self.clips_part(t)));
             }
         }
         // Tracks may hold the tempo in events of their own, which do not go along with it.
@@ -411,11 +563,23 @@ impl Session {
             let go = |frame: u64| there(&from, &to, frame);
             let track = &mut self.tracks[t];
             home.places.put(track)?;
-            if part == Part::Clips {
+            if part != Part::Automation {
                 first.insert(t, track.clips.iter().map(Clip::corners).collect::<Vec<_>>());
-                shift_clips(&mut track.clips, &go)?;
-            } else {
-                track.each_line(&mut |line| shift_line(line, &go))?;
+            }
+            match part {
+                Part::Clips => shift_clips(&mut track.clips, &go)?,
+                Part::Stretched => {}
+                _ => track.each_line(&mut |line| shift_line(line, &go))?,
+            }
+        }
+        // Once all sides are at home.
+        let mut done = BTreeSet::new();
+        for (&(t, _), (_, tempo)) in homes.iter().filter(|h| h.0.1 == Part::Stretched) {
+            for c in 0..self.tracks[t].clips.len() {
+                if **tempo != now && !done.contains(&(t, c)) {
+                    let media = media.as_mut().map(|(path, pool)| (*path, &mut **pool));
+                    done.extend(self.bend((t, c), (&tempo.clock()?, &to), media)?);
+                }
             }
         }
         for (&(t, _), (home, _)) in homes.iter().filter(|h| *h.1.1 == now) {
@@ -427,7 +591,7 @@ impl Session {
         for ((t, part), (mut home, tempo)) in homes {
             let track = &mut self.tracks[t];
             if *tempo != now && !home.places.is_empty() {
-                home.made = mark(&Places::of(track, part)?)?;
+                home.made = Places::of(track, part)?.seal()?;
                 kept |= tempo == last;
                 *track.home(part) = Some(Box::new(home));
             }
@@ -452,7 +616,7 @@ impl Session {
         let places = Places::of(track, part)?;
         if let Some(home) = track.home(part).take()
             && let Some(tempo) = known.get(&home.tempo)
-            && home.made == mark(&places)?
+            && home.made == places.seal()?
         {
             home.places.put(track)?;
             return Ok((*home, tempo.clone()));
@@ -507,13 +671,18 @@ impl Session {
                     continue;
                 };
                 let (t, c) = audio.at;
-                let (_, tempo) = homes.get(&(t, Part::Clips)).ok_or("unknown track")?;
+                let clips = |t| {
+                    homes
+                        .get(&(t, Part::Clips))
+                        .or(homes.get(&(t, Part::Stretched)))
+                };
+                let (_, tempo) = clips(t).ok_or("unknown track")?;
                 let from = tempo.clock()?;
                 let home = first[&t][c][depth];
                 let mut place = home;
                 let back = own.iter().all(|m| {
-                    let parts = [Part::Clips, Part::Notes];
-                    let mut homes = parts.iter().filter_map(|p| homes.get(&(m.at.0, *p)));
+                    let notes = homes.get(&(m.at.0, Part::Notes));
+                    let mut homes = clips(m.at.0).into_iter().chain(notes);
                     homes.all(|(_, tempo)| **tempo == *now)
                 });
                 if !back {
@@ -552,6 +721,69 @@ impl Session {
             self.tracks[t].clips[c].put_corners(&corners)?;
         }
         Ok(())
+    }
+}
+impl Session {
+    /// Stretches a clip, and those that go with it on other sides, so that every sound has
+    /// the bar and beat in one tempo that it had in the other. Returns what has changed.
+    fn bend(
+        &mut self,
+        own: (usize, usize),
+        (from, to): (&Clock, &Clock),
+        media: Option<(&Path, &mut MediaPool)>,
+    ) -> Result<Vec<(usize, usize)>> {
+        let all = self.sides_of(own).unwrap_or_else(|_| vec![own]);
+        let clip = &self.tracks[own.0].clips[own.1];
+        let named = format!("{} on {}", clip.title(), self.tracks[own.0].name);
+        // Where the tempo changes, before or after.
+        let turns = |clock: &Clock| {
+            let ticks = clock.segments.iter().map(|s| i128::from(s.0) * 2);
+            let frames = ticks.map(|tick| clock.frame_at(tick, 2));
+            frames
+                .filter_map(Result::transpose)
+                .collect::<Result<Vec<_>>>()
+        };
+        let mut bends = turns(from)?;
+        for frame in turns(to)? {
+            bends.push(there(to, from, frame)?);
+        }
+        let (start, end) = (clip.start, clip.end());
+        let (new, last) = (there(from, to, start)?, there(from, to, end)?);
+        let mut inside = bends.iter().filter(|b| (start..end).contains(b));
+        let by = new.wrapping_sub(start);
+        let same = |frame: u64, to: u64| to.wrapping_sub(frame) == by;
+        let whole =
+            same(end, last) && inside.all(|b| there(from, to, *b).is_ok_and(|t| same(*b, t)));
+        if whole {
+            for (t, c) in &all {
+                self.tracks[*t].clips[*c].start = new;
+            }
+            return Ok(all);
+        }
+        let (project, pool) = media.ok_or("open the session to stretch its clips")?;
+        // As places of its file, from where the session begins.
+        let file = clip.offset as i64;
+        let zero = file - start as i64;
+        let ahead = there(from, to, 0)? as i64;
+        let goes = |at: i64| {
+            let to = match u64::try_from(at - zero) {
+                Ok(frame) => there(from, to, frame).map_or(i64::MAX / 4, |f| f as i64),
+                Err(_) => ahead + at - zero,
+            };
+            to - new as i64 + file
+        };
+        let mut bends = bends.iter().map(|b| *b as i64 + zero).collect::<Vec<_>>();
+        bends.push(zero);
+        bends.sort_unstable();
+        let bend = Bend {
+            start: new,
+            goes: &goes,
+            turns: &bends,
+            sounds: &[],
+        };
+        let bent = self.bend_clip(project, pool, own, bend);
+        bent.map_err(|e| format!("{named} cannot follow the tempo: {e}"))?;
+        Ok(all)
     }
 }
 /// No two points may come to one frame that were apart.
