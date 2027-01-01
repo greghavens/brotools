@@ -44,6 +44,8 @@ pub(super) enum Change {
     Duration(Duration, u64),
     Transpose(Pitch),
     Quantize(Quantizing),
+    /// The same for the sounds within clips on Elastic Audio tracks.
+    Events(Quantizing),
     Restore(Performed),
     Flatten(Performed),
 }
@@ -72,6 +74,7 @@ impl Change {
                 Some((groove, feel)) => doc.groove_notes(notes, groove, feel),
                 None => doc.quantize_notes(notes, &how.to, how.seed),
             },
+            Self::Events(_) => Err("sounds within clips are quantized on their own".into()),
             Self::Restore(what) => doc.restore_notes(notes, *what),
             Self::Flatten(what) => doc.flatten_notes(notes, *what),
         }
@@ -349,6 +352,8 @@ pub(super) struct Settings {
     ends: bool,
     keep: bool,
     audio: bool,
+    /// Sounds within clips, in place of whole ones.
+    events: bool,
     /// The grid of the session, if there is none.
     pub note: Option<(u8, Shape)>,
     tuplet: (bool, (u8, u8)),
@@ -374,6 +379,7 @@ impl Default for Settings {
             ends: false,
             keep: true,
             audio: false,
+            events: false,
             note: Some((16, Shape::Straight)),
             tuplet: (false, (3, 2)),
             offset: (false, 0),
@@ -486,7 +492,8 @@ impl Settings {
             pre: self.pre,
         };
         let groove = self.groove.as_ref().map(|g| (g.groove.clone(), feel));
-        if groove.is_none() && !self.starts && !self.ends && !self.audio {
+        let sounds = self.audio || self.events;
+        if groove.is_none() && !self.starts && !self.ends && !sounds {
             return Err("choose what to quantize".into());
         }
         let to = brotools_engine::Quantize {
@@ -512,6 +519,19 @@ impl Settings {
             audio,
             seed,
         })
+    }
+    /// Clips move as they are, or the sounds within them do.
+    fn sounds(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .checkbox(&mut self.events, "Elastic Audio Events")
+            .clicked()
+            && self.events
+        {
+            self.audio = false;
+        }
+        if ui.checkbox(&mut self.audio, "Audio Clips").clicked() && self.audio {
+            self.events = false;
+        }
     }
     /// The menu of all grids, and with `grooves` of templates as well.
     fn grid_row(&mut self, ui: &mut egui::Ui, grooves: bool) {
@@ -557,7 +577,7 @@ impl Settings {
             }
         }
         ui.label("What to Quantize:");
-        ui.checkbox(&mut self.audio, "Audio Clips");
+        ui.vertical(|ui| self.sounds(ui));
         ui.end_row();
         ui.label("");
         ui.checkbox(&mut self.pre, "Pre-Quantize");
@@ -592,7 +612,7 @@ impl Settings {
             let keep = egui::Checkbox::new(&mut self.keep, "Preserve Note Duration");
             ui.add_enabled(one, keep);
             if clips {
-                ui.checkbox(&mut self.audio, "Audio Clips");
+                self.sounds(ui);
             }
         });
         ui.end_row();
@@ -1093,7 +1113,10 @@ impl Window {
     }
     fn change(&self, page: Page, seed: u64, grid: Grid) -> Result<Change> {
         Ok(match page {
-            Page::Quantize => Change::Quantize(self.settings.how(seed, grid)?),
+            Page::Quantize => match self.settings.events {
+                true => Change::Events(self.settings.how(seed, grid)?),
+                false => Change::Quantize(self.settings.how(seed, grid)?),
+            },
             Page::Pick | Page::Input | Page::Step => {
                 return Err("this page changes no notes".into());
             }
@@ -1312,6 +1335,11 @@ impl Studio {
                     && self.area().is_ok_and(|a| !a.clips.is_empty()) =>
             {
                 if let Err(e) = self.transpose_clips(by) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Ok(Change::Events(how)) => {
+                if let Err(e) = self.quantize_events(how) {
                     self.status = format!("Error · {e}");
                 }
             }
