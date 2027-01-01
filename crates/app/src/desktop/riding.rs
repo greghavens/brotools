@@ -962,6 +962,7 @@ impl Remembered {
         fits(track)
             && doc.is_active(self.track)
             && self.what.is_there(track)
+            && !riding.memory.isolated(self.track, self.what)
             && !riding.is_held(self.track, self.what)
             && !riding.leaving.contains(&self.track)
             && riding.may_write(doc, self.track, self.what)
@@ -978,6 +979,7 @@ struct Join {
 #[derive(Clone, Default)]
 pub(super) struct Riding {
     pub auto_join: bool,
+    pub memory: preview::Memory,
     join: Option<Join>,
     /// The playback that can be written, after those that it goes on from. What
     /// was heard of them counts until it has begun.
@@ -1102,6 +1104,7 @@ impl Riding {
     /// The session has other tracks. `places` has the new place of each.
     pub fn follow(&mut self, places: &[Option<usize>]) {
         let place = |i: usize| places.get(i).copied().flatten();
+        self.memory.remap(|i, w| Some((place(i)?, w)));
         if let Some(join) = &mut self.join {
             join.controls.retain_mut(|c| {
                 let Some(n) = place(c.track) else {
@@ -1148,6 +1151,13 @@ impl Riding {
         places: &[Option<usize>],
         trail: Option<&plugins::Trail>,
     ) {
+        self.memory.remap(|i, w| {
+            let n = places.get(i).copied().flatten()?;
+            Some((
+                i,
+                w.moved(trail, i, old.tracks.get(i)?, new.tracks.get(n)?)?,
+            ))
+        });
         if let Some(join) = &mut self.join {
             join.controls.retain_mut(|c| {
                 let Some(n) = places.get(c.track).copied().flatten() else {
@@ -1177,6 +1187,7 @@ impl Riding {
     }
     /// Another session.
     pub fn forget(&mut self) {
+        self.memory = Default::default();
         (self.streams, self.holds, self.place) = Default::default();
         self.punched.clear();
         self.picked.clear();
@@ -1215,6 +1226,7 @@ impl Riding {
         let Some(doc) = doc.filter(|_| !self.letting) else {
             return;
         };
+        self.prune_memory(doc);
         for n in (0..self.holds.len()).rev() {
             let hold = &self.holds[n];
             if self.bar(doc, hold.track, hold.what).is_some() {
@@ -1401,6 +1413,9 @@ impl Riding {
         })
     }
     fn own(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<At> {
+        if let Some(v) = self.audition(doc, i, what) {
+            return Some(v);
+        }
         if let Some(hold) = self.open(i, what) {
             return Some(hold.level);
         }
@@ -1570,7 +1585,7 @@ impl Riding {
     /// The session as it sounds: held controls stand where they are, and
     /// all others have what was written.
     pub fn staged<'a>(&self, doc: &'a Session) -> Cow<'a, Session> {
-        if self.holds.is_empty() {
+        if self.holds.is_empty() && !self.memory.sounds() {
             return Cow::Borrowed(doc);
         }
         let mut out = doc.clone();
@@ -1625,6 +1640,7 @@ impl Riding {
                 }
             }
         }
+        self.stage_preview(doc, &mut out);
         Cow::Owned(out)
     }
     /// What the stream should play by instead, if any of it differs.
@@ -1734,6 +1750,8 @@ fn near(doc: &Session) -> u64 {
 
 #[path = "riding_plugs.rs"]
 pub(super) mod plugs;
+#[path = "riding_preview.rs"]
+pub(super) mod preview;
 #[path = "riding_to.rs"]
 pub(super) mod to;
 
@@ -1754,13 +1772,17 @@ impl Studio {
     /// only be written.
     pub(super) fn is_loose(&self, i: usize, what: What) -> bool {
         let Some(doc) = &self.doc else { return false };
-        let writes = self.rides() && self.riding.may_write(doc, i, what);
+        let writes = (self.rides() || self.riding.memory.active() && !self.taken())
+            && self.riding.may_write(doc, i, what);
         let held = self.riding.open(i, what).is_some() && !self.riding.leaves(doc, i, what);
         writes || held || !what.moves(&doc.tracks[i]) && !self.riding.trims(doc, i, what)
     }
     /// A hand is on this control, which moves its group too.
     pub(super) fn touch(&mut self, i: usize, what: What) {
         let known = self.doc.as_ref().is_some_and(|d| i < d.tracks.len());
+        if known && self.preview_touch(i, what) {
+            return;
+        }
         if !known || !self.rides() || !self.is_loose(i, what) {
             return;
         }
@@ -1930,6 +1952,25 @@ impl Studio {
                 }
             }
             moved.turn(i, knob, goal, false)?;
+        }
+        if self.riding.memory.isolated(i, what) {
+            if self.riding.memory.active() {
+                for (&n, &own) in &group {
+                    if self.riding.memory.isolated(n, own)
+                        && let Some(mut value) = own.rest(&moved.tracks[n])
+                    {
+                        if self.riding.trims(doc, n, own)
+                            && let At::Level(level) = value
+                        {
+                            value = At::Trim(level);
+                        }
+                        self.riding.memory.preview.insert((n, own), value);
+                    }
+                }
+                self.mix();
+                self.update_inserts();
+            }
+            return Ok(None);
         }
         let writes = group
             .iter()
@@ -2352,6 +2393,11 @@ impl Studio {
         {
             changed |= self.riding.resume_join(doc, now.at);
         }
+        if self.begun()
+            && let Some(doc) = self.doc.as_ref()
+        {
+            changed |= self.riding.prime_pass(doc, now.at);
+        }
         changed |= self.begin_writes(now.at);
         changed |= std::mem::take(&mut self.riding.turned);
         if changed {
@@ -2407,6 +2453,29 @@ impl Studio {
         }
         reach.grouping.suspended |= self.riding.isolated;
         set(&mut reach)?;
+        if self.riding.memory.enabled && !self.taken() {
+            let mut values = preview::Values::new();
+            for (i, track) in reach.tracks.iter().enumerate() {
+                let own = (track.mute == on && chosen[i]).then_some(What::Mute);
+                let sends = (0..=u8::MAX)
+                    .zip(&track.routing.sends)
+                    .filter(|(_, s)| s.mute == on)
+                    .map(|(n, _)| What::SendMute(n));
+                for w in own.into_iter().chain(sends) {
+                    if self.riding.memory.suspended && self.riding.memory.isolated(i, w) {
+                        return Ok(None);
+                    }
+                    if self.riding.memory.active() && self.riding.eligible(&before, i, w, false) {
+                        values.insert((i, w), At::Mute(on));
+                    }
+                }
+            }
+            if !values.is_empty() {
+                self.isolate(values);
+                return Ok(None);
+            }
+        }
+
         let mut next = before.clone();
         next.grouping.suspended |= self.riding.isolated;
         set(&mut next)?;
@@ -2549,7 +2618,11 @@ impl Studio {
             let writes = !self.riding.leaving.contains(&i) && fits(track);
             for what in What::all(track).into_iter().filter(|_| writes) {
                 let writes = self.riding.mode_of(doc, i, what) == AutomationMode::Write;
-                if !writes || self.riding.bar(doc, i, what).is_some() || what.is_frozen(track) {
+                if !writes
+                    || self.riding.memory.isolated(i, what)
+                    || self.riding.bar(doc, i, what).is_some()
+                    || what.is_frozen(track)
+                {
                     continue;
                 }
                 // The button of a take that is not chosen is no mute, and neither is
@@ -2794,7 +2867,11 @@ impl Studio {
             self.riding.spent = false;
             self.begin_writes(player.position());
         }
-        let Some(doc) = self.doc.as_ref().filter(|_| !self.riding.holds.is_empty()) else {
+        let Some(doc) = self
+            .doc
+            .as_ref()
+            .filter(|_| !self.riding.holds.is_empty() || self.riding.memory.sounds())
+        else {
             return Ok(());
         };
         let levels = self.strips(doc)?;
@@ -3108,6 +3185,9 @@ impl Studio {
             self.doc = Some(next);
             self.recovery.changed();
             self.mix();
+        }
+        if let Some(doc) = &self.doc {
+            self.riding.prune_memory(doc);
         }
         self.ready_writes();
         self.history.record(before);
