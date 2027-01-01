@@ -164,6 +164,7 @@ fn a_title_of_its_own_is_an_edit() {
 #[test]
 fn the_deleted_inserts_of_a_master_are_missed() {
     let quiet = Feed {
+        mutes: &[(0, 0), (48000, 1)],
         volume: -60,
         pans: &[],
         ..PLAIN_FEED
