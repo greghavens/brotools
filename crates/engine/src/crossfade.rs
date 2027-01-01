@@ -79,6 +79,16 @@ impl Track {
     /// Apply one overlap at a cursor, or all unambiguous overlaps in the
     /// track. Stage both sides of every transition before committing any.
     pub fn crossfade(&mut self, cursor: Option<u64>, shape: FadeShape) -> Result<usize> {
+        self.crossfade_curves(cursor, shape, shape)
+    }
+
+    /// The outgoing ramp can use a different curve. Both ramps span the same overlap.
+    pub fn crossfade_curves(
+        &mut self,
+        cursor: Option<u64>,
+        incoming: FadeShape,
+        outgoing: FadeShape,
+    ) -> Result<usize> {
         self.thawed()?;
         let mut spans = Vec::with_capacity(self.clips.len());
         let mut starts = BTreeSet::new();
@@ -128,8 +138,8 @@ impl Track {
             a.editable()?;
             b.editable()?;
             touched.extend([left, right]);
-            edge(&mut staged[left], false, end - next, shape)?;
-            edge(&mut staged[right], true, end - next, shape)?;
+            edge(&mut staged[left], false, end - next, outgoing)?;
+            edge(&mut staged[right], true, end - next, incoming)?;
             count += 1;
         }
         if count == 0 {
