@@ -4,6 +4,8 @@
 //! What arrives waits in a queue that has an end, and is looked at once in a frame of the
 //! window. What is sent goes out on a thread of its own. Playback keeps the clock of the
 //! audio device, so a code that runs at another speed drifts, which the window tells.
+#[path = "deck_profile.rs"]
+mod deck_profile;
 use super::machine::{Deck, Mail, State};
 use super::*;
 use crate::ltc::{kind, labelled};
@@ -520,6 +522,7 @@ struct Told {
 }
 #[derive(Default)]
 pub(super) struct Sync {
+    profile: deck_profile::Editor,
     setup: Setup,
     worker: Option<Worker>,
     file: Option<PathBuf>,
@@ -1416,6 +1419,13 @@ impl Studio {
     /// The Machine Control page.
     pub(super) fn machine_page(&mut self, ui: &mut egui::Ui, names: &Names) {
         let mut own = self.sync.setup.clone();
+        if self.sync.profile.open {
+            self.sync.profile.show(ui);
+            return;
+        }
+        if ui.button("9-pin profiles (offline)…").clicked() {
+            self.sync.profile.open = true;
+        }
         ui.strong("MIDI Machine Control Master");
         ui.checkbox(&mut own.master, "Enable");
         egui::Grid::new("master").num_columns(2).show(ui, |ui| {
