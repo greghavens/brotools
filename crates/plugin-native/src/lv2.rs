@@ -68,7 +68,7 @@ pub(super) fn presets(folder: &Path, uri: &str) -> Result<Vec<brotools_hosting::
         let mut assets = Assets::new();
         for (key, kind, _, value) in &properties {
             if kind == PATH
-                && let Some(reference) = budget.capture(folder, value).ok()?
+                && let Some(reference) = budget.capture_preset(folder, uri, key, value).ok()?
             {
                 assets.insert(key.clone(), (value.clone(), reference));
             }
@@ -166,7 +166,7 @@ fn read(all: &[u8]) -> Option<(State, BTreeSet<String>)> {
     (all.is_empty() && tagged != references.is_empty()).then_some((state, references))
 }
 
-fn restore_state(folder: &Path, bytes: &[u8]) -> Result<(State, Assets)> {
+fn restore_state(folder: &Path, uri: &str, bytes: &[u8]) -> Result<(State, Assets)> {
     let (mut state, references) = read(bytes).ok_or("its state is damaged or not one of LV2")?;
     let mut assets = Assets::new();
     let mut budget = lv2::AssetBudget::default();
@@ -175,7 +175,7 @@ fn restore_state(folder: &Path, bytes: &[u8]) -> Result<(State, Assets)> {
         .ok_or("its state is too large")?;
     for (key, _, _, data) in &mut state.1 {
         if references.contains(key) {
-            let absolute = budget.resolve(folder, data)?;
+            let absolute = budget.resolve_preset(folder, uri, key, data)?;
             remaining = (remaining + data.len())
                 .checked_sub(absolute.len())
                 .ok_or("LV2 asset paths exceed the state limit")?;
@@ -305,7 +305,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     let folder = PathBuf::from(&file);
     let (state, assets) = match how.state {
         None => (State::default(), Assets::new()),
-        Some(state) => restore_state(&folder, state)?,
+        Some(state) => restore_state(&folder, &id, state)?,
     };
     let (rate, offline, (controls, own)) = (how.rate, how.offline, state);
     let made = there(&main, move || -> Result<_> {
@@ -810,8 +810,8 @@ fn installed_asset_references_follow_only_the_verified_file() -> Result<()> {
     assert!(legacy.starts_with(HEAD));
     fs::rename(&first, &second)?;
     // An old absolute state remains byte for byte as it was.
-    assert_eq!(restore_state(&second, &legacy)?.0, state);
-    let (mut relocated, retained) = restore_state(&second, &bytes)?;
+    assert_eq!(restore_state(&second, "urn:test:plugin", &legacy)?.0, state);
+    let (mut relocated, retained) = restore_state(&second, "urn:test:plugin", &bytes)?;
     assert_eq!(relocated.0, state.0);
     assert_eq!(relocated.1[0].3, absolute(&second)?);
     assert_eq!(write(&relocated, &retained), bytes);
@@ -838,18 +838,18 @@ fn installed_asset_references_follow_only_the_verified_file() -> Result<()> {
         assert!(budget.resolve(&second, &invalid).is_err());
     }
     fs::write(&asset, b"wAve")?;
-    assert!(restore_state(&second, &bytes).is_err());
+    assert!(restore_state(&second, "urn:test:plugin", &bytes).is_err());
     fs::File::create(&asset)?.set_len((64 << 20) + 1)?;
     assert!(budget.capture(&second, &absolute(&second)?)?.is_none());
-    assert!(restore_state(&second, &bytes).is_err());
+    assert!(restore_state(&second, "urn:test:plugin", &bytes).is_err());
     fs::remove_file(&asset)?;
-    assert!(restore_state(&second, &bytes).is_err());
+    assert!(restore_state(&second, "urn:test:plugin", &bytes).is_err());
     #[cfg(unix)]
     {
         let copy = second.join("Data/copy");
         fs::write(&copy, b"wave")?;
         std::os::unix::fs::symlink(copy, &asset)?;
-        assert!(restore_state(&second, &bytes).is_err());
+        assert!(restore_state(&second, "urn:test:plugin", &bytes).is_err());
     }
     Ok(())
 }
