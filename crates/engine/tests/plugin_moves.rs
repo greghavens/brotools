@@ -141,6 +141,69 @@ fn moddelay_link_follows_either_knob_and_restores_the_right_lane() -> Result<()>
     Ok(())
 }
 #[test]
+fn stereo_balance_follows_every_frame_of_an_edited_lane() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mix.brotools");
+    let audio = dir.path().join("stereo.wav");
+    let mut writer = hound::WavWriter::create(
+        &audio,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )?;
+    for _ in 0..512 {
+        writer.write_sample(0.25f32)?;
+        writer.write_sample(-0.5f32)?;
+    }
+    writer.finalize()?;
+    let mut doc = Session::stems(&path, &[audio])?;
+    let mut insert = moved(
+        "balance",
+        "position",
+        &[(0, -1.), (33, 1.), (67, -0.5), (103, 0.)],
+        false,
+    );
+    let lane = insert.moves.get_mut("position").unwrap();
+    std::sync::Arc::make_mut(lane)[1].step = true;
+    *lane = brotools_engine::edit_spots(
+        lane,
+        0.5,
+        false,
+        &brotools_engine::PointEdit::Move {
+            from: 103,
+            to: 103,
+            at: 0.75,
+        },
+    )?;
+    doc.tracks[0].inserts.push(insert);
+    doc.save_new(&path)?;
+    let restored = Session::load(&path)?;
+    assert_eq!(restored, doc);
+    let out = play(&restored, &path, 0, 256, 79)?;
+    assert_eq!(out, play(&restored, &path, 0, 256, 1)?);
+    for start in [15, 33, 66, 67, 94] {
+        assert_eq!(
+            out[start..start + 80],
+            play(&restored, &path, start as u64, 80, 23)?
+        );
+    }
+    for (frame, sample) in out.iter().enumerate() {
+        let position = match frame {
+            0..33 => -1. + 2. * frame as f32 / 33.,
+            33..67 => 1.,
+            67..103 => -0.5 + (frame - 67) as f32 / 36.,
+            _ => 0.5,
+        };
+        near(sample[0], 0.25 * (1. - position.max(0.)), 1e-7);
+        near(sample[1], -0.5 * (1. + position.min(0.)), 1e-7);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_control_follows_its_line_wherever_playback_starts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let ramp = moved("trim", "gain", &[(0, -24.), (40_000, 0.)], false);
