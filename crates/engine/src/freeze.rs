@@ -292,9 +292,14 @@ impl Session {
                 {
                     return None;
                 }
-                // Freeze the source once. Keep every dry path and pre/post tap.
+                // Freeze the source once. Its main route and every pre/post
+                // tap stay live, even when all feed the selected bus.
                 if !sends.is_empty()
-                    && (t.routing.output.is_some()
+                    && (t
+                        .routing
+                        .output
+                        .as_ref()
+                        .is_some_and(|out| index != bus || out != name)
                         || sends.iter().any(|s| {
                             &s.bus != name
                                 || s.rides()
