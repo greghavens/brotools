@@ -1347,7 +1347,8 @@ impl Studio {
         self.doc = Some(doc.clone());
         self.edits += 1;
         // The old one plays on meanwhile.
-        let next = carry.then(|| self.successor(&doc));
+        let opening = carry && self.defer_instrument(&doc);
+        let next = (carry && !opening).then(|| self.successor(&doc));
         // Ready helpers still create an asynchronous audio client for the
         // successor. Ordinary follow keeps rendering the prior mix until
         // Stage::holds releases it. Only parallel priming requires readiness now.
@@ -1412,7 +1413,7 @@ impl Studio {
             }
         } else if replaces {
             self.make_way();
-        } else {
+        } else if !opening {
             self.interrupt("Stopped");
         }
         self.cursor = self.cursor.min(end);
