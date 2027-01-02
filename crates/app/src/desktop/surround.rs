@@ -168,6 +168,7 @@ fn open_the_requested_surround_track_and_send() -> Result<()> {
 #[derive(Default)]
 pub(super) struct Window {
     view: View,
+    channel: Option<usize>,
     grip: Option<Grip>,
     pub open: bool,
     chosen: Option<WideStrips>,
@@ -566,6 +567,9 @@ impl Window {
         // With its automation off it stands where it was set, and its points rest.
         let live = if off { own.held() } else { own.now(cursor) };
         let mut at = live.at;
+        let mut offsets = live.offsets;
+        let (mut spread, mut depth_scale, mut height_scale) =
+            (live.spread, live.depth_scale, live.height_scale);
         let mut width = live.width;
         let (mut yaw, mut roll) = (live.yaw, live.roll);
         let mut levels = [live.center, live.lfe];
@@ -573,7 +577,20 @@ impl Window {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.view, View::Top, "Top");
             ui.selectable_value(&mut self.view, View::Rear, "Rear");
+            if *stereo {
+                ui.separator();
+                ui.selectable_value(&mut self.channel, None, "Anchor");
+                ui.selectable_value(&mut self.channel, Some(0), "L");
+                ui.selectable_value(&mut self.channel, Some(1), "R");
+            } else {
+                self.channel = None;
+            }
         });
+        let axes = match self.channel {
+            Some(0) => [Axis::LeftX, Axis::LeftY, Axis::LeftZ],
+            Some(_) => [Axis::RightX, Axis::RightY, Axis::RightZ],
+            None => [Axis::Front, Axis::Depth, Axis::Height],
+        };
         ui.horizontal_top(|ui| {
             let (pad, touch) =
                 ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
@@ -611,7 +628,7 @@ impl Window {
                 pad.left() + spot.x * pad.width(),
                 pad.bottom() - spot.y * pad.height(),
             );
-            if *stereo && live.width > 0. {
+            if *stereo && live.spread > 0. {
                 for (side, label) in [(-1., "L"), (1., "R")] {
                     let p = self.view.point(live.side(at, side));
                     let pos = pos2(
@@ -675,27 +692,42 @@ impl Window {
                 let ends = slider.drag_stopped() || changed && !slider.dragged();
                 (changed || slider.dragged(), ends)
             };
-            let [center, lfe] = &mut levels;
-            for (axis, name, value, from) in [
-                (Axis::Front, "Left/Right", &mut at.x, -100.),
-                (Axis::Depth, "Front/Rear", &mut at.y, -100.),
-                (Axis::Height, "Height", &mut at.z, 0.),
-                (Axis::Center, "Center %", center, 0.),
-                (Axis::Lfe, "LFE", lfe, 0.),
-                (Axis::Width, "Width", &mut width, 0.),
-                (Axis::Yaw, "Yaw", &mut yaw, -180.),
-                (Axis::Roll, "Roll", &mut roll, -180.),
-            ] {
-                if !*stereo && matches!(axis, Axis::Yaw | Axis::Roll) {
-                    continue;
-                }
+            let mut control = |axis: Axis, name: &str, value: &mut f32, from: f32| {
                 let (moving, ended) = row(ui, name, value, from);
                 rides.extend(moving.then_some(axis));
                 settled |= ended;
+            };
+            if let Some(channel) = self.channel {
+                for ((axis, label), v) in axes
+                    .into_iter()
+                    .zip(["Offset X", "Offset Y", "Offset Z"])
+                    .zip(&mut offsets[channel])
+                {
+                    control(axis, label, v, -100.);
+                }
+                control(Axis::Spread, "Spread", &mut spread, 0.);
+                control(Axis::Width, "Width", &mut width, 0.);
+                control(Axis::DepthScale, "Depth scale", &mut depth_scale, 0.);
+                control(Axis::HeightScale, "Height scale", &mut height_scale, 0.);
+            } else {
+                control(Axis::Front, "Left/Right", &mut at.x, -100.);
+                control(Axis::Depth, "Front/Rear", &mut at.y, -100.);
+                control(Axis::Height, "Height", &mut at.z, 0.);
+                control(Axis::Center, "Center %", &mut levels[0], 0.);
+                control(Axis::Lfe, "LFE", &mut levels[1], 0.);
+                control(Axis::Width, "Width", &mut width, 0.);
+                if *stereo {
+                    control(Axis::Yaw, "Yaw", &mut yaw, -180.);
+                    control(Axis::Roll, "Roll", &mut roll, -180.);
+                }
             }
         });
         let to = Surround {
             at,
+            offsets,
+            spread,
+            depth_scale,
+            height_scale,
             center: levels[0],
             lfe: levels[1],
             width,
@@ -730,7 +762,7 @@ impl Window {
                 "Keeps this place at the cursor. From the first point on, moves while it stands still count at the cursor",
             );
             if point.clicked() {
-                for axis in [Axis::Front, Axis::Depth, Axis::Height] {
+                for axis in axes {
                     if !own.suspended.contains(&axis) { own.keep(axis, cursor, to.spot(axis)); }
                 }
                 settled = true;
