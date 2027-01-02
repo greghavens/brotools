@@ -41,11 +41,11 @@ impl HostedEdit {
                     && brotools_engine::insert_latency(inserts, name, rate).ok() == Some(0)
             }
             [a, b] if unchanged => {
-                // At most one read lane set, with one fixed neighbour.
+                // Position is evaluated at each compensated input frame.
+                // Only Trim carries a tick and smoothing state across the
+                // handoff. Never accept a second moving Trim.
                 let allowed = match (a.plugin.as_str(), b.plugin.as_str()) {
-                    ("trim", "balance") | ("balance", "trim") => {
-                        a.moves.is_empty() || b.moves.is_empty()
-                    }
+                    ("trim", "balance") | ("balance", "trim") => true,
                     ("trim", "trim") => a.moves.is_empty() != b.moves.is_empty(),
                     _ => false,
                 };
@@ -897,6 +897,18 @@ impl Studio {
                         return None;
                     }
                     if scalar {
+                        // Equal point values can come from a newly installed
+                        // curve. Require the same lanes before preparing the
+                        // new rack, then check both racks against these IDs.
+                        if !old.iter().zip(&after.inserts[count..]).all(|(a, b)| {
+                            a.moves.iter().all(|(id, line)| {
+                                b.moves
+                                    .get(id)
+                                    .is_some_and(|other| Arc::ptr_eq(line, other))
+                            })
+                        }) {
+                            return None;
+                        }
                         let tail = ScalarTail {
                             track: n,
                             delay,
