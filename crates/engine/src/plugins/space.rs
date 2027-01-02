@@ -36,7 +36,13 @@ impl Process for ModDelay {
     // per side: delay ms, feedback %, low pass, rate, depth %, mix %, output dB; then inverts
     fn set(&mut self, p: &[f32]) {
         for ch in 0..2 {
-            let b = &p[ch * 7..][..7];
+            let source = if p[23] > 0.5 {
+                self.phase[ch] = self.phase[0];
+                0
+            } else {
+                ch
+            };
+            let b = &p[source * 7..][..7];
             let v = |i: usize| f64::from(b[i]);
             let delay = v(0) / 1000. * self.rate;
             self.open[ch] = b[2] >= 22_000.;
@@ -52,7 +58,7 @@ impl Process for ModDelay {
                 v(3) / self.rate,
                 v(4) / 100. * delay.min(SWEEP * self.rate),
                 v(5) / 100.,
-                gain(v(6)),
+                gain(f64::from(p[ch * 7 + 6])),
                 if p[14 + ch] > 0.5 { -1. } else { 1. },
             ];
         }
