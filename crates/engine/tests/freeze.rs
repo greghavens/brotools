@@ -2061,7 +2061,7 @@ fn split_commit_keeps_mixed_input_delays_across_loop_turns() -> Result<()> {
     for (a, other, bus, source) in [
         (100, 0, 0, CommitSource::Inactive),
         (-100, 0, 0, CommitSource::Mute),
-        (100, -50, 0, CommitSource::Delete),
+        (100, -50, 0, CommitSource::Inactive),
         (100, 30, 500, CommitSource::HideInactive),
     ] {
         let mut b = Bench::new(48_000, &[("A", 1), ("B", 2), ("C", 1)])?;
@@ -2135,9 +2135,27 @@ fn split_commit_refuses_processing_and_partial_selections_before_render() -> Res
     b.doc.tracks[0].gain_points = line(&[(0, 0.3), (46_000, 1.)]);
     assert_eq!(b.doc.split_commit_count(&options), None);
     b.doc.tracks[0].gain_points = Default::default();
+    let files = b.dir.path().read_dir()?.count();
+    let before = b.doc.clone();
+    let delete = Commit {
+        source: CommitSource::Delete,
+        ..options.clone()
+    };
+    let error = b
+        .doc
+        .commit_split_offsets(
+            &b.project,
+            &mut b.pool,
+            &delete,
+            &Reserved::default(),
+            &Watch::default(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("still uses Bus"));
+    assert_eq!(b.doc, before);
+    assert_eq!(b.dir.path().read_dir()?.count(), files);
     b.doc.tracks[2].inserts.push(Insert::new("limiter"));
     let prior = b.doc.clone();
-    let files = b.dir.path().read_dir()?.count();
     assert!(
         b.doc
             .commit_split_offsets(
