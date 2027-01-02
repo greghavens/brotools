@@ -258,11 +258,100 @@ const LONGEST_ECHO: f64 = 1.;
 pub fn grain_frames(rate: f64, ms: f32) -> usize {
     (f64::from(ms) / 2000. * rate).round() as usize
 }
+/// Keep attacks and the decay of the source aligned with the middle of a grain.
+struct Tracker {
+    rate: f64,
+    low: Cut,
+    high: Cut,
+    band: u8,
+    threshold: f64,
+    follow: bool,
+    decay: f64,
+    peak: f64,
+    envelope: [f64; 2],
+    attack: f64,
+}
+impl Tracker {
+    fn new(rate: f64) -> Self {
+        Self {
+            rate,
+            low: Default::default(),
+            high: Default::default(),
+            band: 0,
+            threshold: f64::INFINITY,
+            follow: false,
+            decay: pole(0.01, rate),
+            peak: 0.,
+            envelope: [0.; 2],
+            attack: 0.,
+        }
+    }
+    fn configure(&mut self, controls: &[f32]) {
+        let active = self.follow || self.threshold.is_finite();
+        self.threshold = if controls[0] < -40. {
+            f64::INFINITY
+        } else {
+            gain(controls[0].into())
+        };
+        self.follow = controls[1] > 0.5;
+        let band = controls[2].round() as u8;
+        if self.band != band || (active && !self.follow && !self.threshold.is_finite()) {
+            self.reset();
+            self.band = band;
+            self.low
+                .design(false, if band == 1 { 300. } else { 3000. }, 2, self.rate);
+            self.high
+                .design(true, if band == 3 { 3000. } else { 300. }, 2, self.rate);
+        }
+    }
+    fn reset(&mut self) {
+        self.low.reset();
+        self.high.reset();
+        self.peak = 0.;
+        self.envelope = [0.; 2];
+        self.attack = 0.;
+    }
+    fn shape(&mut self, source: f64, shifted: f64) -> f64 {
+        if !self.follow && !self.threshold.is_finite() {
+            return shifted;
+        }
+        let mut result = shifted;
+        for (ch, mut v) in [source, shifted].into_iter().enumerate() {
+            if matches!(self.band, 1 | 2) {
+                v = self.low.run(ch, v);
+            }
+            if matches!(self.band, 2 | 3) {
+                v = self.high.run(ch, v);
+            }
+            if ch == 0 {
+                // A sharp rise above the recent peak protects the original
+                // attack. Use the same latency even when protection is on.
+                if v.abs() - self.peak >= self.threshold {
+                    self.attack = 1.;
+                }
+                self.peak = settle(v.abs().max(self.peak * self.decay));
+            }
+            let e = &mut self.envelope[ch];
+            *e = settle(v * v + (*e - v * v) * self.decay);
+        }
+        if self.follow {
+            // Only reduce excess energy. A boost in the feedback path
+            // could make decaying echoes grow without bound.
+            result *= ((self.envelope[0] + 1e-12) / (self.envelope[1] + 1e-12))
+                .sqrt()
+                .min(1.);
+        }
+        let wet = result + (source - result) * self.attack;
+        self.attack = settle(self.attack * self.decay);
+        wet
+    }
+}
 /// Two read points that take turns moving through the latest sound.
 pub struct Pitch {
     rate: f64,
     grain: f64,
     middle: usize,
+    trackers: [Tracker; 2],
     lines: [Line; 2],
     echoes: [Line; 2],
     dry: [Line; 2],
@@ -285,6 +374,7 @@ impl Pitch {
             rate,
             grain,
             middle,
+            trackers: [(); 2].map(|_| Tracker::new(rate)),
             lines: line(grain),
             echoes: line(LONGEST_ECHO * rate),
             dry: line(middle as f64),
@@ -308,6 +398,7 @@ impl Process for Pitch {
         for ch in 0..2 {
             let pitch = if ch == 1 && p[8] <= 0.5 { 10 } else { 1 };
             let effects = if ch == 1 && p[9] <= 0.5 { 12 } else { 4 };
+            self.trackers[ch].configure(&p[18..21]);
             self.sign[ch] = if p[16 + ch] > 0.5 { -1. } else { 1. };
             let ratio = ((v(pitch) + v(pitch + 1) / 100.) / 12.).exp2();
             self.step[ch] = (1. - ratio) / self.grain;
@@ -339,6 +430,7 @@ impl Process for Pitch {
                     };
                     read(self.phase[ch]) + read((self.phase[ch] + 0.5).fract())
                 };
+                y = self.trackers[ch].shape(self.dry[ch].tap(self.middle) * self.level, y);
                 if !self.open[ch] {
                     y = self.tone[ch].run(ch, y);
                 }
@@ -355,6 +447,7 @@ impl Process for Pitch {
         lines.chain(&mut self.dry).for_each(Line::reset);
         self.tone.iter_mut().for_each(Cut::reset);
         self.phase = [0.; 2];
+        self.trackers.iter_mut().for_each(Tracker::reset);
     }
     fn latency(&self) -> usize {
         self.middle
