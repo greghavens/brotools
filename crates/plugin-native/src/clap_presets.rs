@@ -175,7 +175,7 @@ fn declared_files_share_the_scan_budget() -> brotools_hosting::Result<()> {
 }
 #[cfg(unix)]
 #[test]
-fn replaced_preset_names_are_skipped() -> brotools_hosting::Result<()> {
+fn declared_files_replaced_by_links_are_skipped() -> brotools_hosting::Result<()> {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir()?;
     let folder = dir.path().join("bank");
