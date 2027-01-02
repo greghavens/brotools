@@ -220,11 +220,93 @@ fn pcm_header(out: &mut File, desc: &Object, hz: u32, bytes: u64, pcm: &Pcm) -> 
     Ok(())
 }
 
+// EBU Tech 3285, Appendix A. Require one format before one data chunk.
+// Traverse the entire RIFF, including metadata after the samples. Other
+// chunks may describe additional audio, a playlist or channel assignments.
+fn stereo_data(
+    input: &mut (impl Read + Seek),
+    size: u64,
+    bytes: u32,
+    frames: u64,
+) -> Result<[u8; 40]> {
+    let mut head = [0; 12];
+    if size < 12 {
+        return Err("short AAF MultipleDescriptor WAVE".into());
+    }
+    input.read_exact(&mut head)?;
+    let declared = u64::from(u32::from_le_bytes(head[4..8].try_into()?)) + 8;
+    if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" || declared != size {
+        return Err("invalid AAF MultipleDescriptor RIFF size or type".into());
+    }
+    let (mut fmt, mut audio) = (None, None);
+    let (mut fact, mut bext) = (false, false);
+    let mut pos = 12;
+    for _ in 0..4096 {
+        if pos == size {
+            break;
+        }
+        if size - pos < 8 {
+            return Err("partial AAF MultipleDescriptor WAVE chunk".into());
+        }
+        input.seek(SeekFrom::Start(pos))?;
+        let mut chunk = [0; 8];
+        input.read_exact(&mut chunk)?;
+        let len = u64::from(u32::from_le_bytes(chunk[4..].try_into()?));
+        let start = pos + 8;
+        pos = start + len + len % 2;
+        if pos > size {
+            return Err("truncated AAF MultipleDescriptor WAVE chunk or pad".into());
+        }
+        match &chunk[..4] {
+            b"fmt " if fmt.is_none() && len == 40 => {
+                let mut header = [0; 40];
+                input.read_exact(&mut header)?;
+                fmt = Some(header);
+            }
+            b"data" if fmt.is_some() && audio.is_none() && len == u64::from(bytes) => {
+                audio = Some(start)
+            }
+            b"JUNK" | b"PAD " => {}
+            b"bext" if !bext && len >= 602 => bext = true,
+            b"fact" if !fact && len == 4 => {
+                let mut count = [0; 4];
+                input.read_exact(&mut count)?;
+                if u64::from(u32::from_le_bytes(count)) != frames {
+                    return Err("AAF MultipleDescriptor WAVE fact length mismatch".into());
+                }
+                fact = true;
+            }
+            b"LIST" if len >= 4 => {
+                let mut kind = [0; 4];
+                input.read_exact(&mut kind)?;
+                if &kind != b"INFO" {
+                    return Err("unsupported AAF MultipleDescriptor WAVE list".into());
+                }
+            }
+            _ => return Err("unexpected or duplicate AAF MultipleDescriptor WAVE chunk".into()),
+        }
+        if len % 2 != 0 {
+            input.seek(SeekFrom::Start(pos - 1))?;
+            let mut pad = [0];
+            input.read_exact(&mut pad)?;
+            if pad != [0] {
+                return Err("invalid AAF MultipleDescriptor WAVE padding".into());
+            }
+        }
+    }
+    if pos != size {
+        return Err("too many AAF MultipleDescriptor WAVE chunks".into());
+    }
+    input.seek(SeekFrom::Start(
+        audio.ok_or("missing AAF MultipleDescriptor WAVE data")?,
+    ))?;
+    fmt.ok_or_else(|| "missing AAF MultipleDescriptor WAVE format".into())
+}
+
 // AS-01 §§7.6, 7.8 map the SourceMob physical tracks to stereo sides.
 // WAVEFORMATEXTENSIBLE mask 3 fixes interleaving to front left, front right.
-// Admit only a complete canonical fmt + data wave with a PCM subformat.
 fn stereo_channel(
-    input: impl Read,
+    input: impl Read + Seek,
     size: u64,
     out: &mut File,
     desc: &Object,
@@ -239,35 +321,22 @@ fn stereo_channel(
             .checked_mul(u64::from(block))
             .ok_or("AAF stereo length overflow")?,
     )?;
-    let riff = bytes
-        .checked_add(60)
-        .ok_or("AAF stereo file exceeds RIFF")?;
     let rate = hz
         .checked_mul(block.into())
         .ok_or("invalid AAF stereo byte rate")?;
-    let mut header = [0; 68];
     let mut input = io::BufReader::new(input);
-    if size != u64::from(riff) + 8 {
-        return Err("unsupported shared AAF MultipleDescriptor stream size".into());
-    }
-    input.read_exact(&mut header)?;
+    let header = stereo_data(&mut input, size, bytes, frames)?;
     const PCM_GUID: [u8; 16] = [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
-    if &header[..4] != b"RIFF"
-        || header[4..8] != riff.to_le_bytes()
-        || &header[8..16] != b"WAVEfmt "
-        || header[16..20] != 40u32.to_le_bytes()
-        || header[20..22] != 0xfffeu16.to_le_bytes()
-        || header[22..24] != 2u16.to_le_bytes()
-        || header[24..28] != hz.to_le_bytes()
-        || header[28..32] != rate.to_le_bytes()
-        || header[32..34] != block.to_le_bytes()
-        || header[34..36] != pcm.bits.to_le_bytes()
-        || header[36..38] != 22u16.to_le_bytes()
-        || header[38..40] != pcm.bits.to_le_bytes()
-        || header[40..44] != 3u32.to_le_bytes()
-        || header[44..60] != PCM_GUID
-        || &header[60..64] != b"data"
-        || header[64..] != bytes.to_le_bytes()
+    if header[..2] != 0xfffeu16.to_le_bytes()
+        || header[2..4] != 2u16.to_le_bytes()
+        || header[4..8] != hz.to_le_bytes()
+        || header[8..12] != rate.to_le_bytes()
+        || header[12..14] != block.to_le_bytes()
+        || header[14..16] != pcm.bits.to_le_bytes()
+        || header[16..18] != 22u16.to_le_bytes()
+        || header[18..20] != pcm.bits.to_le_bytes()
+        || header[20..24] != 3u32.to_le_bytes()
+        || header[24..] != PCM_GUID
     {
         return Err(
             "AAF MultipleDescriptor requires explicit left/right extensible PCM WAVE".into(),
