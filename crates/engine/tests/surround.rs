@@ -799,6 +799,28 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     // the same front pair as the stereo Aux, even over a bypass fade.
     let mut inline = doc.clone();
     inline.tracks[3].inserts.push(verb);
+    let mut single = inline.clone();
+    single.tracks[3].routing.output = None;
+    assert!(play(&single)? == wet);
+    // Width must take the ordinary stereo fold even when Down Mixer is
+    // bypassed. The compressor and trim must never see six separate pairs.
+    let mut width = plugins::Insert::new("width");
+    width.params.insert("width".into(), 30.);
+    let mut trim = plugins::Insert::new("trim");
+    trim.params.insert("gain".into(), -4.);
+    let mut width_first = doc.clone();
+    width_first.tracks[3].routing.output = None;
+    width_first.tracks[3].inserts.push(width.clone());
+    let mut reference = routed.clone();
+    reference.tracks[4].inserts = vec![width.clone()];
+    assert!(play(&width_first)? == play(&reference)?);
+    for tail in [&mut inline.tracks[3], &mut routed.tracks[4]] {
+        tail.inserts
+            .extend([width.clone(), plugins::Insert::new("comp"), trim.clone()]);
+    }
+    let chain = play(&routed)?;
+    assert!(chain != wet);
+    let wet = chain;
     let saved = dir.path().join("Inline.brotools");
     inline.save_new(&saved)?;
     let loaded = Session::load(&saved)?;
@@ -807,9 +829,20 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     let mut invalid = inline.clone();
     invalid.tracks[3].inserts.swap(0, 1);
     assert!(invalid.prepare(&project).is_err());
-    invalid = inline.clone();
-    invalid.tracks[3].inserts.push(plugins::Insert::new("trim"));
-    assert!(invalid.prepare(&project).is_err());
+    for bad in ["limiter", "space", "fold", "drums", "signal"] {
+        let mut invalid = inline.clone();
+        invalid.tracks[3].inserts.push(plugins::Insert::new(bad));
+        assert!(invalid.prepare(&project).is_err(), "{bad} in stereo chain");
+    }
+    let mut keyed = inline.clone();
+    keyed.tracks[3].inserts[3].key = Some(keyed.tracks[0].name.clone());
+    assert!(keyed.prepare(&project).is_err());
+    // An old chain with no stereo-only slot following Down Mixer must
+    // still deliver the original bed during bypass.
+    let mut legacy = doc.clone();
+    legacy.tracks[3].inserts[0].bypass = true;
+    legacy.tracks[3].inserts.push(plugins::Insert::new("trim"));
+    assert!(bounce(&legacy, "OldBus")? == original);
     for (name, off) in [("StereoVerb", false), ("DryFold", true)] {
         let mut wide = inline.clone();
         wide.tracks[3].inserts[0].bypass = off;
@@ -830,15 +863,40 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     hardware.play();
     inline.tracks[3].routing.output = None;
     assert!(play(&inline)? == wet);
-    let mut frozen = inline.clone();
-    frozen.freeze_tracks(
-        &project,
-        &mut MediaPool::default(),
-        &[(3, Some(0))],
-        &Reserved::default(),
-        &Watch::default(),
-    )?;
-    assert!(play(&frozen)? == wet);
+    for (through, off) in [
+        (Some(0), false),
+        (Some(0), true),
+        (Some(2), false),
+        (None, false),
+    ] {
+        let mut frozen = inline.clone();
+        frozen.tracks[3].inserts[0].bypass = off;
+        let expected = play(&frozen)?;
+        frozen.freeze_tracks(
+            &project,
+            &mut MediaPool::default(),
+            &[(3, through)],
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        assert!(
+            play(&frozen)? == expected,
+            "freeze {through:?} with fold bypass {off}"
+        );
+        if through.is_some() {
+            let mut control = routed.clone();
+            control.tracks[3].inserts[0].bypass = off;
+            for t in [&mut frozen.tracks[3], &mut control.tracks[4]] {
+                t.inserts
+                    .last_mut()
+                    .unwrap()
+                    .params
+                    .insert("gain".into(), -12.);
+            }
+            let updated = play(&frozen)?;
+            assert!(updated != expected && updated == play(&control)?);
+        }
+    }
     let mut direct = inline.prepare(&project)?;
     let mut separate = routed.prepare(&project)?;
     direct.play();
@@ -862,6 +920,17 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
         direct.controls()[3][1].as_ref().unwrap().update(&effect);
         hardware.controls()[3][1].as_ref().unwrap().update(&effect);
         separate.controls()[4][0].as_ref().unwrap().update(&effect);
+        width.bypass = fold_off != verb_off;
+        trim.bypass = verb_off;
+        trim.params.insert("gain".into(), level);
+        for (index, slot) in [(2, &width), (4, &trim)] {
+            direct.controls()[3][index].as_ref().unwrap().update(slot);
+            hardware.controls()[3][index].as_ref().unwrap().update(slot);
+            separate.controls()[4][index - 1]
+                .as_ref()
+                .unwrap()
+                .update(slot);
+        }
         let mut a = [[0.; 2]; 811];
         let mut b = a;
         direct.render(&mut a);
@@ -1042,7 +1111,19 @@ fn stereo_commit_preserves_the_folded_mix_and_default_pairs() -> Result<()> {
     assert_eq!(doc, before);
     doc.tracks[1].inserts[0].bypass = false;
     let mut stereo = doc.clone();
-    stereo.tracks[1].inserts.push(plugins::Insert::new("verb"));
+    stereo.tracks[1]
+        .inserts
+        .extend(["width", "verb", "trim"].map(plugins::Insert::new));
+    let partial = Commit {
+        up_to: Some(1),
+        ..options.clone()
+    };
+    assert!(
+        stereo
+            .clone()
+            .commit_tracks(&project, &mut pool, &partial, &reserved, &watch)
+            .is_err()
+    );
     assert!(stereo.can_commit_stereo(&options));
     let wet = play(&stereo)?;
     assert!(wet != live);
