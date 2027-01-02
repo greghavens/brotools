@@ -885,6 +885,84 @@ impl Rendered {
         drop(pending_group);
         assert!(!path.exists());
 
+        // The nested tail has a nonzero source anchor. Grouping all
+        // trims twice also exercises a third level with a different span.
+        let mut nested = grouped.clone();
+        nested.ungroup_clips(&key, true)?;
+        let split = half + (span.end - half) / 2;
+        nested.separate_range(&[2].into(), half..split)?;
+        nested.group_clips(&[2].into(), half..span.end, Some("Tail"))?;
+        nested.group_clips(&[2].into(), span.clone(), Some("Verse"))?;
+        nested.group_clips(&[2].into(), span.clone(), Some("Song"))?;
+        let full = nested.whole_clips(&key)?;
+        assert_eq!(full.len(), 3);
+        assert_eq!(nested.tracks[2].clips[2].props.groups.len(), 3);
+        let batch = prepare(nested.clone());
+        assert_eq!(batch.changes.len(), 3);
+        assert_eq!(batch.files.len(), 1);
+        let generated = batch.files[0].to_path_buf();
+        let mut after = nested.clone();
+        assert!(batch.stage(&mut after, &inside)?);
+        assert_eq!(after.whole_clips(&key)?, full);
+        for (t, i) in full {
+            let c = &after.tracks[t].clips[i];
+            let prior = &nested.tracks[t].clips[i];
+            assert_ne!(c.media, prior.media);
+            assert_eq!(c.media, after.tracks[2].clips[0].media);
+            assert_eq!(c.props.groups, prior.props.groups);
+            assert_eq!(
+                (c.start, c.frames, c.offset),
+                (prior.start, prior.frames, prior.offset)
+            );
+            assert_eq!(c.props.warp.as_ref().unwrap().media, fresh.media);
+        }
+        after.ungroup_clips(&key, false)?;
+        after.ungroup_clips(&key, false)?;
+        assert_eq!(
+            after.whole_clips(&[(2, 1)].into())?,
+            [(2, 1), (2, 2)].into()
+        );
+        after.audition(project, &mut MediaPool::default())?;
+        for kind in 0..8 {
+            let mut stale = nested.clone();
+            let tail = &mut stale.tracks[2].clips[2];
+            match kind {
+                0 => tail.props.lock.time = true,
+                1 => tail.props.groups.truncate(2),
+                2 => tail.props.groups[2].start += 1,
+                3 => {
+                    let mut external = tail.clone();
+                    external.props.ungrouped = external.props.groups.split_off(2);
+                    external.props.groups.clear();
+                    external.props.warp = None;
+                    stale.loose.push(external);
+                }
+                4 => {
+                    let mut external = tail.clone();
+                    external.props.groups = external.props.groups.split_off(2);
+                    stale.tracks[0].clips.push(external);
+                }
+                5 => {
+                    for c in &mut stale.tracks[2].clips[1..] {
+                        c.props.groups[2].frames -= 1;
+                    }
+                }
+                6 => {
+                    tail.props.groups.remove(1);
+                }
+                _ => stale.tracks[2].props.hidden = true,
+            }
+            let prior = stale.clone();
+            assert!(batch.stage(&mut stale, &inside).is_err());
+            assert_eq!(prior, stale);
+            let skipped = prepare(stale);
+            assert!(
+                skipped.issue.is_none() && skipped.changes.is_empty() && skipped.files.is_empty()
+            );
+        }
+        drop(batch);
+        assert!(!generated.exists());
+
         // The second lane uses the whole render, the first two trims.
         let mut multi = grouped.clone();
         multi.ungroup_clips(&key, true)?;
