@@ -769,7 +769,40 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
         fs::write(&manifest, invalid)?;
         assert!(restore(uri, key, &indirect).is_err());
     }
+    // Two presets can share a file. Only the second names this asset.
+    let chorus = declaration
+        .replace("urn:test:bank", "urn:test:chorus")
+        .replace("tone.wav", "other.wav");
+    let other = index.replace("urn:test:bank", "urn:test:chorus");
+    let bank_index = format!("{other}\n{index}");
+    fs::write(&manifest, &bank_index)?;
+    fs::write(&sheet, format!("{chorus}\n{declaration}"))?;
+    let grouped = AssetBudget::default()
+        .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+        .ok_or("missing second preset in a shared document")?;
+    assert_eq!(restore(uri, key, &grouped)?, absolute_path(&bank)?);
+    // A state on an undeclared subject cannot supply the missing property.
+    fs::write(
+        &sheet,
+        format!(
+            "{chorus}\n{}",
+            declaration.replace("urn:test:bank", "urn:test:ghost")
+        ),
+    )?;
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
+    fs::write(&sheet, format!("{chorus}\n{declaration}"))?;
+    fs::write(&manifest, bank_index.replacen("tone.ttl", "other.ttl", 1))?;
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
     fs::write(&manifest, index)?;
+    fs::write(&sheet, declaration)?;
     let mut limit = AssetBudget {
         files: 2,
         bytes: 1 << 20,
