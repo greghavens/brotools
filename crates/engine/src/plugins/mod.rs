@@ -675,7 +675,8 @@ fn fixed_scalar_requires_uninterrupted_settings() {
             let rack = Rack::build(std::slice::from_ref(&slot), 48000, &mut 0, 1536).0;
             let active = &rack.slots[0].live;
             active.update(&slot);
-            assert!(active.fixed_scalar(&slot));
+            assert!(active.fixed_scalar_at(&slot, 1536));
+            assert!(!active.fixed_scalar_at(&slot, 3072));
             let mut altered = slot.clone();
             if bypass {
                 altered.bypass = true;
@@ -701,6 +702,8 @@ pub struct Live {
     /// A knob can return to the old setting before its glide ends.
     /// Only a freshly prepared rack can establish this again.
     steady_scalar: AtomicBool,
+    /// Compiled arrival at this insert, before any master alignment pad.
+    input_delay: usize,
     /// Which controls go by their points if they have any, and the bypass last.
     rides: Box<[AtomicBool]>,
     /// The controls of a plug-in of others that `values` are for.
@@ -727,6 +730,7 @@ impl Live {
         Self {
             trim,
             spec,
+            input_delay: delay,
             steady_scalar: AtomicBool::new(
                 matches!(spec.id, "trim" | "balance")
                     && !insert.bypass
@@ -788,6 +792,10 @@ impl Live {
     }
     /// Control thread only. The active processor must have been prepared
     /// at the unchanged setting, with no intervening glide or bypass fade.
+    pub fn fixed_scalar_at(&self, insert: &Insert, delay: usize) -> bool {
+        self.input_delay == delay && self.fixed_scalar(insert)
+    }
+    /// Whether this setting has stayed unchanged since preparation.
     pub fn fixed_scalar(&self, insert: &Insert) -> bool {
         self.steady_scalar.load(Acquire)
             && self.spec.id == insert.plugin
