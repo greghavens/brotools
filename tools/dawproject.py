@@ -132,7 +132,7 @@ def export(src, dest, vst3=False, mono_pan=False):
                     and isinstance(pan, dict) and pan.keys() == {"left", "center"}
                     and pan["center"] == -3, "expected a plain mono pan with a -3 dB center")
         if "midi" in track:
-            require("inserts" not in track and track["clips"] == [] and isinstance(track["name"], str),
+            require(track["clips"] == [] and isinstance(track["name"], str),
                     "expected a named instrument without audio")
             tracks.append((track["name"], note_clip(track["name"], track["midi"])))
             continue
@@ -156,21 +156,24 @@ def export(src, dest, vst3=False, mono_pan=False):
     write_project(dest, tracks, rate, doc["tracks"])
 
 
-def write_devices(channel, inserts, ref, archive, remaining):
-    require(isinstance(inserts, list) and 1 <= len(inserts) <= 10, "expected one to ten effects")
+def write_devices(channel, inserts, ref, archive, remaining, notes):
+    require(isinstance(inserts, list) and 1 <= len(inserts) <= 10, "expected one to ten devices")
     devices = ET.SubElement(channel, "Devices")
     for i, insert in enumerate(inserts):
         require(isinstance(insert, dict) and insert.keys() - {"bypass"} == {"plugin", "foreign"}
                 and insert["plugin"] == "" and type(insert.get("bypass", False)) is bool,
-                "expected an ordinary hosted effect without automation or sidechain")
+                "expected an ordinary hosted device without automation or sidechain")
         kept = insert["foreign"]
-        require(isinstance(kept, dict) and kept.keys() - {"vendor", "version"} ==
+        instrument = notes and i == 0
+        require(isinstance(kept, dict) and kept.keys() - {"vendor", "version", "instrument"} ==
                 {"format", "id", "name", "state"} and kept["format"] == "vst3"
-                and all(isinstance(v, str) for v in kept.values()) and kept["name"].strip(),
+                and kept.get("instrument", False) is instrument
+                and all(isinstance(v, str) for k, v in kept.items() if k != "instrument")
+                and kept["name"].strip(),
                 "expected only VST3 identity and embedded state")
         identity = uuid.UUID(kept["id"])
         require(kept["id"] == identity.hex.upper(), "expected a native VST3 class ID")
-        info = dict(deviceRole="audioFX", deviceID=str(identity), deviceName=kept["name"])
+        info = dict(deviceRole="instrument" if instrument else "audioFX", deviceID=str(identity), deviceName=kept["name"])
         for key, attr in [("vendor", "deviceVendor"), ("version", "pluginVersion")]:
             if key in kept:
                 info[attr] = kept[key]
@@ -218,7 +221,7 @@ def signed(value):
 def write_controls(track, lane, source, rate, ref, archive, remaining):
     channel = ET.Element("Channel")
     if "inserts" in source:
-        write_devices(channel, source["inserts"], ref, archive, remaining)
+        write_devices(channel, source["inserts"], ref, archive, remaining, "midi" in source)
     if "pan" in source:
         channel.set("audioChannels", "1")
     placement = ("pan", "Pan", None) if "pan" in source else ("balance", "Pan", 0)
@@ -293,16 +296,18 @@ def vst_state(payload, class_id):
     return (b"VST3" + struct.pack("<I", component) + payload[48:table]).hex()
 
 
-def read_devices(devices, archive, entries, remaining):
+def read_devices(devices, archive, entries, remaining, notes):
     node(devices, "Devices")
-    require(1 <= len(devices) <= 10, "expected one to ten VST3 effects")
+    require(1 <= len(devices) <= 10, "expected one to ten VST3 devices")
     inserts = []
     for device in devices:
         attrs = node(device, "Vst3Plugin",
                      "id deviceName deviceID deviceRole deviceVendor pluginVersion loaded")
         name = attrs["deviceName"]
-        require(attrs["deviceRole"] == "audioFX" and name.strip()
-                and attrs.get("loaded", "true") == "true", "expected available audio effects")
+        instrument = notes and not inserts
+        role = "instrument" if instrument else "audioFX"
+        require(attrs["deviceRole"] == role and name.strip()
+                and attrs.get("loaded", "true") == "true", "expected a leading instrument on note tracks and effects elsewhere")
         identity = uuid.UUID(attrs["deviceID"])
         require(str(identity) == attrs["deviceID"].lower(), "expected a hyphenated VST3 UUID")
         class_id = identity.hex.upper()
@@ -312,12 +317,14 @@ def read_devices(devices, archive, entries, remaining):
         path = ref["path"]
         require(not len(enabled) and not len(state) and ref.get("external") == "false"
                 and path in entries and path.lower().endswith(".vstpreset"),
-                "expected one embedded VST3 preset per effect")
+                "expected one embedded VST3 preset per device")
         remaining[0] -= archive.getinfo(path).file_size
         require(remaining[0] >= 0, "combined presets exceed 3 MiB")
         entries.remove(path)
         kept = dict(format="vst3", id=class_id, name=name,
                     state=vst_state(archive.read(path), class_id))
+        if instrument:
+            kept["instrument"] = True
         for attr, field in [("deviceVendor", "vendor"), ("pluginVersion", "version")]:
             if attr in attrs:
                 kept[field] = attrs[attr]
@@ -339,9 +346,9 @@ def read_controls(track, lane, rate, devices=None, mono_pan=False):
     targets = {}
     for item in channel:
         if item.tag == "Devices":
-            require(not mono and devices is not None and not controls and track.get("contentType") == "audio",
-                    "use --vst3 only for trusted audio tracks with VST3 effects")
-            controls["inserts"] = read_devices(item, *devices)
+            require(not mono and devices is not None and not controls,
+                    "use --vst3 only for trusted tracks with VST3 devices")
+            controls["inserts"] = read_devices(item, *devices, track.get("contentType") == "notes")
             continue
         require(not len(item), "unexpected parameter content")
         if item.tag == "Mute":
@@ -690,11 +697,11 @@ if __name__ == "__main__":
     timeline.add_argument("project", type=Path)
     timeline.add_argument("folder", type=Path)
     timeline.add_argument("--vst3", action="store_true",
-                          help="restore embedded VST3 effects from trusted projects only")
+                          help="restore embedded VST3 effects and instruments from trusted projects only")
     timeline.add_argument("--join-notes", action="store_true",
                           help="combine disjoint note clips per track, discarding clip boundaries")
     edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
-    edits.add_argument("--vst3", action="store_true", help="include plain VST3 effect presets")
+    edits.add_argument("--vst3", action="store_true", help="include plain VST3 effect and instrument presets")
     edits.add_argument("session", type=Path)
     edits.add_argument("project", type=Path)
     for command in (timeline, edits):
