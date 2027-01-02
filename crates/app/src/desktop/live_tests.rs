@@ -618,6 +618,11 @@ fn follow_shared_warps() -> Result<()> {
                     }
                 }
                 if rendered {
+                    overwrite::Rendered::check_grouped_peer(
+                        before.as_ref().unwrap(),
+                        fresh,
+                        &desk.studio.path,
+                    )?;
                     // Independently render both sources together and compare
                     // each channel with the corresponding replacement.
                     let mut direct = live.clone();
