@@ -192,6 +192,71 @@ fn duplication_and_inversion_ignore_live_mixer_processing() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+fn calibrated_gain_and_normalization_preserve_linked_balance_and_silence() -> Result<()> {
+    use brotools_engine::audiosuite::{Command, Levels};
+    let mut rig = Rig::new(vec![
+        vec![clip("wide.wav", 0, 0, 8)],
+        vec![clip("mono.wav", 0, 0, 8)],
+    ]);
+    wav(&rig.dir.path().join("wide.wav"), 2, 8, |n, ch| {
+        if n % 2 == 0 {
+            [0.5, -0.25][ch as usize]
+        } else {
+            0.
+        }
+    });
+    wav(&rig.dir.path().join("mono.wav"), 1, 8, |_, _| 0.125);
+    let levels = Levels::measure(
+        &rig.doc,
+        &rig.project(),
+        &mut rig.pool,
+        &first(0..8),
+        &Progress::default(),
+    )?;
+    assert_eq!(levels.peak, 0.5);
+    assert!((levels.rms() - (0.3125f64 / 4.).sqrt()).abs() < 1e-6);
+    let near = |x: f32, y: f32| assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+    let factor = 10f32.powf(-6. / 20.);
+    for (rms, linked) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (_, files) = rig.render(
+            &Command::Normalize {
+                tenths: -60,
+                rms,
+                linked,
+            }
+            .job(),
+            0..8,
+        )?;
+        let wide = read(&files[0]).1;
+        let mono = read(&files[1]).1;
+        let scale = if rms {
+            factor / ((0.3125f32 * 4. + 0.125f32.powi(2) * 8.) / 24.).sqrt()
+        } else {
+            factor / 0.5
+        };
+        let own = if rms { factor * 2f32.sqrt() } else { factor };
+        near(wide[0], if linked { scale * 0.5 } else { own });
+        near(wide[1], if linked { -scale * 0.25 } else { -own });
+        near(mono[0], if linked { scale * 0.125 } else { factor });
+        assert_eq!(wide[2], 0.);
+    }
+    let (_, files) = rig.render(&Command::Gain { tenths: -60 }.job(), 0..8)?;
+    near(read(&files[0]).1[0], factor * 0.5);
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 8)]]);
+    wav(&rig.dir.path().join("mono.wav"), 1, 8, |_, _| 0.);
+    let (_, files) = rig.render(
+        &Command::Normalize {
+            tenths: 0,
+            rms: true,
+            linked: true,
+        }
+        .job(),
+        0..8,
+    )?;
+    assert_eq!(read(&files[0]).1, [0.; 8]);
+    Ok(())
+}
 fn first(range: Range<u64>) -> Target {
     Target {
         tracks: BTreeSet::from([0]),
