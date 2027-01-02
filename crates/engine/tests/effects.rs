@@ -591,6 +591,41 @@ fn time_adjuster_keeps_each_side_and_reports_no_compensable_delay() -> Result<()
     Ok(())
 }
 #[test]
+fn pitch_links_shift_and_effects_independently() -> Result<()> {
+    let options = [("coarse", 12.), ("r_coarse", -12.), ("link_pitch", 0.)];
+    let shifted = Bench::new(&sine(1000., -6.), with("pitch", &options))?.play(48_000, 89)?;
+    assert!(part(&shifted[24000..], 0, 2000.) > -9.);
+    assert!(part(&shifted[24000..], 1, 500.) > -9.);
+    let mut own = with(
+        "pitch",
+        &[("r_invert", 1.), ("r_delay", 10.), ("link_fx", 0.)],
+    );
+    let p = |id: &str| {
+        spec("pitch")
+            .unwrap()
+            .params
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+    };
+    let pulse = click(100, 4800);
+    let bench = Bench::new(&pulse, own.clone())?;
+    let late = bench.latency()?;
+    let out = bench.play(4800, 128)?;
+    assert_eq!(out[100 + late], [1., 0.]);
+    assert_eq!(out[580 + late], [0., -1.]);
+    own.turn(p("link_fx"), 1.);
+    let together = Bench::new(&pulse, own.clone())?.play(4800, 67)?;
+    assert_eq!(together[100 + late], [1., -1.]);
+    own.turn(p("r_delay"), 30.);
+    own.turn(p("r_coarse"), -12.);
+    assert_eq!(own.value(p("delay")), 30.);
+    assert_eq!(own.value(p("r_delay")), 10.);
+    assert_eq!(own.value(p("coarse")), -12.);
+    assert_eq!(own.value(p("r_coarse")), 0.);
+    Ok(())
+}
+#[test]
 fn tools_do_exactly_what_they_say() -> Result<()> {
     downmix_layouts()?;
     let set = [("delay", 777.), ("gain", -6.), ("invert", 1.)];
