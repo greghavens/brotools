@@ -747,10 +747,13 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     // A single bounce can include a bus, its pre-insert paths and the
     // matching output paths after processing. Pick device order explicitly.
     let paths = doc.bounce_sources();
-    assert!(paths.contains(&(MixSource::BusSpeaker(3, "LFE"), "Bed · 7.1.4 · LFE".into())));
+    assert!(paths.contains(&(
+        MixSource::BusSpeaker(3, "LFE"),
+        "Bus · Bed · 7.1.4 · LFE".into()
+    )));
     assert!(paths.contains(&(
         MixSource::OutputSpeaker(0, "Rtr"),
-        "Room · 7.1.4 · Rtr".into()
+        "Output · Room · 7.1.4 · Rtr".into()
     )));
     let mut options = Mixdown {
         rate: None,
