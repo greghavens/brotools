@@ -2474,6 +2474,57 @@ fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
     Ok(())
 }
 #[test]
+fn ordinary_commit_keeps_one_shared_delay_after_subgroups_cancel_only_part_of_it() -> Result<()> {
+    for (a, group, top) in [(130, -47, 112), (-184, 27, -21), (210, -156, -54)] {
+        let mut b = Bench::new(48000, &[("Lead", 1), ("Double", 2)])?;
+        for (i, t) in b.doc.tracks.iter_mut().enumerate() {
+            t.clips[0].start = 4100 + i as u64 * 2400;
+            t.props.delay.offset = if i == 0 { a } else { a + group };
+            t.routing.output = Some(if i == 0 { "Stack" } else { "Mix" }.into());
+        }
+        let mut sub = Track::auxiliary("Stack".into());
+        sub.routing.output = Some("Mix".into());
+        sub.props.delay.offset = group;
+        sub.gain = 0.66;
+        sub.routing.sends.push(send("Mix", 0.15, false));
+        let mut mix = Track::auxiliary("Mix".into());
+        mix.props.delay.offset = top;
+        b.doc.tracks.extend([sub, mix]);
+        let options = Commit {
+            source: CommitSource::Inactive,
+            ..plain([3])
+        };
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        assert!(b.doc.mixed_offset_buses().is_empty());
+        let before = b.doc.clone();
+        let seek = heard_after_seek(&b)?;
+        let loops = heard_in_loop(&b)?;
+        let normal = b.play(1.2)?;
+        let commit = |b: &mut Bench| {
+            b.doc.commit_tracks(
+                &b.project,
+                &mut b.pool,
+                &options,
+                &Reserved::default(),
+                &Watch::default(),
+            )
+        };
+        let made = commit(&mut b)?;
+        assert_eq!(made.tracks, BTreeSet::from([4]));
+        assert_eq!(b.doc.tracks[4].props.delay.offset, a + group + top);
+        assert_eq!(b.doc.tracks[4].clips[0].start, 4100);
+        alike(&normal, &b.play(1.2)?);
+        alike(&seek, &heard_after_seek(&b)?);
+        alike(&loops, &heard_in_loop(&b)?);
+        b.doc = before;
+        b.doc.tracks[2].gain_points = line(&[(0, 0.4), (8224, 1.)]);
+        commit(&mut b)?;
+        assert_eq!(b.doc.tracks[4].props.delay.offset, top);
+    }
+    Ok(())
+}
+
+#[test]
 fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result<()> {
     for (tapped, main) in [(false, true), (true, false), (true, true)] {
         let mut b = Bench::new(48000, &[("A", 1), ("B", 2), ("C", 1)])?;
