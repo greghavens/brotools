@@ -104,7 +104,13 @@ impl Track {
         let path = match self.routing.sends.as_slice() {
             [] => self.routing.output.as_ref() == Some(&bus.name),
             sends => {
-                self.routing.output.is_none()
+                // The print retains all paths to the selected destination.
+                // Placement retires a direct feeder once, or removes only
+                // these sends if the main signal still goes to the master.
+                self.routing
+                    .output
+                    .as_ref()
+                    .is_none_or(|name| name == &bus.name)
                     && sends.iter().all(|send| {
                         send.bus == bus.name
                             && !send.rides()
