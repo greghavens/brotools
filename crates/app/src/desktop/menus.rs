@@ -390,6 +390,8 @@ impl Studio {
                 }
             });
             ui.menu_button("AudioSuite", |ui| {
+                self.offline_commands(ui);
+                ui.separator();
                 if let Some(plugin) = audiosuite::choose(ui) {
                     self.open_audiosuite(plugin);
                 }
