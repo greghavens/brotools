@@ -68,20 +68,13 @@ impl Window {
     }
     /// Where the control with this name is on the nth track that shows it.
     fn find(&mut self, name: &str, nth: usize) -> Pos2 {
-        let named = |ctx: &egui::Context, on| {
-            ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = on);
-        };
-        named(&self.ctx, true);
         self.frame(Modifiers::NONE, vec![]);
         self.frame(Modifiers::NONE, vec![]);
-        named(&self.ctx, false);
+        let labels = skin::labels(&self.ctx);
         let mut found = self.ctx.viewport(|v| {
             let all = &v.prev_pass.widgets;
             let rects = all.layers().flat_map(|(_, rects)| rects);
-            let ours = rects.filter(|r| {
-                let info = all.info(r.id);
-                info.is_some_and(|i| i.label.as_deref() == Some(name))
-            });
+            let ours = rects.filter(|r| labels.get(&r.id).is_some_and(|s| s == name));
             ours.map(|r| r.rect.center()).collect::<Vec<_>>()
         });
         found.sort_by(|a, b| (a.y, a.x).partial_cmp(&(b.y, b.x)).unwrap());
@@ -550,10 +543,11 @@ fn only_active_audio_tracks_are_ever_armed() -> Result<()> {
         // The VCA adds one Input Monitor. Folders have neither button.
         w.find("Solo", 7);
         w.find(record, 4);
+        let labels = skin::labels(&w.ctx);
         let shown = w.ctx.viewport(|v| {
             let all = &v.prev_pass.widgets;
             let rects = all.layers().flat_map(|(_, rects)| rects);
-            let names = rects.filter_map(|r| all.info(r.id)?.label.clone());
+            let names = rects.filter_map(|r| labels.get(&r.id).cloned());
             let names = names.collect::<Vec<_>>();
             let named = |n: &str| names.iter().filter(|l| *l == n).count();
             [named(record), named("Input Monitor"), named("Solo")]
