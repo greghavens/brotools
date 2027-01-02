@@ -182,6 +182,19 @@ fn stereo_rotation_moves_both_sides_in_speaker_and_object_renders() -> Result<()
     for field in ["spread", "depth_scale", "height_scale", "offsets"] {
         assert!(!json.contains(field));
     }
+    assert!(!json.contains("pitch"));
+    let mut tilted = own.clone();
+    tilted.offsets = [[0., 1., 0.], [0., -1., 0.]];
+    tilted.keep(Axis::Pitch, 0, 0.25);
+    tilted.keep(Axis::Pitch, 200, 0.75);
+    let mut tilted: Surround = serde_json::from_str(&serde_json::to_string(&tilted)?)?;
+    assert_eq!(tilted.now(0).side(center, -1.).z, 0.);
+    assert_eq!(tilted.now(100).side(center, -1.).y, 1.);
+    assert_eq!(tilted.now(200).side(center, -1.).z, 1.);
+    assert_eq!(tilted.now(200).side(center, 1.).z, 0.);
+    assert_eq!(tilted.now(200).side(center, 0.), center);
+    tilted.suspended.insert(Axis::Pitch);
+    assert_eq!(tilted.now(200).side(center, -1.).z, 0.5);
     let mut pair = own.clone();
     pair.width = 0.5;
     pair.depth_scale = 0.25;
