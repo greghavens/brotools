@@ -108,11 +108,11 @@ impl Track {
             return !self.clips.is_empty();
         }
         let allowed = match self.kind() {
-            Kind::Audio => !self.clips.is_empty() && self.only_static_trim(),
+            Kind::Audio => !self.clips.is_empty() && self.only_static_gains(),
             Kind::Auxiliary => {
                 self.clips.is_empty()
                     && self.midi.is_none()
-                    && self.inserts.is_empty()
+                    && self.only_static_gains()
                     && self.pan.is_none_or(|p| p.right.is_some())
                     && self.routing.output.is_some()
                     && self.routing.wide.is_none()
