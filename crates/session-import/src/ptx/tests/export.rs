@@ -768,7 +768,7 @@ fn crossfaded_guitars_go_along_in_an_export() {
     let before = flat.clone();
     let folder = dir.path().join("Adjustable");
     let made = export(&flat, (&project, &MediaPool::default()), &folder).unwrap();
-    let notice = "zero-slope fade settings. PTX stores straight fades. Save a native session to keep the adjustable shape";
+    let notice = "neutral bend settings on fades. PTX stores straight fades. Save a native session to keep the adjustable shape";
     assert_eq!(
         made.missing,
         [("Guitar".to_owned(), vec![format!("its {notice}")])]
