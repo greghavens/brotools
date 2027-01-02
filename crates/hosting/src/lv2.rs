@@ -148,7 +148,7 @@ struct Bundle {
     folder: PathBuf,
     facts: Facts,
     read: BTreeSet<PathBuf>,
-    bytes: u64,
+    remaining: AssetBudget,
 }
 impl Bundle {
     fn open(folder: &Path) -> Result<Self> {
@@ -156,7 +156,10 @@ impl Bundle {
             folder: folder.canonicalize()?,
             facts: Facts::default(),
             read: BTreeSet::new(),
-            bytes: 0,
+            remaining: AssetBudget {
+                files: FILES,
+                bytes: BYTES,
+            },
         };
         own.file("manifest.ttl")?;
         Ok(own)
@@ -191,19 +194,20 @@ impl Bundle {
         let path = self
             .place(name)
             .ok_or("one of its files is not in the bundle")?;
-        if self.read.len() >= FILES || !self.read.insert(path.clone()) {
+        if self.remaining.files == 0 || !self.read.insert(path.clone()) {
             return Ok(());
         }
+        self.remaining.files -= 1;
         // Whoever opens a pipe waits for the other end.
         if !std::fs::metadata(&path)?.is_file() {
             return Err(format!("{name} is no file").into());
         }
         let mut text = String::new();
-        let left = BYTES - self.bytes;
+        let left = self.remaining.bytes;
         let file = std::fs::File::open(&path)?;
         file.take(left + 1).read_to_string(&mut text)?;
-        self.bytes += text.len() as u64;
-        if self.bytes > BYTES {
+        self.remaining.bytes = left.saturating_sub(text.len() as u64);
+        if text.len() as u64 > left {
             return Err("its files are too large".into());
         }
         let read = self.facts.read(name, &text);
@@ -382,6 +386,14 @@ const SIBLING: &[u8] = b":sibling:";
 // a filename supplied by the session. The digest also binds that position.
 const INDEXED: &[u8] = b":indexed:";
 
+/// Parsed separately so a declaration cannot borrow a subject, link or
+/// target from another document in the catalog's accumulated graph.
+struct Sheet {
+    file: String,
+    text: String,
+    facts: Facts,
+}
+
 /// Shared across one preset listing or state restore.
 pub struct AssetBudget {
     bytes: u64,
@@ -454,8 +466,56 @@ impl AssetBudget {
         Ok(Some(text))
     }
 
-    // Resolve at most one locally declared state sheet. Sessions without
-    // the declaring slot still require a common sheet or an inline state.
+    fn sheet(&mut self, parent: &Path, bundle: &str, file: &str) -> Result<Option<Sheet>> {
+        let Some(text) = self.metadata(parent, bundle, file)? else {
+            return Ok(None);
+        };
+        let mut facts = Facts::default();
+        facts.read(file, &text)?;
+        Ok(Some(Sheet {
+            file: file.to_owned(),
+            text,
+            facts,
+        }))
+    }
+
+    // Exactly one forwarding index. The state sheet itself must be final.
+    fn forwarded(
+        &mut self,
+        parent: &Path,
+        bundle: &str,
+        index: &Sheet,
+        preset: &Term,
+        uri: &str,
+    ) -> Result<Option<Sheet>> {
+        let Some(next) = forwarding_link(&index.facts, preset, uri) else {
+            return Ok(None);
+        };
+        let file = match index.file.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{next}"),
+            None => next.to_string(),
+        };
+        if !direct(&file, 4096, 32) || file.eq_ignore_ascii_case(&index.file) {
+            return Ok(None);
+        }
+        let Some(sheet) = self.sheet(parent, bundle, &file)? else {
+            return Ok(None);
+        };
+        let facts = &sheet.facts;
+        if facts.explicit_base
+            || !facts.is_a(preset, PRESET)
+            || !applies(facts, preset, uri)
+            || !labelled(facts, preset)
+            || facts.of(preset, SEE_ALSO).next().is_some()
+            || !matches!(single(facts.of(preset, STATE)), Some(Term::Blank(_)))
+        {
+            return Ok(None);
+        }
+        Ok(Some(sheet))
+    }
+
+    // The manifest ordinal alone can select a forwarding index. Keep
+    // unindexed sessions restricted to their original single document.
     fn sibling(
         &mut self,
         root: &Path,
@@ -512,20 +572,32 @@ impl AssetBudget {
             Some(info)
         };
         if let Some((presets, name)) = sheet {
-            let Some(sheet) = self.metadata(parent, bundle, &name)? else {
+            let Some(mut selected) = self.sheet(parent, bundle, &name)? else {
                 return Ok(None);
             };
-            let mut body = Facts::default();
-            body.read(&name, &sheet)?;
+            if let (Some(_), [preset]) = (slot, presets.as_slice())
+                && selected.facts.of(preset, SEE_ALSO).next().is_some()
+            {
+                if forwarding_link(&facts, preset, uri).is_none() {
+                    return Ok(None);
+                }
+                let Some(leaf) = self.forwarded(parent, bundle, &selected, preset, uri)? else {
+                    return Ok(None);
+                };
+                hash.update((selected.text.len() as u64).to_le_bytes());
+                hash.update(selected.text.as_bytes());
+                selected = leaf;
+            }
+            let body = &selected.facts;
             if !presets.iter().any(|preset| {
-                (slot.is_none() || labelled(&facts, preset) || labelled(&body, preset))
-                    && declares_state(&body, preset, uri, key, relative, &name)
+                (slot.is_none() || labelled(&facts, preset) || labelled(body, preset))
+                    && declares_state(body, preset, uri, key, relative, &selected.file)
             }) {
                 return Ok(None);
             }
-            // Leave direct manifest digests byte-compatible with older sessions.
-            hash.update((sheet.len() as u64).to_le_bytes());
-            hash.update(sheet.as_bytes());
+            // Leave direct and single-sheet digests byte-compatible.
+            hash.update((selected.text.len() as u64).to_le_bytes());
+            hash.update(selected.text.as_bytes());
         }
         let Some(asset) = self.digest(parent, path)? else {
             return Ok(None);
@@ -729,6 +801,24 @@ fn one_sheet(
         && leaf != ".ttl"
         && !leaf.eq_ignore_ascii_case("manifest.ttl"))
     .then_some((presets, name))
+}
+
+fn forwarding_link(facts: &Facts, preset: &Term, uri: &str) -> Option<std::sync::Arc<str>> {
+    // Relative subject names could name different presets in each folder.
+    let Term::Name(id) = preset else { return None };
+    let (scheme, rest) = id.split_once(':')?;
+    if !scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        || rest.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        || facts.explicit_base
+        || !facts.is_a(preset, PRESET)
+        || facts.of(preset, &core("port")).next().is_some()
+    {
+        return None;
+    }
+    one_sheet(facts, uri, vec![preset.clone()]).map(|(_, file)| file)
 }
 
 fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
