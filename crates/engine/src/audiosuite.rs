@@ -304,14 +304,14 @@ struct Work<'a> {
 }
 
 impl AudioSuite {
-    fn linked_shift(&self) -> bool {
-        matches!(
-            self.pass,
+    fn linked_shift(&self) -> Option<Shift> {
+        match self.pass {
             Pass::Offline(Command::Time(TimeFit {
-                treatment: Treatment::Shift(Shift { linked: true, .. }),
+                treatment: Treatment::Shift(shift),
                 ..
-            }))
-        )
+            })) if shift.linked => Some(shift),
+            _ => None,
+        }
     }
     pub fn new(plugin: &str) -> Self {
         Self {
@@ -416,7 +416,7 @@ impl AudioSuite {
             from: 0.,
             size: 1.,
         };
-        let share = if lanes.len() > 1 && self.linked_shift() {
+        let share = if lanes.len() > 1 && self.linked_shift().is_some() {
             work.measure(&lanes, &share.part(0, 2))?;
             share.part(1, 2)
         } else if matches!(
@@ -567,7 +567,7 @@ impl AudioSuite {
                 one.tracks[track].clips = input(n).collect();
             }
             let mut tracks = sides.iter().map(|t| t.0).collect();
-            if self.linked_shift() {
+            if self.linked_shift().is_some() {
                 tracks = doc.linked(target.tracks.iter().copied());
                 for &t in &tracks {
                     one.tracks[t].clips = work.heard(t)?;
@@ -1264,9 +1264,14 @@ impl<'a> Work<'a> {
         };
         if let Some(levels) = &mut self.measuring {
             let stereo = matches!(lane, Lane::Pair(_)) || matches!(lane, Lane::Whole(_)) && wide;
-            if self.job.linked_shift() {
-                self.timing
-                    .include(&sound, stereo, share.progress.watch())?;
+            if let Some(shift) = self.job.linked_shift() {
+                self.timing.include(
+                    &sound,
+                    stereo,
+                    shift,
+                    self.doc.sample_rate,
+                    share.progress.watch(),
+                )?;
                 return Ok(vec![]);
             }
             for frame in sound {
