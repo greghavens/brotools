@@ -124,6 +124,42 @@ impl Rig {
         out
     }
 }
+#[test]
+fn offline_commands_keep_the_selection_and_treat_channels_independently() -> Result<()> {
+    use brotools_engine::audiosuite::Command;
+    let mut rig = Rig::new(vec![vec![clip("wide.wav", 0, 0, 12)]]);
+    let source = rig.dir.path().join("wide.wav");
+    wav(&source, 2, 12, |n, ch| {
+        if !(2..10).contains(&n) {
+            return 0.875;
+        }
+        let tone = if n % 2 == 0 { 0.125 } else { -0.125 };
+        if ch == 0 { 0.25 + tone } else { -0.5 - tone }
+    });
+    let hash = file_sha256(&source)?;
+    let (doc, files) = rig.render(&Command::RemoveDc.job(), 2..10)?;
+    assert_eq!(
+        doc.tracks[0]
+            .clips
+            .iter()
+            .map(|c| (c.start, c.frames))
+            .collect::<Vec<_>>(),
+        [(0, 2), (2, 8), (10, 2)]
+    );
+    let (channels, samples) = read(&files[0]);
+    assert_eq!(channels, 2);
+    assert_eq!(samples, [0.125, -0.125, -0.125, 0.125].repeat(4));
+    assert_eq!(file_sha256(&source)?, hash);
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 0, 12)]]);
+    wav(&rig.dir.path().join("mono.wav"), 1, 12, |n, _| {
+        if n == 3 { 0.75 } else { 0. }
+    });
+    let (_, files) = rig.render(&Command::Reverse.job(), 2..10)?;
+    assert_eq!(read(&files[0]).1, [0., 0., 0., 0., 0., 0., 0.75, 0.]);
+    let (_, files) = rig.render(&Command::RemoveDc.job(), 4..10)?;
+    assert_eq!(read(&files[0]).1, vec![0.; 6]);
+    Ok(())
+}
 fn first(range: Range<u64>) -> Target {
     Target {
         tracks: BTreeSet::from([0]),

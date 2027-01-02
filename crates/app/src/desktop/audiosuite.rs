@@ -424,6 +424,37 @@ impl Drop for Work {
 }
 
 impl Studio {
+    pub(super) fn offline_commands(&mut self, ui: &mut egui::Ui) {
+        use brotools_engine::audiosuite::Command;
+        for command in [Command::Reverse, Command::RemoveDc] {
+            ui.menu_button(command.title(), |ui| {
+                for (label, playlist) in
+                    [("Render to Playlist", true), ("Render to Clip List", false)]
+                {
+                    if ui.button(label).clicked() {
+                        ui.close();
+                        if let Err(e) = self.print_command(command, playlist) {
+                            self.status = format!("Error · {e}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+    fn print_command(
+        &mut self,
+        command: brotools_engine::audiosuite::Command,
+        playlist: bool,
+    ) -> Result<()> {
+        if self.suites.busy() {
+            return Err("Wait for the current render".into());
+        }
+        let mut own = Suite::new(0, Choice::Own(spec("trim").ok_or("Trim unavailable")?));
+        own.job = command.job();
+        own.playlist = playlist;
+        own.handle = 0.;
+        self.begin_audiosuite(&own, false)
+    }
     /// From the menu: into the targeted window, or into a new one.
     pub(super) fn open_audiosuite(&mut self, plugin: impl Into<Choice>) {
         let plugin = plugin.into();
@@ -1351,6 +1382,7 @@ impl Studio {
         let pass = match own.job.pass {
             Pass::ClipByClip => "clip by clip",
             Pass::Selection => "entire selection",
+            Pass::Offline(command) => command.title(),
         };
         let press = plate(
             ui,
