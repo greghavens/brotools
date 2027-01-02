@@ -793,9 +793,12 @@ impl Studio {
         }
         let same = self.doc.as_ref().is_some_and(|doc| {
             self.timeline_instrument(doc, wait.track)
+                && !self.rack.owns.shows(wait.instance)
+                && doc.tracks[wait.track].inserts.len() == 1
                 && doc.tracks[wait.track]
                     .inserts
                     .first()
+                    .filter(|i| !i.bypass && i.key.is_none())
                     .and_then(|i| i.foreign.as_ref())
                     .is_some_and(|f| f.instance == wait.instance && f.instrument)
         });
@@ -811,6 +814,7 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(30));
             return true;
         } else if !plugs
+            .filter(|p| p.is_open(wait.instance) && p.fits(wait.instance, false))
             .and_then(|p| p.hosting(wait.instance))
             .is_some_and(|h| h.accepts_notes())
         {
@@ -828,9 +832,6 @@ impl Studio {
 
     /// Makes anew what plays with plug-ins or equipment that is another by now.
     fn follow_sources(&mut self, ctx: &egui::Context, anew: bool) {
-        if self.follow_instrument(ctx) {
-            return;
-        }
         let takes = self.tape.live.is_some() || self.recording.is_some();
         let waits = self.rendering() || self.collection.is_some() || self.suites.busy();
         let Some(doc) = &self.doc else { return };
@@ -841,6 +842,9 @@ impl Studio {
         if anew || std::mem::replace(&mut self.hosts.wired, wired) != wired {
             self.ears.stale();
             ctx.request_repaint();
+        }
+        if self.follow_instrument(ctx) {
+            return;
         }
         let stamp = self.hosts.stamp();
         let old = self.playback.as_ref().is_some_and(|p| p.stamp != stamp);
