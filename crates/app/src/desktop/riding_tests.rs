@@ -97,6 +97,19 @@ fn trim_changes_the_curve_that_is_there() -> Result<()> {
 }
 #[test]
 fn deferred_trim_preserves_the_main_curve_until_exit_or_a_manual_merge() -> Result<()> {
+    let mut edit = Room::new()?;
+    let main = doc(&edit).tracks[0].gain_points.clone();
+    edit.studio.edit_trim_point(0, What::Volume, 0, Some(1.))?;
+    edit.studio
+        .edit_trim_point(0, What::Volume, 500, Some(0.5))?;
+    let track = &doc(&edit).tracks[0];
+    near(track.trim_at(0), 1.);
+    near(track.trim_at(500), 0.5);
+    assert_eq!(track.gain_points, main);
+    edit.studio.edit_trim_point(0, What::Volume, 500, None)?;
+    near(doc(&edit).tracks[0].trim_at(500), 1.);
+    edit.studio.run(Action::Undo(false))?;
+    near(doc(&edit).tracks[0].trim_at(500), 0.5);
     for policy in [usual::Coalesce::Manual, usual::Coalesce::Exit] {
         let mut room = Room::new()?;
         room.studio.preferences.usual.coalesce = policy;

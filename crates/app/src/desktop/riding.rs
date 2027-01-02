@@ -3109,6 +3109,53 @@ impl Studio {
         }
     }
     /// Merge every selected track and its sends in a single undo step.
+    pub(super) fn edit_trim_point(
+        &mut self,
+        i: usize,
+        what: What,
+        frame: u64,
+        gain: Option<f32>,
+    ) -> Result<()> {
+        if self.takes() || self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
+        self.advance();
+        self.commit_pending_mix();
+        let mut next = self.doc.clone().ok_or("open a session")?;
+        if !matches!(what, What::Volume | What::Send(_)) || i >= next.tracks.len() {
+            return Err("choose a volume lane".into());
+        }
+        if let Some(why) = lane_edit::held_by(&next, &self.riding, false, i, what) {
+            return Err(why.into());
+        }
+        let track = &mut next.tracks[i];
+        let Line::Volume((_, old)) = what.pass_line(track, true).ok_or("missing volume lane")?
+        else {
+            return Err("choose a fader".into());
+        };
+        let mut points = old.to_vec();
+        match (points.binary_search_by_key(&frame, |p| p.frame), gain) {
+            (Ok(k), Some(gain)) => points[k].gain = gain,
+            (Err(k), Some(gain)) => points.insert(
+                k,
+                brotools_engine::GainPoint {
+                    frame,
+                    gain,
+                    step: false,
+                },
+            ),
+            (Ok(k), None) => {
+                points.remove(k);
+            }
+            (Err(_), None) => return Err("no Trim point at the insertion".into()),
+        }
+        // A unity point can anchor a subsequent ramp, even when it is the only point.
+        owner!(what,track,get_mut,own=>own.set_trim_points(points.into())).ok_or("missing send")?;
+        if self.put_curves(next)? {
+            self.status = "Trim breakpoint edited".into();
+        }
+        Ok(())
+    }
     pub(super) fn coalesce_trim(&mut self, tracks: &BTreeSet<usize>) -> Result<()> {
         if self.tape.live.is_some() {
             return Err(live::BUSY.into());
