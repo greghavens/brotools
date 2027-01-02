@@ -516,6 +516,27 @@ fn matching_alternates() -> Result<()> {
     assert_eq!(doc.tracks[take].clips[0], alt);
     doc.tracks[0].clips[0].props.lock.edit = true;
     assert!(doc.matching_alternates((0, 0), rule).is_err());
+    let mut before = doc.tracks[0].clips[0].clone();
+    before.muted = false;
+    before.props.lock.edit = false;
+    doc.tracks = vec![track("Reference", vec![before, neighbor])];
+    doc.loose.clear();
+    let expected = b.render()?;
+    let original = hound::WavReader::open(b.dir.path().join("K.wav"))?;
+    let mut writer = hound::WavWriter::create(b.dir.path().join("Shift.wav"), original.spec())?;
+    for _ in 0..20 {
+        writer.write_sample(0f32)?;
+    }
+    for sample in original.into_samples::<f32>() {
+        writer.write_sample(sample?)?;
+    }
+    writer.finalize()?;
+    let mut next = swapped;
+    next.muted = false;
+    next.media = "Shift.wav".into();
+    b.doc.tracks[0].clips[0] = next;
+    assert!(expected[550..600].iter().any(|x| x[0] != 0.));
+    assert_eq!(b.render()?, expected);
     Ok(())
 }
 
