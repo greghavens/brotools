@@ -14,19 +14,19 @@ mod tuner;
 pub(super) struct HostedEdit {
     effects: Vec<RetainedEffect>,
     trim: Option<(usize, usize, Arc<brotools_engine::plugins::Live>)>,
+    pair: Option<Box<ScalarPair>>,
     delay: usize,
 }
 impl HostedEdit {
     // The longer path can hide latency added to or removed from the
     // shorter one. Check both ends of the edit independently.
-    fn suffix(inserts: &[Insert], name: &str, rate: u32, allow_trim: bool) -> bool {
+    fn suffix(inserts: &[Insert], name: &str, rate: u32, unchanged: bool) -> bool {
         match inserts {
             [] => true,
             [effect] => {
                 effect.role() == Some(brotools_engine::plugins::Role::Audio)
                     && !effect.bypass
-                    && (effect.moves.is_empty()
-                        || (allow_trim && effect.can_pass_trim_automation()))
+                    && (effect.moves.is_empty() || (unchanged && effect.can_pass_trim_automation()))
                     && effect.key.is_none()
                     && effect.foreign.is_none()
                     && effect.hardware.is_none()
@@ -36,6 +36,15 @@ impl HostedEdit {
                     && effect.impulse.is_none()
                     && effect.sequence.is_none()
                     && brotools_engine::insert_latency(inserts, name, rate).ok() == Some(0)
+            }
+            [a, b] if unchanged => {
+                matches!(
+                    (a.plugin.as_str(), b.plugin.as_str()),
+                    ("trim", "balance") | ("balance", "trim")
+                ) && inserts.iter().all(|i| {
+                    i.suspended.is_empty()
+                        && Self::suffix(std::slice::from_ref(i), name, rate, false)
+                })
             }
             _ => false,
         }
@@ -89,10 +98,35 @@ impl HostedEdit {
     pub(super) fn independent(&self, player: &mut Player) -> bool {
         player.latency() == self.delay
             && self.effects.iter().all(RetainedEffect::independent)
+            && self.pair.as_ref().is_none_or(|pair| {
+                player.repeats().is_none()
+                    && pair.matches(&pair.running)
+                    && pair.matches(&player.controls())
+            })
             && self
                 .trim
                 .as_ref()
                 .is_none_or(|(track, slot, old)| player.plan_trim_handoff(old, *track, *slot))
+    }
+}
+
+/// Neither processor needs an audio history. Validate both actual racks on
+/// the control thread, including the outgoing one after preparation.
+struct ScalarPair {
+    track: usize,
+    first: usize,
+    running: brotools_engine::plugins::Controls,
+    settings: [Insert; 2],
+}
+impl ScalarPair {
+    fn matches(&self, controls: &brotools_engine::plugins::Controls) -> bool {
+        let Some([Some(a), Some(b)]) = controls
+            .get(self.track)
+            .and_then(|slots| slots.get(self.first..))
+        else {
+            return false;
+        };
+        a.fixed_scalar(&self.settings[0]) && b.fixed_scalar(&self.settings[1])
     }
 }
 
@@ -785,6 +819,7 @@ impl Studio {
         let mut chain = HostedEdit {
             effects: Vec::new(),
             trim: None,
+            pair: None,
             delay: 0,
         };
         let mut paths = 0;
@@ -819,12 +854,12 @@ impl Studio {
             }
             let delay = chain.retain(plugs, prefix)?;
             if same {
-                // Trim has no audio history to rebuild. Its gain smoothing
-                // and automated switches still follow the running player.
-                if old.first().is_some_and(|i| i.plugin != "trim") {
+                // A single Trim may carry automation. A pair must stay
+                // fixed on both sides, so no glide history needs copying.
+                if matches!(old,[i] if i.plugin!="trim") {
                     return None;
                 }
-                if old.first().is_some_and(Insert::is_ridden) {
+                if old.len() == 2 || old.first().is_some_and(Insert::is_ridden) {
                     if play.linear_delay != Some(delay)
                         || self.looped(self.cursor).is_some()
                         || t.props.automation.mode != brotools_engine::AutomationMode::Read
@@ -836,8 +871,21 @@ impl Studio {
                     {
                         return None;
                     }
-                    let active = play.inserts.get(n)?.get(count)?.as_ref()?;
-                    chain.trim = Some((n, count, active.clone()));
+                    if let [a, b] = old {
+                        let pair = Box::new(ScalarPair {
+                            track: n,
+                            first: count,
+                            running: play.inserts.clone(),
+                            settings: [a.clone(), b.clone()],
+                        });
+                        if !pair.matches(&pair.running) {
+                            return None;
+                        }
+                        chain.pair = Some(pair);
+                    } else {
+                        let active = play.inserts.get(n)?.get(count)?.as_ref()?;
+                        chain.trim = Some((n, count, active.clone()));
+                    }
                 }
             } else {
                 let (current, new) = after.inserts.split_at_checked(count)?;
