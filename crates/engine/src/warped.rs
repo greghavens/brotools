@@ -3,6 +3,7 @@
 //! it, and a file that is written has the same samples as what is made while it plays.
 mod formants;
 use super::{Frame, Result, disk::Media, elastic::*, render::Watch};
+pub(crate) use formants::Voice;
 use std::{
     collections::HashMap,
     ops::Range,
