@@ -701,6 +701,7 @@ pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) ->
     let len = opened.tracks.len();
     if mixer.strips.len() != len
         || doc.tracks.len() != len
+        || doc.playlists.len() != doc.tracks.iter().map(|r| r.channels.len()).sum::<usize>()
         || out.numbers.len() != len
         || !desk::matches(mixer, &doc)
     {
@@ -733,8 +734,9 @@ pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) ->
             || channels.iter().enumerate().any(|(side, &list)| {
                 list != first + side || doc.playlists.get(list).is_none_or(|p| p.name != track.name)
             })
-            || save::find(&out.reopened.tracks, own).is_none_or(|t| {
-                t.name != track.name
+            || out.reopened.tracks.get(at).is_none_or(|t| {
+                t.origin != Some(own)
+                    || t.name != track.name
                     || width(t) != Ok(channels.len())
                     || t.routing != track.routing
                     || t.mute != track.mute
@@ -745,9 +747,6 @@ pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) ->
             return Err(fail.into());
         }
         first += channels.len();
-    }
-    if first != doc.playlists.len() {
-        return Err(fail.into());
     }
     Ok(())
 }
