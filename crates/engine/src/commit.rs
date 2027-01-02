@@ -97,31 +97,29 @@ impl Track {
 
     /// Static Trim belongs to its individual input before the sum. A
     /// send's separate master feed stays live and is diverted during print.
-    fn simple_split_feed(&self, bus: &Track) -> bool {
+    fn print_destination(&self) -> Option<&String> {
+        self.routing
+            .output
+            .as_ref()
+            .or_else(|| self.routing.sends.first().map(|s| &s.bus))
+    }
+
+    fn simple_split_feed(&self) -> bool {
         if self.routing.sends.is_empty() && self.inserts.is_empty() {
             return true;
         }
-        let path = match self.routing.sends.as_slice() {
-            [] => self.routing.output.as_ref() == Some(&bus.name),
-            sends => {
-                // The print retains all paths to the selected destination.
-                // Placement retires a direct feeder once, or removes only
-                // these sends if the main signal still goes to the master.
-                self.routing
-                    .output
-                    .as_ref()
-                    .is_none_or(|name| name == &bus.name)
-                    && sends.iter().all(|send| {
-                        send.bus == bus.name
-                            && !send.rides()
-                            && send.surround.is_none()
-                            && send.still.is_none()
-                            && send.suspended.is_empty()
-                    })
-            }
+        let Some(parent) = self.print_destination() else {
+            return false;
         };
-        path && bus.routing.output.is_none()
-            && self.only_static_trim()
+        // Every tap must reach the same immediate destination. A separate
+        // dry master route is diverted in the render copy.
+        self.routing.sends.iter().all(|send| {
+            &send.bus == parent
+                && !send.rides()
+                && send.surround.is_none()
+                && send.still.is_none()
+                && send.suspended.is_empty()
+        }) && self.only_static_trim()
             && self.routing.pair.is_none()
             && self.take.is_none()
             && self.props.groups.is_empty()
@@ -216,6 +214,40 @@ impl Session {
         self.offsets_through(job, &self.tracks[job.track])
     }
 
+    /// Walk the proven one-destination graph from the selected Aux.
+    /// Repeated taps at one stage are parallel audio paths, not extra delays.
+    pub(super) fn split_feeds(
+        &self,
+        bus: usize,
+        needed: &BTreeSet<usize>,
+    ) -> Option<std::collections::BTreeMap<usize, i64>> {
+        let mut children = std::collections::BTreeMap::<_, Vec<usize>>::new();
+        for &i in needed {
+            if i != bus {
+                children
+                    .entry(self.tracks[i].print_destination()?)
+                    .or_default()
+                    .push(i);
+            }
+        }
+        let mut feeds = std::collections::BTreeMap::new();
+        let mut todo = vec![(bus, 0i64)];
+        while let Some((i, parent_offset)) = todo.pop() {
+            let name = &self.tracks[i].name;
+            let paths = children.remove(name)?;
+            for child in paths {
+                let t = &self.tracks[child];
+                let offset = parent_offset.checked_add(t.props.delay.offset)?;
+                if t.routing.auxiliary {
+                    todo.push((child, offset));
+                } else {
+                    feeds.insert(child, offset);
+                }
+            }
+        }
+        children.is_empty().then_some(feeds)
+    }
+
     fn offsets_through(&self, job: &Job, bus: &Track) -> Option<BTreeSet<i64>> {
         if !bus.routing.auxiliary
             || !self.is_compensated()
@@ -251,13 +283,21 @@ impl Session {
             return None;
         }
         let mut offsets = BTreeSet::new();
-        for i in self.feeding(job, false) {
+        let needed = self.feeding(job, false);
+        let nested = job.split
+            && needed
+                .iter()
+                .any(|&i| i != job.track && self.tracks[i].routing.auxiliary);
+        if nested && bus.routing.output.is_some() {
+            return None;
+        }
+        for &i in &needed {
             if i == job.track {
                 continue;
             }
             let t = &self.tracks[i];
             let delay = t.props.delay;
-            if t.routing.auxiliary
+            if t.routing.auxiliary && !job.split
                 || t.frozen.is_some()
                 || !job.split && !t.inserts.is_empty()
                 || t.routing
@@ -266,17 +306,33 @@ impl Session {
                     .any(|s| s.bus == bus.name && s.rides())
                 || delay.offset_off
                 || delay.offset.unsigned_abs() > limit
-                || bus
-                    .props
-                    .delay
-                    .offset
-                    .checked_add(delay.offset)?
-                    .unsigned_abs()
-                    > limit
+                || !nested
+                    && bus
+                        .props
+                        .delay
+                        .offset
+                        .checked_add(delay.offset)?
+                        .unsigned_abs()
+                        > limit
                 || job.split
-                    && (t.kind() != crate::Kind::Audio
-                        || !t.simple_split_feed(bus)
-                        || t.clips.is_empty()
+                    && (!match t.kind() {
+                        crate::Kind::Audio => !t.clips.is_empty(),
+                        crate::Kind::Auxiliary => {
+                            t.clips.is_empty()
+                                && t.midi.is_none()
+                                && t.inserts.is_empty()
+                                && t.pan.is_none_or(|p| p.right.is_some())
+                                && t.routing.output.is_some()
+                                && t.routing.wide.is_none()
+                                && t.props.groups.is_empty()
+                                && t.props.within.is_none()
+                                && t.routing.pair.is_none()
+                                && t.take.is_none()
+                        }
+                        _ => false,
+                    } || !t.simple_split_feed()
+                        || (!t.inserts.is_empty() || !t.routing.sends.is_empty())
+                            && bus.routing.output.is_some()
                         || self.source(i).is_err()
                         || self.grouping.saturation.active(t)
                         || !t.gain_points.is_empty()
@@ -292,6 +348,17 @@ impl Session {
             offsets.insert(delay.offset);
             if !job.split && offsets.len() > 1 {
                 return None;
+            }
+        }
+        if nested {
+            offsets.clear();
+            for offset in self.split_feeds(job.track, &needed)?.into_values() {
+                if offset.unsigned_abs() > limit
+                    || bus.props.delay.offset.checked_add(offset)?.unsigned_abs() > limit
+                {
+                    return None;
+                }
+                offsets.insert(offset);
             }
         }
         Some(offsets)
@@ -333,6 +400,9 @@ impl Session {
             split: true,
             ..Job::new(bus, 0)
         };
+        if self.feeding(&job, false).len() != inputs.len() + 1 {
+            return None;
+        }
         let dry = Track::auxiliary(original.name.clone());
         let offsets = self.offsets_through(&job, &dry)?;
         (offsets.len() > 1).then_some((LiveBus { original, inputs }, offsets))
