@@ -358,22 +358,28 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
             clip_rows = false;
             continue;
         }
-        // Track declarations have a key and value, possibly followed by
-        // empty cells. A full event also has a start and an end or length.
-        // Never let its first cell silently start another track.
+        // A declaration only occupies the first two columns. A full
+        // playlist event or source-list row may have a literal header
+        // name in the first cell and a time or source trim farther along.
         let has_data = fields.iter().skip(2).any(|v| !v.is_empty());
-        let event = event_rows && has_data;
+        let data_row = (event_rows || clip_rows) && has_data;
         let title = !has_data && matches!(key.as_str(), "TRACK NAME" | "SESSION NAME");
         // A comment can also contain a column label. Let the event
         // parser diagnose invalid signed times instead of losing the row.
-        let timed = event
+        let positioned = data_row
             && columns.iter().zip(&fields).any(|(heading, cell)| {
-                matches!(heading.as_str(), "START TIME" | "END TIME" | "DURATION")
-                    && (cell.starts_with(['+', '-'])
-                        || cell.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                matches!(
+                    heading.as_str(),
+                    "START TIME"
+                        | "END TIME"
+                        | "DURATION"
+                        | "SOURCE OFFSET"
+                        | "SOURCE OFFSET (SAMPLES)"
+                ) && (cell.starts_with(['+', '-'])
+                    || cell.as_bytes().first().is_some_and(u8::is_ascii_digit))
             });
         let names = fields.iter().map(|v| label(v)).collect::<Vec<_>>();
-        if !title && !timed && names.iter().any(|x| x == "CLIP NAME" || x == "REGION NAME") {
+        if !title && !positioned && names.iter().any(|x| x == "CLIP NAME" || x == "REGION NAME") {
             event_rows = names.iter().any(|x| x == "START TIME");
             clip_rows = !event_rows && names.iter().any(|x| x == "FILE NAME" || x == "SOURCE FILE");
             if !clip_rows && !event_rows {
@@ -393,7 +399,7 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                     .set(&key, value)
                     .map_err(|e| format!("line {number}: {e}"))?;
             }
-            "SAMPLE RATE" if !event => {
+            "SAMPLE RATE" if !data_row => {
                 let (integer, decimal) = value.split_once('.').unwrap_or((value, ""));
                 if decimal.chars().any(|c| c != '0') || rate.is_some() {
                     return Err("ambiguous sample rate".into());
@@ -404,14 +410,14 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                 }
                 rate = Some(hz);
             }
-            "# OF AUDIO TRACKS" if !event => {
+            "# OF AUDIO TRACKS" if !data_row => {
                 let count = value.parse::<usize>()?;
                 if declared.is_some_and(|earlier| earlier != count) {
                     return Err(format!("line {number}: conflicting audio track count").into());
                 }
                 declared = Some(count);
             }
-            "TRACK NAME" if !event => {
+            "TRACK NAME" if !data_row => {
                 if value.is_empty() {
                     return Err(format!("line {number}: missing track name").into());
                 }
@@ -423,7 +429,7 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                 clip_rows = false;
                 event_rows = false;
             }
-            "STATE" if !event_rows => {
+            "STATE" if !event_rows && !data_row => {
                 if let Some(track) = tracks.last_mut() {
                     track.muted = value
                         .split_whitespace()
