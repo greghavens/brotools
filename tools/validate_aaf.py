@@ -441,6 +441,33 @@ def wide_fixture(root, linked, width, issue=None):
                 name = "Channel 0.wav" if issue == "shared" else path.name
                 loc["URLString"].value = "file:///Audio/" + quote(name)
                 slot.segment.mob.descriptor["Locator"].append(loc)
+        if (issue or "").startswith("nested"):
+            comp.usage = "Usage_TopLevel"
+            child = f.create.CompositionMob("Field source")
+            child.usage = "Usage_LowerLevel"
+            f.content.mobs.append(child)
+            for i, number in enumerate(ids):
+                nested = child.create_sound_slot(96000)
+                nested.slot_id = number
+                seq = nested.segment
+                source_id = ids[0] if issue == "nested_same" else number
+                trim = 1 if issue == "nested_fraction" else 2
+                split = issue == "nested_fragment" and i == 0
+                leaf = master.create_source_clip(source_id, start=trim, length=4 if split else 8)
+                if issue == "nested_map":
+                    leaf["ChannelIDs"].value = [1]
+                if issue == "nested_group":
+                    leaf["MonoSourceSlotIDs"].value = ids
+                gap = issue == "nested_gap" and i == 0
+                if gap:
+                    seq.components.append(f.create.Filler("sound", 2))
+                seq.components.append(leaf)
+                if split:
+                    seq.components.append(master.create_source_clip(source_id, start=6, length=4))
+                if not gap:
+                    seq.components.append(f.create.Filler("sound", 2))
+                seq.length = 10
+            master = child
         track = comp.create_sound_slot(48000)
         track.name = "Field"
         seq = track.segment
@@ -503,10 +530,11 @@ class RoundTrip(unittest.TestCase):
 
     def test_wide_mono(self):
         split = "--split-aaf-mono"
-        for width, linked in ((3, True), (8, False)):
-            with self.subTest(width=width), tempfile.TemporaryDirectory() as directory:
+        cases = ((3, True, "file_identity"), (8, False, None), (3, False, "nested"), (8, True, "nested"))
+        for width, linked, issue in cases:
+            with self.subTest(width=width, issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                source = wide_fixture(root, linked, width, "file_identity" if linked else None)
+                source = wide_fixture(root, linked, width, issue)
                 original = source.read_bytes()
                 dest = root / "new"
                 for flags in ([], ["--aaf-rate", "48000"]):
@@ -526,11 +554,14 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(edits[0]["output_tracks"], list(range(1, width + 1)))
                 self.assertEqual(len(doc["tracks"]), width)
                 self.assertIn("muted", str(report["warnings"]))
+                trim = int(issue == "nested")
+                if trim:
+                    self.assertIn("nested composition Field source", str(report["warnings"]))
                 for i, track in enumerate(doc["tracks"]):
                     self.assertEqual(track["name"], f"Field · ch {i + 1}")
                     self.assertTrue(track["mute"])
                     self.assertEqual([(c["start"], c["offset"], c["frames"]) for c in track["clips"]],
-                                     [(1, 64 + width - i, 3), (4, 64 + i, 2)])
+                                     [(1, 64 + width - i + trim, 3), (4, 64 + i + trim, 2)])
                 for solo in (None, 0, width - 1):
                     for i, track in enumerate(doc["tracks"]):
                         track["mute"] = i != solo
@@ -553,7 +584,8 @@ class RoundTrip(unittest.TestCase):
             result = convert(split, "--aaf-rate", "48000", source, dest)
             self.assertEqual(result.returncode, 0, result.stderr)
         for issue in ("duplicate", "zero", "conflict", "width", "shared", "stereo", "nine",
-                      "file_ids", "file_slots"):
+                      "file_ids", "file_slots", "nested_same", "nested_fraction", "nested_fragment",
+                      "nested_map", "nested_group", "nested_gap"):
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source = wide_fixture(root, True, 9 if issue == "nine" else 3, issue)
