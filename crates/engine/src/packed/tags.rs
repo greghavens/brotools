@@ -181,7 +181,24 @@ fn id3(data: &[u8], version: u8, flags: u8, tags: &mut Vec<String>) -> Option<()
         }
         let code = std::str::from_utf8(&header[..4]).ok()?;
         let code = if code == "TYER" { "TDRC" } else { code };
-        if let Some((_, _, name)) = FIELDS.iter().find(|f| f.1 == code)
+        if code == "TXXX" {
+            if let Some(field) = text(body)
+                && let Some((label, value)) = field.split_once('\0')
+                && !label.trim().is_empty()
+                && label.len() <= 128
+                && !label.chars().any(char::is_control)
+            {
+                let value = if body.first() == Some(&1) {
+                    if value.starts_with('\u{fffe}') {
+                        continue;
+                    }
+                    value.trim_start_matches('\u{feff}')
+                } else {
+                    value
+                };
+                add(tags, &format!("Custom ({})", label.trim()), value);
+            }
+        } else if let Some((_, _, name)) = FIELDS.iter().find(|f| f.1 == code)
             && let Some(value) = text(body)
         {
             add(tags, name, &value);
@@ -247,6 +264,26 @@ fn text_tags_ignore_short_and_unknown_fields() {
             &mut found,
         );
         assert_eq!(found, ["Disc · 1/2", "BPM · 120", "ISRC · ZZAAA9900001"]);
+    }
+    for version in [3, 4] {
+        let mut custom = Vec::new();
+        for body in [
+            &b"\x03Scene\0Caf\xc3\xa9"[..],
+            b"\x01\xff\xfeX\0\0\0\xff\xfeY\0",
+            b"\x02\0X\0\0\0Y",
+            b"\0Scene\0Caf\xe9",
+            b"\x03No delimiter",
+            b"\x03\0Blank",
+            b"\x03Bad\nname\0Value",
+            b"\x03Key\0A\0B",
+            b"\x01\xff\xfeZ\0\0\0\xfe\xff\0Y",
+        ] {
+            let mut frame = b"TXXX\0\0\0\0\0\0".to_vec();
+            frame[7] = body.len() as u8;
+            frame.extend(body);
+            id3(&frame, version, 0, &mut custom);
+        }
+        assert_eq!(custom, ["Custom (Scene) · Café", "Custom (X) · Y"]);
     }
     let mut metadata = vec![0u8; 4];
     let entries = [
