@@ -1260,30 +1260,7 @@ pub fn replace_wav(
             return Err(changed.into());
         }
         temp.as_file_mut().seek(SeekFrom::Start(at))?;
-        let mut cursor = 0_u64;
-        // Check the hash of exactly the input we consumed, including all
-        // metadata outside the selected samples.
-        let copy = temp.as_file_mut();
-        let mut input = std::fs::File::open(print)?;
-        let mut buf = vec![0_u8; 128 * 1024];
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        loop {
-            let count = std::io::Read::read(&mut input, &mut buf)?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buf[..count]);
-            let end = cursor + count as u64;
-            let lo = cursor.max(span.start);
-            let hi = end.min(span.end);
-            if lo < hi {
-                copy.write_all(&buf[(lo - cursor) as usize..(hi - cursor) as usize])?;
-            }
-            cursor = end;
-        }
-        drop(input);
-        if cursor < span.end || format!("{:x}", hash.finalize()) != expected {
+        if assets::transfer_window(print, temp.as_file_mut(), span)? != expected {
             return Err(changed.into());
         }
         assets::file_sha256(temp.path())?
