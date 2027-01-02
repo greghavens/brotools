@@ -2279,10 +2279,11 @@ fn nested_freeze_inputs_follow_cumulative_offsets() -> Result<()> {
     b.doc.tracks[1].inserts.push(Insert::new("verb"));
     assert_eq!(b.doc.freezable_bus_inputs(4), Some(vec![0, 1, 2]));
     b.doc = before.clone();
-    b.doc.tracks[1].routing.output = Some("Band".into());
+    // A second destination, even in the same graph, is not a duplicate path.
+    b.doc.tracks[1].routing.output = Some("Hall".into());
     assert_eq!(b.doc.freezable_bus_inputs(4), None);
     b.doc = before.clone();
-    b.doc.tracks[3].routing.sends.push(send("Hall", 1., true));
+    b.doc.tracks[3].routing.sends.push(send("Band", 1., true));
     assert_eq!(b.doc.freezable_bus_inputs(4), None);
     b.doc = before.clone();
     b.doc.set_hidden(&BTreeSet::from([3]), true)?;
@@ -2297,6 +2298,42 @@ fn nested_freeze_inputs_follow_cumulative_offsets() -> Result<()> {
     alike(&loops, &heard_in_loop(&b)?);
     b.doc.unfreeze_tracks(&BTreeSet::from([0, 1, 2]));
     assert_eq!(b.doc, before);
+
+    // Every tap targets its own immediate parent. The compressor on Band
+    // must see the recombined inputs, once, before its own three routes.
+    b.doc.tracks[1].routing.output = Some("Band".into());
+    let group = &mut b.doc.tracks[3];
+    group.routing.sends.push(send("Hall", 0.21, true));
+    group.routing.sends.push(send("Hall", 0.32, false));
+    group.routing.sends[0].gain_points = line(&[(0, 0.1), (16_330, 0.4), (21_000, 0.9)]);
+    let marked = b.doc.clone();
+    assert_eq!(
+        b.doc.freezable_bus_inputs(4).as_deref(),
+        Some(&[0, 1, 2][..])
+    );
+    let wet = b.play(1.2)?;
+    assert!(
+        wet.iter()
+            .zip(&live)
+            .any(|(x, y)| (x[0] - y[0]).abs() > 0.001)
+    );
+    let seek = heard_after_seek(&b)?;
+    let cycle = heard_in_loop(&b)?;
+    b.doc.freeze_bus_inputs(
+        &b.project,
+        &mut b.pool,
+        4,
+        &[0, 1, 2],
+        &Reserved::default(),
+        &Watch::default(),
+    )?;
+    assert_eq!(b.doc.tracks[3..], marked.tracks[3..]);
+    b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+    alike(&wet, &b.play(1.2)?);
+    alike(&cycle, &heard_in_loop(&b)?);
+    alike(&seek, &heard_after_seek(&b)?);
+    b.doc.unfreeze_tracks(&BTreeSet::from([0, 1, 2]));
+    assert_eq!(b.doc, marked);
     Ok(())
 }
 #[test]
