@@ -1393,9 +1393,13 @@ pub static CATALOG: &[Spec] = &[
         name: "Bro Time Adjuster",
         family: "delay",
         params: &[
-            knob("delay", "Delay", 0., 8192., 0., "samples"),
-            knob("gain", "Gain", -24., 24., 0., "dB"),
-            INVERT,
+            knob("delay", "Left delay", 0., 8192., 0., "samples"),
+            knob("gain", "Left gain", -24., 24., 0., "dB"),
+            switch("invert", "Left invert polarity", false),
+            switch("split", "Separate right", false),
+            knob("r_delay", "Right delay", 0., 8192., 0., "samples"),
+            knob("r_gain", "Right gain", -24., 24., 0., "dB"),
+            switch("r_invert", "Right invert polarity", false),
         ],
         names: &[
             "Time Adjuster",
