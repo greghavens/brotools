@@ -63,12 +63,14 @@ pub(super) fn list(bundle: &Path) -> Result<Vec<Found>> {
 
 pub(super) fn presets(folder: &Path, uri: &str) -> Result<Vec<brotools_hosting::presets::Preset>> {
     let mut budget = lv2::AssetBudget::default();
-    lv2::presets_with_state(folder, uri, |properties| {
+    lv2::presets_with_origin(folder, uri, |slot, properties| {
         properties.iter().try_for_each(check).ok()?;
         let mut assets = Assets::new();
         for (key, kind, _, value) in &properties {
             if kind == PATH
-                && let Some(reference) = budget.capture_preset(folder, uri, key, value).ok()?
+                && let Some(reference) = budget
+                    .capture_declared(folder, uri, key, value, Some(slot))
+                    .ok()?
             {
                 assets.insert(key.clone(), (value.clone(), reference));
             }
