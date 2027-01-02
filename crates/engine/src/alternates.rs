@@ -130,7 +130,7 @@ impl Session {
         };
         for (i, t) in self.tracks.iter().enumerate() {
             if t.kind() != lane.kind()
-                || t.frozen.is_some()
+                || (guide.holds_notes() && t.frozen.is_some())
                 || t.take.is_some_and(|take| take.side != 0)
                 || rule.family && i != at.0 && !family.iter().any(|p| p.lane == i)
             {
