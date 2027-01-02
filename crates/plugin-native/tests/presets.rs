@@ -36,6 +36,8 @@ const SOFT: &str = r#"
 <http://example.org/soft#both> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
     rdfs:label "Both" ; lv2:port [ lv2:symbol "level" ; pset:value 0.25 ] ;
     state:state [ <http://example.org/soft#times> "4"^^xsd:float ] .
+<http://example.org/soft#local> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
+    rdfs:label "Local" ; rdfs:seeAlso <presets/choice.ttl> .
 <http://example.org/soft#file> a pset:Preset ; lv2:appliesTo <http://example.org/soft> ;
     rdfs:label "File" ; lv2:port [ lv2:symbol "level" ; pset:value 0.5 ] ;
     state:state [ <http://example.org/soft#times> "3"^^xsd:float ; <http://example.org/file> "x.wav"^^atom:Path ] .
@@ -45,6 +47,54 @@ const SOFT: &str = r#"
     rdfs:label "More" ; <http://lv2plug.in/ns/ext/state#state> [ <http://example.org/x> 1 ] .
 "#;
 
+#[test]
+fn lv2_file_references_stay_beneath_their_declaring_document() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("Soft.lv2");
+    std::fs::create_dir_all(folder.join("Data"))?;
+    let regular = folder.join("Data/tone.wav");
+    std::fs::write(&regular, b"test")?;
+    let read = || {
+        brotools_hosting::lv2::presets_with_state(&folder, "http://example.org/soft", |_| {
+            Some(brotools_hosting::presets::State(vec![1].into()))
+        })
+    };
+    let manifest = folder.join("manifest.ttl");
+    let sees = |name: &str| -> Result<bool> {
+        let text = SOFT.replace("x.wav", name).replace("LIBRARY", "fixture.so");
+        std::fs::write(&manifest, text)?;
+        Ok(read()?.iter().any(|p| p.name == "File"))
+    };
+    assert!(sees("Data/tone.wav")?);
+    let marker = "<http://example.org/soft#file>";
+    let with_base = std::fs::read_to_string(&manifest)?.replace(
+        marker,
+        &format!("@base <http://example.org/alternate/> .\n{marker}"),
+    );
+    std::fs::write(&manifest, with_base)?;
+    let remaining = read()?;
+    assert!(!remaining.iter().any(|p| p.name == "File"));
+    assert!(remaining.iter().any(|p| p.name == "Gain"));
+    for name in [
+        "Data",
+        "missing.wav",
+        "Data/../Data/tone.wav",
+        "../Soft.lv2/Data/tone.wav",
+        "file:///Data/tone.wav",
+        "%2e%2e/Data/tone.wav",
+    ] {
+        assert!(!sees(name)?);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&regular, folder.join("link.wav"))?;
+        std::os::unix::fs::symlink(folder.join("Data"), folder.join("Alias"))?;
+        assert!(!sees("link.wav")?);
+        assert!(!sees("Alias/tone.wav")?);
+        assert!(!sees(regular.to_str().unwrap())?);
+    }
+    Ok(())
+}
 #[test]
 fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     let target = tempfile::tempdir()?;
@@ -82,6 +132,21 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     std::fs::write(
         folder.join("Soft.lv2/manifest.ttl"),
         SOFT.replace("LIBRARY", &soft),
+    )?;
+    let preset = folder.join("Soft.lv2/presets");
+    let data = preset.join("Data");
+    std::fs::create_dir_all(&data)?;
+    let wave = data.join("sine table.bin");
+    std::fs::write(&wave, b"preset")?;
+    std::fs::write(
+        preset.join("choice.ttl"),
+        r#"
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+<http://example.org/soft#local> state:state [
+    <http://example.org/soft#times> "6"^^<http://www.w3.org/2001/XMLSchema#float> ;
+    <http://example.org/file> "Data/sine table.bin"^^atom:Path ] .
+"#,
     )?;
     let bank = target.path().join("Factory bank");
     std::fs::create_dir_all(bank.join("Nested"))?;
@@ -134,7 +199,30 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     let names = brought.iter().map(|p| &*p.name).collect::<Vec<_>>();
     assert_eq!(names, ["Quiet", "Half", "Loud"]);
     let mut unit = new("lv2", "http://example.org/soft");
-    let soft = hosts.presets(&list, &unit)?;
+    let mut soft = hosts.presets(&list, &unit)?;
+    let local = soft
+        .iter()
+        .position(|p| p.name == "Local")
+        .ok_or("missing local preset")?;
+    let local = soft.remove(local);
+    let state = local.state.ok_or("missing file state")?;
+    let path = wave.canonicalize()?;
+    let payload =
+        std::ffi::CString::new(path.to_str().ok_or("non-UTF8 fixture")?)?.into_bytes_with_nul();
+    let mut end = b"http://lv2plug.in/ns/ext/atom#Path".to_vec();
+    end.extend(4u32.to_le_bytes());
+    end.extend(1u32.to_le_bytes()); // POD, not portable.
+    end.extend((payload.len() as u32).to_le_bytes());
+    end.extend(payload);
+    assert!(state.0.windows(end.len()).any(|w| w == end));
+    unit.state = Some(state);
+    // The helper restores the mixed state and this fixture reads its float.
+    assert!(
+        hosts
+            .whole(&unit, 48_000, false)?
+            .0
+            .ends_with(&3f32.to_le_bytes())
+    );
     assert_eq!(
         soft.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         ["Both", "Gain", "Loud"]
