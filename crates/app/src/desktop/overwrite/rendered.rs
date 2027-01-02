@@ -193,52 +193,96 @@ impl InactiveGroups {
     }
 }
 
-// Only contiguous trims of one render, grouped after the split. Check
-// the entire outer group, including members outside the selected track.
-fn compatible_group(doc: &Session, lane: Lane, members: &Clips) -> bool {
-    let t = lane.track;
-    if members.len() < 2 || lane.partner.is_some() || members.iter().any(|&(row, _)| row != t) {
+// The editor makes one outer group and one subgroup per lane for a
+// multitrack selection. Each row must cover the full render range on
+// its own, even if its trims meet at different places.
+fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>) -> bool {
+    if members.len() < 2 {
         return false;
     }
-    let mut clips = members
-        .iter()
-        .map(|&(_, i)| &doc.tracks[t].clips[i])
-        .collect::<Vec<_>>();
-    clips.sort_by_key(|c| c.start);
-    let first = clips[0];
-    let [group] = first.props.groups.as_slice() else {
-        return false;
-    };
-    let span = first.span();
-    if group.pass.is_some()
-        || group.cut_from.is_some()
-        || group.frames != span.end.saturating_sub(span.start)
-    {
-        return false;
+    let mut rows = BTreeMap::<usize, Vec<&Clip>>::new();
+    for &(t, i) in members {
+        rows.entry(t).or_default().push(&doc.tracks[t].clips[i]);
     }
-    let mut end = span.start;
-    for c in clips {
-        if !editable(Some(lane), c)
-            || !c.props.ungrouped.is_empty()
-            || c.props.channel.is_some()
-            || c.holds_notes()
-            || c.props.groups != first.props.groups
-            || c.media != first.media
-            || c.sha256 != first.sha256
-            || c.right != first.right
-            || c.props.warp != first.props.warp
-            || c.frames == 0
-            || c.start != end
-            || first.offset.checked_add(end - span.start) != Some(c.offset)
+    let multi = rows.len() > 1;
+    let mut subgroups = BTreeSet::new();
+    let mut reference: Option<&Clip> = None;
+    for (t, mut clips) in rows {
+        let Some(lane) = Lane::resolve(doc, t) else {
+            return false;
+        };
+        if lane.partner.is_some()
+            || recording.contains(&lane.owner)
+            || !doc.is_shown(lane.owner)
+            || (multi && lane.owner != t)
         {
             return false;
         }
-        let Some(next) = end.checked_add(c.frames) else {
-            return false;
+        clips.sort_by_key(|c| c.start);
+        let first = clips[0];
+        let group = match first.props.groups.as_slice() {
+            [group] if !multi => group,
+            [outer, inner]
+                if multi
+                    && outer.id != inner.id
+                    && inner.pass.is_none()
+                    && inner.cut_from.is_none()
+                    && inner.start == outer.start
+                    && inner.frames == outer.frames
+                    && subgroups.insert(inner.id) =>
+            {
+                outer
+            }
+            _ => return false,
         };
-        end = next;
+        let span = first.span();
+        if group.pass.is_some()
+            || group.cut_from.is_some()
+            || group.frames != span.end.saturating_sub(span.start)
+        {
+            return false;
+        }
+        if let Some(base) = reference {
+            if &base.props.groups[0] != group
+                || base.start != first.start
+                || base.offset != first.offset
+                || base.media != first.media
+                || base.sha256 != first.sha256
+                || base.right != first.right
+                || base.props.warp != first.props.warp
+            {
+                return false;
+            }
+        } else {
+            reference = Some(first);
+        }
+        let mut end = span.start;
+        for c in clips {
+            if !editable(Some(lane), c)
+                || !c.props.ungrouped.is_empty()
+                || c.props.channel.is_some()
+                || c.holds_notes()
+                || c.props.groups != first.props.groups
+                || c.media != first.media
+                || c.sha256 != first.sha256
+                || c.right != first.right
+                || c.props.warp != first.props.warp
+                || c.frames == 0
+                || c.start != end
+                || first.offset.checked_add(end - span.start) != Some(c.offset)
+            {
+                return false;
+            }
+            let Some(next) = end.checked_add(c.frames) else {
+                return false;
+            };
+            end = next;
+        }
+        if end != span.end {
+            return false;
+        }
     }
-    end == span.end
+    true
 }
 
 // Only replace both channels of one split stereo source. The original
@@ -304,7 +348,9 @@ fn linked_source(doc: &Session, lane: Lane, index: usize, updates: &Updates<'_>)
 impl Change {
     fn current(&self, doc: &Session) -> bool {
         let clips = if let Some(lane) = self.lane {
-            if Lane::resolve(doc, lane.track) != Some(lane) {
+            if Lane::resolve(doc, lane.track) != Some(lane)
+                || (!self.before.props.groups.is_empty() && !doc.is_shown(lane.owner))
+            {
                 return false;
             }
             &doc.tracks[lane.track].clips
@@ -377,7 +423,7 @@ impl Rendered {
                             continue;
                         };
                         checked.extend(&members);
-                        if compatible_group(&doc, l, &members) {
+                        if compatible_group(&doc, &members, recording) {
                             allowed.extend(&members);
                             self.groups.push(members);
                         }
