@@ -2723,6 +2723,13 @@ fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -
             t.props.delay.offset = [147, 147 + first + second, -204][i];
             t.routing.output = Some(if i == 1 { "Bus" } else { "Sub" }.into());
         }
+        if first < 0 {
+            // The master is None. Both sends share the same upstream edge.
+            let room = &mut b.doc.tracks[0];
+            room.routing.output = None;
+            room.routing.sends.push(send("Sub", 0.4, true));
+            room.routing.sends.push(send("Sub", 0.11, false));
+        }
         let mut sub = Track::auxiliary("Sub".into());
         sub.props.delay.offset = first;
         sub.gain = 0.5;
