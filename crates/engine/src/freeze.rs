@@ -277,17 +277,21 @@ impl Session {
         }
         let mut todo = vec![bus];
         let mut names = BTreeSet::new();
+        let mut buses = BTreeSet::new();
+        let mut visited = BTreeSet::new();
         let mut inputs = Vec::new();
         while let Some(index) = todo.pop() {
             let name = &self.tracks[index].name;
             if !names.insert(name) {
                 return None;
             }
-            // One source contributes consecutive edges for all of its routes.
-            // Visit it just once even when several taps reach this parent.
-            let mut upstream = feeds.remove(name)?;
-            upstream.dedup();
-            for i in upstream {
+            buses.insert(name);
+            // A main route and any number of taps can reach this bus via
+            // different parents. Only the source audio itself is printed.
+            for i in feeds.remove(name)? {
+                if !visited.insert(i) {
+                    continue;
+                }
                 let t = self.source(i).ok()?;
                 let sends = &t.routing.sends;
                 let delay = t.props.delay;
@@ -298,18 +302,9 @@ impl Session {
                 {
                     return None;
                 }
-                // Freeze the source once. Its main route and every pre/post
-                // tap stay live, even when all feed the selected bus.
-                if !sends.is_empty()
-                    && (t.routing.output.as_ref().is_some_and(|out| out != name)
-                        || sends.iter().any(|s| {
-                            // Send automation is downstream of the frozen audio.
-                            // Keep the actual send and its clock in the live graph.
-                            &s.bus != name
-                                || s.surround.is_some()
-                                || s.still.is_some()
-                                || !s.suspended.is_empty()
-                        }))
+                if sends
+                    .iter()
+                    .any(|s| s.surround.is_some() || s.still.is_some() || !s.suspended.is_empty())
                 {
                     return None;
                 }
@@ -338,6 +333,18 @@ impl Session {
                     }
                     _ => return None,
                 }
+            }
+        }
+        // Check all destinations only after finding the complete graph.
+        // A direct master feed has no bus name and stays live as before.
+        for i in visited {
+            let routing = &self.tracks[i].routing;
+            let sends = routing.sends.iter().map(|s| &s.bus);
+            if sends
+                .chain(&routing.output)
+                .any(|name| !buses.contains(name))
+            {
+                return None;
             }
         }
         inputs.sort_unstable();
