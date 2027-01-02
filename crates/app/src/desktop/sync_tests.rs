@@ -83,7 +83,7 @@ fn playback_follows_a_code_from_its_place_until_it_stops() -> Result<()> {
 fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<()> {
     check_online_take(None)?;
     // Neither edge coincides with a callback or timecode frame.
-    check_online_take(Some(60_017..72_319))
+    check_online_take(Some(60_017..100_319))
 }
 
 fn check_online_take(range: Option<std::ops::Range<u64>>) -> Result<()> {
