@@ -825,6 +825,9 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
             }
         }
     }
+    let mut hardware = inline.for_width(Some(12)).prepare(&project)?;
+    hardware.open_outputs(811);
+    hardware.play();
     inline.tracks[3].routing.output = None;
     assert!(play(&inline)? == wet);
     let mut frozen = inline.clone();
@@ -853,15 +856,29 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
         mix.params.insert("output".into(), level);
         effect.bypass = verb_off;
         effect.params.insert("mix".into(), 65.);
-        for p in [&direct, &separate] {
+        for p in [&direct, &separate, &hardware] {
             p.controls()[3][0].as_ref().unwrap().update(&mix);
         }
         direct.controls()[3][1].as_ref().unwrap().update(&effect);
+        hardware.controls()[3][1].as_ref().unwrap().update(&effect);
         separate.controls()[4][0].as_ref().unwrap().update(&effect);
         let mut a = [[0.; 2]; 811];
         let mut b = a;
         direct.render(&mut a);
         separate.render(&mut b);
+        hardware.render(&mut [[0.; 2]; 811]);
+        let mut seen = 0;
+        for (_, (first, stereo), pair) in hardware.placed().filter(|p| p.1.0 < 12) {
+            assert!(stereo && first.is_multiple_of(2));
+            assert_eq!(pair.len(), a.len());
+            seen |= 1 << (first / 2);
+            if first == 0 {
+                assert!(pair == a);
+            } else {
+                assert!(pair.iter().all(|frame| *frame == [0.; 2]));
+            }
+        }
+        assert_eq!(seen, 0b11_1111);
         for (n, (x, y)) in a.into_iter().zip(b).enumerate() {
             for side in 0..2 {
                 assert!(
