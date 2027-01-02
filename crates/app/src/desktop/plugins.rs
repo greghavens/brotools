@@ -658,7 +658,10 @@ impl Studio {
             && t.props.within.is_none()
             && t.take.is_none()
             && !self.arm.ready(track)
-            && self.played_tracks().is_empty()
+            && self.inputs.thru_off
+            && !self.rendering()
+            && self.collection.is_none()
+            && !self.suites.busy()
             && self.playback.as_ref().is_some_and(|p| {
                 p.count.is_none()
                     && p.clock().is_none()
@@ -683,8 +686,8 @@ impl Studio {
         // A newly selected effect opens asynchronously. Use ordinary follow
         // so it can join after opening, just as on first play. Never prime
         // two renderers with the same audio client.
-        let instrument = matches!(&change,Change::Found(None,insert)
-            if insert.foreign.as_ref().is_some_and(|f| f.instrument && f.instance==0)
+        let instrument = matches!(&change, Change::Found(None, insert)
+            if insert.foreign.as_ref().is_some_and(|f| f.instrument && f.instance == 0)
             && !insert.bypass && insert.moves.is_empty())
             && self.doc.as_ref().is_some_and(|doc| {
                 self.timeline_instrument(doc, track)
