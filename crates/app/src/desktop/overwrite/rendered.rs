@@ -197,11 +197,11 @@ impl GroupIndex {
         // whole_clips follows only the outer key. A nested group can
         // have a second reference on another lane or in regroup history.
         // Require exclusive IDs both on the worker and before publishing.
+        // Include the editor's automatic row subgroups in this check.
         if inactive
-            || members.iter().all(|&(t, _)| t == at.0)
-                && members
-                    .iter()
-                    .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > 1)
+            || members
+                .iter()
+                .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > 1)
         {
             let mut used = BTreeMap::<u32, usize>::new();
             for &(t, i) in &members {
@@ -223,7 +223,7 @@ impl GroupIndex {
 // On one row every trim has the same source zero. Check each nested
 // span in recording samples, where group.start is measured. The outer
 // coverage, offset alignment and identical render are checked below.
-fn complete_subgroups(clips: &[&Clip], outer: &ClipGroup) -> bool {
+fn complete_subgroups(clips: &[&Clip], outer: &ClipGroup, seen: &mut BTreeSet<u32>) -> bool {
     let mut covered = BTreeMap::<u32, (&ClipGroup, u32, u64)>::new();
     for c in clips {
         let mut parent = outer.id;
@@ -245,11 +245,14 @@ fn complete_subgroups(clips: &[&Clip], outer: &ClipGroup) -> bool {
             parent = g.id;
         }
     }
+    // Every subgroup belongs to exactly one row. A shared inner
+    // ID could describe a cross-track edit we cannot follow separately.
     covered.values().all(|(g, _, end)| {
-        u64::try_from(g.start)
-            .ok()
-            .and_then(|start| start.checked_add(g.frames))
-            == Some(*end)
+        seen.insert(g.id)
+            && u64::try_from(g.start)
+                .ok()
+                .and_then(|start| start.checked_add(g.frames))
+                == Some(*end)
     })
 }
 
@@ -280,21 +283,21 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
         }
         clips.sort_by_key(|c| c.start);
         let first = clips[0];
-        let group = match first.props.groups.as_slice() {
-            [group, ..] if !multi && complete_subgroups(&clips, group) => group,
-            [outer, inner]
-                if multi
-                    && outer.id != inner.id
-                    && inner.pass.is_none()
-                    && inner.cut_from.is_none()
-                    && inner.start == outer.start
-                    && inner.frames == outer.frames
-                    && subgroups.insert(inner.id) =>
-            {
-                outer
-            }
-            _ => return false,
+        let Some(group) = first.props.groups.first() else {
+            return false;
         };
+        if multi
+            && first
+                .props
+                .groups
+                .get(1)
+                .is_none_or(|inner| inner.start != group.start || inner.frames != group.frames)
+        {
+            return false;
+        }
+        if !complete_subgroups(&clips, group, &mut subgroups) {
+            return false;
+        }
         let span = first.span();
         if group.pass.is_some()
             || group.cut_from.is_some()
@@ -323,7 +326,7 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
                 || c.props.channel.is_some()
                 || c.holds_notes()
                 || c.props.groups.first() != Some(group)
-                || (multi && c.props.groups != first.props.groups)
+                || (multi && c.props.groups.get(1) != first.props.groups.get(1))
                 || c.media != first.media
                 || c.sha256 != first.sha256
                 || c.right != first.right
@@ -968,6 +971,64 @@ impl Rendered {
         track.routing.auxiliary = false;
         track.props.elastic = multi.tracks[2].props.elastic;
         track.clips.push(before.tracks[2].clips[0].clone());
+        let mut layered = nested.clone();
+        layered.tracks.push(track.clone());
+        layered.group_clips(&[peer].into(), span.clone(), Some("Whole on peer"))?;
+        layered.group_clips(&[2, peer].into(), span.clone(), Some("All aligned"))?;
+        let members = layered.whole_clips(&key)?;
+        assert_eq!(members.len(), 4);
+        let plan = prepare(layered.clone());
+        assert_eq!(plan.changes.len(), 4);
+        assert_eq!(plan.files.len(), 1);
+        let path = plan.files[0].to_path_buf();
+        let mut updated = layered.clone();
+        assert!(plan.stage(&mut updated, &inside)?);
+        assert_eq!(updated.whole_clips(&key)?, members);
+        for (t, i) in members {
+            let c = &updated.tracks[t].clips[i];
+            let old = &layered.tracks[t].clips[i];
+            assert_ne!(c.media, old.media);
+            assert_eq!(c.media, updated.tracks[2].clips[0].media);
+            assert_eq!(c.props.warp.as_ref().unwrap().media, fresh.media);
+            assert_eq!(c.props.groups, old.props.groups);
+            assert_eq!(
+                (c.start, c.frames, c.offset),
+                (old.start, old.frames, old.offset)
+            );
+        }
+        updated.ungroup_clips(&key, false)?;
+        assert_eq!(updated.whole_clips(&key)?.len(), 3);
+        assert_eq!(updated.whole_clips(&[(peer, 0)].into())?.len(), 1);
+        updated.audition(project, &mut MediaPool::default())?;
+        for kind in 0..5 {
+            let mut stale = layered.clone();
+            let shared = stale.tracks[2].clips[0].props.groups[2].id;
+            match kind {
+                0 => stale.tracks[peer].clips[0].props.groups[2].id = shared,
+                1 => stale.tracks[peer].clips[0].props.groups[2].frames -= 1,
+                2 => {
+                    stale.tracks[2].clips[2].props.groups.pop();
+                }
+                3 => {
+                    let mut other = stale.tracks[peer].clips[0].clone();
+                    other.props.ungrouped = vec![other.props.groups.pop().unwrap()];
+                    other.props.groups.clear();
+                    other.props.warp = None;
+                    stale.loose.push(other);
+                }
+                _ => stale.tracks[2].clips[2].props.lock.time = true,
+            }
+            let prior = stale.clone();
+            assert!(plan.stage(&mut stale, &inside).is_err());
+            assert_eq!(prior, stale);
+            let skipped = prepare(stale);
+            assert!(
+                skipped.issue.is_none() && skipped.files.is_empty() && skipped.changes.is_empty()
+            );
+        }
+        drop(plan);
+        assert!(!path.exists());
+
         multi.tracks.push(track);
         multi.group_clips(&[2, peer].into(), span.clone(), Some("Aligned renders"))?;
         let all = multi.whole_clips(&key)?;
@@ -992,7 +1053,7 @@ impl Rendered {
             );
         }
         edited.audition(project, &mut MediaPool::default())?;
-        for kind in 0..7 {
+        for kind in 0..9 {
             let mut stale = multi.clone();
             let inner = stale.tracks[2].clips[0].props.groups[1].id;
             let row = &mut stale.tracks[peer];
@@ -1003,8 +1064,20 @@ impl Rendered {
                 3 => row.clips[0].props.groups[1].id = inner,
                 4 => row.clips[0].frames -= 1,
                 5 => row.clips.push(row.clips[0].clone()),
-                _ => {
+                6 => {
                     row.props.groups.insert(1);
+                }
+                7 => {
+                    let mut external = row.clips[0].clone();
+                    external.props.groups.remove(0);
+                    stale.tracks[0].clips.push(external);
+                }
+                _ => {
+                    let mut external = row.clips[0].clone();
+                    external.props.ungrouped = vec![external.props.groups.pop().unwrap()];
+                    external.props.groups.clear();
+                    external.props.warp = None;
+                    stale.loose.push(external);
                 }
             }
             let prior = stale.clone();
