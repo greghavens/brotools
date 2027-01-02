@@ -404,7 +404,13 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                 }
                 rate = Some(hz);
             }
-            "# OF AUDIO TRACKS" if !event => declared = Some(value.parse::<usize>()?),
+            "# OF AUDIO TRACKS" if !event => {
+                let count = value.parse::<usize>()?;
+                if declared.is_some_and(|earlier| earlier != count) {
+                    return Err(format!("line {number}: conflicting audio track count").into());
+                }
+                declared = Some(count);
+            }
             "TRACK NAME" if !event => {
                 if value.is_empty() {
                     return Err(format!("line {number}: missing track name").into());
