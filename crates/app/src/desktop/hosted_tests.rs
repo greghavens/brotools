@@ -892,6 +892,26 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
     Ok(())
 }
 #[test]
+fn retiring_the_only_host_keeps_playback_moving() -> Result<()> {
+    use crate::desktop::plugins::Change;
+    for edit in [Change::Remove(0), Change::Replace(0, "trim")] {
+        let (mut desk, plugs) = Desk::hosting_long(&["test/half"])?;
+        let host = desk.opened(&plugs, 0);
+        desk.studio.run(Action::Play)?;
+        desk.until("host is playing", |s| {
+            s.cursor > 4096 && !host.statuses().is_empty()
+        });
+        let reached = |d: &Desk| d.studio.playback.as_ref().map(|p| p.ctrl.reached());
+        let at = reached(&desk).unwrap();
+        assert!(desk.studio.change_chain(0, edit)?);
+        assert!(desk.studio.playback.is_some(), "{}", desk.studio.status);
+        desk.step(16);
+        assert!(reached(&desk).is_some_and(|end| end > at));
+        assert!(Studio::native_chain(desk.studio.doc.as_ref().unwrap()));
+    }
+    Ok(())
+}
+#[test]
 fn a_player_keeps_the_stamp_of_what_it_was_made_with() -> Result<()> {
     // It is made without the plug-in, which opens before playback begins. Where the
     // computer stood still, it can be open already, and then another is made.
