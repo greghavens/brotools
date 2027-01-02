@@ -780,6 +780,46 @@ impl Studio {
             self.clip_list.sync(&self.path, doc, revision);
         }
     }
+    pub(super) fn show_guitar_clips(&mut self, files: Vec<std::path::PathBuf>) {
+        let Some(doc) = &self.doc else { return };
+        let home = self.path.parent().unwrap_or(Path::new(""));
+        let files = files.into_iter().collect::<HashSet<_>>();
+        let rows = doc
+            .clip_list()
+            .into_iter()
+            .filter(|(row, listed)| {
+                listed.clip.props.amp.is_some()
+                    && row.notes.is_none()
+                    && (files.contains(&home.join(&row.media))
+                        || row
+                            .right
+                            .as_ref()
+                            .is_some_and(|p| files.contains(&home.join(p))))
+            })
+            .map(|(row, _)| row)
+            .collect::<BTreeSet<_>>();
+        if rows.is_empty() {
+            self.status = "No Bro Amp settings for these paths in the current session".into();
+            return;
+        }
+        self.picked();
+        self.selection = None;
+        self.show.clips = true;
+        let bin = &mut self.clip_list;
+        bin.find.clear();
+        bin.hide_audio = false;
+        bin.hide_whole = false;
+        bin.hide_parts = false;
+        bin.sort = By::Amp;
+        bin.anchor = None;
+        bin.chosen = rows;
+        bin.look_again();
+        self.sync_list();
+        self.status = format!(
+            "Selected {} guitar clip(s) in the Clip List",
+            self.clip_list.chosen.len()
+        );
+    }
     /// The rows a command is for: those that show as selected.
     fn listed_rows(&mut self) -> BTreeSet<Row> {
         self.sync_list();
