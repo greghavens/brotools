@@ -557,9 +557,22 @@ impl Session {
         let mut jobs = Vec::new();
         for (n, &i) in options.tracks.iter().enumerate() {
             let track = self.source(i)?;
-            if track.routing.wide.is_some() {
-                let why = "is a surround bus. Write it with Bounce Mix";
-                return Err(format!("{} {why}", track.name).into());
+            let front_only = track.routing.wide.is_some();
+            if front_only {
+                let folded = track.inserts.last().is_some_and(|slot| {
+                    slot.plugin == "fold"
+                        && slot.foreign.is_none()
+                        && slot.outside.is_none()
+                        && slot.hardware.is_none()
+                        && !slot.bypass
+                        && slot
+                            .moves
+                            .get(plugins::BYPASS)
+                            .is_none_or(|line| line.is_empty())
+                });
+                if track.frozen.is_some() || !folded {
+                    return Err(format!("{} is a surround bus. Use Bounce Mix, or unfreeze and put an active Down Mixer last with no bypass automation.",track.name).into());
+                }
             }
             let name = match options.tracks.len() {
                 1 => base.to_owned(),
@@ -575,6 +588,7 @@ impl Session {
                 range: range.clone(),
                 whole: true,
                 from_start: range.is_none(),
+                front_only,
                 exact: false,
                 ..Job::new(i, track.inserts.len())
             };
@@ -601,7 +615,7 @@ impl Session {
             };
             let [whole, left, right] = paths;
             let both = [(Mode::Left, left), (Mode::Right, right)];
-            let wide = piece.wide || job.pan;
+            let wide = piece.wide || job.pan || job.front_only;
             let wanted = match options.format {
                 _ if !wide => vec![(Mode::Left, whole)],
                 Format::Interleaved => vec![(Mode::Stereo, whole)],

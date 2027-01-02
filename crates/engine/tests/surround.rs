@@ -644,6 +644,64 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     }
     doc.tracks[3].inserts[0].bypass = true;
     assert!(bounce(&doc, "Bypass")? == original);
+
+    let mut options = Bounce {
+        tracks: [3].into(),
+        volume: true,
+        pan: false,
+        range: Some(200..2200),
+        name: "Stereo".into(),
+        folder: dir.path().join("track"),
+        format: Format::Interleaved,
+        depth: Depth::Float,
+        flac: false,
+    };
+    let mut print = |doc: &Session, options: &Bounce| {
+        doc.bounce_tracks(
+            &project,
+            &mut pool,
+            options,
+            &Reserved::default(),
+            &Watch::default(),
+        )
+    };
+    assert!(print(&doc, &options).is_err());
+    doc.tracks[3].inserts[0].bypass = false;
+    doc.tracks[3].inserts.push(plugins::Insert::new("eq7"));
+    assert!(print(&doc, &options).is_err());
+    doc.tracks[3].inserts.pop();
+    doc.tracks[3].inserts[0].moves.insert(
+        plugins::BYPASS.into(),
+        vec![GainPoint {
+            frame: 1500,
+            gain: 1.,
+            step: true,
+        }]
+        .into(),
+    );
+    assert!(print(&doc, &options).is_err());
+    assert!(!options.folder.exists());
+    doc.tracks[3].inserts[0].moves.clear();
+    let files = print(&doc, &options)?;
+    assert_eq!(files.len(), 1);
+    let mut wave = hound::WavReader::open(&*files[0])?;
+    assert_eq!((wave.spec().channels, wave.duration()), (2, 2000));
+    let expected = mixed
+        .chunks_exact(12)
+        .skip(200)
+        .take(2000)
+        .flat_map(|frame| &frame[..2]);
+    for (sample, reference) in wave.samples::<f32>().zip(expected) {
+        assert!((sample? - reference * 10f32.powf(-12. / 20.)).abs() < 1e-5);
+    }
+    // Identical left and right still make two channels.
+    doc.tracks[0].mute = true;
+    doc.tracks[1].mute = true;
+    options.format = Format::MultipleMono;
+    options.name = "Center".into();
+    let files = print(&doc, &options)?;
+    assert_eq!(files.len(), 2);
+    assert_eq!(std::fs::read(&*files[0])?, std::fs::read(&*files[1])?);
     Ok(())
 }
 #[test]

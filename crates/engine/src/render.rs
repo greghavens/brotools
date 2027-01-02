@@ -114,6 +114,8 @@ pub(super) struct Job {
     pub input_offset: i64,
     /// Print only direct inputs with this offset, including zero.
     pub split: bool,
+    /// A final Down Mixer leaves only the front pair for Track Bounce.
+    pub front_only: bool,
 }
 impl Job {
     pub fn new(track: usize, inserts: usize) -> Self {
@@ -133,6 +135,7 @@ impl Job {
             exact: true,
             input_offset: 0,
             split: false,
+            front_only: false,
         }
     }
 }
@@ -592,9 +595,12 @@ impl Session {
         let exits = (0..pairs).filter(|_| track.routing.wide.is_some());
         let exits = exits.map(|k| MOST_OUTPUTS + (k + 1) * surround::PAIRS);
         let exits = exits.collect::<Vec<_>>();
+        // Read all the exits, even when only the front is expected to
+        // remain. Never silently discard a signal from any other channel.
+        let printed = if job.front_only { 1 } else { pairs };
         let mut tape = Tape {
             root,
-            pairs,
+            pairs: printed,
             rate: doc.sample_rate,
             whole: job.whole,
             // Plug-ins can sound without a clip to play.
@@ -663,13 +669,16 @@ impl Session {
                             let own = all.find(|o| o.0 == *exit).map(|o| o.1[n]);
                             *x = own.ok_or("a pair of channels is missing")?;
                         }
-                        tape.take(at, &frame)?;
+                        if frame[printed..].iter().any(|pair| *pair != [0.;2]) {
+                            return Err("Audio remains outside the front pair. Use Bounce Mix for all channels.".into());
+                        }
+                        tape.take(at, &frame[..printed])?;
                     }
                     Ok(())
                 },
             )?;
         }
-        let silence = vec![[0.; 2]; pairs];
+        let silence = vec![[0.; 2]; printed];
         for at in sounds.max(begin)..end {
             if at.is_multiple_of(BLOCK as u64) {
                 progress((at - from) as f32 / all)?;
@@ -1202,6 +1211,58 @@ pub fn discard(files: &[NewFile], error: Box<dyn std::error::Error>) -> Box<dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn front_only_refuses_a_late_height_sample() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("Room.brotools");
+        let path = dir.path().join("source.wav");
+        let mut wave = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )?;
+        for _ in 0..2 * BLOCK {
+            wave.write_sample(0f32)?;
+        }
+        wave.write_sample(0.25f32)?;
+        wave.finalize()?;
+        let mut doc = Session::stems(&project, &[path])?;
+        let mut bus = Track::auxiliary("Bed".into());
+        bus.routing.wide = Some(Layout::Dome);
+        doc.tracks[0].routing.output = Some(bus.name.clone());
+        doc.tracks[0].props.surround = Some(Box::new(Surround {
+            at: Layout::Dome.speakers()[11].position().unwrap(),
+            width: 0.,
+            ..Default::default()
+        }));
+        doc.tracks.push(bus);
+        // Deliberately bypass the eligibility check. Even a bad render plan
+        // must not throw away the signal on the last height channel.
+        let job = Job {
+            front_only: true,
+            whole: true,
+            ..Job::new(1, 0)
+        };
+        let result = doc.print_track(
+            &project,
+            &mut MediaPool::default(),
+            &job,
+            dir.path(),
+            |_| Ok(()),
+        );
+        let error = result.err().expect("accepted a non-silent height pair");
+        assert!(
+            error.to_string().contains("outside the front pair"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn a_file_that_comes_in_the_last_moment_is_put_back() -> Result<()> {
