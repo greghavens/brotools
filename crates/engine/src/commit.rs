@@ -222,7 +222,25 @@ impl Session {
     /// of finishing the previous pass. Each distinct timing needs its own
     /// output track. Only move delays across a static bus when they fit.
     fn input_offsets(&self, job: &Job) -> Option<BTreeSet<i64>> {
-        self.offsets_through(job, &self.tracks[job.track])
+        let bus = &self.tracks[job.track];
+        // The warning compares complete paths. An ordinary whole-bus print
+        // can keep one offset when every leaf has the same cumulative total,
+        // even if no two strips have the same individual delay.
+        if !job.split
+            && bus.routing.auxiliary
+            && job.range.is_none()
+            && self
+                .feeding(job, false)
+                .iter()
+                .any(|&i| i != job.track && self.tracks[i].routing.auxiliary)
+        {
+            let grouped = Job {
+                split: true,
+                ..job.clone()
+            };
+            return self.offsets_through(&grouped, bus).filter(|s| s.len() == 1);
+        }
+        self.offsets_through(job, bus)
     }
 
     /// Walk the proven one-destination graph from the selected Aux.
