@@ -805,63 +805,71 @@ impl Process for Strip {
 #[test]
 fn strip_bus_detectors_keep_lfe_independent_and_follow_external_keys() {
     use super::{Insert, Rack};
-    let process = |pairs: usize, hot: usize, source: f32, linked: bool, block: usize| {
-        let mut strip = Insert::new("strip");
-        strip.key = Some("Key".into());
-        strip.params = [
-            ("comp_on", 1.),
-            ("comp_threshold", -30.),
-            ("comp_ratio", 100.),
-            ("comp_attack", 0.01),
-            ("key_source", source),
-            ("all_linked", f32::from(u8::from(linked))),
-        ]
-        .map(|(k, v)| (k.into(), v))
-        .into();
-        let group = (0..pairs).collect::<Vec<_>>();
-        let mut racks = group
-            .iter()
-            .map(|&seat| {
-                let mut rack = Rack::build(std::slice::from_ref(&strip), 48000, &mut 0, 0).0;
-                rack.link(pairs - 1, seat);
-                rack.reset(0);
-                rack
-            })
-            .collect::<Vec<_>>();
-        let mut scratch = vec![[[0.; 2]; TILE]; pairs];
-        let mut input = vec![[[0.001; 2]; TILE]; pairs];
-        for f in &mut input[hot / 2] {
-            f[hot % 2] = 0.9;
-        }
-        let ext = [[[0.6; 2]; TILE]];
-        let mut out = input.clone();
-        let mut from = 0;
-        while from < TILE {
-            let take = block.min(TILE - from);
-            out.clone_from(&input);
-            Rack::run_group(
-                &mut racks,
-                &group,
-                (&mut out, take),
-                &mut scratch,
-                (&ext, &[]),
-                (from as u64, None),
-            );
-            from += take;
-        }
-        let end = (TILE - 1) % block;
-        (0..2 * pairs)
-            .map(|i| out[i / 2][end][i % 2] / input[i / 2][end][i % 2])
-            .collect::<Vec<_>>()
-    };
+    let process =
+        |pairs: usize, hot: usize, source: f32, linked: bool, block: usize, average: f32| {
+            let mut strip = Insert::new("strip");
+            strip.key = Some("Key".into());
+            strip.params = [
+                ("comp_on", 1.),
+                ("comp_threshold", -30.),
+                ("comp_ratio", 100.),
+                ("comp_attack", 0.01),
+                ("key_source", source),
+                ("key_detection", average),
+                ("all_linked", f32::from(u8::from(linked))),
+            ]
+            .map(|(k, v)| (k.into(), v))
+            .into();
+            let group = (0..pairs).collect::<Vec<_>>();
+            let mut racks = group
+                .iter()
+                .map(|&seat| {
+                    let mut rack = Rack::build(std::slice::from_ref(&strip), 48000, &mut 0, 0).0;
+                    rack.link(pairs - 1, seat);
+                    rack.reset(0);
+                    rack
+                })
+                .collect::<Vec<_>>();
+            let mut scratch = vec![[[0.; 2]; TILE]; pairs];
+            let mut input = vec![[[0.001; 2]; TILE]; pairs];
+            for f in &mut input[hot / 2] {
+                f[hot % 2] = 0.9;
+            }
+            let ext = [[[0.6; 2]; TILE]];
+            let mut out = input.clone();
+            let mut from = 0;
+            while from < TILE {
+                let take = block.min(TILE - from);
+                out.clone_from(&input);
+                Rack::run_group(
+                    &mut racks,
+                    &group,
+                    (&mut out, take),
+                    &mut scratch,
+                    (&ext, &[]),
+                    (from as u64, None),
+                );
+                from += take;
+            }
+            let end = (TILE - 1) % block;
+            (0..2 * pairs)
+                .map(|i| out[i / 2][end][i % 2] / input[i / 2][end][i % 2])
+                .collect::<Vec<_>>()
+        };
     for pairs in [3, 4, 6] {
         let hot = pairs * 2 - 1;
-        let same = process(pairs, hot, 1., true, TILE);
-        assert_eq!(same, process(pairs, hot, 1., true, 7));
-        let only_bass = process(pairs, 3, 1., true, TILE);
-        let center = process(pairs, 2, 1., false, TILE);
-        let local = process(pairs, hot, 1., false, TILE);
-        let external = process(pairs, hot, 2., false, TILE);
+        let same = process(pairs, hot, 1., true, TILE, 0.);
+        assert_eq!(same, process(pairs, hot, 1., true, 7, 0.));
+        // All-Linked overrides Key. LFE alone must never pull down the main channels.
+        let only_bass = process(pairs, 3, 2., true, TILE, 0.);
+        let center = process(pairs, 2, 1., false, TILE, 0.);
+        let local = process(pairs, hot, 1., false, TILE, 0.);
+        let external = process(pairs, hot, 2., false, TILE, 0.);
+        let average = process(pairs, hot, 2., true, TILE, 1.);
+        assert_eq!(average, process(pairs, hot, 2., true, 7, 1.));
+        assert!(average[0] > same[0] * 2. && average[0] < 0.5);
+        assert_eq!(average[3], 1.);
+        assert!((average[0] - average[hot]).abs() < 1e-5);
         for i in 0..2 * pairs {
             assert_eq!(same[i] < 0.1, i != 3);
             if i != 3 {
@@ -873,4 +881,75 @@ fn strip_bus_detectors_keep_lfe_independent_and_follow_external_keys() {
             assert!(external[i] < 0.1);
         }
     }
+    // One stereo pair is already linked internally. It must ignore an attached
+    // loud external key, including when auditioning the detector.
+    for listen in [0., 1.] {
+        let mut strip = Insert::new("strip");
+        strip.key = Some("Key".into());
+        strip.params = [
+            ("all_linked", 1.),
+            ("key_source", 2.),
+            ("key_listen", listen),
+            ("comp_on", 1.),
+            ("comp_threshold", -30.),
+            ("comp_attack", 0.01),
+        ]
+        .map(|(k, v)| (k.into(), v))
+        .into();
+        let mut rack = Rack::build(&[strip], 48000, &mut 0, 0).0;
+        rack.reset(0);
+        let mut audio = [[0.001, 0.002]; TILE];
+        rack.run(&mut audio, &[[[0.9; 2]; TILE]], &[], (0, None));
+        assert_eq!(audio, [[0.001, 0.002]; TILE]);
+    }
+}
+#[test]
+fn strip_bus_detectors_filter_channels_before_taking_the_peak() {
+    use super::{Insert, Rack};
+    let mut strip = Insert::new("strip");
+    strip.params = [
+        ("all_linked", 1.),
+        ("gate_on", 1.),
+        ("gate_ratio", 100.),
+        ("gate_threshold", -24.),
+        ("gate_hold", 5.),
+        ("gate_release", 5.),
+        ("key_detection", 1.),
+        ("focus_on", 1.),
+        ("focus_type", 1.),
+        ("focus_frequency", 2000.),
+        ("key_hp", 120.),
+    ]
+    .map(|(k, v)| (k.into(), v))
+    .into();
+    let group = [0, 1, 2, 3, 4, 5];
+    let mut racks = group.map(|seat| {
+        let mut rack = Rack::build(std::slice::from_ref(&strip), 48000, &mut 0, 0).0;
+        rack.link(5, seat);
+        rack.reset(0);
+        rack
+    });
+    let mut scratch = [[[0.; 2]; TILE]; 6];
+    let mut audio = scratch;
+    // The same absolute level throughout. Only the alternating signal passes
+    // the two high-pass filters. It reaches the rear height input alone.
+    for n in 0..80 {
+        audio.fill([[0.01; 2]; TILE]);
+        for (i, sample) in audio[5].iter_mut().enumerate() {
+            sample[1] = if n < 40 && i % 2 == 0 { -0.9 } else { 0.9 };
+        }
+        Rack::run_group(
+            &mut racks,
+            &group,
+            (&mut audio, TILE),
+            &mut scratch,
+            (&[], &[]),
+            ((n * TILE) as u64, None),
+        );
+        if n == 39 {
+            assert!(audio[0][TILE - 1][0] > 0.009);
+            assert!(audio[1][TILE - 1][1] < 0.001);
+        }
+    }
+    assert!(audio[0][TILE - 1][0] < 0.001);
 }
