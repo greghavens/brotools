@@ -137,8 +137,7 @@ impl Studio {
                 },
             );
             ui.label(
-                "Replace the whole selected clip at its start. The alternate keeps its own \
-                 length, gain, fades and effects. A shorter take can leave a gap.",
+                "MIDI takes must align at both ends. Audio crossfades keep the guide fades and require equal lengths. Shorter audio takes can leave a gap.",
             );
             ui.horizontal(|ui| {
                 cancel |= ui.button("Cancel").clicked();
