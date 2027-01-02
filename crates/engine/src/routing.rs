@@ -841,13 +841,20 @@ impl Graph {
     ) -> Result<Option<(Option<Self>, Controls)>> {
         let mut key_count = 0;
         let asleep = crate::takes::asleep(tracks);
+        let slots = |t: &Track| {
+            if t.routing.led_by.is_some() {
+                t.wide_slots().len()
+            } else {
+                t.inserts.len()
+            }
+        };
         let plan = |(t, asleep): (&Track, &bool)| {
             if *asleep {
                 // It only has to be sound, for when the lane is chosen.
-                Plan::new(&t.inserts, &t.name, rate, &mut 0)?;
+                Plan::new(&t.inserts[..slots(t)], &t.name, rate, &mut 0)?;
                 return Ok(Plan::default());
             }
-            Plan::new(&t.inserts, &t.name, rate, &mut key_count)
+            Plan::new(&t.inserts[..slots(t)], &t.name, rate, &mut key_count)
         };
         let plans = tracks.iter().zip(&asleep).map(plan);
         let plans = plans.collect::<Result<Vec<_>>>()?;
@@ -871,11 +878,14 @@ impl Graph {
                 .zip(&asleep)
                 .map(|((t, &late), &asleep)| match asleep {
                     true => (Rack::default(), vec![None; t.inserts.len()]),
-                    false => Rack::build(&t.inserts, rate, &mut keys, late),
+                    false => Rack::build(&t.inserts[..slots(t)], rate, &mut keys, late),
                 });
             let (mut racks, mut live): (Vec<_>, Vec<_>) = built.unzip();
             for (i, t) in tracks.iter().enumerate() {
                 if let Some(lead) = t.routing.led_by {
+                    if slots(t) < t.inserts.len() {
+                        racks[i].fold_into_front = Some(t.routing.fold);
+                    }
                     live[i] = live[lead].clone();
                     racks[i].share(&live[lead]);
                 }

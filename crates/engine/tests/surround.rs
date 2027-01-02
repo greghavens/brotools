@@ -785,14 +785,109 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     }
     wav.finalize()?;
     let mut plain = Session::stems(&project, &[reference])?;
-    let verb = plugins::Insert::new("verb");
+    let mut verb = plugins::Insert::new("verb");
+    verb.params.insert("mix".into(), 80.);
     plain.tracks[0].inserts.push(verb.clone());
-    routed.tracks[4].inserts.push(verb);
+    routed.tracks[4].inserts.push(verb.clone());
     let wet = play(&routed)?;
     for side in 0..2 {
         assert!(wet.iter().any(|x| x[side].abs() > 1e-5));
     }
     assert!(wet != dry && wet == play(&plain)?);
+
+    // A single stereo reverb directly behind Down Mixer should see exactly
+    // the same front pair as the stereo Aux, even over a bypass fade.
+    let mut inline = doc.clone();
+    inline.tracks[3].inserts.push(verb);
+    let saved = dir.path().join("Inline.brotools");
+    inline.save_new(&saved)?;
+    let loaded = Session::load(&saved)?;
+    assert_eq!(inline, loaded);
+    let mut inline = loaded;
+    let mut invalid = inline.clone();
+    invalid.tracks[3].inserts.swap(0, 1);
+    assert!(invalid.prepare(&project).is_err());
+    invalid = inline.clone();
+    invalid.tracks[3].inserts.push(plugins::Insert::new("trim"));
+    assert!(invalid.prepare(&project).is_err());
+    for (name, off) in [("StereoVerb", false), ("DryFold", true)] {
+        let mut wide = inline.clone();
+        wide.tracks[3].inserts[0].bypass = off;
+        let mut reference = routed.clone();
+        reference.tracks[3].inserts[0].bypass = off;
+        let rendered = bounce(&wide, name)?;
+        let expected = play(&reference)?;
+        assert_eq!(rendered.len(), expected.len() * 12);
+        for (frame, stereo) in rendered.as_chunks::<12>().0.iter().zip(&expected) {
+            assert!(frame[2..].iter().all(|x| *x == 0.));
+            for side in 0..2 {
+                assert!((frame[side] - stereo[side]).abs() < 1e-6);
+            }
+        }
+    }
+    let mut hardware = inline.for_width(Some(12)).prepare(&project)?;
+    hardware.open_outputs(811);
+    hardware.play();
+    inline.tracks[3].routing.output = None;
+    assert!(play(&inline)? == wet);
+    let mut frozen = inline.clone();
+    frozen.freeze_tracks(
+        &project,
+        &mut MediaPool::default(),
+        &[(3, Some(0))],
+        &Reserved::default(),
+        &Watch::default(),
+    )?;
+    assert!(play(&frozen)? == wet);
+    let mut direct = inline.prepare(&project)?;
+    let mut separate = routed.prepare(&project)?;
+    direct.play();
+    separate.play();
+    let mut mix = inline.tracks[3].inserts[0].clone();
+    let mut effect = inline.tracks[3].inserts[1].clone();
+    for (fold_off, verb_off, level) in [
+        (false, false, 0.),
+        (true, false, 0.),
+        (true, true, -12.),
+        (false, true, -12.),
+        (false, false, -6.),
+    ] {
+        mix.bypass = fold_off;
+        mix.params.insert("output".into(), level);
+        effect.bypass = verb_off;
+        effect.params.insert("mix".into(), 65.);
+        for p in [&direct, &separate, &hardware] {
+            p.controls()[3][0].as_ref().unwrap().update(&mix);
+        }
+        direct.controls()[3][1].as_ref().unwrap().update(&effect);
+        hardware.controls()[3][1].as_ref().unwrap().update(&effect);
+        separate.controls()[4][0].as_ref().unwrap().update(&effect);
+        let mut a = [[0.; 2]; 811];
+        let mut b = a;
+        direct.render(&mut a);
+        separate.render(&mut b);
+        hardware.render(&mut [[0.; 2]; 811]);
+        let mut seen = 0;
+        for (_, (first, stereo), pair) in hardware.placed().filter(|p| p.1.0 < 12) {
+            assert!(stereo && first.is_multiple_of(2));
+            assert_eq!(pair.len(), a.len());
+            seen |= 1 << (first / 2);
+            if first == 0 {
+                assert!(pair == a);
+            } else {
+                assert!(pair.iter().all(|frame| *frame == [0.; 2]));
+            }
+        }
+        assert_eq!(seen, 0b11_1111);
+        for (n, (x, y)) in a.into_iter().zip(b).enumerate() {
+            for side in 0..2 {
+                assert!(
+                    (x[side] - y[side]).abs() < 1e-6,
+                    "fold off {fold_off}, verb off {verb_off}, frame {n}, {x:?} vs {y:?}"
+                );
+            }
+        }
+    }
     routed.tracks[3].inserts[0].bypass = true;
     let bypass = play(&routed)?;
     routed.tracks[3].inserts.clear();
@@ -846,6 +941,15 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     assert!(print(&doc, &options).is_err());
     assert!(!options.folder.exists());
     doc.tracks[3].inserts[0].moves.clear();
+    let mut stereo = options.clone();
+    stereo.name = "StereoVerbTrack".into();
+    stereo.range = Some(0..4800);
+    let files = print(&inline, &stereo)?;
+    let mut wav = hound::WavReader::open(&*files[0])?;
+    assert_eq!((wav.spec().channels, wav.duration()), (2, 4800));
+    for (actual, expected) in wav.samples::<f32>().zip(wet.iter().flatten()) {
+        assert!((actual? - expected).abs() < 1e-6);
+    }
     let files = print(&doc, &options)?;
     assert_eq!(files.len(), 1);
     let mut wave = hound::WavReader::open(&*files[0])?;
@@ -937,6 +1041,14 @@ fn stereo_commit_preserves_the_folded_mix_and_default_pairs() -> Result<()> {
     );
     assert_eq!(doc, before);
     doc.tracks[1].inserts[0].bypass = false;
+    let mut stereo = doc.clone();
+    stereo.tracks[1].inserts.push(plugins::Insert::new("verb"));
+    assert!(stereo.can_commit_stereo(&options));
+    let wet = play(&stereo)?;
+    assert!(wet != live);
+    let print = stereo.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
+    assert_eq!(print.files.len(), 1);
+    assert!(play(&stereo)? == wet);
     let ordinary = doc
         .clone()
         .commit_tracks(&project, &mut pool, &options, &reserved, &watch)?;

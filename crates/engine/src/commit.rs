@@ -70,7 +70,7 @@ enum Print {
 impl Track {
     fn folds_to_stereo(&self) -> bool {
         self.frozen.is_none()
-            && self.inserts.last().is_some_and(|slot| {
+            && self.wide_slots().last().is_some_and(|slot| {
                 slot.plugin == "fold"
                     && slot.foreign.is_none()
                     && slot.outside.is_none()
@@ -331,7 +331,7 @@ impl Session {
         watch: &Watch,
     ) -> Result<Committed> {
         if !self.can_commit_stereo(options) {
-            return Err("Select one whole surround aux routed directly to the stereo master with an active Down Mixer last and no bypass automation, pan automation, sends or sidechain destinations.".into());
+            return Err("Select one whole surround aux routed directly to the stereo master with an active Down Mixer last or immediately before a final Bro Verb and no Down Mixer bypass automation, pan automation, sends or sidechain destinations.".into());
         }
         self.commit_jobs(project, pool, options, reserved, watch, Print::Stereo)
     }
@@ -669,7 +669,7 @@ impl Session {
             let track = self.source(i)?;
             let front_only = track.routing.wide.is_some();
             if front_only && !track.folds_to_stereo() {
-                return Err(format!("{} is a surround bus. Use Bounce Mix, or unfreeze and put an active Down Mixer last with no bypass automation.",track.name).into());
+                return Err(format!("{} is a surround bus. Use Bounce Mix, or unfreeze and put an active Down Mixer last or immediately before a final Bro Verb, without Down Mixer bypass automation.",track.name).into());
             }
             let name = match options.tracks.len() {
                 1 => base.to_owned(),
