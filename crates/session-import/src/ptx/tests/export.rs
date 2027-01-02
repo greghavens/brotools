@@ -1413,6 +1413,115 @@ fn instrument_tracks_go_along_in_an_export() {
         assert_eq!(changes, expected, "{label}");
         assert_eq!(both, original);
     }
+    // One controller switch is safe before the last note rings into a
+    // second window. Keep the visible trim and the full release separately.
+    for (label, name, conflict) in [
+        ("Mixed ringing copy", "Cross".to_owned(), false),
+        ("Long ringing copy", "X".repeat(254), false),
+        ("Unsafe later handoff", "Cross".to_owned(), true),
+    ] {
+        let mut song = now.clone();
+        let events = Arc::make_mut(&mut song.tracks[0].midi.as_mut().unwrap().events);
+        events.insert(7, event(2400, 0xb0, &[1, 32]));
+        events.insert(9, event(3000, 0x90, &[53, 70]));
+        events.insert(10, event(3300, 0x80, &[53, 120]));
+        if conflict {
+            events.insert(9, event(2940, 0xb0, &[64, 0]));
+        }
+        song.show_note_clips(0, true).unwrap();
+        song.settle(None).unwrap();
+        let before = song.clone();
+        song.split(0, 0, 132_000).unwrap();
+        song.tracks[0].clips[0].props.name = Some(name.clone());
+        song.tracks[0].clips[1].props.name = Some("Tail".into());
+        song.settle(Some(&before)).unwrap();
+        let original = song.clone();
+        let made = export(
+            &song,
+            (&project, &MediaPool::default()),
+            &dir.path().join(label),
+        )
+        .unwrap();
+        let warnings = made.missing.iter().flat_map(|(_, w)| w);
+        let keep = !conflict && name == "Cross";
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("modulation wheel for the track")),
+            !keep,
+            "{:?}",
+            made.missing
+        );
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("extra Clip List boundaries in ringing") && s.ends_with("(1)")),
+            keep
+        );
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("extra MIDI clip boundaries")),
+            keep
+        );
+        assert!(!warnings.clone().any(|s| s.contains("moves of controllers")
+            || s.contains("notes that sound for another time")));
+        let path = made.finish().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        check::indexed(&bytes).unwrap();
+        let doc = Document::decode(&bytes).unwrap();
+        let placed = &doc.midi_playlists[0].events;
+        assert_eq!(placed.len(), if keep { 2 } else { 1 });
+        let copies = doc
+            .midi_clips
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| placed.iter().all(|p| p.index != *n))
+            .map(|(_, c)| c)
+            .collect::<Vec<_>>();
+        assert_eq!(copies.len(), if keep { 3 } else { 2 });
+        assert_eq!(copies[0].name, name);
+        assert_eq!(
+            copies[0].ticks,
+            if keep { 1920 * 2000 } else { 2640 * 2000 }
+        );
+        let tail = copies.last().unwrap();
+        assert_eq!(tail.name, "Tail");
+        assert_eq!(tail.ticks, (3840 - 2640) * 2000);
+        if keep {
+            let later = copies[1];
+            assert_eq!(later.name, "Cross-02");
+            assert_eq!(later.ticks, (2640 - 1920) * 2000);
+            let notes = &doc.notes[later.chunk];
+            assert_eq!(notes.len(), 1);
+            assert_eq!(
+                (notes[0].at, notes[0].ticks, notes[0].release),
+                (0, 960 * 2000, 127)
+            );
+            let moves = &doc.controls[later.chunk].moves;
+            assert_eq!(moves.len(), 1);
+            assert_eq!(
+                (moves[0].at, moves[0].number, moves[0].value),
+                (480 * 2000, 1, 32)
+            );
+        }
+        let back = open(&path, &Choices::default()).unwrap().session;
+        let events = &back.tracks[0].midi.as_ref().unwrap().events;
+        let key = events
+            .iter()
+            .filter(|e| e.meta.is_none() && e.data[0] == 60)
+            .map(|e| (e.tick, e.status, e.data[1]))
+            .collect::<Vec<_>>();
+        assert_eq!(key, [(128000, 0x90, 1), (192000, 0x80, 127)]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.status == 0xb0 && e.data == [1, 32] && e.tick == 160000)
+                .count(),
+            usize::from(keep)
+        );
+        assert_eq!(song, original);
+    }
     // A second switch needs a wheel reset and a rest or a new attack. A late
     // conflict must undo the first planned cut and drop the entire wheel.
     for (label, reset, up) in [
