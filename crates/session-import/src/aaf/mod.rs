@@ -469,69 +469,119 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                     visited: BTreeSet::new(),
                     depth: 0,
                 };
-                for Source {
-                    at,
-                    info: src,
-                    offset,
-                    frames,
-                    rate: media_rate,
-                    channels,
-                } in catalog.resolve(&mut file, &part, part_span, &mut used, &mut budget)?
-                {
-                    if *rate.get_or_insert(media_rate) != media_rate {
+                let pair = part.mono_pair()?;
+                let references = pair
+                    .as_ref()
+                    .map_or(std::slice::from_ref(&part), |p| &p[..]);
+                for (side, reference) in references.iter().enumerate() {
+                    let sources = catalog.resolve(
+                        &mut file,
+                        reference,
+                        part_span.clone(),
+                        &mut used,
+                        &mut budget,
+                    )?;
+                    if pair.is_some()
+                        && (sources.len() != 1
+                            || sources[0].at != 0
+                            || sources[0].frames != units(frames, hz, sources[0].rate)?)
+                    {
                         return Err(
-                            "mixed AAF media sample rates require conversion before import".into(),
+                            "mono slot channel selection requires two continuous edits".into()
                         );
                     }
-                    let id = src.id(0x4401)?;
-                    let index = match resolved.get(&id) {
-                        Some(&index) => index,
-                        None => {
-                            let index = files.extract(
-                                &mut file,
-                                src,
-                                catalog.streams.get(&id),
-                                media_rate,
-                            )?;
-                            resolved.insert(id, index);
-                            index
-                        }
-                    };
-                    let channel = channels.select(files.assets[index].channels)?;
-                    let index = if matches!(channels, Channels::Reversed) {
-                        match reversed.entry(index) {
-                            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                            std::collections::btree_map::Entry::Vacant(entry) => {
-                                let new = files.swapped(index)?;
-                                warnings.push(format!("Reversed stereo channels in {}. Original retained beside the swapped WAV.",files.assets[new].path.display()));
-                                *entry.insert(new)
-                            }
-                        }
-                    } else {
-                        index
-                    };
-                    let asset = &files.assets[index];
-                    has_mono |= asset.channels == 1 || channel.is_some();
-                    if frames == 0 || offset.checked_add(frames).is_none_or(|n| n > asset.frames) {
-                        return Err("AAF clip outside audio data".into());
-                    }
-                    track.clips.push(Clip {
-                        muted: false,
-                        sha256: None,
-                        media: asset.path.clone(),
-                        right: None,
-                        start: units(start, hz, media_rate)?
-                            .checked_add(at)
-                            .ok_or("AAF event position overflow")?,
+                    for Source {
+                        at,
+                        info: src,
                         offset,
                         frames,
-                        gain: 1.,
-                        fades: None,
-                        props: Box::new(ClipProps {
-                            channel,
-                            ..Default::default()
-                        }),
-                    });
+                        rate: media_rate,
+                        channels,
+                    } in sources
+                    {
+                        if *rate.get_or_insert(media_rate) != media_rate {
+                            return Err(
+                                "mixed AAF media sample rates require conversion before import"
+                                    .into(),
+                            );
+                        }
+                        let id = src.id(0x4401)?;
+                        let index = match resolved.get(&id) {
+                            Some(&index) => index,
+                            None => {
+                                let index = files.extract(
+                                    &mut file,
+                                    src,
+                                    catalog.streams.get(&id),
+                                    media_rate,
+                                )?;
+                                resolved.insert(id, index);
+                                index
+                            }
+                        };
+                        let channel = channels.select(files.assets[index].channels)?;
+                        let index = if matches!(channels, Channels::Reversed) {
+                            match reversed.entry(index) {
+                                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    let new = files.swapped(index)?;
+                                    warnings.push(format!("Reversed stereo channels in {}. Original retained beside the swapped WAV.",files.assets[new].path.display()));
+                                    *entry.insert(new)
+                                }
+                            }
+                        } else {
+                            index
+                        };
+                        let asset = &files.assets[index];
+                        if pair.is_some() {
+                            if asset.channels != 1 || channel.is_some() {
+                                return Err(
+                                    "mono slot channel selection requires mono recordings".into()
+                                );
+                            }
+                        } else {
+                            has_mono |= asset.channels == 1 || channel.is_some();
+                        }
+                        if frames == 0
+                            || offset.checked_add(frames).is_none_or(|n| n > asset.frames)
+                        {
+                            return Err("AAF clip outside audio data".into());
+                        }
+                        if side == 1 {
+                            let left = track
+                                .clips
+                                .last_mut()
+                                .ok_or("missing left mono recording")?;
+                            if left.offset != offset
+                                || left.frames != frames
+                                || left.media == asset.path
+                            {
+                                return Err("mono slot channel selection requires aligned distinct recordings".into());
+                            }
+                            left.right = Some(brotools_engine::Side {
+                                media: asset.path.clone(),
+                                sha256: None,
+                            });
+                            continue;
+                        }
+                        track.clips.push(Clip {
+                            muted: false,
+                            sha256: None,
+                            media: asset.path.clone(),
+                            right: None,
+                            start: units(start, hz, media_rate)?
+                                .checked_add(at)
+                                .ok_or("AAF event position overflow")?,
+                            offset,
+                            frames,
+                            gain: 1.,
+                            fades: None,
+                            props: Box::new(ClipProps {
+                                channel,
+                                ..Default::default()
+                            }),
+                        });
+                    }
                 }
             }
             start = start.checked_add(frames).ok_or("AAF timeline overflow")?;
