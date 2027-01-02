@@ -1357,7 +1357,7 @@ impl Studio {
         // Ready helpers still create an asynchronous audio client for the
         // successor. Ordinary follow keeps rendering the prior mix until
         // Stage::holds releases it. Only parallel priming requires readiness now.
-        let next = next.filter(|next| {
+        let mut next = next.filter(|next| {
             !self.rack.editing_chain
                 || next
                     .as_ref()
@@ -1365,7 +1365,7 @@ impl Studio {
         });
         // Keep serial follow unless every hosted effect has independent
         // clients and the prepared player preserves the longest path delay.
-        if let (Some(chain), Some(Ok((player, _)))) = (hosted_edit, &next)
+        if let (Some(chain), Some(Ok((player, _)))) = (hosted_edit, &mut next)
             && chain.independent(player)
         {
             self.rack.serial_chain = false;
