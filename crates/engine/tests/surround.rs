@@ -1160,6 +1160,34 @@ fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
     let less = std::f32::consts::FRAC_1_SQRT_2;
     let out = [0., 0., 0.5, 0.25, 0.5 * less, 0.];
     near(&bounce(&doc, MixSource::Output(0), false)?[0], &out);
+    // A normal bed is untouched until the group anchor is enabled. Rotation
+    // also applies to the center speaker, while the sub stays on its own feed.
+    let mut grouped = doc.clone();
+    grouped.tracks[2].props.surround = Some(Box::new(Surround::bed()));
+    near(
+        &bounce(&grouped, MixSource::Output(0), false)?[0],
+        &[0., 0., 0.5, 0.25, 0.5, 0.],
+    );
+    let mut turned = Surround::bed();
+    turned.yaw = 180.;
+    grouped.tracks[2].props.surround = Some(Box::new(turned.clone()));
+    near(
+        &bounce(&grouped, MixSource::Output(0), false)?[0],
+        &[0., 0.5, 0., 0.25, less * 0.5, less * 0.5],
+    );
+    near(&bounce(&grouped, MixSource::Bus(2), false)?[0], &whole);
+    // A send has its own anchor independent of the direct path.
+    grouped.tracks[2].routing.output = Some("Quiet".into());
+    grouped.tracks[2].routing.sends.push(Send {
+        bus: "Room".into(),
+        gain: 1.,
+        surround: Some(Box::new(Surround::bed())),
+        ..Default::default()
+    });
+    near(
+        &bounce(&grouped, MixSource::Output(0), false)?[0],
+        &[0., 0., 0.5, 0.25, 0.5, 0.],
+    );
     // One detector: what is loud behind turns the center down as well.
     let mut comp = plugins::Insert::new("comp");
     let set = [("threshold", -30.), ("ratio", 20.), ("knee", 0.)];
