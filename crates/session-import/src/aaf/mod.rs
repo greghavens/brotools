@@ -249,6 +249,63 @@ impl Catalog {
         Ok((data, composition))
     }
 
+    // Two direct master slots can select opposite sides of the same
+    // embedded recording. Each trim has already been resolved independently.
+    // The composition's MonoSourceSlotIDs order determines output order.
+    fn paired_pcm(
+        &self,
+        file: &mut Container,
+        refs: &[Object],
+        left: &Source<'_>,
+        right: &Source<'_>,
+    ) -> Result<Channels> {
+        let order = match (left.channels, right.channels) {
+            (Channels::Side(0), Channels::Side(1)) => Channels::Stereo,
+            (Channels::Side(1), Channels::Side(0)) => Channels::Reversed,
+            _ => return Err("AAF paired slots need complementary channel selectors".into()),
+        };
+        let id = left.mob.info.id(0x4401)?;
+        if id != right.mob.info.id(0x4401)?
+            || !self.streams.contains_key(&id)
+            || left.slot_id == 0
+            || left.slot_id != right.slot_id
+            || left.offset != right.offset
+            || left.frames != right.frames
+            || left.rate != right.rate
+            || left.mob.slots.len() != 1
+            || left.mob.slots[0].info.has(0x4804)
+        {
+            return Err("AAF paired slots require one aligned embedded stereo recording".into());
+        }
+        let desc = left.mob.info.child(file, 0x4701)?;
+        if !desc.plain_stereo_pcm()?
+            || desc.frames(0x3002)? != left.mob.slots[0].segment.frames(0x0202)?
+        {
+            return Err("AAF paired slots require a plain stereo PCM descriptor".into());
+        }
+        for reference in refs {
+            let master = self
+                .mobs
+                .get(&reference.id(0x1101)?)
+                .ok_or("missing AAF master mob")?;
+            let slot = &master.slots[*master
+                .indices
+                .get(&reference.number(0x1102)?)
+                .ok_or("missing AAF master slot")?];
+            if master.info.kind != 0x36
+                || slot.info.has(0x4804)
+                || slot.rate()? != left.rate
+                || slot.segment.kind != 0x11
+                || !slot.segment.has(0x1103)
+                || slot.segment.id(0x1101)? != id
+                || slot.segment.number(0x1102)? != left.slot_id
+            {
+                return Err("AAF paired slots must select the stereo file directly".into());
+            }
+        }
+        Ok(order)
+    }
+
     // Master edits address the intermediate slot. File essence starts at zero,
     // regardless of the physical tape history further up the source chain.
     fn resolve(
@@ -554,7 +611,8 @@ pub(super) fn import(
                     depth: 0,
                 };
                 let mut first = None;
-                for (side, reference) in references.iter().enumerate() {
+                let mut inputs = Vec::with_capacity(references.len());
+                for reference in references {
                     let sources = catalog.resolve(
                         &mut file,
                         reference,
@@ -569,6 +627,20 @@ pub(super) fn import(
                     {
                         return Err("mono slot channel selection requires continuous edits".into());
                     }
+                    inputs.push(sources);
+                }
+                let mut grouped = group.is_some();
+                // A group above resolves to exactly one continuous source per side.
+                if let [left, right] = inputs.as_mut_slice()
+                    && (matches!(left[0].channels, Channels::Side(_))
+                        || matches!(right[0].channels, Channels::Side(_)))
+                {
+                    left[0].channels =
+                        catalog.paired_pcm(&mut file, references, &left[0], &right[0])?;
+                    inputs.truncate(1);
+                    grouped = false;
+                }
+                for (side, sources) in inputs.into_iter().enumerate() {
                     let inner = sources
                         .iter()
                         .filter_map(|s| s.nested_side.as_ref())
@@ -754,7 +826,7 @@ pub(super) fn import(
                             index
                         };
                         let asset = &files.assets[index];
-                        if group.is_some() || nested_side.is_some() {
+                        if grouped || nested_side.is_some() {
                             if asset.channels != 1 || channel.is_some() {
                                 return Err(
                                     "mono slot channel selection requires mono recordings".into()
