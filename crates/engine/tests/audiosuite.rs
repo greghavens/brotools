@@ -125,6 +125,55 @@ impl Rig {
     }
 }
 #[test]
+fn legacy_pitch_selects_corrected_or_tape_duration() -> Result<()> {
+    use brotools_engine::audiosuite::{Command, TimeFit};
+    let mut rig = Rig::new(vec![vec![clip("voice.wav", 0, 0, 48000)]]);
+    wav(&rig.dir.path().join("voice.wav"), 1, 48000, |i, _| {
+        (i as f32 * std::f32::consts::TAU * 220. / 48000.).sin() * 0.5
+    });
+    for (cents, corrected) in [
+        (1200, true),
+        (-1200, true),
+        (537, true),
+        (1200, false),
+        (-1200, false),
+        (537, false),
+    ] {
+        let job = Command::Time(TimeFit::new(48000).pitch(48000, cents, corrected, -60)).job();
+        let ratio = (f64::from(cents) / 1200.).exp2();
+        let len = if corrected {
+            48000
+        } else {
+            (48000. / ratio).round() as usize
+        };
+        let (_, files) = rig.render(&job, 0..48000)?;
+        let (_, audio) = read(&files[0]);
+        assert_eq!(audio.len(), len);
+        let center = &audio[len / 8..len * 7 / 8];
+        let cycles = center
+            .windows(2)
+            .filter(|p| p[0] <= 0. && p[1] > 0.)
+            .count();
+        let hz = cycles as f64 * 48000. / center.len() as f64;
+        assert!((hz - 220. * ratio).abs() < 3., "{cents} {corrected} {hz}");
+        let peak = center.iter().copied().fold(0., f32::max);
+        assert!((peak - 0.25059).abs() < 0.002, "{peak}");
+        let folder = tempfile::tempdir_in(rig.dir.path())?;
+        let preview = job.preview(
+            &rig.doc,
+            &rig.project(),
+            &mut rig.pool,
+            &first(0..48000),
+            folder.path(),
+            &Progress::default(),
+        )?;
+        assert_eq!(rig.play(&preview).len(), len);
+        let print = std::fs::read_dir(folder.path())?.next().unwrap()?.path();
+        assert_eq!(read(&print).1, audio);
+    }
+    Ok(())
+}
+#[test]
 fn time_fit_keeps_pitch_attacks_and_stereo_alignment() -> Result<()> {
     use brotools_engine::audiosuite::{Command, TimeFit};
     let mut c = clip("test.wav", 100, 0, 48000);
