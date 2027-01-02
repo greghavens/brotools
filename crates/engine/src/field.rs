@@ -2,17 +2,17 @@
 use super::*;
 use std::fs;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Tags([Option<String>; 6]);
 impl Tags {
-    fn load(path: &Path, side: Option<u8>) -> Self {
+    fn load(path: &Path, width: u16) -> Vec<Self> {
         wav::ixml(path)
             .ok()
             .flatten()
-            .and_then(|bytes| Self::parse(&bytes, side))
-            .unwrap_or_default()
+            .and_then(|bytes| Self::parse(&bytes, width))
+            .unwrap_or_else(|| vec![Self::default(); width.into()])
     }
-    fn parse(bytes: &[u8], side: Option<u8>) -> Option<Self> {
+    fn parse(bytes: &[u8], width: u16) -> Option<Vec<Self>> {
         use xml::reader::{EventReader, XmlEvent};
         let text = std::str::from_utf8(bytes)
             .ok()?
@@ -36,7 +36,7 @@ impl Tags {
                         return None;
                     }
                     if stack == ["BWFXML", "TRACK_LIST", "TRACK"] {
-                        if tracks.len() >= 2 {
+                        if tracks.len() >= 32 {
                             return None;
                         }
                         tracks.push(Default::default());
@@ -77,22 +77,31 @@ impl Tags {
                 _ => {}
             }
         }
-        let track = match (side, tracks.as_slice()) {
-            (None, [one]) => Some(one),
-            (Some(i), [a, b]) => match (a[2].as_deref(), b[2].as_deref()) {
-                (Some("1"), Some("2")) => [a, b].get(usize::from(i)).copied(),
-                (Some("2"), Some("1")) => [b, a].get(usize::from(i)).copied(),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(t) = track {
-            tags.0[4..].clone_from_slice(&t[..2]);
+        // Missing or ambiguous interleave numbers disable channel fields,
+        // without discarding the project/scene/take tags shared by all sides.
+        let mut result = vec![tags; width.into()];
+        if tracks.len() == result.len() {
+            if width > 1 {
+                let index =
+                    |t: &[Option<String>; 3]| t[2].as_deref().and_then(|s| s.parse::<usize>().ok());
+                tracks.sort_by_key(index);
+                if tracks
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| index(t) != Some(i + 1))
+                {
+                    return Some(result);
+                }
+            }
+            for (channel, t) in result.iter_mut().zip(tracks) {
+                channel.0[4..].clone_from_slice(&t[..2]);
+            }
         }
-        Some(tags)
+        Some(result)
     }
 }
 struct Channel {
+    width: u16,
     side: Option<u8>,
     tags: Tags,
     path: PathBuf,
@@ -119,7 +128,7 @@ fn timing(path: &Path, rate: u32) -> Result<Option<(u64, u64, u16)>> {
     };
     let (spec, frames) = inspect_wav(path)?;
     Ok(
-        (matches!(spec.channels, 1 | 2) && spec.sample_rate == rate).then_some((
+        (matches!(spec.channels, 1..=32) && spec.sample_rate == rate).then_some((
             bwf.time_reference,
             frames,
             spec.channels,
@@ -232,7 +241,7 @@ impl Clip {
         }
         self.movable()?;
         let guide = parent(project).join(&self.media).canonicalize()?;
-        let (stamp, long, _) = timing(&guide, rate)?
+        let (stamp, long, guide_width) = timing(&guide, rate)?
             .filter(|&(_, _, n)| matches!((n, self.props.channel), (1, None) | (2, Some(0 | 1))))
             .ok_or("the guide needs a mono broadcast WAV at the session rate")?;
         if self
@@ -281,14 +290,15 @@ impl Clip {
                 continue;
             }
             let digest = watch.hash(&path)?;
-            for n in 0..width {
-                let side = (width == 2).then_some(n as u8);
+            for (n, tags) in Tags::load(&path, width).into_iter().enumerate() {
+                let side = (width > 1).then_some(n as u8);
                 if digest == source && side == self.props.channel {
                     continue;
                 }
                 channels.push(Channel {
                     side,
-                    tags: Tags::load(&path, side),
+                    tags,
+                    width,
                     path: path.clone(),
                     digest: digest.clone(),
                     offset,
@@ -300,7 +310,8 @@ impl Clip {
         Ok(FieldMatches {
             original: None,
             guide: self.clone(),
-            tags: Tags::load(&guide, self.props.channel),
+            tags: Tags::load(&guide, guide_width)
+                .remove(usize::from(self.props.channel.unwrap_or_default())),
             project: project.to_owned(),
             rate,
             source,
@@ -379,6 +390,117 @@ impl FieldMatches {
     /// Prepare a replacement on a worker thread. The caller must verify that
     /// the same guide and range are still selected before committing.
     pub fn replacement(
+        &self,
+        doc: &Session,
+        project: &Path,
+        at: (usize, usize),
+        index: usize,
+        watch: &Watch,
+    ) -> Result<Vec<Clip>> {
+        if self.needs_extraction(index) {
+            return Err("Use Extract and Replace for a polyphonic recording".into());
+        }
+        self.plan(doc, project, at, index, watch)
+    }
+
+    pub fn needs_extraction(&self, index: usize) -> bool {
+        self.channels.get(index).is_some_and(|c| c.width > 2)
+    }
+    /// Make a full-length mono channel copy on a worker. The caller owns
+    /// the new file and must discard it if the edit is abandoned.
+    pub fn extract(
+        &self,
+        doc: &Session,
+        project: &Path,
+        at: (usize, usize),
+        index: usize,
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<(Vec<Clip>, NewFile)> {
+        if !self.needs_extraction(index) {
+            return Err("Choose a polyphonic recording".into());
+        }
+        let mut parts = self.plan(doc, project, at, index, watch)?;
+        let next = parts
+            .iter_mut()
+            .find(|c| c.start == self.guide.start)
+            .ok_or("missing replacement")?;
+        let channel = &self.channels[index];
+        let side = channel.side.ok_or("missing channel")?;
+        let reference = time_reference(&channel.path)?.ok_or("missing channel time")?;
+        let reader = wav::open(&channel.path)?;
+        let spec = reader.spec();
+        if channel.width != spec.channels || spec.sample_rate != self.rate {
+            return Err("the recording changed. Search again".into());
+        }
+        use hound::SampleFormat::{Float, Int};
+        let samples: Box<dyn Iterator<Item = hound::Result<f32>>> =
+            match (spec.sample_format, spec.bits_per_sample) {
+                (Float, 32) => Box::new(reader.into_samples::<f32>()),
+                (Int, bits @ (16 | 24)) => {
+                    let scale = 2f32.powi(1 - i32::from(bits));
+                    Box::new(
+                        reader
+                            .into_samples::<i32>()
+                            .map(move |n| n.map(|v| v as f32 * scale)),
+                    )
+                }
+                _ => return Err("Extraction requires 16/24-bit PCM or 32-bit float".into()),
+            };
+        let root = parent(project).canonicalize()?;
+        let folder = root.join("Audio Files");
+        fs::create_dir_all(&folder)?;
+        if folder.canonicalize()? != folder {
+            return Err("Audio Files must be a directory in this session".into());
+        }
+        let temp = tempfile::Builder::new()
+            .suffix(".wav")
+            .tempfile_in(&folder)?;
+        let mut out = WavTake::new(temp.as_file(), 1, self.rate)?;
+        let mut total = 0u64;
+        for x in samples {
+            if total.is_multiple_of(65536) {
+                watch.go_on()?;
+            }
+            let x = x?;
+            if total % u64::from(channel.width) == u64::from(side) {
+                if !x.is_finite() {
+                    return Err("non-finite sample in selected channel".into());
+                }
+                out.write_sample(x)?;
+            }
+            total += 1;
+        }
+        if total != channel.frames * u64::from(channel.width)
+            || watch.hash(&channel.path)? != channel.digest
+            || watch.hash(&root.join(&self.guide.media))? != self.source
+        {
+            return Err("the recording changed. Search again".into());
+        }
+        out.finalize()?;
+        drop(out);
+        stamp(temp.as_file(), reference)?;
+        next.sha256 = Some(watch.hash(temp.path())?);
+        next.props.channel = None;
+        let stem = channel
+            .path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .take(40)
+            .collect::<String>();
+        let made = render::keep(
+            temp,
+            &folder,
+            &format!("{stem} Ch {}", side + 1),
+            (reserved, watch),
+        )?;
+        next.media = portable_path(&made, &root);
+        Ok((parts, made))
+    }
+
+    fn plan(
         &self,
         doc: &Session,
         project: &Path,
