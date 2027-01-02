@@ -1,7 +1,7 @@
 //! Elastic Audio through the public session API.
 use brotools_engine::{
-    Elastic, Lines, MediaPool, NewFile, Quantize, Reserved, Result, Session, Shape, WarpEdit,
-    Watch, open_audio,
+    Elastic, History, Lines, MediaPool, NewFile, Quantize, Reserved, Result, Session, Shape,
+    WarpEdit, Watch, open_audio,
 };
 use std::path::Path;
 
@@ -281,10 +281,21 @@ fn real_time_sounds_as_rendered_and_writes_no_file() -> Result<()> {
                             .is_empty()
                     );
                     target.tracks[1].clips[0].frames += 1;
+                    let before = target.clone();
+                    let mut history = History::default();
+                    history.record(before.clone());
                     target.tracks[0].clips[0] = next;
                     assert!(heard(&target, &mut pool, 0, false)? == all);
                     assert_eq!(target.tracks[1], take);
                     assert_eq!(files()?, count);
+                    let after = target.clone();
+                    assert!(history.undo(&mut target) && target == before);
+                    assert!(history.redo(&mut target) && target == after);
+                    if target.tracks[0].props.real_time {
+                        target.tracks[0].clips[0].media = "Wrong.wav".into();
+                        assert!(target.matching_alternates(own, Default::default()).is_err());
+                        target = after;
+                    }
                     target.tracks[0].props.real_time ^= true;
                     assert!(target.matching_alternates(own, Default::default()).is_err());
                 }
