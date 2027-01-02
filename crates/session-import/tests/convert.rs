@@ -52,6 +52,50 @@ fn repeated_listed_offsets_are_absolute_and_diagnostics_name_the_event() -> Resu
         .map(|c| (c.start, c.offset, c.frames))
         .collect::<Vec<_>>();
     assert_eq!(events, [(0, 2, 3), (6, 2, 2), (10, 2, 1)]);
+    // These are literal clip names in a full event row. A header-like
+    // title cannot terminate the playlist or change its column mapping.
+    for (index, title) in [
+        "Track Name",
+        "Clip Name",
+        "Region Name",
+        "Sample Rate",
+        "# Of Audio Tracks",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            "SAMPLE RATE:\t48000\nTRACK NAME:\tOriginal\n\
+             CLIP NAME\tSOURCE FILE\tSTART TIME\tDURATION\tSOURCE OFFSET (SAMPLES)\n\
+             First\tAudio.wav\t0\t1\t0\n{title}\tAudio.wav\t1\t1\t2\n\
+             Last\tAudio.wav\t2\t1\t3\n"
+        );
+        fs::write(&info, &text)?;
+        let target = dir.path().join(format!("Names-{index}"));
+        let path = convert(&info, dir.path(), &target)?;
+        let doc = Session::load(&path)?;
+        assert_eq!(doc.tracks.len(), 1, "{title}");
+        assert_eq!(doc.tracks[0].name, "Original");
+        let clips = doc.tracks[0]
+            .clips
+            .iter()
+            .map(|c| (c.props.name.as_deref(), c.start, c.offset))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            clips,
+            [
+                (Some("First"), 0, 0),
+                (Some(*title), 1, 2),
+                (Some("Last"), 2, 3)
+            ]
+        );
+        let mut sound = [[0.; 2]; 3];
+        let mut player = doc.prepare(&path)?;
+        player.play();
+        player.render(&mut sound);
+        assert_eq!(sound, [[0.25; 2], [-0.25; 2], [-0.25; 2]]);
+        assert_eq!(fs::read_to_string(target.join("Source.txt"))?, text);
+    }
     for (invalid, why) in [
         (
             edl.replace("Phrase\t10\t1\t2", "Phrase\t10\t1\t3"),
