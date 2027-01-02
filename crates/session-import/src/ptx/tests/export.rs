@@ -1815,10 +1815,17 @@ fn instrument_tracks_go_along_in_an_export() {
         assert_eq!(clock.frame_at_tick(end.tick).unwrap(), 3 * u64::from(rate));
         assert_eq!(clock.tempo_events(), [(0, 0, 500_000)]);
     }
-    for reason in ["different tempo", "continuous", "long end", "off grid"] {
+    for reason in [
+        "late start",
+        "different tempo",
+        "continuous",
+        "long end",
+        "off grid",
+    ] {
         let mut refused = steady.clone();
         let events = Arc::make_mut(&mut refused.tracks[0].midi.as_mut().unwrap().events);
         match reason {
+            "late start" => Arc::make_mut(refused.song.as_mut().unwrap()).start = 1,
             "long end" => events.last_mut().unwrap().tick += 3,
             "off grid" => events[5].tick += 1,
             _ => {
@@ -1831,6 +1838,18 @@ fn instrument_tracks_go_along_in_an_export() {
         let target = dir.path().join(reason);
         let made = export(&refused, (&project, &MediaPool::default()), &target).unwrap();
         assert!(made.missing.iter().any(|(name, _)| name == "Keys"));
+        if reason == "late start" {
+            assert!(made.missing.iter().any(|(name, issues)| {
+                name == "Session"
+                    && issues
+                        .iter()
+                        .any(|s| s.contains("song start") && s.contains("48 kHz"))
+            }));
+            assert!(
+                made.missing.iter().any(|(name, issues)| name == "Keys"
+                    && issues.iter().any(|s| s.contains("tempo map")))
+            );
+        }
         let doc = Document::decode(&fs::read(made.finish().unwrap()).unwrap()).unwrap();
         assert!(doc.midi_playlists.is_empty() && doc.midi_clips.is_empty());
     }
