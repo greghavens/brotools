@@ -1156,6 +1156,8 @@ fn moving_trim_follows_its_own_slot_beside_another_processor() -> Result<()> {
     verify_hosted_pair(&[1, 2], 1, false, Peer::TwoTrimsSeek)?;
     // A third, hosted-only path sets the full delay independently of
     // the edited track and the automated peer.
+    verify_hosted_pair(&[1, 1, 2], 0, true, Peer::Switches)?;
+    // Check a separate Position lane while both Trim clocks transfer.
     verify_hosted_pair(&[1, 1, 2], 0, true, Peer::TwoTrims)?;
     verify_hosted_pair(&[1, 1, 2], 1, false, Peer::TwoTrimsSeek)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::FixedAfter("balance"))?;
@@ -1350,6 +1352,19 @@ fn verify_hosted_pair(
                     pan.moves.insert("position".into(), points.into());
                 }
                 slots.insert(slots.len() - usize::from(first), pan);
+            }
+            if paired && counts.len() == 3 {
+                let mut pan = Insert::new("balance");
+                let points = (0..1024)
+                    .map(|n| brotools_engine::GainPoint {
+                        frame: n * 197,
+                        gain: if n % 2 == 0 { 0.25 } else { 0.875 },
+                        step: n % 2 == 0,
+                    })
+                    .collect::<Vec<_>>();
+                pan.moves.insert("position".into(), points.into());
+                doc.tracks[2].inserts.push(pan);
+                return Ok([peer, 2].into());
             }
             Ok([peer].into())
         })?;
@@ -1631,10 +1646,22 @@ fn verify_hosted_pair(
     delayed.tracks[target].inserts[count] = Insert::new("limiter");
     assert!(desk.studio.hosted_edit(&delayed).is_none());
     if counts.len() == 3 {
-        // Adding an identical native tail to both session views would
-        // let a later peer replace the prepared transfer for the first one.
+        // Only one track can own the Trim transfer. Both session
+        // views agree about the second ride, but it still needs a clock.
         let mut both = desk.studio.doc.clone().unwrap();
-        both.tracks[2].inserts.push(Insert::new("balance"));
+        let extra = both.tracks[1 - target].inserts[counts[1 - target]].clone();
+        if paired {
+            let mut replaced = append.clone();
+            let line = replaced.tracks[2].inserts[counts[2]]
+                .moves
+                .get_mut("position")
+                .unwrap();
+            *line = line.to_vec().into();
+            assert_eq!(replaced, append);
+            assert!(desk.studio.hosted_edit(&replaced).is_none());
+            both.tracks[2].inserts.pop();
+        }
+        both.tracks[2].inserts.push(extra);
         let original = desk.studio.doc.replace(both.clone());
         both.tracks[target].inserts.push(Insert::new("trim"));
         assert!(desk.studio.hosted_edit(&both).is_none());
