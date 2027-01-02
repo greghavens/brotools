@@ -913,7 +913,11 @@ fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()>
         assert!(desk.studio.change_chain(0, edit)?);
         assert!(!desk.studio.rack.serial_chain);
         assert!(desk.studio.playback.is_some(), "{}", desk.studio.status);
-        desk.step(16);
+        desk.until("serial handoff", |s| {
+            s.playback.as_ref().is_some_and(|p| {
+                p.ctrl.begun.load(std::sync::atomic::Ordering::Acquire) && p.ctrl.reached() > at
+            })
+        });
         let next = &desk.studio.playback.as_ref().unwrap().ctrl;
         assert!(!Arc::ptr_eq(&prior, next));
         assert!(next.reached() > at);
