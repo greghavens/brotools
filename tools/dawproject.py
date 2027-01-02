@@ -115,10 +115,10 @@ def export(src, dest):
             "expected audio tracks")
     tracks = []
     for track in doc["tracks"]:
-        require(isinstance(track, dict) and track.keys() - {"midi", "gain_points"} == {"name", "gain", "balance", "mute", "clips"}
+        require(isinstance(track, dict) and track.keys() - {"midi", "gain_points", "mute_points"} == {"name", "gain", "balance", "mute", "clips"}
                 and all(type(track[k]) in (int, float) for k in ("gain", "balance"))
-                and 0 <= track["gain"] <= 4 and track["balance"] == 0 and track["mute"] is False,
-                "expected unmuted centered tracks with linear gain from zero to four")
+                and 0 <= track["gain"] <= 4 and track["balance"] == 0 and type(track["mute"]) is bool,
+                "expected centered tracks with linear gain from zero to four")
         if "midi" in track:
             require(track["clips"] == [] and isinstance(track["name"], str),
                     "expected a named instrument without audio")
@@ -144,60 +144,92 @@ def export(src, dest):
     write_project(dest, tracks, rate, doc["tracks"])
 
 
-def write_volume(track, lane, source, rate, ref):
-    gain = source["gain"]
-    curve = source.get("gain_points", [])
-    require(isinstance(curve, list), "invalid volume curve")
-    if gain == 1 and not curve:
-        return
-    channel = ET.SubElement(track, "Channel")
-    ET.SubElement(channel, "Volume", id=ref, value=str(gain), unit="linear")
-    if not curve:
-        return
-    points = ET.SubElement(lane, "Points", unit="linear", timeUnit="seconds")
-    ET.SubElement(points, "Target", parameter=ref)
-    previous = -1
-    for point in curve:
-        require(isinstance(point, dict) and not point.keys() - {"gain", "frame", "step"}
-                and type(point.get("gain")) in (float, int) and 0 <= point["gain"] <= 4
-                and type(point.get("step", False)) is bool and type(point.get("frame")) is int
-                and previous < point["frame"] <= 1 << 53, "invalid volume point")
-        previous = point["frame"]
-        time = str(previous / rate)
-        require(sample(time, rate) == previous, "cannot represent point in seconds")
-        ET.SubElement(points, "RealPoint", time=time, value=str(point["gain"]),
-                      interpolation="hold" if point.get("step") else "linear")
-    require(curve[0]["frame"] == 0, "start volume automation at zero")
+def write_controls(track, lane, source, rate, ref):
+    channel = ET.Element("Channel")
+    for key, tag, default in [("mute", "Mute", False), ("gain", "Volume", 1)]:
+        curve = source.get(key + "_points", [])
+        require(isinstance(curve, list), "invalid automation curve")
+        if source[key] == default and not curve:
+            continue
+        target = key + ref
+        unit = dict(unit="linear") if key == "gain" else {}
+        ET.SubElement(channel, tag, id=target, value=str(source[key]).lower(), **unit)
+        if not curve:
+            continue
+        points = ET.SubElement(lane, "Points", timeUnit="seconds", **unit)
+        ET.SubElement(points, "Target", parameter=target)
+        previous = -1
+        for point in curve:
+            require(isinstance(point, dict) and type(point.get("frame")) is int
+                    and previous < point["frame"] <= 1 << 53, "invalid automation position")
+            previous = point["frame"]
+            time = str(previous / rate)
+            require(sample(time, rate) == previous, "cannot represent point in seconds")
+            if key == "mute":
+                require(point.keys() == {"mute", "frame"} and type(point["mute"]) is bool,
+                        "invalid mute point")
+                ET.SubElement(points, "BoolPoint", time=time, value=str(point["mute"]).lower())
+            else:
+                require(not point.keys() - {"gain", "frame", "step"}
+                        and type(point.get("gain")) in (float, int) and 0 <= point["gain"] <= 4
+                        and type(point.get("step", False)) is bool, "invalid volume point")
+                ET.SubElement(points, "RealPoint", time=time, value=str(point["gain"]),
+                              interpolation="hold" if point.get("step") else "linear")
+        require(curve[0]["frame"] == 0, "start automation at zero")
+    if len(channel):
+        track.append(channel)
 
 
-def read_volume(track, lane, rate):
+def boolean(text):
+    require(text in ("true", "false", "0", "1"), "invalid mute value")
+    return text in ("true", "1")
+
+
+def read_controls(track, lane, rate):
     channel, = track
     node(channel, "Channel")
-    volume, = channel
-    v = node(volume, "Volume", "unit value id")
-    gain = float(v["value"])
-    require(not len(volume) and v["id"] and v["unit"] == "linear" and 0 <= gain <= 4,
-            "unsupported track volume")
-    if len(lane) == 1:
-        return dict(gain=gain)
-    _, points = lane
-    attrs = node(points, "Points", "timeUnit unit id")
-    require(attrs["unit"] == "linear" and attrs.get("timeUnit", "seconds") == "seconds"
-            and len(points) >= 2, "expected linear gain points in seconds")
-    target = points[0]
-    require(not len(target) and node(target, "Target", "parameter")["parameter"] == v["id"],
-            "unexpected automation target")
-    curve = []
-    for point in points[1:]:
-        p = node(point, "RealPoint", "time value interpolation")
-        frame = sample(p["time"], rate)
-        value = float(p["value"])
-        method = p.get("interpolation", "hold")
-        require(not len(point) and 0 <= value <= 4 and method in ("hold", "linear")
-                and (frame > curve[-1]["frame"] if curve else frame == 0),
-                "expected ascending linear gain points starting at zero")
-        curve.append(dict(frame=frame, gain=value, step=method == "hold"))
-    return dict(gain=gain, gain_points=curve)
+    controls = {}
+    targets = {}
+    for item in channel:
+        require(not len(item), "unexpected parameter content")
+        if item.tag == "Mute":
+            v = node(item, "Mute", "value id")
+            key, value = "mute", boolean(v["value"])
+        else:
+            v = node(item, "Volume", "unit value id")
+            key, value = "gain", float(v["value"])
+            require(v["unit"] == "linear" and 0 <= value <= 4, "unsupported track volume")
+        require(v["id"] and key not in controls, "missing ID or duplicate control")
+        controls[key] = value
+        targets[v["id"]] = key
+    require(controls, "empty channel")
+    for points in lane[1:]:
+        require(len(points) >= 2, "empty curve")
+        target = points[0]
+        ref = node(target, "Target", "parameter")["parameter"]
+        require(not len(target) and ref in targets, "unexpected or repeated automation target")
+        key = targets.pop(ref)
+        attrs = node(points, "Points", "timeUnit unit id")
+        unit = "linear" if key == "gain" else None
+        require(attrs.get("unit") == unit and attrs.get("timeUnit", "seconds") == "seconds",
+                "unsupported automation units")
+        curve = []
+        for point in points[1:]:
+            if key == "mute":
+                p = node(point, "BoolPoint", "time value")
+                data = dict(mute=boolean(p["value"]))
+            else:
+                p = node(point, "RealPoint", "time value interpolation")
+                value = float(p["value"])
+                method = p.get("interpolation", "hold")
+                require(0 <= value <= 4 and method in ("hold", "linear"), "invalid gain point")
+                data = dict(gain=value, step=method == "hold")
+            frame = sample(p["time"], rate)
+            require(not len(point) and (frame > curve[-1]["frame"] if curve else frame == 0),
+                    "expected ascending point times starting at zero")
+            curve.append(dict(frame=frame, **data))
+        controls[key + "_points"] = curve
+    return controls
 
 
 def write_project(dest, timeline, expected=None, sources=None):
@@ -224,7 +256,7 @@ def write_project(dest, timeline, expected=None, sources=None):
                 lane = ET.SubElement(lanes, "Lanes", track=ref)
                 clips = ET.SubElement(lane, "Clips")
                 if sources:
-                    write_volume(track, lane, sources[i - 1], expected, f"volume{i}")
+                    write_controls(track, lane, sources[i - 1], expected, str(i))
                 if kind == "notes":
                     clips.append(events)
                     continue
@@ -407,7 +439,7 @@ def unpack(src, dest, timeline=False):
                 require(t["id"] not in refs and node(lane, "Lanes", "track id")["track"] == t["id"],
                         "track reference mismatch")
                 refs.add(t["id"])
-                require(len(lane) == 1 or (len(track) and len(lane) == 2), "unexpected track lanes")
+                require(len(lane) == 1 or (len(track) and len(lane) in (2, 3)), "unexpected track lanes")
                 clips = lane[0]
                 node(clips, "Clips", "id")
                 if timeline and t["contentType"] == "notes":
@@ -455,7 +487,7 @@ def unpack(src, dest, timeline=False):
                 doc = dict(version=1, sample_rate=next(iter(rates), 48000), tracks=tracks)
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
-                        item.update(read_volume(track, lane, doc["sample_rate"]))
+                        item.update(read_controls(track, lane, doc["sample_rate"]))
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
                 files = [asset[0] for asset in assets.values()] + [project]
             dest.mkdir()
