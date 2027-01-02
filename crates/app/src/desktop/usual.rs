@@ -135,6 +135,8 @@ pub(super) struct Usual {
     pub copies: bool,
     /// Of files at another sample rate that are dragged into a session.
     pub quality: Quality,
+    pub tce_shift: bool,
+    pub tce_mode: brotools_engine::Elastic,
 }
 impl Default for Usual {
     fn default() -> Self {
@@ -166,6 +168,8 @@ impl Default for Usual {
             effects_keys: false,
             copies: false,
             quality: Quality::default(),
+            tce_shift: false,
+            tce_mode: Default::default(),
         }
     }
 }
@@ -217,9 +221,10 @@ pub(super) fn coding(ui: &mut egui::Ui, all: Rect, own: &mut Option<Coding>) {
     text(ui, place, Align2::LEFT_CENTER, 10., LABEL, word);
     *own = on.then_some(shown);
 }
+const TCE_PLUGINS: [(bool, &str); 2] = [(false, "Elastic Audio"), (true, "Time Shift")];
 impl Usual {
     /// The page and the name of each setting in the file.
-    pub fn written(&self) -> [(&'static str, &'static str, Value); 29] {
+    pub fn written(&self) -> [(&'static str, &'static str, Value); 31] {
         let shape = |n: usize| named(&SHAPES, self.fades[n]).into();
         let lights = named(&Lights::ALL, self.lights).into();
         [
@@ -308,6 +313,16 @@ impl Usual {
                 "sample_rate_conversion_quality",
                 named(&Quality::ALL, self.quality).into(),
             ),
+            (
+                "processing",
+                "tce_plugin",
+                named(&TCE_PLUGINS, self.tce_shift).into(),
+            ),
+            (
+                "processing",
+                "tce_mode",
+                named(&brotools_engine::Elastic::ALL, self.tce_mode).into(),
+            ),
         ]
     }
     /// What cannot be read stays as it is.
@@ -342,6 +357,8 @@ impl Usual {
             gain_step,
             copies,
             quality,
+            tce_shift,
+            tce_mode,
         ] = self.written().map(|(page, name, _)| &saved[page][name]);
         self.coalesce = known(&Coalesce::ALL, coalesce, self.coalesce);
         for (own, value) in [
@@ -372,6 +389,8 @@ impl Usual {
         self.peaks = known(&Lights::ALL, peaks, self.peaks);
         self.middle_c = known(&MIDDLES, middle_c, self.middle_c);
         self.quality = known(&Quality::ALL, quality, self.quality);
+        self.tce_shift = known(&TCE_PLUGINS, tce_shift, self.tce_shift);
+        self.tce_mode = known(&brotools_engine::Elastic::ALL, tce_mode, self.tce_mode);
         self.thin = known(&THINS, thin, self.thin);
         let tenths = gain_step.as_f64().map(|db| (db * 10.).round());
         let tenths = tenths.map(|n| n.clamp(1., MOST_GAIN.into()) as u8);
@@ -590,6 +609,33 @@ impl Usual {
                 let place = at(112., 262., 18., 150.);
                 let id = "Sample Rate Conversion Quality";
                 choose(ui, place, id, &Quality::ALL, &mut self.quality);
+                head(ui, 152., "Time Compression and Expansion");
+                name(ui, 178., "TC/E Plug-in");
+                choose(
+                    ui,
+                    at(178., 262., 18., 150.),
+                    "TC/E Plug-in",
+                    &TCE_PLUGINS,
+                    &mut self.tce_shift,
+                );
+                if self.tce_shift {
+                    name(ui, 204., "Default Settings");
+                    choose(
+                        ui,
+                        at(204., 262., 18., 150.),
+                        "TC/E Default Settings",
+                        &brotools_engine::Elastic::ALL,
+                        &mut self.tce_mode,
+                    );
+                    text(
+                        ui,
+                        at(230., 14., 18., 500.).left_center(),
+                        Align2::LEFT_CENTER,
+                        10.,
+                        LABEL,
+                        "TC/E Trim prints a new file on tracks without Elastic Audio.",
+                    );
+                }
             }
             Page::Midi => {
                 let word = "Use F11 for Wait for Note";
