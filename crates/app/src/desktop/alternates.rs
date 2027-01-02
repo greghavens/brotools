@@ -10,6 +10,7 @@ pub(super) struct Matches {
 struct Dialog {
     target: (usize, usize),
     member: Option<String>,
+    linked: bool,
     revision: u64,
     rows: Vec<String>,
     selected: Option<usize>,
@@ -42,6 +43,13 @@ impl Studio {
             .map(|m| {
                 let source = m.track.unwrap_or("Clip List");
                 let name = m.clip.listed_name();
+                let other = m.partner().map_or_else(String::new, |p| {
+                    format!(
+                        " + {} on {}",
+                        p.clip.listed_name(),
+                        p.track.unwrap_or_default()
+                    )
+                });
                 let start = m.start.map_or("unstamped".to_string(), |s| s.to_string());
                 let rating = m
                     .clip
@@ -49,7 +57,7 @@ impl Studio {
                     .rating
                     .map_or(String::new(), |n| format!(" · {n}/5"));
                 format!(
-                    "{name} · {source} · {start} · {} samples{rating}",
+                    "{name} · {source}{other} · {start} · {} samples{rating}",
                     m.clip.frames
                 )
             })
@@ -65,6 +73,7 @@ impl Studio {
         });
         Ok(Dialog {
             member,
+            linked: doc.tracks[target.0].take.is_some_and(|p| p.side != 0),
             target,
             revision: self.edits,
             rows,
@@ -92,6 +101,21 @@ impl Studio {
         let guide = doc.tracks[t].clips[c].clone();
         let found = doc.matching_alternates(dialog.target, self.preferences.match_rules)?;
         let choice = found.get(index).ok_or("choose a matching take")?;
+        if dialog.linked {
+            let pair = choice.linked_replacements(&self.path)?;
+            let before = doc.clone();
+            let mut session = before.clone();
+            for (track, next) in pair {
+                let old = &mut session.tracks[track].clips[c];
+                edits::may_change(old, &next, false)?;
+                *old = next;
+            }
+            self.refresh(session, self.path.clone(), self.pool.clone())?;
+            self.history.record(before);
+            self.pick_clip(t, c);
+            self.status = "Replaced both sides with a linked alternate take".into();
+            return Ok(());
+        }
         let next = choice.replacement(&self.path)?;
         if !guide.props.groups.is_empty() {
             // matching_alternates has checked all members. A replacement has
@@ -130,6 +154,7 @@ impl Studio {
         egui::Modal::new("matching-alternates".into()).show(ctx, |ui| {
             ui.set_width(510.);
             ui.heading("Match Alternates");
+            if dialog.linked{ui.label("Both linked sides will be replaced with equal-length takes.");}
             if let Some(name)=&dialog.member{
                 ui.label(format!("Replace only {name}. Group members require equal-length takes."));
             }
@@ -249,5 +274,37 @@ fn choose_a_matching_take_and_undo() -> Result<()> {
     assert_eq!(s.history.done(), steps + 1);
     s.run(Action::Undo(false))?;
     assert_eq!(s.doc.as_ref(), Some(&grouped));
+    let mut linked = before.clone();
+    for (i, side) in [(0, 1), (1, 2)] {
+        linked.tracks[i].take = Some(brotools_engine::Take {
+            group: 12,
+            lane: 0,
+            side,
+        });
+        let mut alternate = linked.tracks[i].clips[0].clone();
+        alternate.start += alternate.frames;
+        alternate.props.name = Some(format!("Other {side}"));
+        linked.tracks[i].clips.push(alternate);
+    }
+    s.refresh(linked.clone(), s.path.clone(), s.pool.clone())?;
+    let before = s.doc.clone();
+    s.pick_clip(1, 0);
+    s.preferences.match_rules.time = MatchTime::Any;
+    let dialog = s.list_alternates(s.preferences.match_rules)?;
+    assert!(dialog.linked);
+    assert_eq!(dialog.rows.len(), 1);
+    let steps = s.history.done();
+    s.choose_alternate(&dialog, 0)?;
+    let now = s.doc.as_ref().unwrap();
+    for t in 0..2 {
+        assert_eq!(
+            now.tracks[t].clips[0].props.name,
+            linked.tracks[t].clips[1].props.name
+        );
+        assert_eq!(now.tracks[t].clips[1], linked.tracks[t].clips[1]);
+    }
+    assert_eq!(s.history.done(), steps + 1);
+    s.run(Action::Undo(false))?;
+    assert_eq!(s.doc, before);
     Ok(())
 }
