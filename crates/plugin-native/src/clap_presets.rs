@@ -61,6 +61,42 @@ impl IndexerImpl for Index {
     }
 }
 
+// Keep the directory handle for enumeration even if the name changes.
+#[cfg(unix)]
+fn entries(path: &Path) -> Option<impl Iterator<Item = Option<PathBuf>> + '_> {
+    use rustix::fs::{Dir, Mode, OFlags, open};
+    use std::os::unix::ffi::OsStrExt;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let dir = Dir::new(open(path, flags, Mode::empty()).ok()?).ok()?;
+    Some(dir.map(move |item| {
+        let item = item.ok()?;
+        let name = item.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            return None;
+        }
+        Some(path.join(std::ffi::OsStr::from_bytes(name)))
+    }))
+}
+#[cfg(not(unix))]
+fn entries(path: &Path) -> Option<impl Iterator<Item = Option<PathBuf>> + '_> {
+    let dir = std::fs::read_dir(path).ok()?;
+    if !metadata(path)?.is_dir() {
+        return None;
+    }
+    Some(dir.map(|item| item.ok().map(|e| e.path())))
+}
+fn metadata(path: &Path) -> Option<std::fs::Metadata> {
+    let meta = path.symlink_metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    (!meta.is_symlink()).then_some(meta)
+}
 impl Index {
     /// Share both traversal and file budgets across providers, including those
     /// that never return metadata. Do not follow directory or file links.
@@ -79,19 +115,18 @@ impl Index {
         while *files != 0
             && let Some(path) = pending.pop_first()
         {
-            let Ok(meta) = path.symlink_metadata() else {
+            let Some(meta) = metadata(&path) else {
                 continue;
             };
             if meta.is_dir() && *visits > 0 {
-                let Ok(entries) = std::fs::read_dir(&path) else {
+                let Some(entries) = entries(&path) else {
                     continue;
                 };
                 for entry in entries.take(*visits) {
                     *visits -= 1;
-                    let Ok(entry) = entry else {
+                    let Some(path) = entry else {
                         continue;
                     };
-                    let path = entry.path();
                     if path.as_os_str().len() <= 4096 {
                         pending.insert(path);
                     }
@@ -138,8 +173,15 @@ fn declared_files_share_the_scan_budget() -> brotools_hosting::Result<()> {
     assert!(index.locations(&mut visits, &mut files).is_empty());
     Ok(())
 }
-fn location(path: Option<&CStr>) -> Location<'_> {
-    path.map_or(Location::Plugin, |path| Location::File { path })
+// CLAP receives a name, not an open file. Recheck for replacement before
+// each call. The provider still controls when it opens that name.
+fn location(path: Option<&CStr>) -> Option<Location<'_>> {
+    let Some(path) = path else {
+        return Some(Location::Plugin);
+    };
+    metadata(Path::new(path.to_str().ok()?))?
+        .is_file()
+        .then_some(Location::File { path })
 }
 struct Item {
     name: String,
@@ -247,7 +289,10 @@ pub(super) fn of(file: &Path, id: &str) -> brotools_hosting::Result<Vec<Preset>>
                 valid: false,
                 failed: false,
             };
-            provider.get_metadata(location(path.as_deref()), &mut names);
+            let Some(place) = location(path.as_deref()) else {
+                continue;
+            };
+            provider.get_metadata(place, &mut names);
             left = names.room;
             if !names.failed {
                 items.extend(
@@ -261,7 +306,9 @@ pub(super) fn of(file: &Path, id: &str) -> brotools_hosting::Result<Vec<Preset>>
         }
         drop(provider);
         for (path, item) in items {
-            let place = location(path.as_deref());
+            let Some(place) = location(path.as_deref()) else {
+                continue;
+            };
             if seen.contains(&(path.clone(), item.key.clone())) {
                 continue;
             }
