@@ -647,10 +647,12 @@ fn preset_sheet(facts: &Facts, uri: &str) -> Option<(Vec<Term>, std::sync::Arc<s
         sheet = Some(name);
     }
     let name = sheet?.clone();
-    (direct(&name, 255, 1)
-        && name.ends_with(".ttl")
-        && &*name != ".ttl"
-        && !name.eq_ignore_ascii_case("manifest.ttl"))
+    let leaf = name.rsplit('/').next()?;
+    (direct(&name, 4096, 32)
+        && direct(leaf, 255, 1)
+        && leaf.ends_with(".ttl")
+        && leaf != ".ttl"
+        && !leaf.eq_ignore_ascii_case("manifest.ttl"))
     .then_some((presets, name))
 }
 
@@ -678,8 +680,22 @@ fn declares_state(
     let Some(node @ Term::Blank(_)) = single(facts.of(preset, STATE)) else {
         return false;
     };
-    matches!(single(facts.of(node, key)), Some(Term::Text(name, Literal::LocalPath(doc)))
-        if &**doc == file && &**name == path)
+    let Some(Term::Text(name, Literal::LocalPath(doc))) = single(facts.of(node, key)) else {
+        return false;
+    };
+    // Use the same document-relative spelling as local_file, before opening
+    // the payload. Both strings must consist solely of normal components.
+    if &**doc != file || !direct(name, 4096, 32) {
+        return false;
+    }
+    match file.rsplit_once('/') {
+        Some((dir, _)) => {
+            path.strip_prefix(dir)
+                .and_then(|tail| tail.strip_prefix('/'))
+                == Some(&**name)
+        }
+        None => path == &**name,
+    }
 }
 
 #[test]
