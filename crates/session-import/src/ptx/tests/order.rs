@@ -1402,6 +1402,16 @@ fn strips_know_all_playlists_of_their_track() {
         let find = |name: &str| now.tracks.iter().position(|t| t.name == name).unwrap();
         let (main, alt) = (find(more[0].0), find("Old notes"));
         let other = find(if more[0].0 == "Keys" { "Bass" } else { "Keys" });
+        assert_eq!(original.instrument_choices(&now, main).unwrap(), [alt]);
+        assert_eq!(original.instrument_choices(&now, alt).unwrap(), [main]);
+        let mut duplicate = now.clone();
+        duplicate.tracks[other].origin = duplicate.tracks[alt].origin;
+        assert!(
+            original
+                .instrument_choices(&duplicate, main)
+                .unwrap()
+                .is_empty()
+        );
         assert!(original.switch_instrument(&mut now, other, alt).is_err());
         let events = &mut now.tracks[alt].midi.as_mut().unwrap().events;
         for event in std::sync::Arc::make_mut(events) {

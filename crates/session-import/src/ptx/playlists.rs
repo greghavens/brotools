@@ -70,7 +70,7 @@ fn owners(raw: &[u8], doc: &Document) -> (Vec<Owner>, BTreeMap<u64, String>) {
     }
     (out, parents)
 }
-pub(super) fn instrument_pair(raw: &[u8], a: u64, b: u64) -> Result<()> {
+pub(super) fn instrument_pairs(raw: &[u8]) -> Result<Vec<(u64, u64)>> {
     let doc = Document::decode(raw)?;
     let container = Container::parse(raw)?;
     let numbers = Numbers::for_playlists(&container, &doc)?;
@@ -91,12 +91,23 @@ pub(super) fn instrument_pair(raw: &[u8], a: u64, b: u64) -> Result<()> {
         let main = origin(Origin::Midi, row);
         for other in numbers.others(strip) {
             let alt = origin(Origin::Midi, other);
-            if other >= count && other < doc.midi_playlists.len() && (alt == a || alt == b) {
+            if other >= count && other < doc.midi_playlists.len() {
                 pairs.push((main, alt));
             }
         }
     }
-    if pairs.as_slice() == [(a, b)] || pairs.as_slice() == [(b, a)] {
+    let mut counts = std::collections::BTreeMap::new();
+    for &(_, alt) in &pairs {
+        *counts.entry(alt).or_insert(0usize) += 1;
+    }
+    pairs.retain(|(_, alt)| counts[alt] == 1);
+    Ok(pairs)
+}
+pub(super) fn instrument_pair(raw: &[u8], a: u64, b: u64) -> Result<()> {
+    if instrument_pairs(raw)?
+        .iter()
+        .any(|&pair| pair == (a, b) || pair == (b, a))
+    {
         Ok(())
     } else {
         Err("select one instrument and its verified alternate playlist".into())

@@ -440,6 +440,13 @@ pub(super) fn header(ui: &mut egui::Ui, area: Rect, track: &Track, look: &Look) 
         line,
         12.,
     );
+    if kind == Kind::Instrument && track.origin.is_some() && track.props.folder.is_none() {
+        let press = faced(ui, place, "Instrument Playlists", "", false, None);
+        icons::mark(ui, place, "dropdown-small", LABEL);
+        if press.clicked() {
+            ask = Some(Ask::Track(board::Do::Playlist(playlists::Act::Instrument)));
+        }
+    }
     if audio {
         // Blue once there are several.
         let several = look.doc.playlists(look.track).len() > 1;

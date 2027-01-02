@@ -6,11 +6,17 @@ use std::collections::BTreeSet;
 /// What the selector or a key asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Act {
+    Instrument,
     /// Ask for the name of a new playlist on the first chosen track, which is empty
     /// or a copy.
-    Name { copy: bool },
+    Name {
+        copy: bool,
+    },
     /// New playlists on the chosen tracks, or on every track.
-    Fresh { copy: bool, every: bool },
+    Fresh {
+        copy: bool,
+        every: bool,
+    },
     /// Ask for another name of the track, and so of the playlist that shows.
     Rename,
     /// Show the playlist in this lane.
@@ -182,6 +188,24 @@ impl Studio {
             title: doc.title(i).to_owned(),
         };
         match act {
+            Act::Instrument => {
+                let at = at.ok_or("choose an instrument track")?;
+                let original = self
+                    .original
+                    .as_ref()
+                    .ok_or("open the original PTX session")?;
+                let rows = original.instrument_choices(doc, at)?;
+                if rows.is_empty() {
+                    return Err("no verified alternate for this instrument. Use unfrozen tracks before MIDI clip edits".into());
+                }
+                self.board.dialog = Some(board::Dialog::Instrument {
+                    before: Box::new(doc.clone()),
+                    at,
+                    rows,
+                    pick: None,
+                });
+                Ok(())
+            }
             Act::Name { copy } => {
                 let own = own()?;
                 let naming = Naming {

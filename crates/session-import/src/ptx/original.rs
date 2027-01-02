@@ -337,6 +337,32 @@ impl Original {
             ..Self::new(path, raw, None, project)
         }
     }
+    /// Resolve candidates only on request. Switching checks event compatibility again.
+    pub fn instrument_choices(&self, doc: &Session, at: usize) -> Result<Vec<usize>> {
+        let mut rows = std::collections::BTreeMap::new();
+        for (i, t) in doc.tracks.iter().enumerate() {
+            if let Some(origin) = t.origin {
+                let row = (t.frozen.is_none()
+                    && t.midi.is_some()
+                    && t.clips.is_empty()
+                    && !t.props.note_clips)
+                    .then_some(i);
+                rows.entry(origin).and_modify(|v| *v = None).or_insert(row);
+            }
+        }
+        let mut choices = Vec::new();
+        for (main, alt) in super::playlists::instrument_pairs(&self.raw)? {
+            if let (Some(Some(a)), Some(Some(b))) = (rows.get(&main), rows.get(&alt)) {
+                if *a == at {
+                    choices.push(*b);
+                } else if *b == at {
+                    choices.push(*a);
+                }
+            }
+        }
+        Ok(choices)
+    }
+
     /// Exchange the performances, never strip identity, patches or conductor events.
     pub fn switch_instrument(&self, doc: &mut Session, a: usize, b: usize) -> Result<()> {
         let origin = |i: usize| -> Result<u64> {
