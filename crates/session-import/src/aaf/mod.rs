@@ -185,7 +185,15 @@ impl Catalog {
         }
         let primary = match compositions.as_slice() {
             [] => return Err("missing AAF audio composition".into()),
-            [id] => *id,
+            [id] => {
+                let mob = &data.mobs[id];
+                if mob.info.has(0x4408) && mob.usage()? != Some(7) {
+                    return Err(
+                        "AAF audio composition is not labeled as a top-level timeline".into(),
+                    );
+                }
+                *id
+            }
             _ => {
                 let mut primary = None;
                 for id in compositions {
