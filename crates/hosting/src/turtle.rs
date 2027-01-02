@@ -36,6 +36,8 @@ pub enum Term {
 /// All that some files say, by what they say it of.
 #[derive(Debug, Default)]
 pub struct Facts {
+    /// A forwarding sheet must use its own directory for relative links.
+    pub(super) explicit_base: bool,
     all: HashMap<Term, Vec<(Arc<str>, Term)>>,
     /// What is of a kind, in the order of the files.
     kinds: Vec<(Term, Arc<str>)>,
@@ -176,6 +178,7 @@ impl<'a> Reader<'a> {
                 let full = self.address()?;
                 self.short.insert(name.into(), full);
             } else if self.word("@base") || self.word("base") {
+                self.facts.explicit_base = true;
                 self.base = self.address()?;
             } else {
                 let of = self.term(0)?;
