@@ -389,6 +389,52 @@ fn a_session_becomes_a_new_ptx_session() {
         let loaded = open(&path, &Choices::default()).unwrap();
         let mut edit = loaded.session;
         assert_eq!(edit.tracks.len(), 3);
+        if wide == 1 {
+            use super::super::{newcomers::verify_mono, original::Original, tree};
+            let blank = super::super::export::skeleton(mixed.sample_rate).unwrap();
+            let seed = brotools_engine::sha256(&blank);
+            let sibling = path.with_file_name("Mixed.ptx");
+            let base = Original::blank(&sibling, blank, &sibling.with_extension("brotools"));
+            let mut fresh = edit.clone();
+            for track in &mut fresh.tracks {
+                track.origin = None;
+            }
+            let mut writer = as_built(|| base.write_export(&fresh, true)).unwrap();
+            fs::write(&sibling, &writer.bytes).unwrap();
+            let staged = open(&sibling, &Choices::default()).unwrap().session;
+            verify_mono(&seed, &writer, &staged).unwrap();
+            for (at, wrong) in [(1, origin(Origin::Audio, 1)), (2, origin(Origin::Audio, 2))] {
+                let mut changed = staged.clone();
+                changed.tracks[at].origin = Some(wrong);
+                assert!(verify_mono(&seed, &writer, &changed).is_err());
+            }
+            writer.reopened.tracks.swap(0, 2);
+            assert!(verify_mono(&seed, &writer, &staged).is_err());
+            writer.reopened.tracks.swap(0, 2);
+            let good = writer.bytes.clone();
+            for bad in [1, u16::MAX] {
+                let mut tree = tree::Document::read(&good).unwrap();
+                let row = tree
+                    .table(0x1015)
+                    .unwrap()
+                    .nodes()
+                    .nth(wide)
+                    .unwrap()
+                    .flat()
+                    .unwrap();
+                let right = 4 + "Wide".len() + 1 + 4 + 2;
+                assert_eq!(&row[right..right + 2], &2u16.to_le_bytes());
+                row[right..right + 2].copy_from_slice(&bad.to_le_bytes());
+                writer.bytes = tree.write().unwrap();
+                assert!(verify_mono(&seed, &writer, &staged).is_err());
+            }
+            let mut tree = tree::Document::read(&good).unwrap();
+            let lists = tree.table(0x1054).unwrap();
+            let short = lists.of(0x1052).take(3).cloned().collect();
+            lists.refill(0, 0x1052, short, true).unwrap();
+            writer.bytes = tree.write().unwrap();
+            assert!(verify_mono(&seed, &writer, &staged).is_err());
+        }
         let mut first = 0;
         for (at, track) in edit.tracks.iter_mut().enumerate() {
             let expected = &mixed.tracks[at];
