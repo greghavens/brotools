@@ -719,6 +719,44 @@ fn balance_position_only_accepts_the_prepared_lane() {
     }
 }
 #[test]
+fn paired_trim_needs_its_prepared_slot_and_a_continuous_read() {
+    let mut moving = Insert::new("trim");
+    moving.moves.insert(
+        "gain".into(),
+        vec![crate::GainPoint {
+            frame: 0,
+            gain: 0.5,
+            step: false,
+        }]
+        .into(),
+    );
+    let slots = [Insert::new("trim"), moving.clone()];
+    for fault in ["bypass", "manual", "replaced", "switch"] {
+        let rack = Rack::build(&slots, 48000, &mut 0, 1536).0;
+        let fixed = &rack.slots[0].live;
+        let ride = &rack.slots[1].live;
+        ride.update(&moving);
+        assert!(ride.reads_trim_at(&moving, 1, 1536));
+        assert!(!ride.reads_trim_at(&moving, 0, 1536));
+        assert!(!ride.reads_trim_at(&moving, 1, 3072));
+        assert!(!fixed.reads_trim_at(&moving, 1, 1536));
+        assert!(!ride.unchanged_scalar_at(&slots[0], 1536));
+        let mut change = moving.clone();
+        match fault {
+            "bypass" => change.bypass = true,
+            "manual" => change.moves.clear(),
+            "replaced" => Arc::make_mut(change.moves.get_mut("gain").unwrap())[0].gain = 0.25,
+            _ => {
+                change.params.insert("invert".into(), 1.);
+            }
+        }
+        assert!(!ride.reads_trim_at(&change, 1, 1536));
+        ride.update(&change);
+        ride.update(&moving);
+        assert!(!ride.reads_trim_at(&moving, 1, 1536));
+    }
+}
+#[test]
 fn fixed_scalar_requires_uninterrupted_settings() {
     for (plugin, id) in [("trim", "gain"), ("balance", "position")] {
         let slot = Insert::new(plugin);
@@ -786,15 +824,15 @@ impl Live {
             && insert.can_pass_balance_automation())
         .then(|| insert.moves["position"].clone());
         Self {
-            trim,
             spec,
             input_delay: delay,
             steady_scalar: AtomicBool::new(
                 matches!(spec.id, "trim" | "balance")
                     && !insert.bypass
-                    && (insert.moves.is_empty() || balance.is_some())
+                    && (insert.moves.is_empty() || balance.is_some() || trim.is_some())
                     && insert.suspended.is_empty(),
             ),
+            trim,
             balance,
             bypass: AtomicBool::new(insert.bypass),
             values: (insert.values(spec).iter())
@@ -818,6 +856,23 @@ impl Live {
                     .enumerate()
                     .all(|(n, line)| line.is_none() == self.holds(Some(n)))
         })
+    }
+    /// Control thread only. Identify one moving Trim beside a fixed
+    /// processor, even when they have the same plug-in ID.
+    pub fn reads_trim_at(&self, insert: &Insert, slot: usize, delay: usize) -> bool {
+        let Some(ride) = &self.trim else { return false };
+        self.steady_scalar.load(Acquire)
+            && ride.slot == slot
+            && ride.delay == delay
+            && self.reading_trim()
+            && insert.can_pass_trim_automation()
+            && self.spec.params.iter().enumerate().all(|(n, p)| {
+                match (&ride.points[n], insert.moves.get(p.id)) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => self.values[n].load(Relaxed) == insert.value(p).to_bits(),
+                    _ => false,
+                }
+            })
     }
     /// Compare the curves on the control thread, never while rendering.
     pub(super) fn same_trim_automation(&self, old: &Self, slot: usize, delay: usize) -> bool {
@@ -864,7 +919,8 @@ impl Live {
         self.input_delay == delay && self.unchanged_scalar(insert)
     }
     fn unchanged_scalar(&self, insert: &Insert) -> bool {
-        self.steady_scalar.load(Acquire)
+        self.trim.is_none()
+            && self.steady_scalar.load(Acquire)
             && self.spec.id == insert.plugin
             && !insert.bypass
             && match &self.balance {
@@ -892,8 +948,14 @@ impl Live {
         if !own && (!others || self.spec.id != outside::OUTSIDE.id) {
             return;
         }
-        if self.steady_scalar.load(Relaxed) && !self.unchanged_scalar(insert) {
-            self.steady_scalar.store(false, Release);
+        if self.steady_scalar.load(Relaxed) {
+            let same = match &self.trim {
+                Some(ride) => self.reads_trim_at(insert, ride.slot, ride.delay),
+                None => self.unchanged_scalar(insert),
+            };
+            if !same {
+                self.steady_scalar.store(false, Release);
+            }
         }
         self.bypass.store(insert.bypass, Relaxed);
         for (slot, p) in self.values.iter().zip(self.spec.params) {
