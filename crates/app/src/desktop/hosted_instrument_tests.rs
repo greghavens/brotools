@@ -23,12 +23,19 @@ impl Unit for Keys {
             What::Off | What::Hush => 0.,
             _ => return,
         };
-        self.events[s.at as usize] = Some(value);
+        let event = &mut self.events[s.at as usize];
+        // Duplicate strikes in a single frame or on an already ringing
+        // key must fail the audio assertions, even for a monophonic unit.
+        *event = Some(if value != 0. && event.is_some_and(|v| v != 0.) {
+            1.
+        } else {
+            value
+        });
     }
     fn run(&mut self, audio: &mut [[f32; 2]; BLOCK]) -> brotools_hosting::Result<()> {
         for (sample, event) in audio.iter_mut().zip(&mut self.events) {
             if let Some(x) = event.take() {
-                self.level = x;
+                self.level = if x != 0. && self.level != 0. { 1. } else { x };
             }
             *sample = [self.level; 2];
         }
@@ -155,18 +162,34 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
     let (mut desk, plugs) = playing()?;
     let before = desk.studio.playback.as_ref().unwrap().ctrl.clone();
     insert(&mut desk, "test/keys")?;
-    let host = desk.opened(&plugs, 0);
-    desk.until("instrument handed off", |s| {
-        s.playback
+    let mut joining = Vec::new();
+    let since = Instant::now();
+    while !joining.ends_with(&[0.25; 256]) {
+        assert!(
+            since.elapsed() < LIMIT && desk.studio.cursor < 80000,
+            "{}: {} at {} peak {:?}",
+            desk.studio.status,
+            desk.studio.playback_warning,
+            desk.studio.cursor,
+            joining.iter().copied().reduce(f32::max)
+        );
+        joining.extend(samples(&mut desk, 1));
+    }
+    assert!(plugs.is_open(desk.kept(0).instance));
+    assert!(
+        desk.studio
+            .playback
             .as_ref()
-            .is_some_and(|p| !Arc::ptr_eq(&p.ctrl, &before) && p.ctrl.reached() > 10000)
-            && host
-                .statuses()
-                .last()
-                .is_some_and(|s| s.state() == State::Running)
-    });
-    let chased = samples(&mut desk, 16);
-    assert!(chased.ends_with(&[0.25; 256]));
+            .is_some_and(|p| !Arc::ptr_eq(&p.ctrl, &before))
+    );
+    let silent = joining
+        .split(|x| x.abs() > 1e-7)
+        .map(|s| s.len())
+        .max()
+        .unwrap_or_default();
+    eprintln!("Serial handoff longest silence {silent} frames");
+    assert!(silent <= (brotools_hosting::LEAD + 2) * BLOCK);
+    assert!(samples(&mut desk, 8).iter().all(|x| *x == 0.25));
     // A seek into a held key must chase it. Measure both edges of the
     // second note and the blank interval between these notes in samples.
     let release = desk.studio.score.frame_at_tick(1920)?;
