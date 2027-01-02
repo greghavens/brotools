@@ -1,6 +1,7 @@
 //! The Surround window: the meters of an output or a bus that is wider than stereo, the
 //! panner of the tracks and sends that play into it, and the ADM file of an output.
 use super::*;
+mod spin;
 use brotools_engine::{
     Axis, Committed, Depth, Format, Layout, MixSource, Mixdown, Position, Surround, WideStrips,
 };
@@ -245,6 +246,8 @@ pub(super) struct Window {
     channel: Option<usize>,
     grip: Option<Grip>,
     motion: Option<(Source, Motion, f32)>,
+    spin: spin::Spin,
+    write_spin: Option<Source>,
     pub open: bool,
     chosen: Option<WideStrips>,
     source: Option<Source>,
@@ -371,6 +374,7 @@ impl Studio {
         own.open = open;
         let rides = std::mem::take(&mut own.rides);
         let source = own.source;
+        let write_spin = own.write_spin.take();
         self.surround = own;
         let mut told = Ok(());
         if let Some(source) = source.filter(|_| !rides.is_empty()) {
@@ -390,6 +394,20 @@ impl Studio {
                     *to = Some(Box::new(new.clone()));
                 }
                 Ok(())
+            });
+        } else if let Some(source) = write_spin {
+            let spin = self.surround.spin;
+            let range = self.timeline_range();
+            let busy = self.tape.live.is_some() || self.playback.is_some();
+            told = self.arrange("Spin panner across selection", move |doc| {
+                if busy {
+                    return Err("Stop playback or recording before writing a spin".into());
+                }
+                spin.write(
+                    doc,
+                    source,
+                    range.ok_or("Select a timeline range for Spin")?,
+                )
             });
         } else if let Some(output) = export {
             told = self.export_surround(output);
@@ -879,6 +897,9 @@ impl Window {
                 if button.on_hover_text("Write to the Object/Bus lane with OBJ/BUS enabled in the Automation window").changed() {
                     self.rides.push((Axis::Object, f32::from(u8::from(object))));
                 }
+            }
+            if *stereo && self.spin.menu(ui,!off && !plays){
+                self.write_spin=Some(own_id);
             }
             let point = ui.add_enabled(!off, egui::Button::new("Set Point"));
             let point = point.on_hover_text(
