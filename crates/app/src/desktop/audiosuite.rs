@@ -1212,12 +1212,7 @@ impl Studio {
             || old.sha256.as_ref() != Some(digest)
             || old.right.is_some()
             || self.history.is_open()
-            || self
-                .history
-                .media(&before)
-                .filter(|(p, _)| root.join(p).canonicalize().is_ok_and(|p| p == source))
-                .count()
-                != run.len()
+            || self.history.file_references(&before, &root, &source)? != run.len()
         {
             return Err(no.into());
         }
