@@ -258,6 +258,42 @@ pub(super) struct Materializer<'a> {
     pub origins: BTreeMap<String, BTreeSet<String>>,
 }
 impl Materializer<'_> {
+    pub fn resampled(&mut self, index: usize, from: u32, to: u32) -> Result<usize> {
+        use brotools_engine::{Quality, Watch, convert_file, frames_at};
+        let original = &self.assets[index];
+        let folder = self.root.join("Converted");
+        fs::create_dir_all(&folder)?;
+        let source = self.root.join(&original.path);
+        let made = convert_file(
+            &source,
+            (to, Quality::Best),
+            &folder,
+            &Default::default(),
+            (&Watch::default(), [0., 1.]),
+        )?;
+        let (spec, frames) = inspect_wav(&made.file)?;
+        if spec.sample_rate != to
+            || spec.channels != original.channels
+            || frames != frames_at(original.frames, from, to)
+        {
+            return Err("incomplete AAF sample rate conversion".into());
+        }
+        let path = Path::new("Converted")
+            .join(made.file.file_name().ok_or("missing converted file name")?);
+        let next = self.assets.len();
+        self.assets.push(Asset {
+            path,
+            frames,
+            channels: spec.channels,
+            bits: spec.bits_per_sample,
+            linked_name: None,
+            mob: format!("{} ({from} Hz to {to} Hz)", original.mob),
+            mob_id_le: original.mob_id_le,
+            slot_id: original.slot_id,
+        });
+        Ok(next)
+    }
+
     pub fn region(
         &mut self,
         index: usize,
