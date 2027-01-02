@@ -377,7 +377,9 @@ impl Session {
         }
         let snapshot = if let Some(i) = track {
             let slot = self.amp_slot(i)?;
-            Some(Box::new(self.tracks[i].inserts[slot].params.clone()))
+            Some(std::sync::Arc::new(
+                self.tracks[i].inserts[slot].params.clone(),
+            ))
         } else {
             None
         };
