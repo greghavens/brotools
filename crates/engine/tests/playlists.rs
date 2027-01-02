@@ -540,6 +540,26 @@ fn matching_alternates() -> Result<()> {
     doc.tracks[take].clips[0].frames = 600;
     let swapped = doc.matching_alternates((0, 0), rule)?[0].replacement(&b.path)?;
     assert!(swapped.crossfades(&neighbor));
+    let mut trimmed = doc.clone();
+    let lane = &mut trimmed.tracks[0];
+    lane.clips[0].offset = 10;
+    lane.clips[0].frames = 580;
+    lane.clips[1].start = 540;
+    assert!(lane.clips[0].crossfades(&lane.clips[1]));
+    trimmed.tracks[take].clips[0].frames = 580;
+    let exchange = |d: &Session| d.matching_alternates((0, 0), rule)?[0].replacement(&b.path);
+    let part = exchange(&trimmed)?;
+    assert!(part.crossfades(&trimmed.tracks[0].clips[1]));
+    for i in 0..580 {
+        assert_eq!(
+            part.fades.unwrap().level(i + 20),
+            trimmed.tracks[0].clips[0].fades.unwrap().level(i + 10)
+        );
+    }
+    for offset in [5, 1420] {
+        trimmed.tracks[take].clips[0].offset = offset;
+        assert!(exchange(&trimmed).is_err());
+    }
     for i in 0..600 {
         assert_eq!(
             swapped.fades.unwrap().level(i + 20),

@@ -28,6 +28,7 @@ pub struct Alternate<'a> {
     pub start: Option<u64>,
     guide: &'a Clip,
     lane: &'a Track,
+    rate: u32,
 }
 
 fn valid(c: &Clip) -> bool {
@@ -145,6 +146,7 @@ impl Session {
                 start,
                 guide,
                 lane,
+                rate: self.sample_rate,
             });
         };
         for (i, t) in self.tracks.iter().enumerate() {
@@ -207,14 +209,21 @@ impl Alternate<'_> {
                 return Err("choose an equal-length take to preserve the crossfade".into());
             }
             let mut fades = self.guide.fades.ok_or("missing crossfade")?;
-            let rebase = |at: u64| {
-                at.checked_sub(self.guide.offset)
-                    .filter(|&n| n <= next.frames)
-                    .and_then(|n| next.offset.checked_add(n))
-                    .ok_or("the crossfade extends beyond the selected clip")
-            };
+            // Ramps use source positions. A trimmed clip can be inside a
+            // longer ramp, whose original slope and shape must survive.
+            let by = i128::from(next.offset) - i128::from(self.guide.offset);
+            let short = "the alternate lacks source audio for the full crossfade";
+            let rebase = |at: u64| u64::try_from(i128::from(at) + by).map_err(|_| short);
             fades.first = rebase(fades.first)?;
             fades.end = rebase(fades.end)?;
+            if !next.holds_notes() {
+                for (file, _) in next.files() {
+                    let (spec, frames) = wav::inspect(&parent(project).join(file))?;
+                    if frames_at(frames, spec.sample_rate, self.rate) < fades.end {
+                        return Err(short.into());
+                    }
+                }
+            }
             next.fades = Some(fades);
         }
         next.start = self.guide.start;
