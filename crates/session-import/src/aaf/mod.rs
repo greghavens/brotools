@@ -744,6 +744,13 @@ pub(super) fn import(
         tracks,
     };
     session.bind_media(&root.join("Session.brotools"))?;
+    if files
+        .assets
+        .iter()
+        .any(|asset| asset.physical_track.is_some())
+    {
+        warnings.push("Shared stereo stems contain samples only. Recording metadata remains in Source.aaf for embedded audio or in the retained shared_wave file for linked audio.".into());
+    }
     let report = serde_json::json!({
         "composition":composition.info.name(0x4402)?,
         "limitations":"Audio assembly only. Unity mix. No automation, effects, plug-in state, routing, pan, timecode, markers or alternate takes applied. Original retained in Source.aaf.",
