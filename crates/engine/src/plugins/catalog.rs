@@ -906,6 +906,7 @@ pub static CATALOG: &[Spec] = &[
             switch("anti_alias", "Anti-alias", true),
             knob("distortion", "Distortion", 0., 100., 0., "%"),
             knob("saturation", "Saturation", 0., 100., 0., "%"),
+            knob("noise", "Noise", 0., 100., 0., "%"),
         ],
         replaces: &[("Digi", "LoFi")],
         storage: 0.01,

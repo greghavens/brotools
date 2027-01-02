@@ -424,6 +424,33 @@ fn convolution_matches_a_direct_sum() -> Result<()> {
 }
 
 #[test]
+fn lofi_noise_follows_input_level_and_is_silent_at_rest() -> Result<()> {
+    let mut input = vec![0.; 48000];
+    input[8000..32000].fill(0.25);
+    let effect = |level| Bench::new(&input, with("lofi", &[("noise", level)]));
+    let dry = effect(0.)?.play(input.len(), 257)?;
+    assert!(dry.iter().zip(&input).all(|(x, v)| *x == [*v; 2]));
+    let wet = effect(100.)?;
+    let out = wet.play(input.len(), 512)?;
+    assert_eq!(out, wet.play(input.len(), 73)?);
+    assert!(
+        out[..8000]
+            .iter()
+            .chain(&out[47000..])
+            .all(|x| *x == [0.; 2])
+    );
+    assert_ne!(out[20000][0], out[20000][1]);
+    for ch in 0..2 {
+        let rms = out[12000..32000]
+            .iter()
+            .map(|x| f64::from(x[ch] - 0.25).powi(2))
+            .sum::<f64>()
+            / 20000.;
+        near(rms.sqrt(), 0.25, 0.005);
+    }
+    Ok(())
+}
+#[test]
 fn tools_do_exactly_what_they_say() -> Result<()> {
     let set = [("delay", 777.), ("gain", -6.), ("invert", 1.)];
     let bench = Bench::new(&click(100, 4800), with("adjuster", &set))?;
