@@ -43,10 +43,11 @@ fn is_even(shift: &i64) -> bool {
 }
 impl Track {
     /// No effect memory or control changes can cross an input delay.
-    /// A static native Trim simply multiplies each sample by a constant.
-    pub(super) fn only_static_trim(&self) -> bool {
+    /// Native Trim and Balance at fixed settings multiply each channel
+    /// independently, without filters, latency, or a time-varying envelope.
+    pub(super) fn only_static_gains(&self) -> bool {
         self.inserts.iter().all(|s| {
-            s.plugin == "trim"
+            matches!(s.plugin.as_str(), "trim" | "balance")
                 && s.foreign.is_none()
                 && s.outside.is_none()
                 && s.hardware.is_none()
@@ -431,7 +432,7 @@ impl Session {
             if track.frozen.is_some() || !seen.insert(i) {
                 return Err(format!("{} is already frozen", track.name).into());
             }
-            let inserts = if bus_inputs && !track.only_static_trim() {
+            let inserts = if bus_inputs && !track.only_static_gains() {
                 0
             } else {
                 track.reach(up_to)?
