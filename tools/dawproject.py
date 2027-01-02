@@ -79,6 +79,7 @@ def note_clip(name, midi):
     held = {}
     for event in events[1:-1]:
         tick, status = event["tick"], event["status"]
+        require(len(event["data"]) == 2, "expected a key and velocity")
         key, velocity = event["data"]
         voice = status % 16, key
         if 144 <= status < 160 and voice not in held:
