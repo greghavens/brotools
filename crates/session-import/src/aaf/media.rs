@@ -18,6 +18,8 @@ pub(super) struct Asset {
     pub linked_name: Option<String>,
     pub mob: String,
     pub mob_id_le: [u8; 32],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot_id: Option<u32>,
 }
 
 fn linked(
@@ -214,6 +216,41 @@ fn pcm_header(out: &mut File, desc: &Object, hz: u32, bytes: u64, pcm: &Pcm) -> 
     Ok(())
 }
 
+fn validate_audio(
+    desc: &Object,
+    hz: u32,
+    path: &Path,
+    linked_name: Option<&str>,
+    pcm: Option<&Pcm>,
+) -> Result<(hound::WavSpec, u64)> {
+    if desc.kind == 0x26 && !matches_aiff(desc.field(0x3101)?, path)? {
+        let why = format!("AAF audio does not match its AIFF descriptor: {linked_name:?}");
+        return Err(if linked_name.is_some() {
+            crate::Trouble::Audio(why).into()
+        } else {
+            why.into()
+        });
+    }
+    let (spec, frames) = inspect_wav(path)?;
+    if spec.sample_rate != hz
+        || frames != desc.frames(0x3002)?
+        || (desc.kind == 0x2c && !matches_summary(desc.field(0x3801)?, spec)?)
+        || pcm.is_some_and(|format| {
+            spec.sample_format != hound::SampleFormat::Int
+                || spec.channels != format.channels
+                || spec.bits_per_sample != format.bits
+        })
+    {
+        let why = format!("AAF media does not match its descriptor: {linked_name:?}");
+        return Err(if linked_name.is_some() {
+            crate::Trouble::Audio(why).into()
+        } else {
+            why.into()
+        });
+    }
+    Ok((spec, frames))
+}
+
 pub(super) struct Materializer<'a> {
     pub root: &'a Path,
     pub media: &'a Path,
@@ -259,18 +296,107 @@ impl Materializer<'_> {
             linked_name: None,
             mob: format!("{} (right, left)", original.mob),
             mob_id_le: original.mob_id_le,
+            slot_id: original.slot_id,
         });
         Ok(next)
+    }
+
+    // A slot ID selects a descriptor, never a byte lane in a shared stream.
+    fn linked_slot(
+        &mut self,
+        file: &mut Container,
+        parent: &Object,
+        mob: &super::Mob,
+        wanted: u32,
+        hz: u32,
+    ) -> Result<(Object, PathBuf, hound::WavSpec)> {
+        if parent.has(0x2f01)
+            || parent.has(0x3006)
+            || mob.slots.len() != 2
+            || parent.rate(0x3001)? != hz
+            || !parent.has(0x3f01)
+        {
+            return Err("unsupported AAF MultipleDescriptor layout".into());
+        }
+        let paths = parent.children(file, 0x3f01)?;
+        if paths.len() != 2 {
+            return Err("expected two AAF MultipleDescriptor child files".into());
+        }
+        let frames = parent.frames(0x3002)?;
+        let mut ids = BTreeSet::new();
+        let mut files = BTreeSet::new();
+        let mut format = None;
+        let mut selected = None;
+        for path in paths {
+            let desc = Object::read(file, path)?;
+            if !matches!(desc.kind, 0x48 | 0x2c | 0x26)
+                || !desc.has(0x3006)
+                || !desc.has(0x2f01)
+                || desc.rate(0x3001)? != hz
+                || desc.frames(0x3002)? != frames
+            {
+                return Err("unsupported AAF MultipleDescriptor child".into());
+            }
+            let id = desc.number(0x3006)?;
+            let slot = &mob.slots[*mob
+                .indices
+                .get(&id)
+                .ok_or("unknown AAF MultipleDescriptor slot")?];
+            if !ids.insert(id)
+                || slot.rate()? != hz
+                || slot.segment.kind != 0x11
+                || slot.segment.has(0x1103)
+                || slot.segment.has(0x1104)
+                || slot.segment.frames(0x0202)? != frames
+            {
+                return Err("inconsistent AAF MultipleDescriptor slots".into());
+            }
+            let source = linked(file, &desc, self.media, &mut self.origins)?;
+            let pcm = (desc.kind == 0x48)
+                .then(|| pcm_format(&desc, hz))
+                .transpose()?;
+            let (spec, _) = validate_audio(&desc, hz, &source, source.to_str(), pcm.as_ref())?;
+            if spec.channels != 1
+                || *format.get_or_insert(spec) != spec
+                || !files.insert(source.clone())
+            {
+                return Err("AAF MultipleDescriptor requires distinct matching mono files".into());
+            }
+            if wanted == id {
+                selected = Some((desc, source, spec));
+            }
+        }
+        selected.ok_or_else(|| "missing requested AAF MultipleDescriptor slot".into())
     }
 
     pub fn extract(
         &mut self,
         file: &mut Container,
-        src: &Object,
+        mob: &super::Mob,
+        slot_id: u32,
         stream: Option<&PathBuf>,
         hz: u32,
     ) -> Result<usize> {
+        let src = &mob.info;
         let desc = src.child(file, 0x4701)?;
+        let (desc, selected, expected) = if desc.kind == 0x44 {
+            if stream.is_some() {
+                return Err("embedded AAF MultipleDescriptor is unsupported".into());
+            }
+            let (child, path, spec) = self.linked_slot(file, &desc, mob, slot_id, hz)?;
+            (child, Some(path), Some(spec))
+        } else {
+            if mob
+                .slots
+                .iter()
+                .filter(|s| s.segment.audio().unwrap_or(true))
+                .count()
+                != 1
+            {
+                return Err("unsupported AAF file source or channel mapping".into());
+            }
+            (desc, None, None)
+        };
         if !matches!(desc.kind, 0x48 | 0x2c | 0x26) || desc.rate(0x3001)? != hz {
             return Err(format!(
                 "unsupported AAF audio descriptor or rate in {}",
@@ -306,36 +432,19 @@ impl Materializer<'_> {
                 out.write_all(&[0])?;
             }
         } else {
-            let source = linked(file, &desc, self.media, &mut self.origins)?;
+            let source = match selected {
+                Some(path) => path,
+                None => linked(file, &desc, self.media, &mut self.origins)?,
+            };
             linked_name = source.file_name().map(|n| n.to_string_lossy().into_owned());
             crate::copy_recording(&source, &mut out)?;
         }
         out.sync_all()?;
         drop(out);
-        if aiff && !matches_aiff(desc.field(0x3101)?, &dest)? {
-            let why = format!("AAF audio does not match its AIFF descriptor: {linked_name:?}");
-            return Err(if linked_name.is_some() {
-                crate::Trouble::Audio(why).into()
-            } else {
-                why.into()
-            });
-        }
-        let (spec, frames) = inspect_wav(&dest)?;
-        if spec.sample_rate != hz
-            || frames != desc.frames(0x3002)?
-            || (desc.kind == 0x2c && !matches_summary(desc.field(0x3801)?, spec)?)
-            || pcm.is_some_and(|format| {
-                spec.sample_format != hound::SampleFormat::Int
-                    || spec.channels != format.channels
-                    || spec.bits_per_sample != format.bits
-            })
-        {
-            let why = format!("AAF media does not match its descriptor: {linked_name:?}");
-            return Err(if linked_name.is_some() {
-                crate::Trouble::Audio(why).into()
-            } else {
-                why.into()
-            });
+        let (spec, frames) =
+            validate_audio(&desc, hz, &dest, linked_name.as_deref(), pcm.as_ref())?;
+        if expected.is_some_and(|format| format != spec) {
+            return Err("AAF MultipleDescriptor audio format changed during import".into());
         }
         self.assets.push(Asset {
             path,
@@ -345,6 +454,7 @@ impl Materializer<'_> {
             linked_name,
             mob: src.name(0x4402)?,
             mob_id_le: src.id(0x4401)?,
+            slot_id: expected.map(|_| slot_id),
         });
         Ok(index)
     }
