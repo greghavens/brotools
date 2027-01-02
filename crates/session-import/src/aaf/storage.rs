@@ -9,6 +9,7 @@ use std::{
 
 pub(super) type Container = cfb::CompoundFile<File>;
 pub(super) type Id = [u8; 32];
+#[derive(Clone)]
 pub(super) struct Object {
     pub path: PathBuf,
     pub kind: u8,
@@ -51,6 +52,31 @@ fn metadata(file: &mut Container, path: &Path) -> Result<Vec<u8>> {
 }
 
 impl Object {
+    /// Only the owning composition event may request a pair. Keep both
+    /// references identical except for the selected slot on the source mob.
+    pub fn mono_pair(&self) -> Result<Option<[Self; 2]>> {
+        if !self.has(0x1104) {
+            return Ok(None);
+        }
+        let ids = self.field(0x1104)?;
+        if self.kind != 0x11
+            || self.has(0x1103)
+            || ids.len() != 8
+            || ids[..4] == ids[4..]
+            || ids[..4] == [0; 4]
+            || ids[4..] == [0; 4]
+            || (self.number(0x1102)? != 0 && self.field(0x1102)? != &ids[..4])
+        {
+            return Err("unsupported mono slot channel selection".into());
+        }
+        Ok(Some([&ids[..4], &ids[4..]].map(|id| {
+            let mut one = self.clone();
+            one.fields.remove(&0x1104);
+            one.fields.insert(0x1102, id.to_vec());
+            one
+        })))
+    }
+
     pub fn read(file: &mut Container, path: PathBuf) -> Result<Self> {
         let class = *file.entry(&path)?.clsid().as_bytes();
         let kind =
