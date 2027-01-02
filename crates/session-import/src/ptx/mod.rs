@@ -1147,7 +1147,7 @@ pub(super) struct Earlier<'a> {
     pub next: u64,
     /// The document is made here, and all of it is known.
     pub ours: bool,
-    /// The source of a fresh export has only direct mono audio tracks.
+    /// A direct audio export has repeated mono labels and no stereo name conflicts.
     pub direct_mono: bool,
     /// Made where a save begins.
     pub(in crate::ptx) budget: Option<&'a recordings::Budget>,
