@@ -161,6 +161,26 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
             other.segment = second.create_source_clip(slot_id=duplicate.slot_id, start=0, length=4)
         else:
             other.segment = clip(0, 4)
+
+        if issue in ("mixed_edits", "fractional_start", "fractional_tail", "fractional_trim"):
+            # Own the same edit in different time bases. The second track and
+            # the physical recording stay at 48k while sharing the master.
+            slot.edit_rate = 144000
+            slot.segment.start *= 3
+            slot.segment.length *= 3
+            track.edit_rate = 96000
+            event.start *= 2
+            for part in sequence.components:
+                part.length *= 2
+            sequence.length *= 2
+            if issue == "fractional_start":
+                sequence.components[0].length += 1
+                sequence.components[-1].length -= 1
+            if issue == "fractional_tail":
+                sequence.components[-1].length += 1
+                sequence.length += 1
+            if issue == "fractional_trim":
+                slot.segment.start += 1
     return media, source
 
 
@@ -179,6 +199,8 @@ class RoundTrip(unittest.TestCase):
                 self.verify(Path(directory), linked, 2, 2, riff=True)
             with self.subTest(linked=linked, mapped=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 2, 2, mapped=True)
+            with self.subTest(linked=linked, mixed=True), tempfile.TemporaryDirectory() as directory:
+                self.verify(Path(directory), linked, 2, 2, mixed=True)
             for channels in (1, 2):
                 with self.subTest(linked=linked, channels=channels, floating=True):
                     with tempfile.TemporaryDirectory() as directory:
@@ -188,9 +210,9 @@ class RoundTrip(unittest.TestCase):
                         with tempfile.TemporaryDirectory() as directory:
                             self.verify(Path(directory), linked, channels, width)
 
-    def verify(self, root, linked, channels, width, riff=False, mapped=False):
+    def verify(self, root, linked, channels, width, riff=False, mapped=False, mixed=False):
         chain = channels == 2 and width == 3
-        issue = "chain" if chain else "mapped" if mapped else None
+        issue = "chain" if chain else "mapped" if mapped else "mixed_edits" if mixed else None
         media, source = fixture(root, linked, channels, width, issue, riff)
         original = source.read_bytes()
         audio = media.read_bytes()
@@ -209,6 +231,8 @@ class RoundTrip(unittest.TestCase):
         doc = json.loads(project.read_bytes())
         report = json.loads((dest / "Import.json").read_bytes())
         self.assertEqual(report["timeline"], doc)
+        self.assertEqual(doc["sample_rate"], 48000)
+        self.assertEqual(doc["minimum_frames"], 9)
         self.assertEqual(len(report["assets"]), 1)
         self.assertIn("Video", str(report["warnings"]))
         if chain:
@@ -246,6 +270,8 @@ class RoundTrip(unittest.TestCase):
             ("multiple", "multiple AAF audio compositions"),
             ("chain_range", "exceeds source slot"), ("cycle", "cyclic AAF source"),
             ("fade", "clip fades"), ("rate", "mixed AAF edit rates"),
+            ("fractional_start", "fractional"), ("fractional_trim", "fractional"),
+            ("fractional_tail", "fractional"),
             ("missing", "missing or ambiguous"), ("truncated", "descriptor"),
         ]:
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
