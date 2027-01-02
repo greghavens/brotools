@@ -800,6 +800,7 @@ pub static CATALOG: &[Spec] = &[
             pick("r_note", "Right note", NOTES, 2.),
             pick("r_feel", "Right value", FEELS, 0.),
             knob("r_groove", "Right groove", -100., 100., 0., "%"),
+            switch("link", "Link", false),
         ],
         replaces: &[(PTX_MAKER_MIXED, "mdl3")],
         storage: 10.1,
