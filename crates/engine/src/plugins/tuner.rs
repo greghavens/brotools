@@ -172,3 +172,75 @@ impl Process for Tone {
         self.ending = ending;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::{Insert, Rack, TILE, spec};
+    #[test]
+    fn insert_reads_the_louder_side_without_changing_the_audio() {
+        for rate in [44100, 48000, 96000] {
+            let (mut rack, meters) = Rack::build(&[Insert::new("tuner")], rate, &mut 0, 0);
+            let meter = meters[0].as_ref().unwrap();
+            let mut at = 0;
+            for hz in [0., 27.5, 41.203, 220., 432., 445.2, 880., 3136., 0.] {
+                let mut frames = (0..rate / 3)
+                    .map(|n| {
+                        let phase = std::f64::consts::TAU * hz * f64::from(n) / f64::from(rate);
+                        let y = (0.6 * phase.sin() + 0.18 * (2. * phase).sin()) as f32;
+                        [-y * 0.4, y]
+                    })
+                    .collect::<Vec<_>>();
+                let original = frames.clone();
+                for block in frames.chunks_mut(TILE.min(103)) {
+                    rack.run(block, &[], &[], (at, None));
+                    at += block.len() as u64;
+                }
+                assert_eq!(frames, original);
+                let (count, detected) = meter.tuning().unwrap();
+                assert_eq!(count, at as usize);
+                if hz == 0. {
+                    assert!(detected.is_none());
+                    continue;
+                }
+                let measured = detected.unwrap_or_else(|| panic!("{rate} · {hz}"));
+                let cents = 1200. * (f64::from(measured) / hz).log2();
+                assert!(
+                    cents.abs() < 1.0,
+                    "{rate} · {hz} => {measured} ({cents} cents)"
+                );
+            }
+        }
+    }
+    #[test]
+    fn tone_uses_the_locked_reference_level_and_input() {
+        let s = spec("tuner").unwrap();
+        let mut tone = Tone::new(48000.);
+        let mut insert = Insert::new("tuner");
+        let mut set =
+            |name: &str, value| insert.set(s.params.iter().find(|p| p.id == name).unwrap(), value);
+        set("auto", 0.);
+        set("a440", 432.);
+        set("target", 57.);
+        set("volu", -12.);
+        set("playing", 1.);
+        for wave in [1., 2., 3.] {
+            let mut p = insert.values(s);
+            p[3] = wave;
+            tone.reset();
+            tone.set(&p);
+            let mut audio = vec![[0.5, -0.25]; 48000];
+            tone.run(&mut audio, None);
+            let peak = audio.iter().map(|f| f[0].abs()).fold(0., f32::max);
+            let expected = 10f32.powf(-12. / 20.) * if wave == 3. { 0.5 } else { 1. };
+            assert!((peak - expected).abs() < 0.001);
+            let crossings = audio
+                .windows(2)
+                .filter(|f| f[0][0] <= 0. && f[1][0] > 0.)
+                .count();
+            assert_eq!(crossings, 216);
+            let ratio = if wave == 3. { -0.5 } else { 1. };
+            assert!(audio.iter().all(|f| f[0] * ratio == f[1]));
+        }
+    }
+}
