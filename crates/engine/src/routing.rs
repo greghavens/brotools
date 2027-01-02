@@ -508,6 +508,13 @@ pub(super) struct Shown {
     /// own.
     pub buses: [f32; TILE],
 }
+/// Prepared on the control thread and borrowed at the start of the
+/// crossfade. Both slots are on the same side of the same output pad.
+struct TrimHandoff {
+    track: usize,
+    slots: Vec<(usize, Arc<plugins::Live>)>,
+}
+
 pub(super) struct Graph {
     pub direct_capture: bool,
     /// Plug-ins are present, so output depends on earlier audio.
@@ -533,7 +540,7 @@ pub(super) struct Graph {
     /// Each strip that another one leads, and that one, which comes before it.
     led: Vec<[usize; 2]>,
     racks: Vec<Rack>,
-    trim_handoff: Option<(Arc<plugins::Live>, [usize; 2])>,
+    trim_handoff: Option<TrimHandoff>,
     keys: Vec<[Frame; TILE]>,
     /// What live strips let a listener have of each key.
     own: Vec<[Frame; TILE]>,
@@ -838,49 +845,81 @@ impl crate::Player {
         slot: usize,
         delay: usize,
     ) -> bool {
-        if !self.aligned_scalar_path(track, delay) {
+        self.plan_trim_slots(track, delay, &[(slot, old.clone())])
+    }
+
+    /// Prepare all moving Trim inserts on one peer as one transfer. Do
+    /// not install part of a plan if a later lane was manually replaced.
+    pub fn plan_trim_slots(
+        &mut self,
+        track: usize,
+        delay: usize,
+        slots: &[(usize, Arc<plugins::Live>)],
+    ) -> bool {
+        if !matches!(slots.len(), 1 | 2)
+            || !slots.is_sorted_by_key(|(slot, _)| *slot)
+            || slots.len() == 2 && slots[0].0 == slots[1].0
+            || !self.aligned_scalar_path(track, delay)
+        {
             return false;
         }
-        let Some(live) = self
-            .controls
-            .get(track)
-            .and_then(|t| t.get(slot))
-            .and_then(Option::as_ref)
-        else {
+        let Some(controls) = self.controls.get(track) else {
             return false;
         };
+        if !slots.iter().all(|(slot, old)| {
+            controls
+                .get(*slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|live| live.same_trim_automation(old, *slot, delay))
+        }) {
+            return false;
+        }
         let Some(graph) = self.graph.as_mut() else {
             return false;
         };
-        if !live.same_trim_automation(old, slot, delay) {
-            return false;
-        }
-        graph.trim_handoff = Some((old.clone(), [track, slot]));
+        graph.trim_handoff = Some(TrimHandoff {
+            track,
+            slots: slots.to_vec(),
+        });
         true
     }
     /// Remaining warm-up at the first valid Trim input. Zero means
     /// transfer at entry or no planned transfer.
     pub fn trim_handoff_pad(&self) -> usize {
         let Some(graph) = &self.graph else { return 0 };
-        let Some((_, [track, _])) = &graph.trim_handoff else {
+        let Some(plan) = &graph.trim_handoff else {
             return 0;
         };
-        graph.waits[*track]
+        graph.waits[plan.track]
     }
-    /// Carry only the fixed-size state selected above, once both players
-    /// reach the same local Trim input. Keep their time rings separate.
+    /// Carry only the selected tick and smoothing state. Keep time rings
+    /// separate and leave all owned references with their players.
     pub fn resume_trim_handoff(&mut self, old: &Self) {
-        if let (Some(graph), Some(prior)) = (&mut self.graph, &old.graph)
-            // A queued player may have been replaced. Borrow the saved
-            // identity so even a stale control is dropped off the callback.
-            && let Some((source,[track,slot])) = &graph.trim_handoff
-            && let Some(Some(live)) = old.controls.get(*track).and_then(|t|t.get(*slot))
-            && Arc::ptr_eq(source,live)
-            && prior.waits.get(*track)==graph.waits.get(*track)
-            && prior.late.get(*track)==graph.late.get(*track)
-            && let Some(rack) = prior.racks.get(*track)
+        let (Some(graph), Some(prior)) = (&mut self.graph, &old.graph) else {
+            return;
+        };
+        let Some(plan) = &graph.trim_handoff else {
+            return;
+        };
+        let track = plan.track;
+        let (Some(rack), Some(controls)) = (prior.racks.get(track), old.controls.get(track)) else {
+            return;
+        };
+        // A queued player may have been replaced. Check every identity
+        // before touching either insert.
+        if prior.waits.get(track) != graph.waits.get(track)
+            || prior.late.get(track) != graph.late.get(track)
+            || !plan.slots.iter().all(|(slot, source)| {
+                controls
+                    .get(*slot)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|live| Arc::ptr_eq(source, live))
+            })
         {
-            graph.racks[*track].resume_trim(rack, *slot);
+            return;
+        }
+        for (slot, _) in &plan.slots {
+            graph.racks[track].resume_trim(rack, *slot);
         }
     }
 }
