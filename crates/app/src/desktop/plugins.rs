@@ -803,25 +803,29 @@ impl Studio {
             {
                 return None;
             }
-            let kept = if t.inserts == after.inserts {
-                t.inserts.as_slice()
+            let count = t.inserts.iter().take_while(|i| i.foreign.is_some()).count();
+            let (prefix, old) = t.inserts.split_at(count);
+            if prefix.is_empty() || !HostedEdit::suffix(old, &t.name, before.sample_rate) {
+                return None;
+            }
+            if t.inserts == after.inserts {
+                // Trim is a stateless gain. Rebuilding an unchanged filter
+                // or delay here could reset its history on the other track.
+                if old.first().is_some_and(|i| i.plugin != "trim") {
+                    return None;
+                }
             } else {
-                let count = t.inserts.iter().take_while(|i| i.foreign.is_some()).count();
-                let (prefix, old) = t.inserts.split_at(count);
                 let (current, new) = after.inserts.split_at_checked(count)?;
                 if changed
-                    || prefix.is_empty()
                     || prefix != current
                     || after.inserts.len() > MAX_INSERTS
-                    || !HostedEdit::suffix(old, &t.name, before.sample_rate)
                     || !HostedEdit::suffix(new, &t.name, before.sample_rate)
                 {
                     return None;
                 }
                 changed = true;
-                prefix
-            };
-            chain.retain(plugs, kept)?;
+            }
+            chain.retain(plugs, prefix)?;
         }
         changed.then_some(chain)
     }
