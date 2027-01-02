@@ -793,6 +793,69 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
         assert!(wet.iter().any(|x| x[side].abs() > 1e-5));
     }
     assert!(wet != dry && wet == play(&plain)?);
+
+    // A single stereo reverb directly behind Down Mixer should see exactly
+    // the same front pair as the stereo Aux, even over a bypass fade.
+    let mut inline = doc.clone();
+    inline.tracks[3].inserts.push(plugins::Insert::new("verb"));
+    let mut invalid = inline.clone();
+    invalid.tracks[3].inserts.swap(0, 1);
+    assert!(invalid.prepare(&project).is_err());
+    invalid = inline.clone();
+    invalid.tracks[3].inserts.push(plugins::Insert::new("trim"));
+    assert!(invalid.prepare(&project).is_err());
+    for (name, off) in [("StereoVerb", false), ("DryFold", true)] {
+        let mut wide = inline.clone();
+        wide.tracks[3].inserts[0].bypass = off;
+        let mut reference = routed.clone();
+        reference.tracks[3].inserts[0].bypass = off;
+        let rendered = bounce(&wide, name)?;
+        let expected = play(&reference)?;
+        assert_eq!(rendered.len(), expected.len() * 12);
+        for (frame, stereo) in rendered.as_chunks::<12>().0.iter().zip(&expected) {
+            assert!(frame[2..].iter().all(|x| *x == 0.));
+            for side in 0..2 {
+                assert!((frame[side] - stereo[side]).abs() < 1e-6);
+            }
+        }
+    }
+    inline.tracks[3].routing.output = None;
+    assert!(play(&inline)? == wet);
+    let mut direct = inline.prepare(&project)?;
+    let mut separate = routed.prepare(&project)?;
+    direct.play();
+    separate.play();
+    let mut mix = inline.tracks[3].inserts[0].clone();
+    let mut effect = inline.tracks[3].inserts[1].clone();
+    for (fold_off, verb_off, level) in [
+        (false, false, 0.),
+        (true, false, 0.),
+        (true, true, -12.),
+        (false, true, -12.),
+        (false, false, -6.),
+    ] {
+        mix.bypass = fold_off;
+        mix.params.insert("output".into(), level);
+        effect.bypass = verb_off;
+        effect.params.insert("mix".into(), 65.);
+        for p in [&direct, &separate] {
+            p.controls()[3][0].as_ref().unwrap().update(&mix);
+        }
+        direct.controls()[3][1].as_ref().unwrap().update(&effect);
+        separate.controls()[4][0].as_ref().unwrap().update(&effect);
+        let mut a = [[0.; 2]; 811];
+        let mut b = a;
+        direct.render(&mut a);
+        separate.render(&mut b);
+        for (n, (x, y)) in a.into_iter().zip(b).enumerate() {
+            for side in 0..2 {
+                assert!(
+                    (x[side] - y[side]).abs() < 1e-6,
+                    "fold off {fold_off}, verb off {verb_off}, frame {n}, {x:?} vs {y:?}"
+                );
+            }
+        }
+    }
     routed.tracks[3].inserts[0].bypass = true;
     let bypass = play(&routed)?;
     routed.tracks[3].inserts.clear();
