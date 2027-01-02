@@ -158,6 +158,34 @@ fn titled(raw: &[u8]) -> Result<Vec<u8>> {
     }
     tree.write()
 }
+fn direct_mono(source: &Session, staged: &Session, home: &Path) -> bool {
+    let mut labels = BTreeSet::new();
+    if source.tracks.len() != staged.tracks.len()
+        || source.tracks.iter().all(|t| labels.insert(&t.name))
+        || !source.tracks.iter().all(|t| {
+            t.kind() == Kind::Audio
+                && t.routing == Default::default()
+                && t.take.is_none()
+                && t.props.playlist.is_none()
+                && t.input.is_none()
+                && t.props.surround.is_none()
+        })
+    {
+        return false;
+    }
+    let mut checked = BTreeSet::new();
+    staged.tracks.iter().all(|t| {
+        t.pan.is_some_and(|p| p.right.is_none())
+            && t.clips.iter().all(|c| {
+                c.right.is_none()
+                    && c.props.channel.is_none()
+                    && (!checked.insert(&c.media)
+                        || brotools_engine::inspect_wav(&home.join(&c.media))
+                            .is_ok_and(|(spec, _)| spec.channels == 1))
+            })
+    })
+}
+
 /// Why an Aux Input cannot go along, if so. Those that do have two channels, as all that
 /// were seen with a bus.
 fn no_bus(t: &Track) -> Option<&'static str> {
@@ -641,8 +669,14 @@ pub fn export(
         let lost = lost.into_iter();
         missing.extend(lost.map(|what| Notice::detail(row, &t.name, what)));
     }
-    let mut out = Original::blank(&path, raw, &project).rewrite(&now)?;
-    missing.extend(out.notices.into_iter().map(|mut notice| {
+    // Bus and Instrument writers still address strips by name. Check
+    // the source before stripping routing or dropping unsupported rows,
+    // and the actual media after copying and resolving channel widths.
+    let source = (missing.is_empty() && direct_mono(&whole, &now, &home))
+        .then(|| brotools_engine::sha256(&raw));
+    let mut out = Original::blank(&path, raw, &project).write_export(&now, source.is_some())?;
+    let notices = std::mem::take(&mut out.notices);
+    missing.extend(notices.into_iter().map(|mut notice| {
         if let Some(owner) = &mut notice.owner {
             let bus = now
                 .tracks
@@ -735,6 +769,9 @@ pub fn export(
     publish(&path, |f| Ok(f.write_all(&out.bytes)?), || Ok(()))?;
     // Nobody gets a file that we cannot read ourselves.
     let opened = crate::open(&path, &Default::default())?;
+    if let Some(seed) = source {
+        newcomers::verify_mono(&seed, &out, &opened.session)?;
+    }
     if now.song.is_some() && Score::compile(&opened.session)?.start() != score.start() {
         return Err("the song start changed while assembling the session".into());
     }

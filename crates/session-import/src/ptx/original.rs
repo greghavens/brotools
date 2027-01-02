@@ -528,12 +528,15 @@ impl Original {
     /// Puts the edits of a session into the document and reads the result. Track
     /// numbers that look wrong stay.
     pub fn rewrite(&self, session: &Session) -> Result<Rewritten> {
-        self.write(session, false)
+        self.write(session, false, false)
+    }
+    pub(super) fn write_export(&self, session: &Session, direct_mono: bool) -> Result<Rewritten> {
+        self.write(session, false, self.ours && direct_mono)
     }
     /// The same, and puts track numbers right that look wrong. Another program can
     /// have meant them, so the user has to decide this.
     pub fn rewrite_repaired(&self, session: &Session) -> Result<Rewritten> {
-        self.write(session, true)
+        self.write(session, true, false)
     }
     /// A split, clip mute, or edit beyond a trim can leave every event on
     /// the sheet unchanged. Compare to the windows the sheet itself makes
@@ -585,7 +588,7 @@ impl Original {
         Ok(layouts)
     }
 
-    fn write(&self, session: &Session, repair: bool) -> Result<Rewritten> {
+    fn write(&self, session: &Session, repair: bool, direct_mono: bool) -> Result<Rewritten> {
         if session.tracks.iter().any(|t| t.has_clip_properties()) {
             return Err("Write or clear MIDI clip properties before saving PTX".into());
         }
@@ -609,6 +612,7 @@ impl Original {
             bare: self.bare,
             next: self.next,
             ours: self.ours,
+            direct_mono,
             ..last.into()
         };
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;

@@ -1147,6 +1147,8 @@ pub(super) struct Earlier<'a> {
     pub next: u64,
     /// The document is made here, and all of it is known.
     pub ours: bool,
+    /// The source of a fresh export has only direct mono audio tracks.
+    pub direct_mono: bool,
     /// Made where a save begins.
     pub(in crate::ptx) budget: Option<&'a recordings::Budget>,
 }
@@ -1161,6 +1163,7 @@ impl<'a> From<Before<'a>> for Earlier<'a> {
             bare: Default::default(),
             next: 0,
             ours: false,
+            direct_mono: false,
             budget: None,
         }
     }
@@ -1184,6 +1187,7 @@ fn write_edits(
         bare,
         next,
         ours,
+        direct_mono: _,
         budget,
     } = earlier;
     let doc = Document::decode(raw)?.read_before(bare);

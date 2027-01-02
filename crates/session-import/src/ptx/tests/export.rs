@@ -266,6 +266,143 @@ fn a_session_becomes_a_new_ptx_session() {
     assert_eq!(original.path(), path);
     assert!(fs::read(original.path()).unwrap() == raw);
     assert!(fs::read(restored.path()).unwrap() == written.bytes);
+    // Fresh direct mono strips can share a label. Each must remain
+    // independently addressable after export, save and another reopen.
+    let mut mono = now.clone();
+    mono.tracks = vec![now.tracks[0].clone(), now.tracks[2].clone()];
+    mono.tracks[1].routing.output = None;
+    mono.tracks[1].name = "Voice".into();
+    mono.tracks[1].clips[0].start += 200;
+    let before = mono.clone();
+    let target = dir.path().join("Two Voices");
+    let staged = as_built(|| export(&mono, (&project, &MediaPool::default()), &target)).unwrap();
+    assert!(staged.missing.is_empty(), "{:?}", staged.missing);
+    let file = staged.finish().unwrap();
+    let bytes = fs::read(&file).unwrap();
+    check::indexed(&bytes).unwrap();
+    let rows = ids(&bytes);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|id| *id != [0; 8]));
+    assert_ne!(rows[0], rows[1]);
+    let opened = open(&file, &Choices::default()).unwrap();
+    let base = opened.original.unwrap();
+    let tracks = &opened.session.tracks;
+    assert_eq!(tracks.len(), 2);
+    assert_ne!(tracks[0].origin.unwrap(), tracks[1].origin.unwrap());
+    // A retained save has no fresh track IDs. It cannot stand in for
+    // an export, even if one missing peer leaves only unique names.
+    let retained = base.rewrite(&opened.session).unwrap();
+    assert!(retained.bytes == bytes);
+    let mut missing = opened.session.clone();
+    missing.tracks.pop();
+    for seen in [&opened.session, &missing] {
+        assert!(super::super::newcomers::verify_mono("", &retained, seen).is_err());
+    }
+    // Recreate the writer's state in the same media folder. Changing
+    // the staged file alone must fail even with both labels and IDs intact.
+    {
+        use super::super::{newcomers::verify_mono, original::Original};
+        let staged = file.with_file_name("Verify.ptx");
+        let blank = super::super::export::skeleton(mono.sample_rate).unwrap();
+        let seed = brotools_engine::sha256(&blank);
+        let fresh = Original::blank(&staged, blank, &staged.with_extension("brotools"));
+        let mut wanted = opened.session.clone();
+        for track in &mut wanted.tracks {
+            track.origin = None;
+        }
+        let mut writer = as_built(|| fresh.write_export(&wanted, true)).unwrap();
+        assert_eq!(writer.numbers.len(), 2);
+        fs::write(&staged, &writer.bytes).unwrap();
+        let first = open(&staged, &Choices::default()).unwrap();
+        verify_mono(&seed, &writer, &first.session).unwrap();
+        let mut routed = first.session.clone();
+        routed.tracks[1].routing.output = Some("Other".into());
+        assert!(verify_mono(&seed, &writer, &routed).is_err());
+
+        let mut moved = first.session.clone();
+        moved.tracks[0].clips[0].start += 100;
+        let changed = first.original.unwrap().rewrite(&moved).unwrap();
+        assert!(changed.missing.is_empty());
+        assert_eq!(ids(&writer.bytes), ids(&changed.bytes));
+        let sibling = file.with_file_name("Moved.ptx");
+        fs::write(&sibling, &changed.bytes).unwrap();
+        let actual = open(&sibling, &Choices::default()).unwrap().session;
+        assert_eq!(actual.tracks, moved.tracks);
+        writer.bytes = changed.bytes;
+        assert!(verify_mono(&seed, &writer, &actual).is_err());
+    }
+    for (i, row) in tracks.iter().enumerate() {
+        let source = &mono.tracks[i];
+        assert_eq!(row.name, "Voice");
+        assert_eq!(row.mute, source.mute);
+        assert_eq!(row.routing, source.routing);
+        assert_eq!(row.props.comments, source.props.comments);
+        assert_eq!(row.clips[0].start, source.clips[0].start);
+        assert_eq!(row.clips[0].fades, source.clips[0].fades);
+        let mut edit = opened.session.clone();
+        edit.tracks[i].clips[0].start += 500;
+        edit.tracks[i].mute = !row.mute;
+        edit.tracks[i].name = "Edited".into();
+        let next = base.rewrite(&edit).unwrap();
+        assert!(next.missing.is_empty(), "{:?}", next.missing);
+        assert_eq!(ids(&next.bytes), rows);
+        let other = file.with_file_name(format!("Edited-{i}.ptx"));
+        fs::write(&other, &next.bytes).unwrap();
+        let saved = open(&other, &Choices::default()).unwrap().session;
+        assert_eq!(saved.tracks.len(), 2);
+        for (after, want) in saved.tracks.iter().zip(&edit.tracks) {
+            assert_eq!(after.origin, want.origin);
+            assert_eq!(after.name, want.name);
+            assert_eq!(after.clips, want.clips);
+            assert_eq!(after.mute, want.mute);
+            assert_eq!(after.routing, want.routing);
+            assert_eq!(after.props.comments, want.props.comments);
+        }
+    }
+    assert!(mono == before);
+    assert!(fs::read(&file).unwrap() == bytes);
+    let mut input = mono.clone();
+    input.tracks[0].input = Some(brotools_engine::Input {
+        first: 0,
+        stereo: false,
+    });
+    let mut widths = mono.clone();
+    widths.tracks[1] = now.tracks[1].clone();
+    widths.tracks[1].name = "Voice".into();
+    let mut bus = mono.clone();
+    bus.tracks.push(Track::auxiliary("Voice".into()));
+    bus.tracks[0].routing.output = Some("Voice".into());
+    for (name, mixed) in [("Input", input), ("Widths", widths), ("Bus", bus)] {
+        let folder = dir.path().join(name);
+        let staged =
+            as_built(|| export(&mixed, (&project, &MediaPool::default()), &folder)).unwrap();
+        assert!(
+            staged
+                .missing
+                .iter()
+                .any(|(_, lost)| lost.iter().any(|line| line.contains("Voice 2"))),
+            "{name} {:?}",
+            staged.missing
+        );
+        let saved = open(&staged.finish().unwrap(), &Choices::default())
+            .unwrap()
+            .session;
+        assert_ne!(saved.tracks[0].name, saved.tracks[1].name);
+        if name == "Bus" {
+            assert_eq!(saved.tracks[0].routing.output.as_deref(), Some("Voice"));
+            assert!(saved.tracks[2].routing.auxiliary);
+            assert_eq!(saved.tracks[2].name, "Voice");
+        }
+    }
+    // The main hardware path in the synthetic blank is called Main.
+    for row in &mut mono.tracks {
+        row.name = "Main".into();
+    }
+    let collision = dir.path().join("Hardware");
+    let made = as_built(|| export(&mono, (&project, &MediaPool::default()), &collision)).unwrap();
+    assert_eq!(made.missing[0].1, ["its name, which is Main 2 there"]);
+    let saved = open(&made.finish().unwrap(), &Choices::default()).unwrap();
+    assert_eq!(saved.session.tracks[1].name, "Main 2");
     // A duplicate does not get to take a later track's explicit name or output.
     let mut duplicate = now.clone();
     for (track, name) in duplicate.tracks.iter_mut().zip(["Lead", "Lead", "Lead 2"]) {
@@ -1374,6 +1511,25 @@ fn instrument_tracks_go_along_in_an_export() {
     now.tracks.insert(0, keys);
     now.tracks.push(Track::auxiliary("Hall".into()));
     now.bind_media(&project).unwrap();
+    // A name-addressed Instrument stays unique beside audio tracks.
+    let mut shared = now.clone();
+    shared.tracks[1].name = "Keys".into();
+    let target = dir.path().join("Shared Instrument");
+    let made = as_built(|| export(&shared, (&project, &MediaPool::default()), &target)).unwrap();
+    assert!(
+        made.missing
+            .iter()
+            .any(|(_, lost)| lost.iter().any(|line| line.contains("Keys 2"))),
+        "{:?}",
+        made.missing
+    );
+    let saved = open(&made.finish().unwrap(), &Choices::default())
+        .unwrap()
+        .session;
+    assert_eq!(saved.tracks[0].name, "Keys");
+    assert!(saved.tracks[0].midi.is_some());
+    assert_eq!(saved.tracks[1].name, "Keys 2");
+    assert!(saved.tracks[1].midi.is_none());
     // Existing separate clips and one safely divided phrase must reopen
     // identically. A held pedal or crossing note prevents separation.
     for (label, split, held, rings) in [

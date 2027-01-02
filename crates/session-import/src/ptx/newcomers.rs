@@ -119,6 +119,25 @@ fn width(track: &Track) -> std::result::Result<usize, &'static str> {
     }
     Ok(1 + usize::from(track.pan.is_some_and(|p| p.right.is_some())))
 }
+/// Keep the output names of the generated document reserved.
+fn clear_destinations(doc: &Document, now: &Session) -> bool {
+    let Ok(Some(mixer)) = &doc.mixer else {
+        return false;
+    };
+    let paths = mixer
+        .strips
+        .iter()
+        .filter_map(|s| s.main.as_ref())
+        .flat_map(|feed| &feed.to)
+        .collect::<Vec<_>>();
+    !paths.is_empty()
+        && now.tracks.iter().all(|t| {
+            !paths
+                .iter()
+                .any(|path| t.name.trim().eq_ignore_ascii_case(&path.name))
+        })
+}
+
 /// The session with its new tracks in a form that the file can have, and what they lose
 /// by that. Those in `bare` were refused so often, and give up
 /// more.
@@ -129,12 +148,21 @@ fn prepared(
     wants: &[Want],
     bare: &BTreeMap<usize, u8>,
     project: &Path,
+    direct_mono: bool,
 ) -> Result<(Session, Vec<Notice>)> {
     let home = project.parent().unwrap_or(Path::new(""));
     let mut out = now.clone();
     settle_paths(&mut out, project);
     let mut lost = Vec::new();
     let coming = wants.iter().map(|w| w.at).collect::<BTreeSet<_>>();
+    // On a retry or a partial layout return to unique names. Every
+    // duplicate must pass names::rename after its channel and strip exist
+    // and then reopen at its own origin with its own clips.
+    let share = direct_mono
+        && bare.is_empty()
+        && coming.len() == now.tracks.len()
+        && coming.len() <= MOST
+        && clear_destinations(doc, now);
     let others = now.tracks.iter().enumerate();
     let others = others.filter(|(n, _)| !coming.contains(n));
     let mut taken = others.map(|(_, t)| t.name.clone()).collect::<BTreeSet<_>>();
@@ -209,6 +237,13 @@ fn prepared(
                 false => "volume below −144 dB, which is silence there",
             };
             lost.push(Notice::detail(at, &track.name, what));
+        }
+        if share
+            && reserved.contains(track.name.as_str())
+            && !track.name.trim().is_empty()
+            && !track.name.contains(char::is_control)
+        {
+            continue;
         }
         if reserved.remove(track.name.as_str()) {
             taken.remove(&track.name);
@@ -530,7 +565,15 @@ fn save_each(
     let mut still = BTreeSet::new();
     for round in 1.. {
         wants.retain(|w| !refused.contains_key(&w.at));
-        let (ready, less) = prepared(now, &doc, &listed, &wants, &bare, project)?;
+        let (ready, less) = prepared(
+            now,
+            &doc,
+            &listed,
+            &wants,
+            &bare,
+            project,
+            earlier.direct_mono,
+        )?;
         let long = longer(raw, &before, &doc, &ready, &wants)?;
         refused.extend(long.refused);
         // What an earlier save wrote must not go with this one.
@@ -634,6 +677,66 @@ fn save_each(
         return Ok(out);
     }
     Err("the new tracks need too many attempts".into())
+}
+
+/// The final file has shed the template strips. Every repeated label
+/// must still belong to its intended row, even with identical clips.
+pub(super) fn verify_mono(seed_file: &str, out: &Rewritten, opened: &Session) -> Result<()> {
+    let fail = "the tracks sharing a name could not be identified on reopening";
+    let expected = out.reopened.tracks.iter().map(|t| &t.name);
+    if !expected.eq(opened.tracks.iter().map(|t| &t.name)) {
+        return Err(fail.into());
+    }
+    let mut labels = BTreeSet::new();
+    if opened.tracks.iter().all(|t| labels.insert(&t.name)) {
+        return Ok(());
+    }
+    let doc = Document::decode(&out.bytes)?;
+    let Ok(Some(mixer)) = &doc.mixer else {
+        return Err(fail.into());
+    };
+    let len = opened.tracks.len();
+    if mixer.strips.len() != len
+        || doc.tracks.len() != len
+        || doc.playlists.len() != len
+        || out.numbers.len() != len
+        || !desk::matches(mixer, &doc)
+    {
+        return Err(fail.into());
+    }
+    let mut ids = BTreeSet::new();
+    let mut lists = BTreeSet::new();
+    for (at, track) in opened.tracks.iter().enumerate() {
+        let (row, own) = out.numbers[at];
+        let Some((of, 0)) = known(Some(own)) else {
+            return Err(fail.into());
+        };
+        let strip = &mixer.strips[at];
+        let [list] = doc.tracks[at].channels[..] else {
+            return Err(fail.into());
+        };
+        if row != at
+            || track.origin != Some(origin(Origin::Audio, at))
+            || strip.kind != Kind::Audio
+            || !strip.mono
+            || strip.name != track.name
+            || strip.id == [0; 8]
+            || !ids.insert(strip.id)
+            || strip.id != add::identifier(&seed(seed_file, of))
+            || !lists.insert(list)
+            || doc.playlists.get(list).is_none_or(|p| p.name != track.name)
+            || save::find(&out.reopened.tracks, own).is_none_or(|t| {
+                t.name != track.name
+                    || t.routing != track.routing
+                    || t.mute != track.mute
+                    || t.props.comments != track.props.comments
+                    || !save::same_clips(&t.clips, &track.clips)
+            })
+        {
+            return Err(fail.into());
+        }
+    }
+    Ok(())
 }
 
 /// Where numbered tracks are in the file that a save of `raw` left. Opened again, that
