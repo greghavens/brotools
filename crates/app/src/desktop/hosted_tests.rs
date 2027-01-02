@@ -1196,6 +1196,16 @@ fn verify_hosted_pair(
             track.inserts.drain(..slots);
             track.gain *= 0.5f32.powi(slots as i32);
         }
+        if switches {
+            // The drained prefix contains only half-level hosted clients.
+            let tail = &reference.tracks[1 - target].inserts;
+            assert_eq!(tail.len(), 1);
+            assert_eq!(tail[0].plugin, "trim");
+            assert_eq!(tail[0].moves.len(), 3);
+            for id in ["gain", "invert", "mute"] {
+                assert!(!tail[0].moves[id].is_empty());
+            }
+        }
         let mut player = reference.prepare(&desk.studio.path)?;
         let mut frames = vec![[0.; 2]; RATE as usize * 5];
         player.play();
