@@ -14,6 +14,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 
+INSTANCE_PREFIX = "brotools-vst3-"
 MAX_TRACKS = 512
 MAX_TOTAL = 64 << 30
 
@@ -166,15 +167,19 @@ def write_devices(channel, inserts, ref, archive, remaining, notes):
                 "expected an ordinary hosted device without automation or sidechain")
         kept = insert["foreign"]
         instrument = notes and i == 0
-        require(isinstance(kept, dict) and kept.keys() - {"vendor", "version", "instrument"} ==
+        require(isinstance(kept, dict) and kept.keys() - {"vendor", "version", "instrument", "instance"} ==
                 {"format", "id", "name", "state"} and kept["format"] == "vst3"
                 and kept.get("instrument", False) is instrument
-                and all(isinstance(v, str) for k, v in kept.items() if k != "instrument")
+                and all(isinstance(v, str) for k, v in kept.items() if k not in ("instrument", "instance"))
                 and kept["name"].strip(),
                 "expected only VST3 identity and embedded state")
         identity = uuid.UUID(kept["id"])
         require(kept["id"] == identity.hex.upper(), "expected a native VST3 class ID")
         info = dict(deviceRole="instrument" if instrument else "audioFX", deviceID=str(identity), deviceName=kept["name"])
+        if "instance" in kept:
+            number = kept["instance"]
+            require(type(number) is int and 0 < number < 1 << 64, "invalid VST3 instance")
+            info["id"] = INSTANCE_PREFIX + str(number)
         for key, attr in [("vendor", "deviceVendor"), ("version", "pluginVersion")]:
             if key in kept:
                 info[attr] = kept[key]
@@ -297,7 +302,7 @@ def vst_state(payload, class_id):
     return (b"VST3" + struct.pack("<I", component) + payload[48:table]).hex()
 
 
-def read_devices(devices, archive, entries, remaining, notes):
+def read_devices(devices, archive, entries, remaining, native, notes):
     node(devices, "Devices")
     require(1 <= len(devices) <= 10, "expected one to ten VST3 devices")
     inserts = []
@@ -326,6 +331,13 @@ def read_devices(devices, archive, entries, remaining, notes):
                     state=vst_state(archive.read(path), class_id))
         if instrument:
             kept["instrument"] = True
+        identifier = attrs.get("id", "")
+        if native and identifier.startswith(INSTANCE_PREFIX):
+            digits = identifier[len(INSTANCE_PREFIX):]
+            require(1 <= len(digits) <= 20 and digits.isascii() and digits.isdecimal()
+                    and digits[0] != "0" and int(digits) < 1 << 64,
+                    "invalid native VST3 instance ID")
+            kept["instance"] = int(digits)
         for attr, field in [("deviceVendor", "vendor"), ("pluginVersion", "version")]:
             if attr in attrs:
                 kept[field] = attrs[attr]
@@ -479,6 +491,8 @@ def write_project(dest, timeline, expected=None, sources=None):
                     item = ET.SubElement(clip, "Audio", duration=str(frames / rate),
                                          channels=str(channels), sampleRate=str(rate))
                     ET.SubElement(item, "File", path=entry)
+            ids = [node.get("id") for node in root.iter() if "id" in node.attrib]
+            require(len(ids) == len(set(ids)), "duplicate project or VST3 instance ID")
             xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
             require(len(xml) <= 2 << 20, "project description too large")
             archive.writestr("project.xml", xml)
@@ -713,7 +727,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
             if timeline:
                 project = Path(work) / "Session.brotools"
                 doc = dict(version=1, sample_rate=next(iter(rates), 48000), tracks=tracks)
-                devices = (archive, entries, [3 << 20]) if vst3 else None
+                devices = (archive, entries, [3 << 20], app["name"] == "Bro Tools") if vst3 else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
                         item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan, split_balance))
