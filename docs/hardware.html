@@ -214,6 +214,7 @@
 <ul>
   <li><strong>MIDI Timecode.</strong> Bro Tools follows it, or sends it while the session plays.</li>
   <li><strong>Linear timecode (LTC).</strong> Bro Tools reads it from one of your audio inputs, or plays it on one of your outputs. It has not been tried with a real machine yet.</li>
+  <li><strong>9-pin profiles (offline).</strong> Open Setup → Peripherals → Machine Control to prepare a local JSON profile. Enter the four hexadecimal digits of the machine ID, select the record protocol and mode, and fill the button rows you need. Each row needs a name, a distinct deck track and its two-digit hexadecimal byte from your deck manual. Leave unused rows blank. Save As requires a new file. The editor keeps a draft while the application stays open. Save it before quitting. Profiles do not arm tracks, transmit commands or change MIDI Machine Control.</li>
   <li><strong>MIDI Machine Control.</strong> Bro Tools starts, stops, locates and records on other machines, or does as they say. It has not been tried with a real machine yet.</li>
 </ul>
 <p>They are in <strong>Setup → Peripherals…</strong>, on <strong>Synchronization</strong> and <strong>Machine Control</strong>. <a href="recording.html#timecode">Follow timecode, and lead others</a> explains them. MIDI Beat Clock is not there yet.</p>
