@@ -1086,19 +1086,23 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
             let reference = play(&separate)?;
             assert!(reference.iter().flatten().any(|x| x.abs() > 1e-5));
             let actual = play(&keyed)?;
-            let worst = actual
-                .iter()
-                .flatten()
-                .zip(reference.iter().flatten())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
             assert!(
-                worst < 1e-6,
-                "bypass {bypass}, audition {listen}, difference {worst}"
+                actual
+                    .iter()
+                    .flatten()
+                    .zip(reference.iter().flatten())
+                    .all(|(a, b)| (a - b).abs() < 1e-6),
+                "bypass {bypass}, audition {listen}"
             );
             heard.push(reference);
         }
         assert!(heard[0] != heard[1]);
+        // A silent external key stays silent in Listen even with the
+        // ordinary bed playing. Its detector must not hear the program.
+        let mut silent = keyed.clone();
+        silent.tracks.push(Track::auxiliary("Silent".into()));
+        silent.tracks[3].inserts[3].key = Some("Silent".into());
+        assert!(play(&silent)?.iter().flatten().all(|&sample| sample == 0.));
     }
     for name in ["Bed", "Missing"] {
         keyed.tracks[3].inserts[3].key = Some(name.into());
