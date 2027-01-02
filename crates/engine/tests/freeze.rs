@@ -2888,7 +2888,14 @@ fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -
         sub.routing.output = Some("Middle".into());
         sub.routing.sends.push(send("Middle", 0.4, true));
         sub.routing.sends.push(send("Middle", 0.19, false));
+        // A different fixed factor on each channel has no history to restart.
+        b.doc.tracks[0]
+            .inserts
+            .push(with("balance", &[("position", 0.35)]));
+        sub.inserts.push(with("trim", &[("gain", -2.)]));
+        sub.inserts.push(with("balance", &[("position", -0.3)]));
         let mut middle = Track::auxiliary("Middle".into());
+        middle.inserts.push(with("balance", &[("position", 0.2)]));
         middle.props.delay.offset = second;
         middle.routing.output = Some("Bus".into());
         middle.gain = 0.72;
@@ -2899,7 +2906,15 @@ fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -
         let before = b.doc.clone();
         assert_eq!(b.doc.split_commit_count(&options), Some(2));
         assert_eq!(b.doc.bus_input_commit(&options), Some((vec![1, 4], 2)));
-        for n in [3, 4] {
+        for n in [0, 3, 4] {
+            b.doc.tracks[n].inserts.push(stepped(
+                "balance",
+                "position",
+                &[(0, 0.3), (12_000, 0.95)],
+            ));
+            assert_eq!(b.doc.split_commit_count(&options), None);
+            assert_eq!(b.doc.bus_input_commit(&options), None);
+            b.doc = before.clone();
             b.doc.tracks[n].gain_points = line(&[(0, 0.1), (2441, 0.5)]);
             assert_eq!(b.doc.split_commit_count(&options), None);
             b.doc = before.clone();
