@@ -318,7 +318,17 @@ fn open_the_requested_surround_track_and_send() -> Result<()> {
         ..Default::default()
     });
     let path = WideStrips::Bus(doc.tracks.len());
-    doc.tracks.push(aux);
+    let mut group = Track::auxiliary("Linked room".into());
+    group.routing.wide = Some(Layout::Seven);
+    group.routing.output = Some(aux.name.clone());
+    group.props.surround = Some(Box::new(Surround::bed()));
+    group.routing.sends.push(Send {
+        bus: aux.name.clone(),
+        gain: 0.,
+        surround: Some(Box::new(Surround::bed())),
+        ..Default::default()
+    });
+    doc.tracks.extend([aux, group]);
     w.studio.put_curves(doc)?;
     let doc = w.studio.doc.as_ref().unwrap();
     assert_eq!(paths::Names::of(doc).wide["Speaker path"], path);
@@ -331,6 +341,17 @@ fn open_the_requested_surround_track_and_send() -> Result<()> {
         assert!(w.studio.surround.open);
         assert_eq!(w.studio.surround.chosen, Some(path));
         assert_eq!(w.studio.surround.source, Some((id, mark)));
+    }
+    let doc = w.studio.doc.as_ref().unwrap();
+    let index = doc.tracks.len() - 1;
+    let bus = &doc.tracks[index];
+    let id = bus.props.mark.id().unwrap();
+    let send = bus.routing.sends[0].mark.id().unwrap();
+    for (slot, mark) in [(None, None), (Some(0), Some(send))] {
+        w.studio.answer(index, tracks::Ask::Panner(path, slot));
+        w.frame(vec![]);
+        assert_eq!(w.studio.surround.source, Some((id, mark)));
+        assert!(w.studio.surround.channel.is_none());
     }
     Ok(())
 }
@@ -1108,7 +1129,7 @@ impl Window {
             if bed.is_some() {
                 ui.label("LFE stays separate");
             }
-            if *stereo {
+            if *stereo || bed.is_some() {
                 let audition = self.can_spin && spin::can_hold(doc, own_id, self.spin);
                 let (write, press) = self.spin.menu(ui, !off && !plays, audition);
                 self.press = press.map(|start| (own_id, start));
