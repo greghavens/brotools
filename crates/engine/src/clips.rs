@@ -16,8 +16,8 @@ fn read_rating<'de, D: serde::Deserializer<'de>>(
 
 fn read_amp<'de, D: serde::Deserializer<'de>>(
     reader: D,
-) -> std::result::Result<Option<Box<BTreeMap<String, f32>>>, D::Error> {
-    let settings = Option::<Box<BTreeMap<String, f32>>>::deserialize(reader)?;
+) -> std::result::Result<Option<std::sync::Arc<BTreeMap<String, f32>>>, D::Error> {
+    let settings = Option::<std::sync::Arc<BTreeMap<String, f32>>>::deserialize(reader)?;
     if let Some(values) = &settings {
         check_amp(values).map_err(serde::de::Error::custom)?;
     }
@@ -50,7 +50,7 @@ pub const MAX_CLIP_GAIN: f32 = 63.095_734;
 pub struct ClipProps {
     /// Clip List snapshot, never applied automatically during playback.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_amp")]
-    pub amp: Option<Box<BTreeMap<String, f32>>>,
+    pub amp: Option<std::sync::Arc<BTreeMap<String, f32>>>,
     /// Native recording track of this take. Never inferred from placement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_on: Option<[u32; 4]>,
