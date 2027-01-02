@@ -260,6 +260,14 @@ fn overwrite_with_handles_preserves_every_byte_outside_the_clip() {
     assert_eq!(reader.duration(), 48_000);
     let stride =
         usize::from(reader.spec().channels) * usize::from(reader.spec().bits_per_sample / 8);
+    let spec = reader.spec();
+    let mut extended = original.clone();
+    extended.extend_from_slice(b"JUNK\x04\0\0\0test");
+    let size = u32::try_from(extended.len() - 8).unwrap();
+    extended[4..8].copy_from_slice(&size.to_le_bytes());
+    let samples = print_samples(&extended, spec, 48_000).unwrap();
+    assert_eq!(samples.end, original.len());
+    assert!(print_samples(&original[..samples.end - 1], spec, 48_000).is_err());
     let start = reader.into_inner().position() as usize + 20_000 * stride;
     let end = start + 10_000 * stride;
     rig.own().overwrite = true;
