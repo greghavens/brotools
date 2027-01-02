@@ -298,6 +298,39 @@ fn a_session_becomes_a_new_ptx_session() {
     for seen in [&opened.session, &missing] {
         assert!(super::super::newcomers::verify_mono("", &retained, seen).is_err());
     }
+    // Recreate the writer's state in the same media folder. Changing
+    // the staged file alone must fail even with both labels and IDs intact.
+    {
+        use super::super::{newcomers::verify_mono, original::Original};
+        let staged = file.with_file_name("Verify.ptx");
+        let blank = super::super::export::skeleton(mono.sample_rate).unwrap();
+        let seed = brotools_engine::sha256(&blank);
+        let fresh = Original::blank(&staged, blank, &staged.with_extension("brotools"));
+        let mut wanted = opened.session.clone();
+        for track in &mut wanted.tracks {
+            track.origin = None;
+        }
+        let mut writer = as_built(|| fresh.write_export(&wanted, true)).unwrap();
+        assert_eq!(writer.numbers.len(), 2);
+        fs::write(&staged, &writer.bytes).unwrap();
+        let first = open(&staged, &Choices::default()).unwrap();
+        verify_mono(&seed, &writer, &first.session).unwrap();
+        let mut routed = first.session.clone();
+        routed.tracks[1].routing.output = Some("Other".into());
+        assert!(verify_mono(&seed, &writer, &routed).is_err());
+
+        let mut moved = first.session.clone();
+        moved.tracks[0].clips[0].start += 100;
+        let changed = first.original.unwrap().rewrite(&moved).unwrap();
+        assert!(changed.missing.is_empty());
+        assert_eq!(ids(&writer.bytes), ids(&changed.bytes));
+        let sibling = file.with_file_name("Moved.ptx");
+        fs::write(&sibling, &changed.bytes).unwrap();
+        let actual = open(&sibling, &Choices::default()).unwrap().session;
+        assert_eq!(actual.tracks, moved.tracks);
+        writer.bytes = changed.bytes;
+        assert!(verify_mono(&seed, &writer, &actual).is_err());
+    }
     for (i, row) in tracks.iter().enumerate() {
         let source = &mono.tracks[i];
         assert_eq!(row.name, "Voice");
