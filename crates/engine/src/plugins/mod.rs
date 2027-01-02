@@ -1048,6 +1048,15 @@ impl Plan {
     }
 }
 impl crate::Track {
+    /// Number of speaker controls available at this insert, including
+    /// stereo-only slots downstream of a surround fold.
+    pub fn insert_channels(&self, slot: usize, rate: u32) -> usize {
+        match self.routing.wide {
+            Some(layout) if slot < self.wide_slots(rate).len() => layout.speakers().len(),
+            _ => 2,
+        }
+    }
+
     /// The first stereo-only processor immediately after Down Mixer marks
     /// the boundary. Existing chains such as Down Mixer then EQ still run
     /// on every pair, including during bypass.

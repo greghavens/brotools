@@ -219,7 +219,7 @@ impl Face {
     pub fn for_channels(s: &Spec, channels: usize) -> Self {
         let panels = || {
             let mut all = groups(s);
-            if s.id == "fold" {
+            if matches!(s.id, "fold" | "speakertrim") {
                 all.truncate(1 + channels);
             }
             all
@@ -800,16 +800,17 @@ mod tests {
     use brotools_engine::plugins::{CATALOG, spec};
 
     #[test]
-    fn down_mixer_shows_only_present_channels() {
-        let s = spec("fold").unwrap();
-        for channels in [2, 6, 8, 12] {
-            let face = Face::for_channels(s, channels);
-            assert_eq!(face.panels.len(), channels + 1);
-            assert_eq!(
-                face.panels.iter().map(|p| p.cells.len()).sum::<usize>(),
-                3 * channels + 1
-            );
-            assert!(face.size.y <= TALLEST);
+    fn speaker_controls_show_only_present_channels() {
+        for s in ["fold", "speakertrim"].map(|id| spec(id).unwrap()) {
+            for channels in [2, 6, 8, 12] {
+                let face = Face::for_channels(s, channels);
+                assert_eq!(face.panels.len(), channels + 1);
+                assert_eq!(
+                    face.panels.iter().map(|p| p.cells.len()).sum::<usize>(),
+                    3 * channels + 1
+                );
+                assert!(face.size.y <= TALLEST);
+            }
         }
     }
     #[test]
