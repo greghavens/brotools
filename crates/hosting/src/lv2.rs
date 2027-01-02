@@ -477,7 +477,9 @@ impl AssetBudget {
             hash.update((field.len() as u64).to_le_bytes());
             hash.update(field.as_bytes());
         }
-        Ok(Some(format!("{:x}", hash.finalize())))
+        Ok(Some(
+            hash.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+        ))
     }
 
     /// Paths without a direct declaration and over-budget files remain local.
