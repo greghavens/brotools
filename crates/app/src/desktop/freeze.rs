@@ -188,6 +188,7 @@ struct Job {
     fits: Option<tools::Span>,
     /// Only of one at the pace of the device.
     heard: Option<Heard>,
+    copied: Option<std::sync::mpsc::Receiver<Vec<brotools_engine::midi::NoteEdit>>>,
     worker: Option<thread::JoinHandle<Work>>,
 }
 /// A bounce that plays. The render makes the pass, and the window has the device.
@@ -464,6 +465,25 @@ impl Studio {
         self.rest_rides();
         Ok(())
     }
+    /// The old clipboard stays intact until the render has been accepted.
+    pub(super) fn copy_notes_from_audio(
+        &mut self,
+        clips: Vec<Clip>,
+        mode: brotools_engine::Extraction,
+    ) -> Result<()> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        self.render(board::COPY_MIDI, move |doc, path, pool, _, watch| {
+            let notes = doc.audio_as_midi(path, pool, &clips, mode, watch)?;
+            send.send(notes).map_err(|_| Cancelled)?;
+            Ok(Committed::default())
+        })?;
+        self.freezer
+            .job
+            .as_mut()
+            .ok_or("missing extraction job")?
+            .copied = Some(receive);
+        Ok(())
+    }
     /// Run a render beside the window. It works on copies of the session.
     pub(super) fn render(
         &mut self,
@@ -519,6 +539,7 @@ impl Studio {
             told: false,
             fits: None,
             heard: None,
+            copied: None,
             worker: Some(worker),
         });
         Ok(())
@@ -561,6 +582,16 @@ impl Studio {
             }
             Err(e) => return Err(e.into()),
         };
+        if let Some(copied) = job.copied.take() {
+            if self.doc.as_ref() != Some(&job.before) {
+                return Err("the session changed during extraction".into());
+            }
+            let notes = copied.try_recv().map_err(|_| "missing MIDI clipboard")?;
+            self.status = format!("Copied {} MIDI notes", notes.len());
+            self.editors.held = Some(midi_edit::Held::from_audio(notes));
+            self.clipboard = None;
+            return Ok(Some(vec![]));
+        }
         let files = made.files.iter().map(|f| f.to_path_buf());
         let files = files.collect::<Vec<_>>();
         let Some(doc) = made.doc else {
