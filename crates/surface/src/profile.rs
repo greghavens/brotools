@@ -312,6 +312,8 @@ const FILES: &[&str] = &[
     include_str!("../profiles/eucontrol-s3.toml"),
     include_str!("../profiles/eucontrol-dock.toml"),
     include_str!("../profiles/v-control-pro.toml"),
+    include_str!("../profiles/control-24-direct.toml"),
+    include_str!("../profiles/pro-control-direct.toml"),
     include_str!("../profiles/digidesign-control-24-bridge.toml"),
     include_str!("../profiles/digidesign-c24-bridge.toml"),
     include_str!("../profiles/digidesign-procontrol-bridge.toml"),
