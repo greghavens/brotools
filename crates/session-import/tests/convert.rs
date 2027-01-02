@@ -83,6 +83,17 @@ fn portable_project_keeps_the_export_and_track_order() -> Result<()> {
     let output = tempfile::tempdir()?;
     let info = input.path().join("edit.txt");
     let folder = output.path().join("new");
+    for extension in ["OMF", "omfi"] {
+        let unsupported = info.with_extension(extension);
+        fs::write(&unsupported, TEXT)?;
+        let error = convert(&unsupported, input.path(), &folder).unwrap_err();
+        assert!(error.to_string().contains("OMF import"), "{error}");
+        assert!(!folder.exists());
+        let opened = brotools_session_import::open(&unsupported, &Default::default());
+        assert!(matches!(opened, Err(e) if e.to_string().contains("OMF import")));
+        assert!(!input.path().join("edit - Bro Tools").exists());
+        assert_eq!(fs::read_to_string(unsupported)?, TEXT);
+    }
     fs::write(&info, TEXT)?;
     let path = convert(&info, input.path(), &folder)?;
     assert!(convert(&info, input.path(), &folder).is_err());

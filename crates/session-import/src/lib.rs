@@ -88,11 +88,23 @@ pub struct Opened {
     /// The PTX file this session is saved to.
     pub original: Option<Original>,
 }
+fn reject_omf(info: &Path) -> Result<()> {
+    // OMF and AAF are distinct containers. Never send OMF through the text fallback.
+    if info
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("omf") || ext.eq_ignore_ascii_case("omfi"))
+    {
+        return Err("OMF import is unsupported. Export an AAF audio composition or aligned WAV stems from the source application.".into());
+    }
+    Ok(())
+}
+
 /// Open another application's session, converting whatever it needs.
 ///
 /// PTX documents open in memory against their original recordings. Formats
 /// that embed or need rewritten audio convert into a new folder alongside.
 pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
+    reject_omf(path)?;
     let has = |ext: &str| {
         path.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case(ext))
@@ -526,6 +538,7 @@ fn convert_audio(
     takes: bool,
     strict: bool,
 ) -> Result<PathBuf> {
+    reject_omf(info)?;
     // A companion beside the PTX stays authoritative. It carries host-reported
     // state and identities that the document reader does not decode.
     let native = ptx::is_document(info)
