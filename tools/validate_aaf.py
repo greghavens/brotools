@@ -207,6 +207,19 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
             slot.segment["ChannelIDs"].value = [1, 2]
         if issue == "inconsistent":
             slot.segment["ChannelIDs"].value = [1]
+        if issue in ("mono_pair", "unaligned_pair"):
+            right = root / "Right.wav"
+            with wave.open(str(right), "wb") as writer:
+                writer.setparams((1, 2, 48000, 0, "NONE", "NONE"))
+                writer.writeframes(struct.pack("<7h", *(-i * 2048 for i in range(1, 8))))
+            partner = master.import_audio_essence(str(right), offline=linked)
+            partner.segment.start = 0 if issue == "unaligned_pair" else 1
+            partner.segment.length = 6
+            if linked:
+                loc = f.create.NetworkLocator()
+                loc["URLString"].value = "file:///Volumes/Audio/Right.wav"
+                partner.segment.mob.descriptor["Locator"].append(loc)
+            event["MonoSourceSlotIDs"].value = [slot.slot_id, partner.slot_id]
         if issue == "separate":
             event["MonoSourceSlotIDs"].value = [1, 2]
         if issue == "fade":
@@ -268,6 +281,8 @@ def run(*args):
 class RoundTrip(unittest.TestCase):
     def test_exact_audio(self):
         for linked in (False, True):
+            with self.subTest(linked=linked, pair=True), tempfile.TemporaryDirectory() as directory:
+                self.verify(Path(directory), linked, 1, 2, form="mono_pair")
             with self.subTest(linked=linked, riff=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 2, 2, riff=True)
             with self.subTest(linked=linked, mapped=True), tempfile.TemporaryDirectory() as directory:
@@ -320,7 +335,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(report["timeline"], doc)
         self.assertEqual(doc["sample_rate"], 48000)
         self.assertEqual(doc["minimum_frames"], 9)
-        self.assertEqual(len(report["assets"]), 2 if form in ("reversed", "nested_rate") else 1)
+        self.assertEqual(len(report["assets"]), 2 if form in ("reversed", "nested_rate", "mono_pair") else 1)
         self.assertIn("Video", str(report["warnings"]))
         if form:
             self.assertEqual((dest / report["assets"][0]["path"]).read_bytes(), audio)
@@ -346,6 +361,13 @@ class RoundTrip(unittest.TestCase):
         data = output.read_bytes()
         offset = data.index(b"data") + 8
         samples = list(struct.iter_unpack("<ff", data[offset:]))
+        if form == "mono_pair":
+            clip = doc["tracks"][0]["clips"][0]
+            self.assertTrue(clip["right"]["sha256"])
+            self.assertEqual((dest / clip["right"]["media"]).read_bytes(), (root / "Right.wav").read_bytes())
+            pairs = [(2,2),(3,3),(4,4),(8,2),(4,-4),(5,-5),(2,2),(0,0),(0,0)]
+            self.assertEqual(samples, [(l / 16, r / 16) for l, r in pairs])
+            return
         if form == "reversed":
             expected = [2, 3, 4, 2, -4, -5, -2, 0, 0]
             self.assertEqual(samples, [(v / 16, -v / 16) for v in expected])
@@ -368,7 +390,7 @@ class RoundTrip(unittest.TestCase):
         invalid_maps = ("zero", "third", "duplicate", "inconsistent", "separate")
         for issue, message in [
             *((issue, "channel selection") for issue in invalid_maps),
-            ("summary", "descriptor"), ("bad_codec", "descriptor"),
+            ("unaligned_pair", "aligned distinct"), ("summary", "descriptor"), ("bad_codec", "descriptor"),
             ("align", "descriptor"), ("byte_rate", "descriptor"),
             ("channels", "channel selection"), ("collision", "ambiguous original"),
             ("range", "exceeds source slot"), ("duration", "duration mismatch"),
