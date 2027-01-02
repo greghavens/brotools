@@ -1500,6 +1500,12 @@ fn without_views(session: &mut Session) -> Result<Vec<String>> {
                 track.name
             ));
         }
+        if std::mem::take(&mut track.props.saturation) != Default::default() {
+            out.push(format!(
+                "Mixer Saturation placement and bypass on {}",
+                track.name
+            ));
+        }
         if !std::mem::take(&mut track.props.midi_properties).is_plain() {
             out.push(format!("MIDI Real-Time Properties on {}", track.name));
         }
@@ -1514,6 +1520,12 @@ fn without_views(session: &mut Session) -> Result<Vec<String>> {
             out.push(format!("Suspended automation lanes on {}", track.name));
             track.resume_lanes();
         }
+    }
+    if std::mem::take(&mut session.grouping.saturation) != Default::default() {
+        out.push(
+            "Mixer Saturation master settings and processing (bounce the mix to include the sound)"
+                .into(),
+        );
     }
     if !std::mem::take(&mut session.grouping.project_notes).is_empty() {
         out.push("Project Notes".into());
