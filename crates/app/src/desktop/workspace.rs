@@ -2096,6 +2096,11 @@ mod tests {
             how,
             word: word.into(),
         };
+        front.lines = vec![line(Field::Kind, How::Is, "BRO TOOLS SESSION")];
+        front.search();
+        wait(&mut w);
+        assert_eq!(names(&mut w), ["tools.brotools"]);
+        let front = own(&mut w);
         front.lines = vec![line(Field::Channels, How::AtLeast, "2")];
         front.search();
         wait(&mut w);
