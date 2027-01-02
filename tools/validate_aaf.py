@@ -270,7 +270,21 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
         picture.name = "Video"
         other = comp.create_sound_slot(44100 if issue == "rate" else 48000)
         other.name = "Double"
-        if issue == "collision":
+        if issue == "mixed_media":
+            high = root / "High.wav"
+            with wave.open(str(high), "wb") as writer:
+                writer.setparams((1, 2, 96000, 0, "NONE", "NONE"))
+                writer.writeframes(struct.pack("<512h", *([8192] * 512)))
+            second = f.create.MasterMob("High rate")
+            f.content.mobs.append(second)
+            high_slot = second.import_audio_essence(str(high), offline=linked)
+            if linked:
+                loc = f.create.NetworkLocator()
+                loc["URLString"].value = "file:///Audio/High.wav"
+                high_slot.segment.mob.descriptor["Locator"].append(loc)
+            other.edit_rate = 96000
+            other.segment = second.create_source_clip(slot_id=high_slot.slot_id, start=256, length=8)
+        elif issue == "collision":
             second = f.create.MasterMob("Ambiguous")
             f.content.mobs.append(second)
             duplicate = second.import_audio_essence(str(media), offline=True)
@@ -312,6 +326,36 @@ def run(*args):
 
 
 class RoundTrip(unittest.TestCase):
+    def test_exact_rates(self):
+        for linked in (False, True):
+            with self.subTest(linked=linked), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                _, source = fixture(root, linked, issue="mixed_media")
+                dest = root / "new"
+                refused = convert(source, dest)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("mixed AAF media", refused.stderr)
+                self.assertFalse(dest.exists())
+                for hz in ("0", "44100"):
+                    self.assertNotEqual(convert("--aaf-rate", hz, source, dest).returncode, 0)
+                    self.assertFalse(dest.exists())
+                result = convert("--aaf-rate", "48000", source, dest)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads((dest / "Import.json").read_bytes())
+                self.assertEqual(len(report["assets"]), 3)
+                self.assertEqual((dest / report["assets"][1]["path"]).read_bytes(),
+                                 (root / "High.wav").read_bytes())
+                self.assertIn("96000 Hz to 48000 Hz", str(report["warnings"]))
+                clip, = report["timeline"]["tracks"][1]["clips"]
+                self.assertEqual((clip["offset"], clip["frames"]), (128, 4))
+                self.assertEqual(clip["media"], report["assets"][2]["path"])
+                out = root / "mix.wav"
+                result = run("render", dest / "Session.brotools", out)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = out.read_bytes()
+                for sample in struct.unpack_from("<6f", data, data.index(b"data") + 8):
+                    self.assertAlmostEqual(sample, 0.25, places=5)
+
     def test_exact_audio(self):
         with tempfile.TemporaryDirectory() as directory:
             self.verify(Path(directory), True, 1, 2, form="descriptor_pair")
