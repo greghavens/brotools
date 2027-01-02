@@ -293,6 +293,7 @@ impl Edge {
     }
 }
 struct Node {
+    saturation: Option<Box<crate::saturation::Processor>>,
     /// The numbers of its sends, with those to frozen buses.
     sends: std::ops::Range<usize>,
     auxiliary: bool,
@@ -779,7 +780,14 @@ impl Session {
     pub(super) fn graph_timing(&self) -> Result<Timing> {
         let mut timing = Timing::default();
         let how = (self.sample_rate, self.grouping.uncompensated);
-        Graph::assemble(&self.tracks, false, how, Some(0), &mut timing)?;
+        Graph::assemble(
+            &self.tracks,
+            false,
+            how,
+            self.grouping.saturation,
+            Some(0),
+            &mut timing,
+        )?;
         Ok(timing)
     }
 }
@@ -790,18 +798,44 @@ impl Graph {
         rate: u32,
         off: bool,
     ) -> Result<(Option<Self>, Controls)> {
-        let made = Self::assemble(tracks, capture, (rate, off), None, &mut Timing::default())?;
+        Self::with_saturation(tracks, capture, rate, off, Default::default())
+    }
+    pub fn with_saturation(
+        tracks: &[Track],
+        capture: bool,
+        rate: u32,
+        off: bool,
+        master: crate::saturation::Master,
+    ) -> Result<(Option<Self>, Controls)> {
+        master.validate()?;
+        let made = Self::assemble(
+            tracks,
+            capture,
+            (rate, off),
+            master,
+            None,
+            &mut Timing::default(),
+        )?;
         Ok(made.ok_or("missing routing graph")?)
     }
     /// Whether these tracks can play up to this end, without the memory for it.
     pub fn check(tracks: &[Track], rate: u32, end: u64, off: bool) -> Result<()> {
         let told = &mut Timing::default();
-        Self::assemble(tracks, false, (rate, off), Some(end), told).map(|_| ())
+        Self::assemble(
+            tracks,
+            false,
+            (rate, off),
+            Default::default(),
+            Some(end),
+            told,
+        )
+        .map(|_| ())
     }
     fn assemble(
         tracks: &[Track],
         capture: bool,
         (rate, off): (u32, bool),
+        master: crate::saturation::Master,
         dry: Option<u64>,
         timing: &mut Timing,
     ) -> Result<Option<(Option<Self>, Controls)>> {
@@ -823,7 +857,12 @@ impl Graph {
         let led = tracks
             .iter()
             .any(|t| t.routing.lead > 0 || t.routing.shift != 0);
-        let processed = plans.iter().any(|p| p.active) || lags.iter().any(moved) || led;
+        let saturated = tracks
+            .iter()
+            .zip(&asleep)
+            .any(|(t, &asleep)| !asleep && master.active(t));
+        let processed =
+            saturated || plans.iter().any(|p| p.active) || lags.iter().any(moved) || led;
         let build = |arrive: &[usize]| {
             let mut keys = 0;
             let built = tracks
@@ -921,7 +960,13 @@ impl Graph {
             for edge in &edges {
                 incoming[edge.target] += 1;
             }
+            let saturation = if dry.is_some() || !saturated || asleep[nodes.len()] {
+                None
+            } else {
+                master.build(t, rate)
+            };
             nodes.push(Node {
+                saturation,
                 sends: sends - t.routing.sends.len()..sends,
                 auxiliary: t.routing.auxiliary && !t.routing.frozen,
                 placed: t.pan.is_some(),
@@ -1411,6 +1456,10 @@ impl Graph {
     /// under way in its delays, if they were found to be the same.
     pub fn trade(&mut self, other: &mut Self, strip: usize, lines: Option<&[(usize, usize)]>) {
         self.racks[strip].trade(&mut other.racks[strip]);
+        std::mem::swap(
+            &mut self.nodes[strip].saturation,
+            &mut other.nodes[strip].saturation,
+        );
         if let Some(lines) = lines {
             self.nodes[strip].trade(&mut other.nodes[strip], lines);
         }
@@ -1546,7 +1595,12 @@ impl Graph {
                 true => admitted(self.reach[i], node.shut),
                 false => self.reach[i],
             };
-            let here = through(&mut self.racks[i], come).min(MAX_TAIL);
+            let (pre, post) = match &node.saturation {
+                Some(s) if s.pre => (s.tail(), 0.),
+                Some(s) => (0., s.tail()),
+                None => (0., 0.),
+            };
+            let here = (through(&mut self.racks[i], come + pre) + post).min(MAX_TAIL);
             let here = here + node.over;
             let out = match node.behind {
                 true => here,
@@ -1595,6 +1649,9 @@ impl Graph {
         self.racks.iter_mut().for_each(|r| r.reset(frame));
         self.listen.iter_mut().for_each(|path| path.reset());
         for node in &mut self.nodes {
+            if let Some(saturation) = &mut node.saturation {
+                saturation.reset();
+            }
             node.entry.reset();
             node.prefix_left = if frame == 0 && !node.prefix.is_empty() {
                 node.entry.len()
@@ -1732,7 +1789,25 @@ impl Graph {
                     if behind {
                         fader(i, &mut nodes[i], &mut buffers[i][..out.len()]);
                     }
-                    racks[i].run(&mut buffers[i][..out.len()], detectors, own, from);
+                    // Wide groups below are buses or masters. Saturation belongs
+                    // only to individual audio tracks.
+                    let audio = &mut buffers[i][..out.len()];
+                    let saturation = &mut nodes[i].saturation;
+                    let mut change = 0.;
+                    if let Some(s) = saturation
+                        && s.pre
+                    {
+                        change = s.run(audio, *metered);
+                    }
+                    racks[i].run(audio, detectors, own, from);
+                    if let Some(s) = saturation
+                        && !s.pre
+                    {
+                        change = s.run(audio, *metered);
+                    }
+                    if *metered && saturation.is_some() {
+                        mixer.show_saturation(i, change);
+                    }
                 }
             } else {
                 let group = std::mem::take(&mut nodes[i].group);
