@@ -329,6 +329,17 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
     let first = [1, 3].map(|t| desk.clips(t)[0].clone());
     let old = first.each_ref().map(|c| desk.audio(c));
     desk.studio.tape.follow_destructive = true;
+    desk.studio.tape.retire_destructive = true;
+    let make = |name: &str| -> Result<brotools_engine::NewFile> {
+        let path = desk.dir.path().join(name);
+        let file = std::fs::File::create_new(&path)?;
+        Ok(brotools_engine::NewFile::made(path, Some(file)))
+    };
+    let mut made = overwrite::Made::default();
+    made.originals.push(make("raw.wav")?);
+    assert!(made.retire().is_empty() && made.originals[0].exists());
+    made.used.set(true);
+    assert!(!made.retire().is_empty() && made.originals[0].exists());
     let mut copy = first[0].clone();
     copy.start = 0;
     copy.offset = 3000;
