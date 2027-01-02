@@ -432,7 +432,7 @@ fn a_session_becomes_a_new_ptx_session() {
             let lists = tree.table(0x1054).unwrap();
             let short = lists.of(0x1052).take(3).cloned().collect();
             lists.refill(0, 0x1052, short, true).unwrap();
-            writer.bytes = tree.write().unwrap();
+            writer.bytes = tree.anew().unwrap();
             assert!(verify_mono(&seed, &writer, &staged).is_err());
         }
         let mut first = 0;
