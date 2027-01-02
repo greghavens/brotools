@@ -706,6 +706,54 @@ def note_track(name, clips, join=False):
                 midi=dict(format=1, ppq=960, events=events))
 
 
+def side_levels(curve, volume, side):
+    """Multiply two piecewise linear controls only where the result is linear."""
+    times = sorted({point["frame"] for points in (curve, volume) for point in points})
+    pan = level = 0
+    out = []
+
+    def push(frame, gain, step):
+        out.append(dict(frame=frame, gain=gain, step=step))
+
+    def value(points, index, key, frame):
+        a = points[index]
+        if a["step"] or index + 1 == len(points):
+            return a[key]
+        b = points[index + 1]
+        fraction = (frame - a["frame"]) / (b["frame"] - a["frame"])
+        return a[key] + fraction * (b[key] - a[key])
+
+    def factors(frame):
+        balance = value(curve, pan, "balance", frame)
+        return 1 + min(0, side * balance), value(volume, level, "gain", frame)
+
+    def product(frame):
+        scale, gain = factors(frame)
+        return scale * gain
+
+    for i, frame in enumerate(times):
+        if pan + 1 < len(curve) and curve[pan + 1]["frame"] == frame:
+            pan += 1
+        if level + 1 < len(volume) and volume[level + 1]["frame"] == frame:
+            level += 1
+        start = product(frame)
+        if i + 1 == len(times):
+            push(frame, start, True)
+            break
+        end = times[i + 1]
+        # Hold both controls on their old segments until the next sample
+        # boundary. A jump there may need an extra point one frame earlier.
+        last = end - 1
+        a, b = factors(frame)
+        c, d = factors(last)
+        require(last - frame < 2 or a == c or b == d,
+                "print overlapping linear volume and balance ramps before splitting")
+        push(frame, start, start == c * d)
+        if start != c * d and (curve[pan]["step"] or volume[level]["step"]):
+            push(last, c * d, True)
+    return out
+
+
 def split_sides(tracks):
     """Expand a stereo balance into isolated sides without altering the WAV."""
     out, names = [], set()
@@ -714,8 +762,7 @@ def split_sides(tracks):
             unique(track["name"], names)
             out.append(track)
             continue
-        require("gain_points" not in track and "inserts" not in track,
-                "print volume automation and devices before splitting stereo balance")
+        require("inserts" not in track, "print devices before splitting stereo balance")
         curve = []
         for point in track.pop("balance_points"):
             if curve and not curve[-1]["step"]:
@@ -735,6 +782,8 @@ def split_sides(tracks):
             gain = track["gain"]
             points = [dict(frame=p["frame"], step=p["step"],
                            gain=gain * (1 + min(0, side * p["balance"]))) for p in curve]
+            if "gain_points" in track:
+                points = side_levels(curve, track["gain_points"], side)
             clips = [dict(c, props=dict(channel=channel)) for c in track["clips"]]
             out.append(dict(track, name=name, clips=clips, gain_points=points,
                             gain=gain * (1 + min(0, side * track["balance"])), balance=side))
