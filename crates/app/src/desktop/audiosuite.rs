@@ -172,6 +172,10 @@ pub(super) fn choose(ui: &mut egui::Ui) -> Option<Choice> {
 
 #[derive(Default)]
 pub(super) struct Suites {
+    level_gain: f32,
+    level_target: Option<f32>,
+    rms: bool,
+    independent: bool,
     last_print: Option<(PathBuf, String)>,
     open: Vec<Suite>,
     next: u64,
@@ -216,6 +220,7 @@ enum Destination {
     Replace(usize, usize),
 }
 enum Done {
+    Levels(brotools_engine::audiosuite::Levels),
     Render(Session, Vec<PathBuf>, MediaPool, Destination),
     /// With the frame of the session that it begins at.
     Preview((Session, u64), MediaPool, tempfile::TempDir, u64),
@@ -426,25 +431,104 @@ impl Drop for Work {
 impl Studio {
     pub(super) fn offline_commands(&mut self, ui: &mut egui::Ui) {
         use brotools_engine::audiosuite::Command;
+        for normalize in [false, true] {
+            ui.menu_button(if normalize { "Normalize" } else { "Gain" }, |ui| {
+                if ui.button("Find Peak and RMS").clicked() {
+                    ui.close();
+                    if let Err(e) = self.find_levels() {
+                        self.status = format!("Error · {e}");
+                    }
+                }
+                let command = if normalize {
+                    let level = self.suites.level_target.get_or_insert(-1.);
+                    ui.add(
+                        egui::Slider::new(level, -96.0..=0.)
+                            .step_by(0.1)
+                            .suffix(" dBFS")
+                            .text("Target"),
+                    );
+                    let tenths = (*level * 10.).round() as i16;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.suites.rms, false, "Peak");
+                        ui.selectable_value(&mut self.suites.rms, true, "RMS");
+                    });
+                    if self.suites.rms {
+                        ui.label("RMS targets can produce peaks above 0 dBFS.");
+                    }
+                    ui.checkbox(&mut self.suites.independent, "Scale channels independently");
+                    Command::Normalize {
+                        tenths,
+                        rms: self.suites.rms,
+                        linked: !self.suites.independent,
+                    }
+                } else {
+                    ui.add(
+                        egui::Slider::new(&mut self.suites.level_gain, -96.0..=36.)
+                            .step_by(0.1)
+                            .suffix(" dB")
+                            .text("Gain"),
+                    );
+                    Command::Gain {
+                        tenths: (self.suites.level_gain * 10.).round() as i16,
+                    }
+                };
+                self.command_destinations(ui, command);
+            });
+        }
         for command in [
             Command::Reverse,
             Command::RemoveDc,
             Command::Invert,
             Command::Duplicate,
         ] {
-            ui.menu_button(command.title(), |ui| {
-                for (label, playlist) in
-                    [("Render to Playlist", true), ("Render to Clip List", false)]
-                {
-                    if ui.button(label).clicked() {
-                        ui.close();
-                        if let Err(e) = self.print_command(command, playlist) {
-                            self.status = format!("Error · {e}");
-                        }
-                    }
-                }
-            });
+            ui.menu_button(command.title(), |ui| self.command_destinations(ui, command));
         }
+    }
+    fn command_destinations(
+        &mut self,
+        ui: &mut egui::Ui,
+        command: brotools_engine::audiosuite::Command,
+    ) {
+        for (label, playlist) in [("Render to Playlist", true), ("Render to Clip List", false)] {
+            if ui.button(label).clicked() {
+                ui.close();
+                if let Err(e) = self.print_command(command, playlist) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+        }
+    }
+    fn find_levels(&mut self) -> Result<()> {
+        if self.suites.busy() {
+            return Err("Wait for the current render".into());
+        }
+        let target = self.audiosuite_target()?;
+        let before = self.doc.clone().ok_or("Open a session")?;
+        let path = self.path.clone();
+        let progress = Arc::new(Progress::default());
+        let (doc, project, mut pool, told) = (
+            before.clone(),
+            path.clone(),
+            self.pool.clone(),
+            progress.clone(),
+        );
+        let thread = thread::Builder::new()
+            .name("AudioSuite levels".into())
+            .spawn(move || {
+                brotools_engine::audiosuite::Levels::measure(
+                    &doc, &project, &mut pool, &target, &told,
+                )
+                .map(Done::Levels)
+                .map_err(|e| e.to_string())
+            })?;
+        self.suites.work = Some(Work {
+            thread,
+            progress,
+            before,
+            path,
+            taken: Arc::new(AtomicBool::new(true)),
+        });
+        Ok(())
     }
     fn print_command(
         &mut self,
@@ -788,6 +872,25 @@ impl Studio {
                 return;
             }
             Err(e) => Err(e.into()),
+            Ok(Done::Levels(levels)) => {
+                if self.path != path || self.doc.as_ref() != Some(&before) {
+                    self.status = "Session changed during level search".into();
+                    return;
+                }
+                let db = |x: f64| {
+                    if x > 0. {
+                        format!("{:.2} dBFS", 20. * x.log10())
+                    } else {
+                        "−∞ dBFS".into()
+                    }
+                };
+                self.status = format!(
+                    "Selection peak {} · RMS {}",
+                    db(levels.peak),
+                    db(levels.rms())
+                );
+                Ok(())
+            }
             Ok(Done::Preview(doc, pool, folder, owner)) => {
                 let own = self.suites.open.iter().find(|s| s.id == owner);
                 let job = own.map(|s| s.order(doc.0.sample_rate));
