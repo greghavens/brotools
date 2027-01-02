@@ -1804,8 +1804,23 @@ fn instrument_tracks_go_along_in_an_export() {
             made.missing
         );
         let path = made.finish().unwrap();
-        let doc = Document::decode(&fs::read(&path).unwrap()).unwrap();
-        assert!(doc.tempos.is_empty());
+        let table = |raw: &[u8]| {
+            super::super::tree::Document::read(raw)
+                .unwrap()
+                .table(0x2028)
+                .unwrap()
+                .flat()
+                .unwrap()
+                .clone()
+        };
+        let raw = fs::read(&path).unwrap();
+        assert_eq!(
+            table(&raw),
+            table(&super::super::export::skeleton(rate).unwrap())
+        );
+        let doc = Document::decode(&raw).unwrap();
+        assert_eq!(doc.tempos.len(), 1);
+        assert_eq!((doc.tempos[0].at, doc.tempos[0].bpm), (0, 120.));
         let back = open(&path, &Choices::default()).unwrap().session;
         assert_eq!(back.sample_rate, rate);
         assert_eq!(timed(&back), timed(&steady));
