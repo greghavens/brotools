@@ -170,7 +170,7 @@ fn samples(d: &mut Desk, blocks: usize) -> Vec<f32> {
             },
             |_, _, _| {},
         );
-        audio.extend(out.chunks_exact(4).map(|f| f[0]));
+        audio.extend(out.as_chunks::<4>().0.iter().map(|f| f[0]));
         d.poll();
         d.look();
         thread::sleep(Duration::from_millis(6));
@@ -306,8 +306,9 @@ fn undo_or_a_replacement_player_cancels_the_pending_handoff() -> Result<()> {
     assert!(!pending.is_asked_for(stale));
     assert!(
         heard
-            .chunks_exact(256)
-            .next_back()
+            .as_chunks::<256>()
+            .0
+            .last()
             .unwrap()
             .iter()
             .any(|s| s.abs() > 0.001)

@@ -367,8 +367,8 @@ mod tests {
         let split = how(&session, &one, &goal, one.clone())?;
         let (both, _) = session.carry_clips(&one, &split)?;
         assert_eq!(both, Clips::from([(2, 0), (3, 0)]));
-        for t in 2..=3 {
-            assert_eq!(session.tracks[t].clips[0].props.channel, Some((t - 2) as _));
+        for (channel, track) in session.tracks[2..=3].iter().enumerate() {
+            assert_eq!(track.clips[0].props.channel, Some(channel as _));
         }
         let join = how(
             &session,

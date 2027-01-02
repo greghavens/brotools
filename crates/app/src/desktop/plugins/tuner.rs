@@ -111,7 +111,7 @@ impl Panel {
             p.vline(
                 at,
                 (area.top() + 4.)..=(area.top() + if major { 15. } else { 9. }),
-                Stroke::new(1., Color32::GRAY),
+                Stroke::new(1_f32, Color32::GRAY),
             );
             if major {
                 p.text(
@@ -139,7 +139,7 @@ impl Panel {
                 let at = x(amount.clamp(-50., 50.));
                 p.line_segment(
                     [pos2(center, area.bottom() - 3.), pos2(at, area.top() + 7.)],
-                    Stroke::new(2., ink),
+                    Stroke::new(2_f32, ink),
                 );
                 p.circle_filled(pos2(at, area.top() + 7.), 3., ink);
             }

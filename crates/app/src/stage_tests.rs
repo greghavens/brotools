@@ -1393,11 +1393,11 @@ fn dedicated_audition_keeps_preview_off_master() -> Result<()> {
         let pick = |first| Some(audio_io::Pick { first, stereo });
         assert!(desk.out.audition(doc.prepare(&path)?, pick(4)).is_err());
         let preview = desk.out.audition(doc.prepare(&path)?, pick(2))?;
-        for frame in desk.steps(8).chunks_exact(4) {
-            assert_eq!(frame, [0., 0., 1., f32::from(stereo)]);
+        for frame in desk.steps(8).as_chunks::<4>().0 {
+            assert_eq!(frame, &[0., 0., 1., f32::from(stereo)]);
         }
         drop(preview);
-        for frame in desk.steps(8).chunks_exact(4) {
+        for frame in desk.steps(8).as_chunks::<4>().0 {
             assert_eq!(&frame[..2], &[0., 0.]);
         }
     }
@@ -1543,7 +1543,7 @@ fn compensated_insert_changes_do_not_repeat_or_skip_audio() -> Result<()> {
         let next = desk.out.following(new, &mut prior, true)?;
         let actual = desk.steps(16);
         let start = elapsed - before * 96;
-        for (n, frame) in actual.chunks_exact(2).enumerate() {
+        for (n, frame) in actual.as_chunks::<2>().0.iter().enumerate() {
             let wanted = target[start + n];
             assert!(
                 frame.iter().zip(wanted).all(|(x, y)| (x - y).abs() < 1e-5),
@@ -1653,7 +1653,7 @@ fn insert_changes_fade_both_running_programs_on_every_output() -> Result<()> {
         doc.tracks[0].gain = 0.25;
         let next = desk.out.following(doc.prepare(&path)?, &mut last, true)?;
         let heard = desk.steps(12);
-        for (n, frame) in heard.chunks_exact(4).enumerate() {
+        for (n, frame) in heard.as_chunks::<4>().0.iter().enumerate() {
             let gain = 1. - 0.75 * ((n + 1) as f32 / 240.).min(1.);
             for (&got, want) in frame.iter().zip([gain, gain, 0.5 * gain, 0.5 * gain]) {
                 assert!(
@@ -1687,7 +1687,7 @@ fn insert_changes_fade_both_running_programs_on_every_output() -> Result<()> {
             .following(doc.prepare(&path)?, &mut playing, true)?;
         let heard = desk.steps(24);
         let mut ramp = 0;
-        for frame in heard.chunks_exact(4) {
+        for frame in heard.as_chunks::<4>().0 {
             assert!((frame[0] - 1.).abs() < 1e-5 && (frame[1] - 1.).abs() < 1e-5);
             if ramp > 0 || frame[2] < 0.5 - 1e-5 {
                 ramp += 1;

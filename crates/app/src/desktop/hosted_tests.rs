@@ -999,10 +999,13 @@ fn new_effects_join_running_playback() -> Result<()> {
                 );
                 assert!(out.len() >= 32 * 4);
                 if desk.music.windows(32).any(|frames| {
-                    frames.iter().zip(out.chunks_exact(4)).all(|(sample, y)| {
-                        (sample[0] * 0.5 - y[0]).abs() < 1e-6
-                            && (sample[1] * 0.5 - y[1]).abs() < 1e-6
-                    })
+                    frames
+                        .iter()
+                        .zip(out.as_chunks::<4>().0.iter())
+                        .all(|(sample, y)| {
+                            (sample[0] * 0.5 - y[0]).abs() < 1e-6
+                                && (sample[1] * 0.5 - y[1]).abs() < 1e-6
+                        })
                 }) {
                     break;
                 }

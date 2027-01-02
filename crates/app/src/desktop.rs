@@ -3406,7 +3406,7 @@ impl Studio {
             let ink = C::from_rgb(245, 193, 85);
             let paint = p.with_clip_rect(Rect::from_min_max(pos2(left, row.top()), row.max));
             if pole >= left && pole <= row.right() {
-                paint.vline(pole, row.y_range(), Stroke::new(1., ink));
+                paint.vline(pole, row.y_range(), Stroke::new(1_f32, ink));
                 paint.add(egui::Shape::convex_polygon(
                     vec![flag.left_top(), flag.right_center(), flag.left_bottom()],
                     ink,
@@ -3434,7 +3434,7 @@ impl Studio {
                 let up = ui.input(zooming::released);
                 if let Some(pos) = up.map(|r| r.0).or(pointer_at) {
                     let to = frame(pos.x.clamp(left, row.right()));
-                    paint.vline(x(to), row.y_range(), Stroke::new(2., C::WHITE));
+                    paint.vline(x(to), row.y_range(), Stroke::new(2_f32, C::WHITE));
                     if up.is_some() && response.drag_stopped() && !under_way && to != origin {
                         action = Some(
                             edits::Command::SongStart(to, brotools_engine::Along::Nothing, None)
@@ -4520,7 +4520,7 @@ impl Studio {
                     } else {
                         C::from_rgb(82, 150, 255)
                     };
-                    p.vline(x(self.cursor), row.y_range(), Stroke::new(1., color));
+                    p.vline(x(self.cursor), row.y_range(), Stroke::new(1_f32, color));
                 } else if apart.is_some() && under_way {
                     let ink = Stroke::new(1_f32, C::from_rgb(254, 60, 60));
                     p.vline(x(self.cursor), row.y_range(), ink);
@@ -4692,7 +4692,7 @@ impl Studio {
                 .intersect(pane.inner_rect);
             if area.is_positive() {
                 let painter = floor.with_clip_rect(area);
-                let line = Stroke::new(1., C::from_rgba_unmultiplied(232, 196, 60, 155));
+                let line = Stroke::new(1_f32, C::from_rgba_unmultiplied(232, 196, 60, 155));
                 for at in guides {
                     painter.vline(at, area.y_range(), line);
                 }
@@ -4717,7 +4717,7 @@ impl Studio {
                 let p = floor.with_clip_rect(pane.inner_rect.intersect(row));
                 let ink = C::from_rgb(232, 196, 60);
                 for &(at, marker) in points {
-                    p.vline(at, row.y_range(), Stroke::new(1., ink));
+                    p.vline(at, row.y_range(), Stroke::new(1_f32, ink));
                     p.text(
                         pos2(at + 3., row.top() + 1.),
                         egui::Align2::LEFT_TOP,
@@ -4735,7 +4735,7 @@ impl Studio {
                 .filter_map(|t| t.props.folder.map(|f| (f.id, t)))
                 .collect::<std::collections::BTreeMap<_, _>>();
             let painter = floor.with_clip_rect(pane.inner_rect);
-            let line = Stroke::new(1., C::from_rgba_unmultiplied(232, 196, 60, 155));
+            let line = Stroke::new(1_f32, C::from_rgba_unmultiplied(232, 196, 60, 155));
             for &(i, row) in &drops {
                 let track = &doc.tracks[i];
                 let chain = std::iter::successors(Some(track), |t| {
@@ -4836,7 +4836,7 @@ impl Studio {
                 floor.vline(
                     at,
                     r.bottom()..=bottom,
-                    Stroke::new(1., C::from_rgb(254, 60, 60)),
+                    Stroke::new(1_f32, C::from_rgb(254, 60, 60)),
                 );
             }
         }
