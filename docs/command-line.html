@@ -81,14 +81,14 @@ brotools play Mix.brotools</code></pre>
 <p><a href="scripting.html">Scripts</a> work on the Bro Tools that is running.</p>
 <p>CLI outputs require new filenames. Play accepts an optional output device ID and the lines <code>pause</code>, <code>seek 48000</code>, <code>play</code>, <code>stop</code> and <code>quit</code>.</p>
 <h2 id="downmix">Down Mixer</h2>
-<p>Run <code>brotools downmix plan.json Mix.wav</code> to print a new 32-bit float WAV. Stereo folds to mono. Wider layouts fold to stereo. This offline command leaves your tracks and insert settings alone. Here is a plan for three aligned mono recordings.</p>
+<p>Run <code>brotools downmix plan.json Mix.wav</code> to print a new 32-bit float WAV. Stereo sums both left and right inputs to one mono channel. Wider layouts fold to stereo. This offline command leaves your tracks and insert settings alone. Here is a plan for three aligned mono recordings.</p>
 <pre tabindex="0"><code>{
   "layout": "LCR",
   "files": ["Left.wav", "Center.wav", "Right.wav"],
   "output": -6,
   "trims": {"C": {"level": -3}, "R": {"invert": true}}
 }</code></pre>
-<p>Input paths are relative to the plan file. Supply one interleaved WAV or one mono WAV per speaker with the same sample rate, frame count and start. Check the channel order before rendering. The plan selects the order explicitly, including for files whose channel mask suggests a different order.</p>
+<p>Input paths are relative to the plan file. Supply one interleaved WAV or one mono WAV per speaker with the same sample rate, frame count and start. Check the channel order before rendering. Use 8-, 16-, 24- or 32-bit integer PCM or 32-bit float audio. The Down Mixer ignores WAV channel masks and reads channels in file order. Reorder your audio or supply mono files if it differs from the selected layout.</p>
 <table>
 <thead><tr><th>Layout</th><th>Input order</th></tr></thead>
 <tbody>
