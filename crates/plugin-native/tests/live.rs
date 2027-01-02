@@ -138,9 +138,11 @@ fn settings_are_laid_while_it_plays() -> Result<()> {
         while opens(&doc) {}
         let mut plays = hosts.host(&own(&doc), &place).0.start(48_000);
         while !plays.ready() {
+            assert!(Instant::now() < until, "{format}: helper was not ready");
             std::thread::sleep(Duration::from_millis(1));
         }
-        let (start, mut heard) = (Instant::now(), vec![]);
+        let period = Duration::from_secs_f64(BLOCK as f64 / 48_000.);
+        let mut heard = Vec::with_capacity(1500);
         for n in 0..1_500u32 {
             if n == 300 {
                 let old = doc.clone();
@@ -151,9 +153,11 @@ fn settings_are_laid_while_it_plays() -> Result<()> {
                 hosts.lay(&old, &doc, &places, &[vec![]]);
             }
             let mut audio = [[0.5; 2]; BLOCK];
+            // A descheduled test thread cannot deliver past callbacks. Keep
+            // the next deadline relative to this actual block, including block 0.
+            let due = Instant::now() + period;
             plays.run(&mut audio);
             heard.push(audio);
-            let due = start + Duration::from_secs_f64(f64::from(n * BLOCK as u32) / 48_000.);
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
         // What comes out first is silence, for as long as it is late.
