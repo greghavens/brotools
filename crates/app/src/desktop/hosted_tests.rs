@@ -1105,6 +1105,13 @@ fn hosted_peer_keeps_static_balance_alone_or_with_trim_in_either_order() -> Resu
     verify_hosted_pair(&[1, 2], 0, true, Peer::BalanceFirst)
 }
 #[test]
+fn hosted_peer_keeps_balance_ramps_and_held_positions() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, true, Peer::Pan)?;
+    verify_hosted_pair(&[2, 1], 1, true, Peer::Pan)?;
+    verify_hosted_pair(&[1, 2], 0, false, Peer::PanLast)?;
+    verify_hosted_pair(&[1, 2], 1, false, Peer::PanFirstSeek)
+}
+#[test]
 fn moving_trim_follows_the_uninterrupted_gain_on_either_hosted_peer() -> Result<()> {
     verify_hosted_pair(&[2, 1], 0, true, Peer::Moving)?;
     verify_hosted_pair(&[1, 2], 1, true, Peer::Switches)?;
@@ -1121,6 +1128,9 @@ enum Peer {
     BalanceFirst,
     BalanceLast,
     BalanceSeek,
+    Pan,
+    PanLast,
+    PanFirstSeek,
     Moving,
     Switches,
     Seeking,
@@ -1131,15 +1141,20 @@ fn verify_hosted_pair(
     replace_and_remove: bool,
     peer: Peer,
 ) -> Result<()> {
-    let peer_trim = !matches!(peer, Peer::Plain | Peer::BalanceOnly);
+    let panning = matches!(peer, Peer::Pan | Peer::PanLast | Peer::PanFirstSeek);
+    let peer_trim = !matches!(peer, Peer::Plain | Peer::BalanceOnly | Peer::Pan);
     // Use exact stereo multipliers independent of either effect.
     let balance = match peer {
-        Peer::BalanceFirst | Peer::BalanceSeek => Some((-0.625, [1., 0.375], true)),
-        Peer::BalanceOnly | Peer::BalanceLast => Some((0.375, [0.625, 1.], false)),
+        Peer::BalanceFirst | Peer::BalanceSeek | Peer::PanFirstSeek => {
+            Some((-0.625, [1., 0.375], true))
+        }
+        Peer::BalanceOnly | Peer::BalanceLast | Peer::Pan | Peer::PanLast => {
+            Some((0.375, [0.625, 1.], false))
+        }
         _ => None,
     };
     const SEEK: usize = 25_889;
-    let seeking = matches!(peer, Peer::Seeking | Peer::BalanceSeek);
+    let seeking = matches!(peer, Peer::Seeking | Peer::BalanceSeek | Peer::PanFirstSeek);
     let switches = matches!(peer, Peer::Switches | Peer::Seeking);
     let moving = peer == Peer::Moving || switches;
     const SHIFT: usize = 317;
@@ -1213,6 +1228,17 @@ fn verify_hosted_pair(
             if let Some((position, _, first)) = balance {
                 let mut pan = Insert::new("balance");
                 pan.params.insert("position".into(), position);
+                if panning {
+                    // Alternating ramps and holds do not line up with either clock.
+                    let points = (0..1024)
+                        .map(|n| brotools_engine::GainPoint {
+                            frame: n * 251,
+                            gain: if n % 2 == 0 { 0.125 } else { 0.875 },
+                            step: n % 2 == 1,
+                        })
+                        .collect::<Vec<_>>();
+                    pan.moves.insert("position".into(), points.into());
+                }
                 slots.insert(slots.len() - usize::from(first), pan);
             }
             Ok([peer].into())
@@ -1273,7 +1299,7 @@ fn verify_hosted_pair(
     desk.studio.run(Action::Play)?;
     assert!(hosts.iter().all(|h| !h.statuses()[0].is_processing()));
     desk.until("processed backing", |s| s.cursor > 8192);
-    if moving {
+    if moving || panning {
         // Keep the replacement's start off the 32-frame automation grid.
         desk.rig.turn(
             |out, time, now| {
@@ -1292,7 +1318,7 @@ fn verify_hosted_pair(
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    let shorter_ride = moving && counts[1 - target] < count;
+    let shorter_ride = (moving || panning) && counts[1 - target] < count;
     assert!(desk.studio.hosted_edit(&append).is_some());
     if balance.is_some() {
         let other = 1 - target;
@@ -1495,7 +1521,7 @@ fn verify_hosted_pair(
         let delay =
             *counts.iter().max().unwrap() * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
         let start = old.reached() as usize - delay;
-        if moving {
+        if moving || panning {
             assert_eq!(start % 32, 13);
         }
         assert!(desk.studio.change_chain(target, change)?);
@@ -1566,7 +1592,15 @@ fn verify_hosted_pair(
                 let reference = match &uninterrupted {
                     Some(frames) => frames[at],
                     None => [0, 1].map(|i| {
-                        let scale = balance.map_or(1., |(_, factors, _)| factors[i]);
+                        let scale = if panning {
+                            // Position rises from -0.75 to 0.75 over 251
+                            // frames, then holds until the next jump.
+                            let x = (at % 502).min(251) as f32;
+                            let pos = -0.75 + 1.5 * x / 251.;
+                            [1. - pos.max(0.), 1. + pos.min(0.)][i]
+                        } else {
+                            balance.map_or(1., |(_, factors, _)| factors[i])
+                        };
                         let a = expected[i] * gain;
                         let b = second[i] * second_gain;
                         if target == 0 {
@@ -1613,7 +1647,7 @@ fn verify_hosted_pair(
             heard
         };
         eprintln!(
-            "Verified {verified} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, Balance {}, {name} on {target}",
+            "Verified {verified} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, Balance {}, ride {panning}, {name} on {target}",
             balance.is_some()
         );
         // Desk polls playback without App::update. Follow the window's
@@ -1648,7 +1682,11 @@ fn verify_hosted_pair(
             .unwrap();
         let slot = &desk.studio.doc.as_ref().unwrap().tracks[other].inserts[index];
         let mut changed = slot.clone();
-        changed.params.clear();
+        if panning {
+            changed.moves.clear();
+        } else {
+            changed.params.clear();
+        }
         let mut edited = desk.studio.doc.clone().unwrap();
         edited.tracks[target].inserts.push(Insert::new("trim"));
         assert!(desk.studio.hosted_edit(&edited).is_some());
