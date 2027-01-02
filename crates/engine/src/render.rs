@@ -114,6 +114,8 @@ pub(super) struct Job {
     pub input_offset: i64,
     /// Print only direct inputs with this offset, including zero.
     pub split: bool,
+    /// A final Down Mixer leaves only the front pair for Track Bounce.
+    pub front_only: bool,
 }
 impl Job {
     pub fn new(track: usize, inserts: usize) -> Self {
@@ -133,6 +135,7 @@ impl Job {
             exact: true,
             input_offset: 0,
             split: false,
+            front_only: false,
         }
     }
 }
@@ -592,9 +595,12 @@ impl Session {
         let exits = (0..pairs).filter(|_| track.routing.wide.is_some());
         let exits = exits.map(|k| MOST_OUTPUTS + (k + 1) * surround::PAIRS);
         let exits = exits.collect::<Vec<_>>();
+        // Read all the exits, even when only the front is expected to
+        // remain. Never silently discard a signal from any other channel.
+        let printed = if job.front_only { 1 } else { pairs };
         let mut tape = Tape {
             root,
-            pairs,
+            pairs: printed,
             rate: doc.sample_rate,
             whole: job.whole,
             // Plug-ins can sound without a clip to play.
@@ -663,13 +669,16 @@ impl Session {
                             let own = all.find(|o| o.0 == *exit).map(|o| o.1[n]);
                             *x = own.ok_or("a pair of channels is missing")?;
                         }
-                        tape.take(at, &frame)?;
+                        if frame[printed..].iter().any(|pair| *pair != [0.;2]) {
+                            return Err("Audio remains outside the front pair. Use Bounce Mix for all channels.".into());
+                        }
+                        tape.take(at, &frame[..printed])?;
                     }
                     Ok(())
                 },
             )?;
         }
-        let silence = vec![[0.; 2]; pairs];
+        let silence = vec![[0.; 2]; printed];
         for at in sounds.max(begin)..end {
             if at.is_multiple_of(BLOCK as u64) {
                 progress((at - from) as f32 / all)?;
