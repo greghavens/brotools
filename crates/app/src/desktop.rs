@@ -1211,6 +1211,11 @@ impl Studio {
             && (!self.rack.editing_chain
                 || Self::native_chain(&doc)
                 || self.rack.serial_chain && self.ready_chain(&doc));
+        let append = if carry && self.rack.serial_chain {
+            self.hosted_append(&doc)
+        } else {
+            None
+        };
         // Nothing can fail from here on.
         self.hosts.install(plugs);
         match replaces {
@@ -1358,6 +1363,13 @@ impl Studio {
                     .as_ref()
                     .is_ok_and(|(p, _)| self.rack.serial_chain || p.ready())
         });
+        // Keep serial follow as the default. Only the independently
+        // hosted pair can use the same warm-up as an all-native edit.
+        if let (Some(pair), Some(Ok((player, _)))) = (append, &next)
+            && pair.independent(player)
+        {
+            self.rack.serial_chain = false;
+        }
         // Once it is over it moves no more, so where it got to is read after.
         let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
         let rolls = self.playback.as_ref().is_some_and(rolling);

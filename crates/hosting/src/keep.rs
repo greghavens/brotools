@@ -208,6 +208,14 @@ impl Status {
     pub(crate) fn is_ready(&self) -> bool {
         self.ready.load(Relaxed)
     }
+    /// A ready helper has been fed blocks here and the client is still
+    /// active. State alone also reports Running before a helper starts.
+    pub fn is_processing(&self) -> bool {
+        self.is_ready()
+            && self.state() == State::Running
+            && !self.rests()
+            && self.now.load(Relaxed) != 0
+    }
     /// The callback has heard the unprocessed signal for one block.
     pub(crate) fn miss(&self) {
         self.missed.fetch_add(1, Relaxed);

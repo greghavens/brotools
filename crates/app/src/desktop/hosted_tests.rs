@@ -327,6 +327,9 @@ fn a_save_goes_on_without_one_that_is_off() -> Result<()> {
             .is_some_and(|s| s.state() == State::Off)
     });
     desk.look();
+    let mut append = desk.studio.doc.clone().unwrap();
+    append.tracks[0].inserts.push(Insert::new("trim"));
+    assert!(desk.studio.hosted_append(&append).is_none());
     assert!(
         desk.studio
             .hosts
@@ -1022,6 +1025,86 @@ fn new_effects_join_running_playback() -> Result<()> {
     Ok(())
 }
 #[test]
+fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Result<()> {
+    use crate::desktop::plugins::Change;
+    use std::sync::atomic::Ordering::Acquire;
+    let (mut desk, plugs) = Desk::hosting_long(&["test/half"])?;
+    desk.studio.arrange("Repeat reference audio", |doc| {
+        let clips = &mut doc.tracks[0].clips;
+        let first = clips[0].clone();
+        for n in 1..5 {
+            clips.push(brotools_engine::Clip {
+                start: n * first.frames,
+                ..first.clone()
+            });
+        }
+        Ok(())
+    })?;
+    let host = desk.opened(&plugs, 0);
+    desk.studio.run(Action::Play)?;
+    assert!(!host.statuses()[0].is_processing());
+    desk.until("half-level backing", |s| s.cursor > 8192);
+    let mut append = desk.studio.doc.clone().unwrap();
+    append.tracks[0].inserts.push(Insert::new("trim"));
+    plugs.still(true);
+    assert!(desk.studio.hosted_append(&append).is_none());
+    plugs.still(false);
+    assert!(desk.studio.hosted_append(&append).is_some());
+    append.tracks[0].inserts[1] = Insert::new("drums");
+    assert!(desk.studio.hosted_append(&append).is_none());
+    let old = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+    let first = host.statuses()[0].clone();
+    let delay = brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
+    let start = old.reached() as usize - delay;
+    assert!(desk.studio.change_chain(0, Change::Add("trim"))?);
+    let new = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+    assert!(!Arc::ptr_eq(&new, &old));
+    let clients = host.statuses();
+    assert_eq!(clients.len(), 2);
+    assert!(Arc::ptr_eq(&first, &clients[0]) && !Arc::ptr_eq(&first, &clients[1]));
+    let mut heard = 0;
+    let mut joined = 0;
+    while joined < 8 {
+        assert!(heard < 4 * RATE as usize, "replacement never started");
+        let out = desk.rig.turn(
+            |out, time, now| {
+                desk.ends
+                    .borrow_mut()
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .render(out, time, now)
+            },
+            |_, _, _| {},
+        );
+        for frame in out.chunks_exact(4) {
+            let expected = desk.music[(start + heard) % desk.music.len()];
+            assert!(
+                (frame[0] - expected[0] * 0.5).abs() < 1e-6
+                    && (frame[1] - expected[1] * 0.5).abs() < 1e-6,
+                "callback frame {heard} at {start}: {:?} expected half of {expected:?}",
+                &frame[..2]
+            );
+            heard += 1;
+        }
+        if new.begun.load(Acquire) {
+            joined += 1;
+        }
+        desk.poll();
+        desk.look();
+        thread::sleep(Duration::from_millis(6));
+    }
+    assert_eq!(new.reached() as usize, start + heard + delay);
+    eprintln!("Verified {heard} consecutive stereo frames across the hosted handoff");
+    assert_eq!(clients[1].missed(), 0);
+    // The UI usually sweeps the finished renderer from poll_ears.
+    desk.studio.open_out(RATE)?.sweep();
+    assert_eq!(host.statuses().len(), 1);
+    assert!(Arc::ptr_eq(&host.statuses()[0], &clients[1]));
+    Ok(())
+}
+
+#[test]
 fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()> {
     use crate::desktop::plugins::Change;
     let (mut desk, plugs) = Desk::hosting_long(&["test/half", "test/half"])?;
@@ -1032,6 +1115,9 @@ fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()>
     desk.until("both hosted inserts playing", |s| {
         s.cursor > 4096 && !first.statuses().is_empty() && !second.statuses().is_empty()
     });
+    let mut append = desk.studio.doc.clone().unwrap();
+    append.tracks[0].inserts.push(Insert::new("trim"));
+    assert!(desk.studio.hosted_append(&append).is_none());
     for edit in [
         Change::Add("trim"),
         Change::Swap(0, 1),
