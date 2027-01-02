@@ -282,6 +282,12 @@ impl Location {
     }
 }
 
+// A direct master route can still carry the speaker pair of a committed
+// surround bus. Only omit routing when no channel assignment would be lost.
+fn plain_routing(routing: &Routing) -> bool {
+    routing.direct() && routing.pair.is_none() && routing.wide.is_none()
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Track {
@@ -291,7 +297,7 @@ pub struct Track {
     pub origin: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub take: Option<Take>,
-    #[serde(default, skip_serializing_if = "Routing::direct")]
+    #[serde(default, skip_serializing_if = "plain_routing")]
     pub routing: Routing,
     #[serde(default, skip_serializing_if = "<[GainPoint]>::is_empty")]
     pub gain_points: Arc<[GainPoint]>,
