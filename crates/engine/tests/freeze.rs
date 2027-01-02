@@ -2928,7 +2928,7 @@ fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -
         let before = b.doc.clone();
         assert_eq!(b.doc.split_commit_count(&options), Some(2));
         assert_eq!(b.doc.bus_input_commit(&options), Some((vec![1, 4], 2)));
-        for n in [0, 1, 3, 4] {
+        for n in 0..5 {
             b.doc.tracks[n].inserts.push(stepped(
                 "speakertrim",
                 "r_level",
