@@ -340,6 +340,13 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
     assert!(made.retire().is_empty() && made.originals[0].exists());
     made.used.set(true);
     assert!(!made.retire().is_empty() && made.originals[0].exists());
+    made.files.push(make("kept.wav")?);
+    assert!(made.retire().is_empty());
+    assert!(!made.originals[0].exists() && made.files[0].exists());
+    made.originals = vec![make("changed.wav")?];
+    std::fs::write(&*made.originals[0], b"new content")?;
+    assert!(!made.retire().is_empty());
+    assert_eq!(std::fs::read(&*made.originals[0])?, b"new content");
     let mut copy = first[0].clone();
     copy.start = 0;
     copy.offset = 3000;
