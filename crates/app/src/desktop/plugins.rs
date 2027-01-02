@@ -42,6 +42,10 @@ impl RetainedEffect {
         Arc::ptr_eq(first, &self.first)
             && !Arc::ptr_eq(first, second)
             && first.is_processing()
+            // No samples have entered the successor yet. Renderer::prime
+            // waits for player readiness before feeding all its helpers.
+            // An already processing second client belongs to another mix.
+            && !second.is_processing()
             && clients.iter().all(|s| Self::healthy(s))
             && !self.host.is_shown()
             && !self.host.is_outdated()
@@ -736,21 +740,14 @@ impl Studio {
         let mut delay = 0usize;
         for (old, current) in t.inserts.iter().zip(kept) {
             let f = old.foreign.as_ref()?;
-            let saved = current.foreign.as_ref()?;
-            if f.instance != saved.instance
-                || f.format != saved.format
-                || f.id != saved.id
-                || [old, current].iter().any(|i| {
-                    i.bypass
-                        || !i.moves.is_empty()
-                        || i.key.is_some()
-                        || i.hardware.is_some()
-                        || i.outside.is_some()
-                })
+            if old != current
+                || old.bypass
+                || !old.moves.is_empty()
+                || old.key.is_some()
+                || old.hardware.is_some()
+                || old.outside.is_some()
                 || f.instrument
-                || saved.instrument
                 || !f.automated.is_empty()
-                || !saved.automated.is_empty()
                 || !plugs.is_open(f.instance)
             {
                 return None;
