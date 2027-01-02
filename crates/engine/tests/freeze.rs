@@ -2185,6 +2185,70 @@ fn freezing_inputs_preserves_mixed_delays_on_a_processed_bus() -> Result<()> {
     Ok(())
 }
 #[test]
+fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
+    for (pre, muted, both) in [
+        (true, true, false),
+        (false, false, false),
+        (true, false, true),
+    ] {
+        let mut b = Bench::new(48_000, &[("Dry", 1), ("Stem", 2)])?;
+        let mut bus = Track::auxiliary("Return".into());
+        bus.inserts
+            .push(with("comp", &[("threshold", -26.), ("ratio", 5.)]));
+        b.doc.tracks.push(bus);
+        let a = &mut b.doc.tracks[0];
+        a.clips[0].start = 3000;
+        a.mute = muted;
+        a.gain = 0.5;
+        a.inserts.push(with("trim", &[("gain", -4.)]));
+        a.routing.sends.push(send("Return", 0.63, pre));
+        if both {
+            a.routing.sends.push(send("Return", 0.25, !pre));
+        }
+        b.doc.tracks[1].clips[0].start = 5100;
+        b.doc.tracks[1].routing.output = Some("Return".into());
+        for (i, offset) in [100, -50, 300].into_iter().enumerate() {
+            b.doc.set_delay(
+                i,
+                DelayProps {
+                    offset,
+                    ..Default::default()
+                },
+            )?;
+        }
+        let inputs = b.doc.freezable_bus_inputs(2).unwrap();
+        assert_eq!(inputs, [0, 1]);
+        let before = b.doc.clone();
+        b.doc.tracks[0]
+            .routing
+            .sends
+            .last_mut()
+            .unwrap()
+            .gain_points = line(&[(0, 0.3), (6000, 1.)]);
+        assert_eq!(b.doc.freezable_bus_inputs(2), None);
+        b.doc = before.clone();
+        b.doc.tracks.push(Track::auxiliary("Other".into()));
+        b.doc.tracks[0].routing.sends.push(send("Other", 1., true));
+        assert_eq!(b.doc.freezable_bus_inputs(2), None);
+        b.doc = before.clone();
+        let live = b.play(1.2)?;
+        assert!(live[3200..4900].iter().flatten().any(|s| s.abs() > 0.01));
+        let loops = heard_in_loop(&b)?;
+        b.freeze(&[(0, None), (1, None)])?;
+        b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+        assert_eq!(b.doc.tracks[2], before.tracks[2]);
+        assert_eq!(
+            b.doc.tracks[0].routing.sends,
+            before.tracks[0].routing.sends
+        );
+        alike(&live, &b.play(1.2)?);
+        alike(&loops, &heard_in_loop(&b)?);
+        b.doc.unfreeze_tracks(&BTreeSet::from([0, 1]));
+        assert_eq!(b.doc, before);
+    }
+    Ok(())
+}
+#[test]
 fn split_commit_keeps_mixed_input_delays_across_loop_turns() -> Result<()> {
     for (a, other, bus, source) in [
         (100, 0, 0, CommitSource::Inactive),
