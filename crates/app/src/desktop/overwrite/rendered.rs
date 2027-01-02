@@ -34,6 +34,7 @@ struct Lane {
     track: usize,
     owner: usize,
     partner: Option<usize>,
+    partner_owner: Option<usize>,
     take: Option<Take>,
     playlist: Option<u32>,
     current: Option<u32>,
@@ -44,13 +45,12 @@ impl Lane {
         let lane = doc.tracks.get(track)?;
         if lane.frozen.is_some()
             || !lane.props.groups.is_empty()
-            || lane
-                .take
-                .is_some_and(|p| p.side != 0 && (p.side > 2 || p.lane != 0 || lane.props.aside))
+            || lane.take.is_some_and(|p| p.side > 2)
         {
             return None;
         }
         let owner = if lane.props.aside {
+            lane.props.playlist?;
             let take = lane.take.filter(|p| p.lane != 0)?;
             let main = Some(Take { lane: 0, ..take });
             let mut matching = doc
@@ -89,7 +89,7 @@ impl Lane {
                 .filter(|(_, t)| t.take == other);
             let (index, peer) = matches.next()?;
             if matches.next().is_some()
-                || peer.props.aside
+                || peer.props.aside != lane.props.aside
                 || peer.props.playlist != lane.props.playlist
                 || peer.frozen.is_some()
                 || peer.props.real_time
@@ -103,9 +103,18 @@ impl Lane {
         } else {
             None
         };
+        // The inactive pair must still belong to a complete, editable
+        // main pair. Its owners, not the hidden lanes, may be recording.
+        let partner_owner = if lane.props.aside && partner.is_some() {
+            // The owner is necessarily a main track, so this terminates.
+            Some(Self::resolve(doc, owner)?.partner?)
+        } else {
+            partner
+        };
         Some(Self {
             track,
             partner,
+            partner_owner,
             owner,
             take: lane.take,
             playlist: lane.props.playlist,
@@ -241,7 +250,9 @@ impl Rendered {
         let lanes = doc.tracks.iter().enumerate().filter_map(|(t, track)| {
             let lane = Lane::resolve(&doc, t)?;
             (!recording.contains(&lane.owner)
-                && lane.partner.is_none_or(|peer| !recording.contains(&peer)))
+                && lane
+                    .partner_owner
+                    .is_none_or(|peer| !recording.contains(&peer)))
             .then_some((Some(lane), &track.clips))
         });
         let mut by_media = BTreeMap::<PathBuf, Vec<usize>>::new();
@@ -340,7 +351,7 @@ impl Rendered {
                 .ok_or("missing warp length")?
                 .frames;
             let entry = pairs
-                .entry((take.group, change.index))
+                .entry((take.group, take.lane, change.index))
                 .or_insert([None, None]);
             entry[usize::from(take.side - 1)] = Some(length);
         }
@@ -448,6 +459,91 @@ impl Rendered {
                 skipped.issue.is_none() && skipped.changes.is_empty() && skipped.files.is_empty()
             );
         }
+        drop(ready);
+        assert!(pending.iter().all(|p| !p.exists()));
+
+        let mut lists = before.clone();
+        lists.new_playlists(&[1].into(), None, true)?;
+        let source = lists
+            .tracks
+            .iter()
+            .position(|t| t.name == before.tracks[3].name)
+            .unwrap();
+        let inside = BTreeSet::from([source]);
+        let woven = Woven::from([(source, woven.into_values().next().unwrap())]);
+        let prepare = |d, tracks: &BTreeSet<usize>| {
+            Self::prepare(d, &woven, tracks, project, &Reserved::default())
+        };
+        let main = [1, 2].map(|side| {
+            lists
+                .tracks
+                .iter()
+                .position(|t| {
+                    t.take
+                        == Some(Take {
+                            group: 7,
+                            lane: 0,
+                            side,
+                        })
+                })
+                .unwrap()
+        });
+        let aside = main.map(|t| {
+            lists
+                .playlists(t)
+                .into_iter()
+                .find(|p| p.lane != t)
+                .unwrap()
+                .lane
+        });
+        let ready = prepare(lists.clone(), &inside);
+        assert_eq!((ready.changes.len(), ready.files.len()), (4, 2));
+        let pending = ready
+            .files
+            .iter()
+            .map(|f| f.to_path_buf())
+            .collect::<Vec<_>>();
+        let mut switched = lists.clone();
+        switched.choose_playlist(main[1], aside[1])?;
+        let unchanged = switched.clone();
+        assert!(ready.stage(&mut switched, &inside).is_err());
+        assert_eq!(switched, unchanged);
+        for side in [0, 1] {
+            let mut grouped = lists.clone();
+            grouped.tracks[main[side]].props.groups.insert(1);
+            assert!(prepare(grouped, &inside).changes.is_empty());
+            assert!(
+                prepare(lists.clone(), &[source, main[side]].into())
+                    .changes
+                    .is_empty()
+            );
+            let mut blocked = lists.clone();
+            blocked.tracks[aside[side]].clips[0].props.lock.edit = true;
+            let batch = prepare(blocked, &inside);
+            assert_eq!(batch.changes.len(), 2);
+            assert!(
+                batch
+                    .changes
+                    .iter()
+                    .all(|c| main.contains(&c.lane.unwrap().track))
+            );
+        }
+        let mut next = lists.clone();
+        assert!(ready.stage(&mut next, &inside)?);
+        for (primary, hidden) in main.into_iter().zip(aside) {
+            let a = &next.tracks[primary].clips[0];
+            let b = &next.tracks[hidden].clips[0];
+            assert_eq!(a.media, b.media);
+            assert_eq!(a.props.warp, b.props.warp);
+            assert_ne!(b.media, lists.tracks[hidden].clips[0].media);
+            assert_eq!(next.tracks[hidden].take, lists.tracks[hidden].take);
+            assert_eq!(
+                next.tracks[hidden].props.playlist,
+                lists.tracks[hidden].props.playlist
+            );
+        }
+        next.choose_playlist(main[0], aside[0])?;
+        next.audition(project, &mut MediaPool::default())?;
         drop(ready);
         assert!(pending.iter().all(|p| !p.exists()));
         Ok(())
