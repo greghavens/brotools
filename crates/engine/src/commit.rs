@@ -91,15 +91,16 @@ impl Track {
         }
         let path = match self.routing.sends.as_slice() {
             [] => self.routing.output.as_ref() == Some(&bus.name),
-            [send] => {
+            sends => {
                 self.routing.output.is_none()
-                    && send.bus == bus.name
-                    && !send.rides()
-                    && send.surround.is_none()
-                    && send.still.is_none()
-                    && send.suspended.is_empty()
+                    && sends.iter().all(|send| {
+                        send.bus == bus.name
+                            && !send.rides()
+                            && send.surround.is_none()
+                            && send.still.is_none()
+                            && send.suspended.is_empty()
+                    })
             }
-            _ => false,
         };
         path && bus.routing.output.is_none()
             && self.only_static_trim()
