@@ -26,6 +26,23 @@ impl Drop for Rendered {
     }
 }
 
+// Track groups and clip groups are separate. Recheck both at handoff.
+fn eligible(track: &brotools_engine::Track, clip: &Clip) -> bool {
+    track.frozen.is_none()
+        && !track.props.aside
+        && !track.props.real_time
+        && track.props.groups.is_empty()
+        && track.take.is_none_or(|p| p.side == 0 && p.lane == 0)
+        && clip.props.groups.is_empty()
+        && !clip.props.lock.edit
+        && !clip.props.lock.time
+        && clip
+            .props
+            .warp
+            .as_ref()
+            .is_some_and(|w| w.live.is_none() && track.props.elastic == Some(w.how))
+}
+
 impl Rendered {
     pub(in crate::desktop) fn prepare(
         doc: Session,
@@ -60,23 +77,18 @@ impl Rendered {
         let root = project.parent().ok_or("no session folder")?;
         let mut places = Vec::new();
         for (t, track) in doc.tracks.iter_mut().enumerate() {
-            if recording.contains(&t)
-                || track.frozen.is_some()
-                || track.props.aside
-                || track.props.real_time
-                || track.take.is_some_and(|p| p.side != 0 || p.lane != 0)
-            {
+            if recording.contains(&t) {
                 continue;
             }
-            for (i, c) in track.clips.iter_mut().enumerate() {
+            for i in 0..track.clips.len() {
+                if !eligible(track, &track.clips[i]) {
+                    continue;
+                }
+                let c = &mut track.clips[i];
                 let Some(warp) = c.props.warp.as_ref() else {
                     continue;
                 };
-                if warp.live.is_some()
-                    || c.media == warp.media
-                    || track.props.elastic != Some(warp.how)
-                    || c.right.is_some() != warp.right.is_some()
-                {
+                if c.media == warp.media || c.right.is_some() != warp.right.is_some() {
                     continue;
                 }
                 // The existing render supplies playback length, while all
@@ -162,12 +174,10 @@ impl Rendered {
             || self.files.iter().any(|f| !f.ours(f))
             || self.changes.iter().any(|c| {
                 doc.tracks.get(c.track).is_none_or(|track| {
-                    track.frozen.is_some()
-                        || track.props.real_time
-                        || track.props.aside
-                        || track.take.is_some_and(|p| p.side != 0 || p.lane != 0)
-                        || track.props.elastic != c.before.props.warp.as_ref().map(|w| w.how)
-                        || track.clips.get(c.index) != Some(&c.before)
+                    track
+                        .clips
+                        .get(c.index)
+                        .is_none_or(|clip| clip != &c.before || !eligible(track, clip))
                 })
             })
         {
@@ -181,5 +191,61 @@ impl Rendered {
 
     pub(in crate::desktop) fn keep(&self) {
         self.kept.set(true);
+    }
+}
+
+#[cfg(test)]
+impl Rendered {
+    pub(in crate::desktop) fn check_refusals(
+        before: &Session,
+        fresh: &Clip,
+        project: &Path,
+    ) -> Result<()> {
+        let old = before.tracks[1].clips[0].clone();
+        let made = Made {
+            layout: Some(Layout::Mono),
+            files: Vec::new(),
+            originals: Vec::new(),
+            used: Cell::new(false),
+        };
+        let woven = Woven::from([(1, (old, Ok((fresh.clone(), made))))]);
+        let inside = BTreeSet::from([1]);
+        let prepare = |doc| Self::prepare(doc, &woven, &inside, project, &Reserved::default());
+        let ready = prepare(before.clone());
+        assert_eq!(ready.changes.len(), 1);
+        assert_eq!(ready.files.len(), 1);
+        let pending = ready.files[0].to_path_buf();
+        for linked in [true, false] {
+            let mut doc = before.clone();
+            if linked {
+                for (t, side) in [(2, 1), (3, 2)] {
+                    doc.tracks[t].take = Some(brotools_engine::Take {
+                        group: 7,
+                        lane: 0,
+                        side,
+                    });
+                }
+            } else {
+                let group = brotools_engine::Group {
+                    id: 1,
+                    name: "Play".into(),
+                    edit: true,
+                    edit_on: true,
+                    ..doc.group(0).unwrap()
+                };
+                doc.put_group(group, &[0, 2].into(), None, true)?;
+            }
+            let untouched = doc.clone();
+            assert!(ready.stage(&mut doc, &inside).is_err());
+            assert_eq!(doc, untouched);
+            let skipped = prepare(doc);
+            assert!(
+                skipped.issue.is_none() && skipped.files.is_empty() && skipped.changes.is_empty()
+            );
+        }
+        assert!(ready.stage(&mut before.clone(), &BTreeSet::new()).is_err());
+        drop(ready);
+        assert!(!pending.exists());
+        Ok(())
     }
 }
