@@ -569,32 +569,12 @@ pub(super) fn import(
                     {
                         return Err("mono slot channel selection requires continuous edits".into());
                     }
-                    // A nested split must cover the entire top-level edit.
-                    // Otherwise a second event or filler could be lost.
                     let inner = sources
                         .iter()
                         .filter_map(|s| s.nested_side.as_ref())
                         .find(|side| side.width > 2);
                     let width = inner.map_or(references.len(), |side| side.width);
                     let wide = width > 2;
-                    if let Some(first_side) = inner {
-                        if sources.len() != width {
-                            return Err("multiple edits in nested AAF split".into());
-                        }
-                        for (i, source) in sources.iter().enumerate() {
-                            let Some(channel) = &source.nested_side else {
-                                return Err("incomplete nested AAF split".into());
-                            };
-                            if channel.index != i
-                                || channel.width != width
-                                || channel.mob != first_side.mob
-                                || source.at != 0
-                                || source.frames != units(frames, hz, source.rate)?
-                            {
-                                return Err("partial or mixed nested AAF split".into());
-                            }
-                        }
-                    }
                     let width = if wide { width } else { 1 };
                     if *split_width.get_or_insert(width) != width {
                         return Err("inconsistent AAF mono group width within one track".into());
@@ -612,31 +592,65 @@ pub(super) fn import(
                         warnings.push(format!("Split {} into {width} numbered mono tracks in source channel order. Each starts muted and centered. Set routing and pan before unmuting.",track.name));
                     }
                     if wide && side == 0 {
-                        let (source_mob_id_le, source_slots) = if let Some(inner) = inner {
-                            (
-                                inner.mob,
-                                sources
-                                    .iter()
-                                    .filter_map(|s| s.nested_side.as_ref().map(|c| c.slot))
-                                    .collect(),
-                            )
-                        } else {
-                            (
-                                part.id(0x1101)?,
-                                references
-                                    .iter()
-                                    .map(|r| r.number(0x1102))
-                                    .collect::<Result<_>>()?,
-                            )
-                        };
                         let project_rate = rate.unwrap_or(sources[0].rate);
-                        splits.push(SplitEdit {
-                            composition_slot: slot.info.number(0x4801)?,
-                            source_mob_id_le,
-                            source_slots,
-                            output_tracks: (1..=width).map(|n| tracks.len() + n).collect(),
-                            start: units(start, hz, project_rate)?,
-                        });
+                        let first_frame = units(start, hz, project_rate)?;
+                        let mut report = |mob, slots, at| {
+                            splits.push(SplitEdit {
+                                composition_slot: slot.info.number(0x4801)?,
+                                source_mob_id_le: mob,
+                                source_slots: slots,
+                                output_tracks: (1..=width).map(|n| tracks.len() + n).collect(),
+                                start: first_frame
+                                    .checked_add(at)
+                                    .ok_or("AAF split position overflow")?,
+                            });
+                            Ok::<(), Box<dyn std::error::Error>>(())
+                        };
+                        if inner.is_some() {
+                            // Filler generates no source. Require continuous groups and
+                            // account for every channel before writing a split report.
+                            let mut next = 0;
+                            for event in sources.chunks(width) {
+                                let first = event[0]
+                                    .nested_side
+                                    .as_ref()
+                                    .ok_or("mixed nested AAF split")?;
+                                let length = units(event[0].frames, event[0].rate, project_rate)?;
+                                let mut slots = Vec::with_capacity(width);
+                                for (i, source) in event.iter().enumerate() {
+                                    let channel = source
+                                        .nested_side
+                                        .as_ref()
+                                        .ok_or("missing nested AAF split channel")?;
+                                    if channel.index != i
+                                        || channel.width != width
+                                        || channel.mob != first.mob
+                                        || units(source.at, source.rate, project_rate)? != next
+                                        || units(source.frames, source.rate, project_rate)?
+                                            != length
+                                    {
+                                        return Err("partial or mixed nested AAF split".into());
+                                    }
+                                    slots.push(channel.slot);
+                                }
+                                if slots.len() != width || length == 0 {
+                                    return Err("incomplete nested AAF split".into());
+                                }
+                                report(first.mob, slots, next)?;
+                                next = next
+                                    .checked_add(length)
+                                    .ok_or("nested AAF split duration overflow")?;
+                            }
+                            if next != units(frames, hz, project_rate)? {
+                                return Err("incomplete nested AAF split".into());
+                            }
+                        } else {
+                            let slots = references
+                                .iter()
+                                .map(|r| r.number(0x1102))
+                                .collect::<Result<_>>()?;
+                            report(part.id(0x1101)?, slots, 0)?;
+                        }
                     }
                     let mut nested_left = None;
                     for Source {
@@ -682,6 +696,12 @@ pub(super) fn import(
                             }
                         };
                         if wide {
+                            // Each edit needs distinct channel recordings. The
+                            // same sources may be reused after a cut.
+                            if nested_side.as_ref().is_some_and(|c| c.index == 0) {
+                                recordings.clear();
+                                filenames.clear();
+                            }
                             let source = &files.assets[original];
                             if mob.slots.len() != 1
                                 || slot_id == 0
