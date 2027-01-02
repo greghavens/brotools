@@ -203,9 +203,8 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
         .iter()
         .position(|x| *x == -0.375)
         .expect("second note");
-    let first_end = start
-        .checked_sub((on - release) as usize)
-        .expect("full silent interval");
+    let first_end = 8192 + brotools_hosting::LEAD * BLOCK;
+    assert_eq!(start, first_end + (on - release) as usize);
     eprintln!(
         "First release {first_end}, next onset {start}, duration {} frames",
         off - on
