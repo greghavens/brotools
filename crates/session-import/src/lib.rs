@@ -364,15 +364,17 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
         let has_data = fields.iter().skip(2).any(|v| !v.is_empty());
         let event = event_rows && has_data;
         let title = !has_data && matches!(key.as_str(), "TRACK NAME" | "SESSION NAME");
+        // A comment can also contain a column label. If a timing cell
+        // starts with a digit, let the event parser validate every field.
+        let timed = event
+            && columns.iter().zip(&fields).any(|(heading, cell)| {
+                matches!(heading.as_str(), "START TIME" | "END TIME" | "DURATION")
+                    && cell.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            });
         let names = fields.iter().map(|v| label(v)).collect::<Vec<_>>();
-        let start = names.iter().any(|x| x == "START TIME");
-        let file = names.iter().any(|x| x == "FILE NAME" || x == "SOURCE FILE");
-        if !title
-            && (!event || start || file)
-            && names.iter().any(|x| x == "CLIP NAME" || x == "REGION NAME")
-        {
-            event_rows = start;
-            clip_rows = !event_rows && file;
+        if !title && !timed && names.iter().any(|x| x == "CLIP NAME" || x == "REGION NAME") {
+            event_rows = names.iter().any(|x| x == "START TIME");
+            clip_rows = !event_rows && names.iter().any(|x| x == "FILE NAME" || x == "SOURCE FILE");
             if !clip_rows && !event_rows {
                 return Err(format!("line {number}: unknown clip table").into());
             }
