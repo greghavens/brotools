@@ -281,12 +281,11 @@ fn undo_or_a_replacement_player_cancels_the_pending_handoff() -> Result<()> {
     // the old entry. Observe that result before dispatching it.
     std::fs::write(undone.dir.path().join("release"), [])?;
     let since = Instant::now();
-    while !pending.is_open(stale) {
-        assert!(
-            since.elapsed() < LIMIT && pending.is_asked_for(stale) && pending.is_opening(stale)
-        );
+    while pending.is_opening(stale) {
+        assert!(since.elapsed() < LIMIT && pending.is_asked_for(stale));
         thread::sleep(Duration::from_millis(5));
     }
+    assert!(pending.is_open(stale));
     assert!(
         undone.studio.doc.as_ref().unwrap().tracks[0]
             .inserts
