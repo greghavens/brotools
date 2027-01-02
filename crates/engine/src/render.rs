@@ -107,6 +107,8 @@ pub(super) struct Job {
     pub detect: bool,
     /// In time, as its delay and offset come back where the file plays.
     pub exact: bool,
+    /// A shared input offset reapplied by the committed track.
+    pub input_offset: i64,
 }
 impl Job {
     pub fn new(track: usize, inserts: usize) -> Self {
@@ -123,6 +125,7 @@ impl Job {
             from_start: false,
             detect: false,
             exact: true,
+            input_offset: 0,
         }
     }
 }
@@ -331,7 +334,7 @@ impl Session {
         Ok(track)
     }
     /// The track and everything that reaches it, through keys too if wanted.
-    fn feeding(&self, job: &Job, keys: bool) -> BTreeSet<usize> {
+    pub(super) fn feeding(&self, job: &Job, keys: bool) -> BTreeSet<usize> {
         let mut all = BTreeSet::from([job.track]);
         let mut open = vec![job.track];
         while let Some(to) = open.pop() {
@@ -458,6 +461,9 @@ impl Session {
                     (t.balance, t.pan, t.pan_points) = (0., None, Default::default());
                 }
                 continue;
+            }
+            if needed.contains(&i) && job.input_offset != 0 {
+                t.props.delay.offset = 0;
             }
             if !needed.contains(&i) {
                 t.routing.wide = None;

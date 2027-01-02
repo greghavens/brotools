@@ -142,6 +142,57 @@ impl Track {
 }
 
 impl Session {
+    /// A delay baked into one file would restart at the loop boundary instead
+    /// of finishing the previous pass. Only move it across a static bus when
+    /// every input has the same timing and the combined delay fits.
+    fn common_input_offset(&self, job: &Job) -> Option<i64> {
+        let bus = &self.tracks[job.track];
+        if !bus.routing.auxiliary
+            || !self.is_compensated()
+            || job.range.is_some()
+            || bus.props.delay.offset_off
+            || bus.frozen.is_some()
+            || !bus.inserts.is_empty()
+            || !bus.gain_points.is_empty()
+            || !bus.trim_points().is_empty()
+            || !bus.pan_points.is_empty()
+            || !bus.mute_points.is_empty()
+            || bus.props.surround.as_ref().is_some_and(|s| s.is_ridden())
+            || bus.routing.sends.iter().any(Send::rides)
+            || !self.masters(job.track).is_empty()
+            || self.switchers(job.track).iter().any(|&i| i != job.track)
+        {
+            return None;
+        }
+        let limit = delays::delay_limit(self.sample_rate) as u64;
+        let mut common = None;
+        for i in self.feeding(job, false) {
+            if i == job.track {
+                continue;
+            }
+            let t = &self.tracks[i];
+            let delay = t.props.delay;
+            if t.routing.auxiliary
+                || t.frozen.is_some()
+                || !t.inserts.is_empty()
+                || t.routing
+                    .sends
+                    .iter()
+                    .any(|s| s.bus == bus.name && s.rides())
+                || delay.offset_off
+                || delay.offset == 0
+                || delay.offset.unsigned_abs() > limit
+                || common.is_some_and(|offset| offset != delay.offset)
+            {
+                return None;
+            }
+            common = Some(delay.offset);
+        }
+        let offset = common?;
+        let total = bus.props.delay.offset.checked_add(offset)?;
+        (bus.props.delay.offset.unsigned_abs() <= limit && total.unsigned_abs() <= limit)
+            .then_some(offset)
+    }
     /// Put the sound of these tracks on new audio tracks.
     pub fn commit_tracks(
         &mut self,
@@ -162,7 +213,7 @@ impl Session {
         let mut jobs = Vec::new();
         for &i in &options.tracks {
             let track = self.source(i)?;
-            jobs.push(Job {
+            let mut job = Job {
                 volume: options.volume,
                 masters: !options.groups,
                 mute: options.volume,
@@ -170,7 +221,9 @@ impl Session {
                 range: range.clone(),
                 whole: options.consolidate,
                 ..Job::new(i, track.reach(options.up_to)?)
-            });
+            };
+            job.input_offset = self.common_input_offset(&job).unwrap_or(0);
+            jobs.push(job);
         }
         let last = *options.tracks.last().ok_or("select a track first")?;
         let wide = |j: &&Job| self.tracks[j.track].routing.wide.is_some();
@@ -274,6 +327,7 @@ impl Session {
             let ridden = self.masters(i).iter().any(|&m| self.tracks[m].is_ridden());
             let switched = self.switchers(i).iter().any(|&n| n != i);
             let led = options.groups && ridden || switched;
+            new.props.delay.offset += job.input_offset;
             new.take_lead(lead, self.is_compensated(), led)?;
             doc.tracks.push(new);
             let near = if options.after_last { last } else { i };
