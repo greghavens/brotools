@@ -2,7 +2,7 @@
 mod media;
 mod storage;
 
-use brotools_engine::{Clip, Result, Session, Track};
+use brotools_engine::{Clip, ClipProps, Result, Session, Track};
 use media::Materializer;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,6 +50,55 @@ impl Mob {
             slots,
             indices,
         })
+    }
+}
+
+// AAF Object Specification 1.1 §SourceReference. ChannelIDs is a one-based
+// UInt32 array. Walk from the composition toward the file. Once a reference
+// requests a channel, every lower reference must supply a stereo pair.
+enum Channels {
+    Whole,
+    Stereo,
+    Side(u8),
+}
+
+impl Channels {
+    fn follow(self, reference: &Object) -> Result<Self> {
+        if reference.has(0x1104) {
+            return Err("AAF channel selection across separate mono slots is unsupported".into());
+        }
+        if !reference.has(0x1103) {
+            return Ok(self);
+        }
+        let (ids, tail) = reference.field(0x1103)?.as_chunks::<4>();
+        if tail.is_empty() {
+            match ids {
+                [left, right]
+                    if u32::from_le_bytes(*left) == 1 && u32::from_le_bytes(*right) == 2 =>
+                {
+                    return Ok(match self {
+                        Self::Whole => Self::Stereo,
+                        other => other,
+                    });
+                }
+                [id] if matches!(self, Self::Whole) => match u32::from_le_bytes(*id) {
+                    1 => return Ok(Self::Side(0)),
+                    2 => return Ok(Self::Side(1)),
+                    _ => (),
+                },
+                _ => (),
+            }
+        }
+        Err("unsupported or inconsistent AAF channel selection".into())
+    }
+
+    fn select(self, width: u16) -> Result<Option<u8>> {
+        match self {
+            Self::Whole => Ok(None),
+            _ if width != 2 => Err("AAF channel selection requires stereo media".into()),
+            Self::Stereo => Ok(None),
+            Self::Side(side) => Ok(Some(side)),
+        }
     }
 }
 
@@ -110,7 +159,8 @@ impl Catalog {
 
     // Master edits address the intermediate slot. File essence starts at zero,
     // regardless of the physical tape history further up the source chain.
-    fn resolve(&self, clip: &Object, hz: u32, frames: u64) -> Result<(&Object, u64)> {
+    fn resolve(&self, clip: &Object, hz: u32, frames: u64) -> Result<(&Object, u64, Channels)> {
+        let mut channels = Channels::Whole;
         let mut reference = clip;
         let mut offset = 0u64;
         // A master can refer to a different slot of the same mob. Bound the
@@ -124,9 +174,7 @@ impl Catalog {
                 )
                 .into());
             }
-            if reference.has(0x1103) || reference.has(0x1104) {
-                return Err("unsupported AAF channel selection".into());
-            }
+            channels = channels.follow(reference)?;
             if [0x1202, 0x1204]
                 .into_iter()
                 .any(|p| reference.has(p) && reference.frames(p).ok() != Some(0))
@@ -164,7 +212,7 @@ impl Catalog {
                     {
                         return Err("unsupported AAF file source or channel mapping".into());
                     }
-                    return Ok((&mob.info, offset));
+                    return Ok((&mob.info, offset, channels));
                 }
                 0x36 => reference = &slot.segment,
                 _ => return Err("unsupported nested AAF reference".into()),
@@ -245,7 +293,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                 return Err("non-audio component in AAF audio sequence".into());
             }
             if part.kind != 0x09 {
-                let (src, offset) = catalog.resolve(&part, hz, frames)?;
+                let (src, offset, channels) = catalog.resolve(&part, hz, frames)?;
                 let id = src.id(0x4401)?;
                 let index = match resolved.get(&id) {
                     Some(&index) => index,
@@ -256,7 +304,8 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                     }
                 };
                 let asset = &files.assets[index];
-                has_mono |= asset.channels == 1;
+                let channel = channels.select(asset.channels)?;
+                has_mono |= asset.channels == 1 || channel.is_some();
                 if frames == 0 || offset.checked_add(frames).is_none_or(|n| n > asset.frames) {
                     return Err("AAF clip outside audio data".into());
                 }
@@ -270,7 +319,10 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                     frames,
                     gain: 1.,
                     fades: None,
-                    props: Default::default(),
+                    props: Box::new(ClipProps {
+                        channel,
+                        ..Default::default()
+                    }),
                 });
             }
             start = start.checked_add(frames).ok_or("AAF timeline overflow")?;
