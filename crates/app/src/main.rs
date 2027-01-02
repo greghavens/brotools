@@ -813,13 +813,16 @@ impl Renderer {
         }
         true
     }
-    fn inherit_trim(&mut self, old: &Self) {
+    fn inherit_trim(&mut self, old: &Self) -> bool {
         if old.player.latency() == self.player.latency()
             && old.player.position() == self.player.position()
             && old.ctrl.can_pass_trim()
             && self.ctrl.can_pass_trim()
         {
             self.player.resume_trim_handoff(&old.player);
+            true
+        } else {
+            false
         }
     }
     /// The first Trim sample to reach the master at entry is processed
@@ -830,8 +833,11 @@ impl Renderer {
         if left > pad {
             return left - pad;
         }
-        if left == pad && pad > 0 {
-            self.inherit_trim(old);
+        if left == pad && pad > 0 && !self.inherit_trim(old) {
+            // Pause or Play can arrive after relay. Normally those
+            // preserve warm-up, but this pad would miss its first tick.
+            // Keep the old player running and prime afresh once settled.
+            self.warm = None;
         }
         left
     }
