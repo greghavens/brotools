@@ -8,6 +8,7 @@ use brotools_hosting::{
     wire::BLOCK,
 };
 
+const GATE: &str = "BROTOOLS_TEST_INSTRUMENT_GATE";
 struct Keys {
     accepts: bool,
     level: f32,
@@ -59,11 +60,20 @@ fn midi_helper() {
             to,
             || std::process::exit(0),
             |how| {
-                if !matches!(how.name, "test/keys" | "test/audio") {
+                if how.name == "test/deferred" {
+                    let gate = std::path::PathBuf::from(std::env::var_os(GATE).unwrap());
+                    let since = Instant::now();
+                    while !gate.exists() {
+                        if since.elapsed() >= Duration::from_secs(3) {
+                            return Err("test instrument timed out".into());
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                } else if !matches!(how.name, "test/keys" | "test/audio") {
                     return Err("missing test instrument".into());
                 }
                 Ok(Box::new(Keys {
-                    accepts: how.name == "test/keys",
+                    accepts: how.name != "test/audio",
                     level: 0.,
                     events: [None; BLOCK],
                 }))
@@ -77,6 +87,10 @@ fn playing() -> Result<(Desk, Plugs)> {
     let mut helper = program()?;
     let path = module_path!().split_once("::").unwrap().1;
     helper.args[0] = format!("{path}::midi_helper").into();
+    helper.env.push((
+        GATE.into(),
+        desk.dir.path().join("release").into_os_string(),
+    ));
     let plugs = Plugs::for_tests(helper);
     desk.studio.hosts.for_tests(plugs.clone());
     desk.studio.inputs.thru_off = true;
@@ -258,9 +272,21 @@ fn missing_and_cancelled_instruments_never_restart_playback() -> Result<()> {
 
 #[test]
 fn undo_or_a_replacement_player_cancels_the_pending_handoff() -> Result<()> {
-    let (mut undone, _) = playing()?;
-    insert(&mut undone, "test/keys")?;
+    let (mut undone, pending) = playing()?;
+    insert(&mut undone, "test/deferred")?;
+    let stale = undone.kept(0).instance;
+    assert!(pending.is_asked_for(stale) && pending.is_opening(stale));
     undone.studio.run(Action::Undo(false))?;
+    // The result arrives after Undo and before poll_hosts can prune
+    // the old entry. Observe that result before dispatching it.
+    std::fs::write(undone.dir.path().join("release"), [])?;
+    let since = Instant::now();
+    while !pending.is_open(stale) {
+        assert!(
+            since.elapsed() < LIMIT && pending.is_asked_for(stale) && pending.is_opening(stale)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         undone.studio.doc.as_ref().unwrap().tracks[0]
             .inserts
@@ -274,6 +300,7 @@ fn undo_or_a_replacement_player_cancels_the_pending_handoff() -> Result<()> {
     }
     let active = undone.studio.playback.as_ref().unwrap().ctrl.clone();
     let heard = samples(&mut undone, 24);
+    assert!(!pending.is_asked_for(stale));
     assert!(
         heard
             .chunks_exact(256)
