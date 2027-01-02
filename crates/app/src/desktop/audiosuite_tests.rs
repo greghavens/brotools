@@ -540,6 +540,75 @@ fn bypass_brings_back_the_sound_ahead_of_a_reversed_print() {
     assert!(turned(&doc, false, true).is_empty());
 }
 #[test]
+fn pitch_preview_leaves_the_reference_out_of_the_session() -> Result<()> {
+    use brotools_engine::audiosuite::{Command, TimeFit};
+    let mut rig = Rig::new("trim");
+    rig.select(0..10000);
+    let before = rig.studio.doc.clone();
+    rig.studio.open_time_fit(true)?;
+    let form = rig.studio.suites.duration.as_mut().unwrap();
+    form.fit = TimeFit::new(10000).pitch(10000, 1200, false, 0);
+    let id = form.id;
+    let mut own = Suite::new(id, Choice::Own(spec("trim").unwrap()));
+    own.job = Command::Time(form.fit).job();
+    own.handle = 0.;
+    rig.studio.begin_audiosuite(&own, true)?;
+    rig.wait();
+    let preview = rig
+        .studio
+        .suites
+        .preview
+        .as_ref()
+        .ok_or_else(|| rig.studio.status.clone())?;
+    assert_eq!(
+        preview.doc.tracks.last().unwrap().inserts[0].plugin,
+        "signal"
+    );
+    assert_eq!(preview.owner, id);
+    {
+        let mut player = preview
+            .doc
+            .metered(&rig.studio.path, &mut rig.studio.pool)?;
+        assert_eq!(player.end(), 5000);
+        let mut print = vec![[0.; 2]; 5000];
+        player.play();
+        player.render(&mut print);
+        let cycles = print
+            .windows(2)
+            .filter(|p| p[0][0] <= 0. && p[1][0] > 0.)
+            .count();
+        assert!(cycles.abs_diff(80) <= 1, "{cycles}");
+        let mut isolate = preview.doc.clone();
+        let (tone, rest) = isolate.tracks.split_last_mut().unwrap();
+        for track in rest {
+            track.mute = true;
+        }
+        let mut insert = tone.inserts[0].clone();
+        insert.set(&spec("signal").unwrap().params[1], -24.);
+        let mut player = isolate.metered(&rig.studio.path, &mut rig.studio.pool)?;
+        let controls = player.controls();
+        let reference = controls.last().unwrap()[0].as_ref().unwrap();
+        reference.update(&insert);
+        let mut frames = vec![[0.; 2]; 4800];
+        player.play();
+        player.render(&mut frames);
+        let cycles = frames
+            .windows(2)
+            .filter(|p| p[0][0] <= 0. && p[1][0] > 0.)
+            .count();
+        assert!(cycles.abs_diff(44) <= 1, "{cycles}");
+    }
+    let folder = preview._folder.as_ref().unwrap().path().to_owned();
+    assert!(folder.is_dir());
+    rig.studio.suites.duration = None;
+    rig.frame(vec![]);
+    assert!(rig.studio.suites.preview.is_none());
+    assert!(!folder.exists());
+    assert_eq!(rig.studio.doc, before);
+    assert_eq!(rig.files(), ["Voice.wav"]);
+    Ok(())
+}
+#[test]
 fn preview_starts_follows_and_stops() {
     let mut rig = Rig::new("verb");
     rig.studio.selection = Some((0, 0));

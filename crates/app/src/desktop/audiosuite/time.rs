@@ -1,24 +1,37 @@
 //! Destination samples are authoritative. Opening a control must never
 //! round a nonintegral number of seconds, beats or timecode frames.
+mod pitch;
 use super::*;
 use brotools_engine::audiosuite::{Command, TimeFit};
 use std::ops::Range;
 
 pub(super) struct Form {
+    pub(super) id: u64,
+    pitch: Option<pitch::Pitch>,
     source: Range<u64>,
     rate: u32,
     bpm: f64,
-    fit: TimeFit,
+    pub(super) fit: TimeFit,
 }
 impl Form {
     fn new(source: Range<u64>, rate: u32, bpm: f64) -> Self {
         let fit = TimeFit::new(source.end - source.start);
         Self {
+            id: 0,
+            pitch: None,
             source,
             rate,
             bpm,
             fit,
         }
+    }
+    pub(super) fn audition(&self, doc: &mut Session) -> AudioSuite {
+        if let Some(pitch) = &self.pitch {
+            let mut tone = Track::auxiliary("Reference pitch".into());
+            tone.inserts.push(pitch.signal());
+            doc.tracks.push(tone);
+        }
+        Command::Time(self.fit).job()
     }
     fn frames(&self) -> u64 {
         self.source.end - self.source.start
@@ -119,6 +132,11 @@ impl Form {
         ui.end_row();
     }
     fn controls(&mut self, ui: &mut egui::Ui, doc: &Session, bars: &rulers::Bars<'_>) {
+        let source = self.frames();
+        if let Some(pitch) = &mut self.pitch {
+            pitch.show(ui, source, &mut self.fit);
+            return;
+        }
         egui::Grid::new("time-fit")
             .spacing([18., 6.])
             .show(ui, |ui| self.grid(ui, doc, bars));
@@ -136,25 +154,28 @@ impl Form {
         {
             self.by_ratio(ratio / 100.);
         }
+        Self::quality(ui, &mut self.fit);
+    }
+    fn quality(ui: &mut egui::Ui, fit: &mut TimeFit) {
         ui.add(
-            egui::Slider::new(&mut self.fit.crossfade_ms, 1..=100)
+            egui::Slider::new(&mut fit.crossfade_ms, 1..=100)
                 .text("Crossfade")
                 .suffix(" ms"),
         );
         ui.add(
-            egui::Slider::new(&mut self.fit.min_pitch, 40..=1000)
+            egui::Slider::new(&mut fit.min_pitch, 40..=1000)
                 .text("Minimum pitch")
                 .suffix(" Hz"),
         );
         ui.horizontal(|ui| {
             ui.label("Sound");
-            ui.add(egui::Slider::new(&mut self.fit.rhythm, 0..=100).show_value(false));
+            ui.add(egui::Slider::new(&mut fit.rhythm, 0..=100).show_value(false));
             ui.label("Rhythm");
         });
     }
 }
 impl Studio {
-    pub(super) fn open_time_fit(&mut self) -> Result<()> {
+    pub(super) fn open_time_fit(&mut self, pitch: bool) -> Result<()> {
         let target = self.audiosuite_target()?;
         if target.range.is_empty() {
             return Err("Select audio to stretch".into());
@@ -162,7 +183,14 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("Open a session")?;
         let bars = rulers::Bars::new(doc, &self.score);
         let bpm = 60_000_000. / f64::from(bars.pace(target.range.start).2.max(1));
-        self.suites.duration = Some(Form::new(target.range, doc.sample_rate, bpm));
+        let mut form = Form::new(target.range, doc.sample_rate, bpm);
+        form.id = self.suites.next;
+        self.suites.next += 1;
+        if pitch {
+            form.pitch = Some(pitch::Pitch::default());
+            form.fit = form.fit.pitch(form.frames(), 0, true, 0);
+        }
+        self.suites.duration = Some(form);
         Ok(())
     }
     pub(super) fn time_fit_window(&mut self, ctx: &egui::Context, free: bool) {
@@ -175,7 +203,9 @@ impl Studio {
         let current = self.audiosuite_target().ok().map(|t| t.range);
         let valid = current.as_ref() == Some(&form.source) && form.rate == doc.sample_rate;
         let mut reload = false;
-        egui::Window::new("Time Compression and Expansion")
+        let mut preview = false;
+        let active = self.suites.preview.as_ref().filter(|p| p.owner == form.id);
+        egui::Window::new(form.fit.title())
             .open(&mut keep)
             .resizable(false)
             .enabled(free && !self.suites.busy() && !self.taken())
@@ -188,6 +218,9 @@ impl Studio {
                 form.controls(ui, doc, &rulers::Bars::new(doc, &self.score));
                 ui.separator();
                 ui.horizontal(|ui| {
+                    preview = ui
+                        .button(if active.is_some() { "Stop" } else { "Preview" })
+                        .clicked();
                     for (label, dest) in
                         [("Render to Playlist", true), ("Render to Clip List", false)]
                     {
@@ -197,11 +230,35 @@ impl Studio {
                     }
                 });
             });
+        let job = Command::Time(form.fit).job();
+        if let Some(playing) = active {
+            if preview || press.is_some() || !keep || !valid || playing.job != job {
+                self.quiet_audiosuite();
+                preview = false;
+            } else if let Some(pitch) = &form.pitch
+                && let Some(play) = &playing.play
+            {
+                if let Some(Some(live)) = play.inserts.last().and_then(|rack| rack.first()) {
+                    live.update(&pitch.signal());
+                } else {
+                    self.quiet_audiosuite();
+                    self.status = "Reference pitch unavailable · preview stopped".into();
+                }
+            }
+        }
         if reload {
-            if let Err(e) = self.open_time_fit() {
+            if let Err(e) = self.open_time_fit(form.pitch.is_some()) {
                 self.status = format!("Error · {e}")
             } else {
                 return;
+            }
+        }
+        if preview && valid && keep {
+            let mut own = Suite::new(form.id, Choice::Own(spec("trim").expect("built-in trim")));
+            own.handle = 0.;
+            own.job = job;
+            if let Err(e) = self.begin_audiosuite(&own, true) {
+                self.status = format!("Error · {e}");
             }
         }
         if let Some(dest) = press {

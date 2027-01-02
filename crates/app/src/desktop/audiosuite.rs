@@ -435,7 +435,13 @@ impl Studio {
         use brotools_engine::audiosuite::Command;
         if ui.button("Time Compression and Expansion…").clicked() {
             ui.close();
-            if let Err(e) = self.open_time_fit() {
+            if let Err(e) = self.open_time_fit(false) {
+                self.status = format!("Error · {e}");
+            }
+        }
+        if ui.button("Pitch Shift Legacy…").clicked() {
+            ui.close();
+            if let Err(e) = self.open_time_fit(true) {
                 self.status = format!("Error · {e}");
             }
         }
@@ -685,7 +691,7 @@ impl Studio {
         if preview {
             self.lend_output();
             self.quiet_audiosuite();
-            if !job.reverse {
+            if !job.reverse && !matches!(job.pass, Pass::Offline(_)) {
                 let folder = std::path::Path::new("");
                 let quick = Progress::default();
                 let (mut live, id) = (job.clone(), own.id);
@@ -752,7 +758,8 @@ impl Studio {
                         job.insert.outside = Some(own);
                     }
                     if preview {
-                        let folder = tempfile::tempdir()?;
+                        let folder =
+                            tempfile::tempdir_in(brotools_engine::audio_cache_directory()?)?;
                         let at = folder.path().canonicalize()?;
                         let made =
                             job.preview_at(&doc, &project, &mut pool, &target, &at, &told)?;
@@ -817,7 +824,12 @@ impl Studio {
             let over = p.play.as_ref().is_some_and(Playback::failed);
             // Something else took its place on the output.
             let gone = p.play.as_ref().is_some_and(|p| p.ctrl.done.load(Relaxed));
-            let owned = self.suites.open.iter().any(|s| s.id == p.owner);
+            let owned = self.suites.open.iter().any(|s| s.id == p.owner)
+                || self
+                    .suites
+                    .duration
+                    .as_ref()
+                    .is_some_and(|s| s.id == p.owner);
             if over {
                 self.status = "Error · Previewing has been aborted.".into();
             }
@@ -899,9 +911,15 @@ impl Studio {
                 );
                 Ok(())
             }
-            Ok(Done::Preview(doc, pool, folder, owner)) => {
+            Ok(Done::Preview(mut doc, pool, folder, owner)) => {
                 let own = self.suites.open.iter().find(|s| s.id == owner);
-                let job = own.map(|s| s.order(doc.0.sample_rate));
+                let job = own.map(|s| s.order(doc.0.sample_rate)).or_else(|| {
+                    let form = self.suites.duration.as_ref().filter(|s| s.id == owner)?;
+                    if self.path != path || self.doc.as_ref() != Some(&before) {
+                        return None;
+                    }
+                    Some(form.audition(&mut doc.0))
+                });
                 self.pool = pool;
                 job.map_or(Ok(()), |job| {
                     self.play_preview(owner, job, doc, Some(folder), None)
