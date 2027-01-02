@@ -865,6 +865,7 @@ impl Score {
         }
         let clock = self.timing(doc.sample_rate);
         let mut out = Vec::new();
+        let mut remaining = MAX_BEATS;
         let mut meters = meters.into_iter().peekable();
         while let Some((from, (count, unit))) = meters.next() {
             let until = meters.peek().map_or(u64::MAX, |m| m.0);
@@ -892,6 +893,10 @@ impl Score {
                 if frame >= end {
                     return Ok(out);
                 }
+                if remaining == 0 {
+                    return Err("the session has too many beats to click".into());
+                }
+                remaining -= 1;
                 let meter = (past == beat).then(|| {
                     let first = n.is_multiple_of(count.into());
                     n += 1;
@@ -917,9 +922,6 @@ impl Score {
                     *held = held.or(meter);
                     *divisions |= mask;
                     continue;
-                }
-                if out.len() == MAX_BEATS {
-                    return Err("the session has too many beats to click".into());
                 }
                 out.push(ClickSpot {
                     frame,
