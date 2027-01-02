@@ -816,11 +816,9 @@ impl Studio {
             let c = if let Some(index) = target.clip {
                 index
             } else {
-                let mut hits = doc.tracks[t]
-                    .clips
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, clip)| clip.overlaps(&target.range));
+                let mut hits = doc.tracks[t].clips.iter().enumerate().filter(|(_, clip)| {
+                    clip.start < target.range.end && target.range.start < clip.start + clip.frames
+                });
                 let (index, clip) = hits.next().ok_or(no)?;
                 if hits.next().is_some()
                     || target.range.start < clip.start
@@ -1153,7 +1151,7 @@ impl Studio {
         (t, c): (usize, usize),
     ) -> Result<()> {
         use brotools_engine::{open_audio, replace_file, sha256};
-        let no = "Select the last complete, unshared AudioSuite print in this session";
+        let no = "Select a range within the last unshared AudioSuite print in this session";
         let [printed] = files else {
             return Err(no.into());
         };
