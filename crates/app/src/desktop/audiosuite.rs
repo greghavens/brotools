@@ -219,7 +219,7 @@ struct Work {
 enum Destination {
     List,
     Playlist,
-    Replace(usize, usize),
+    Replace(usize, usize, u64, u64),
 }
 enum Done {
     Levels(brotools_engine::audiosuite::Levels),
@@ -817,12 +817,13 @@ impl Studio {
                 index
             } else {
                 let mut hits = doc.tracks[t].clips.iter().enumerate().filter(|(_, clip)| {
-                    clip.start < target.range.end && target.range.start < clip.start + clip.frames
+                    clip.start < target.range.end
+                        && target.range.start < clip.start.saturating_add(clip.frames)
                 });
                 let (index, clip) = hits.next().ok_or(no)?;
                 if hits.next().is_some()
                     || target.range.start < clip.start
-                    || target.range.end > clip.start + clip.frames
+                    || target.range.end > clip.start.checked_add(clip.frames).ok_or(no)?
                     || target.range.is_empty()
                     || !clip.props.groups.is_empty()
                     || clip.props.warp.is_some()
@@ -834,7 +835,7 @@ impl Studio {
                 index
             };
             job.handles = Handles::Frames(0);
-            Destination::Replace(t, c)
+            Destination::Replace(t, c, target.range.start, target.range.end)
         } else if own.playlist {
             Destination::Playlist
         } else {
@@ -1080,8 +1081,8 @@ impl Studio {
             return Err("The session changed while rendering. Render again.".into());
         }
         let mut next = before.clone();
-        if let Destination::Replace(t, c) = playlist {
-            let result = self.replace_print(done, before, pool, files, (t, c));
+        if let Destination::Replace(t, c, start, end) = playlist {
+            let result = self.replace_print(done, before, pool, files, (t, c), start..end);
             if result.is_ok() {
                 discard(files);
             }
@@ -1149,6 +1150,7 @@ impl Studio {
         mut pool: MediaPool,
         files: &[PathBuf],
         (t, c): (usize, usize),
+        range: std::ops::Range<u64>,
     ) -> Result<()> {
         use brotools_engine::{open_audio, replace_file, sha256};
         let no = "Select a range within the last unshared AudioSuite print in this session";
@@ -1187,13 +1189,15 @@ impl Studio {
         if root.join(&new.media) != *printed
             || new.right.is_some()
             || new.offset != 0
-            || new.frames == 0
-            || new.start < old.start
-            || new.start + new.frames > old.start + old.frames
+            || range.is_empty()
+            || range.start < old.start
+            || range.end > old.start.checked_add(old.frames).ok_or(no)?
+            || new.start != range.start
+            || new.frames != range.end - range.start
         {
             return Err(no.into());
         }
-        let offset = old.offset + (new.start - old.start);
+        let offset = old.offset.checked_add(new.start - old.start).ok_or(no)?;
         let check = |path: &std::path::Path| -> Result<_> {
             let meta = path.symlink_metadata()?;
             if !meta.is_file() || meta.permissions().readonly() || meta.len() > 32 * 1024 * 1024 {
