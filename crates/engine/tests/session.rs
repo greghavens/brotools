@@ -2534,6 +2534,50 @@ fn matching_channels() -> Result<()> {
     .into();
     let watch = Watch::default();
     let matches = clip.field_matches(&project, 48000, dir.path(), &watch)?;
+    let path = dir.path().join("Pair.wav");
+    let file = fs::File::create_new(&path)?;
+    let mut writer = WavTake::new(&file, 2, 48000)?;
+    for _ in 0..100 {
+        writer.write_sample(0.25)?;
+        writer.write_sample(-0.25)?;
+    }
+    writer.finalize()?;
+    stamp(&file, 1000)?;
+    drop(file);
+    tags(
+        &path,
+        "Guide</NAME><INTERLEAVE_INDEX>2</INTERLEAVE_INDEX></TRACK><TRACK><INTERLEAVE_INDEX>1</INTERLEAVE_INDEX><NAME>Boom",
+        7,
+    )?;
+    let mut stereo = doc.clone();
+    for (side, sign) in [(1, -1.), (0, 1.), (1, -1.)] {
+        let list = stereo.tracks[0].clips[0].field_matches(&project, 48000, dir.path(), &watch)?;
+        let (i, _, _) = list
+            .choices(0)
+            .find(|(i, _, _)| list.side(*i) == Some(side))
+            .unwrap();
+        if stereo.tracks[0].clips[0].props.channel.is_none() {
+            assert_eq!(
+                list.filtered(0, [false, false, false, false, true, false], false)
+                    .map(|r| r.0)
+                    .collect::<Vec<_>>(),
+                [i]
+            );
+        } else {
+            assert_eq!(
+                list.choices(0)
+                    .filter(|(j, _, _)| list.side(*j).is_some())
+                    .count(),
+                1
+            );
+        }
+        list.replace(&mut stereo, &project, (0, 0), i, &watch)?;
+        let mut player = stereo.audition(&project, &mut brotools_engine::MediaPool::default())?;
+        player.play();
+        let mut frames = vec![[0.; 2]; 2550];
+        player.render(&mut frames);
+        assert!(frames[2520].iter().all(|v| sign * v > 0.));
+    }
     assert_eq!(matches.choices(0).count(), 2);
     assert_eq!(matches.guide_tags()[1].as_deref(), Some("R&D"));
     let mut fields = [false, true, true, true, false, true];
