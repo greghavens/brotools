@@ -279,6 +279,48 @@ fn normalization_measures_both_clips_and_the_gap_as_one_channel() -> Result<()> 
     assert_eq!(read(&files[0]).1, [0.25, 0.25, 0., 0., 0., 0., 1., 1.]);
     Ok(())
 }
+#[test]
+fn printed_effects_are_heard_once_and_markers_follow_the_samples() -> Result<()> {
+    use brotools_engine::{ClipEffects, audiosuite::Command};
+    let mut rig = Rig::new(vec![vec![clip("mono.wav", 0, 100, 600)]]);
+    let mut fx = ClipEffects::default();
+    fx.controls.insert("trim".into(), 6.);
+    let props = &mut rig.doc.tracks[0].clips[0].props;
+    props.effects = Some(Box::new(fx));
+    props.events = BTreeSet::from([102, 190, 300]);
+    props.sync = Some(130);
+    let reference = rig.play(&rig.doc.clone());
+    for job in [
+        unity(),
+        Command::Duplicate.job(),
+        Command::Gain { tenths: 0 }.job(),
+        Command::Reverse.job(),
+    ] {
+        let reverse = job.pass == Pass::Offline(Command::Reverse);
+        let (doc, files) = rig.render(&job, 0..600)?;
+        let after = &doc.tracks[0].clips[0];
+        assert!(after.props.effects.is_none());
+        assert_eq!(after.props.sync, Some(if reverse { 569 } else { 30 }));
+        assert_eq!(
+            after.props.events,
+            if reverse {
+                [597, 509, 399].into()
+            } else {
+                [2, 90, 200].into()
+            }
+        );
+        let played = rig.play(&doc);
+        for n in 0..600 {
+            let expected = reference[if reverse { 599 - n } else { n }][0];
+            assert!((played[n][0] - expected).abs() < 1e-5);
+        }
+        assert!(
+            (read(&files[0]).1[if reverse { 579 } else { 20 }] - tone(120) * 10f32.powf(0.3)).abs()
+                < 1e-5
+        );
+    }
+    Ok(())
+}
 fn first(range: Range<u64>) -> Target {
     Target {
         tracks: BTreeSet::from([0]),
