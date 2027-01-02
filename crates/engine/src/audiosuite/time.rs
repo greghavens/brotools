@@ -3,7 +3,17 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Treatment {
+    Duration,
+    Pitch {
+        cents: i16,
+        corrected: bool,
+        gain_tenths: i16,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeFit {
+    pub treatment: Treatment,
     pub frames: u64,
     pub crossfade_ms: u16,
     pub min_pitch: u16,
@@ -14,13 +24,46 @@ impl TimeFit {
     pub fn new(frames: u64) -> Self {
         Self {
             frames,
+            treatment: Treatment::Duration,
             crossfade_ms: 25,
             min_pitch: 80,
             rhythm: 40,
         }
     }
+    pub fn title(self) -> &'static str {
+        match self.treatment {
+            Treatment::Duration => "Time Compression and Expansion",
+            Treatment::Pitch { .. } => "Pitch Shift Legacy",
+        }
+    }
+    pub fn pitch(mut self, source: u64, cents: i16, corrected: bool, gain_tenths: i16) -> Self {
+        self.treatment = Treatment::Pitch {
+            cents,
+            corrected,
+            gain_tenths,
+        };
+        self.frames = if corrected {
+            source
+        } else {
+            (source as f64 * (-f64::from(cents) / 1200.).exp2())
+                .round()
+                .max(1.) as u64
+        };
+        self
+    }
     pub(super) fn check(self, doc: &Session, target: &Target) -> Result<()> {
         let source = target.range.end.saturating_sub(target.range.start);
+        if let Treatment::Pitch {
+            cents,
+            corrected,
+            gain_tenths,
+        } = self.treatment
+            && (!(-1200..=1200).contains(&cents)
+                || !(-960..=120).contains(&gain_tenths)
+                || self.pitch(source, cents, corrected, gain_tenths).frames != self.frames)
+        {
+            return Err("Invalid pitch, gain or time correction length".into());
+        }
         if source == 0
             || self.frames == 0
             || self.frames > (u32::MAX as u64 - 128) / 8
@@ -62,16 +105,35 @@ impl TimeFit {
     }
     pub(super) fn process(
         self,
-        audio: Vec<Frame>,
+        mut audio: Vec<Frame>,
         rate: u32,
         progress: &Progress,
     ) -> Result<Vec<Frame>> {
         let hop = (u64::from(rate) * u64::from(self.crossfade_ms) / 1000) as usize;
-        // Search one to one and a half half-periods on either side of the
-        // desired grain center. Even the shortest search spans a full cycle.
+        // Search half to one full period either side of the grain center.
         let reach =
             i64::from(rate) * (200 - i64::from(self.rhythm)) / (200 * i64::from(self.min_pitch));
-        let pitch = (elastic::Elastic::Monophonic, 0, None);
+        let pitch = match self.treatment {
+            Treatment::Duration => (elastic::Elastic::Monophonic, 0, None),
+            Treatment::Pitch {
+                cents,
+                corrected,
+                gain_tenths,
+            } => {
+                let gain = 10f32.powf(f32::from(gain_tenths) / 200.);
+                for block in audio.chunks_mut(16384) {
+                    progress.watch().go_on()?;
+                    for frame in block {
+                        *frame = frame.map(|s| s * gain);
+                    }
+                }
+                if corrected {
+                    (elastic::Elastic::Monophonic, i32::from(cents), None)
+                } else {
+                    (elastic::Elastic::Varispeed, 0, None)
+                }
+            }
+        };
         let sounds = warped::Sounds::offline(audio, self.frames as usize, pitch, rate, hop, reach);
         sounds
             .whole(progress.watch())?
