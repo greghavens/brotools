@@ -1086,17 +1086,15 @@ impl crate::Track {
             return Ok(all);
         };
         let (wide, stereo) = all.split_at(fold + 1);
-        // This suffix runs once on the front rack, whose plan owns
-        // the key buffers and checks the route like an ordinary stereo aux.
+        // Only the front pair reaches this rack. Its ordinary stereo plan
+        // owns the keys and accounts for every sample of look-ahead.
+        // The other pairs end at the fold and route silence from there.
         let effect = |insert: &Insert| {
             insert.foreign.is_none()
                 && insert.outside.is_none()
                 && insert.hardware.is_none()
                 && insert.spec().is_some_and(|s| {
-                    s.role == Role::Audio
-                        && !s.impulse
-                        && !matches!(s.id, "fold" | "signal")
-                        && insert.latency(s, rate) == 0
+                    s.role == Role::Audio && !s.impulse && !matches!(s.id, "fold" | "signal")
                 })
         };
         if let Some(bad) = stereo.iter().find(|slot| !effect(slot)) {
@@ -1108,7 +1106,7 @@ impl crate::Track {
 /// Whether every insert supports the speaker pairs of a surround bus.
 pub(super) fn check_wide(track: &crate::Track, rate: u32) -> Result<()> {
     let bus = &track.name;
-    let inserts=track.checked_wide_slots(rate).map_err(|bad|format!("{} cannot follow the stereo transition on {bus}. Use a built-in audio effect with zero latency, or route to a separate stereo aux.",bad.title()))?;
+    let inserts=track.checked_wide_slots(rate).map_err(|bad|format!("{} cannot follow the stereo transition on {bus}. Use a built-in audio effect other than Down Mixer or a generator, or route to a separate stereo aux.",bad.title()))?;
     let ours = |i: &Insert| i.foreign.is_none() && i.hardware.is_none();
     let fits = |i: &&Insert| ours(i) && i.spec().is_none_or(|s| s.plays_wide());
     let Some(insert) = inserts.iter().find(|i| !fits(i)) else {
