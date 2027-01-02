@@ -1631,6 +1631,14 @@ fn verify_hosted_pair(
     delayed.tracks[target].inserts[count] = Insert::new("limiter");
     assert!(desk.studio.hosted_edit(&delayed).is_none());
     if counts.len() == 3 {
+        // Adding an identical native tail to both session views would
+        // let a later peer replace the prepared transfer for the first one.
+        let mut both = desk.studio.doc.clone().unwrap();
+        both.tracks[2].inserts.push(Insert::new("balance"));
+        let original = desk.studio.doc.replace(both.clone());
+        both.tracks[target].inserts.push(Insert::new("trim"));
+        assert!(desk.studio.hosted_edit(&both).is_none());
+        desk.studio.doc = original;
         for fault in ["route", "monitor", "another edit", "duplicate client"] {
             let mut altered = append.clone();
             let strip = &mut altered.tracks[2];
