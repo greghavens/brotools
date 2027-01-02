@@ -230,6 +230,39 @@ impl Fold {
         Self { sides: [0.; 12] }
     }
 }
+/// Use the same speaker order and gain law as Down Mixer, but retain
+/// each pair in place. Unseated stereo tracks use the front pair.
+pub struct SpeakerTrim {
+    levels: Fold,
+    pair: usize,
+}
+impl SpeakerTrim {
+    pub fn new() -> Self {
+        Self {
+            levels: Fold::new(),
+            pair: 0,
+        }
+    }
+}
+impl Process for SpeakerTrim {
+    fn set(&mut self, p: &[f32]) {
+        self.levels.set(p);
+    }
+    fn seat(&mut self, pair: usize) {
+        self.pair = pair;
+    }
+    fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
+        let Some(&[left, right]) = self.levels.sides.as_chunks::<2>().0.get(self.pair) else {
+            return 0.;
+        };
+        for [l, r] in audio {
+            *l = narrow(f64::from(*l) * left);
+            *r = narrow(f64::from(*r) * right);
+        }
+        0.
+    }
+    fn reset(&mut self) {}
+}
 impl Process for Fold {
     // per side: level, mute, invert; output
     fn set(&mut self, p: &[f32]) {
