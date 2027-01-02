@@ -1151,6 +1151,9 @@ fn moving_trim_follows_the_uninterrupted_gain_on_either_hosted_peer() -> Result<
 fn moving_trim_follows_its_own_slot_beside_a_fixed_processor() -> Result<()> {
     verify_hosted_pair(&[2, 1], 0, true, Peer::FixedAfter("trim"))?;
     verify_hosted_pair(&[1, 2], 0, true, Peer::FixedBefore("trim"))?;
+    verify_hosted_pair(&[2, 1], 0, true, Peer::TwoTrims)?;
+    verify_hosted_pair(&[1, 2], 0, true, Peer::TwoTrims)?;
+    verify_hosted_pair(&[1, 2], 1, false, Peer::TwoTrimsSeek)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::FixedAfter("balance"))?;
     verify_hosted_pair(&[1, 2], 1, false, Peer::FixedBeforeSeek("balance"))
 }
@@ -1162,6 +1165,8 @@ fn moving_trim_and_balance_share_one_compensated_peer_clock() -> Result<()> {
 }
 #[derive(PartialEq)]
 enum Peer {
+    TwoTrims,
+    TwoTrimsSeek,
     PanAfterRide,
     PanBeforeRide,
     PanBeforeRideSeek,
@@ -1187,6 +1192,7 @@ fn verify_hosted_pair(
     replace_and_remove: bool,
     peer: Peer,
 ) -> Result<()> {
+    let paired = matches!(peer, Peer::TwoTrims | Peer::TwoTrimsSeek);
     let companion = match peer {
         Peer::FixedBefore(id) | Peer::FixedBeforeSeek(id) => Some((id, true)),
         Peer::FixedAfter(id) => Some((id, false)),
@@ -1213,13 +1219,14 @@ fn verify_hosted_pair(
     let seeking = matches!(
         peer,
         Peer::Seeking
+            | Peer::TwoTrimsSeek
             | Peer::BalanceSeek
             | Peer::PanFirstSeek
             | Peer::FixedBeforeSeek(_)
             | Peer::PanBeforeRideSeek
     );
     let switches =
-        together || companion.is_some() || matches!(peer, Peer::Switches | Peer::Seeking);
+        paired || together || companion.is_some() || matches!(peer, Peer::Switches | Peer::Seeking);
     let moving = peer == Peer::Moving || switches;
     const SHIFT: usize = 317;
     let count = counts[target];
@@ -1289,6 +1296,22 @@ fn verify_hosted_pair(
             if peer_trim {
                 slots.push(trim);
             }
+            if paired {
+                // A second smoothed lane on a different cadence exposes
+                // copying only the tick and gain of the first insert.
+                let mut second = Insert::new("trim");
+                second.params.insert("gain".into(), -4.);
+                let gain = &brotools_engine::plugins::spec("trim").unwrap().params[0];
+                let points = (0..1024)
+                    .map(|n| brotools_engine::GainPoint {
+                        frame: n * 229 + 11,
+                        gain: gain.spot(if n % 2 == 0 { -13. } else { 3. }),
+                        step: n % 2 == 0,
+                    })
+                    .collect::<Vec<_>>();
+                second.moves.insert("gain".into(), points.into());
+                slots.push(second);
+            }
             if let Some((id, first)) = companion {
                 let mut fixed = Insert::new(id);
                 let (key, setting) = if id == "trim" {
@@ -1329,7 +1352,26 @@ fn verify_hosted_pair(
         if switches {
             // The drained prefix contains only half-level hosted clients.
             let tail = &reference.tracks[1 - target].inserts;
-            assert_eq!(tail.len(), 1 + usize::from(companion.is_some() || together));
+            assert_eq!(
+                tail.len(),
+                1 + usize::from(paired || companion.is_some() || together)
+            );
+            if paired {
+                assert_ne!(tail[0].moves["gain"], tail[1].moves["gain"]);
+            }
+            if paired {
+                let other = 1 - target;
+                for index in counts[other]..counts[other] + 2 {
+                    let mut replaced = append.clone();
+                    let points = replaced.tracks[other].inserts[index]
+                        .moves
+                        .get_mut("gain")
+                        .unwrap();
+                    *points = points.to_vec().into();
+                    assert_eq!(replaced, append);
+                    assert!(desk.studio.hosted_edit(&replaced).is_none());
+                }
+            }
             if let Some((id, _)) = companion {
                 let fixed = &tail[1 - ridden_index];
                 assert_eq!(fixed.plugin, id);
