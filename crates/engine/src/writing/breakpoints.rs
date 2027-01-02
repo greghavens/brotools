@@ -604,7 +604,7 @@ impl Own {
                 return Some(Self::Spot(Spot {
                     id: String::new(),
                     rest: own.spot(axis),
-                    switch: false,
+                    switch: axis == crate::Axis::Object,
                     points: own.line(axis),
                 }));
             }
