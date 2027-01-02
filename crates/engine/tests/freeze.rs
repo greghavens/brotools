@@ -2279,9 +2279,46 @@ fn nested_freeze_inputs_follow_cumulative_offsets() -> Result<()> {
     b.doc.tracks[1].inserts.push(Insert::new("verb"));
     assert_eq!(b.doc.freezable_bus_inputs(4), Some(vec![0, 1, 2]));
     b.doc = before.clone();
-    // A second destination, even in the same graph, is not a duplicate path.
+    // Ambience now reaches Hall dry and through Band. Both paths stay
+    // live, and the operator must see exactly one source to be frozen.
     b.doc.tracks[1].routing.output = Some("Hall".into());
+    assert_eq!(b.doc.freezable_bus_inputs(4), Some(vec![0, 1, 2]));
+    let parallel = b.doc.clone();
+    let normal = b.play(1.2)?;
+    let looped = heard_in_loop(&b)?;
+    let jumped = heard_after_seek(&b)?;
+    assert_eq!(b.doc.bus_input_commit(&plain([4])), None);
+    let made = b.doc.freeze_bus_inputs(
+        &b.project,
+        &mut b.pool,
+        4,
+        &[0, 1, 2],
+        &Reserved::default(),
+        &Watch::default(),
+    )?;
+    assert_eq!(made.len(), 3);
+    b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+    assert_eq!(b.doc.tracks[3..], parallel.tracks[3..]);
+    alike(&normal, &b.play(1.2)?);
+    alike(&looped, &heard_in_loop(&b)?);
+    alike(&jumped, &heard_after_seek(&b)?);
+    b.doc.unfreeze_tracks(&BTreeSet::from([0, 1, 2]));
+    assert_eq!(b.doc, parallel);
+    b.doc.tracks.push(Track::auxiliary("Other".into()));
+    b.doc.tracks[1].routing.sends.push(send("Other", 0.4, true));
     assert_eq!(b.doc.freezable_bus_inputs(4), None);
+    assert!(
+        b.doc
+            .freeze_bus_inputs(
+                &b.project,
+                &mut b.pool,
+                4,
+                &[0, 1, 2],
+                &Reserved::default(),
+                &Watch::default()
+            )
+            .is_err()
+    );
     b.doc = before.clone();
     b.doc.tracks[3].routing.sends.push(send("Band", 1., true));
     assert_eq!(b.doc.freezable_bus_inputs(4), None);
