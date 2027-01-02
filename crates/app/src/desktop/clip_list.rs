@@ -813,10 +813,9 @@ impl Studio {
         bin.sort = By::Amp;
         bin.anchor = None;
         bin.chosen = rows;
-        bin.look_again();
         self.sync_list();
         self.status = format!(
-            "Selected {} guitar clip(s) in the Clip List",
+            "Guitar clips selected in the Clip List · {}",
             self.clip_list.chosen.len()
         );
     }
