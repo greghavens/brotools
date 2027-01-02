@@ -2776,6 +2776,42 @@ fn matching_channels() -> Result<()> {
     fs::write(&poly, different)?;
     assert!(extract(&watch).is_err());
     assert_eq!(fs::read_dir(&folder)?.count(), 2);
+    use brotools_engine::Depth;
+    for (width, depth) in [(3, Depth::Int16), (32, Depth::Int24), (33, Depth::Float)] {
+        let path = dir.path().join(format!("Width{width}.wav"));
+        let file = fs::File::create_new(&path)?;
+        let mut writer = WavTake::with_depth(&file, width, 48000, depth)?;
+        for _ in 0..100 {
+            for i in 0..width {
+                writer.write_sample(if i + 1 == width { -0.75 } else { 0.25 })?;
+            }
+        }
+        writer.finalize()?;
+        stamp(&file, 990)?;
+        drop(file);
+        let path = path.canonicalize()?;
+        let list = find(&original)?;
+        let rows = list
+            .choices(0)
+            .filter(|(_, p, _)| *p == path)
+            .collect::<Vec<_>>();
+        if width > 32 {
+            assert!(rows.is_empty());
+            continue;
+        }
+        assert_eq!(rows.len(), usize::from(width));
+        let i = rows.last().unwrap().0;
+        assert_eq!(list.side(i), Some(width as u8 - 1));
+        let (_, made) =
+            list.extract(&original, &project, (0, 0), i, &Default::default(), &watch)?;
+        let mono = brotools_engine::open_audio(&made)?;
+        assert_eq!(mono.spec().channels, 1);
+        assert_eq!(
+            mono.into_samples::<f32>()
+                .collect::<hound::Result<Vec<_>>>()?,
+            [-0.75; 100]
+        );
+    }
     matches.replace(&mut doc, &project, (0, 0), choice, &watch)?;
     let clip = &doc.tracks[0].clips[0];
     assert_eq!((clip.start, clip.offset, clip.frames), (2500, 30, 50));
