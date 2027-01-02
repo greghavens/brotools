@@ -232,7 +232,7 @@ fn open(path: &Path) -> Result<(File, u64)> {
     }
 }
 /// All of an open file, which stays as long as it is.
-fn hash(file: &mut File, long: u64) -> Result<String> {
+pub(crate) fn hash(file: &mut File, long: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut hash = Sha256::new();
     // One that grows all the time has an end here too.
