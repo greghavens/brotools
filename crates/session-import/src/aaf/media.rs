@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -35,8 +35,16 @@ fn linked(
         let url = loc.name(0x4001)?;
         let name = url.rsplit(['/', '\\']).next().unwrap_or_default();
         let name = percent_encoding::percent_decode_str(name).decode_utf8()?;
-        if name.contains(['/', '\\', ':', '\0']) || !name.to_lowercase().ends_with(".wav") {
-            return Err("AAF locator must name a WAV file".into());
+        let lower = name.to_lowercase();
+        let expected = if desc.kind == 0x26 {
+            [".aif", ".aiff", ".aifc"]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
+        } else {
+            lower.ends_with(".wav")
+        };
+        if name.contains(['/', '\\', ':', '\0']) || !expected {
+            return Err("AAF locator does not match its audio descriptor".into());
         }
         names.entry(name.to_lowercase()).or_default().insert(url);
     }
@@ -57,7 +65,7 @@ fn linked(
     }
     if matches.len() != 1 {
         return Err(crate::Trouble::Audio(format!(
-            "missing or ambiguous linked WAV in {} for {names:?}",
+            "missing or ambiguous linked audio in {} for {names:?}",
             root.display()
         ))
         .into());
@@ -66,7 +74,7 @@ fn linked(
     let key = selected
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or("invalid WAV name")?
+        .ok_or("invalid linked audio name")?
         .to_lowercase();
     let aliases = names.remove(&key).ok_or("missing AAF locator")?;
     // All mobs resolving to this local file must share at least one origin.
@@ -78,6 +86,50 @@ fn linked(
         return Err(format!("ambiguous original AAF locators for {key}").into());
     }
     Ok(selected)
+}
+
+// AIFCDescriptor Summary contains FORM, its type and the COMM chunk.
+// Compare against the original bytes, including codec and byte order. AIFC
+// can carry a version chunk before COMM, so they need not be contiguous.
+fn matches_aiff(summary: &[u8], path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut header = [0; 12];
+    file.read_exact(&mut header)?;
+    if !summary.starts_with(&header)
+        || &header[..4] != b"FORM"
+        || !matches!(&header[8..], b"AIFF" | b"AIFC")
+    {
+        return Ok(false);
+    }
+    let end = u64::from(u32::from_be_bytes(header[4..8].try_into()?)) + 8;
+    if end != file.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut pos = 12;
+    let mut found = false;
+    while pos + 8 <= end {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut chunk = [0; 8];
+        file.read_exact(&mut chunk)?;
+        let len = u64::from(u32::from_be_bytes(chunk[4..].try_into()?));
+        pos += 8 + len + len % 2;
+        if pos > end {
+            return Ok(false);
+        }
+        if &chunk[..4] == b"COMM" {
+            if found || summary.len() as u64 != 20 + len || summary[12..20] != chunk {
+                return Ok(false);
+            }
+            // Bounded by the AAF property's 16-bit size.
+            let mut comm = vec![0; summary.len() - 20];
+            file.read_exact(&mut comm)?;
+            if comm != summary[20..] {
+                return Ok(false);
+            }
+            found = true;
+        }
+    }
+    Ok(found && pos == end)
 }
 
 // A WAVE descriptor stores the RIFF header and fmt chunk in its Summary.
@@ -177,7 +229,7 @@ impl Materializer<'_> {
         hz: u32,
     ) -> Result<usize> {
         let desc = src.child(file, 0x4701)?;
-        if !matches!(desc.kind, 0x48 | 0x2c) || desc.rate(0x3001)? != hz {
+        if !matches!(desc.kind, 0x48 | 0x2c | 0x26) || desc.rate(0x3001)? != hz {
             return Err(format!(
                 "unsupported AAF audio descriptor or rate in {}",
                 src.path.display()
@@ -188,7 +240,9 @@ impl Materializer<'_> {
             .then(|| pcm_format(&desc, hz))
             .transpose()?;
         let index = self.assets.len();
-        let path = PathBuf::from(format!("Audio/{:06}.wav", index + 1));
+        let aiff = desc.kind == 0x26;
+        let ext = if aiff { "aiff" } else { "wav" };
+        let path = PathBuf::from(format!("Audio/{:06}.{ext}", index + 1));
         let dest = self.root.join(&path);
         let mut out = File::create_new(&dest)?;
         let mut linked_name = None;
@@ -197,7 +251,7 @@ impl Materializer<'_> {
             let size = input.len();
             if let Some(format) = &pcm {
                 pcm_header(&mut out, &desc, hz, size, format)?;
-            } else {
+            } else if !aiff {
                 let mut prefix = [0; 4];
                 input.read_exact(&mut prefix)?;
                 if &prefix != b"RIFF" {
@@ -216,6 +270,14 @@ impl Materializer<'_> {
         }
         out.sync_all()?;
         drop(out);
+        if aiff && !matches_aiff(desc.field(0x3101)?, &dest)? {
+            let why = format!("AAF audio does not match its AIFF descriptor: {linked_name:?}");
+            return Err(if linked_name.is_some() {
+                crate::Trouble::Audio(why).into()
+            } else {
+                why.into()
+            });
+        }
         let (spec, frames) = inspect_wav(&dest)?;
         if spec.sample_rate != hz
             || frames != desc.frames(0x3002)?
