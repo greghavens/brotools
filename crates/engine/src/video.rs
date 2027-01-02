@@ -19,6 +19,33 @@ pub struct Video {
     /// It shows pictures on the timeline, and not only blocks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pictures: bool,
+    /// Older readers reject sessions with extra tracks instead of dropping them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<Secondary>,
+}
+/// The main track remains the only one that can be online. A secondary
+/// track carries its own pictures and edits without nesting other tracks.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Secondary {
+    pub name: String,
+    pub clips: Vec<Shot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pictures: bool,
+}
+impl Secondary {
+    fn exchange(&mut self, main: &mut Video) {
+        std::mem::swap(&mut self.name, &mut main.name);
+        std::mem::swap(&mut self.clips, &mut main.clips);
+        std::mem::swap(&mut self.pictures, &mut main.pictures);
+    }
+    fn from_main(video: Video) -> Self {
+        Self {
+            name: video.name,
+            clips: video.clips,
+            pictures: video.pictures,
+        }
+    }
 }
 /// Exact presentation boundaries in media ticks, including the end of the last frame.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -121,6 +148,11 @@ impl Shot {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cut {
     Add(Shot),
+    /// Import as another main track, retaining the previous one.
+    NewTrack(Shot),
+    /// Lane zero is the main track. Other numbers start at one.
+    Main(usize),
+    Lane(usize, Box<Cut>),
     /// The clip with this number begins here.
     Move(usize, u64),
     /// Its first or its last picture is moved to here.
@@ -134,8 +166,38 @@ pub enum Cut {
     Remove,
 }
 impl Video {
+    pub fn shots(&self) -> impl Iterator<Item = &Shot> {
+        self.clips
+            .iter()
+            .chain(self.others.iter().flat_map(|t| &t.clips))
+    }
+    pub(super) fn shots_mut(&mut self) -> impl Iterator<Item = &mut Shot> {
+        self.clips
+            .iter_mut()
+            .chain(self.others.iter_mut().flat_map(|t| &mut t.clips))
+    }
+    /// A single lane for editing or display. Its offline state does not
+    /// affect the visibility of the other lanes.
+    pub fn lane(&self, index: usize) -> Option<Self> {
+        let (name, clips, pictures) = if index == 0 {
+            (&self.name, &self.clips, self.pictures)
+        } else {
+            let t = self.others.get(index - 1)?;
+            (&t.name, &t.clips, t.pictures)
+        };
+        Some(Self {
+            name: name.clone(),
+            clips: clips.clone(),
+            pictures,
+            offline: index != 0 || self.offline,
+            others: vec![],
+        })
+    }
     pub fn validate(&self) -> Result<()> {
-        match self.clips.iter().find(|c| !c.is_sound()) {
+        if self.others.iter().any(|t| t.name.len() > 1000) {
+            return Err("video track name too long".into());
+        }
+        match self.shots().find(|c| !c.is_sound()) {
             Some(bad) => Err(format!("{}: invalid video clip", bad.media.display()).into()),
             None => Ok(()),
         }
@@ -154,10 +216,39 @@ impl Session {
     pub fn cut_video(&mut self, cut: &Cut) -> Result<&'static str> {
         let hz = self.sample_rate;
         if let Cut::Remove = cut {
-            self.video = None;
+            if let Some(video) = &mut self.video
+                && !video.others.is_empty()
+            {
+                video.others.remove(0).exchange(video);
+            } else {
+                self.video = None;
+            }
             return Ok("Video track removed");
         }
-        if let Cut::Add(shot) = cut {
+        if let Cut::Add(shot) | Cut::NewTrack(shot) = cut {
+            if !shot.is_sound() {
+                return Err("invalid video clip".into());
+            }
+            if let Some(video) = &mut self.video
+                && matches!(cut, Cut::NewTrack(_))
+            {
+                let mut names = std::collections::BTreeSet::new();
+                names.insert(video.name.as_str());
+                names.extend(video.others.iter().map(|t| t.name.as_str()));
+                let name = (1..=names.len() + 1)
+                    .map(|n| format!("Video {n}"))
+                    .find(|n| !names.contains(n.as_str()))
+                    .ok_or("no free video track name")?;
+                let mut next = Secondary {
+                    name,
+                    clips: vec![shot.clone()],
+                    pictures: false,
+                };
+                next.exchange(video);
+                video.others.insert(0, next);
+                video.offline = false;
+                return Ok("Imported a new main video track");
+            }
             let video = self.video.get_or_insert_with(|| {
                 Box::new(Video {
                     name: "Video 1".into(),
@@ -169,6 +260,44 @@ impl Session {
             return Ok("Video imported");
         }
         let video = self.video.as_mut().ok_or("there is no video track")?;
+        match cut {
+            Cut::Main(index) => {
+                if *index != 0 {
+                    let i = index - 1;
+                    if i >= video.others.len() {
+                        return Err("no such video track".into());
+                    }
+                    let mut next = video.others.remove(i);
+                    next.exchange(video);
+                    video.others.insert(i, next);
+                }
+                video.offline = false;
+                Ok("Changed the main video track")
+            }
+            Cut::Lane(index, edit) if *index > 0 => {
+                let i = index - 1;
+                if i >= video.others.len() {
+                    return Err("no such video track".into());
+                }
+                if matches!(**edit, Cut::Remove) {
+                    video.others.remove(i);
+                    return Ok("Video track removed");
+                }
+                if matches!(**edit, Cut::Offline) {
+                    return Err("select the main track to take video offline".into());
+                }
+                let mut lane = video.lane(*index).ok_or("no such video track")?;
+                let said = lane.edit(edit, hz)?;
+                video.others[i] = Secondary::from_main(lane);
+                Ok(said)
+            }
+            _ => video.edit(cut, hz),
+        }
+    }
+}
+impl Video {
+    fn edit(&mut self, cut: &Cut, hz: u32) -> Result<&'static str> {
+        let video = self;
         let none = "no such video clip";
         let said = match *cut {
             Cut::Move(n, start) => {
@@ -235,11 +364,15 @@ impl Session {
                 video.pictures ^= true;
                 "Changed the view of the video track"
             }
-            Cut::Add(_) | Cut::Remove => unreachable!("done above"),
+            Cut::Add(_) | Cut::NewTrack(_) | Cut::Main(_) | Cut::Lane(..) | Cut::Remove => {
+                return Err("choose a video track first".into());
+            }
         };
         video.validate()?;
         Ok(said)
     }
+}
+impl Session {
     /// The first video clip that runs at another pace than the timecode counts.
     pub fn uneven_video(&self) -> Option<&Shot> {
         let own = self.timecode.rate.pace();
