@@ -89,7 +89,7 @@
     </script>
     <main class="doc" id="main">
 <h1>Plug-ins</h1>
-<p class="lead">All 51 effects and instruments of Bro Tools, with every control.</p>
+<p class="lead">Bro Tools effects and instruments, with their controls.</p>
 <h2 id="use-a-plug-in">Use a plug-in</h2>
 <p>Click an empty insert of a track and choose a plug-in. The menu groups them as this page does, with those of other makers below. The sound runs through the inserts from top to bottom, ahead of the fader. More about this under <a href="mixing.html#plug-ins">Mixing</a>.</p>
 <p>Drag a knob to turn it, and hold <kbd>Ctrl</kbd>, or <kbd>Cmd</kbd> on a Mac, for fine steps. Double-click it for its default, or type a value into the number below it. The top of the window has the rest:</p>
@@ -114,7 +114,7 @@
 <dt><a href="#delay">Delay</a></dt><dd><a href="#bro-mod-delay">Mod Delay</a>, <a href="#bro-tape-echo">Tape Echo</a>, <a href="#bro-time-adjuster">Time Adjuster</a></dd>
 <dt><a href="#modulation">Modulation</a></dt><dd><a href="#bro-chorus">Chorus</a>, <a href="#bro-flanger">Flanger</a>, <a href="#bro-ensemble">Ensemble</a>, <a href="#bro-modular">Modular</a>, <a href="#bro-ladder">Ladder</a>, <a href="#bro-phaser">Phaser</a>, <a href="#bro-rotor">Rotor</a></dd>
 <dt><a href="#harmonic">Harmonic</a></dt><dd><a href="#bro-drive">Drive</a>, <a href="#bro-lo-fi">Lo-Fi</a>, <a href="#bro-tape">Tape</a>, <a href="#bro-preamp">Preamp</a>, <a href="#bro-amp">Amp</a>, <a href="#bro-warmth">Warmth</a>, <a href="#bro-rectifier">Rectifier</a></dd>
-<dt><a href="#utility">Utility</a></dt><dd><a href="#bro-trim">Trim</a>, <a href="#bro-signal">Signal</a>, <a href="#bro-dither">Dither</a>, <a href="#bro-note-stack">Note Stack</a>, <a href="#bro-pitch-control">Pitch Control</a>, <a href="#bro-velocity-control">Velocity Control</a></dd>
+<dt><a href="#utility">Utility</a></dt><dd><a href="#bro-balance">Balance</a>, <a href="#bro-trim">Trim</a>, <a href="#bro-signal">Signal</a>, <a href="#bro-dither">Dither</a>, <a href="#bro-note-stack">Note Stack</a>, <a href="#bro-pitch-control">Pitch Control</a>, <a href="#bro-velocity-control">Velocity Control</a></dd>
 <dt><a href="#pitch">Pitch</a></dt><dd><a href="#bro-shifter">Shifter</a>, <a href="#chromatic-tuner">Chromatic Tuner</a>, <a href="#bro-pitch">Pitch</a></dd>
 <dt><a href="#spatial">Spatial</a></dt><dd><a href="#bro-width">Width</a>, <a href="#bro-auto-pan">Auto Pan</a>, <a href="#bro-down-mixer">Down Mixer</a></dd>
 <dt><a href="#instruments">Instruments</a></dt><dd><a href="#bro-click">Click</a>, <a href="#bro-grand">Grand</a>, <a href="#bro-layers">Layers</a>, <a href="#bro-solo">Solo</a>, <a href="#bro-drums">Drums</a>, <a href="#bro-organ">Organ</a></dd>
@@ -786,6 +786,14 @@
 </tbody></table>
 </section>
 <h2 id="utility">Utility</h2>
+<section class="plug">
+<h3 id="bro-balance"><a href="#bro-balance">Bro Balance</a></h3>
+<p>Adjust the stereo balance without mixing the two inputs together. At zero, both sides pass unchanged. Moving left reduces the right channel linearly down to silence. Moving right does the same to the left channel.</p>
+<p>Use <a href="mixing.html#plug-in-automation">Position automation</a> to draw a balance curve. During playback each move takes effect at its sample frame. Hold points can make abrupt level changes. Use a short ramp for a smooth change.</p>
+<table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
+<tr><th scope="row">Position</th><td>−1 (left) to 1 (right)</td><td>0 (center)</td></tr>
+</tbody></table>
+</section>
 <section class="plug">
 <h3 id="bro-trim"><a href="#bro-trim">Bro Trim</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-trim-1200.webp" srcset="img/plugin-bro-trim-600.webp 600w, img/plugin-bro-trim-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="620" alt="Bro Trim on the snare with Invert polarity turned on." loading="lazy"></figure>
