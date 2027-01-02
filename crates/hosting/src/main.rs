@@ -85,6 +85,23 @@ fn run() -> Result<()> {
     }
     // It ends with Bro Tools, even while a plug-in hangs.
     let gone = || std::process::exit(0);
+    if let Some(dir) = std::env::var_os("BROTOOLS_TEST_OPEN_STEPS") {
+        let dir = std::path::Path::new(&dir);
+        for i in 0..3 {
+            let hold = dir.join(format!("hold-{i}"));
+            if hold.try_exists()? {
+                std::fs::File::create_new(dir.join(format!("opening-{i}")))?;
+                let start = std::time::Instant::now();
+                while hold.try_exists()? {
+                    if start.elapsed() > Duration::from_secs(10) {
+                        return Err("open step timed out".into());
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                break;
+            }
+        }
+    }
     let deaf = std::env::var("BROTOOLS_TEST_DEAF").ok();
     let deaf = deaf.map_or(Ok(usize::MAX), |n| n.parse())?;
     helper::run(Deaf(to.try_clone()?, deaf), to, gone)
