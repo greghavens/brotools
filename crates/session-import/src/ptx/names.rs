@@ -200,7 +200,23 @@ fn write(tables: &mut Tables, doc: &Document, change: &Change) -> Result<()> {
             let body = strip.ok_or("a track has no strip")?.child(0x261b)?;
             head(body.child(0x102d)?.child(0x2619)?, names)?;
         }
-        Kind::Folder | Kind::Vca => return Err("folders have no track here".into()),
+        // Basic folders have neither an audio playlist nor an auxiliary
+        // strip title. Only accept a recognized folder in the folder map.
+        Kind::Folder
+            if mixer
+                .as_ref()
+                .is_some_and(|m| m.folders.iter().any(|f| f.0 == strip)) =>
+        {
+            let row = tables
+                .get(0x2624)?
+                .nodes()
+                .nth(strip)
+                .ok_or("missing basic folder")?;
+            if row.kind != 0x263b {
+                return Err("unrecognized folder strip".into());
+            }
+        }
+        Kind::Folder | Kind::Vca => return Err("unknown folder or VCA name layout".into()),
     }
     Ok(())
 }
