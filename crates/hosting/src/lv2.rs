@@ -321,13 +321,19 @@ fn scalar(value: &Term) -> Option<(&'static str, Vec<u8>)> {
 // target happens to be in the bundle today. LV2 receives a filename so the
 // installed bundle must still remain stable while loading the preset.
 #[cfg(unix)]
-fn regular(folder: &Path, path: &Path) -> Option<()> {
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+fn parent_dir(folder: &Path, path: &Path) -> Option<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open, openat};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let mut dir = open(folder, flags, Mode::empty()).ok()?;
     for part in path.parent()?.components() {
         dir = openat(&dir, part.as_os_str(), flags, Mode::empty()).ok()?;
     }
+    Some(dir)
+}
+#[cfg(unix)]
+fn regular(folder: &Path, path: &Path) -> Option<()> {
+    use rustix::fs::{AtFlags, FileType, statat};
+    let dir = parent_dir(folder, path)?;
     let info = statat(&dir, path.file_name()?, AtFlags::SYMLINK_NOFOLLOW).ok()?;
     (FileType::from_raw_mode(info.st_mode) == FileType::RegularFile).then_some(())
 }
@@ -361,15 +367,102 @@ fn regular(folder: &Path, path: &Path) -> Option<()> {
     }
     Some(())
 }
+fn direct(text: &str, bytes: usize, parts: usize) -> bool {
+    text.len() <= bytes
+        && text.split('/').count() <= parts
+        && !text.contains([':', '\\', '?', '#', '%'])
+        && !text.chars().any(char::is_control)
+        && text.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+/// Shared across one preset listing or state restore. Only preset properties
+/// from the plug-in's own installed bundle qualify for relocation.
+pub struct AssetBudget {
+    bytes: u64,
+    files: usize,
+}
+impl Default for AssetBudget {
+    fn default() -> Self {
+        Self {
+            bytes: 64 << 20,
+            files: FILES,
+        }
+    }
+}
+impl AssetBudget {
+    fn digest(&mut self, folder: &Path, relative: &str) -> Result<Option<String>> {
+        if !direct(relative, 8192, 63) || relative.split('/').any(|s| s.ends_with([' ', '.'])) {
+            return Err("invalid LV2 bundle asset name".into());
+        }
+        self.files = self.files.checked_sub(1).ok_or("too many LV2 assets")?;
+        let path = Path::new(relative);
+        regular(folder, path).ok_or("missing or linked LV2 bundle asset")?;
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            let dir = parent_dir(folder, path).ok_or("invalid LV2 asset directory")?;
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            std::fs::File::from(openat(
+                dir,
+                path.file_name().ok_or("no asset name")?,
+                flags,
+                Mode::empty(),
+            )?)
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::File::open(folder.join(path))?;
+        let info = file.metadata()?;
+        if !info.is_file() {
+            return Err("invalid LV2 bundle asset".into());
+        }
+        let Some(left) = self.bytes.checked_sub(info.len()) else {
+            return Ok(None);
+        };
+        self.bytes = left;
+        Ok(Some(crate::scan::hash(&mut file, info.len())?))
+    }
+
+    /// Other installed bundles and files over budget retain their local paths.
+    pub fn capture(&mut self, folder: &Path, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        let name = std::ffi::CStr::from_bytes_with_nul(name)?.to_str()?;
+        let root = folder.canonicalize()?;
+        let Ok(local) = Path::new(name).strip_prefix(&root) else {
+            return Ok(None);
+        };
+        let relative = local
+            .to_str()
+            .ok_or("invalid LV2 path")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let Some(mark) = self.digest(folder, &relative)? else {
+            return Ok(None);
+        };
+        Ok(Some([mark.as_bytes(), relative.as_bytes()].concat()))
+    }
+
+    /// The host supplies the scanned installation. State supplies only a
+    /// digest and slash-separated path; never search for a replacement file.
+    pub fn resolve(&mut self, folder: &Path, saved: &[u8]) -> Result<Vec<u8>> {
+        let (expected, name) = saved
+            .split_at_checked(64)
+            .ok_or("missing LV2 asset digest")?;
+        let relative = std::str::from_utf8(name)?;
+        let mark = self
+            .digest(folder, relative)?
+            .ok_or("LV2 asset verification exceeds its limit")?;
+        if expected != mark.as_bytes() {
+            return Err("the installed LV2 preset file has changed".into());
+        }
+        let mut full = folder.canonicalize()?;
+        full.extend(relative.split('/'));
+        if full.canonicalize()? != full {
+            return Err("invalid LV2 asset path".into());
+        }
+        Ok(std::ffi::CString::new(full.to_str().ok_or("invalid LV2 path")?)?.into_bytes_with_nul())
+    }
+}
+
 fn local_file(folder: &Path, document: &str, value: &str) -> Option<Vec<u8>> {
-    let direct = |text: &str| {
-        text.len() <= 4096
-            && text.split('/').count() <= 32
-            && !text.contains([':', '\\', '?', '#', '%'])
-            && !text.chars().any(char::is_control)
-            && text.split('/').all(|part| !matches!(part, "" | "." | ".."))
-    };
-    if !direct(document) || !direct(value) {
+    if !direct(document, 4096, 32) || !direct(value, 4096, 32) {
         return None;
     }
     let doc = Path::new(document);
@@ -430,7 +523,7 @@ pub fn presets(folder: &Path, uri: &str) -> Result<Vec<Preset>> {
 pub fn presets_with_state(
     folder: &Path,
     uri: &str,
-    encode: impl Fn(Vec<Property>) -> Option<super::presets::State>,
+    mut encode: impl FnMut(Vec<Property>) -> Option<super::presets::State>,
 ) -> Result<Vec<Preset>> {
     let mut room = super::wire::SAYS - 64;
     let mut assets = FILES;
@@ -481,7 +574,7 @@ pub fn presets_with_state(
                 (None, None) => None,
                 (Some(node), None) => {
                     let Some(saved) =
-                        properties(facts, node, &folder, &mut assets).and_then(&encode)
+                        properties(facts, node, &folder, &mut assets).and_then(&mut encode)
                     else {
                         continue;
                     };
