@@ -1095,7 +1095,9 @@ fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
     verify_hosted_pair(&[2, 1], 1, true, Peer::Static)
 }
 #[test]
-fn hosted_peer_keeps_static_balance_and_trim_in_either_order() -> Result<()> {
+fn hosted_peer_keeps_static_balance_alone_or_with_trim_in_either_order() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, true, Peer::BalanceOnly)?;
+    verify_hosted_pair(&[2, 1], 1, true, Peer::BalanceOnly)?;
     verify_hosted_pair(&[2, 1], 0, true, Peer::BalanceLast)?;
     verify_hosted_pair(&[1, 2], 1, true, Peer::BalanceFirst)?;
     verify_hosted_pair(&[1, 2], 1, false, Peer::BalanceSeek)?;
@@ -1113,6 +1115,7 @@ fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Resu
 enum Peer {
     Plain,
     Static,
+    BalanceOnly,
     BalanceFirst,
     BalanceLast,
     BalanceSeek,
@@ -1126,11 +1129,11 @@ fn verify_hosted_pair(
     replace_and_remove: bool,
     peer: Peer,
 ) -> Result<()> {
-    let peer_trim = peer != Peer::Plain;
+    let peer_trim = !matches!(peer, Peer::Plain | Peer::BalanceOnly);
     // Use exact stereo multipliers independent of either effect.
     let balance = match peer {
         Peer::BalanceFirst | Peer::BalanceSeek => Some((-0.625, [1., 0.375], true)),
-        Peer::BalanceLast => Some((0.375, [0.625, 1.], false)),
+        Peer::BalanceOnly | Peer::BalanceLast => Some((0.375, [0.625, 1.], false)),
         _ => None,
     };
     const SEEK: usize = 25_889;
@@ -1170,9 +1173,9 @@ fn verify_hosted_pair(
                 .rewire(mix::Wire::Found(i, Box::new(echo("test/half"))))?;
         }
     }
-    if peer_trim {
+    if peer != Peer::Plain {
         // Polarity makes a reset or skipped Trim audible at the first frame.
-        desk.studio.rework("Invert parallel track", |doc, _, _| {
+        desk.studio.rework("Set parallel processors", |doc, _, _| {
             let peer = 1 - target;
             let mut trim = Insert::new("trim");
             trim.params.insert("invert".into(), 1.);
@@ -1202,7 +1205,9 @@ fn verify_hosted_pair(
                 }
             }
             let slots = &mut doc.tracks[peer].inserts;
-            slots.push(trim);
+            if peer_trim {
+                slots.push(trim);
+            }
             if let Some((position, _, first)) = balance {
                 let mut pan = Insert::new("balance");
                 pan.params.insert("position".into(), position);
@@ -1293,7 +1298,7 @@ fn verify_hosted_pair(
     if balance.is_some() {
         let other = 1 - target;
         let original = desk.studio.doc.clone().unwrap();
-        for index in counts[other]..counts[other] + 2 {
+        for index in counts[other]..original.tracks[other].inserts.len() {
             let slot = &original.tracks[other].inserts[index];
             let lane = if slot.plugin == "trim" {
                 "gain"
@@ -1322,6 +1327,7 @@ fn verify_hosted_pair(
                         native.suspended.insert(lane.into());
                     }
                     "bypass" => native.bypass = true,
+                    "repeat" if !peer_trim => t.inserts.push(Insert::new("balance")),
                     "repeat" => {
                         *native = Insert::new(if slot.plugin == "trim" {
                             "balance"
@@ -1393,7 +1399,7 @@ fn verify_hosted_pair(
         }
         desk.studio.playback.as_mut().unwrap().linear_delay = delay;
     }
-    if peer_trim {
+    if peer != Peer::Plain {
         let peer = 1 - target;
         let mut changed = append.clone();
         changed.tracks[peer]
@@ -1599,7 +1605,8 @@ fn verify_hosted_pair(
             heard
         };
         eprintln!(
-            "Verified {verified} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, {name} on {target}"
+            "Verified {verified} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, Balance {}, {name} on {target}",
+            balance.is_some()
         );
         // Desk polls playback without App::update. Follow the window's
         // retirement path only once the old renderer has really finished.
