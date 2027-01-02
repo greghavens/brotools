@@ -392,6 +392,30 @@ fn discard(files: &[PathBuf]) {
         let _ = std::fs::remove_file(file);
     }
 }
+/// Range of contiguous sample bytes, excluding chunk padding and later metadata.
+fn print_samples(
+    bytes: &[u8],
+    spec: hound::WavSpec,
+    frames: u64,
+) -> Result<std::ops::Range<usize>> {
+    let no = "Expected a complete packed WAV print";
+    let reader = hound::WavReader::new(std::io::Cursor::new(bytes))?;
+    if reader.spec() != spec
+        || u64::from(reader.duration()) != frames
+        || !matches!(spec.bits_per_sample, 16 | 24 | 32)
+    {
+        return Err(no.into());
+    }
+    let start = usize::try_from(reader.into_inner().position())?;
+    let size = u32::from_le_bytes(bytes[start - 4..start].try_into()?);
+    let stride = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
+    let end = start.checked_add(usize::try_from(size)?).ok_or(no)?;
+    if frames.checked_mul(stride) != Some(u64::from(size)) || end > bytes.len() {
+        return Err(no.into());
+    }
+    Ok(start..end)
+}
+
 /// Where this clip is among the clips after a render: itself, or else the print
 /// that has taken its place. Of clips that are all alike one is gone then.
 fn successor(
@@ -1129,7 +1153,6 @@ impl Studio {
         };
         if *last != source
             || old.sha256.as_ref() != Some(digest)
-            || old.offset != 0
             || old.right.is_some()
             || self.history.is_open()
             || self
@@ -1160,20 +1183,39 @@ impl Studio {
                 return Err("Overwrite requires writable WAV prints up to 32 MiB".into());
             }
             let reader = open_audio(path)?;
-            if u64::from(reader.duration()) != old.frames {
-                return Err(no.into());
-            }
-            Ok(reader.spec())
+            Ok((reader.spec(), u64::from(reader.duration())))
         };
-        if check(&source)? != check(printed)? {
+        let (spec, total) = check(&source)?;
+        if old
+            .offset
+            .checked_add(old.frames)
+            .is_none_or(|end| end > total)
+            || check(printed)? != (spec, old.frames)
+        {
             return Err("Overwrite requires the same channel and sample format".into());
         }
         let original = std::fs::read(&source)?;
         let replacement = std::fs::read(printed)?;
-        let hash = sha256(&replacement);
-        if sha256(&original) != *digest || new.sha256.as_ref() != Some(&hash) {
+        if sha256(&original) != *digest || new.sha256.as_ref() != Some(&sha256(&replacement)) {
             return Err("Audio changed on disk during rendering".into());
         }
+        let replacement = if total == old.frames {
+            replacement
+        } else {
+            let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
+            let at = print_samples(&original, spec, total)?.start
+                + usize::try_from(old.offset)? * stride;
+            let data = &replacement[print_samples(&replacement, spec, old.frames)?];
+            let mut patched = original.clone();
+            patched
+                .get_mut(at..at + data.len())
+                .ok_or(no)?
+                .copy_from_slice(data);
+            new.offset = old.offset;
+            patched
+        };
+        let hash = sha256(&replacement);
+        new.sha256 = Some(hash.clone());
         let prompt = format!(
             "Replace {}? Other sessions using this file may need relinking. A WAV backup will be kept. Undo plays the backup and leaves the replacement on disk.",
             source.display()
