@@ -198,18 +198,21 @@ impl GroupIndex {
         // have a second reference on another lane or in regroup history.
         // Require exclusive IDs both on the worker and before publishing.
         // Include the editor's automatic row subgroups in this check.
-        let mut parts = members.iter();
-        let overlap = match (parts.next(), parts.next(), parts.next()) {
-            (Some(&(a, i)), Some(&(b, j)), None) if a == b => {
-                let row = &doc.tracks[a].clips;
-                row[i].start < end(&row[j]) && row[j].start < end(&row[i])
-            }
-            _ => false,
+        let overlap = members.iter().all(|&(t, _)| t == at.0) && {
+            let mut ranges = members
+                .iter()
+                .map(|&(t, i)| {
+                    let c = &doc.tracks[t].clips[i];
+                    (c.start, end(c))
+                })
+                .collect::<Vec<_>>();
+            ranges.sort_unstable();
+            ranges.windows(2).any(|w| w[1].0 < w[0].1)
         };
         if overlap {
             // Adding an unrelated layer while rendering could change which
             // part is audible. Check this both before and after the worker.
-            // Clip::span includes the whole outer group on either trim.
+            // Clip::span includes the whole outer group on every trim.
             let span = doc.tracks[at.0].clips[at.1].span();
             if inactive
                 || doc.tracks[at.0]
@@ -217,7 +220,7 @@ impl GroupIndex {
                     .iter()
                     .filter(|c| c.start < span.end && end(c) > span.start)
                     .count()
-                    != 2
+                    != members.len()
             {
                 return None;
             }
@@ -344,15 +347,17 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
         } else {
             reference = Some(first);
         }
-        // Only two staggered layers of one map can overlap. Both play
-        // exactly the same source position through the overlap. Equal
-        // layers and crossfades sum, so leave those untouched.
+        // Every later trim must expose new samples of the same render.
+        // Equal layers and crossfades sum, so leave those untouched.
+        let mut layers = BTreeSet::new();
         let layered = !multi
             && lane.owner == t
-            && matches!(clips.as_slice(), [a,b] if
-            a.start < b.start && b.start < end(a) && end(a)<end(b)
-            && a.props.groups.len() == 1 && b.props.groups.len() == 1
-            && a.props.layer != b.props.layer && a.fades.is_none() && b.fades.is_none());
+            && clips
+                .windows(2)
+                .all(|w| w[0].start < w[1].start && end(w[0]) < end(w[1]))
+            && clips.iter().all(|c| {
+                c.props.groups.len() == 1 && c.fades.is_none() && layers.insert(c.props.layer)
+            });
         let mut end = span.start;
         for c in clips {
             let overlapping = layered && c.start < end && c.start > span.start;
