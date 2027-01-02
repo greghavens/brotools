@@ -235,7 +235,7 @@ impl Session {
         let used = used.map(|f| f.made).max().unwrap_or_default();
         Ok(now.max(used.checked_add(1).ok_or("freeze limit")?))
     }
-    /// The audio inputs of a mixed-delay stereo aux, including static sends. Freezing them
+    /// The audio inputs of a mixed-delay stereo aux, including automated sends. Freezing them
     /// separately keeps their delay lines and the actual bus processing live.
     /// Offer the entire input set or none, never just the eligible subset.
     pub fn freezable_bus_inputs(&self, bus: usize) -> Option<Vec<usize>> {
@@ -305,8 +305,9 @@ impl Session {
                         .as_ref()
                         .is_some_and(|out| index != bus || out != name)
                         || sends.iter().any(|s| {
+                            // Send automation is downstream of the frozen audio.
+                            // Keep the actual send and its clock in the live graph.
                             &s.bus != name
-                                || s.rides()
                                 || s.surround.is_some()
                                 || s.still.is_some()
                                 || !s.suspended.is_empty()
