@@ -653,7 +653,11 @@ impl Window {
         ui.horizontal(|ui| {
             // Only what plays into an output can be one in its file.
             if own_id.1.is_none() && matches!(self.chosen, Some(WideStrips::Output(_))) {
-                settled |= ui.checkbox(&mut own.object, "Object").changed();
+                let mut object = live.object;
+                let button = ui.checkbox(&mut object, "Object");
+                if button.on_hover_text("Write to the Object/Bus lane with OBJ/BUS enabled in the Automation window").changed() {
+                    self.rides.push((Axis::Object, f32::from(u8::from(object))));
+                }
             }
             let point = ui.add_enabled(!off, egui::Button::new("Set Point"));
             let point = point.on_hover_text(
@@ -668,7 +672,9 @@ impl Window {
             let any = !off && own.is_ridden();
             let clear = ui.add_enabled(any, egui::Button::new("Clear Points"));
             if clear.clicked() {
-                own = live.clone();
+                let object = own.line(Axis::Object);
+                own = Surround{object:own.object,..live.clone()};
+                if !object.is_empty() {own.set_line(Axis::Object,object);}
                 settled = true;
             }
         });
