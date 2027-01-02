@@ -667,6 +667,29 @@ fn moving_trim_respects_switch_overrides_and_stale_points() {
         }
     }
 }
+#[test]
+fn fixed_scalar_requires_uninterrupted_settings() {
+    for (plugin, id) in [("trim", "gain"), ("balance", "position")] {
+        let slot = Insert::new(plugin);
+        for bypass in [true, false] {
+            let rack = Rack::build(std::slice::from_ref(&slot), 48000, &mut 0, 1536).0;
+            let active = &rack.slots[0].live;
+            active.update(&slot);
+            assert!(active.fixed_scalar(&slot));
+            let mut altered = slot.clone();
+            if bypass {
+                altered.bypass = true;
+            } else {
+                altered.params.insert(id.into(), 0.5);
+            }
+            assert!(!active.fixed_scalar(&altered));
+            active.update(&altered);
+            assert!(!active.fixed_scalar(&altered));
+            active.update(&slot);
+            assert!(!active.fixed_scalar(&slot));
+        }
+    }
+}
 /// Lock-free controls shared with the interface.
 pub struct Live {
     spec: &'static Spec,
@@ -675,6 +698,9 @@ pub struct Live {
     reduction: AtomicU32,
     tuning: Option<tuner::Meter>,
     trim: Option<Box<TrimRide>>,
+    /// A knob can return to the old setting before its glide ends.
+    /// Only a freshly prepared rack can establish this again.
+    steady_scalar: AtomicBool,
     /// Which controls go by their points if they have any, and the bypass last.
     rides: Box<[AtomicBool]>,
     /// The controls of a plug-in of others that `values` are for.
@@ -701,6 +727,12 @@ impl Live {
         Self {
             trim,
             spec,
+            steady_scalar: AtomicBool::new(
+                matches!(spec.id, "trim" | "balance")
+                    && !insert.bypass
+                    && insert.moves.is_empty()
+                    && insert.suspended.is_empty(),
+            ),
             bypass: AtomicBool::new(insert.bypass),
             values: (insert.values(spec).iter())
                 .map(|v| AtomicU32::new(v.to_bits()))
@@ -754,6 +786,20 @@ impl Live {
         let place = place.unwrap_or(self.values.len());
         !self.rides[place].load(Acquire)
     }
+    /// Control thread only. The active processor must have been prepared
+    /// at the unchanged setting, with no intervening glide or bypass fade.
+    pub fn fixed_scalar(&self, insert: &Insert) -> bool {
+        self.steady_scalar.load(Acquire)
+            && self.spec.id == insert.plugin
+            && !insert.bypass
+            && insert.moves.is_empty()
+            && insert.suspended.is_empty()
+            && self.values.iter().map(|v| v.load(Relaxed)).eq(self
+                .spec
+                .params
+                .iter()
+                .map(|p| insert.value(p).to_bits()))
+    }
     /// Publish new settings. Another plug-in's settings are ignored, and
     /// controls that change latency wait until the session is prepared again.
     /// So do new points. What has none here goes by its setting at once.
@@ -762,6 +808,9 @@ impl Live {
         let others = insert.foreign.is_some() || insert.hardware.is_some();
         if !own && (!others || self.spec.id != outside::OUTSIDE.id) {
             return;
+        }
+        if self.steady_scalar.load(Relaxed) && !self.fixed_scalar(insert) {
+            self.steady_scalar.store(false, Release);
         }
         self.bypass.store(insert.bypass, Relaxed);
         for (slot, p) in self.values.iter().zip(self.spec.params) {
