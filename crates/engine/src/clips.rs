@@ -23,6 +23,9 @@ pub const MAX_CLIP_GAIN: f32 = 63.095_734;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClipProps {
+    /// Native recording track of this take. Never inferred from placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_on: Option<[u32; 4]>,
     /// The recording gives the name until the clip gets its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
