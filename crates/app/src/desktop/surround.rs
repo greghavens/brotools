@@ -214,6 +214,96 @@ fn fine_rear_motion_locks_height_and_leaves_depth_alone() {
     );
 }
 #[test]
+fn linked_offsets_follow_one_axis_on_one_panner() {
+    let mut window = Window::default();
+    let id = (1, None);
+    window.linked.insert(id);
+    let original = Surround {
+        offsets: [[-0.4, 0.1, -0.2], [0.7, -0.3, 0.25]],
+        ..Default::default()
+    };
+    for channel in [0, 1] {
+        window.channel = Some(channel);
+        for (n, axis) in OFFSETS[channel].into_iter().enumerate() {
+            let mut to = original.clone();
+            let mut rides = vec![axis];
+            window.pair_offsets(id, &original, &mut to, &mut rides);
+            assert_eq!(to, original);
+            assert_eq!(rides, [axis]);
+            to.offsets[channel][n] = 0.625;
+            let mut expected = to.clone();
+            window.pair_offsets((1, Some(2)), &original, &mut to, &mut rides);
+            assert_eq!(to, expected);
+            window.pair_offsets(id, &original, &mut to, &mut rides);
+            expected.offsets[1 - channel][n] = if n == 0 { -0.625 } else { 0.625 };
+            assert_eq!(to, expected);
+            assert_eq!(rides, [axis, OFFSETS[1 - channel][n]]);
+        }
+    }
+    window.forget();
+    assert!(window.linked.is_empty());
+}
+
+#[test]
+fn linked_offsets_release_as_one_edit_and_respect_unwritable_partners() -> Result<()> {
+    let mut w = tools::tests::Window::new()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    doc.mark_tracks();
+    let track = &mut doc.tracks[0];
+    track.pan = Some(brotools_engine::Pan {
+        left: -1.,
+        right: Some(1.),
+        center: -3.,
+    });
+    track.props.surround = Some(Box::default());
+    let source = (track.props.mark.id().unwrap(), None);
+    w.studio.put_curves(doc)?;
+    let before = w.studio.doc.clone();
+    w.studio.surround.channel = Some(0);
+    w.studio.surround.linked.insert(source);
+    let mut current = Surround::default();
+    for x in [-0.75, -0.5] {
+        let mut to = current.clone();
+        to.offsets[0][0] = x;
+        let mut axes = vec![Axis::LeftX];
+        w.studio
+            .surround
+            .pair_offsets(source, &current, &mut to, &mut axes);
+        let rides = axes
+            .into_iter()
+            .map(|a| (a, to.spot(a)))
+            .collect::<Vec<_>>();
+        w.studio.ride_room(source, &rides)?;
+        current = to;
+    }
+    w.studio.rest_mix();
+    w.studio.surround.linked.remove(&source);
+    let pan = w.studio.doc.as_ref().unwrap().tracks[0]
+        .props
+        .surround
+        .as_deref()
+        .unwrap();
+    assert_eq!(pan, &current);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.studio.doc, before);
+    let mut next = w.studio.doc.clone().unwrap();
+    next.tracks[0]
+        .props
+        .surround
+        .as_mut()
+        .unwrap()
+        .keep(Axis::RightX, 0, 0.9);
+    w.studio.put_curves(next)?;
+    let locked = w.studio.doc.clone();
+    w.studio.surround.linked.insert(source);
+    w.studio
+        .ride_room(source, &[(Axis::LeftX, 0.3), (Axis::RightX, 0.7)])?;
+    w.studio.rest_mix();
+    assert_eq!(w.studio.doc, locked);
+    Ok(())
+}
+
+#[test]
 fn open_the_requested_surround_track_and_send() -> Result<()> {
     use brotools_engine::{Send, Track};
     let mut w = tools::tests::Window::new()?;
