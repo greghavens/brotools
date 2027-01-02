@@ -513,13 +513,13 @@ def wide_fixture(root, linked, width, issue=None):
             child = f.create.CompositionMob("Field source")
             child.usage = "Usage_LowerLevel"
             f.content.mobs.append(child)
-            for i, order in enumerate((ids[::-1], ids)):
+            for i, order in enumerate((ids[::-1], ids, ids) if issue == 'inner_wide' else (ids[::-1], ids)):
                 layer = child.create_sound_slot(96000)
                 event = master.create_source_clip(order[0], start=2, length=10)
                 if issue == "inner_width" and i == 1:
                     order = order[:2]
                 event["MonoSourceSlotIDs"].value = order
-                if i == 0 and issue in ("inner_silence", "inner_cut"):
+                if i == 0 and issue in ("inner_silence", "inner_cut", "inner_wide"):
                     event.length = 6
                     layer.segment.components.append(event)
                     rest = f.create.Filler("sound", 4)
@@ -573,8 +573,8 @@ def wide_fixture(root, linked, width, issue=None):
                 event = master.create_source_clip(1 if start else 2, start=start, length=length)
                 if issue == "inner_map":
                     event["ChannelIDs"].value = [1, 2]
-                if issue == "inner_group":
-                    event["MonoSourceSlotIDs"].value = [1, 2]
+                if issue in ("inner_group", "inner_wide"):
+                    event["MonoSourceSlotIDs"].value = [1, 2, 3] if issue == "inner_wide" else [1, 2]
             else:
                 event = master.create_source_clip(order[0], start=start, length=length)
                 if issue == "conflict":
@@ -723,6 +723,19 @@ class RoundTrip(unittest.TestCase):
             self.assertFalse(dest.exists())
             result = convert(split, "--aaf-rate", "48000", source, dest)
             self.assertEqual(result.returncode, 0, result.stderr)
+        # The same structure with two slots stays one stereo track without split consent.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = wide_fixture(root, False, 2, "inner")
+            dest = root / "new"
+            result = convert(source, dest)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((dest / "Import.json").read_bytes())
+            self.assertEqual(report["split_mono_edits"], [])
+            tracks = report["timeline"]["tracks"]
+            self.assertEqual(len(tracks), 1)
+            self.assertEqual(len(tracks[0]["clips"]), 2)
+            self.assertTrue(all(c["right"]["sha256"] for c in tracks[0]["clips"]))
         for issue in ("duplicate", "zero", "conflict", "width", "shared", "stereo", "nine",
                       "file_ids", "file_slots", "nested_same", "nested_fraction", "nested_fragment",
                       "nested_map", "nested_group", "nested_gap", "inner_map", "inner_group", "inner_width",
