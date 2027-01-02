@@ -43,7 +43,9 @@ impl Master {
             && !self.bypass
             && self.drive != 0
             && !t.props.saturation.bypass
-            && !t.routing.frozen
+            // Pre-insert processing is already present in frozen audio.
+            // Post-insert processing follows the remaining live slots.
+            && !(t.routing.frozen && t.props.saturation.pre)
             && !t.props.inactive
             && t.kind() == Kind::Audio
     }
