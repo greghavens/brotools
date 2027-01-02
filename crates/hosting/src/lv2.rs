@@ -394,7 +394,10 @@ impl AssetBudget {
         if !direct(relative, 8192, 63) || relative.split('/').any(|s| s.ends_with([' ', '.'])) {
             return Err("invalid LV2 bundle asset name".into());
         }
-        self.files = self.files.checked_sub(1).ok_or("too many LV2 assets")?;
+        let Some(files) = self.files.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.files = files;
         let path = Path::new(relative);
         regular(folder, path).ok_or("missing or linked LV2 bundle asset")?;
         #[cfg(unix)]
@@ -419,7 +422,7 @@ impl AssetBudget {
             return Ok(None);
         };
         self.bytes = left;
-        Ok(Some(crate::scan::hash(&mut file, info.len())?))
+        Ok(Some(crate::scan::asset_hash(&mut file, info.len())?))
     }
 
     /// Other installed bundles and files over budget retain their local paths.
@@ -459,6 +462,26 @@ impl AssetBudget {
         }
         Ok(std::ffi::CString::new(full.to_str().ok_or("invalid LV2 path")?)?.into_bytes_with_nul())
     }
+}
+
+#[test]
+fn exhausted_asset_budgets_only_allow_local_discovery() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let root = folder.path();
+    let file = root.join("asset");
+    std::fs::write(&file, b"data")?;
+    let full = file.canonicalize()?;
+    let name = std::ffi::CString::new(full.to_str().ok_or("non-UTF8 fixture")?)?;
+    let name = name.to_bytes_with_nul();
+    for mut budget in [
+        AssetBudget { files: 1, bytes: 8 },
+        AssetBudget { files: 3, bytes: 4 },
+    ] {
+        let reference = budget.capture(root, name)?.ok_or("missing reference")?;
+        assert!(budget.capture(root, name)?.is_none());
+        assert!(budget.resolve(root, &reference).is_err());
+    }
+    Ok(())
 }
 
 fn local_file(folder: &Path, document: &str, value: &str) -> Option<Vec<u8>> {
