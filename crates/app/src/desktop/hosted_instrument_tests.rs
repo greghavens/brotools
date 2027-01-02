@@ -83,6 +83,9 @@ fn midi_helper() {
     std::process::exit(i32::from(run().is_err()));
 }
 fn playing() -> Result<(Desk, Plugs)> {
+    playing_with(|_| Ok(()))
+}
+fn playing_with(setup: impl FnOnce(&mut Studio) -> Result<()>) -> Result<(Desk, Plugs)> {
     let mut desk = Desk::new()?;
     let mut helper = program()?;
     let path = module_path!().split_once("::").unwrap().1;
@@ -94,7 +97,7 @@ fn playing() -> Result<(Desk, Plugs)> {
     let plugs = Plugs::for_tests(helper);
     desk.studio.hosts.for_tests(plugs.clone());
     desk.studio.inputs.thru_off = true;
-    desk.studio.arrange("Timeline notes", |doc| {
+    desk.studio.rework("Timeline notes", |doc, _, _| {
         let event = |tick, status, data: &[u8]| midi::Event {
             tick,
             status,
@@ -122,8 +125,9 @@ fn playing() -> Result<(Desk, Plugs)> {
         });
         doc.tracks = vec![keys];
         doc.minimum_frames = Some(240000);
-        Ok(())
+        Ok([0].into())
     })?;
+    setup(&mut desk.studio)?;
     desk.studio.run(Action::Play)?;
     desk.until("built-in voice playing", |s| s.cursor > 4096);
     Ok((desk, plugs))
@@ -343,53 +347,86 @@ fn undo_or_a_replacement_player_cancels_the_pending_handoff() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Exclusion {
+    Group,
+    Send,
+    BusOutput,
+    LiveInput,
+    Armed,
+    Thru,
+}
+impl Exclusion {
+    fn apply(self, studio: &mut Studio) -> Result<()> {
+        match self {
+            Self::Group => studio.arrange("Group Keys", |doc| {
+                doc.grouping
+                    .groups
+                    .push(brotools_engine::Group::new(1, "Band"));
+                doc.tracks[0].props.groups.insert(1);
+                Ok(())
+            }),
+            Self::Send => studio.rewire(mix::Wire::Bus(0)),
+            Self::BusOutput => studio.rework("Route to Room", |doc, _, _| {
+                doc.tracks.push(Track::auxiliary("Room".into()));
+                doc.tracks[0].routing.output = Some("Room".into());
+                Ok([0].into())
+            }),
+            Self::LiveInput => studio.rework("Monitor input", |doc, _, _| {
+                doc.tracks[0].input = Some(Input {
+                    first: 0,
+                    stereo: true,
+                });
+                Ok([0].into())
+            }),
+            Self::Armed => studio.press_arm(0, arm::Press::Record(arm::Reach::One)),
+            Self::Thru => {
+                studio.inputs.thru_off = false;
+                Ok(())
+            }
+        }
+    }
+    fn present(self, studio: &Studio) -> bool {
+        let t = &studio.doc.as_ref().unwrap().tracks[0];
+        match self {
+            Self::Group => t.props.groups.contains(&1),
+            Self::Send => !t.routing.sends.is_empty(),
+            Self::BusOutput => t.routing.output.as_deref() == Some("Room"),
+            Self::LiveInput => t.input.is_some(),
+            Self::Armed => studio.arm.ready(0),
+            Self::Thru => !studio.inputs.thru_off,
+        }
+    }
+}
 #[test]
 fn only_unmonitored_direct_tracks_may_wait_for_a_first_instrument() -> Result<()> {
-    let (mut desk, _) = playing()?;
-    let studio = &mut desk.studio;
-    let mut doc = studio.doc.clone().unwrap();
-    let eligible = |doc: &Session| studio.timeline_instrument(doc, 0);
-    assert!(eligible(&doc));
-    doc.tracks[0].props.groups.insert(1);
-    assert!(!eligible(&doc));
-    doc.tracks[0].props.groups.clear();
-    doc.tracks[0].routing.sends.push(brotools_engine::Send {
-        bus: "Room".into(),
-        ..Default::default()
-    });
-    assert!(!eligible(&doc));
-    doc.tracks[0].routing.sends.clear();
-    doc.tracks[0].routing.output = Some("Room".into());
-    assert!(!eligible(&doc));
-    doc.tracks[0].routing.output = None;
-    doc.tracks[0].input = Some(Input {
-        first: 0,
-        stereo: true,
-    });
-    assert!(!eligible(&doc));
-    doc.tracks[0].input = None;
-    assert!(eligible(&doc));
+    use Exclusion::*;
+    for case in [Group, Send, BusOutput, LiveInput, Armed, Thru] {
+        let (mut desk, plugs) = playing_with(|studio| case.apply(studio))?;
+        assert!(case.present(&desk.studio), "{case:?}");
+        let mut instrument = echo("test/keys");
+        instrument.foreign.as_mut().unwrap().instrument = true;
+        assert!(
+            desk.studio
+                .change_chain(0, Change::Found(None, Box::new(instrument)))?
+        );
+        assert!(desk.studio.playback.is_none(), "{case:?}");
+        desk.opened(&plugs, 0);
+        assert!(desk.studio.playback.is_none(), "{case:?}");
+        assert!(case.present(&desk.studio), "{case:?}");
 
-    let old = studio.arm.clone();
-    studio.arm.press(
-        &doc,
-        0,
-        &[0].into(),
-        arm::Press::Record(arm::Reach::One),
-        true,
-    )?;
-    assert!(studio.arm.ready(0));
-    assert!(!studio.timeline_instrument(&doc, 0));
-    studio.arm = old;
-    assert!(studio.timeline_instrument(&doc, 0));
-    studio.inputs.thru_off = false;
-    assert!(!studio.timeline_instrument(&doc, 0));
-    let mut instrument = echo("test/keys");
-    instrument.foreign.as_mut().unwrap().instrument = true;
-    assert!(studio.change_chain(0, Change::Found(None, Box::new(instrument)))?);
-    assert!(studio.playback.is_none());
-    assert_eq!(studio.doc.as_ref().unwrap().tracks[0].inserts.len(), 1);
-    desk.look();
-    assert!(desk.studio.playback.is_none());
+        // The same change while opening either stops the transport as
+        // part of rewiring or disqualifies it on the next host poll.
+        let (mut pending, plugs) = playing()?;
+        insert(&mut pending, "test/deferred")?;
+        case.apply(&mut pending.studio)?;
+        assert!(case.present(&pending.studio), "{case:?}");
+        let id = pending.kept(0).instance;
+        assert!(plugs.is_asked_for(id) && plugs.is_opening(id));
+        std::fs::write(pending.dir.path().join("release"), [])?;
+        pending.opened(&plugs, 0);
+        assert!(pending.studio.playback.is_none(), "{case:?}");
+        assert!(case.present(&pending.studio), "{case:?}");
+    }
     Ok(())
 }
