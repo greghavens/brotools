@@ -773,19 +773,34 @@ impl Rendered {
         assert!(!path.exists());
 
         let mut inactive = grouped.clone();
-        let hidden = inactive
-            .playlists(2)
-            .into_iter()
-            .find(|l| l.lane != 2)
+        inactive.new_playlists(&[2].into(), None, false)?;
+        let lists = inactive.playlists(2);
+        let hidden = lists
+            .iter()
+            .find(|l| !inactive.tracks[l.lane].clips.is_empty())
             .unwrap()
             .lane;
-        inactive.choose_playlist(2, hidden)?;
+        let other = lists
+            .iter()
+            .find(|l| l.lane != 2 && l.lane != hidden)
+            .unwrap()
+            .lane;
         assert!(inactive.tracks[2].clips.is_empty());
         let waiting = prepare(inactive.clone());
         assert_eq!(waiting.changes.len(), 2);
         assert_eq!(waiting.groups.len(), 1);
         assert_eq!(waiting.files.len(), 1);
         let path = waiting.files[0].to_path_buf();
+        let mut switched = inactive.clone();
+        switched.choose_playlist(2, other)?;
+        assert_ne!(
+            switched.tracks[2].props.playlist,
+            inactive.tracks[2].props.playlist
+        );
+        assert_eq!(switched.tracks[hidden], inactive.tracks[hidden]);
+        let prior = switched.clone();
+        assert!(waiting.stage(&mut switched, &inside).is_err());
+        assert_eq!(prior, switched);
         for kind in 0..4 {
             let mut stale = inactive.clone();
             match kind {
