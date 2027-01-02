@@ -289,6 +289,15 @@ fn a_session_becomes_a_new_ptx_session() {
     let tracks = &opened.session.tracks;
     assert_eq!(tracks.len(), 2);
     assert_ne!(tracks[0].origin.unwrap(), tracks[1].origin.unwrap());
+    // A retained save has no fresh track IDs. It cannot stand in for
+    // an export, even if one missing peer leaves only unique names.
+    let retained = base.rewrite(&opened.session).unwrap();
+    assert!(retained.bytes == bytes);
+    let mut missing = opened.session.clone();
+    missing.tracks.pop();
+    for seen in [&opened.session, &missing] {
+        assert!(super::super::newcomers::verify_mono("", &retained, seen).is_err());
+    }
     for (i, row) in tracks.iter().enumerate() {
         let source = &mono.tracks[i];
         assert_eq!(row.name, "Voice");
