@@ -2238,10 +2238,11 @@ fn split_commit_keeps_mixed_input_delays_across_loop_turns() -> Result<()> {
 
 #[test]
 fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> {
-    for (pre, mute, offset, other, source) in [
-        (true, true, 100, -50, CommitSource::Mute),
-        (true, false, -75, 100, CommitSource::Inactive),
-        (false, false, 100, 0, CommitSource::HideInactive),
+    for (pre, mute, offset, other, source, trim) in [
+        (true, true, 100, -50, CommitSource::Mute, false),
+        (true, false, -75, 100, CommitSource::Inactive, false),
+        (false, false, 100, 0, CommitSource::HideInactive, false),
+        (true, false, 100, -50, CommitSource::Inactive, true),
     ] {
         let mut b = Bench::new(48000, &[("Dry", 1), ("Direct", 2)])?;
         let mut feed = send("Bus", 0.63, pre);
@@ -2259,6 +2260,12 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
         b.doc.tracks[1].routing.output = Some("Bus".into());
         b.doc.tracks[1].clips[0].start = 5100;
         b.doc.tracks[1].props.delay.offset = other;
+        if trim {
+            b.doc.tracks[0].inserts.push(with("trim", &[("gain", -4.)]));
+            b.doc.tracks[1]
+                .inserts
+                .push(with("trim", &[("gain", 2.), ("invert", 1.)]));
+        }
         let mut bus = Track::auxiliary("Bus".into());
         bus.gain = 0.8;
         b.doc.tracks.push(bus);
@@ -2341,6 +2348,16 @@ fn split_commit_refuses_processing_and_partial_selections_before_render() -> Res
         }),
         None
     );
+    b.doc.tracks[0]
+        .inserts
+        .push(stepped("trim", "gain", &[(0, 0.), (5000, 1.)]));
+    assert_eq!(b.doc.split_commit_count(&options), None);
+    b.doc.tracks[0].inserts = vec![Insert::new("comp")];
+    assert_eq!(b.doc.split_commit_count(&options), None);
+    b.doc.tracks[0].inserts.clear();
+    b.doc.tracks[2].inserts.push(Insert::new("trim"));
+    assert_eq!(b.doc.split_commit_count(&options), None);
+    b.doc.tracks[2].inserts.clear();
     b.doc.tracks[0].gain_points = line(&[(0, 0.3), (46_000, 1.)]);
     assert_eq!(b.doc.split_commit_count(&options), None);
     b.doc.tracks[0].gain_points = Default::default();
