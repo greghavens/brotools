@@ -263,18 +263,18 @@ impl Session {
         {
             return None;
         }
-        // Both input-only operations leave the selected bus and all its
-        // output processing intact. Its immediate destination can be a
-        // live stereo return as well as the main mix.
-        if let Some(name) = &aux.routing.output {
+        // Both operations keep the entire return chain live. Follow one
+        // stereo output per stage to the master, rejecting cycles and taps.
+        let mut path = BTreeSet::from([bus]);
+        let mut stage = aux;
+        while let Some(name) = &stage.routing.output {
             let out = self.tracks.iter().position(|t| &t.name == name)?;
-            let destination = self.source(out).ok()?;
-            if out == bus
-                || destination.routing.output.is_some()
-                || !destination.routing.sends.is_empty()
-                || destination.kind() != Kind::Auxiliary
-                || !simple(out, destination)
-                || destination.pan.is_some_and(|p| p.right.is_none())
+            stage = self.source(out).ok()?;
+            if !path.insert(out)
+                || !stage.routing.sends.is_empty()
+                || stage.kind() != Kind::Auxiliary
+                || !simple(out, stage)
+                || stage.pan.is_some_and(|p| p.right.is_none())
             {
                 return None;
             }
