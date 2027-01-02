@@ -809,6 +809,49 @@ fn shelves_reach_their_full_range() -> Result<()> {
 }
 
 #[test]
+fn strip_fader_placement_and_gate_hysteresis() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut samples = vec![0.05; 48000];
+    samples[10000..18000].fill(0.5);
+    samples[28000..38000].fill(0.01);
+    let (path, mut doc) = session(dir.path(), vec![("T", samples)])?;
+    let mut through = |values: &[(&str, f32)]| {
+        doc.tracks[0].inserts = vec![with("strip", values)];
+        play(&doc, &path, 48000, 256)
+    };
+    let mut settings = vec![
+        ("comp_on", 1.),
+        ("comp_ratio", 100.),
+        ("comp_threshold", -20.),
+        ("comp_attack", 0.1),
+        ("output", -20.),
+    ];
+    let post = through(&settings)?;
+    settings.push(("fader_position", 1.));
+    let pre = through(&settings)?;
+    settings.push(("fader_on", 0.));
+    let off = through(&settings)?;
+    near(post[17000][0], 0.01, 0.001);
+    near(pre[17000][0], 0.05, 0.001);
+    near(off[17000][0], 0.10, 0.003);
+    let mut gate = vec![
+        ("gate_on", 1.),
+        ("gate_ratio", 100.),
+        ("gate_threshold", -30.),
+        ("gate_hysteresis", 10.),
+        ("gate_hold", 5.),
+        ("gate_release", 5.),
+    ];
+    let out = through(&gate)?;
+    for n in [9000, 47000] {
+        assert!(out[n][0] < 0.001);
+    }
+    near(out[27000][0], 0.05, 1e-5);
+    gate[1].1 = 2.;
+    near(through(&gate)?[9000][0], 0.05, 1e-5);
+    Ok(())
+}
+#[test]
 fn strip_meter_adds_only_simultaneous_reduction() -> Result<()> {
     let dir = tempfile::tempdir()?;
     // The expander works on the bed, the compressor on the loud part.
