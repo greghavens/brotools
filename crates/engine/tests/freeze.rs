@@ -2155,7 +2155,8 @@ fn freezing_inputs_preserves_mixed_delays_on_a_processed_bus() -> Result<()> {
     assert_eq!(b.doc.freezable_bus_inputs(2), Some(vec![0, 1]));
     b.doc = before.clone();
     b.doc.tracks[0].routing.sends.push(send("Bus", 1., true));
-    rejected(&mut b.doc);
+    assert_eq!(b.doc.freezable_bus_inputs(2), Some(vec![0, 1]));
+    b.doc = before.clone();
     b.doc.set_hidden(&BTreeSet::from([0]), true)?;
     rejected(&mut b.doc);
     b.doc.tracks[1].props.input_only.0 = true;
@@ -2185,6 +2186,17 @@ fn freezing_inputs_preserves_mixed_delays_on_a_processed_bus() -> Result<()> {
     assert_eq!(b.doc, before);
     Ok(())
 }
+fn heard_after_seek(b: &Bench) -> Result<Vec<Frame>> {
+    let mut p = b.doc.prepare(&b.project)?;
+    p.play();
+    p.render(&mut [[0.; 2]; 1024]);
+    p.seek(15337);
+    let late = p.latency();
+    let mut out = vec![[0.; 2]; 4096 + late];
+    p.render(&mut out);
+    Ok(out.split_off(late))
+}
+
 #[test]
 fn delayed_input_effects_keep_their_memory_at_seeks_and_loops() -> Result<()> {
     let mut b = Bench::new(48_000, &[("First", 2), ("Other", 1)])?;
@@ -2203,19 +2215,9 @@ fn delayed_input_effects_keep_their_memory_at_seeks_and_loops() -> Result<()> {
         .push(with("comp", &[("threshold", -21.), ("ratio", 4.)]));
     b.doc.tracks.push(bus);
     let before = b.doc.clone();
-    let seek = |b: &Bench| -> Result<Vec<Frame>> {
-        let mut p = b.doc.prepare(&b.project)?;
-        p.play();
-        p.render(&mut [[0.; 2]; 1024]);
-        p.seek(15337);
-        let late = p.latency();
-        let mut out = vec![[0.; 2]; 4096 + late];
-        p.render(&mut out);
-        Ok(out.split_off(late))
-    };
     let live = b.play(2.)?;
     let looped = heard_in_loop(&b)?;
-    let late = seek(&b)?;
+    let late = heard_after_seek(&b)?;
     let inputs = b.doc.freezable_bus_inputs(2).unwrap();
     let freeze = |b: &mut Bench, group: &[usize]| {
         b.doc.freeze_bus_inputs(
@@ -2237,7 +2239,7 @@ fn delayed_input_effects_keep_their_memory_at_seeks_and_loops() -> Result<()> {
     b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
     alike(&live, &b.play(2.)?);
     alike(&looped, &heard_in_loop(&b)?);
-    alike(&late, &seek(&b)?);
+    alike(&late, &heard_after_seek(&b)?);
     b.doc.unfreeze_tracks(&BTreeSet::from([0, 1]));
     assert_eq!(b.doc, before);
     Ok(())
@@ -2277,6 +2279,9 @@ fn nested_freeze_inputs_follow_cumulative_offsets() -> Result<()> {
     b.doc.tracks[1].inserts.push(Insert::new("verb"));
     assert_eq!(b.doc.freezable_bus_inputs(4), Some(vec![0, 1, 2]));
     b.doc = before.clone();
+    b.doc.tracks[1].routing.output = Some("Band".into());
+    assert_eq!(b.doc.freezable_bus_inputs(4), None);
+    b.doc = before.clone();
     b.doc.tracks[3].routing.sends.push(send("Hall", 1., true));
     assert_eq!(b.doc.freezable_bus_inputs(4), None);
     b.doc = before.clone();
@@ -2296,10 +2301,13 @@ fn nested_freeze_inputs_follow_cumulative_offsets() -> Result<()> {
 }
 #[test]
 fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
-    for (pre, muted, both) in [
-        (true, true, false),
-        (false, false, false),
-        (true, false, true),
+    for (pre, muted, both, direct) in [
+        (true, true, false, false),
+        (false, false, false, false),
+        (true, false, true, false),
+        (true, true, false, true),
+        (false, false, false, true),
+        (true, false, true, true),
     ] {
         let mut b = Bench::new(48_000, &[("Dry", 1), ("Stem", 2)])?;
         let mut bus = Track::auxiliary("Return".into());
@@ -2311,6 +2319,9 @@ fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
         a.mute = muted;
         a.gain = 0.5;
         a.inserts.push(with("trim", &[("gain", -4.)]));
+        if direct {
+            a.routing.output = Some("Return".into());
+        }
         a.routing.sends.push(send("Return", 0.63, pre));
         if both {
             a.routing.sends.push(send("Return", 0.25, !pre));
@@ -2338,14 +2349,43 @@ fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
         assert_eq!(b.doc.freezable_bus_inputs(2), None);
         b.doc = before.clone();
         b.doc.tracks.push(Track::auxiliary("Other".into()));
+        b.doc.tracks[0].routing.output = Some("Other".into());
+        assert_eq!(b.doc.freezable_bus_inputs(2), None);
+        let freeze = |b: &mut Bench, watch: &Watch| {
+            b.doc.freeze_bus_inputs(
+                &b.project,
+                &mut b.pool,
+                2,
+                &inputs,
+                &Reserved::default(),
+                watch,
+            )
+        };
+        let changed = b.doc.clone();
+        assert!(freeze(&mut b, &Watch::default()).is_err());
+        assert_eq!(b.doc, changed);
+        b.doc.tracks[0]
+            .routing
+            .output
+            .clone_from(&before.tracks[0].routing.output);
         b.doc.tracks[0].routing.sends.push(send("Other", 1., true));
         assert_eq!(b.doc.freezable_bus_inputs(2), None);
         b.doc = before.clone();
         let live = b.play(1.2)?;
         assert!(live[3200..4900].iter().flatten().any(|s| s.abs() > 0.01));
         let loops = heard_in_loop(&b)?;
-        b.freeze(&[(0, None), (1, None)])?;
-        b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+        let seek = heard_after_seek(&b)?;
+        let cancelled = Watch::default();
+        cancelled.cancel();
+        assert!(freeze(&mut b, &cancelled).unwrap_err().is::<Cancelled>());
+        assert_eq!(b.doc, before);
+        freeze(&mut b, &Watch::default())?;
+        b.doc.save_new(&b.project)?;
+        b.doc = Session::load(&b.project)?;
+        assert_eq!(
+            b.doc.tracks[0].routing.output,
+            before.tracks[0].routing.output
+        );
         assert_eq!(b.doc.tracks[2], before.tracks[2]);
         assert_eq!(
             b.doc.tracks[0].routing.sends,
@@ -2353,6 +2393,7 @@ fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
         );
         alike(&live, &b.play(1.2)?);
         alike(&loops, &heard_in_loop(&b)?);
+        alike(&seek, &heard_after_seek(&b)?);
         b.doc.unfreeze_tracks(&BTreeSet::from([0, 1]));
         assert_eq!(b.doc, before);
     }
