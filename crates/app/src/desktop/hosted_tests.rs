@@ -1145,8 +1145,8 @@ fn verify_hosted_append(count: usize) -> Result<()> {
             assert_eq!(warmed, delay);
             joined += 1;
         } else if all_processing {
-            // Quantum and pipeline are both multiples of the 256-frame
-            // simulated device block. The old mix still plays throughout.
+            // Each test helper adds 1,536 frames, exactly six simulated
+            // device blocks. The old mix still plays throughout.
             assert!(first.iter().all(|client| client.is_processing()));
             warmed += out.len() / 4;
         }
