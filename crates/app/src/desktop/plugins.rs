@@ -852,6 +852,7 @@ impl Studio {
         };
         let mut paths = 0;
         let mut changed = false;
+        let mut retained_tail = false;
         for (n, (t, after)) in before.tracks.iter().zip(&next.tracks).enumerate() {
             if self.arm.ready(n) || !t.props.outlets.is_empty() || !after.props.outlets.is_empty() {
                 return None;
@@ -860,7 +861,7 @@ impl Studio {
                 continue;
             }
             paths += 1;
-            if paths > 2
+            if paths > 3
                 || t.inserts.is_empty()
                 || t.inserts.len() > MAX_INSERTS
                 || t.kind() != brotools_engine::Kind::Audio
@@ -882,6 +883,14 @@ impl Studio {
             }
             let delay = chain.retain(plugs, prefix)?;
             if same {
+                // The replacement carries one native rack. A second
+                // unchanged peer may only contribute its hosted prefix.
+                if !old.is_empty() {
+                    if retained_tail {
+                        return None;
+                    }
+                    retained_tail = true;
+                }
                 // Single Trim retains its existing path. Paired slots
                 // also require the exact prepared tail on both players.
                 let scalar = match old {
