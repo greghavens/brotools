@@ -533,6 +533,18 @@ impl Rendered {
         let woven = Woven::from([(3, (old, Ok((fresh.clone(), made))))]);
         let inside = BTreeSet::from([3]);
         let prepare = |doc| Self::prepare(doc, &woven, &inside, project, &Reserved::default());
+        let mut missing = grouped;
+        missing.tracks[2].clips[1].props.warp = None;
+        missing.loose.clone_from(&before.loose);
+        let untouched = missing.tracks[2].clips.clone();
+        let independent = prepare(missing.clone());
+        assert!(independent.groups.is_empty());
+        assert_eq!(independent.changes.len(), 1);
+        assert!(independent.stage(&mut missing, &inside)?);
+        assert_eq!(missing.tracks[2].clips, untouched);
+        assert_ne!(missing.loose[0].media, before.loose[0].media);
+        drop(independent);
+
         let ready = prepare(before.clone());
         assert_eq!(ready.changes.len(), 2);
         assert_eq!(ready.files.len(), 2);
@@ -676,7 +688,10 @@ impl Rendered {
         let members = grouped.whole_clips(&key)?;
         assert_eq!(members.len(), 2);
         let pending_group = prepare(grouped.clone());
-        assert_eq!(pending_group.groups, [members.clone()]);
+        assert_eq!(
+            pending_group.groups.as_slice(),
+            std::slice::from_ref(&members)
+        );
         assert_eq!(pending_group.files.len(), 1);
         let path = pending_group.files[0].to_path_buf();
         let mut placed = grouped.clone();
