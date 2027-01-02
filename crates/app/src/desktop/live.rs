@@ -1412,6 +1412,7 @@ impl Studio {
                     (take, clips)
                 };
                 let takes = done.takes.into_iter().map(place).collect::<Vec<_>>();
+                let mut prints = stretch.map(overwrite::Prints::new);
                 let weave = |(take, clips): &Placed| {
                     let old = old.get(&take.track)?;
                     let new = clips.as_ref().ok()?.first()?;
@@ -1420,7 +1421,7 @@ impl Studio {
                         return Some((take.track, (old.clone(), Err(why.into()))));
                     }
                     let mut one =
-                        overwrite::weave(stretch.as_ref(), old, new, take, &project, &reserved);
+                        overwrite::weave(prints.as_mut(), old, new, take, &project, &reserved);
                     if let Ok((joined, made)) = &mut one
                         && new.offset == 0
                         && new.frames == take.kept
