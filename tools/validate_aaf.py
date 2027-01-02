@@ -408,6 +408,52 @@ def shared_fixture(root, width, issue=None, linked=False):
     return source
 
 
+def nested_pair(root, linked, issue):
+    kind = "unaligned_pair" if issue == "unequal" else "mono_pair"
+    _, source = fixture(root, linked, issue=kind)
+    with aaf2.open(str(source), "rw") as f:
+        comp = next(iter(f.content.compositionmobs()))
+        comp.usage = "Usage_TopLevel"
+        master = next(iter(f.content.mastermobs()))
+        left, right = master.slots
+        if issue == "same":
+            right.segment = left.segment.copy()
+        if issue == "shared":
+            loc = right.segment.mob.descriptor["Locator"].value[0]
+            loc["URLString"].value = "file:///Volumes/Audio/" + quote(NAME)
+        if issue == "mapped":
+            left.segment["ChannelIDs"].value = [1]
+        child = f.create.CompositionMob("Location pair")
+        f.content.mobs.append(child)
+        child.usage = "Usage_LowerLevel"
+        layer = child.create_sound_slot(96000)
+
+        def pair(start, length):
+            clip = master.create_source_clip(left.slot_id, start=start, length=length)
+            order = [left.slot_id, right.slot_id]
+            if issue == "wide":
+                order.append(17)
+            clip["MonoSourceSlotIDs"].value = order
+            return clip
+
+        if issue == "gap":
+            layer.segment.components.append(pair(0, 4))
+            layer.segment.components.append(f.create.Filler("sound", 2))
+            layer.segment.components.append(pair(6, 4))
+            layer.segment.length = 10
+        else:
+            layer.segment = pair(1 if issue == "fractional" else 0, 10)
+        event = child.create_source_clip(layer.slot_id, start=1, length=3)
+        if issue in ("reversed", "stereo", "single"):
+            event["ChannelIDs"].value = {"reversed": [2, 1], "stereo": [1, 2], "single": [1]}[issue]
+        if issue == "group":
+            other = child.create_timeline_slot(96000)
+            other.segment = pair(0, 10)
+            event["MonoSourceSlotIDs"].value = [layer.slot_id, other.slot_id]
+        comp.slots[0].segment.components[1] = event
+    return source
+
+
 def wide_fixture(root, linked, width, issue=None):
     source = root / "Group.aaf"
     with aaf2.open(str(source), "w") as f:
@@ -527,6 +573,42 @@ class RoundTrip(unittest.TestCase):
                 data = out.read_bytes()
                 for sample in struct.unpack_from("<6f", data, data.index(b"data") + 8):
                     self.assertAlmostEqual(sample, 0.25, places=5)
+
+    def test_nested_pairs(self):
+        direct = [(8, 2), (4, -4), (5, -5)]
+        edits = {"direct": direct, "stereo": direct,
+                 "reversed": [(2, 8), (-4, 4), (-5, 5)],
+                 "gap": [(8, 2), (0, 0), (5, -5)], "unequal": [(8, 3), (4, -3), (5, -4)]}
+        for linked in (False, True):
+            for issue, middle in edits.items():
+                with self.subTest(issue=issue, linked=linked), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    source = nested_pair(root, linked, issue)
+                    dest = root / "new"
+                    original = source.read_bytes()
+                    result = convert(source, dest)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((dest / "Source.aaf").read_bytes(), original)
+                    report = json.loads((dest / "Import.json").read_bytes())
+                    self.assertIn("nested composition Location pair", str(report["warnings"]))
+                    clips = report["timeline"]["tracks"][0]["clips"]
+                    self.assertEqual(len(clips), 3 if issue == "gap" else 2)
+                    self.assertTrue(all(c["right"]["sha256"] for c in clips[:-1]))
+                    out = root / "render.wav"
+                    result = run("render", dest / "Session.brotools", out)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data = out.read_bytes()
+                    samples = list(struct.iter_unpack("<ff", data[data.index(b"data") + 8:]))
+                    expected = [(2, 2), (3, 3), (4, 4)] + middle + [(2, 2), (0, 0), (0, 0)]
+                    self.assertEqual(samples, [(l / 16, r / 16) for l, r in expected])
+        for issue in ("single", "wide", "group", "same", "shared", "mapped", "fractional"):
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = nested_pair(root, True, issue)
+                before = {p.name: p.read_bytes() for p in root.iterdir()}
+                result = convert("--split-aaf-mono", source, root / "new")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
 
     def test_wide_mono(self):
         split = "--split-aaf-mono"
