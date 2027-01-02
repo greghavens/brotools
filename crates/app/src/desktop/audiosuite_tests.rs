@@ -250,6 +250,60 @@ fn overwrite_print_keeps_original_and_undo_plays_the_backup() {
     assert_eq!(std::fs::read(file).unwrap(), second);
 }
 #[test]
+fn overwrite_a_time_range_only_inside_one_print() {
+    let mut rig = Rig::new("trim");
+    rig.studio.selection = Some((0, 1));
+    rig.render();
+    let path = rig.dir.path().join("Voice-BroTrim_01.wav");
+    let bytes = std::fs::read(&path).unwrap();
+    let reader = hound::WavReader::new(std::io::Cursor::new(&bytes)).unwrap();
+    let spec = reader.spec();
+    let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
+    let at = print_samples(&bytes, spec, 48000).unwrap().start;
+    rig.own().overwrite = true;
+    rig.own()
+        .job
+        .insert
+        .set(&super::spec("trim").unwrap().params[0], -6.);
+    rig.select(22000..26000);
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Yes));
+    rig.render();
+    let changed = std::fs::read(&path).unwrap();
+    let (start, end) = (at + 22000 * stride, at + 26000 * stride);
+    assert_eq!(&changed[..start], &bytes[..start]);
+    assert_ne!(
+        &changed[start..end],
+        &bytes[start..end],
+        "{}",
+        rig.studio.status
+    );
+    assert_eq!(&changed[end..], &bytes[end..]);
+    assert_eq!(
+        rig.spans(),
+        [
+            (0, 0, 10000),
+            (20000, 20000, 2000),
+            (22000, 22000, 4000),
+            (26000, 26000, 4000)
+        ]
+    );
+    let latest = rig.studio.doc.clone();
+    let digest = brotools_engine::sha256(&changed);
+    for clip in &latest.as_ref().unwrap().tracks[0].clips[1..] {
+        assert_eq!(clip.sha256.as_ref(), Some(&digest));
+        assert_eq!(rig.dir.path().join(&clip.media), path);
+    }
+    rig.studio.action(Action::Undo(false));
+    let tracks = &rig.studio.doc.as_ref().unwrap().tracks;
+    assert_eq!(tracks[0].clips.len(), 2);
+    assert_eq!(
+        std::fs::read(rig.dir.path().join(&tracks[0].clips[1].media)).unwrap(),
+        bytes
+    );
+    rig.studio.action(Action::Undo(true));
+    assert_eq!(rig.studio.doc, latest);
+}
+#[test]
 fn overwrite_with_handles_preserves_every_byte_outside_the_clip() {
     let mut rig = Rig::new("trim");
     rig.studio.selection = Some((0, 1));
