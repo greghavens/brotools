@@ -1538,3 +1538,6 @@ fn what_is_moved_in_the_window_of_a_plug_in_is_written() -> Result<()> {
     assert_eq!(points.last().unwrap().gain, 0.5, "{points:?}");
     Ok(())
 }
+
+#[path = "hosted_instrument_tests.rs"]
+mod instrument;
