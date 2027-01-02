@@ -626,6 +626,32 @@ fn pitch_links_shift_and_effects_independently() -> Result<()> {
     Ok(())
 }
 #[test]
+fn pitch_protects_attacks_and_follows_source_decay() -> Result<()> {
+    let mut options = vec![("coarse", 12.), ("threshold", -20.)];
+    let source = click(1000, 9600);
+    let bench = Bench::new(&source, with("pitch", &options))?;
+    let marked = bench.play(9600, 157)?;
+    let n = 1000 + bench.latency()?;
+    assert_eq!(marked[n], [1.; 2]);
+    options.push(("range", 1.));
+    let low = Bench::new(&source, with("pitch", &options))?.play(9600, 117)?;
+    assert_eq!(low[n], [0.; 2]);
+    let mut source = sine(1000., -6.);
+    source[20000..].fill(0.);
+    let echo = |follow| {
+        Bench::new(
+            &source,
+            with("pitch", &[("coarse", -12.), ("follow", follow)]),
+        )
+    };
+    let plain = echo(0.)?.play(25000, 512)?;
+    let followed = echo(1.)?.play(25000, 69)?;
+    let tail = |out: &[Frame]| out[20720..].iter().map(|f| f[0] * f[0]).sum::<f32>();
+    assert!(tail(&plain) > 0.);
+    assert!(tail(&followed) < tail(&plain));
+    Ok(())
+}
+#[test]
 fn tools_do_exactly_what_they_say() -> Result<()> {
     downmix_layouts()?;
     let set = [("delay", 777.), ("gain", -6.), ("invert", 1.)];
