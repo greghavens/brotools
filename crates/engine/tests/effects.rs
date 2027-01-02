@@ -241,6 +241,25 @@ fn mixer_saturation_follows_the_audio_track() -> Result<()> {
         1e-6,
     );
 
+    let heard = std::collections::BTreeSet::from([0]);
+    let (bare, _) = bench.doc.stripped(&heard);
+    let mut strips = bare.live_strips(&path, &mut MediaPool::default(), &heard, 128)?;
+    strips.start(|_| true);
+    let [mut out, mut bus] = [[[0.; 2]; 128]; 2];
+    strips.render(
+        &mut out,
+        &mut bus,
+        None,
+        |_| true,
+        |_, from, x| x.copy_from_slice(&plain[from..][..x.len()]),
+    );
+    assert_eq!(out, block);
+    near(
+        f64::from(strips.mixer().saturation(0)),
+        f64::from(change),
+        1e-6,
+    );
+
     bench.doc.grouping.saturation.bypass = true;
     assert_eq!(bench.play(48000, 512)?, plain);
     bench.doc.tracks[0].props.saturation.bypass = true;
@@ -258,6 +277,29 @@ fn mixer_saturation_follows_the_audio_track() -> Result<()> {
     let source = Session::load(&path)?;
     assert_eq!(source.grouping.saturation, bench.doc.grouping.saturation);
     assert!(source.tracks[0].props.saturation.pre);
+    let refused = bench.doc.freeze_tracks(
+        &path,
+        &mut MediaPool::default(),
+        &[(0, None)],
+        &brotools_engine::Reserved::default(),
+        &brotools_engine::Watch::default(),
+    );
+    assert!(
+        refused
+            .err()
+            .is_some_and(|e| e.to_string().contains("Mixer Saturation"))
+    );
+    assert_eq!(bench.doc, source);
+    let mut untouched = original.clone();
+    untouched.import_session(
+        &source,
+        &SessionData {
+            to: vec![Destination::New],
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(untouched.grouping.saturation, Master::default());
+    assert!(!untouched.tracks[1].props.saturation.pre);
     let mut target = original;
     let what = SessionData {
         to: vec![Destination::New],
