@@ -85,6 +85,7 @@ fn a_session_becomes_a_new_ptx_session() {
     annotated.tracks[2].props.automation.suspended.volume = true;
     annotated.tracks[2].props.recording_id = Some([1, 2, 3, 4]);
     annotated.tracks[2].clips[0].props.recorded_on = Some([1, 2, 3, 4]);
+    annotated.tracks[2].clips[0].props.amp = Some(Default::default());
     annotated.tracks[2].clips[0].props.effects = Some(Default::default());
     annotated.tracks[2].set_trim_points(
         vec![brotools_engine::GainPoint {
@@ -101,6 +102,7 @@ fn a_session_becomes_a_new_ptx_session() {
             "Session".into(),
             vec![
                 "Native recording track IDs".into(),
+                "Bro Amp clip settings".into(),
                 "Clip Effects on Quiet (render first to include the sound)".into(),
                 "Mixer Saturation placement and bypass on Quiet".into(),
                 "Separate Trim automation on Quiet (coalesced)".into(),
