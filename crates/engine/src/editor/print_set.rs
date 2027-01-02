@@ -3,6 +3,10 @@
 use super::*;
 use std::fs;
 
+/// A candidate platform. The filesystem still has to accept a directory
+/// exchange, with no fallback to sequential renames.
+pub const PRINT_SET_EXCHANGE: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
 pub struct PrintPatch<'a> {
     pub path: PathBuf,
     pub known: String,
@@ -61,7 +65,7 @@ pub fn replace_print_set(
     patches: &[PrintPatch<'_>],
     place: impl FnOnce(&[(PathBuf, String)]) -> Result<()>,
 ) -> Result<()> {
-    if !cfg!(target_os = "linux") || patches.len() < 2 {
+    if !PRINT_SET_EXCHANGE || patches.len() < 2 {
         return Err("Atomic print folder exchange unavailable".into());
     }
     let folder = parent(&patches[0].path);
@@ -171,7 +175,7 @@ pub fn replace_print_set(
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     #[test]
