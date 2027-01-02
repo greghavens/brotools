@@ -2185,6 +2185,58 @@ fn freezing_inputs_preserves_mixed_delays_on_a_processed_bus() -> Result<()> {
     Ok(())
 }
 #[test]
+fn nested_freeze_inputs_follow_cumulative_offsets() -> Result<()> {
+    let mut b = Bench::new(48_000, &[("Keys", 2), ("Ambience", 1), ("Vocal", 1)])?;
+    b.doc.tracks[0].routing.output = Some("Band".into());
+    b.doc.tracks[1].routing.sends.push(send("Band", 0.5, true));
+    b.doc.tracks[2].routing.output = Some("Hall".into());
+    let mut sub = Track::auxiliary("Band".into());
+    sub.inserts
+        .push(with("comp", &[("threshold", -18.), ("ratio", 5.)]));
+    sub.routing.output = Some("Hall".into());
+    b.doc.tracks.push(sub);
+    b.doc.tracks.push(Track::auxiliary("Hall".into()));
+    for (i, offset) in [100, 100, -50, -150, 20].into_iter().enumerate() {
+        b.doc.set_delay(
+            i,
+            DelayProps {
+                offset,
+                ..Default::default()
+            },
+        )?;
+    }
+    assert_eq!(b.doc.freezable_bus_inputs(4), None);
+    b.doc.set_delay(
+        3,
+        DelayProps {
+            offset: 85,
+            ..Default::default()
+        },
+    )?;
+    let inputs = b.doc.freezable_bus_inputs(4).unwrap();
+    assert_eq!(inputs, [0, 1, 2]);
+    let before = b.doc.clone();
+    b.doc.tracks[1].inserts.push(Insert::new("verb"));
+    assert_eq!(b.doc.freezable_bus_inputs(4), None);
+    b.doc = before.clone();
+    b.doc.tracks[3].routing.sends.push(send("Hall", 1., true));
+    assert_eq!(b.doc.freezable_bus_inputs(4), None);
+    b.doc = before.clone();
+    b.doc.set_hidden(&BTreeSet::from([3]), true)?;
+    assert_eq!(b.doc.freezable_bus_inputs(4), None);
+    b.doc = before.clone();
+    let live = b.play(1.2)?;
+    let loops = heard_in_loop(&b)?;
+    b.freeze(&inputs.into_iter().map(|i| (i, None)).collect::<Vec<_>>())?;
+    b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+    assert_eq!(b.doc.tracks[3..], before.tracks[3..]);
+    alike(&live, &b.play(1.2)?);
+    alike(&loops, &heard_in_loop(&b)?);
+    b.doc.unfreeze_tracks(&BTreeSet::from([0, 1, 2]));
+    assert_eq!(b.doc, before);
+    Ok(())
+}
+#[test]
 fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
     for (pre, muted, both) in [
         (true, true, false),
