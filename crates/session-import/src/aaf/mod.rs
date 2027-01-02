@@ -132,7 +132,7 @@ struct Slice {
     offset: u64,
     channels: Channels,
     nested: bool,
-    allow_pair: bool,
+    allow_group: bool,
     visited: BTreeSet<(Id, u32)>,
     depth: usize,
 }
@@ -265,7 +265,7 @@ impl Catalog {
             mut offset,
             mut channels,
             nested: mut allow_nested,
-            mut allow_pair,
+            mut allow_group,
             mut visited,
             depth,
         } = part;
@@ -281,10 +281,9 @@ impl Catalog {
                 )
                 .into());
             }
-            // Expand a pair once. Carry the current composition's permission
-            // to follow a lower level, its trim and its visited slots into
-            // both branches. Each side must still resolve to one full edit.
-            if allow_pair && let Some(mut sides) = reference.mono_group()? {
+            // Expand one group only. Every channel inherits the trim,
+            // lower-level permission and visited slots of this composition.
+            if allow_group && let Some(mut sides) = reference.mono_group()? {
                 if matches!(channels, Channels::Side(_))
                     || (sides.len() > 2 && !matches!(channels, Channels::Whole))
                 {
@@ -301,13 +300,13 @@ impl Catalog {
                         offset,
                         channels: Channels::Whole,
                         nested: allow_nested,
-                        allow_pair: false,
+                        allow_group: false,
                         visited: visited.clone(),
                         depth,
                     };
                     let mut sources = self.resolve(file, child, span, used, budget)?;
                     let [source] = sources.as_mut_slice() else {
-                        return Err("nested AAF pair requires continuous mono sides".into());
+                        return Err("nested AAF group requires continuous mono channels".into());
                     };
                     if source.at != 0
                         || source.frames != units(frames, hz, source.rate)?
@@ -399,7 +398,7 @@ impl Catalog {
                                     offset: start - pos,
                                     channels,
                                     nested: allow_nested,
-                                    allow_pair,
+                                    allow_group,
                                     visited: visited.clone(),
                                     depth: depth + 1,
                                 };
@@ -427,7 +426,7 @@ impl Catalog {
                 }
                 0x36 => {
                     allow_nested = false;
-                    allow_pair = false;
+                    allow_group = false;
                     reference = &slot.segment;
                 }
                 _ => return Err("unsupported nested AAF reference".into()),
@@ -550,7 +549,7 @@ pub(super) fn import(
                     // A group can address nested mono slots. Each side still
                     // has to resolve to one continuous recording below.
                     nested: true,
-                    allow_pair: group.is_none(),
+                    allow_group: group.is_none(),
                     visited: BTreeSet::new(),
                     depth: 0,
                 };
@@ -630,7 +629,7 @@ pub(super) fn import(
                                     .collect::<Result<_>>()?,
                             )
                         };
-                        let project_rate = rate.or(target).unwrap_or(sources[0].rate);
+                        let project_rate = rate.unwrap_or(sources[0].rate);
                         splits.push(SplitEdit {
                             composition_slot: slot.info.number(0x4801)?,
                             source_mob_id_le,
