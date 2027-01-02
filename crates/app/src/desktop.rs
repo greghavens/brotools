@@ -249,8 +249,9 @@ fn openable() -> Vec<&'static str> {
 fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opened> {
     use brotools_session_import::Trouble;
     let mut choices = brotools_session_import::Choices::default();
+    let mut rate = None;
     loop {
-        let error = match brotools_session_import::open(path, &choices) {
+        let error = match brotools_session_import::open_with_aaf_rate(path, &choices, rate) {
             Ok(opened) => return Ok(opened),
             Err(error) => error,
         };
@@ -272,6 +273,18 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
                     return Err(error);
                 };
                 choices.audio = Some(folder);
+            }
+            Some(Trouble::MixedRates(hz)) if rate.is_none() => {
+                if picker::ask(
+                    "Different recording rates",
+                    format!(
+                        "Convert recordings to {hz} Hz in a new AAF project? Resampling changes samples. Complete originals stay in the project. Edits between samples will be refused."
+                    ),
+                ) != rfd::MessageDialogResult::Yes
+                {
+                    return Err(error);
+                }
+                rate = Some(*hz);
             }
             Some(Trouble::Takes(why)) => {
                 if !ask_takes(why, &mut choices) {

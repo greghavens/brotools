@@ -12,6 +12,14 @@ fn main() -> brotools_engine::Result<()> {
     };
     let takes = flag("--takes");
     let strict = flag("--require-hashes");
+    let rate = if flag("--aaf-rate") {
+        if takes || strict || args.is_empty() {
+            return Err("expected --aaf-rate HZ SOURCE [AUDIO] NEW_FOLDER".into());
+        }
+        Some(args.remove(0).parse::<u32>()?)
+    } else {
+        None
+    };
     if args.iter().any(|a| a.starts_with("--")) {
         return Err("options go first".into());
     }
@@ -27,6 +35,14 @@ fn main() -> brotools_engine::Result<()> {
         [source, audio, dest] => (source, Path::new(audio), dest),
         _ => return Err("[--takes] [--require-hashes] SOURCE [AUDIO] NEW_FOLDER".into()),
     };
+    if let Some(hz) = rate {
+        println!(
+            "{}",
+            brotools_session_import::convert_aaf_at(Path::new(source), audio, Path::new(dest), hz)?
+                .display()
+        );
+        return Ok(());
+    }
     let convert = if strict {
         brotools_session_import::convert_verified
     } else {
