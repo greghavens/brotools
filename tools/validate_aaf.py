@@ -337,6 +337,12 @@ def wide_fixture(root, linked, width, issue=None):
             ids.append(slot.slot_id)
             slot.segment.start = (64 + i) * factor
             slot.segment.length = 16 * factor
+            if i == 0 and issue in ("file_ids", "file_slots"):
+                terminal = slot.segment.mob.slots[0].segment
+                if issue == "file_ids":
+                    terminal["ChannelIDs"].value = [2]
+                else:
+                    terminal["MonoSourceSlotIDs"].value = [1, 2]
             if linked:
                 loc = f.create.NetworkLocator()
                 name = "Channel 0.wav" if issue == "shared" else path.name
@@ -453,7 +459,8 @@ class RoundTrip(unittest.TestCase):
             self.assertFalse(dest.exists())
             result = convert(split, "--aaf-rate", "48000", source, dest)
             self.assertEqual(result.returncode, 0, result.stderr)
-        for issue in ("duplicate", "zero", "conflict", "width", "shared", "stereo", "nine"):
+        for issue in ("duplicate", "zero", "conflict", "width", "shared", "stereo", "nine",
+                      "file_ids", "file_slots"):
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source = wide_fixture(root, True, 9 if issue == "nine" else 3, issue)
