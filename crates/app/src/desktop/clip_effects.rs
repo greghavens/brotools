@@ -318,6 +318,9 @@ impl Studio {
                 24 => {
                     ui.strong("Filters and EQ");
                 }
+                56 => {
+                    ui.strong("Fader and gate");
+                }
                 _ => {}
             }
             let old = editor.draft.value(p);
