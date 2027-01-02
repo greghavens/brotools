@@ -961,7 +961,7 @@ impl Studio {
     }
     fn fill_insert(&mut self, track: usize, slot: usize, change: plugins::Change) -> Result<()> {
         if self.change_chain(track, change)? {
-            self.show_bank(true, slot);
+            self.show_strip_bank(true, slot);
         }
         Ok(())
     }
@@ -1050,12 +1050,12 @@ impl Studio {
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
         if let Some(slot) = filled {
-            self.show_bank(false, slot);
+            self.show_strip_bank(false, slot);
         }
         Ok(())
     }
     // A newly filled slot may be in a bank that is closed.
-    fn show_bank(&mut self, insert: bool, slot: usize) {
+    fn show_strip_bank(&mut self, insert: bool, slot: usize) {
         let (edit, mix) = (&mut self.show, &mut self.mixer_show);
         let open = match (self.view, insert, slot < BANK) {
             (View::Edit, true, true) => &mut edit.inserts,
