@@ -963,6 +963,7 @@ impl TrackTake {
 }
 
 pub struct Finished {
+    pub originals: std::collections::BTreeMap<usize, Vec<brotools_engine::NewFile>>,
     pub takes: Vec<TrackTake>,
     /// Tracks without a usable take, and where any audio was kept.
     pub errors: Vec<(usize, String)>,
@@ -1365,7 +1366,10 @@ impl Multitrack {
         self.finish_without(&BTreeSet::new())
     }
     /// The same, but the files of these tracks are deleted.
-    pub fn finish_without(mut self, unwanted: &BTreeSet<usize>) -> Finished {
+    pub fn finish_without(self, unwanted: &BTreeSet<usize>) -> Finished {
+        self.finish_captures(unwanted, false)
+    }
+    pub fn finish_captures(mut self, unwanted: &BTreeSet<usize>, retain_ids: bool) -> Finished {
         // The track of each file, with its place in the take.
         let owners = std::mem::take(&mut self.tracks).into_iter().enumerate();
         let owners = owners.flat_map(|(n, (track, files))| std::iter::repeat_n((n, track), files));
@@ -1373,6 +1377,7 @@ impl Multitrack {
         let list = owners.iter().map(|(_, t)| unwanted.contains(t)).collect();
         let _ = self.shared.unwanted.set(list);
         let mut done = Finished {
+            originals: Default::default(),
             takes: vec![],
             errors: vec![],
             lapsed: None,
@@ -1559,6 +1564,13 @@ impl Multitrack {
                     if let Err(e) = file.and_then(|f| brotools_engine::stamp(f, first)) {
                         add(&mut take.notices, &format!("capture time not written: {e}"));
                     }
+                }
+                if retain_ids && !take.partial && take.warp.is_none() && take.original.is_none()
+                    && take.lead==0 && take.kept==total && take.passes.is_none()
+                    && times.iter().all(|(f,_)|f.is_some()) {
+                    let paths=std::iter::once(&take.path).chain(&take.right);
+                    let files=paths.zip(times).map(|(p,(f,_))|brotools_engine::NewFile::made(p.clone(),f)).collect();
+                    done.originals.insert(track,files);
                 }
                 Ok(take)
             });
