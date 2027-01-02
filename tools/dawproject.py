@@ -115,10 +115,10 @@ def export(src, dest):
             "expected audio tracks")
     tracks = []
     for track in doc["tracks"]:
-        require(isinstance(track, dict) and track.keys() - {"midi"} == {"name", "gain", "balance", "mute", "clips"}
+        require(isinstance(track, dict) and track.keys() - {"midi", "gain_points"} == {"name", "gain", "balance", "mute", "clips"}
                 and all(type(track[k]) in (int, float) for k in ("gain", "balance"))
-                and track["gain"] == 1 and track["balance"] == 0 and track["mute"] is False,
-                "only plain unity-gain tracks are supported")
+                and 0 <= track["gain"] <= 4 and track["balance"] == 0 and track["mute"] is False,
+                "expected unmuted centered tracks with linear gain from zero to four")
         if "midi" in track:
             require(track["clips"] == [] and isinstance(track["name"], str),
                     "expected a named instrument without audio")
@@ -141,10 +141,66 @@ def export(src, dest):
         tracks.append((track["name"], events))
     require(rate == 48000 or any(isinstance(events, list) for _, events in tracks),
             "note-only exchange requires 48 kHz")
-    write_project(dest, tracks, rate)
+    write_project(dest, tracks, rate, doc["tracks"])
 
 
-def write_project(dest, timeline, expected=None):
+def write_volume(track, lane, source, rate, ref):
+    gain = source["gain"]
+    curve = source.get("gain_points", [])
+    require(isinstance(curve, list), "invalid volume curve")
+    if gain == 1 and not curve:
+        return
+    channel = ET.SubElement(track, "Channel")
+    ET.SubElement(channel, "Volume", id=ref, value=str(gain), unit="linear")
+    if not curve:
+        return
+    points = ET.SubElement(lane, "Points", unit="linear", timeUnit="seconds")
+    ET.SubElement(points, "Target", parameter=ref)
+    previous = -1
+    for point in curve:
+        require(isinstance(point, dict) and not point.keys() - {"gain", "frame", "step"}
+                and type(point.get("gain")) in (float, int) and 0 <= point["gain"] <= 4
+                and type(point.get("step", False)) is bool and type(point.get("frame")) is int
+                and previous < point["frame"] <= 1 << 53, "invalid volume point")
+        previous = point["frame"]
+        time = str(previous / rate)
+        require(sample(time, rate) == previous, "cannot represent point in seconds")
+        ET.SubElement(points, "RealPoint", time=time, value=str(point["gain"]),
+                      interpolation="hold" if point.get("step") else "linear")
+    require(curve[0]["frame"] == 0, "start volume automation at zero")
+
+
+def read_volume(track, lane, rate):
+    channel, = track
+    node(channel, "Channel")
+    volume, = channel
+    v = node(volume, "Volume", "unit value id")
+    gain = float(v["value"])
+    require(not len(volume) and v["id"] and v["unit"] == "linear" and 0 <= gain <= 4,
+            "unsupported track volume")
+    if len(lane) == 1:
+        return dict(gain=gain)
+    _, points = lane
+    attrs = node(points, "Points", "timeUnit unit id")
+    require(attrs["unit"] == "linear" and attrs.get("timeUnit", "seconds") == "seconds"
+            and len(points) >= 2, "expected linear gain points in seconds")
+    target = points[0]
+    require(not len(target) and node(target, "Target", "parameter")["parameter"] == v["id"],
+            "unexpected automation target")
+    curve = []
+    for point in points[1:]:
+        p = node(point, "RealPoint", "time value interpolation")
+        frame = sample(p["time"], rate)
+        value = float(p["value"])
+        method = p.get("interpolation", "hold")
+        require(not len(point) and 0 <= value <= 4 and method in ("hold", "linear")
+                and (frame > curve[-1]["frame"] if curve else frame == 0),
+                "expected ascending linear gain points starting at zero")
+        curve.append(dict(frame=frame, gain=value, step=method == "hold"))
+    return dict(gain=gain, gain_points=curve)
+
+
+def write_project(dest, timeline, expected=None, sources=None):
     require(dest.suffix.lower() == ".dawproject", "select a .dawproject output")
     if os.path.lexists(dest):
         raise FileExistsError(dest)
@@ -164,8 +220,11 @@ def write_project(dest, timeline, expected=None):
                 unique(name, names)
                 ref = f"t{i}"
                 kind = "notes" if isinstance(events, ET.Element) else "audio"
-                ET.SubElement(tracks, "Track", id=ref, name=name, contentType=kind)
-                clips = ET.SubElement(ET.SubElement(lanes, "Lanes", track=ref), "Clips")
+                track = ET.SubElement(tracks, "Track", id=ref, name=name, contentType=kind)
+                lane = ET.SubElement(lanes, "Lanes", track=ref)
+                clips = ET.SubElement(lane, "Clips")
+                if sources:
+                    write_volume(track, lane, sources[i - 1], expected, f"volume{i}")
                 if kind == "notes":
                     clips.append(events)
                     continue
@@ -334,19 +393,22 @@ def unpack(src, dest, timeline=False):
         lanes, = arrangement
         require(node(lanes, "Lanes", "id timeUnit")["timeUnit"] == "seconds",
                 "only seconds-based timelines are supported")
+        ids = [item.get("id") for item in root.iter() if "id" in item.attrib]
+        require(len(ids) == len(set(ids)), "ambiguous project references")
         names, refs, rates = set(), set(), set()
         require(0 < len(structure) == len(lanes) <= MAX_TRACKS, "expected one lane per track")
         with tempfile.TemporaryDirectory(dir=dest.parent) as work:
             files, tracks, assets = [], [], {}
             for i, (track, lane) in enumerate(zip(structure, lanes), 1):
                 t = node(track, "Track", "id name contentType")
-                require(not len(track) and (t["contentType"] == "audio" or
+                require((timeline or not len(track)) and (t["contentType"] == "audio" or
                         (timeline and t["contentType"] == "notes")), "expected plain tracks")
                 unique(t["name"], names)
                 require(t["id"] not in refs and node(lane, "Lanes", "track id")["track"] == t["id"],
                         "track reference mismatch")
                 refs.add(t["id"])
-                clips, = lane
+                require(len(lane) == 1 or (len(track) and len(lane) == 2), "unexpected track lanes")
+                clips = lane[0]
                 node(clips, "Clips", "id")
                 if timeline and t["contentType"] == "notes":
                     tracks.append(note_track(t["name"], clips))
@@ -391,6 +453,9 @@ def unpack(src, dest, timeline=False):
             if timeline:
                 project = Path(work) / "Session.brotools"
                 doc = dict(version=1, sample_rate=next(iter(rates), 48000), tracks=tracks)
+                for item, track, lane in zip(tracks, structure, lanes):
+                    if len(track):
+                        item.update(read_volume(track, lane, doc["sample_rate"]))
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
                 files = [asset[0] for asset in assets.values()] + [project]
             dest.mkdir()
