@@ -132,14 +132,21 @@ struct Slice {
     offset: u64,
     channels: Channels,
     nested: bool,
-    allow_pair: bool,
+    allow_group: bool,
     visited: BTreeSet<(Id, u32)>,
     depth: usize,
 }
 
+struct NestedChannel {
+    index: usize,
+    width: usize,
+    mob: Id,
+    slot: u32,
+}
+
 struct Source<'a> {
     at: u64,
-    nested_side: Option<usize>,
+    nested_side: Option<NestedChannel>,
     mob: &'a Mob,
     slot_id: u32,
     offset: u64,
@@ -258,7 +265,7 @@ impl Catalog {
             mut offset,
             mut channels,
             nested: mut allow_nested,
-            mut allow_pair,
+            mut allow_group,
             mut visited,
             depth,
         } = part;
@@ -274,17 +281,18 @@ impl Catalog {
                 )
                 .into());
             }
-            // Expand a pair once. Carry the current composition's permission
-            // to follow a lower level, its trim and its visited slots into
-            // both branches. Each side must still resolve to one full edit.
-            if allow_pair && let Some(mut sides) = reference.mono_group()? {
-                if sides.len() != 2 || matches!(channels, Channels::Side(_)) {
+            // Expand one group only. Every channel inherits the trim,
+            // lower-level permission and visited slots of this composition.
+            if allow_group && let Some(mut sides) = reference.mono_group()? {
+                if matches!(channels, Channels::Side(_))
+                    || (sides.len() > 2 && !matches!(channels, Channels::Whole))
+                {
                     return Err("unsupported nested AAF mono group selection".into());
                 }
                 if matches!(channels, Channels::Reversed) {
                     sides.reverse();
                 }
-                let mut pair = Vec::with_capacity(2);
+                let mut group = Vec::with_capacity(sides.len());
                 for (side, child) in sides.iter().enumerate() {
                     let span = Slice {
                         hz,
@@ -292,13 +300,13 @@ impl Catalog {
                         offset,
                         channels: Channels::Whole,
                         nested: allow_nested,
-                        allow_pair: false,
+                        allow_group: false,
                         visited: visited.clone(),
                         depth,
                     };
                     let mut sources = self.resolve(file, child, span, used, budget)?;
                     let [source] = sources.as_mut_slice() else {
-                        return Err("nested AAF pair requires continuous mono sides".into());
+                        return Err("nested AAF group requires continuous mono channels".into());
                     };
                     if source.at != 0
                         || source.frames != units(frames, hz, source.rate)?
@@ -306,10 +314,15 @@ impl Catalog {
                     {
                         return Err("unsupported nested AAF mono side mapping".into());
                     }
-                    source.nested_side = Some(side);
-                    pair.append(&mut sources);
+                    source.nested_side = Some(NestedChannel {
+                        index: side,
+                        width: sides.len(),
+                        mob: child.id(0x1101)?,
+                        slot: child.number(0x1102)?,
+                    });
+                    group.append(&mut sources);
                 }
-                return Ok(pair);
+                return Ok(group);
             }
             channels = channels.follow(reference)?;
             if [0x1202, 0x1204]
@@ -385,7 +398,7 @@ impl Catalog {
                                     offset: start - pos,
                                     channels,
                                     nested: allow_nested,
-                                    allow_pair,
+                                    allow_group,
                                     visited: visited.clone(),
                                     depth: depth + 1,
                                 };
@@ -413,7 +426,7 @@ impl Catalog {
                 }
                 0x36 => {
                     allow_nested = false;
-                    allow_pair = false;
+                    allow_group = false;
                     reference = &slot.segment;
                 }
                 _ => return Err("unsupported nested AAF reference".into()),
@@ -526,23 +539,6 @@ pub(super) fn import(
                 }
                 let group = part.mono_group()?;
                 let references = group.as_deref().unwrap_or(std::slice::from_ref(&part));
-                let wide = references.len() > 2;
-                let width = if wide { references.len() } else { 1 };
-                if *split_width.get_or_insert(width) != width {
-                    return Err("inconsistent AAF mono group width within one track".into());
-                }
-                if wide && split_tracks.is_empty() {
-                    if !options.split_mono {
-                        return Err(crate::Trouble::SplitAaf.into());
-                    }
-                    for channel in 1..=width {
-                        let mut output = track.clone();
-                        output.name = format!("{} · ch {channel}", track.name);
-                        output.mute = true;
-                        split_tracks.push(output);
-                    }
-                    warnings.push(format!("Split {} into {width} numbered mono tracks in source channel order. Each starts muted and centered. Set routing and pan before unmuting.",track.name));
-                }
                 let mut recordings = BTreeSet::new();
                 let mut filenames = BTreeSet::new();
                 let part_span = Slice {
@@ -553,7 +549,7 @@ pub(super) fn import(
                     // A group can address nested mono slots. Each side still
                     // has to resolve to one continuous recording below.
                     nested: true,
-                    allow_pair: group.is_none(),
+                    allow_group: group.is_none(),
                     visited: BTreeSet::new(),
                     depth: 0,
                 };
@@ -572,6 +568,75 @@ pub(super) fn import(
                             || sources[0].frames != units(frames, hz, sources[0].rate)?)
                     {
                         return Err("mono slot channel selection requires continuous edits".into());
+                    }
+                    // A nested split must cover the entire top-level edit.
+                    // Otherwise a second event or filler could be lost.
+                    let inner = sources
+                        .iter()
+                        .filter_map(|s| s.nested_side.as_ref())
+                        .find(|side| side.width > 2);
+                    let width = inner.map_or(references.len(), |side| side.width);
+                    let wide = width > 2;
+                    if let Some(first_side) = inner {
+                        if sources.len() != width {
+                            return Err("multiple edits in nested AAF split".into());
+                        }
+                        for (i, source) in sources.iter().enumerate() {
+                            let Some(channel) = &source.nested_side else {
+                                return Err("incomplete nested AAF split".into());
+                            };
+                            if channel.index != i
+                                || channel.width != width
+                                || channel.mob != first_side.mob
+                                || source.at != 0
+                                || source.frames != units(frames, hz, source.rate)?
+                            {
+                                return Err("partial or mixed nested AAF split".into());
+                            }
+                        }
+                    }
+                    let width = if wide { width } else { 1 };
+                    if *split_width.get_or_insert(width) != width {
+                        return Err("inconsistent AAF mono group width within one track".into());
+                    }
+                    if wide && split_tracks.is_empty() {
+                        if !options.split_mono {
+                            return Err(crate::Trouble::SplitAaf.into());
+                        }
+                        for channel in 1..=width {
+                            let mut output = track.clone();
+                            output.name = format!("{} · ch {channel}", track.name);
+                            output.mute = true;
+                            split_tracks.push(output);
+                        }
+                        warnings.push(format!("Split {} into {width} numbered mono tracks in source channel order. Each starts muted and centered. Set routing and pan before unmuting.",track.name));
+                    }
+                    if wide && side == 0 {
+                        let (source_mob_id_le, source_slots) = if let Some(inner) = inner {
+                            (
+                                inner.mob,
+                                sources
+                                    .iter()
+                                    .filter_map(|s| s.nested_side.as_ref().map(|c| c.slot))
+                                    .collect(),
+                            )
+                        } else {
+                            (
+                                part.id(0x1101)?,
+                                references
+                                    .iter()
+                                    .map(|r| r.number(0x1102))
+                                    .collect::<Result<_>>()?,
+                            )
+                        };
+                        let project_rate = rate.unwrap_or(sources[0].rate);
+                        splits.push(SplitEdit {
+                            composition_slot: slot.info.number(0x4801)?,
+                            source_mob_id_le,
+                            source_slots,
+                            output_tracks: (1..=width).map(|n| tracks.len() + n).collect(),
+                            start: units(start, hz, project_rate)?,
+                        });
                     }
                     let mut nested_left = None;
                     for Source {
@@ -634,10 +699,10 @@ pub(super) fn import(
                                 );
                             }
                         }
-                        let side = nested_side.unwrap_or(side);
-                        if let Some(nested) = nested_side {
+                        let side = nested_side.as_ref().map_or(side, |c| c.index);
+                        if !wide && nested_side.is_some() {
                             let current = &files.assets[original];
-                            if nested == 0 {
+                            if side == 0 {
                                 nested_left = Some(original);
                             } else {
                                 let previous = nested_left
@@ -743,18 +808,6 @@ pub(super) fn import(
                             }),
                         });
                     }
-                }
-                if wide {
-                    splits.push(SplitEdit {
-                        composition_slot: slot.info.number(0x4801)?,
-                        source_mob_id_le: part.id(0x1101)?,
-                        source_slots: references
-                            .iter()
-                            .map(|r| r.number(0x1102))
-                            .collect::<Result<_>>()?,
-                        output_tracks: (1..=width).map(|n| tracks.len() + n).collect(),
-                        start: units(start, hz, rate.ok_or("missing AAF group rate")?)?,
-                    });
                 }
             }
             start = start.checked_add(frames).ok_or("AAF timeline overflow")?;
