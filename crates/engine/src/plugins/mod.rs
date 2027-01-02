@@ -225,7 +225,7 @@ impl Insert {
             && let Some(suffix) = p.id.strip_prefix("r_")
         {
             let link = match suffix {
-                "coarse" | "fine" => "link_pitch",
+                "coarse" | "fine" | "formant" => "link_pitch",
                 "delay" | "feedback" | "low_pass" | "mix" => "link_fx",
                 _ => return p,
             };
@@ -649,6 +649,9 @@ impl Plan {
             plan.active = true;
             plan.fed |= spec.role != Role::Audio;
             plan.paced += usize::from(insert.follows_tempo() || insert.outside.is_some());
+            if spec.id == "pitch" && insert.params.get("audio_type").is_some_and(|v| *v > 0.5) {
+                plan.bytes += crate::warped::Voice::storage(rate) as f64;
+            }
             plan.bytes += spec.storage * f64::from(rate) * size_of::<f64>() as f64;
             plan.bytes += late as f64 * size_of::<Frame>() as f64;
         }

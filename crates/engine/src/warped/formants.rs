@@ -14,7 +14,7 @@ pub(super) struct Envelope {
 impl Envelope {
     pub fn new(rate: u32, pitch: i32, target: i32) -> Self {
         let shift = 2f64.powf(f64::from(pitch - target) / 1200.);
-        let size = (rate as usize / 50).clamp(256, 4096).next_power_of_two();
+        let size = Voice::size(rate);
         // Smooth over adjacent harmonics before moving the envelope.
         let width = (200. * size as f64 / f64::from(rate))
             .round()
@@ -131,5 +131,88 @@ impl Envelope {
             }
         }
         Ok(out)
+    }
+}
+
+/// A mono overlap-add stream using the same envelope matching as clip edits.
+/// All buffers and coefficients are prepared before playback. Each half-window
+/// hop uses at most one forward and inverse transform, capped at 4096 samples.
+pub(crate) struct Voice {
+    model: Envelope,
+    input: Vec<f64>,
+    output: Vec<f64>,
+    bins: Vec<[f64; 2]>,
+    envelope: Vec<f64>,
+    sum: Vec<f64>,
+    at: usize,
+}
+impl Voice {
+    /// Per side, the window, twiddles, input and output take N doubles
+    /// each, bins take 2N, and envelope and prefix sums take N+3.
+    /// Include the additional dry delay and the box holding both sides.
+    pub fn storage(rate: u32) -> usize {
+        (16 * Self::size(rate) + 6) * size_of::<f64>() + size_of::<[Self; 2]>()
+    }
+    pub fn size(rate: u32) -> usize {
+        (rate as usize / 50).clamp(256, 4096).next_power_of_two()
+    }
+    pub fn new(rate: u32) -> Self {
+        let size = Self::size(rate);
+        Self {
+            model: Envelope::new(rate, 0, 0),
+            input: vec![0.; size],
+            output: vec![0.; size],
+            bins: vec![[0.; 2]; size],
+            envelope: vec![0.; size / 2 + 1],
+            sum: vec![0.; size / 2 + 2],
+            at: 0,
+        }
+    }
+    pub fn set(&mut self, ratio: f64, target: f64) {
+        self.model.shift = ratio / (target / 12.).exp2();
+    }
+    pub fn reset(&mut self) {
+        self.at = 0;
+        self.input.fill(0.);
+        self.output.fill(0.);
+    }
+    pub fn push(&mut self, sample: f64) -> f64 {
+        let size = self.input.len();
+        let mask = size - 1;
+        let y = std::mem::take(&mut self.output[self.at]);
+        self.input[self.at] = sample;
+        self.at = (self.at + 1) & mask;
+        if self.at.is_multiple_of(size / 2) {
+            let window = &self.model.window;
+            for (i, bin) in self.bins.iter_mut().enumerate() {
+                *bin = [self.input[(self.at + i) & mask] * window[i], 0.];
+            }
+            let mut scale = 1.;
+            if self.model.shift != 1. {
+                self.model
+                    .adjust(&mut self.bins, &mut self.envelope, &mut self.sum);
+                scale = 1. / size as f64;
+            }
+            for (i, bin) in self.bins.iter().enumerate() {
+                self.output[(self.at + i) & mask] += bin[0] * window[i] * scale;
+            }
+        }
+        y
+    }
+}
+
+#[test]
+fn voice_storage_covers_both_channels_and_added_dry_delay() {
+    for rate in [8000, 48000, 96000, 192000, 768000] {
+        let voice = Voice::new(rate);
+        let singles = voice.input.capacity()
+            + voice.output.capacity()
+            + voice.envelope.capacity()
+            + voice.sum.capacity()
+            + voice.model.window.capacity();
+        let pairs = voice.bins.capacity() + voice.model.turns.capacity();
+        let side = singles * size_of::<f64>() + pairs * size_of::<[f64; 2]>() + size_of::<Voice>();
+        let dry = Voice::size(rate) * size_of::<f64>();
+        assert!(Voice::storage(rate) >= 2 * (side + dry));
     }
 }

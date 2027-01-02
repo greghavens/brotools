@@ -885,7 +885,8 @@
 <p>Enter <strong>Ratio</strong> as a percentage to set semitones and fine tuning together. For example, 200% raises pitch one octave and 50% lowers it one octave. <strong>Link pitch</strong> shares tuning between channels. <strong>Link effects</strong> shares delay, feedback, low pass and mix. While linked, either side edits the left values. Unlink to recall the right settings and automation. Input polarity stays independent.</p>
 <p><strong>Transient threshold</strong> lets strong attacks through at their original pitch, then fades back to the transposed sound. <strong>Follow envelope</strong> reduces excess energy when the shifted sound outlasts its source. <strong>Range</strong> limits both detectors to the full signal, lows below 300 Hz, mids between 300 Hz and 3 kHz or highs above 3 kHz. It leaves the audio bandwidth unchanged.</p>
 <p>Shifts the pitch by up to two octaves either way, with fine tuning, delay and feedback. A longer <strong>Grain</strong> suits low notes, a shorter one fast parts. With feedback, every repeat is shifted once more.</p>
-<p><strong>Latency:</strong> half of the grain. That is 15 ms at first and 21 ms at most.</p>
+<p><strong>Audio type</strong> defaults to Standard, where formants move with pitch. Voice estimates the spectral envelope of each channel separately. Leave <strong>Formant</strong> at zero to keep vocal resonances near their original positions, or move them by up to two octaves. Turn off <strong>Link pitch</strong> for independent right-channel control. Voice works best on isolated voices. Very short attacks and overlapping voices can sound less distinct.</p>
+<p>Standard adds half a grain of latency, initially 15 ms. Voice adds a further analysis window of 256 to 4,096 samples depending on sample rate. At 48 kHz this adds 1,024 samples to both wet and dry audio.</p>
 <p><strong>Try it:</strong> To double a vocal, set <strong>Fine</strong> to 8 cents, <strong>Delay</strong> to 20 ms and <strong>Mix</strong> to 50%.</p>
 <p>In imported PTX sessions, this plug-in substitutes for Pitch II.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
@@ -903,6 +904,8 @@
 <tr><th scope="row">Transient threshold</th><td>Off at −41, −40 to 0 dB</td><td>Off</td></tr>
 <tr><th scope="row">Follow envelope</th><td>Off, On</td><td>Off</td></tr>
 <tr><th scope="row">Range</th><td>Wide, Low, Mid, High</td><td>Wide</td></tr>
+<tr><th scope="row">Audio type</th><td>Standard, Voice</td><td>Standard</td></tr>
+<tr><th scope="row">Left and right formant</th><td>−24 to 24 semitones</td><td>0</td></tr>
 </tbody></table>
 </section>
 <h2 id="spatial">Spatial</h2>

@@ -346,11 +346,20 @@ impl Tracker {
         wet
     }
 }
+pub fn voice_frames(rate: f64, p: &[f32]) -> usize {
+    if p[21] > 0.5 {
+        crate::warped::Voice::size(rate as u32)
+    } else {
+        0
+    }
+}
 /// Two read points that take turns moving through the latest sound.
 pub struct Pitch {
     rate: f64,
     grain: f64,
     middle: usize,
+    extra: usize,
+    voices: Option<Box<[crate::warped::Voice; 2]>>,
     trackers: [Tracker; 2],
     lines: [Line; 2],
     echoes: [Line; 2],
@@ -366,7 +375,7 @@ pub struct Pitch {
     mix: [f64; 2],
 }
 impl Pitch {
-    pub fn new(rate: f64, ms: f32) -> Self {
+    pub fn new(rate: f64, ms: f32, extra: usize) -> Self {
         let grain = f64::from(ms.min(1000. * LONGEST_GRAIN as f32)) / 1000. * rate;
         let middle = grain_frames(rate, ms);
         let line = |n: f64| [Line::new(n as usize + 3), Line::new(n as usize + 3)];
@@ -374,10 +383,13 @@ impl Pitch {
             rate,
             grain,
             middle,
+            extra,
+            voices: (extra != 0)
+                .then(|| Box::new([(); 2].map(|_| crate::warped::Voice::new(rate as u32)))),
             trackers: [(); 2].map(|_| Tracker::new(rate)),
             lines: line(grain),
             echoes: line(LONGEST_ECHO * rate),
-            dry: line(middle as f64),
+            dry: line((middle + extra) as f64),
             tone: Default::default(),
             open: [true; 2],
             phase: [0.; 2],
@@ -401,6 +413,10 @@ impl Process for Pitch {
             self.trackers[ch].configure(&p[18..21]);
             self.sign[ch] = if p[16 + ch] > 0.5 { -1. } else { 1. };
             let ratio = ((v(pitch) + v(pitch + 1) / 100.) / 12.).exp2();
+            if let Some(voices) = self.voices.as_mut() {
+                let target = if pitch == 1 { 22 } else { 23 };
+                voices[ch].set(ratio, v(target));
+            }
             self.step[ch] = (1. - ratio) / self.grain;
             self.late[ch] = v(effects) / 1000. * self.rate;
             self.feedback[ch] = v(effects + 1) / 100.;
@@ -436,7 +452,11 @@ impl Process for Pitch {
                 }
                 self.echoes[ch].push(y);
                 let wet = self.echoes[ch].tap_between(self.late[ch]);
-                let dry = self.dry[ch].tap(self.middle);
+                let wet = match self.voices.as_mut() {
+                    None => wet,
+                    Some(voices) => voices[ch].push(wet),
+                };
+                let dry = self.dry[ch].tap(self.middle + self.extra);
                 *x = narrow(dry * (1. - self.mix[ch]) + wet * self.mix[ch]);
             }
         }
@@ -447,10 +467,13 @@ impl Process for Pitch {
         lines.chain(&mut self.dry).for_each(Line::reset);
         self.tone.iter_mut().for_each(Cut::reset);
         self.phase = [0.; 2];
+        if let Some(voices) = self.voices.as_mut() {
+            voices.iter_mut().for_each(crate::warped::Voice::reset);
+        }
         self.trackers.iter_mut().for_each(Tracker::reset);
     }
     fn latency(&self) -> usize {
-        self.middle
+        self.middle + self.extra
     }
     fn tail(&self) -> f64 {
         let side = |ch: usize| {
@@ -465,7 +488,7 @@ impl Process for Pitch {
             super::pedals::fade(
                 (self.late[ch] + self.grain + tone) / self.rate,
                 self.feedback[ch],
-            )
+            ) + self.extra as f64 / self.rate
         };
         side(0).max(side(1))
     }

@@ -719,6 +719,47 @@ fn pitch_protects_attacks_and_follows_source_decay() -> Result<()> {
     Ok(())
 }
 #[test]
+fn pitch_voice_formants_are_independent_and_time_aligned() -> Result<()> {
+    for rate in [8_000, 48_000, 192_000] {
+        let pulse = click(100, 16000);
+        let expected = (f64::from(rate) * 0.015).round() as usize;
+        let standard = Bench::at(rate, &pulse, &[Insert::new("pitch")])?;
+        assert_eq!(standard.latency()?, expected);
+        let at = 100
+            + expected
+            + match rate {
+                8_000 => 256,
+                48_000 => 1024,
+                _ => 4096,
+            };
+        for mix in [0., 50., 100.] {
+            let voice = with("pitch", &[("audio_type", 1.), ("mix", mix)]);
+            let bench = Bench::at(rate, &pulse, &[voice])?;
+            assert_eq!(bench.latency()?, at - 100);
+            let out = bench.play(16000, 131)?;
+            for (n, x) in out.iter().enumerate() {
+                assert_eq!(*x, [f32::from(n == at); 2]);
+            }
+        }
+    }
+    let mut source = sine(1000., -9.);
+    for (x, y) in source.iter_mut().zip(sine(2000., -29.)) {
+        *x += y;
+    }
+    let voice = with(
+        "pitch",
+        &[("audio_type", 1.), ("link_pitch", 0.), ("r_formant", 12.)],
+    );
+    let bench = Bench::new(&source, voice)?;
+    let out = bench.play(source.len(), 77)?;
+    assert!(out == bench.play(source.len(), 512)?);
+    let steady = &out[24000..];
+    near(part(steady, 0, 1000.), -9., 0.1);
+    near(part(steady, 0, 2000.), -29., 0.1);
+    assert!(part(steady, 1, 2000.) > part(steady, 1, 1000.) + 6.);
+    Ok(())
+}
+#[test]
 fn tools_do_exactly_what_they_say() -> Result<()> {
     downmix_layouts()?;
     let set = [("delay", 777.), ("gain", -6.), ("invert", 1.)];

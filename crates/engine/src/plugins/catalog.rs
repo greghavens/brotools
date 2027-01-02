@@ -1553,11 +1553,17 @@ pub static CATALOG: &[Spec] = &[
             ),
             switch("follow", "Follow envelope", false),
             pick("range", "Range", &["Wide", "Low", "Mid", "High"], 0.),
+            Param {
+                structural: true,
+                ..pick("audio_type", "Audio type", &["Standard", "Voice"], 0.)
+            },
+            knob("formant", "Left formant", -24., 24., 0., "st"),
+            knob("r_formant", "Right formant", -24., 24., 0., "st"),
         ],
         names: &["Pitch II", "Pitch"],
-        late: |rate, p| tools::grain_frames(rate, p[3]),
+        late: |rate, p| tools::grain_frames(rate, p[3]) + tools::voice_frames(rate, p),
         storage: 2.3,
-        make: |rate, p| Box::new(tools::Pitch::new(rate, p[3])),
+        make: |rate, p| Box::new(tools::Pitch::new(rate, p[3], tools::voice_frames(rate, p))),
         ..PLAIN
     },
     Spec {
