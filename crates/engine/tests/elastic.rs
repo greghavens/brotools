@@ -72,7 +72,12 @@ fn a_tone_goes_up_an_octave_and_keeps_its_length() -> Result<()> {
         }
         for (cents, frames, wanted) in [(1_200, 48_000, 880.), (-700, 72_000, 293.66)] {
             assert_eq!(tune(&mut doc, cents, frames)?.len(), 1);
-            let clip = &doc.tracks[0].clips[0];
+            let saved = dir.path().join(format!("{how:?}-{cents}.brotools"));
+            doc.save_new(&saved)?;
+            let reopened = Session::load(&saved)?;
+            let clip = &reopened.tracks[0].clips[0];
+            assert_eq!(clip.media, doc.tracks[0].clips[0].media);
+            assert_ne!(clip.media, start.tracks[0].clips[0].media);
             assert_eq!(
                 (clip.start, clip.frames, clip.cents()),
                 (7_000, frames, cents)
