@@ -69,6 +69,7 @@ mod linking;
 mod live;
 mod locations;
 mod machine;
+mod master_meter;
 mod media;
 mod memory;
 mod menus;
@@ -442,6 +443,7 @@ struct Studio {
     surround: surround::Window,
     scrolling: scrolling::Scrolling,
     usage: usage::Usage,
+    master_meter: master_meter::MasterMeter,
     workspace: workspace::Workspace,
     rates: rates::Rates,
     universe: universe::Universe,
@@ -1060,6 +1062,7 @@ impl Studio {
     }
     /// Another session, or an earlier state of this one.
     fn reset_session_windows(&mut self) {
+        self.master_meter = Default::default();
         self.effects.open = false;
         self.field_search = None;
         self.alternates = Default::default();
@@ -2475,6 +2478,7 @@ impl Studio {
         self.poll_dynamic();
         self.poll_live(ctx);
         self.poll_ears(ctx);
+        self.connect_master_meter();
         let fresh = self.ears.peak();
         self.meters.hear(fresh);
         let usual = self.preferences.usual;

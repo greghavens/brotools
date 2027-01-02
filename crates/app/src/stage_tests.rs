@@ -503,6 +503,8 @@ fn a_take_on_open_streams_is_in_time_with_what_was_heard() -> Result<()> {
 #[test]
 fn the_next_player_starts_at_once_while_the_last_one_fades() -> Result<()> {
     let mut desk = Desk::new(2, 0, 64, &[])?;
+    let mut worker = None;
+    desk.out.meter.watch(48000, -48., &mut worker)?;
     let (music, player) = backing(desk.dir.path(), 48000, 40000)?;
     let old = desk.out.play(player, None)?;
     desk.steps(10);
@@ -532,6 +534,28 @@ fn the_next_player_starts_at_once_while_the_last_one_fades() -> Result<()> {
     let _playing = desk.out.play(player, None)?;
     let start = desk.steps(4);
     assert!(start.as_chunks::<2>().0.iter().eq(&music[..256]));
+    // Only the final pass belongs in the two browsers. No callback samples
+    // were changed and a restart resets both the time and the peak history.
+    let worker = worker.unwrap();
+    desk.out.meter.close()?;
+    desk.step();
+    desk.out.meter.close()?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while !worker.finished() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(2));
+    }
+    let mut expected = brotools_engine::plugins::master_meter::Meter::new(48000, -48.)?;
+    expected.push(start.as_chunks::<2>().0);
+    expected.gap(0);
+    let measured = worker.display.lock().unwrap();
+    assert_eq!(measured.sample.events(), expected.sample.events());
+    assert_eq!(
+        measured.reconstructed.events(),
+        expected.reconstructed.events()
+    );
+    assert_eq!(measured.sample.peak, expected.sample.peak);
+    assert_eq!(worker.missed(), 0);
     Ok(())
 }
 #[test]

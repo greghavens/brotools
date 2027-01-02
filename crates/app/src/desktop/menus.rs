@@ -723,6 +723,10 @@ impl Studio {
                     self.videos.universe ^= true;
                     ui.close();
                 }
+                if ui.add(egui::Button::new("Master Meter").selected(self.master_meter.open)).clicked() {
+                    ui.close();
+                    self.master_meter.open=self.turned(self.master_meter.open);
+                }
                 let usage = key_table::button(ui, "System Usage", "").selected(self.usage.open);
                 if ui.add(usage).clicked() {
                     ui.close();

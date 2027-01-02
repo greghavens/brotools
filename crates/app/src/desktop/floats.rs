@@ -123,7 +123,7 @@ impl Studio {
     pub(super) fn floats(&mut self, ctx: &egui::Context, free: bool) -> bool {
         self.fit_grid();
         let mut act = None;
-        let mut keys = [const { None }; 16];
+        let mut keys = [const { None }; 17];
         // It also stops a take on armed tracks.
         let open = free && !self.asked();
         if self.floats.transport {
@@ -157,6 +157,7 @@ impl Studio {
         }
         keys[3] = self.plugin_windows(ctx, free);
         keys[5] = self.usage_window(ctx);
+        keys[16] = self.master_meter_window(ctx);
         let paint;
         (keys[4], paint) = self.palette_window(ctx, free);
         let clock;
