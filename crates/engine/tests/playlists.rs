@@ -489,7 +489,18 @@ fn matching_alternates() -> Result<()> {
         recorded: true,
         ..Default::default()
     };
+    ids.tracks[1].clips = vec![clip("S.wav", 0, 0, 600)];
+    assert!(
+        !ids.matching_alternates((0, 0), MatchCriteria::default())?
+            .is_empty()
+    );
     assert!(ids.matching_alternates((0, 0), rule)?.is_empty());
+    let mut pair = [clip("K.wav", 0, 20, 100), clip("S.wav", 0, 20, 100)];
+    for (t, c) in [2, 3].into_iter().zip(&mut pair) {
+        ids.identify_take(t, std::slice::from_mut(c));
+    }
+    assert!(pair[0].props.recorded_on.is_some());
+    assert_eq!(pair[0].props.recorded_on, pair[1].props.recorded_on);
     ids.tracks[0].clips = vec![takes[0].clone(), other];
     ids.tracks[1].clips = vec![takes[1].clone()];
     ids.tracks[0].name = "Renamed".into();
