@@ -15,7 +15,7 @@ use std::{
 /// matching digest alone cannot say whether a movie has the posted frames.
 fn movies_fit(project: &std::path::Path, video: Option<&brotools_engine::Video>) -> Result<()> {
     let mut seen = BTreeMap::new();
-    for shot in video.into_iter().flat_map(|v| &v.clips) {
+    for shot in video.into_iter().flat_map(|v| v.shots()) {
         let path = brotools_engine::video::movie_file(&shot.media, project);
         let timing = match seen.entry(path) {
             std::collections::btree_map::Entry::Occupied(old) => old.into_mut(),
