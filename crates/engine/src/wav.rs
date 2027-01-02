@@ -231,6 +231,22 @@ fn taken(file: &mut (impl Read + Seek)) -> Result<Option<u32>> {
     Ok(known.then(|| u32::from(channels) * depth.bytes()))
 }
 
+pub(super) fn ixml(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    let mut chunks = Chunks::new(&mut file)?;
+    let mut found = None;
+    while let Some((tag, len)) = chunks.next(&mut file)? {
+        if &tag == b"iXML" {
+            if found.is_some() || len > 1024 * 1024 {
+                return Err("duplicate or oversized iXML".into());
+            }
+            let mut bytes = vec![0; len as usize];
+            file.read_exact(&mut bytes)?;
+            found = Some(bytes);
+        }
+    }
+    Ok(found)
+}
 /// What a broadcast WAV says about itself (EBU Tech 3285).
 pub struct Broadcast {
     /// The program that made it. None if it is not plain text.
