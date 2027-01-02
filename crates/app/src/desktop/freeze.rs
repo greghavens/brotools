@@ -1100,7 +1100,7 @@ impl Studio {
             Dialog::Commit => self.freezer.commit_form(
                 ui,
                 (range.is_some(), aside, partial),
-                doc,
+                self.doc.as_ref(),
                 &mut ok,
                 &mut cancel,
             ),
