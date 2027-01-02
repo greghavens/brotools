@@ -65,6 +65,9 @@ pub(super) fn check_pedals(chain: &[Pedal]) -> Result<()> {
             return Err("expected native guitar pedals or tuner alongside Bro Amp".into());
         }
         check_controls(&pedal.plugin, &pedal.params)?;
+        if pedal.plugin == "tuner" && pedal.params.get("playing").is_some_and(|v| *v != 0.) {
+            return Err("turn off the tuner test tone first".into());
+        }
     }
     Ok(())
 }
