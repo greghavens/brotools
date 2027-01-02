@@ -314,6 +314,7 @@ impl Materializer<'_> {
             linked_name: None,
             mob: format!("{} (frames {offset}..{end})", original.mob),
             mob_id_le: original.mob_id_le,
+            slot_id: original.slot_id,
         });
         Ok(path)
     }
