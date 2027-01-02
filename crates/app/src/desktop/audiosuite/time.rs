@@ -11,7 +11,7 @@ pub(super) struct Form {
     source: Range<u64>,
     rate: u32,
     bpm: f64,
-    fit: TimeFit,
+    pub(super) fit: TimeFit,
 }
 impl Form {
     fn new(source: Range<u64>, rate: u32, bpm: f64) -> Self {
@@ -237,9 +237,13 @@ impl Studio {
                 preview = false;
             } else if let Some(pitch) = &form.pitch
                 && let Some(play) = &playing.play
-                && let Some(Some(live)) = play.inserts.last().and_then(|rack| rack.first())
             {
-                live.update(&pitch.signal());
+                if let Some(Some(live)) = play.inserts.last().and_then(|rack| rack.first()) {
+                    live.update(&pitch.signal());
+                } else {
+                    self.quiet_audiosuite();
+                    self.status = "Reference pitch unavailable · preview stopped".into();
+                }
             }
         }
         if reload {
