@@ -414,6 +414,7 @@ pub(super) fn import(
         media,
         assets: vec![],
         origins: BTreeMap::new(),
+        shared: BTreeMap::new(),
     };
     let mut resolved = BTreeMap::new();
     let mut reversed = BTreeMap::new();
