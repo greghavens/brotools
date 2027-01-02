@@ -33,6 +33,7 @@ impl Drop for Rendered {
 struct Lane {
     track: usize,
     owner: usize,
+    partner: Option<usize>,
     take: Option<Take>,
     playlist: Option<u32>,
     current: Option<u32>,
@@ -43,7 +44,9 @@ impl Lane {
         let lane = doc.tracks.get(track)?;
         if lane.frozen.is_some()
             || !lane.props.groups.is_empty()
-            || lane.take.is_some_and(|p| p.side != 0)
+            || lane
+                .take
+                .is_some_and(|p| p.side != 0 && (p.side > 2 || p.lane != 0 || lane.props.aside))
         {
             return None;
         }
@@ -74,8 +77,35 @@ impl Lane {
         {
             return None;
         }
+        let partner = if let Some(take) = lane.take.filter(|p| p.side != 0) {
+            let other = Some(Take {
+                side: 3 - take.side,
+                ..take
+            });
+            let mut matches = doc
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.take == other);
+            let (index, peer) = matches.next()?;
+            if matches.next().is_some()
+                || peer.props.aside
+                || peer.props.playlist != lane.props.playlist
+                || peer.frozen.is_some()
+                || peer.props.real_time
+                || !peer.props.groups.is_empty()
+                || peer.props.elastic != lane.props.elastic
+                || peer.clips.len() != lane.clips.len()
+            {
+                return None;
+            }
+            Some(index)
+        } else {
+            None
+        };
         Some(Self {
             track,
+            partner,
             owner,
             take: lane.take,
             playlist: lane.props.playlist,
@@ -94,6 +124,66 @@ fn eligible(lane: Option<Lane>, clip: &Clip) -> bool {
             .warp
             .as_ref()
             .is_some_and(|w| w.live.is_none() && lane.is_none_or(|l| l.algorithm == w.how))
+}
+
+// Only replace both channels of one split stereo source. The original
+// render, its analysis order and the combined take must all agree on sides.
+fn linked_source(doc: &Session, lane: Lane, index: usize, updates: &Updates<'_>) -> bool {
+    let Some(peer) = lane.partner else {
+        return true;
+    };
+    let Some(other) = Lane::resolve(doc, peer).filter(|p| p.partner == Some(lane.track)) else {
+        return false;
+    };
+    let [left, right] = if lane.take.is_some_and(|p| p.side == 1) {
+        [lane, other]
+    } else {
+        [other, lane]
+    };
+    let [a, b] = [left, right].map(|l| &doc.tracks[l.track].clips[index]);
+    let place = |c: &Clip| (c.start, c.offset, c.frames, c.props.layer);
+    if !eligible(Some(left), a)
+        || !eligible(Some(right), b)
+        || place(a) != place(b)
+        || a.media == b.media
+        || [a, b]
+            .iter()
+            .any(|c| c.right.is_some() || c.props.channel.is_some() || c.sha256.is_none())
+    {
+        return false;
+    }
+    let (Some(x), Some(y)) = (a.props.warp.as_ref(), b.props.warp.as_ref()) else {
+        return false;
+    };
+    let Some(Some(update)) = updates.get(&x.media) else {
+        return false;
+    };
+    let Some(r) = update.old.right.as_ref() else {
+        return false;
+    };
+    if update.old.props.channel.is_some()
+        || update.new.right.is_none()
+        || x.right.is_some()
+        || y.right.is_some()
+        || x.media == y.media
+        || x.media != update.old.media
+        || x.sha256 != update.old.sha256
+        || y.media != r.media
+        || y.sha256 != r.sha256
+        || x.cuts.len() != 2
+        || x.cuts[0].media != x.media
+        || x.cuts[0].sha256 != x.sha256
+        || x.cuts[1] != *r
+        || !matches!(updates.get(&r.media),Some(Some(u)) if std::ptr::eq(update.old,u.old))
+    {
+        return false;
+    }
+    // Compare the complete maps, including relocated handles, after
+    // accounting for the one difference in recording identity.
+    let mut same = x.clone();
+    same.media.clone_from(&y.media);
+    same.sha256.clone_from(&y.sha256);
+    same == *y
 }
 
 impl Change {
@@ -150,12 +240,15 @@ impl Rendered {
         scratch.routing.auxiliary = false;
         let lanes = doc.tracks.iter().enumerate().filter_map(|(t, track)| {
             let lane = Lane::resolve(&doc, t)?;
-            (!recording.contains(&lane.owner)).then_some((Some(lane), &track.clips))
+            (!recording.contains(&lane.owner)
+                && lane.partner.is_none_or(|peer| !recording.contains(&peer)))
+            .then_some((Some(lane), &track.clips))
         });
         let mut by_media = BTreeMap::<PathBuf, Vec<usize>>::new();
         for (lane, clips) in lanes.chain([(None, &doc.loose)]) {
             for (i, c) in clips.iter().enumerate() {
-                if !eligible(lane, c) {
+                if !eligible(lane, c) || lane.is_some_and(|l| !linked_source(&doc, l, i, &updates))
+                {
                     continue;
                 }
                 let Some(warp) = c.props.warp.as_ref() else {
@@ -182,6 +275,7 @@ impl Rendered {
                     let path = root.join(media);
                     let (spec, n) = inspect_wav(&path)?;
                     if spec.sample_rate != doc.sample_rate
+                        || lane.is_some_and(|l| l.partner.is_some() && spec.channels != 1)
                         || length.replace(n).is_some_and(|old| old != n)
                         || hash != Some(file_sha256(&path)?.as_str())
                     {
@@ -227,6 +321,31 @@ impl Rendered {
         }
         if scratch.clips.is_empty() {
             return Ok(());
+        }
+        // Never publish a lone side if any later identity or length
+        // check ruled out its partner. Both renders use the same ordered
+        // analysis sources and playback duration.
+        let mut pairs = BTreeMap::new();
+        for change in &self.changes {
+            let Some(lane) = change.lane.filter(|l| l.partner.is_some()) else {
+                continue;
+            };
+            let take = lane.take.ok_or("missing linked take")?;
+            let length = change
+                .after
+                .props
+                .warp
+                .as_ref()
+                .and_then(|w| w.live.as_ref())
+                .ok_or("missing warp length")?
+                .frames;
+            let entry = pairs
+                .entry((take.group, change.index))
+                .or_insert([None, None]);
+            entry[usize::from(take.side - 1)] = Some(length);
+        }
+        if pairs.values().any(|[a, b]| a.is_none() || a != b) {
+            return Err("linked render sides disagree".into());
         }
         let temp = doc.tracks.len();
         let places = (0..scratch.clips.len())
@@ -292,6 +411,48 @@ impl Rendered {
 
 #[cfg(test)]
 impl Rendered {
+    pub(in crate::desktop) fn check_grouped_peer(
+        before: &Session,
+        fresh: &Clip,
+        project: &Path,
+    ) -> Result<()> {
+        let old = before.tracks[3].clips[0].clone();
+        let made = Made {
+            layout: Some(Layout::Stereo),
+            files: vec![],
+            originals: vec![],
+            used: Cell::new(false),
+        };
+        let woven = Woven::from([(3, (old, Ok((fresh.clone(), made))))]);
+        let inside = BTreeSet::from([3]);
+        let prepare = |doc| Self::prepare(doc, &woven, &inside, project, &Reserved::default());
+        let ready = prepare(before.clone());
+        assert_eq!(ready.changes.len(), 2);
+        assert_eq!(ready.files.len(), 2);
+        let pending = ready
+            .files
+            .iter()
+            .map(|f| f.to_path_buf())
+            .collect::<Vec<_>>();
+        for peer in [1, 2] {
+            // Model a one-sided group membership, even if the editor
+            // normally adds the two sides together.
+            let mut grouped = before.clone();
+            grouped.tracks[peer].props.groups.insert(1);
+            assert!(Lane::resolve(&grouped, 3 - peer).is_none());
+            let previous = grouped.clone();
+            assert!(ready.stage(&mut grouped, &inside).is_err());
+            assert_eq!(grouped, previous);
+            let skipped = prepare(grouped);
+            assert!(
+                skipped.issue.is_none() && skipped.changes.is_empty() && skipped.files.is_empty()
+            );
+        }
+        drop(ready);
+        assert!(pending.iter().all(|p| !p.exists()));
+        Ok(())
+    }
+
     pub(in crate::desktop) fn check_refusals(
         before: &Session,
         fresh: &Clip,
