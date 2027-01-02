@@ -1064,7 +1064,7 @@ fn surround_rotation_lanes_are_stereo_only_and_undo_each_drag() -> Result<()> {
     let before = doc(&w).clone();
     let mut mono = before.tracks[0].clone();
     mono.pan.as_mut().unwrap().right = None;
-    for axis in [Axis::Yaw, Axis::Roll] {
+    for axis in Axis::ALL.into_iter().filter(|a| a.stereo_only()) {
         let what = What::Room(None, axis);
         assert!(what.has_lane(&before.tracks[0]));
         assert!(!what.has_lane(&mono));
@@ -1074,7 +1074,8 @@ fn surround_rotation_lanes_are_stereo_only_and_undo_each_drag() -> Result<()> {
         }
         w.studio.rest_mix();
         let pan = doc(&w).tracks[0].props.surround.as_ref().unwrap();
-        near(if axis == Axis::Yaw { pan.yaw } else { pan.roll }, 90.);
+        near(pan.spot(axis), 0.75);
+        assert_eq!(pan.spot(Axis::Front), 0.5);
         act(&mut w, Action::Undo(false));
         assert_eq!(doc(&w), &before);
     }
