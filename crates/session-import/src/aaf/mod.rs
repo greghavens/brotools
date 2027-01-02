@@ -380,12 +380,24 @@ impl Catalog {
     }
 }
 
+/// Lists are parallel, in the order given by MonoSourceSlotIDs. Output
+/// tracks are one-based so they can be located even when names repeat.
+#[derive(serde::Serialize)]
+struct SplitEdit {
+    composition_slot: u32,
+    source_mob_id_le: Id,
+    source_slots: Vec<u32>,
+    output_tracks: Vec<usize>,
+    start: u64,
+}
+
 pub(super) fn import(
     info: &Path,
     media: &Path,
     root: &Path,
-    target: Option<u32>,
+    options: crate::AafOptions,
 ) -> Result<Session> {
+    let target = options.rate;
     if target.is_some_and(|n| !(8_000..=192_000).contains(&n)) {
         return Err("choose an AAF project rate from 8000 to 192000 Hz".into());
     }
@@ -410,6 +422,7 @@ pub(super) fn import(
     let mut budget = 1_000_000;
     let mut used = BTreeSet::new();
     let mut tracks = vec![];
+    let mut splits = vec![];
     let mut rate = target;
     // Leading tracks may contain only fillers and tell us no media rate.
     let mut ends = vec![];
@@ -448,6 +461,8 @@ pub(super) fn import(
             mute: false,
             clips: vec![],
         };
+        let mut split_tracks = Vec::new();
+        let mut split_width = None;
         let declared = slot.segment.frames(0x0202)?;
         let parts = if slot.segment.kind == 0x0f {
             slot.segment.children(&mut file, 0x1001)?
@@ -465,19 +480,36 @@ pub(super) fn import(
                 if frames == 0 {
                     return Err("empty AAF edit".into());
                 }
+                let group = part.mono_group()?;
+                let references = group.as_deref().unwrap_or(std::slice::from_ref(&part));
+                let wide = references.len() > 2;
+                let width = if wide { references.len() } else { 1 };
+                if *split_width.get_or_insert(width) != width {
+                    return Err("inconsistent AAF mono group width within one track".into());
+                }
+                if wide && split_tracks.is_empty() {
+                    if !options.split_mono {
+                        return Err(crate::Trouble::SplitAaf.into());
+                    }
+                    for channel in 1..=width {
+                        let mut output = track.clone();
+                        output.name = format!("{} · ch {channel}", track.name);
+                        output.mute = true;
+                        split_tracks.push(output);
+                    }
+                    warnings.push(format!("Split {} into {width} numbered mono tracks in source channel order. Each starts muted and centered. Set routing and pan before unmuting.",track.name));
+                }
+                let mut recordings = BTreeSet::new();
+                let mut filenames = BTreeSet::new();
                 let part_span = Slice {
                     hz,
                     frames,
                     offset: 0,
                     channels: Channels::Whole,
-                    nested: true,
+                    nested: !wide,
                     visited: BTreeSet::new(),
                     depth: 0,
                 };
-                let pair = part.mono_pair()?;
-                let references = pair
-                    .as_ref()
-                    .map_or(std::slice::from_ref(&part), |p| &p[..]);
                 let mut first = None;
                 for (side, reference) in references.iter().enumerate() {
                     let sources = catalog.resolve(
@@ -487,14 +519,12 @@ pub(super) fn import(
                         &mut used,
                         &mut budget,
                     )?;
-                    if pair.is_some()
+                    if group.is_some()
                         && (sources.len() != 1
                             || sources[0].at != 0
                             || sources[0].frames != units(frames, hz, sources[0].rate)?)
                     {
-                        return Err(
-                            "mono slot channel selection requires two continuous edits".into()
-                        );
+                        return Err("mono slot channel selection requires continuous edits".into());
                     }
                     for Source {
                         at,
@@ -515,10 +545,10 @@ pub(super) fn import(
                         let frames = units(frames, media_rate, project_rate)?;
                         let id = mob.info.id(0x4401)?;
                         let key = (id, slot_id);
-                        let index = match resolved.get(&key) {
+                        let (original, index) = match resolved.get(&key) {
                             Some(&index) => index,
                             None => {
-                                let index = files.extract(
+                                let original = files.extract(
                                     &mut file,
                                     mob,
                                     slot_id,
@@ -526,17 +556,37 @@ pub(super) fn import(
                                     media_rate,
                                 )?;
                                 let index = if project_rate == media_rate {
-                                    index
+                                    original
                                 } else {
                                     let converted =
-                                        files.resampled(index, media_rate, project_rate)?;
-                                    warnings.push(format!("Converted {} from {media_rate} Hz to {project_rate} Hz in {}. Original kept.",files.assets[index].path.display(),files.assets[converted].path.display()));
+                                        files.resampled(original, media_rate, project_rate)?;
+                                    warnings.push(format!("Converted {} from {media_rate} Hz to {project_rate} Hz in {}. Original kept.",files.assets[original].path.display(),files.assets[converted].path.display()));
                                     converted
                                 };
-                                resolved.insert(key, index);
-                                index
+                                resolved.insert(key, (original, index));
+                                (original, index)
                             }
                         };
+                        if wide {
+                            let source = &files.assets[original];
+                            if mob.slots.len() != 1
+                                || slot_id == 0
+                                || mob.slots[0].segment.has(0x1103)
+                                || mob.slots[0].segment.has(0x1104)
+                                || source.channels != 1
+                                || !matches!(channels, Channels::Whole)
+                                || !recordings.insert(id)
+                                || source
+                                    .linked_name
+                                    .as_ref()
+                                    .is_some_and(|n| !filenames.insert(n.to_lowercase()))
+                            {
+                                return Err(
+                                    "wide AAF groups require distinct single-slot mono recordings"
+                                        .into(),
+                                );
+                            }
+                        }
                         let channel = channels.select(files.assets[index].channels)?;
                         let index = if matches!(channels, Channels::Reversed) {
                             match reversed.entry(index) {
@@ -551,7 +601,7 @@ pub(super) fn import(
                             index
                         };
                         let asset = &files.assets[index];
-                        if pair.is_some() {
+                        if group.is_some() {
                             if asset.channels != 1 || channel.is_some() {
                                 return Err(
                                     "mono slot channel selection requires mono recordings".into()
@@ -565,7 +615,7 @@ pub(super) fn import(
                         {
                             return Err("AAF clip outside audio data".into());
                         }
-                        if side == 1 {
+                        if !wide && side == 1 {
                             let left = track
                                 .clips
                                 .last_mut()
@@ -602,7 +652,12 @@ pub(super) fn import(
                             continue;
                         }
                         first = Some(index);
-                        track.clips.push(Clip {
+                        let output = if wide {
+                            &mut split_tracks[side]
+                        } else {
+                            &mut track
+                        };
+                        output.clips.push(Clip {
                             muted: false,
                             sha256: None,
                             media: asset.path.clone(),
@@ -621,6 +676,18 @@ pub(super) fn import(
                         });
                     }
                 }
+                if wide {
+                    splits.push(SplitEdit {
+                        composition_slot: slot.info.number(0x4801)?,
+                        source_mob_id_le: part.id(0x1101)?,
+                        source_slots: references
+                            .iter()
+                            .map(|r| r.number(0x1102))
+                            .collect::<Result<_>>()?,
+                        output_tracks: (1..=width).map(|n| tracks.len() + n).collect(),
+                        start: units(start, hz, rate.ok_or("missing AAF group rate")?)?,
+                    });
+                }
             }
             start = start.checked_add(frames).ok_or("AAF timeline overflow")?;
         }
@@ -638,7 +705,11 @@ pub(super) fn import(
             warnings.push(format!("{}{} contains mono audio centered in both outputs. Check split stereo pairs and pan before mixing.",track.name,detail));
         }
         ends.push((start, hz));
-        tracks.push(track);
+        if split_tracks.is_empty() {
+            tracks.push(track);
+        } else {
+            tracks.extend(split_tracks);
+        }
     }
     if used != catalog.nested {
         return Err("multiple AAF audio compositions, disconnected timeline".into());
@@ -677,7 +748,7 @@ pub(super) fn import(
     let report = serde_json::json!({
         "composition":composition.info.name(0x4402)?,
         "limitations":"Audio assembly only. Unity mix. No automation, effects, plug-in state, routing, pan, timecode, markers or alternate takes applied. Original retained in Source.aaf.",
-        "warnings":warnings,"assets":files.assets,"timeline":session
+        "warnings":warnings,"assets":files.assets,"timeline":session,"split_mono_edits":splits
     });
     serde_json::to_writer_pretty(File::create_new(root.join("Import.json"))?, &report)?;
     Ok(session)

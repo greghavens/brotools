@@ -4548,6 +4548,8 @@ fn a_question_of_the_system_holds_the_wait() -> Result<()> {
         desk.arm(&[1]);
         waits(&mut desk, Mode::default())?;
         picker::ANSWER.set(Some(answer.clone()));
+        assert_eq!(ask_split_aaf(), answer == Yes);
+        picker::ANSWER.set(Some(answer.clone()));
         picker::FOLDER.set(Some(picked.clone()));
         let mut choices = brotools_session_import::Choices::default();
         assert_eq!(ask_takes("Some are missing", &mut choices), again);

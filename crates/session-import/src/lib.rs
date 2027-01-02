@@ -44,11 +44,16 @@ pub enum Trouble {
     Takes(String),
     /// Mixed media rates need approval to convert to the proposed project rate.
     MixedRates(u32),
+    /// A wider AAF mono group requires permission to change the track layout.
+    SplitAaf,
 }
 impl std::fmt::Display for Trouble {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Self::Audio(why) | Self::Takes(why) => f.write_str(why),
+            Self::SplitAaf => f.write_str(
+                "wide AAF mono groups require approval to split into separate muted tracks",
+            ),
             Self::MixedRates(rate) => write!(
                 f,
                 "mixed AAF media sample rates require approval to convert to {rate} Hz"
@@ -83,6 +88,15 @@ pub struct Choices {
     /// The user agreed to open a snapshot without its alternate takes.
     pub main_only: bool,
 }
+/// Each AAF conversion requires an independent affirmative choice.
+#[derive(Default, Clone, Copy)]
+pub struct AafOptions {
+    /// Resample into a new project at this rate, keeping original media.
+    pub rate: Option<u32>,
+    /// Split wider mono slot groups into numbered muted tracks.
+    pub split_mono: bool,
+}
+
 pub struct Opened {
     pub session: Session,
     /// Where the native project lives, or would be saved for in-place opens.
@@ -116,8 +130,24 @@ pub fn open(path: &Path, choices: &Choices) -> Result<Opened> {
 
 /// Supplying a rate authorizes resampling of AAF recordings into separate files.
 pub fn open_with_aaf_rate(path: &Path, choices: &Choices, rate: Option<u32>) -> Result<Opened> {
+    open_with_aaf_options(
+        path,
+        choices,
+        AafOptions {
+            rate,
+            ..Default::default()
+        },
+    )
+}
+
+/// Open with explicit AAF approvals. Other formats use the ordinary defaults.
+pub fn open_with_aaf_options(
+    path: &Path,
+    choices: &Choices,
+    options: AafOptions,
+) -> Result<Opened> {
     reject_omf(path)?;
-    if rate.is_some()
+    if (options.rate.is_some() || options.split_mono)
         && !path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("aaf"))
@@ -181,7 +211,7 @@ pub fn open_with_aaf_rate(path: &Path, choices: &Choices, rate: Option<u32>) -> 
         None => nothing.path(),
     };
     let takes = has("ptbridge") && !choices.main_only;
-    let project = convert_audio(path, audio, &folder, takes, strict, rate)?;
+    let project = convert_audio(path, audio, &folder, takes, strict, options)?;
     let mut note = format!("project created in {}", folder.display());
     if choices.main_only {
         note.push_str(" · alternate takes left out");
@@ -537,7 +567,14 @@ pub fn convert_with_options(
     destination: &Path,
     takes: bool,
 ) -> Result<PathBuf> {
-    convert_audio(info, media, destination, takes, false, None)
+    convert_audio(
+        info,
+        media,
+        destination,
+        takes,
+        false,
+        AafOptions::default(),
+    )
 }
 
 /// Import a companion with source-recorded digests required for every selected WAV.
@@ -547,18 +584,36 @@ pub fn convert_verified(
     destination: &Path,
     takes: bool,
 ) -> Result<PathBuf> {
-    convert_audio(info, media, destination, takes, true, None)
+    convert_audio(info, media, destination, takes, true, AafOptions::default())
 }
 
 /// Make a new project at the requested rate, retaining original AAF media.
 pub fn convert_aaf_at(info: &Path, media: &Path, destination: &Path, rate: u32) -> Result<PathBuf> {
+    convert_aaf(
+        info,
+        media,
+        destination,
+        AafOptions {
+            rate: Some(rate),
+            ..Default::default()
+        },
+    )
+}
+
+/// Convert only AAF audio with the supplied independent approvals.
+pub fn convert_aaf(
+    info: &Path,
+    media: &Path,
+    destination: &Path,
+    options: AafOptions,
+) -> Result<PathBuf> {
     if !info
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("aaf"))
     {
         return Err("expected an AAF file".into());
     }
-    convert_audio(info, media, destination, false, false, Some(rate))
+    convert_audio(info, media, destination, false, false, options)
 }
 
 fn convert_audio(
@@ -567,7 +622,7 @@ fn convert_audio(
     destination: &Path,
     takes: bool,
     strict: bool,
-    rate: Option<u32>,
+    options: AafOptions,
 ) -> Result<PathBuf> {
     reject_omf(info)?;
     // A companion beside the PTX stays authoritative. It carries host-reported
@@ -612,7 +667,7 @@ fn convert_audio(
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("aaf"))
     {
-        (aaf::import(info, media, root, rate)?, "Source.aaf")
+        (aaf::import(info, media, root, options)?, "Source.aaf")
     } else {
         (import_text(info, media, root)?, "Source.txt")
     };

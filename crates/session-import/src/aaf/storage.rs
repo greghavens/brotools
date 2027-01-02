@@ -52,29 +52,33 @@ fn metadata(file: &mut Container, path: &Path) -> Result<Vec<u8>> {
 }
 
 impl Object {
-    /// Only the owning composition event may request a pair. Keep both
-    /// references identical except for the selected slot on the source mob.
-    pub fn mono_pair(&self) -> Result<Option<[Self; 2]>> {
+    /// Expand references only on a composition event. List order defines
+    /// channel order and the ordinary reference must agree with its first ID.
+    pub fn mono_group(&self) -> Result<Option<Vec<Self>>> {
         if !self.has(0x1104) {
             return Ok(None);
         }
-        let ids = self.field(0x1104)?;
+        let (ids, tail) = self.field(0x1104)?.as_chunks::<4>();
+        let mut seen = BTreeSet::new();
         if self.kind != 0x11
             || self.has(0x1103)
-            || ids.len() != 8
-            || ids[..4] == ids[4..]
-            || ids[..4] == [0; 4]
-            || ids[4..] == [0; 4]
-            || (self.number(0x1102)? != 0 && self.field(0x1102)? != &ids[..4])
+            || !(2..=8).contains(&ids.len())
+            || !tail.is_empty()
+            || ids.iter().any(|id| *id == [0; 4] || !seen.insert(*id))
+            || (self.number(0x1102)? != 0 && self.field(0x1102)? != ids[0])
         {
             return Err("unsupported mono slot channel selection".into());
         }
-        Ok(Some([&ids[..4], &ids[4..]].map(|id| {
-            let mut one = self.clone();
-            one.fields.remove(&0x1104);
-            one.fields.insert(0x1102, id.to_vec());
-            one
-        })))
+        Ok(Some(
+            ids.iter()
+                .map(|id| {
+                    let mut one = self.clone();
+                    one.fields.remove(&0x1104);
+                    one.fields.insert(0x1102, id.to_vec());
+                    one
+                })
+                .collect(),
+        ))
     }
 
     pub fn read(file: &mut Container, path: PathBuf) -> Result<Self> {

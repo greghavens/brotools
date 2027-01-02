@@ -317,6 +317,58 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
     return media, source
 
 
+def wide_fixture(root, linked, width, issue=None):
+    source = root / "Group.aaf"
+    with aaf2.open(str(source), "w") as f:
+        comp = f.create.CompositionMob("Group")
+        master = f.create.MasterMob("Originals")
+        f.content.mobs.append(comp)
+        f.content.mobs.append(master)
+        ids = []
+        for i in range(width):
+            path = root / f"Channel {i}.wav"
+            factor = 2 if i == 0 and issue == "mixed" else 1
+            channels = 2 if i == 0 and issue == "stereo" else 1
+            with wave.open(str(path), "wb") as writer:
+                writer.setparams((channels, 2, 48000 * factor, 0, "NONE", "NONE"))
+                writer.writeframes(struct.pack("<h", (i + 1) * 2048) * 512 * channels)
+            slot = master.import_audio_essence(str(path), offline=linked)
+            slot.slot_id = 10 + i * 3
+            ids.append(slot.slot_id)
+            slot.segment.start = (64 + i) * factor
+            slot.segment.length = 16 * factor
+            if i == 0 and issue in ("file_ids", "file_slots"):
+                terminal = slot.segment.mob.slots[0].segment
+                if issue == "file_ids":
+                    terminal["ChannelIDs"].value = [2]
+                else:
+                    terminal["MonoSourceSlotIDs"].value = [1, 2]
+            if linked:
+                loc = f.create.NetworkLocator()
+                name = "Channel 0.wav" if issue == "shared" else path.name
+                loc["URLString"].value = "file:///Audio/" + quote(name)
+                slot.segment.mob.descriptor["Locator"].append(loc)
+        track = comp.create_sound_slot(48000)
+        track.name = "Field"
+        seq = track.segment
+        seq.components.append(f.create.Filler("sound", 1))
+        for start, length, order in [(1, 3, ids[::-1]), (0, 2, ids)]:
+            if issue == "width" and start == 0:
+                order = order[:2]
+            if issue == "duplicate":
+                order[-1] = order[0]
+            if issue == "zero":
+                order[-1] = 0
+            event = master.create_source_clip(order[0], start=start, length=length)
+            if issue == "conflict":
+                event["ChannelIDs"].value = [1]
+            event["MonoSourceSlotIDs"].value = order
+            seq.components.append(event)
+        seq.components.append(f.create.Filler("sound", 2))
+        seq.length = 8
+    return source
+
+
 def convert(*args):
     return subprocess.run([EXE.parent / "examples" / ("convert" + EXE.suffix), *args], capture_output=True, text=True, timeout=30)
 
@@ -355,6 +407,66 @@ class RoundTrip(unittest.TestCase):
                 data = out.read_bytes()
                 for sample in struct.unpack_from("<6f", data, data.index(b"data") + 8):
                     self.assertAlmostEqual(sample, 0.25, places=5)
+
+    def test_wide_mono(self):
+        split = "--split-aaf-mono"
+        for width, linked in ((3, True), (8, False)):
+            with self.subTest(width=width), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = wide_fixture(root, linked, width)
+                original = source.read_bytes()
+                dest = root / "new"
+                for flags in ([], ["--aaf-rate", "48000"]):
+                    refused = convert(*flags, source, dest)
+                    self.assertIn("SplitAaf", refused.stderr)
+                    self.assertFalse(dest.exists())
+                result = convert(split, source, dest)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual((dest / "Source.aaf").read_bytes(), original)
+                report = json.loads((dest / "Import.json").read_bytes())
+                doc = json.loads((dest / "Session.brotools").read_bytes())
+                ids = [10 + i * 3 for i in range(width)]
+                edits = report["split_mono_edits"]
+                self.assertEqual([e["source_slots"] for e in edits], [ids[::-1], ids])
+                self.assertEqual([e["start"] for e in edits], [1, 4])
+                self.assertEqual(edits[0]["output_tracks"], list(range(1, width + 1)))
+                self.assertEqual(len(doc["tracks"]), width)
+                self.assertIn("muted", str(report["warnings"]))
+                for i, track in enumerate(doc["tracks"]):
+                    self.assertEqual(track["name"], f"Field · ch {i + 1}")
+                    self.assertTrue(track["mute"])
+                    self.assertEqual([(c["start"], c["offset"], c["frames"]) for c in track["clips"]],
+                                     [(1, 64 + width - i, 3), (4, 64 + i, 2)])
+                for solo in (None, 0, width - 1):
+                    for i, track in enumerate(doc["tracks"]):
+                        track["mute"] = i != solo
+                    project = dest / f"listen-{solo}.brotools"
+                    project.write_text(json.dumps(doc))
+                    out = root / f"listen-{solo}.wav"
+                    result = run("render", project, out)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data = out.read_bytes()
+                    samples = list(struct.iter_unpack("<ff", data[data.index(b"data") + 8:]))
+                    expected = [0] * 8 if solo is None else (
+                        [0] + [width - solo] * 3 + [1 + solo] * 2 + [0, 0])
+                    self.assertEqual(samples, [(v / 16, v / 16) for v in expected])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = wide_fixture(root, True, 3, "mixed")
+            dest = root / "new"
+            self.assertIn("MixedRates", convert(split, source, dest).stderr)
+            self.assertFalse(dest.exists())
+            result = convert(split, "--aaf-rate", "48000", source, dest)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for issue in ("duplicate", "zero", "conflict", "width", "shared", "stereo", "nine",
+                      "file_ids", "file_slots"):
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = wide_fixture(root, True, 9 if issue == "nine" else 3, issue)
+                before = {p.name: p.read_bytes() for p in root.iterdir()}
+                self.assertNotEqual(convert(split, source, root / "new").returncode, 0)
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
 
     def test_exact_audio(self):
         with tempfile.TemporaryDirectory() as directory:

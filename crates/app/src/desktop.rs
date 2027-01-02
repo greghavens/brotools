@@ -249,9 +249,9 @@ fn openable() -> Vec<&'static str> {
 fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opened> {
     use brotools_session_import::Trouble;
     let mut choices = brotools_session_import::Choices::default();
-    let mut rate = None;
+    let mut aaf = brotools_session_import::AafOptions::default();
     loop {
-        let error = match brotools_session_import::open_with_aaf_rate(path, &choices, rate) {
+        let error = match brotools_session_import::open_with_aaf_options(path, &choices, aaf) {
             Ok(opened) => return Ok(opened),
             Err(error) => error,
         };
@@ -274,7 +274,13 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
                 };
                 choices.audio = Some(folder);
             }
-            Some(Trouble::MixedRates(hz)) if rate.is_none() => {
+            Some(Trouble::SplitAaf) if !aaf.split_mono => {
+                if !ask_split_aaf() {
+                    return Err(error);
+                }
+                aaf.split_mono = true;
+            }
+            Some(Trouble::MixedRates(hz)) if aaf.rate.is_none() => {
                 if picker::ask(
                     "Different recording rates",
                     format!(
@@ -284,7 +290,7 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
                 {
                     return Err(error);
                 }
-                rate = Some(*hz);
+                aaf.rate = Some(*hz);
             }
             Some(Trouble::Takes(why)) => {
                 if !ask_takes(why, &mut choices) {
@@ -294,6 +300,13 @@ fn open_foreign(path: &std::path::Path) -> Result<brotools_session_import::Opene
             _ => return Err(error),
         }
     }
+}
+
+fn ask_split_aaf() -> bool {
+    picker::ask(
+        "Split AAF channels?",
+        "Import groups of three to eight mono channels as separate numbered tracks in source order? Each track starts muted and centered. Surround routing is unavailable. Check levels and pan before unmuting. Import.json records channel order.".into(),
+    ) == rfd::MessageDialogResult::Yes
 }
 
 /// Whether to try again, and with what.
