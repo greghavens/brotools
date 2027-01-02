@@ -394,6 +394,30 @@ fn discard(files: &[PathBuf]) {
 }
 /// Where this clip is among the clips after a render: itself, or else the print
 /// that has taken its place. Of clips that are all alike one is gone then.
+/// Range of contiguous sample bytes, excluding chunk padding and later metadata.
+fn print_samples(
+    bytes: &[u8],
+    spec: hound::WavSpec,
+    frames: u64,
+) -> Result<std::ops::Range<usize>> {
+    let no = "Expected a complete packed WAV print";
+    let reader = hound::WavReader::new(std::io::Cursor::new(bytes))?;
+    if reader.spec() != spec
+        || u64::from(reader.duration()) != frames
+        || !matches!(spec.bits_per_sample, 16 | 24 | 32)
+    {
+        return Err(no.into());
+    }
+    let start = usize::try_from(reader.into_inner().position())?;
+    let size = u32::from_le_bytes(bytes[start - 4..start].try_into()?);
+    let stride = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
+    let end = start.checked_add(usize::try_from(size)?).ok_or(no)?;
+    if frames.checked_mul(stride) != Some(u64::from(size)) || end > bytes.len() {
+        return Err(no.into());
+    }
+    Ok(start..end)
+}
+
 fn successor(
     old: &brotools_engine::Clip,
     before: &[brotools_engine::Clip],
@@ -1178,26 +1202,10 @@ impl Studio {
         let replacement = if total == old.frames {
             replacement
         } else {
-            // Preserve the original header and both handles. Only use contiguous,
-            // byte-aligned sample data ending exactly at the end of each print.
-            let samples = |bytes: &[u8], frames: u64| -> Result<usize> {
-                let reader = hound::WavReader::new(std::io::Cursor::new(bytes))?;
-                if reader.spec() != spec
-                    || u64::from(reader.duration()) != frames
-                    || !matches!(spec.bits_per_sample, 16 | 24 | 32)
-                {
-                    return Err(no.into());
-                }
-                let at = usize::try_from(reader.into_inner().position())?;
-                let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
-                if at + usize::try_from(frames)? * stride != bytes.len() {
-                    return Err(no.into());
-                }
-                Ok(at)
-            };
             let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
-            let at = samples(&original, total)? + usize::try_from(old.offset)? * stride;
-            let data = &replacement[samples(&replacement, old.frames)?..];
+            let at = print_samples(&original, spec, total)?.start
+                + usize::try_from(old.offset)? * stride;
+            let data = &replacement[print_samples(&replacement, spec, old.frames)?];
             let mut patched = original.clone();
             patched
                 .get_mut(at..at + data.len())
