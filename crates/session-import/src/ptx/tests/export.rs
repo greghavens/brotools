@@ -426,13 +426,18 @@ fn a_session_becomes_a_new_ptx_session() {
                 assert_eq!(&row[right..right + 2], &2u16.to_le_bytes());
                 row[right..right + 2].copy_from_slice(&bad.to_le_bytes());
                 writer.bytes = tree.write().unwrap();
+                // Reusing the left channel is in bounds. Only the final
+                // layout check can detect that the right side is lost.
+                assert_eq!(Document::decode(&writer.bytes).is_ok(), bad == 1);
                 assert!(verify_mono(&seed, &writer, &staged).is_err());
             }
             let mut tree = tree::Document::read(&good).unwrap();
             let lists = tree.table(0x1054).unwrap();
             let short = lists.of(0x1052).take(3).cloned().collect();
             lists.refill(0, 0x1052, short, true).unwrap();
+            assert!(tree.write().is_err());
             writer.bytes = tree.anew().unwrap();
+            assert!(Document::decode(&writer.bytes).is_err());
             assert!(verify_mono(&seed, &writer, &staged).is_err());
         }
         let mut first = 0;
