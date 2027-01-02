@@ -245,9 +245,11 @@ pub enum Axis {
     Lfe,
     Width,
     Object,
+    Yaw,
+    Roll,
 }
 impl Axis {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Front,
         Self::Depth,
         Self::Height,
@@ -255,6 +257,8 @@ impl Axis {
         Self::Lfe,
         Self::Width,
         Self::Object,
+        Self::Yaw,
+        Self::Roll,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -265,6 +269,8 @@ impl Axis {
             Self::Lfe => "pan LFE",
             Self::Width => "pan width",
             Self::Object => "Object/Bus",
+            Self::Yaw => "pan yaw",
+            Self::Roll => "pan roll",
         }
     }
 }
@@ -276,6 +282,12 @@ pub struct Surround {
     pub at: Position,
     /// How far the sides of a stereo track stand from there, 0 to 1.
     pub width: f32,
+    /// Clockwise degrees around the vertical axis.
+    #[serde(default, skip_serializing_if = "neutral")]
+    pub yaw: f32,
+    /// Degrees of tilt of the stereo pair, positive for right side up.
+    #[serde(default, skip_serializing_if = "neutral")]
+    pub roll: f32,
     /// How much of the center speaker is used, 0 to 1.
     pub center: f32,
     /// How much goes to the LFE, 0 to 1.
@@ -295,6 +307,9 @@ pub struct Surround {
     #[serde(skip)]
     pub bare: bool,
 }
+fn neutral(value: &f32) -> bool {
+    *value == 0.
+}
 impl Default for Surround {
     fn default() -> Self {
         Self {
@@ -304,6 +319,8 @@ impl Default for Surround {
                 z: 0.,
             },
             width: 1.,
+            yaw: 0.,
+            roll: 0.,
             center: 1.,
             lfe: 0.,
             object: false,
@@ -319,6 +336,9 @@ impl Surround {
         let unit = |x: f32| (0.0..=1.0).contains(&x);
         let place = |p: &Position| p.x.abs() <= 1. && p.y.abs() <= 1. && unit(p.z);
         [self.width, self.center, self.lfe].into_iter().all(unit)
+            && [self.yaw, self.roll]
+                .iter()
+                .all(|angle| angle.abs() <= 180.)
             && place(&self.at)
             && self.points.iter().all(|p| place(&p.at))
             && self.points.windows(2).all(|p| p[0].frame < p[1].frame)
@@ -345,20 +365,19 @@ impl Surround {
     /// Where a control stands without its points, from zero to one. Left is up, as on
     /// other pans.
     pub fn spot(&self, axis: Axis) -> f32 {
-        if axis == Axis::Object {
-            return f32::from(u8::from(self.object));
-        }
-        Self::spot_of(axis, &self.at, [self.center, self.lfe, self.width])
+        self.spot_at(axis, &self.at)
     }
-    fn spot_of(axis: Axis, at: &Position, [center, lfe, width]: [f32; 3]) -> f32 {
+    fn spot_at(&self, axis: Axis, at: &Position) -> f32 {
         match axis {
             Axis::Front => (1. - at.x) / 2.,
             Axis::Depth => (1. + at.y) / 2.,
             Axis::Height => at.z,
-            Axis::Center => center,
-            Axis::Lfe => lfe,
-            Axis::Width => width,
-            Axis::Object => 0.,
+            Axis::Center => self.center,
+            Axis::Lfe => self.lfe,
+            Axis::Width => self.width,
+            Axis::Object => f32::from(u8::from(self.object)),
+            Axis::Yaw => (self.yaw + 180.) / 360.,
+            Axis::Roll => (self.roll + 180.) / 360.,
         }
     }
     pub fn set_spot(&mut self, axis: Axis, spot: f32) {
@@ -371,17 +390,19 @@ impl Surround {
             Axis::Lfe => self.lfe = spot,
             Axis::Width => self.width = spot,
             Axis::Object => self.object = spot >= 0.5,
+            Axis::Yaw => self.yaw = spot * 360. - 180.,
+            Axis::Roll => self.roll = spot * 360. - 180.,
         }
     }
     /// The points of one control.
     pub fn line(&self, axis: Axis) -> Points {
-        let level = [Axis::Center, Axis::Lfe, Axis::Width, Axis::Object].contains(&axis);
+        let level = !matches!(axis, Axis::Front | Axis::Depth | Axis::Height);
         if self.points.is_empty() || level {
             return self.lines.get(&axis).cloned().unwrap_or_default();
         }
         let point = |p: &SurroundPoint| GainPoint {
             frame: p.frame,
-            gain: Self::spot_of(axis, &p.at, [0.; 3]),
+            gain: self.spot_at(axis, &p.at),
             step: false,
         };
         self.points.iter().map(point).collect()
@@ -439,6 +460,7 @@ impl Surround {
     pub(super) fn settle(&mut self, frame: u64) {
         let own = self.now(frame);
         self.object = own.object;
+        (self.yaw, self.roll) = (own.yaw, own.roll);
         (self.at, self.center, self.lfe, self.width) = (own.at, own.center, own.lfe, own.width);
     }
     pub(super) fn rest_suspended(&mut self) {
@@ -520,10 +542,15 @@ impl Surround {
         }
     }
     /// The left side, the right one, or both in one, which stand beside its place.
-    pub(super) fn side(&self, at: Position, side: f32) -> Position {
+    pub fn side(&self, at: Position, side: f32) -> Position {
+        let edge = side * self.width;
+        let (sin, cos) = self.yaw.to_radians().sin_cos();
+        let (tilt, flat) = self.roll.to_radians().sin_cos();
+        // The full height occupies one unit, the room width two.
         Position {
-            x: (at.x + side * self.width).clamp(-1., 1.),
-            ..at
+            x: (at.x + edge * flat * cos).clamp(-1., 1.),
+            y: (at.y - edge * flat * sin).clamp(-1., 1.),
+            z: (at.z + edge * tilt * 0.5).clamp(0., 1.),
         }
     }
     /// The frames at which its level is told anew. The way between two places is curved in

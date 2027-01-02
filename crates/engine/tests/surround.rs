@@ -138,6 +138,95 @@ fn mixed_surround_and_stereo_bounces_resample_every_reel() -> Result<()> {
     Ok(())
 }
 #[test]
+fn stereo_rotation_moves_both_sides_in_speaker_and_object_renders() -> Result<()> {
+    let json = serde_json::to_string(&Surround::default())?;
+    assert!(!json.contains("yaw") && !json.contains("roll"));
+    let mut own: Surround = serde_json::from_str(&json)?;
+    let center = Position {
+        x: 0.,
+        y: 0.,
+        z: 0.5,
+    };
+    assert_eq!(own.side(center, 1.), Position { x: 1., ..center });
+    own.yaw = 90.;
+    assert_eq!(own.side(center, -1.).y, 1.);
+    assert_eq!(own.side(center, 1.).y, -1.);
+    own.roll = 90.;
+    assert_eq!(own.side(center, -1.).z, 0.);
+    assert_eq!(own.side(center, 1.).z, 1.);
+    assert_eq!(own.side(center, 0.), center);
+    own.roll = 0.;
+    own.yaw = 0.;
+    own.object = true;
+    own.keep(Axis::Yaw, 0, 0.5);
+    own.keep(Axis::Yaw, 24000, 1.);
+    assert!((own.now(12000).yaw - 90.).abs() < 1e-4);
+    assert_eq!(
+        serde_json::from_str::<Surround>(&serde_json::to_string(&own)?)?,
+        own
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Pair.brotools");
+    let file = dir.path().join("Pair.wav");
+    let mut writer = hound::WavWriter::create(
+        &file,
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )?;
+    for _ in 0..48000 {
+        writer.write_sample(0.25f32)?;
+        writer.write_sample(0f32)?;
+    }
+    writer.finalize()?;
+    let mut doc = Session::stems(&path, &[file])?;
+    doc.outputs = vec![HardwareOutput {
+        name: "Room".into(),
+        stereo: true,
+        wide: Some(Layout::Five),
+        ..Default::default()
+    }];
+    doc.tracks[0].props.surround = Some(Box::new(own));
+    doc.tracks[0].routing.output = Some("Room".into());
+    let mut pool = MediaPool::default();
+    let (reserved, watch) = (Reserved::default(), Watch::default());
+    let mut options = Mixdown {
+        flac: false,
+        sources: vec![MixSource::Output(0)],
+        range: Some(0..48000),
+        name: "Rotated".into(),
+        folder: dir.path().join("out"),
+        format: Format::Interleaved,
+        depth: Depth::Int24,
+        stems: false,
+        rate: None,
+    };
+    let made = doc.bounce_mix(&path, &mut pool, &options, &reserved, &watch)?;
+    let mut wav = hound::WavReader::open(&made[0])?;
+    let samples = wav
+        .samples::<i32>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (frame, channel) in [(0, 0), (36000, 1)] {
+        assert!((samples[frame * 6 + channel] - 2_097_152).abs() < 16);
+        assert!(samples[frame * 6 + 1 - channel].abs() < 16);
+    }
+    options.name = "Rotated objects".into();
+    let made = doc.export_adm(&path, &mut pool, &options, &reserved, &watch)?;
+    let bytes = std::fs::read(&made[0])?;
+    let xml = std::str::from_utf8(chunk(&bytes, b"axml"))?;
+    let first = xml
+        .split("audioChannelFormatName=")
+        .find(|s| s.starts_with("\"Pair L\""))
+        .unwrap();
+    let first = first.split("</audioChannelFormat>").next().unwrap();
+    assert!(first.contains("coordinate=\"X\">-1.00000"));
+    assert!(first.contains("coordinate=\"X\">1.00000"));
+    Ok(())
+}
+#[test]
 fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Song.brotools");

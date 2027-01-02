@@ -91,9 +91,11 @@ impl What {
         }
         let places = std::iter::once(None).chain((0..=u8::MAX).map(Some));
         for place in places.take(1 + track.routing.sends.len()) {
-            let axes = Axis::ALL
-                .into_iter()
-                .filter(|&a| a != Axis::Object || place.is_none() && track.has_place());
+            let axes = Axis::ALL.into_iter().filter(|&a| match a {
+                Axis::Object => place.is_none() && track.has_place(),
+                Axis::Yaw | Axis::Roll => track.pan.is_none_or(|p| p.right.is_some()),
+                _ => true,
+            });
             all.extend(axes.map(|axis| Self::Room(place, axis)));
         }
         all.extend(Self::plugs(track));
