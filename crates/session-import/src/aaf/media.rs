@@ -221,6 +221,48 @@ pub(super) struct Materializer<'a> {
     pub origins: BTreeMap<String, BTreeSet<String>>,
 }
 impl Materializer<'_> {
+    pub fn swapped(&mut self, index: usize) -> Result<usize> {
+        let original = &self.assets[index];
+        let path = PathBuf::from(format!("Audio/{:06}-RL.wav", index + 1));
+        let reader = brotools_engine::open_audio(&self.root.join(&original.path))?;
+        let spec = reader.spec();
+        if spec.channels != 2 || reader.duration() as u64 != original.frames {
+            return Err("invalid stereo AAF asset".into());
+        }
+        let dest = self.root.join(&path);
+        let mut out = hound::WavWriter::new(io::BufWriter::new(File::create_new(&dest)?), spec)?;
+        fn pairs<T: hound::Sample>(
+            mut samples: impl Iterator<Item = hound::Result<T>>,
+            out: &mut hound::WavWriter<io::BufWriter<File>>,
+        ) -> Result<()> {
+            while let Some(left) = samples.next() {
+                let left = left?;
+                out.write_sample(samples.next().ok_or("incomplete AAF stereo frame")??)?;
+                out.write_sample(left)?;
+            }
+            Ok(())
+        }
+        match spec.sample_format {
+            hound::SampleFormat::Float => pairs(reader.into_samples::<f32>(), &mut out)?,
+            hound::SampleFormat::Int => pairs(reader.into_samples::<i32>(), &mut out)?,
+        }
+        out.finalize()?;
+        if inspect_wav(&dest)? != (spec, original.frames) {
+            return Err("incomplete channel-swapped WAV".into());
+        }
+        let next = self.assets.len();
+        self.assets.push(Asset {
+            path,
+            frames: original.frames,
+            channels: 2,
+            bits: original.bits,
+            linked_name: None,
+            mob: format!("{} (right, left)", original.mob),
+            mob_id_le: original.mob_id_le,
+        });
+        Ok(next)
+    }
+
     pub fn extract(
         &mut self,
         file: &mut Container,
