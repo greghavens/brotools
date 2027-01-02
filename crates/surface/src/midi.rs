@@ -1,8 +1,11 @@
-//! MIDI ports through midir, with output notifications on Linux and macOS.
+//! MIDI ports through midir, with output notifications on Linux, macOS and Windows.
 #[cfg(target_os = "linux")]
 mod announce;
 #[cfg(target_os = "macos")]
 #[path = "midi/apple.rs"]
+mod announce;
+#[cfg(target_os = "windows")]
+#[path = "midi/windows.rs"]
 mod announce;
 use crate::{
     Names, Pair, Port, Ports, Protocol, console,
@@ -252,7 +255,7 @@ fn inputs<T>(
     (list, seen)
 }
 fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         let gone = announce::departures();
         if !gone.is_empty() {
@@ -665,7 +668,7 @@ mod tests {
         register.look(&[]);
         register.look(ports);
         assert_ne!(register.since(&port).unwrap(), original);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             let before = register.since(&port);
             register.departed(&[port.1.clone()].into());
