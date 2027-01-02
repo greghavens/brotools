@@ -153,6 +153,12 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     std::fs::write(neighbor.join("Data/tone.bin"), b"table")?;
     std::fs::write(
         neighbor.join("manifest.ttl"),
+        r#"<urn:test:neighbor> a <http://lv2plug.in/ns/ext/presets#Preset> ;
+        <http://lv2plug.in/ns/lv2core#appliesTo> <http://example.org/soft> ;
+        <http://www.w3.org/2000/01/rdf-schema#seeAlso> <neighbor.ttl> ."#,
+    )?;
+    std::fs::write(
+        neighbor.join("neighbor.ttl"),
         r#"
 @prefix atom: <http://lv2plug.in/ns/ext/atom#> .
 @prefix state: <http://lv2plug.in/ns/ext/state#> .
@@ -296,6 +302,11 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
             .0
             .ends_with(&4f32.to_le_bytes())
     );
+    let metadata = moved.join("Tables.lv2/neighbor.ttl");
+    let saved_metadata = std::fs::read_to_string(&metadata)?;
+    std::fs::write(&metadata, format!("{saved_metadata}\n# updated"))?;
+    assert!(relocated.whole(&unit, 48_000, false).is_err());
+    std::fs::write(&metadata, saved_metadata)?;
     std::fs::write(moved.join("Tables.lv2/Data/tone.bin"), b"other")?;
     assert!(relocated.whole(&unit, 48_000, false).is_err());
     // What was set since its last state is in the file as well.
