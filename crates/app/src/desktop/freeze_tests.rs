@@ -96,6 +96,46 @@ fn a_frozen_track_plays_on_and_refuses_edits() -> Result<()> {
     Ok(())
 }
 #[test]
+fn mixed_bus_offsets_require_a_current_explicit_choice() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        d.tracks[0].props.delay.offset = 100;
+        for t in &mut d.tracks {
+            t.routing.output = Some("Band".into());
+        }
+        d.tracks.push(Track::auxiliary("Band".into()));
+        Ok(set([2]))
+    })?;
+    w.studio.choose(set([2]));
+    let before = doc(&w).clone();
+    w.studio.press_render(2, Press::Commit);
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    assert!(w.studio.freezer.pending.is_some() && !w.studio.rendering());
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    assert!(!w.studio.freezer.busy());
+    assert_eq!(doc(&w), &before);
+    let accept = |w: &mut Window| {
+        w.frame(vec![]);
+        w.frame(vec![]);
+        let at = w.word("Freeze Anyway").expect("mixed offset warning");
+        w.hit(at + vec2(5., 5.), egui::PointerButton::Primary);
+    };
+    w.studio.press_render(2, Press::Toggle);
+    w.studio.choose(set([1]));
+    accept(&mut w);
+    assert!(!w.studio.freezer.busy());
+    assert_eq!(doc(&w), &before);
+    w.studio.choose(set([2]));
+    w.studio.press_render(2, Press::Toggle);
+    accept(&mut w);
+    assert_eq!(wait(&mut w), "Frozen");
+    w.studio.press_render(2, Press::Toggle);
+    assert_eq!(w.studio.status, "Unfrozen");
+    assert_eq!(doc(&w), &before);
+    Ok(())
+}
+#[test]
 fn commit_makes_new_tracks_from_the_dialog() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.choose(set([0]));
