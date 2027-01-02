@@ -25,6 +25,46 @@ impl Drop for Made {
     }
 }
 
+/// Explicitly follow one unambiguous full-source replacement in this
+/// session only. The original bytes and the undo snapshot never change.
+pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven) {
+    let mut changes = BTreeMap::new();
+    for i in inside {
+        let Some((old, Ok((new, _)))) = woven.get(i) else {
+            continue;
+        };
+        let replacement = (old.props.channel.is_none()
+            && old.right.is_some() == new.right.is_some())
+        .then_some((old, new));
+        changes
+            .entry(&old.media)
+            .and_modify(|v| *v = None)
+            .or_insert(replacement);
+    }
+    let clips = doc
+        .tracks
+        .iter_mut()
+        .filter(|t| t.frozen.is_none())
+        .flat_map(|t| &mut t.clips);
+    for c in clips.chain(&mut doc.loose) {
+        let Some(Some((old, new))) = changes.get(&c.media) else {
+            continue;
+        };
+        if c.props.lock.edit
+            || c.props.channel.is_some()
+            || c.props.warp.is_some()
+            || c.props.notes.is_some()
+            || !c.props.groups.is_empty()
+            || c.sha256 != old.sha256
+            || c.right != old.right
+        {
+            continue;
+        }
+        c.media.clone_from(&new.media);
+        c.sha256.clone_from(&new.sha256);
+        c.right.clone_from(&new.right);
+    }
+}
 fn end(c: &Clip) -> u64 {
     c.start.saturating_add(c.frames)
 }
