@@ -1083,6 +1083,13 @@ fn verify_hosted_append(count: usize) -> Result<()> {
         let mut altered = append.clone();
         altered.tracks[0].inserts[count - 1].bypass = true;
         assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[0].inserts[count - 1]
+            .foreign
+            .as_mut()
+            .unwrap()
+            .state = level(0.125);
+        assert!(desk.studio.hosted_append(&altered).is_none());
     }
     append.tracks[0].inserts[count] = Insert::new("drums");
     assert!(desk.studio.hosted_append(&append).is_none());
@@ -1102,10 +1109,13 @@ fn verify_hosted_append(count: usize) -> Result<()> {
         let clients = host.statuses();
         assert_eq!(clients.len(), 2);
         assert!(Arc::ptr_eq(old, &clients[0]) && !Arc::ptr_eq(old, &clients[1]));
+        assert!(clients[0].is_processing());
+        assert!(!clients[1].is_processing());
         successors.push(clients[1].clone());
     }
     let mut heard = 0;
     let mut joined = 0;
+    let mut warmed = 0;
     while joined < 8 {
         assert!(heard < 4 * RATE as usize, "replacement never started");
         let out = desk.rig.turn(
@@ -1129,17 +1139,23 @@ fn verify_hosted_append(count: usize) -> Result<()> {
             );
             heard += 1;
         }
+        let all_processing = successors.iter().all(|client| client.is_processing());
         if new.begun.load(Acquire) {
+            assert!(all_processing);
+            assert_eq!(warmed, delay);
             joined += 1;
+        } else if all_processing {
+            // Quantum and pipeline are both multiples of the 256-frame
+            // simulated device block. The old mix still plays throughout.
+            assert!(first.iter().all(|client| client.is_processing()));
+            warmed += out.len() / 4;
         }
         desk.poll();
         desk.look();
         thread::sleep(Duration::from_millis(6));
     }
     assert_eq!(new.reached() as usize, start + heard + delay);
-    eprintln!(
-        "Verified {heard} consecutive stereo frames across the {count}-effect hosted handoff"
-    );
+    eprintln!("Verified {heard} stereo frames, {warmed} primed before the {count}-effect handoff");
     // The UI usually sweeps the finished renderer from poll_ears.
     desk.studio.open_out(RATE)?.sweep();
     for (host, active) in hosts.iter().zip(&successors) {
