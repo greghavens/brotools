@@ -175,6 +175,7 @@ pub mod video;
 pub use video::{Cut, Shot, Video};
 mod warped;
 mod wav;
+pub use editor::print_set::{PrintPatch, replace_print_set};
 pub use editor::{
     History, MediaPool, Mixer, Reserved, Step, replace_file, replace_keeping, replace_wav,
     replace_wav_parts,

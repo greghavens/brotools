@@ -1262,12 +1262,25 @@ pub fn replace_wav(
 pub fn replace_wav_parts(
     path: &Path,
     known: &str,
-    mut at: u64,
+    at: u64,
     parts: &[(&Path, &str, std::ops::Range<u64>)],
 ) -> Result<(PathBuf, String)> {
+    let mut temp = staged_file(path, ".wav")?;
+    let hash = patch_wav(&mut temp, path, known, at, parts)?;
+    install_wav(temp, path, known, hash)
+}
+
+pub(super) mod print_set;
+
+fn patch_wav(
+    temp: &mut tempfile::NamedTempFile,
+    path: &Path,
+    known: &str,
+    mut at: u64,
+    parts: &[(&Path, &str, std::ops::Range<u64>)],
+) -> Result<String> {
     use std::io::{Seek, SeekFrom};
     let changed = "audio changed on disk during processing";
-    let mut temp = staged_file(path, ".wav")?;
     if parts.is_empty() || assets::transfer(path, temp.as_file_mut())? != known {
         return Err(changed.into());
     }
@@ -1288,8 +1301,7 @@ pub fn replace_wav_parts(
             return Err(changed.into());
         }
     }
-    let hash = assets::file_sha256(temp.path())?;
-    install_wav(temp, path, known, hash)
+    assets::file_sha256(temp.path())
 }
 
 fn install_wav(

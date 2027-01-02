@@ -1088,6 +1088,7 @@ impl Studio {
     }
     /// Another session, or an earlier state of this one.
     fn reset_session_windows(&mut self) {
+        self.suites.last_print.clear();
         self.master_meter = Default::default();
         self.effects.open = false;
         self.field_search = None;

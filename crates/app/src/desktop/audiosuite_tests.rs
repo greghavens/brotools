@@ -406,6 +406,157 @@ fn overwrite_a_time_range_only_inside_one_print() {
     rig.studio.action(Action::Undo(true));
     assert_eq!(rig.studio.doc, next);
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn overwrite_adjacent_prints_together_and_relink_pre_edit_autosave() -> Result<()> {
+    let mut rig = Rig::new("trim");
+    let root = rig.dir.path().canonicalize()?;
+    let voice = std::fs::read(root.join("Voice.wav"))?;
+    rig.studio.doc.as_mut().unwrap().tracks[0].clips[1].start = 10000;
+    rig.own().whole = false;
+    rig.own().handle = 0.05;
+    rig.select(0..20000);
+    rig.studio.render_first(true)?;
+    rig.wait();
+    assert_eq!(rig.files(), ["Voice.wav"]);
+    rig.render();
+    let before = rig.studio.doc.clone().unwrap();
+    let row = &before.tracks[0].clips;
+    assert_eq!(row.len(), 2, "{}", rig.studio.status);
+    let paths = [0, 1].map(|i| root.join(&row[i].media));
+    let originals = paths.each_ref().map(|p| std::fs::read(p).unwrap());
+    assert_ne!(originals[0], originals[1]);
+    assert_eq!(paths[0].parent(), paths[1].parent());
+    assert_ne!(paths[0].parent(), Some(root.as_path()));
+    let snapshot = rig.studio.autosave_into(&root.join("recovery"))?;
+    let entries = rig.files();
+    rig.own().overwrite = true;
+    rig.own()
+        .job
+        .insert
+        .set(&spec("trim").unwrap().params[0], -6.);
+    let untouched = |rig: &Rig| {
+        assert_eq!(rig.studio.history.done(), 1);
+        assert_eq!(rig.files(), entries);
+        assert_eq!(
+            paths.each_ref().map(|p| std::fs::read(p).unwrap()),
+            originals
+        );
+    };
+    // A subset, a second reference to the later file and a saved project
+    // are all refused before confirmation.
+    rig.select(1000..9000);
+    rig.render();
+    assert!(
+        rig.studio.status.contains("unshared"),
+        "{}",
+        rig.studio.status
+    );
+    untouched(&rig);
+    rig.select(2000..15000);
+    rig.studio.doc.as_mut().unwrap().loose.push(row[1].clone());
+    rig.render();
+    assert!(
+        rig.studio.status.contains("unshared"),
+        "{}",
+        rig.studio.status
+    );
+    rig.studio.doc.as_mut().unwrap().loose.pop();
+    untouched(&rig);
+    rig.studio.saved = Some(before.clone());
+    rig.render();
+    assert!(
+        rig.studio.status.contains("saved session"),
+        "{}",
+        rig.studio.status
+    );
+    rig.studio.saved = None;
+    untouched(&rig);
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Cancel));
+    rig.render();
+    assert_eq!(rig.studio.doc.as_ref(), Some(&before));
+    assert_eq!(rig.studio.status, "Overwrite cancelled");
+    untouched(&rig);
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Yes));
+    rig.render();
+    assert!(
+        rig.studio.status.starts_with("Overwrote 2"),
+        "{}",
+        rig.studio.status
+    );
+    assert_eq!(rig.studio.history.done(), 2);
+    assert_eq!(rig.files().len(), entries.len() + 1);
+    let next = rig.studio.doc.clone().unwrap();
+    assert_eq!(next.tracks[0].clips.len(), 4);
+    for i in 0..2 {
+        let bytes = &originals[i];
+        let reader = hound::WavReader::new(std::io::Cursor::new(bytes))?;
+        let spec = reader.spec();
+        let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
+        let data = print_samples(
+            std::io::Cursor::new(bytes),
+            spec,
+            u64::from(reader.duration()),
+        )?;
+        let at = data.start + stride * row[i].offset as usize;
+        let (lo, hi) = if i == 0 {
+            (at + 2000 * stride, at + 10000 * stride)
+        } else {
+            (at, at + 5000 * stride)
+        };
+        let changed = std::fs::read(&paths[i])?;
+        assert_eq!(&changed[..lo], &bytes[..lo]);
+        assert_ne!(&changed[lo..hi], &bytes[lo..hi]);
+        assert_eq!(&changed[hi..], &bytes[hi..]);
+        let hash = brotools_engine::sha256(&changed);
+        for clip in &next.tracks[0].clips[i * 2..i * 2 + 2] {
+            assert_eq!(clip.media, row[i].media);
+            assert_eq!(clip.sha256.as_ref(), Some(&hash));
+        }
+    }
+    rig.studio.action(Action::Undo(false));
+    let undone = &rig.studio.doc.as_ref().unwrap().tracks[0].clips;
+    assert_eq!(undone.len(), 2);
+    let backup = root.join(&undone[0].media).parent().unwrap().to_owned();
+    assert!(
+        backup
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("-backup-")
+    );
+    for (i, clip) in undone.iter().enumerate() {
+        assert_eq!(root.join(&clip.media).parent(), Some(backup.as_path()));
+        assert_eq!(std::fs::read(root.join(&clip.media))?, originals[i]);
+        assert_eq!(clip.sha256, row[i].sha256);
+    }
+    rig.studio.action(Action::Undo(true));
+    assert_eq!(rig.studio.doc.as_ref(), Some(&next));
+    let project = root.join("Updated.brotools");
+    next.save_new(&project)?;
+    let loaded = Session::load(&project)?;
+    assert_eq!(loaded.tracks[0].clips, next.tracks[0].clips);
+    loaded.prepare(&project)?;
+    drop(rig.studio);
+    // Recovery uses only the disk snapshot and complete sibling backup.
+    let autosave = Session::load(&snapshot)?;
+    let matches = autosave.media_candidates(&snapshot, &backup)?;
+    assert_eq!(matches.len(), 2);
+    assert!(matches.iter().all(|m| m.identified && m.exact.len() == 1));
+    let copy =
+        autosave.collect_with_pool(&snapshot, &root.join("Recovered"), Some(&backup), None)?;
+    let restored = Session::load(&copy)?;
+    restored.prepare(&copy)?;
+    for (i, clip) in restored.tracks[0].clips.iter().enumerate() {
+        assert_eq!(clip.sha256, row[i].sha256);
+        assert_eq!(
+            std::fs::read(copy.parent().unwrap().join(&clip.media))?,
+            originals[i]
+        );
+    }
+    assert_eq!(std::fs::read(root.join("Voice.wav"))?, voice);
+    Ok(())
+}
 #[test]
 fn overwrite_with_handles_preserves_every_byte_outside_the_clip() {
     let mut rig = Rig::new("trim");

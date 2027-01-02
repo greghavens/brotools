@@ -178,7 +178,7 @@ pub(super) struct Suites {
     level_target: Option<f32>,
     rms: bool,
     independent: bool,
-    last_print: Option<(PathBuf, String)>,
+    pub(super) last_print: std::collections::BTreeMap<PathBuf, String>,
     open: Vec<Suite>,
     next: u64,
     work: Option<Work>,
@@ -219,6 +219,7 @@ struct Work {
 enum Destination {
     List,
     Playlist,
+    Set,
     Replace(usize, usize, u64, u64),
 }
 enum Done {
@@ -386,10 +387,22 @@ impl Suites {
         Some(play)
     }
 }
+fn project_folder(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."))
+        .canonicalize()
+}
+
 /// Only files made just now, which nothing refers to.
-fn discard(files: &[PathBuf]) {
+fn discard(files: &[PathBuf], destination: Destination) {
     for file in files {
         let _ = std::fs::remove_file(file);
+    }
+    if matches!(destination, Destination::Set)
+        && let Some(dir) = files.first().and_then(|f| f.parent())
+    {
+        let _ = std::fs::remove_dir(dir);
     }
 }
 /// Range of contiguous sample bytes, excluding chunk padding and later metadata.
@@ -423,10 +436,9 @@ fn print_samples(
     Ok(start..end)
 }
 
-// A cut in a print can make several references to one physical file.
-// Only accept one uninterrupted run in both timeline and file order.
-// Other references, including undo history, are checked before installation.
-fn print_run(clips: &[brotools_engine::Clip], range: &std::ops::Range<u64>) -> Option<Vec<usize>> {
+// Keep ordinary renders in their usual location. Only adjacent pieces can
+// be overwritten as a set, so only these need an isolated print folder.
+fn adjacent(clips: &[brotools_engine::Clip], range: &std::ops::Range<u64>) -> Option<Vec<usize>> {
     if range.is_empty() {
         return None;
     }
@@ -442,14 +454,36 @@ fn print_run(clips: &[brotools_engine::Clip], range: &std::ops::Range<u64>) -> O
         return None;
     }
     let mut at = first.start;
-    let mut offset = first.offset;
     for &i in &hits {
         let c = &clips[i];
-        if c.start != at
-            || c.offset != offset
-            || c.frames == 0
-            || c.media != first.media
-            || c.sha256 != first.sha256
+        if c.start != at || c.frames == 0 {
+            return None;
+        }
+        at = at.checked_add(c.frames)?;
+    }
+    (at >= range.end).then_some(hits)
+}
+
+// A cut in a print can make several references to one physical file.
+// Require uninterrupted file order per source and no re-entry into a file.
+fn print_run(clips: &[brotools_engine::Clip], range: &std::ops::Range<u64>) -> Option<Vec<usize>> {
+    let hits = adjacent(clips, range)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut previous = &clips[hits[0]];
+    seen.insert(&previous.media);
+    for &i in &hits {
+        let c = &clips[i];
+        if c.media != previous.media {
+            if !seen.insert(&c.media) {
+                return None;
+            }
+        } else if i != hits[0]
+            && (previous.offset.checked_add(previous.frames)? != c.offset
+                || previous.sha256 != c.sha256)
+        {
+            return None;
+        }
+        if c.offset.checked_add(c.frames).is_none()
             || c.right.is_some()
             || !c.props.groups.is_empty()
             || c.props.warp.is_some()
@@ -460,10 +494,9 @@ fn print_run(clips: &[brotools_engine::Clip], range: &std::ops::Range<u64>) -> O
         {
             return None;
         }
-        at = at.checked_add(c.frames)?;
-        offset = offset.checked_add(c.frames)?;
+        previous = c;
     }
-    (at >= range.end).then_some(hits)
+    Some(hits)
 }
 
 /// Where this clip is among the clips after a render: itself, or else the print
@@ -858,7 +891,8 @@ impl Studio {
         );
         let owner = own.id;
         let playlist = if !preview && own.overwrite {
-            let no = "Overwrite needs one continuous print, clip by clip, with Use in Playlist";
+            let no =
+                "Overwrite needs adjacent prints on one track, clip by clip, with Use in Playlist";
             let &t = target.tracks.first().ok_or(no)?;
             if target.tracks.len() != 1 || !own.has_whole() || !own.playlist {
                 return Err(no.into());
@@ -870,6 +904,16 @@ impl Studio {
             };
             job.handles = Handles::Frames(0);
             Destination::Replace(t, c, target.range.start, target.range.end)
+        } else if cfg!(target_os = "linux")
+            && own.playlist
+            && own.has_whole()
+            && !preview
+            && target.clip.is_none()
+            && target.tracks.len() == 1
+            && let Some(&t) = target.tracks.first()
+            && adjacent(&doc.tracks[t].clips, &target.range).is_some_and(|hits| hits.len() > 1)
+        {
+            Destination::Set
         } else if own.playlist {
             Destination::Playlist
         } else {
@@ -907,7 +951,11 @@ impl Studio {
                     }
                     let mut made = doc;
                     let files = edits::permit(allow, &mut made, |doc| {
-                        let (next, files) = job.render(doc, &project, &mut pool, &target, &told)?;
+                        let (next, files) = if matches!(playlist, Destination::Set) {
+                            job.render_set(doc, &project, &mut pool, &target, &told)?
+                        } else {
+                            job.render(doc, &project, &mut pool, &target, &told)?
+                        };
                         *doc = next;
                         Ok(files)
                     })?;
@@ -1025,8 +1073,8 @@ impl Studio {
         let result = match done {
             // The thread may have finished before it saw the request.
             done if cancelled => {
-                if let Ok(Done::Render(_, files, _, _)) = done {
-                    discard(&files);
+                if let Ok(Done::Render(_, files, _, playlist)) = done {
+                    discard(&files, playlist);
                 }
                 self.status = "Rendering cancelled · nothing was changed".into();
                 return;
@@ -1068,25 +1116,32 @@ impl Studio {
             Ok(Done::Render(doc, files, pool, playlist)) => {
                 let result = self.place_render(&doc, &before, &path, pool, &files, playlist);
                 if result.is_err() {
-                    discard(&files);
+                    discard(&files, playlist);
                 }
                 result.map(|()| {
                     let s = if files.len() == 1 { "" } else { "s" };
                     if !matches!(playlist, Destination::Replace(..)) {
                         self.status = format!("Rendered {} new audio file{s}", files.len());
-                        self.suites.last_print = match files.as_slice() {
-                            [file] => self
-                                .doc
-                                .as_ref()
-                                .and_then(|d| {
-                                    d.tracks
-                                        .iter()
-                                        .flat_map(|t| &t.clips)
-                                        .find(|c| file.ends_with(&c.media))
-                                })
-                                .and_then(|c| Some((file.clone(), c.sha256.clone()?))),
-                            _ => None,
-                        };
+                        self.suites.last_print.clear();
+                        if (matches!(playlist, Destination::Playlist) && files.len() == 1
+                            || matches!(playlist, Destination::Set) && files.len() > 1)
+                            && let Some(doc) = &self.doc
+                            && let Ok(root) = project_folder(&self.path)
+                        {
+                            let mut pending =
+                                files.iter().collect::<std::collections::BTreeSet<_>>();
+                            for clip in doc.tracks.iter().flat_map(|t| &t.clips) {
+                                let file = root.join(&clip.media);
+                                if let Some(hash) = &clip.sha256
+                                    && pending.remove(&file)
+                                {
+                                    self.suites.last_print.insert(file, hash.clone());
+                                }
+                            }
+                            if self.suites.last_print.len() != files.len() {
+                                self.suites.last_print.clear();
+                            }
+                        }
                     }
                 })
             }
@@ -1118,7 +1173,7 @@ impl Studio {
         if let Destination::Replace(t, c, start, end) = playlist {
             let result = self.replace_print(done, before, files, (t, c), start..end);
             if result.is_ok() {
-                discard(files);
+                discard(files, playlist);
             }
             return result;
         }
@@ -1186,7 +1241,7 @@ impl Studio {
         range: std::ops::Range<u64>,
     ) -> Result<()> {
         use brotools_engine::{open_audio, replace_wav};
-        let no = "Select a range within the last unshared AudioSuite print in this session";
+        let no = "Select every unshared print from the last playlist render";
         let originals = &before.tracks[t].clips;
         let run = if files.len() > 1 {
             print_run(originals, &range).ok_or(no)?
@@ -1196,24 +1251,20 @@ impl Studio {
         if run.len() != files.len() || run.first() != Some(&c) {
             return Err(no.into());
         }
-        let old = &before.tracks[t].clips[c];
-        let root = self
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."))
-            .canonicalize()?;
-        let source = root.join(&old.media);
-        let Some((last, digest)) = &self.suites.last_print else {
+        let root = project_folder(&self.path)?;
+        let groups = run
+            .chunk_by(|&a, &b| originals[a].media == originals[b].media)
+            .collect::<Vec<_>>();
+        if groups.len() != self.suites.last_print.len() || self.history.is_open() {
             return Err(no.into());
-        };
-        if *last != source
-            || old.sha256.as_ref() != Some(digest)
-            || old.right.is_some()
-            || self.history.is_open()
-            || self.history.file_references(&before, &root, &source)? != run.len()
+        }
+        if groups.len() > 1
+            && (self.hosts.is_asking()
+                || self.collection.is_some()
+                || self.original.is_some()
+                || self.unwritten.is_some())
         {
-            return Err(no.into());
+            return Err("Finish saving and use a native session for print sets".into());
         }
         let mut next = before.clone();
         let clips = &mut next.tracks[t].clips;
@@ -1231,12 +1282,12 @@ impl Studio {
         if !pending.is_empty()
             || prints.len() != run.len()
             || range.is_empty()
-            || range.start < old.start
+            || range.start < originals[c].start
         {
             return Err(no.into());
         }
         let index = prints[0].0;
-        let offset = old.offset.checked_add(range.start - old.start).ok_or(no)?;
+
         let check = |path: &std::path::Path| -> Result<_> {
             let meta = path.symlink_metadata()?;
             if !meta.is_file()
@@ -1248,94 +1299,167 @@ impl Studio {
             let reader = open_audio(path)?;
             Ok((reader.spec(), u64::from(reader.duration())))
         };
-        let (spec, total) = check(&source)?;
-        let stride = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
-        let data = |file: &std::path::Path, frames| -> Result<_> {
-            let span = print_samples(std::fs::File::open(file)?, spec, frames)?;
-            Ok(span.start as u64..span.end as u64)
-        };
-        let mut parts = Vec::new();
+        let mut patches = Vec::new();
         let mut cursor = range.start;
-        for (&original, &(i, printed)) in run.iter().zip(&prints) {
-            let prior = &originals[original];
-            let new = &mut clips[i];
-            let end = range
-                .end
-                .min(prior.start.checked_add(prior.frames).ok_or(no)?);
-            if new.right.is_some()
-                || new.offset != 0
-                || new.start != cursor
-                || cursor < prior.start
-                || end <= cursor
-                || new.frames != end - cursor
-                || prior
-                    .offset
-                    .checked_add(prior.frames)
-                    .is_none_or(|n| n > total)
+        let mut rendered = prints.into_iter();
+        for group in &groups {
+            let old = &originals[group[0]];
+            let source = root.join(&old.media);
+            let digest = self.suites.last_print.get(&source).ok_or(no)?;
+            if old.sha256.as_ref() != Some(digest)
+                || old.right.is_some()
+                || self.history.file_references(&before, &root, &source)? != group.len()
             {
                 return Err(no.into());
             }
-            if check(printed)? != (spec, new.frames) {
-                return Err("Overwrite requires the same channel and sample format".into());
+            if groups.len() > 1 {
+                if source.parent().and_then(|dir| dir.parent()) != Some(root.as_path()) {
+                    return Err(no.into());
+                }
+                for saved in self.saved.iter().chain(self.disk.iter()) {
+                    if History::default().file_references(saved, &root, &source)? > 0 {
+                        return Err(
+                            "A saved session still needs this print set. Render new files first."
+                                .into(),
+                        );
+                    }
+                }
             }
-            let expected = done.tracks[t].clips[i].sha256.as_deref().ok_or(no)?;
-            parts.push((printed, expected, data(printed, new.frames)?));
-            new.offset = prior.offset.checked_add(cursor - prior.start).ok_or(no)?;
-            new.media.clone_from(&old.media);
-            cursor = end;
+            let (spec, total) = check(&source)?;
+            let stride = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
+            let data = |file: &std::path::Path, frames| -> Result<_> {
+                let span = print_samples(std::fs::File::open(file)?, spec, frames)?;
+                Ok(span.start as u64..span.end as u64)
+            };
+            let offset = old.offset.checked_add(cursor - old.start).ok_or(no)?;
+            let mut parts = Vec::new();
+            for &original in *group {
+                let (i, printed) = rendered.next().ok_or(no)?;
+                let prior = &originals[original];
+                let new = &mut clips[i];
+                let end = range
+                    .end
+                    .min(prior.start.checked_add(prior.frames).ok_or(no)?);
+                if new.right.is_some()
+                    || new.offset != 0
+                    || new.start != cursor
+                    || cursor < prior.start
+                    || end <= cursor
+                    || new.frames != end - cursor
+                    || prior
+                        .offset
+                        .checked_add(prior.frames)
+                        .is_none_or(|n| n > total)
+                {
+                    return Err(no.into());
+                }
+                if check(printed)? != (spec, new.frames) {
+                    return Err("Overwrite requires the same channel and sample format".into());
+                }
+                let expected = done.tracks[t].clips[i].sha256.as_deref().ok_or(no)?;
+                parts.push((printed, expected, data(printed, new.frames)?));
+                new.offset = prior.offset.checked_add(cursor - prior.start).ok_or(no)?;
+                new.media.clone_from(&old.media);
+                cursor = end;
+            }
+            let at = data(&source, total)?.start + offset * stride;
+            patches.push(brotools_engine::PrintPatch {
+                path: source,
+                known: digest.clone(),
+                at,
+                parts,
+            });
         }
         if cursor != range.end {
             return Err(no.into());
         }
-        let at = data(&source, total)?.start + offset * stride;
+        let names = patches
+            .iter()
+            .map(|p| p.path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         let prompt = format!(
-            "Replace {}? Other sessions using this file may need relinking. A WAV backup will be kept. Undo plays the backup and leaves the replacement on disk.",
-            source.display()
+            "Replace these files?\n{names}\nBackups will be kept. Undo plays the backups and leaves the replacements on disk. Earlier autosaves and other sessions may need relinking to the backups."
         );
         if picker::ask("Overwrite Files", prompt) != rfd::MessageDialogResult::Yes {
             self.status = "Overwrite cancelled".into();
             return Ok(());
         }
-        let saved = digest.clone();
-        let (backup, hash) = brotools_engine::replace_wav_parts(&source, &saved, at, &parts)?;
-        // The count above excludes any other uses. Refresh the selected
-        // pieces and the trims left outside the selection together.
-        for part in clips.iter_mut().filter(|part| part.media == old.media) {
-            part.sha256 = Some(hash.clone());
-        }
-        let saved_media = backup.strip_prefix(&root).unwrap_or(&backup);
-        for i in run {
-            before.tracks[t].clips[i].media = saved_media.to_owned();
-        }
-        let previous = self.doc.replace(before.clone());
-        self.suites.last_print = None;
-        let placed = (|| -> Result<()> {
-            // The worker cache contains the just-rendered temporary
-            // files. Their names become available again after discard.
-            let mut pool = self.pool.clone();
-            pool.read(&source, u64::MAX, &|| false)?;
-            self.refresh(next, self.path.clone(), pool)
-        })();
-        if let Err(e) = placed {
-            if replace_wav(&source, &hash, &backup, &saved, None).is_ok() {
-                self.doc = previous;
-                return Err(format!("Placement failed ({e}). Restored the original file.").into());
+        let mut previous = None;
+        let place = |updates: &[(PathBuf, String)]| -> Result<()> {
+            // Only the selected clips and the two newly cut edges can refer
+            // to these files. Move every old reference to its own backup.
+            let identities = patches
+                .iter()
+                .zip(updates)
+                .map(|(patch, (_, hash))| (patch.path.clone(), hash.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            for part in &mut next.tracks[t].clips {
+                if let Some(hash) = identities.get(&root.join(&part.media)) {
+                    part.sha256 = Some(hash.clone());
+                }
             }
-            return Err(format!(
-                "Placement and rollback failed ({e}). Original audio at {}",
-                backup.display()
-            )
-            .into());
+            for (group, (backup, _)) in groups.iter().zip(updates) {
+                let saved_media = backup.strip_prefix(&root).unwrap_or(backup);
+                for &i in *group {
+                    before.tracks[t].clips[i].media = saved_media.to_owned();
+                }
+            }
+            // Never merge the worker cache. Its preview names become free again.
+            let mut pool = self.pool.clone();
+            for patch in &patches {
+                pool.read(&patch.path, u64::MAX, &|| false)?;
+            }
+            previous = self.doc.replace(before.clone());
+            self.refresh(next, self.path.clone(), pool)?;
+            self.history.record(before);
+            self.selection = Some((t, index));
+            self.suites.last_print = identities;
+            self.status = if updates.len() == 1 {
+                format!(
+                    "Overwrote {} · original at {}",
+                    patches[0].path.display(),
+                    updates[0].0.display()
+                )
+            } else {
+                format!(
+                    "Overwrote {} prints · originals in {}",
+                    updates.len(),
+                    updates[0].0.parent().unwrap_or(&updates[0].0).display()
+                )
+            };
+            Ok(())
+        };
+        let result = if let [patch] = patches.as_slice() {
+            let (backup, hash) = brotools_engine::replace_wav_parts(
+                &patch.path,
+                &patch.known,
+                patch.at,
+                &patch.parts,
+            )?;
+            place(&[(backup.clone(), hash.clone())]).map_err(|e| -> Box<dyn std::error::Error> {
+                if replace_wav(&patch.path, &hash, &backup, &patch.known, None).is_ok() {
+                    return format!("Placement failed ({e}). Restored the original file.").into();
+                }
+                format!(
+                    "Placement and rollback failed ({e}). Original audio at {}",
+                    backup.display()
+                )
+                .into()
+            })
+        } else {
+            brotools_engine::replace_print_set(&patches, place)
+        };
+        if result.is_err() && previous.is_some() {
+            if patches.iter().all(|patch| {
+                brotools_engine::file_sha256(&patch.path).is_ok_and(|hash| hash == patch.known)
+            }) {
+                self.doc = previous;
+            } else {
+                self.suites.last_print.clear();
+            }
         }
-        self.history.record(before);
-        self.selection = Some((t, index));
-        self.status = format!(
-            "Overwrote {} · original at {}",
-            source.display(),
-            backup.display()
-        );
-        self.suites.last_print = Some((source, hash));
-        Ok(())
+        result
     }
     /// The wait for a render.
     pub(super) fn audiosuite_progress(&mut self, ctx: &egui::Context) {
