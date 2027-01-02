@@ -343,6 +343,10 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
     made.files.push(make("kept.wav")?);
     assert!(made.retire().is_empty());
     assert!(!made.originals[0].exists() && made.files[0].exists());
+    made.originals = vec![make("another.wav")?];
+    std::fs::write(&*made.files[0], b"changed replacement")?;
+    assert!(!made.retire().is_empty() && made.originals[0].exists());
+    made.files = vec![make("verified.wav")?];
     made.originals = vec![make("changed.wav")?];
     std::fs::write(&*made.originals[0], b"new content")?;
     assert!(!made.retire().is_empty());
