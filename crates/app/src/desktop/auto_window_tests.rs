@@ -628,7 +628,7 @@ fn the_buttons_turn_what_they_name() -> Result<()> {
         assert_eq!(window.studio.riding.writing, Writing::default());
         // With Alt the others go along.
         click(&mut window, at, egui::Modifiers::ALT);
-        assert_eq!(window.studio.riding.writing.off, [true; 7]);
+        assert_eq!(window.studio.riding.writing.off, [true; Type::ALL.len()]);
         click(&mut window, at, egui::Modifiers::ALT);
         assert_eq!(window.studio.riding.writing, Writing::default());
     }
