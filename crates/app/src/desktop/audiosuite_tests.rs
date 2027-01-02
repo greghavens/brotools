@@ -563,6 +563,23 @@ fn pitch_preview_leaves_the_reference_out_of_the_session() -> Result<()> {
         "signal"
     );
     assert_eq!(preview.owner, id);
+    {
+        let mut isolate = preview.doc.clone();
+        let (tone, rest) = isolate.tracks.split_last_mut().unwrap();
+        for track in rest {
+            track.mute = true;
+        }
+        tone.inserts[0].set(&spec("signal").unwrap().params[1], -24.);
+        let mut player = isolate.audition(&rig.studio.path, &mut rig.studio.pool)?;
+        let mut frames = vec![[0.; 2]; 4800];
+        player.play();
+        player.render(&mut frames);
+        let cycles = frames
+            .windows(2)
+            .filter(|p| p[0][0] <= 0. && p[1][0] > 0.)
+            .count();
+        assert!(cycles.abs_diff(44) <= 1, "{cycles}");
+    }
     let folder = preview._folder.as_ref().unwrap().path().to_owned();
     assert!(folder.is_dir());
     rig.studio.suites.duration = None;
