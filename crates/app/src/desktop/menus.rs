@@ -642,6 +642,11 @@ impl Studio {
                     ui.close();
                     midi.into_iter().for_each(|t| self.open_score_editor(t));
                 }
+                let guitar=egui::Button::new("Guitar").selected(self.rack.guitar);
+                if ui.add_enabled(open,guitar).clicked(){
+                    ui.close();
+                    self.rack.guitar=self.turned(self.rack.guitar);
+                }
                 let shown = egui::Button::new("Surround").selected(self.surround.open);
                 if ui.add_enabled(open, shown).clicked() {
                     ui.close();
