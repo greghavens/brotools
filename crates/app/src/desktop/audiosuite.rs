@@ -426,7 +426,12 @@ impl Drop for Work {
 impl Studio {
     pub(super) fn offline_commands(&mut self, ui: &mut egui::Ui) {
         use brotools_engine::audiosuite::Command;
-        for command in [Command::Reverse, Command::RemoveDc] {
+        for command in [
+            Command::Reverse,
+            Command::RemoveDc,
+            Command::Invert,
+            Command::Duplicate,
+        ] {
             ui.menu_button(command.title(), |ui| {
                 for (label, playlist) in
                     [("Render to Playlist", true), ("Render to Clip List", false)]

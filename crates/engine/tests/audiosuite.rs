@@ -160,6 +160,38 @@ fn offline_commands_keep_the_selection_and_treat_channels_independently() -> Res
     assert_eq!(read(&files[0]).1, vec![0.; 6]);
     Ok(())
 }
+#[test]
+fn duplication_and_inversion_ignore_live_mixer_processing() -> Result<()> {
+    use brotools_engine::audiosuite::Command;
+    let mut rig = Rig::new(vec![vec![
+        clip("wide.wav", 0, 0, 4),
+        clip("wide.wav", 6, 10, 4),
+    ]]);
+    let track = &mut rig.doc.tracks[0];
+    track.gain = 0.25;
+    track.inserts.push(invert().insert);
+    let (_, source) = read(&rig.dir.path().join("wide.wav"));
+    let expected = [&source[0..8], &[0.; 4], &source[20..28]].concat();
+    for effect in [Command::Duplicate, Command::Invert] {
+        let (doc, files) = rig.render(&effect.job(), 0..10)?;
+        let clips = &doc.tracks[0].clips;
+        assert_eq!(clips.len(), 1);
+        assert_eq!(
+            (clips[0].start, clips[0].offset, clips[0].frames),
+            (0, 0, 10)
+        );
+        let (channels, actual) = read(&files[0]);
+        assert_eq!((channels, actual.len()), (2, expected.len()));
+        for (sample, want) in actual.iter().zip(&expected) {
+            if effect == Command::Duplicate {
+                assert_eq!(sample, want);
+            } else {
+                assert_eq!(sample + want, 0.);
+            }
+        }
+    }
+    Ok(())
+}
 fn first(range: Range<u64>) -> Target {
     Target {
         tracks: BTreeSet::from([0]),
