@@ -550,60 +550,119 @@ fn follow_shared_warps() -> Result<()> {
         doc.tracks[i].clips = vec![c];
     }
     tune(&mut doc)?;
-    for (split, protect) in [(true, false), (true, true), (false, false)] {
-        doc.split_stereo = split;
-        doc.tracks[2].clips[0].props.lock.edit = protect;
-        desk.studio.refresh(
-            doc.clone(),
-            desk.studio.path.clone(),
-            desk.studio.pool.clone(),
-        )?;
-        let before = desk.studio.doc.clone();
-        desk.studio.tape.mode = live::Mode::Destructive;
-        desk.studio.tape.follow_destructive = true;
-        desk.studio.span = Some(tools::Span::over(3..=3, &(3000..9000)));
-        desk.record()?;
-        desk.land();
-        let now = desk.studio.doc.as_ref().unwrap();
-        let fresh = &desk.clips(3)[0];
-        assert_ne!(fresh.media, pair.media);
-        assert_eq!(fresh.right.is_some(), split);
-        let updated = &now.loose[0];
-        let warp = updated.props.warp.as_ref().unwrap();
-        assert_eq!(warp.cents, 150);
-        assert_eq!(warp.marks, wide.props.warp.as_ref().unwrap().marks);
-        assert_eq!(updated.media, fresh.media);
-        assert_eq!(updated.right, fresh.right);
-        assert_eq!(warp.media, fresh.media);
-        assert_eq!(warp.right, fresh.right);
-        assert_eq!(warp.cuts.len(), if split { 2 } else { 0 });
-        assert_eq!(now.loose[1], locked);
-        if split && !protect {
-            assert_eq!(warp.cuts[0].media, fresh.media);
-            assert_eq!(warp.cuts[1], fresh.right.clone().unwrap());
-            for t in [1, 2] {
-                let c = &desk.clips(t)[0];
-                assert_eq!(c.media, warp.cuts[t - 1].media);
-                assert_eq!(c.sha256, warp.cuts[t - 1].sha256);
-                assert_eq!(c.props.warp.as_ref().unwrap().cuts, warp.cuts);
-            }
-        } else {
-            for t in [1, 2] {
-                assert_eq!(desk.clips(t)[0], doc.tracks[t].clips[0]);
-            }
+    let live = doc;
+    for rendered in [false, true] {
+        let mut doc = live.clone();
+        if rendered {
+            doc.stretch_live(&tracks, false)?;
+            let files = doc.process_clips(
+                &desk.studio.path,
+                &mut Default::default(),
+                &[(1, 0)],
+                &Default::default(),
+                &Default::default(),
+            )?;
+            assert_eq!(files.len(), 2);
+            doc.tracks[3].clips[0].start = 2000;
         }
-        let save = desk
-            .dir
-            .path()
-            .join(format!("Shared-{split}-{protect}.brotools"));
-        now.save_new(&save)?;
-        let reopened = Session::load(&save)?;
-        assert_eq!(reopened, *now);
-        reopened.audition(&save, &mut Default::default())?;
-        desk.studio.run(Action::Undo(false))?;
-        assert_eq!(desk.studio.doc, before);
-        for ((p, _), bytes) in pair.files().zip(&original) {
-            assert_eq!(&std::fs::read(desk.dir.path().join(p))?, bytes);
+        let prior = [1, 2].map(|t| desk.audio(&doc.tracks[t].clips[0]));
+        for (split, protect) in [(true, false), (true, true), (false, false)] {
+            doc.split_stereo = split;
+            doc.tracks[2].clips[0].props.lock.edit = protect;
+            desk.studio.refresh(
+                doc.clone(),
+                desk.studio.path.clone(),
+                desk.studio.pool.clone(),
+            )?;
+            let before = desk.studio.doc.clone();
+            desk.studio.tape.mode = live::Mode::Destructive;
+            desk.studio.tape.follow_destructive = true;
+            desk.studio.span = Some(tools::Span::over(3..=3, &(3000..9000)));
+            desk.record()?;
+            desk.land();
+            let now = desk.studio.doc.as_ref().unwrap();
+            let fresh = &desk.clips(3)[0];
+            assert_ne!(fresh.media, pair.media);
+            assert_eq!(fresh.right.is_some(), split);
+            let updated = &now.loose[0];
+            let warp = updated.props.warp.as_ref().unwrap();
+            assert_eq!(warp.cents, 150);
+            assert_eq!(warp.marks, wide.props.warp.as_ref().unwrap().marks);
+            assert_eq!(updated.media, fresh.media);
+            assert_eq!(updated.right, fresh.right);
+            assert_eq!(warp.media, fresh.media);
+            assert_eq!(warp.right, fresh.right);
+            assert_eq!(warp.cuts.len(), if split { 2 } else { 0 });
+            assert_eq!(now.loose[1], locked);
+            if split && !protect {
+                assert_eq!(warp.cuts[0].media, fresh.media);
+                assert_eq!(warp.cuts[1], fresh.right.clone().unwrap());
+                for t in [1, 2] {
+                    let c = &desk.clips(t)[0];
+                    let map = c.props.warp.as_ref().unwrap();
+                    assert_eq!(map.cuts, warp.cuts);
+                    assert_eq!(map.media, warp.cuts[t - 1].media);
+                    assert_eq!(map.sha256, warp.cuts[t - 1].sha256);
+                    let old = &doc.tracks[t].clips[0];
+                    assert_eq!(
+                        (c.start, c.frames, c.offset),
+                        (old.start, old.frames, old.offset)
+                    );
+                    assert_eq!(map.live.is_none(), rendered);
+                    if rendered {
+                        assert_ne!(c.media, old.media);
+                        assert_ne!(c.media, map.media);
+                    } else {
+                        assert_eq!(c.media, map.media);
+                        assert_eq!(c.sha256, map.sha256);
+                    }
+                }
+                if rendered {
+                    // Independently render both sources together and compare
+                    // each channel with the corresponding replacement.
+                    let mut direct = live.clone();
+                    for t in [1, 2] {
+                        let c = &mut direct.tracks[t].clips[0];
+                        let side = &warp.cuts[t - 1];
+                        c.props.warp = None;
+                        c.media = side.media.clone();
+                        c.sha256 = side.sha256.clone();
+                    }
+                    direct.stretch_live(&tracks, false)?;
+                    direct.warp_clips(
+                        &desk.studio.path,
+                        &mut Default::default(),
+                        &[((1, 0), WarpEdit::Tune(150, pair.frames))],
+                        &Default::default(),
+                        &Default::default(),
+                    )?;
+                    for t in [1, 2] {
+                        assert!(
+                            desk.audio(&desk.clips(t)[0]) == desk.audio(&direct.tracks[t].clips[0])
+                        );
+                    }
+                }
+            } else {
+                for t in [1, 2] {
+                    assert_eq!(desk.clips(t)[0], doc.tracks[t].clips[0]);
+                }
+            }
+            let save = desk
+                .dir
+                .path()
+                .join(format!("Shared-{rendered}-{split}-{protect}.brotools"));
+            now.save_new(&save)?;
+            let reopened = Session::load(&save)?;
+            assert_eq!(reopened, *now);
+            reopened.audition(&save, &mut Default::default())?;
+            desk.studio.run(Action::Undo(false))?;
+            assert_eq!(desk.studio.doc, before);
+            for t in [1, 2] {
+                assert!(desk.audio(&desk.clips(t)[0]) == prior[t - 1]);
+            }
+            for ((p, _), bytes) in pair.files().zip(&original) {
+                assert_eq!(&std::fs::read(desk.dir.path().join(p))?, bytes);
+            }
         }
     }
     Ok(())
