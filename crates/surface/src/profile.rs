@@ -286,6 +286,10 @@ pub fn built_in() -> Vec<Profile> {
     FILES
         .iter()
         .filter_map(|f| Profile::parse(f).ok())
+        .filter(|p| {
+            cfg!(target_os = "linux")
+                || !matches!(p.protocol, Protocol::ProControl | Protocol::Control24)
+        })
         .collect()
 }
 const FILES: &[&str] = &[
@@ -338,7 +342,10 @@ mod tests {
             Profile::parse(file).unwrap();
         }
         let all = built_in();
-        assert_eq!(all.len(), FILES.len());
+        assert_eq!(
+            all.len(),
+            FILES.len() - if cfg!(target_os = "linux") { 0 } else { 2 }
+        );
         for p in &all {
             assert_eq!(p.status, Status::Unverified, "{}", p.name);
             assert!(!p.note.is_empty(), "{}", p.name);
