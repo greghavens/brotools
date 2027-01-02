@@ -16,7 +16,7 @@ use clack_plugin::{
 };
 use std::{
     collections::VecDeque,
-    ffi::CStr,
+    ffi::{CStr, CString},
     io::{Read, Write},
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
@@ -616,12 +616,18 @@ impl PluginPresetLoadImpl for Main<'_> {
         location: Location,
         key: Option<&CStr>,
     ) -> Result<(), PluginError> {
-        if !matches!(location, Location::Plugin) || !self.0.is_on(true) {
+        if !self.0.is_on(true) {
             return Err(PluginError::Message("unexpected preset request"));
         }
-        let level = match key {
-            Some(k) if k == c"quiet" => 16_384,
-            Some(k) if k == c"loud" => 131_072,
+        let level = match (location, key) {
+            (Location::Plugin, Some(k)) if k == c"quiet" => 16_384,
+            (Location::Plugin, Some(k)) if k == c"loud" => 131_072,
+            (Location::File { path }, _) => path
+                .to_str()
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|n| n.parse().ok())
+                .ok_or(PluginError::Message("bad level"))?,
             _ => return Err(PluginError::Message("missing preset")),
         };
         self.0.level.store(level, Relaxed);
@@ -635,10 +641,16 @@ impl ProviderImpl<'_> for Embedded {
         location: Location,
         receiver: &mut MetadataReceiver,
     ) -> Result<(), PluginError> {
-        if !matches!(location, Location::Plugin) {
-            return Err(PluginError::Message("unexpected location"));
-        }
         let gain = UniversalPluginId::clap(c"org.brotools.test.gain");
+        if let Location::File { path } = location {
+            // One file reuses an embedded key. Another omits its name and key.
+            let named = path.to_bytes().ends_with(b"Half.gain");
+            receiver
+                .begin_preset(named.then_some(c"Half level"), named.then_some(c"quiet"))
+                .map_err(|_| PluginError::Message("file rejected"))?
+                .add_plugin_id(gain);
+            return Ok(());
+        }
         for (name, key, id) in [
             (
                 c"Unrelated",
@@ -681,6 +693,25 @@ impl PresetDiscoveryFactoryImpl for Factory {
                     location: Location::Plugin,
                 })
                 .map_err(|_| PluginError::Message("location rejected"))?;
+            if let Some(folder) = std::env::var("BROTOOLS_TEST_PRESETS")
+                .ok()
+                .and_then(|p| CString::new(p).ok())
+            {
+                indexer
+                    .declare_filetype(FileType {
+                        name: c"Gain",
+                        description: None,
+                        file_extension: Some(c"gain"),
+                    })
+                    .map_err(|_| PluginError::Message("filetype rejected"))?;
+                indexer
+                    .declare_location(LocationInfo {
+                        name: c"Files",
+                        flags: Flags::empty(),
+                        location: Location::File { path: &folder },
+                    })
+                    .map_err(|_| PluginError::Message("folder rejected"))?;
+            }
             Ok(Embedded)
         }))
     }
