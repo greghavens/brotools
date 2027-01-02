@@ -100,6 +100,18 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
             slot = source32(f, master, media, linked, channels, riff)
         else:
             slot = master.import_audio_essence(str(media), offline=linked)
+        if (issue or "").startswith("terminal_"):
+            terminal = slot.segment.mob.slots[0].segment
+        if issue == "terminal_identity":
+            terminal["ChannelIDs"].value = list(range(1, channels + 1))
+        if issue == "terminal_slots":
+            terminal["MonoSourceSlotIDs"].value = [9, 7]
+        if issue == "terminal_select":
+            terminal["ChannelIDs"].value = [2]
+        if issue == "terminal_width":
+            terminal["ChannelIDs"].value = [1] if channels == 2 else [1, 2]
+        if issue == "terminal_reversed":
+            terminal["ChannelIDs"].value = [2, 1]
         if issue == "byte_rate":
             slot.segment.mob.descriptor["AverageBPS"].value = 48001
         if issue == "align":
@@ -337,6 +349,8 @@ def wide_fixture(root, linked, width, issue=None):
             ids.append(slot.slot_id)
             slot.segment.start = (64 + i) * factor
             slot.segment.length = 16 * factor
+            if issue == "file_identity":
+                slot.segment.mob.slots[0].segment["ChannelIDs"].value = [1]
             if i == 0 and issue in ("file_ids", "file_slots"):
                 terminal = slot.segment.mob.slots[0].segment
                 if issue == "file_ids":
@@ -413,7 +427,7 @@ class RoundTrip(unittest.TestCase):
         for width, linked in ((3, True), (8, False)):
             with self.subTest(width=width), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                source = wide_fixture(root, linked, width)
+                source = wide_fixture(root, linked, width, "file_identity" if linked else None)
                 original = source.read_bytes()
                 dest = root / "new"
                 for flags in ([], ["--aaf-rate", "48000"]):
@@ -467,6 +481,21 @@ class RoundTrip(unittest.TestCase):
                 before = {p.name: p.read_bytes() for p in root.iterdir()}
                 self.assertNotEqual(convert(split, source, root / "new").returncode, 0)
                 self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+
+    def test_terminal_mappings(self):
+        for linked in (False, True):
+            for width in (1, 2):
+                with self.subTest(linked=linked, width=width), tempfile.TemporaryDirectory() as directory:
+                    self.verify(Path(directory), linked, width, 2, form="terminal_identity", riff=True)
+                for issue in ("terminal_select", "terminal_slots", "terminal_reversed", "terminal_width"):
+                    with self.subTest(linked=linked, width=width, issue=issue), tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        _, source = fixture(root, linked, channels=width, issue=issue)
+                        before = {p.name: p.read_bytes() for p in root.iterdir()}
+                        result = convert(source, root / "new")
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("terminal AAF file channel selection", result.stderr)
+                        self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
 
     def test_exact_audio(self):
         with tempfile.TemporaryDirectory() as directory:
