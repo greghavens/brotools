@@ -36,6 +36,7 @@ use std::{
 const USAGE: &str = concat!(
     "studio [SESSION] | devices | script FILE | send JSON... | ",
     "inspect-wav WAV... | inspect-ptx SESSION.ptx | import-midi PROJECT SONG.mid RATE | export-midi PROJECT OUT.mid | import PROJECT WAV... | spot-bwf PROJECT WAV... | check PROJECT | ",
+    "downmix PLAN.json OUT.wav | ",
     "collect PROJECT NEW_DIR | relink PROJECT AUDIO_DIR NEW_DIR | ",
     "play PROJECT [DEVICE_ID] | render PROJECT OUT.wav [IN OUT] | print-stems PROJECT NEW_DIR [IN OUT] | waveform PROJECT OUT.svg"
 );
@@ -75,6 +76,19 @@ fn main() -> Result<()> {
         [command, file] if command == "inspect-ptx" => {
             let summary = brotools_session_import::inspect_ptx(Path::new(file))?;
             serde_json::to_writer_pretty(std::io::stdout().lock(), &summary)?;
+            println!();
+            Ok(())
+        }
+        [cmd, plan, dest] if cmd == "downmix" => {
+            let source = Path::new(plan);
+            let recipe: brotools_engine::plugins::downmix::Plan =
+                serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(source)?))?;
+            let peaks = recipe.render(
+                source.parent().unwrap_or(Path::new(".")),
+                Path::new(dest),
+                &brotools_engine::Watch::default(),
+            )?;
+            serde_json::to_writer_pretty(std::io::stdout().lock(), &peaks)?;
             println!();
             Ok(())
         }
