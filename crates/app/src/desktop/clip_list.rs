@@ -36,6 +36,7 @@ pub(super) enum By {
     Original,
     User,
     Rating,
+    Amp,
 }
 /// A row as it shows.
 struct Shown {
@@ -43,6 +44,7 @@ struct Shown {
     original: Option<u64>,
     user: Option<u64>,
     rating: Option<u8>,
+    amp: Option<&'static str>,
     /// Its name with all that tells it from others.
     label: String,
     /// The letters of it where others go on in another way.
@@ -206,12 +208,27 @@ pub(super) enum Do {
     Stamp,
     SpotStamp(bool),
     Rate(Option<u8>),
+    StoreAmp,
+    RecallAmp,
+    ClearAmp,
     Compact,
     CopyMidi,
     ExportAudio,
     ExportDefinitions,
 }
 fn rating_menu(ui: &mut egui::Ui, mut pick: impl FnMut(Do)) {
+    ui.menu_button("Bro Amp", |ui| {
+        for (label, action) in [
+            ("Store from selected track", Do::StoreAmp),
+            ("Recall on selected track", Do::RecallAmp),
+            ("Clear clip settings", Do::ClearAmp),
+        ] {
+            if ui.button(label).clicked() {
+                pick(action);
+                ui.close();
+            }
+        }
+    });
     ui.menu_button("Rating", |ui| {
         for n in (0..=5).rev() {
             let label = match n {
@@ -321,7 +338,19 @@ impl Bin {
             let right = row.right.as_ref().map(|r| self.facts(project, r));
             let both = left.filter(|_| right != Some(None));
             let full = |f: (u64, u16, Option<u64>)| row.offset == 0 && row.frames == f.0;
+            let amp = listed.clip.props.amp.as_ref().map(|p| {
+                if p.get("amp_on") == Some(&0.) {
+                    return "Off";
+                }
+                match p.get("voice").copied().unwrap_or(1.) as u8 {
+                    0 => "Clean",
+                    2 => "Crunch",
+                    3 => "Lead",
+                    _ => "Edge",
+                }
+            });
             rows.push(Shown {
+                amp,
                 user: listed.clip.user_stamp(doc.sample_rate),
                 original: both
                     .and_then(|f| f.2)
@@ -332,9 +361,15 @@ impl Bin {
                     .and_then(|stamp| stamp.checked_add(row.offset))
                     .map(|n| n % (86400 * u64::from(doc.sample_rate).max(1))),
                 rating: listed.clip.props.rating,
-                label: match listed.clip.props.rating {
-                    Some(n) => format!("{} [{n}/5]", row.name),
-                    None => row.name.clone(),
+                label: {
+                    let mut title = match listed.clip.props.rating {
+                        Some(n) => format!("{} [{n}/5]", row.name),
+                        None => row.name.clone(),
+                    };
+                    if let Some(voice) = amp {
+                        title.push_str(&format!(" [Bro Amp · {voice}]"));
+                    }
+                    title
                 },
                 places: vec![],
                 short: RefCell::default(),
@@ -373,7 +408,7 @@ impl Bin {
             By::End => shown.row.offset.saturating_add(shown.row.frames),
             By::FileLength => files[&shown.row.media].1.map_or(0, |f| f.0),
             By::Width => u64::from(shown.is_wide()),
-            By::Name | By::File => 0,
+            By::Name | By::File | By::Amp => 0,
         };
         match self.sort {
             // The rows come by name. Whole files lead their parts.
@@ -381,6 +416,7 @@ impl Bin {
                 let name = a.row.name.cmp(&b.row.name);
                 name.then(b.whole.cmp(&a.whole))
             }),
+            By::Amp => rows.sort_by_key(|s| s.amp),
             By::File => rows.sort_by(|a, b| a.row.media.file_name().cmp(&b.row.media.file_name())),
             _ => rows.sort_by_key(key),
         }
@@ -458,6 +494,7 @@ impl Bin {
             for (by, name) in [
                 (By::Name, "Name"),
                 (By::Rating, "Rating"),
+                (By::Amp, "Bro Amp voice"),
                 (By::Length, "Length"),
                 (By::Start, "Start in Parent"),
                 (By::End, "End in Parent"),
@@ -1142,8 +1179,11 @@ impl Studio {
         }
         // A refresh can remove stale rows. A MIDI copy must include every
         // explicit selection, even if only some remain visible after refresh.
-        let requested = (what == Do::CopyMidi && !self.clip_list.chosen.is_empty())
-            .then(|| self.clip_list.chosen.clone());
+        let requested = (matches!(
+            what,
+            Do::CopyMidi | Do::StoreAmp | Do::RecallAmp | Do::ClearAmp
+        ) && !self.clip_list.chosen.is_empty())
+        .then(|| self.clip_list.chosen.clone());
         self.clip_list.look_again();
         let rows = self.listed_rows();
         if requested.is_some_and(|was| was != rows) {
@@ -1155,6 +1195,37 @@ impl Studio {
         match what {
             Do::CopyMidi => {
                 if let Err(e) = self.copy_midi_rows(&rows) {
+                    self.status = format!("Error · {e}");
+                }
+            }
+            Do::StoreAmp | Do::RecallAmp | Do::ClearAmp => {
+                let result = self.may_change_list().and_then(|()| {
+                    if what == Do::ClearAmp {
+                        return self.arrange("Cleared Bro Amp clip settings", |doc| {
+                            doc.store_listed_amp(&rows, None)
+                        });
+                    }
+                    if self.playback.is_some() {
+                        return Err("stop playback to transfer Bro Amp settings".into());
+                    }
+                    let selected = self.chosen();
+                    if selected.len() != 1 {
+                        return Err("select one track with Bro Amp".into());
+                    }
+                    let track = *selected.first().unwrap();
+                    if what == Do::StoreAmp {
+                        return self.arrange("Stored Bro Amp clip settings", |doc| {
+                            doc.store_listed_amp(&rows, Some(track))
+                        });
+                    }
+                    if rows.len() != 1 {
+                        return Err("choose one clip to recall Bro Amp".into());
+                    }
+                    self.arrange("Recalled Bro Amp clip settings", |doc| {
+                        doc.recall_listed_amp(rows.first().unwrap(), track)
+                    })
+                });
+                if let Err(e) = result {
                     self.status = format!("Error · {e}");
                 }
             }
