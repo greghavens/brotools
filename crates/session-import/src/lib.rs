@@ -526,6 +526,13 @@ fn convert_audio(
     takes: bool,
     strict: bool,
 ) -> Result<PathBuf> {
+    // OMF and AAF are distinct containers. Never send OMF through the text fallback.
+    if info
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("omf") || ext.eq_ignore_ascii_case("omfi"))
+    {
+        return Err("OMF import is unsupported. Export an AAF audio composition or aligned WAV stems from the source application.".into());
+    }
     // A companion beside the PTX stays authoritative. It carries host-reported
     // state and identities that the document reader does not decode.
     let native = ptx::is_document(info)
