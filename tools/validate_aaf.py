@@ -431,6 +431,8 @@ class RoundTrip(unittest.TestCase):
               ("shared", "short", "missing", "duplicate", "unknown", "parent", "embedded")),
             *((issue, "channel selection") for issue in invalid_maps),
             ("unaligned_pair", "aligned distinct"), ("summary", "descriptor"), ("bad_codec", "descriptor"),
+            ("pcm_disguised", "RIFF/WAVE"), ("wave_disguised", "RIFF/WAVE"),
+            ("descriptor_disguised", "RIFF/WAVE"),
             ("align", "descriptor"), ("byte_rate", "descriptor"),
             ("channels", "channel selection"), ("collision", "ambiguous original"),
             ("range", "exceeds source slot"), ("duration", "duration mismatch"),
@@ -447,7 +449,11 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 channels = 2 if issue in invalid_maps else 1
-                media, source = fixture(root, issue != "descriptor_embedded", channels=channels, issue=issue)
+                media, source = fixture(root, issue != "descriptor_embedded", channels=channels,
+                                        issue=issue, riff=issue == "wave_disguised")
+                if issue.endswith("_disguised"):
+                    # Preserve all declared sample properties while changing the container.
+                    aiff_source(media, channels, issue == "pcm_disguised").rename(media)
                 if issue == "missing":
                     media.unlink()
                 if issue == "truncated":
