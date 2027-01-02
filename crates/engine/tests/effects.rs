@@ -1498,14 +1498,25 @@ fn only_known_plugins_sound_without_input() -> Result<()> {
                 insert.set(p, value);
                 // Longer than any delay is by default.
                 let out = Bench::new(&[0.; 24_000], insert)?.play(24_000, 512)?;
-                if out.iter().any(|f| *f != [0.; 2]) {
+                let audible = out.iter().any(|f| *f != [0.; 2]);
+                if s.id == "limiter" {
+                    assert_eq!(
+                        audible,
+                        p.id == "dither" && value == p.max,
+                        "{} = {value}",
+                        p.id
+                    );
+                }
+                if audible {
                     found.insert(s.id);
                 }
             }
         }
     }
     assert!(
-        found.iter().eq(&["dither", "signal", "tape", "tapeecho"]),
+        found
+            .iter()
+            .eq(&["dither", "limiter", "signal", "tape", "tapeecho"]),
         "{found:?}"
     );
     Ok(())
