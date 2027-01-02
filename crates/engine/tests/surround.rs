@@ -1091,6 +1091,26 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     let expected = play(&separate)?;
     assert!(expected[late..].iter().flatten().any(|f| f.abs() > 1e-3));
     assert!(play(&delayed)? == expected);
+    // The hardware path has only the return. Its look-ahead must be
+    // removed at file start, and no other pair may run a copy of it.
+    let mut output = inline.clone();
+    output.tracks[3].inserts.push(limiter);
+    let printed = bounce(&output, "StereoLookahead")?;
+    assert_eq!(printed.len(), 4800 * 12);
+    let mut only = routed.clone();
+    only.tracks[4]
+        .inserts
+        .push(output.tracks[3].inserts.last().unwrap().clone());
+    let mut player = only.prepare(&project)?;
+    assert_eq!(player.latency(), late);
+    player.play();
+    let mut samples = vec![[0.; 2]; 4800 + late];
+    player.render(&mut samples);
+    for (frame, sample) in printed.as_chunks::<12>().0.iter().zip(&samples[late..]) {
+        assert!(frame[2..].iter().all(|&s| s == 0.));
+        assert!((frame[0] - sample[0]).abs() < 1e-6);
+        assert!((frame[1] - sample[1]).abs() < 1e-6);
+    }
     for through in [Some(1), None] {
         let mut frozen = delayed.clone();
         frozen.freeze_tracks(
@@ -1551,6 +1571,18 @@ fn stereo_commit_preserves_the_folded_mix_and_default_pairs() -> Result<()> {
     assert!(!invalid.can_commit_stereo(&options));
     let wet = play(&stereo)?;
     assert!(wet != live);
+    let mut limited = stereo.clone();
+    limited.tracks[1]
+        .inserts
+        .push(plugins::Insert::new("limiter"));
+    let late = limited.prepare(&project)?.latency();
+    assert!(late > 0);
+    let reference = play(&limited)?;
+    assert!(reference[late..].iter().flatten().any(|x| x.abs() > 1e-3));
+    limited.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
+    let committed = play(&limited)?;
+    assert_eq!(limited.prepare(&project)?.latency(), 0);
+    assert!(reference[late..] == committed[..reference.len() - late]);
     let mut off = stereo.clone();
     off.tracks[1].inserts[0].bypass = true;
     assert!(off.can_commit_stereo(&options));
