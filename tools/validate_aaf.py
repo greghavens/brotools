@@ -858,7 +858,7 @@ class RoundTrip(unittest.TestCase):
         # One interleaved stereo file slot, two sparse mono master slots.
         for width, issue in [(n, mode) for n in (2, 3, 4) for mode in ("normal", "reverse")] + [
                 (2, mode) for mode in ("missing", "duplicate", "trim", "wrong_slot", "order",
-                                       "physical", "sequence", "linked", "mono", "source")]:
+                                       "physical", "sequence", "linked", "mono", "source", "empty")]:
             with self.subTest(width=width, issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 media, source = fixture(root, issue == "linked", 1 if issue == "mono" else 2, width)
@@ -884,7 +884,22 @@ class RoundTrip(unittest.TestCase):
                     order = [17, left.slot_id] if issue == "reverse" else [left.slot_id, 17]
                     if issue == "wrong_slot":
                         order[1] = 18
+                    if issue == "empty":
+                        # The first slot resolves to channel 1 of the stereo
+                        # recording; the second resolves to zero recordings.
+                        comp.usage = "Usage_TopLevel"
+                        lower = f.create.CompositionMob("Sparse")
+                        lower.usage = "Usage_LowerLevel"
+                        f.content.mobs.append(lower)
+                        first = lower.create_timeline_slot(48000, slot_id=left.slot_id)
+                        first.segment = master.create_source_clip(left.slot_id, start=0, length=6)
+                        gap = lower.create_sound_slot(48000)
+                        gap.slot_id = 17
+                        gap.segment.components.append(f.create.Filler("sound", 6))
+                        gap.segment.length = 6
                     for event in list(comp.slots[0].segment.components)[1:3]:
+                        if issue == "empty":
+                            event["SourceID"].value = lower.mob_id
                         event["SourceMobSlotID"].value = 17 if issue == "order" else order[0]
                         event["MonoSourceSlotIDs"].value = order
                     # Keep an unselected reference to the original recording.
@@ -896,6 +911,8 @@ class RoundTrip(unittest.TestCase):
                 result = convert(source, dest)
                 if issue not in ("normal", "reverse"):
                     self.assertNotEqual(result.returncode, 0)
+                    if issue == "empty":
+                        self.assertIn("channel selection requires continuous edits", result.stderr)
                     self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr)
