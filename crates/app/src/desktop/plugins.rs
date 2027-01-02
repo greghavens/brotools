@@ -13,7 +13,7 @@ mod tuner;
 /// Keep the original client identities across construction of the next player.
 pub(super) struct HostedEdit {
     effects: Vec<RetainedEffect>,
-    trim: Option<(usize, usize, Arc<brotools_engine::plugins::Live>)>,
+    trim: Option<(usize, usize, usize, Arc<brotools_engine::plugins::Live>)>,
     scalar: Option<ScalarTail>,
     delay: usize,
 }
@@ -103,10 +103,9 @@ impl HostedEdit {
                     && tail.matches(&tail.running)
                     && tail.matches(&player.controls())
             })
-            && self
-                .trim
-                .as_ref()
-                .is_none_or(|(track, slot, old)| player.plan_trim_handoff(old, *track, *slot))
+            && self.trim.as_ref().is_none_or(|(track, slot, delay, old)| {
+                player.plan_padded_trim_handoff(old, *track, *slot, *delay)
+            })
     }
 }
 
@@ -869,10 +868,7 @@ impl Studio {
                     _ => return None,
                 };
                 if scalar || old.first().is_some_and(Insert::is_ridden) {
-                    // A moving Trim's read tick is copied at entry. A pad
-                    // after it would still contain the wrong history.
-                    if (!scalar && play.linear_delay != Some(delay))
-                        || self.looped(self.cursor).is_some()
+                    if self.looped(self.cursor).is_some()
                         || t.props.automation.mode != brotools_engine::AutomationMode::Read
                         || after.props.automation.mode != brotools_engine::AutomationMode::Read
                         || before.grouping.saturation.enabled
@@ -896,7 +892,7 @@ impl Studio {
                         chain.scalar = Some(tail);
                     } else {
                         let active = play.inserts.get(n)?.get(count)?.as_ref()?;
-                        chain.trim = Some((n, count, active.clone()));
+                        chain.trim = Some((n, count, delay, active.clone()));
                     }
                 }
             } else {
@@ -911,9 +907,11 @@ impl Studio {
                 changed = true;
             }
         }
-        // A fixed scalar tail can be on either path. Compare the outgoing
-        // mix with the maximum after checking both hosted prefixes.
-        if chain.scalar.is_some() && play.linear_delay != Some(chain.delay) {
+        // Compare the full delay after checking both prefixes. A shorter
+        // peer's local Trim clock runs ahead of its final master pad.
+        if (chain.scalar.is_some() || chain.trim.is_some())
+            && play.linear_delay != Some(chain.delay)
+        {
             return None;
         }
         changed.then_some(chain)

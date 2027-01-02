@@ -813,6 +813,34 @@ impl Renderer {
         }
         true
     }
+    fn inherit_trim(&mut self, old: &Self) -> bool {
+        if old.player.latency() == self.player.latency()
+            && old.player.position() == self.player.position()
+            && old.ctrl.can_pass_trim()
+            && self.ctrl.can_pass_trim()
+        {
+            self.player.resume_trim_handoff(&old.player);
+            true
+        } else {
+            false
+        }
+    }
+    /// The first Trim sample to reach the master at entry is processed
+    /// one pad length earlier. Split at most once during warm-up so the
+    /// incoming processor already has the old read tick and gain then.
+    fn warm_span(&mut self, old: &Self, left: usize) -> usize {
+        let pad = self.player.trim_handoff_pad();
+        if left > pad {
+            return left - pad;
+        }
+        if left == pad && pad > 0 && !self.inherit_trim(old) {
+            // Pause or Play can arrive after relay. Normally those
+            // preserve warm-up, but this pad would miss its first tick.
+            // Keep the old player running and prime afresh once settled.
+            self.warm = None;
+        }
+        left
+    }
     fn warm_up(&mut self, spare: &mut [[f32; 2]], live: &[&brotools_engine::Feed]) {
         let Some(left) = &mut self.warm else { return };
         let _ = self.player.render_keys(spare.len());
@@ -855,13 +883,8 @@ impl Renderer {
                 && old.transition.finished()
                 && !self.ctrl.halt.load(Relaxed)
             {
-                if warmed
-                    && old.player.latency() == self.player.latency()
-                    && old.player.position() == self.player.position()
-                    && old.ctrl.can_pass_trim()
-                    && self.ctrl.can_pass_trim()
-                {
-                    self.player.resume_trim_handoff(&old.player);
+                if warmed && self.player.trim_handoff_pad() == 0 {
+                    self.inherit_trim(old);
                 }
                 let [into, out] = monitor::Blend::pair(self.player.sample_rate());
                 self.blend = Some(into);

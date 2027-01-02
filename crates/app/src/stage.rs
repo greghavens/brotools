@@ -787,10 +787,11 @@ impl Stage {
             let [mix, other, live, buses, one, two] = &mut *self.scratch;
             let mut run = self.now.as_ref().map_or(CHUNK, |p| p.run().min(CHUNK));
             if warming
-                && let Some(n) = self.coming.as_ref().and_then(|p| p.warm)
+                && let (Some(new), Some(old)) = (&mut self.coming, &self.now)
+                && let Some(n) = new.warm
                 && n > 0
             {
-                run = run.min(n);
+                run = run.min(new.warm_span(old, n));
             }
             let size = rest.len().min(run * self.channels);
             let (chunk, others) = rest.split_at_mut(size);
