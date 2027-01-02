@@ -1386,13 +1386,17 @@ impl Studio {
         let place = |updates: &[(PathBuf, String)]| -> Result<()> {
             // Only the selected clips and the two newly cut edges can refer
             // to these files. Move every old reference to its own backup.
-            for ((patch, group), (backup, hash)) in patches.iter().zip(&groups).zip(updates) {
-                for part in clips
-                    .iter_mut()
-                    .filter(|part| root.join(&part.media) == patch.path)
-                {
+            let identities = patches
+                .iter()
+                .zip(updates)
+                .map(|(patch, (_, hash))| (patch.path.clone(), hash.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            for part in &mut next.tracks[t].clips {
+                if let Some(hash) = identities.get(&root.join(&part.media)) {
                     part.sha256 = Some(hash.clone());
                 }
+            }
+            for (group, (backup, _)) in groups.iter().zip(updates) {
                 let saved_media = backup.strip_prefix(&root).unwrap_or(backup);
                 for &i in *group {
                     before.tracks[t].clips[i].media = saved_media.to_owned();
@@ -1407,11 +1411,7 @@ impl Studio {
             self.refresh(next, self.path.clone(), pool)?;
             self.history.record(before);
             self.selection = Some((t, index));
-            self.suites.last_print = patches
-                .iter()
-                .zip(updates)
-                .map(|(patch, (_, hash))| (patch.path.clone(), hash.clone()))
-                .collect();
+            self.suites.last_print = identities;
             self.status = if updates.len() == 1 {
                 format!(
                     "Overwrote {} · original at {}",
