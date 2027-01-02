@@ -1082,6 +1082,34 @@ fn surround_rotation_lanes_are_stereo_only_and_undo_each_drag() -> Result<()> {
     Ok(())
 }
 #[test]
+fn surround_macro_gestures_settle_all_three_controls_once() -> Result<()> {
+    use brotools_engine::{Axis, Surround};
+    let mut w = window(&[])?;
+    w.studio.doc.as_mut().unwrap().tracks[0].props.surround = Some(Box::default());
+    let before = doc(&w).clone();
+    let original = before.tracks[0].props.surround.as_deref().unwrap();
+    for axes in [
+        [Axis::Front, Axis::Depth, Axis::Yaw],
+        [Axis::Width, Axis::DepthScale, Axis::HeightScale],
+    ] {
+        for spot in [0.25, 0.75] {
+            for axis in axes {
+                w.studio.turn_control(0, What::Room(None, axis), spot)?;
+            }
+            w.studio.mix();
+        }
+        w.studio.rest_mix();
+        let mut expected: Surround = original.clone();
+        for axis in axes {
+            expected.set_spot(axis, 0.75);
+        }
+        assert_eq!(doc(&w).tracks[0].props.surround.as_deref(), Some(&expected));
+        act(&mut w, Action::Undo(false));
+        assert_eq!(doc(&w), &before);
+    }
+    Ok(())
+}
+#[test]
 fn a_manual_width_drag_settles_once() -> Result<()> {
     use brotools_engine::{Axis, Surround};
     let mut w = window(&[])?;
