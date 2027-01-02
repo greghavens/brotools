@@ -566,8 +566,15 @@ impl AudioSuite {
             for (n, &(track, _)) in sides.iter().enumerate() {
                 one.tracks[track].clips = input(n).collect();
             }
+            let mut tracks = sides.iter().map(|t| t.0).collect();
+            if self.linked_shift() {
+                tracks = doc.linked(target.tracks.iter().copied());
+                for &t in &tracks {
+                    one.tracks[t].clips = work.heard(t)?;
+                }
+            }
             let lone = Target {
-                tracks: sides.iter().map(|t| t.0).collect(),
+                tracks,
                 range: span.clone(),
                 clip: None,
             };
