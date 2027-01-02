@@ -11,6 +11,26 @@ use std::{
     sync::{Mutex, mpsc},
 };
 
+/// Open each distinct movie once, outside the UI and audio threads. A
+/// matching digest alone cannot say whether a movie has the posted frames.
+fn movies_fit(project: &std::path::Path, video: Option<&brotools_engine::Video>) -> Result<()> {
+    let mut seen = BTreeMap::new();
+    for shot in video.into_iter().flat_map(|v| &v.clips) {
+        let path = brotools_engine::video::movie_file(&shot.media, project);
+        let timing = match seen.entry(path) {
+            std::collections::btree_map::Entry::Occupied(old) => old.into_mut(),
+            std::collections::btree_map::Entry::Vacant(new) => {
+                let movie = crate::movie::open(new.key())?;
+                new.insert((movie.count, movie.pace, movie.timing))
+            }
+        };
+        if timing.0 != shot.whole || timing.1 != shot.pace || timing.2 != shot.timing {
+            return Err("the movie timing differs from the video clip".into());
+        }
+    }
+    Ok(())
+}
+
 /// How often the folder is read, and how long an edit rests before it is posted by itself.
 const TURN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(10);
@@ -541,6 +561,10 @@ impl Studio {
                 for (unit, track, over) in posts.into_iter().filter(|_| known.is_ok()) {
                     let thing = track.filter(|t| shared::is_thing(t));
                     let done = match thing {
+                        Some(track) if track == shared::VIDEO => {
+                            movies_fit(&project, doc.video.as_deref())
+                                .and_then(|()| doc.post_video(&project, over, &mut reader))
+                        }
                         Some(track) => doc.post_thing(&track, over, &mut reader),
                         None => doc.post_track(&project, &unit, over, &mut reader),
                     };
@@ -560,7 +584,18 @@ impl Studio {
                 made.extend(known.err().map(|e| Made::Wrong(e.to_string())));
             }
             for (want, version) in loads {
-                made.push(match doc.fetch_track(&project, &version, &mut pool) {
+                let fetched = doc
+                    .fetch_track(&project, &version, &mut pool)
+                    .and_then(|tracks| {
+                        if version.track == shared::VIDEO {
+                            version
+                                .local_video()
+                                .and_then(|v| movies_fit(&project, v.as_deref()))
+                                .map_err(|e| Refused::Never(e.to_string()))?;
+                        }
+                        Ok(tracks)
+                    });
+                made.push(match fetched {
                     Ok(tracks) => Made::Fetched(
                         Box::new(Arrived {
                             id: want.id,
@@ -811,7 +846,9 @@ impl Studio {
             units.insert(doc.shared_unit(i));
         }
         let things = shared::THINGS.iter().map(|t| t.0);
-        let things = things.filter(|t| {
+        // The initial share covers the audio session. A movie may contain
+        // other sound and metadata. Its first post requires the Video row.
+        let things = things.filter(|t| *t != shared::VIDEO).filter(|t| {
             let mut doc = doc.clone();
             doc.set_member(None);
             doc.is_thing_unposted(t)
@@ -991,6 +1028,7 @@ impl Studio {
                             _ if own.unknown => "Needs a later Bro Tools",
                             _ if dated => "Has to be posted again",
                             _ if !settled => "On its way",
+                            _ if own.missing > 0 && track == shared::VIDEO => "Waits for movies",
                             _ if own.missing > 0 => "Waits for recordings",
                             (false, ..) => "Not loaded",
                             (_, true, true) => "Changed here and by others",
@@ -1066,7 +1104,12 @@ impl Studio {
                         ui.label(name);
                         ui.weak("Nobody");
                         ui.label("Not shared");
-                        if ui.button("Share").clicked() {
+                        let button = if track == shared::VIDEO {
+                            "Share Video and Movies"
+                        } else {
+                            "Share"
+                        };
+                        if ui.button(button).clicked() {
                             let asked = self.asked_about(track, None);
                             let one = asked.map(|a| Order::Post(vec![(a, None)]));
                             act = one.map(Act::Order).or(act.take());

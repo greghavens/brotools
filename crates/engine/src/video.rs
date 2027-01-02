@@ -254,6 +254,11 @@ impl Session {
 }
 /// Where the movie of a clip is: where it was, or beside the session.
 pub fn movie_file(media: &Path, session: &Path) -> PathBuf {
+    if media.starts_with(crate::shared::MOVIES)
+        && let Some(folder) = session.parent()
+    {
+        return folder.join(media);
+    }
     let beside = || Some(session.parent()?.join(media.file_name()?));
     match media.is_file() {
         true => media.into(),
