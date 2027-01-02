@@ -611,9 +611,9 @@ pub(super) fn import(
                     depth: 0,
                 };
                 let mut first = None;
-                let mut inputs = Vec::with_capacity(references.len());
-                for reference in references {
-                    let sources = catalog.resolve(
+                let mut selected = None;
+                for (side, reference) in references.iter().enumerate() {
+                    let mut sources = catalog.resolve(
                         &mut file,
                         reference,
                         part_span.clone(),
@@ -627,20 +627,21 @@ pub(super) fn import(
                     {
                         return Err("mono slot channel selection requires continuous edits".into());
                     }
-                    inputs.push(sources);
-                }
-                let mut grouped = group.is_some();
-                // A group above resolves to exactly one continuous source per side.
-                if let [left, right] = inputs.as_mut_slice()
-                    && (matches!(left[0].channels, Channels::Side(_))
-                        || matches!(right[0].channels, Channels::Side(_)))
-                {
-                    left[0].channels =
-                        catalog.paired_pcm(&mut file, references, &left[0], &right[0])?;
-                    inputs.truncate(1);
-                    grouped = false;
-                }
-                for (side, sources) in inputs.into_iter().enumerate() {
+                    // Only a two-slot group with an explicit selector on
+                    // the first side can become a single shared stereo edit.
+                    let (side, grouped) = if let Some(left) = selected.take() {
+                        sources[0].channels =
+                            catalog.paired_pcm(&mut file, references, &left, &sources[0])?;
+                        (0, false)
+                    } else if references.len() == 2
+                        && side == 0
+                        && matches!(sources[0].channels, Channels::Side(_))
+                    {
+                        selected = sources.pop();
+                        continue;
+                    } else {
+                        (side, group.is_some())
+                    };
                     let inner = sources
                         .iter()
                         .filter_map(|s| s.nested_side.as_ref())
