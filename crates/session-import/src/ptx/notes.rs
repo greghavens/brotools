@@ -239,7 +239,8 @@ fn unplaced(
         notes,
         controls,
     }];
-    separate_controls(&mut copies).ok_or("sustain and modulation cannot be separated safely")?;
+    separate_controls(&mut copies, score, ppq)
+        .ok_or("sustain and modulation cannot be separated safely")?;
     // Without a playlist to order these copies, keep the original name
     // on the first and identify each continuation explicitly.
     let (first, rest) = copies.split_first_mut().ok_or("missing muted MIDI clip")?;
@@ -253,15 +254,16 @@ fn unplaced(
 }
 
 /// Every verified playback chunk carries at most one controller list.
-/// Find a new attack between successive runs only after every earlier
-/// release, including pedal tails. Plan the whole track first so that one
-/// unsafe switch cannot leave a partial wheel stream or a needless cut.
-fn separate_controls(phrases: &mut Vec<Phrase>) -> Option<usize> {
+/// Start each run at an attack or a controller pickup in a rest, after
+/// all earlier releases including pedal tails. Plan the whole track first
+/// so one unsafe switch cannot leave a partial wheel stream or needless cut.
+fn separate_controls(phrases: &mut Vec<Phrase>, score: &Score, ppq: u64) -> Option<usize> {
     let mut cuts = Vec::new();
     let (mut pedal, mut wheel) = (false, false);
     let mut sounding = 0;
     for (index, phrase) in phrases.iter().enumerate() {
         let mut note = 0;
+        let mut first = 0;
         let mut released = phrase.at;
         for (i, control) in phrase.controls.iter().enumerate() {
             if i > 0 && phrase.controls[i - 1].number != control.number {
@@ -271,15 +273,37 @@ fn separate_controls(phrases: &mut Vec<Phrase>) -> Option<usize> {
                 let after = phrase.controls[i - 1].at as u64;
                 loop {
                     let attack = phrase.notes.get(note)?;
-                    if attack.at > control.at as u64 {
-                        return None;
+                    let change = u64::try_from(control.at).ok()?;
+                    if attack.at > change {
+                        // A controller can precede a chunk's first attack.
+                        // Keep a note on each side and require an exact
+                        // rest on both the source and reopened clocks.
+                        let scaled = u128::from(change) * u128::from(ppq);
+                        let quarter = u128::from(TICKS_PER_QUARTER);
+                        if note == first
+                            || !scaled.is_multiple_of(quarter)
+                            || !change.is_multiple_of(super::REDUCE)
+                            || change.saturating_sub(released.max(after)) < super::REDUCE
+                            || attack.at - change < super::REDUCE
+                        {
+                            return None;
+                        }
+                        let tick = u64::try_from(scaled / quarter).ok()?;
+                        let frame = score.frame_at_tick(tick).ok()?;
+                        if frame <= sounding || (attack.start != 0 && frame >= attack.start) {
+                            return None;
+                        }
+                        cuts.push((index, note, i, change));
+                        first = note;
+                        break;
                     }
-                    if note > 0
+                    if note > first
                         && attack.at > after
                         && attack.at >= released
                         && attack.start >= sounding
                     {
-                        cuts.push((index, note, i));
+                        cuts.push((index, note, i, attack.at));
+                        first = note;
                         break;
                     }
                     released = released.max(attack.end);
@@ -302,11 +326,10 @@ fn separate_controls(phrases: &mut Vec<Phrase>) -> Option<usize> {
         let mut out = Vec::with_capacity(phrases.len() + count);
         // Work backwards so each note and controller moves at most once.
         for (index, mut phrase) in phrases.drain(..).enumerate().rev() {
-            while let Some(&(p, n, c)) = cuts.last()
+            while let Some(&(p, n, c, at)) = cuts.last()
                 && p == index
             {
                 cuts.pop();
-                let at = phrase.notes[n].at;
                 out.push(Phrase {
                     name: String::new(),
                     at,
@@ -438,7 +461,7 @@ pub(super) fn part(
     let separated = if unplaced_clips.iter().any(mixed) {
         None
     } else if phrases.iter().any(mixed) {
-        separate_controls(&mut phrases)
+        separate_controls(&mut phrases, score, ppq)
     } else {
         Some(0)
     };
