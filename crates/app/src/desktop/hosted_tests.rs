@@ -644,6 +644,32 @@ fn an_input_is_heard_through_a_plug_in_that_opens_late() -> Result<()> {
     Ok(())
 }
 #[test]
+fn hosted_peer_monitor_owns_a_distinct_live_client() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting_long(&["test/half", "test/half"])?;
+    let edited = desk.opened(&plugs, 0);
+    let peer = desk.opened(&plugs, 1);
+    desk.studio.arm(1, arm::Press::Input(arm::Reach::One));
+    desk.until("monitor runs", |s| {
+        s.ears.hears(1) && peer.statuses().iter().any(|c| c.is_processing())
+    });
+    let monitor = peer.statuses()[0].clone();
+    desk.studio.run(Action::Play)?;
+    desk.until("backing runs", |s| {
+        s.cursor > 8192 && edited.statuses().iter().any(|c| c.is_processing())
+    });
+    let clients = peer.statuses();
+    eprintln!(
+        "Hosted peer with input monitoring has {} clients during playback",
+        clients.len()
+    );
+    assert!(clients.iter().any(|c| Arc::ptr_eq(c, &monitor)));
+    assert!(desk.studio.ears.open(1));
+    let mut append = desk.studio.doc.clone().unwrap();
+    append.tracks[0].inserts.push(Insert::new("trim"));
+    assert!(desk.studio.hosted_edit(&append).is_none());
+    Ok(())
+}
+#[test]
 fn a_pause_does_not_keep_a_plug_in_out() -> Result<()> {
     let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
     desk.studio.run(Action::Play)?;
