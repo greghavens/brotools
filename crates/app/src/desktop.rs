@@ -1195,7 +1195,9 @@ impl Studio {
         let carry = carry
             && !self.paused
             && self.playback.is_some()
-            && (!self.rack.editing_chain || Self::native_chain(&doc));
+            && (!self.rack.editing_chain
+                || Self::native_chain(&doc)
+                || self.rack.serial_chain && self.ready_chain(&doc));
         // Nothing can fail from here on.
         self.hosts.install(plugs);
         match replaces {
