@@ -2715,6 +2715,77 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
     Ok(())
 }
 #[test]
+fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -> Result<()> {
+    for (first, second, top) in [(75, -110, 200), (-112, 215, -85)] {
+        let mut b = Bench::new(48000, &[("Room", 1), ("Direct", 2), ("Vox", 1)])?;
+        for (i, t) in b.doc.tracks.iter_mut().enumerate() {
+            t.clips[0].start = 2400 + i as u64 * 1700;
+            t.props.delay.offset = [147, 147 + first + second, -204][i];
+            t.routing.output = Some(if i == 1 { "Bus" } else { "Sub" }.into());
+        }
+        let mut sub = Track::auxiliary("Sub".into());
+        sub.props.delay.offset = first;
+        sub.gain = 0.5;
+        sub.routing.output = Some("Middle".into());
+        sub.routing.sends.push(send("Middle", 0.4, true));
+        sub.routing.sends.push(send("Middle", 0.19, false));
+        let mut middle = Track::auxiliary("Middle".into());
+        middle.props.delay.offset = second;
+        middle.routing.output = Some("Bus".into());
+        middle.gain = 0.72;
+        let mut bus = Track::auxiliary("Bus".into());
+        bus.props.delay.offset = top;
+        b.doc.tracks.extend([sub, middle, bus]);
+        let options = plain([5]);
+        let before = b.doc.clone();
+        assert_eq!(b.doc.split_commit_count(&options), Some(2));
+        assert_eq!(b.doc.bus_input_commit(&options), None);
+        for n in [3, 4] {
+            b.doc.tracks[n].gain_points = line(&[(0, 0.1), (2441, 0.5)]);
+            assert_eq!(b.doc.split_commit_count(&options), None);
+            b.doc = before.clone();
+            b.doc.tracks[n].inserts.push(Insert::new("comp"));
+            assert_eq!(b.doc.split_commit_count(&options), None);
+            b.doc = before.clone();
+        }
+        b.doc.tracks[3].routing.sends[1].gain_points = line(&[(0, 0.25), (8_000, 0.4)]);
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = before.clone();
+        b.doc.tracks[3].routing.sends[1].bus = "Bus".into();
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = before.clone();
+        b.doc.tracks[4].props.delay.offset = 16_383;
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = before.clone();
+        let live = b.play(1.2)?;
+        let seek = heard_after_seek(&b)?;
+        let turns = heard_in_loop(&b)?;
+        assert!(turns.iter().flatten().any(|x| x.abs() > 0.01));
+        let done = b.doc.commit_split_offsets(
+            &b.project,
+            &mut b.pool,
+            &options,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        let delays: BTreeSet<_> = done
+            .tracks
+            .iter()
+            .map(|&i| b.doc.tracks[i].props.delay.offset)
+            .collect();
+        assert_eq!(
+            delays,
+            BTreeSet::from([147 + first + second + top, -204 + first + second + top])
+        );
+        b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+        alike(&live, &b.play(1.2)?);
+        alike(&seek, &heard_after_seek(&b)?);
+        alike(&turns, &heard_in_loop(&b)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn split_commit_refuses_processing_and_partial_selections_before_render() -> Result<()> {
     let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
     for t in &mut b.doc.tracks {
