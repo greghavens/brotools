@@ -976,6 +976,64 @@ impl Rendered {
         track.routing.auxiliary = false;
         track.props.elastic = multi.tracks[2].props.elastic;
         track.clips.push(before.tracks[2].clips[0].clone());
+        let mut layered = nested.clone();
+        layered.tracks.push(track.clone());
+        layered.group_clips(&[peer].into(), span.clone(), Some("Whole on peer"))?;
+        layered.group_clips(&[2, peer].into(), span.clone(), Some("All aligned"))?;
+        let members = layered.whole_clips(&key)?;
+        assert_eq!(members.len(), 4);
+        let plan = prepare(layered.clone());
+        assert_eq!(plan.changes.len(), 4);
+        assert_eq!(plan.files.len(), 1);
+        let path = plan.files[0].to_path_buf();
+        let mut updated = layered.clone();
+        assert!(plan.stage(&mut updated, &inside)?);
+        assert_eq!(updated.whole_clips(&key)?, members);
+        for (t, i) in members {
+            let c = &updated.tracks[t].clips[i];
+            let old = &layered.tracks[t].clips[i];
+            assert_ne!(c.media, old.media);
+            assert_eq!(c.media, updated.tracks[2].clips[0].media);
+            assert_eq!(c.props.warp.as_ref().unwrap().media, fresh.media);
+            assert_eq!(c.props.groups, old.props.groups);
+            assert_eq!(
+                (c.start, c.frames, c.offset),
+                (old.start, old.frames, old.offset)
+            );
+        }
+        updated.ungroup_clips(&key, false)?;
+        assert_eq!(updated.whole_clips(&key)?.len(), 3);
+        assert_eq!(updated.whole_clips(&[(peer, 0)].into())?.len(), 1);
+        updated.audition(project, &mut MediaPool::default())?;
+        for kind in 0..5 {
+            let mut stale = layered.clone();
+            let shared = stale.tracks[2].clips[0].props.groups[2].id;
+            match kind {
+                0 => stale.tracks[peer].clips[0].props.groups[2].id = shared,
+                1 => stale.tracks[peer].clips[0].props.groups[2].frames -= 1,
+                2 => {
+                    stale.tracks[2].clips[2].props.groups.pop();
+                }
+                3 => {
+                    let mut other = stale.tracks[peer].clips[0].clone();
+                    other.props.ungrouped = vec![other.props.groups.pop().unwrap()];
+                    other.props.groups.clear();
+                    other.props.warp = None;
+                    stale.loose.push(other);
+                }
+                _ => stale.tracks[2].clips[2].props.lock.time = true,
+            }
+            let prior = stale.clone();
+            assert!(plan.stage(&mut stale, &inside).is_err());
+            assert_eq!(prior, stale);
+            let skipped = prepare(stale);
+            assert!(
+                skipped.issue.is_none() && skipped.files.is_empty() && skipped.changes.is_empty()
+            );
+        }
+        drop(plan);
+        assert!(!path.exists());
+
         multi.tracks.push(track);
         multi.group_clips(&[2, peer].into(), span.clone(), Some("Aligned renders"))?;
         let all = multi.whole_clips(&key)?;
