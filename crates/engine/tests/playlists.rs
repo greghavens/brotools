@@ -432,6 +432,39 @@ fn matching_alternates() -> Result<()> {
     use brotools_engine::{MatchCriteria, MatchTime};
     let mut b = bench()?;
     let doc = &mut b.doc;
+    let mut group = doc.clone();
+    group.tracks.truncate(2);
+    group.tracks[0].clips.push(clip("K.wav", 600, 600, 400));
+    group.tracks[1].clips = vec![clip("S.wav", 0, 20, 600), clip("S.wav", 650, 750, 100)];
+    group.group_clips(&set([0]), 0..1000, Some("Kit"))?;
+    group.separate_range(&set([0]), 0..800)?;
+    let key = Clips::from([(0, 0)]);
+    let pair = group.whole_clips(&key)?;
+    assert_eq!(pair.len(), 2);
+    let mut anchor = group.tracks[0].clips[0].props.groups[0].clone();
+    anchor.start += 20;
+    anchor.cut_from.as_mut().unwrap().start += 20;
+    let rule = MatchCriteria {
+        time: MatchTime::Any,
+        ..Default::default()
+    };
+    let choices = group.matching_alternates((0, 0), rule)?;
+    assert_eq!(choices.len(), 1);
+    let choice = choices[0].replacement(&b.path)?;
+    assert_eq!(choice.props.groups, [anchor]);
+    let old = group.clone();
+    group.tracks[0].clips[0] = choice;
+    assert_eq!(group.whole_clips(&key)?, pair);
+    assert_eq!(&group.tracks[0].clips[1..], &old.tracks[0].clips[1..]);
+    assert_eq!(group.tracks[1], old.tracks[1]);
+    let path = b.dir.path().join("Grouped.brotools");
+    group.save_new(&path)?;
+    assert_eq!(Session::load(&path)?, group);
+    group.ungroup_clips(&key, true)?;
+    group.regroup_clips(&pair)?;
+    assert_eq!(group.whole_clips(&key)?, pair);
+    group.tracks[0].clips[1].props.lock.edit = true;
+    assert!(group.matching_alternates((0, 0), rule).is_err());
     doc.tracks[0].name = "Gtr.L".into();
     let guide = &mut doc.tracks[0].clips[0];
     guide.props.name = Some("Gtr.L_01".into());
