@@ -538,14 +538,15 @@ pub(super) fn snapshot(
     entry: &PluginEntry,
     id: &CStr,
     host: &HostInfo,
+    location: clack_extensions::preset_discovery::prelude::Location<'_>,
     key: Option<&CStr>,
 ) -> Option<brotools_hosting::presets::State> {
-    use clack_extensions::preset_discovery::prelude::{Location, PluginPresetLoad};
+    use clack_extensions::preset_discovery::prelude::PluginPresetLoad;
     let (mut instance, _) = instantiate(entry, id, host).ok()?;
     let plugin = instance.plugin_handle();
     plugin
         .get_extension::<PluginPresetLoad>()?
-        .load_from_location(&plugin, Location::Plugin, key)
+        .load_from_location(&plugin, location, key)
         .ok()?;
     let mut all = Limited::default();
     plugin
