@@ -511,6 +511,91 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     Ok(())
 }
 #[test]
+fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("wide.brotools");
+    let files = ["Rear", "Height", "Center"].map(|name| dir.path().join(format!("{name}.wav")));
+    for (path, hz) in files.iter().zip([440., 880., 660.]) {
+        tone(path, hz)?;
+    }
+    let mut doc = Session::stems(&project, &files)?;
+    let layout = Layout::Dome;
+    for (track, n) in doc.tracks.iter_mut().zip([6, 11, 2]) {
+        track.routing.output = Some("Bed".into());
+        track.pan = Some(Pan {
+            left: 0.,
+            right: None,
+            center: -3.,
+        });
+        track.props.surround = Some(Box::new(Surround {
+            at: layout.speakers()[n].position().unwrap(),
+            lfe: if n == 2 { 0.5 } else { 0. },
+            ..Default::default()
+        }));
+    }
+    let mut bed = Track::auxiliary("Bed".into());
+    bed.routing.wide = Some(layout);
+    bed.routing.output = Some("Room".into());
+    doc.tracks.push(bed);
+    doc.outputs = vec![HardwareOutput {
+        name: "Room".into(),
+        stereo: true,
+        wide: Some(layout),
+        ..Default::default()
+    }];
+    let mut pool = MediaPool::default();
+    let mut bounce = |doc: &Session, name: &str| -> Result<Vec<f32>> {
+        let options = Mixdown {
+            rate: None,
+            sources: vec![MixSource::Output(0)],
+            range: Some(0..4800),
+            name: name.into(),
+            folder: dir.path().join("out"),
+            format: Format::Interleaved,
+            depth: Depth::Float,
+            stems: false,
+            flac: false,
+        };
+        let files = doc.bounce_mix(
+            &project,
+            &mut pool,
+            &options,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        let mut wav = hound::WavReader::open(&*files[0])?;
+        assert_eq!(wav.spec().channels, 12);
+        Ok(wav
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    };
+    let original = bounce(&doc, "Original")?;
+    // WAV order has rear before side. Check that each chosen speaker sounds.
+    for ch in [2, 3, 4, 11] {
+        assert!(original.iter().skip(ch).step_by(12).any(|x| x.abs() > 0.1));
+    }
+    let mut fold = plugins::Insert::new("fold");
+    fold.params = [
+        ("output", 0.),
+        ("lsr_invert", 1.),
+        ("rtr_level", -6.),
+        ("lfe_mute", 1.),
+    ]
+    .map(|(id, v)| (id.to_owned(), v))
+    .into();
+    doc.tracks[3].inserts = vec![fold];
+    let mixed = bounce(&doc, "Fold")?;
+    assert_eq!(original.len(), mixed.len());
+    for (input, out) in original.chunks_exact(12).zip(mixed.chunks_exact(12)) {
+        assert!((out[0] - (input[2] - input[4])).abs() < 1e-5);
+        assert!((out[1] - (input[2] + input[11] * 10f32.powf(-0.3))).abs() < 1e-5);
+        assert!(out[2..].iter().all(|x| *x == 0.));
+    }
+    doc.tracks[3].inserts[0].bypass = true;
+    assert!(bounce(&doc, "Bypass")? == original);
+    Ok(())
+}
+#[test]
 fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Song.brotools");
