@@ -40,6 +40,44 @@ pub(super) fn drain(mut file: &File, path: &Path, mut to: impl Write) -> Result<
 }
 /// How much of a file is verified at once.
 pub(super) const BLOCK: usize = 1 << 18;
+/// Copy the selected bytes, checking the whole recording including its headers.
+pub(super) fn transfer_window(
+    path: &Path,
+    out: &mut File,
+    span: std::ops::Range<u64>,
+) -> Result<String> {
+    struct Window<'a> {
+        output: &'a mut File,
+        span: std::ops::Range<u64>,
+        cursor: u64,
+    }
+    impl Write for Window<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let end = self.cursor + bytes.len() as u64;
+            let lo = self.cursor.max(self.span.start);
+            let hi = end.min(self.span.end);
+            if lo < hi {
+                self.output
+                    .write_all(&bytes[(lo - self.cursor) as usize..(hi - self.cursor) as usize])?;
+            }
+            self.cursor = end;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+    let mut window = Window {
+        output: out,
+        span,
+        cursor: 0,
+    };
+    let hash = transfer(path, &mut window)?;
+    if window.cursor < window.span.end {
+        return Err("the print ended before the requested range".into());
+    }
+    Ok(hash)
+}
 /// Hashes every block of what is written to it.
 #[derive(Default)]
 struct Blocks {
