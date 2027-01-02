@@ -110,6 +110,7 @@ impl Punches {
 #[derive(Default)]
 pub(super) struct Tape {
     pub mode: Mode,
+    pub guitar_next: bool,
     pub follow_destructive: bool,
     pub retire_destructive: bool,
     /// The next Play records.
@@ -135,6 +136,7 @@ type Finished = (
     overwrite::Rendered,
 );
 pub(super) struct Live {
+    guitar: Option<(usize, Box<brotools_engine::ClipProps>)>,
     /// Gone once the files are being finished.
     take: Option<Reel>,
     /// Must outlive the take, so nothing else may end it.
@@ -948,6 +950,17 @@ impl Studio {
             return Err("select at least one second to loop record".into());
         }
         let armed = self.armed(&doc)?;
+        let guitar = if self.tape.guitar_next {
+            if !matches!(self.tape.mode, Mode::Normal | Mode::Loop) || armed.len() != 1 {
+                return Err(
+                    "arm one audio track in Normal or Loop Record to store guitar settings".into(),
+                );
+            }
+            let track = armed[0].track;
+            Some((track, Box::new(doc.recording_guitar(track)?)))
+        } else {
+            None
+        };
         let cycle = looped && self.tape.mode != Mode::Loop;
         let short = |r: &Range<u64>| r.end - r.start < second / 10;
         if cycle && range.as_ref().is_some_and(short) {
@@ -1099,7 +1112,9 @@ impl Studio {
                 ..Default::default()
             },
         });
+        self.tape.guitar_next = false;
         self.tape.live = Some(Live {
+            guitar,
             take: Some(take),
             ctrl: playback.ctrl.clone(),
             thru: self.inputs.thru.clone(),
@@ -1590,6 +1605,14 @@ impl Studio {
                 };
                 for (track, clips) in new.iter_mut().chain(earlier.iter_mut().flatten()) {
                     next.identify_take(*track, clips);
+                    if let Some((source, settings)) = live.and_then(|l| l.guitar.as_ref())
+                        && source == track
+                    {
+                        for clip in clips {
+                            clip.props.amp = settings.amp.clone();
+                            clip.props.pedals = settings.pedals.clone();
+                        }
+                    }
                 }
                 let length =
                     u64::from(before.sample_rate) * u64::from(self.preferences.usual.punch) / 1000;

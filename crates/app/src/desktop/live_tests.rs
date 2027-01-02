@@ -1315,6 +1315,32 @@ fn looped(desk: &mut Desk, range: Range<u64>, blocks: usize) -> Result<()> {
     Ok(())
 }
 #[test]
+fn guitar_capture_uses_one_snapshot_for_every_pass() -> Result<()> {
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.studio.tape.guitar_next = true;
+    assert!(desk.record().is_err());
+    assert!(desk.studio.tape.live.is_none() && desk.studio.tape.guitar_next);
+    desk.studio.arrange("Set up guitar", |doc| {
+        let mut amp = Insert::new("amp");
+        amp.params.insert("voice".into(), 2.);
+        doc.tracks[1].inserts = vec![Insert::new("drive"), amp];
+        Ok(())
+    })?;
+    looped(&mut desk, 0..48000, 520)?;
+    assert!(!desk.studio.tape.guitar_next);
+    let doc: Session =
+        serde_json::from_slice(&serde_json::to_vec(desk.studio.doc.as_ref().unwrap())?)?;
+    assert_eq!(doc.tracks.len(), 6, "{}", desk.studio.status);
+    for i in [1, 4, 5] {
+        let props = &doc.tracks[i].clips[0].props;
+        assert_eq!(props.amp.as_ref().unwrap()["voice"], 2.);
+        assert_eq!(props.pedals[0].plugin, "drive");
+    }
+    assert!(doc.tracks[0].clips[0].props.amp.is_none());
+    Ok(())
+}
+#[test]
 fn loop_takes_leave_the_latest_on_the_track_and_the_rest_beside_it() -> Result<()> {
     let mut desk = Desk::new()?;
     desk.arm(&[1, 3]);
