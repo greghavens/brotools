@@ -395,6 +395,68 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
     assert_eq!(desk.studio.doc.as_ref().unwrap().loose[0], copy);
     // Past the end it makes the clip longer.
     let end = first[0].start + first[0].frames;
+    // Recording at the exact final boundary appends without changing
+    // either source file. Another clip at the cursor always takes priority.
+    let mut changed = desk.studio.doc.clone().unwrap();
+    let mut next = first[0].clone();
+    next.start = end + 1;
+    changed.tracks[1].clips.push(next.clone());
+    assert!(overwrite::under(&changed, &[1].into(), end).is_empty());
+    next.start = end;
+    changed.tracks[1].clips[1] = next.clone();
+    assert_eq!(overwrite::under(&changed, &[1].into(), end)[&1], next);
+    changed.tracks[1].clips[1] = first[0].clone();
+    assert!(overwrite::under(&changed, &[1].into(), end).is_empty());
+    changed.tracks[1].clips.pop();
+    changed.tracks[1].clips[0].props.lock.time = true;
+    assert!(overwrite::under(&changed, &[1].into(), end).is_empty());
+    // The rig captures a short tail beyond the requested stop. Extend
+    // these two placements to their actual file ends for the append.
+    let original = desk.studio.doc.clone().unwrap();
+    {
+        let mut session = original.clone();
+        for t in [1, 3] {
+            let c = &mut session.tracks[t].clips[0];
+            let total = brotools_engine::open_audio(&desk.dir.path().join(&c.media))?.duration();
+            c.frames = u64::from(total) - c.offset;
+        }
+        desk.studio
+            .refresh(session, desk.studio.path.clone(), desk.studio.pool.clone())?;
+        let first = [1, 3].map(|t| desk.clips(t)[0].clone());
+        let old = first.each_ref().map(|c| desk.audio(c));
+        let end = first[0].start + first[0].frames;
+        desk.studio.span = Some(tools::Span::over(1..=1, &(end..end + 2000)));
+        desk.record()?;
+        desk.land();
+        for (i, t) in [1, 3].into_iter().enumerate() {
+            let [joined] = desk.clips(t) else {
+                panic!("append failed: {}", desk.studio.status)
+            };
+            assert_eq!(
+                (joined.start, joined.frames),
+                (first[i].start, first[i].frames + 2000)
+            );
+            assert_ne!(joined.media, first[i].media);
+            assert_eq!(joined.right.is_some(), t == 3);
+            let samples = desk.audio(joined);
+            assert_eq!(&samples[..old[i].len()], old[i].as_slice());
+            assert_eq!(desk.audio(&first[i]), old[i]);
+            if t == 1 {
+                assert!(
+                    samples[old[i].len() + 500..]
+                        .iter()
+                        .copied()
+                        .eq(desk.music[end as usize + 500..end as usize + 2000]
+                            .iter()
+                            .map(|x| x[0]))
+                );
+            }
+        }
+        desk.studio.run(Action::Undo(false))?;
+        assert_eq!([1, 3].map(|t| desk.clips(t)[0].clone()), first);
+    }
+    desk.studio
+        .refresh(original, desk.studio.path.clone(), desk.studio.pool.clone())?;
     let mut span = tools::Span::new(1, end - 1000);
     span.extend(1, end + 2000);
     desk.studio.span = Some(span);
@@ -404,6 +466,19 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
         panic!("one clip")
     };
     assert_eq!((clip.start, clip.frames), (3000, first[0].frames + 2000));
+    desk.studio.run(Action::Undo(false))?;
+    // A shorter trim must not overwrite its hidden tail.
+    desk.studio.doc.as_mut().unwrap().tracks[1].clips[0].frames -= 1000;
+    desk.studio.span = Some(tools::Span::over(1..=1, &(end - 1000..end)));
+    desk.record()?;
+    desk.land();
+    assert_eq!(desk.clips(1).len(), 2);
+    assert!(
+        desk.clips(1)
+            .iter()
+            .any(|c| c.media == first[0].media && c.frames == first[0].frames - 1000)
+    );
+    assert_eq!(desk.audio(&first[0]), old[0]);
     Ok(())
 }
 fn follow_rendered_warp() -> Result<()> {
