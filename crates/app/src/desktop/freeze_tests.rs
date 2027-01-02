@@ -180,6 +180,7 @@ fn split_commit_is_an_explicit_single_undo() -> Result<()> {
     let before = doc(&w).clone();
     w.frame(key(COMMIT.1, COMMIT.0));
     assert_eq!(w.studio.freezer.split_count, Some(2));
+    assert_eq!(w.studio.freezer.stereo_commit, None);
     assert!(!w.studio.freezer.split);
     w.studio.freezer.split = true;
     w.frame(key(Button::Escape, Modifiers::NONE));
@@ -232,6 +233,8 @@ fn stereo_commit_requires_an_explicit_choice_and_keeps_the_delay_warning() -> Re
     let before = doc(&w).clone();
     w.frame(key(COMMIT.1, COMMIT.0));
     assert_eq!(w.studio.freezer.stereo_commit, Some(false));
+    assert_eq!(w.studio.freezer.split_count, None);
+    assert!(!w.studio.freezer.split);
     w.frame(vec![]);
     w.frame(vec![]);
     let at = w
