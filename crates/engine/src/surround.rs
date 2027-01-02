@@ -584,18 +584,41 @@ impl Surround {
     /// All of it as it is at this frame, without points.
     pub fn now(&self, frame: u64) -> Self {
         let mut own = Self {
-            at: self.at_points(frame),
             points: Default::default(),
             lines: Default::default(),
             ..self.clone()
         };
+        self.sample_into(frame, &mut own);
+        own
+    }
+    fn sample_into(&self, frame: u64, own: &mut Self) {
+        own.at = self.at_points(frame);
         for (axis, line) in self.lines.iter().filter(|l| !l.1.is_empty()) {
             own.set_spot(*axis, automation::Curve::new(line, frame).sample());
         }
         for &axis in &self.suspended {
             own.set_spot(axis, self.spot(axis));
         }
-        own
+    }
+    /// A read-only trace of the channel's final position on an offset lane.
+    /// Reuse one panner throughout a draw. Only the stored offsets are editable.
+    pub fn composite(&self, axis: Axis) -> Option<impl FnMut(u64) -> f32 + '_> {
+        use Axis::*;
+        let side = match axis {
+            LeftX | LeftY | LeftZ => -1.,
+            RightX | RightY | RightZ => 1.,
+            _ => return None,
+        };
+        let mut own = self.held();
+        Some(move |frame| {
+            self.sample_into(frame, &mut own);
+            let point = own.side(own.at, side);
+            match axis {
+                LeftX | RightX => (1. + point.x) * 0.5,
+                LeftY | RightY => (1. + point.y) * 0.5,
+                _ => point.z,
+            }
+        })
     }
     /// The same as it was set, whatever its points say.
     pub fn held(&self) -> Self {
