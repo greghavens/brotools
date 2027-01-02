@@ -44,18 +44,38 @@ impl Default for Spin {
     }
 }
 impl Spin {
-    pub(super) fn menu(&mut self, ui: &mut egui::Ui, ready: bool) -> bool {
-        let mut write = false;
-        ui.menu_button("Spin…",|ui|{
+    pub(super) fn menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        ready: bool,
+        audition: bool,
+    ) -> (bool, Option<bool>) {
+        let (mut write, mut press) = (false, None);
+        ui.menu_button("Spin…", |ui| {
             self.controls(ui);
-            let button=ui.add_enabled(ready,egui::Button::new("Write to selection"));
-            let hint="Replace the target lanes inside the timeline selection. Stop playback and turn automation on first.";
-            if button.on_hover_text(hint).clicked(){
-                write=true;
+            let button = egui::Button::new("Hold Spin").sense(egui::Sense::drag());
+            let hold = ui
+                .add_enabled(audition, button)
+                .on_hover_text("Hold during playback in Read. Release to return to the mix.");
+            if hold.dragged() && hold.enabled() && ui.input(|i| i.focused) {
+                press = Some(hold.drag_started());
+                ui.ctx().request_repaint();
+            }
+            let button = ui.add_enabled(ready, egui::Button::new("Write to selection"));
+            let hint = "Replace the target lanes in the selection with playback stopped.";
+            if button.on_hover_text(hint).clicked() {
+                write = true;
                 ui.close();
             }
         });
-        write
+        (write, press)
+    }
+    fn axis(&self) -> Axis {
+        match self.target {
+            Target::Yaw | Target::Orbit => Axis::Yaw,
+            Target::Roll => Axis::Roll,
+            Target::Pitch => Axis::Pitch,
+        }
     }
     fn controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
@@ -157,11 +177,7 @@ impl Spin {
         let origin = span.start;
         let score = Score::compile(doc)?;
         let phase = self.phase(doc, &score, origin);
-        let axis = match self.target {
-            Target::Yaw | Target::Orbit => Axis::Yaw,
-            Target::Roll => Axis::Roll,
-            Target::Pitch => Axis::Pitch,
-        };
+        let axis = self.axis();
         for (i, slot) in sides(doc, source)? {
             let slot = slot.map(u8::try_from).transpose()?;
             let track = &doc.tracks[i];
@@ -240,6 +256,170 @@ impl Spin {
             }
         }
         Ok(())
+    }
+}
+
+// Bound to one pass of one playback. The audition never goes through a
+// fader touch, the automation recorder, the session or a new player's setup.
+pub(super) struct Hold {
+    source: Source,
+    player: std::sync::Weak<crate::Control>,
+    first: crate::Moment,
+    phase: Box<dyn Fn(u64) -> f64>,
+    spin: Spin,
+    anchors: Vec<(usize, Option<usize>, Surround)>,
+}
+impl Hold {
+    fn begin(studio: &Studio, source: Source) -> Result<Self> {
+        let doc = studio.doc.as_ref().ok_or("Open a session")?;
+        let play = studio.playback.as_ref().ok_or("Start playback")?;
+        let first = play.ctrl.moment().ok_or("Wait for playback")?;
+        let spin = studio.surround.spin;
+        let mut anchors = Vec::new();
+        for (i, slot) in sides(doc, source)? {
+            let what = riding::What::Room(slot.map(u8::try_from).transpose()?, spin.axis());
+            let (pan, _) = what.room(&doc.tracks[i]).ok_or("Place the track first")?;
+            anchors.push((i, slot, pan.now(first.at)));
+        }
+        let score = Score::compile(doc)?;
+        Ok(Self {
+            source,
+            first,
+            spin,
+            anchors,
+            player: std::sync::Arc::downgrade(&play.ctrl),
+            phase: Box::new(spin.phase(doc, &score, first.at)),
+        })
+    }
+    pub(super) fn turns(&self, studio: &Studio) -> Option<f64> {
+        let play = studio.playback.as_ref()?;
+        let doc = studio.doc.as_ref()?;
+        let now = play.ctrl.moment()?;
+        if !studio.spin_ready()
+            || !studio.surround.open
+            || studio.surround.source != Some(self.source)
+            || !std::sync::Arc::ptr_eq(&self.player.upgrade()?, &play.ctrl)
+            || self.first.began != now.began
+            || self.first.turns != now.turns
+            || now.at < self.first.at
+            || !can_hold(doc, self.source, self.spin)
+            || !sides(doc, self.source)
+                .ok()?
+                .into_iter()
+                .eq(self.anchors.iter().map(|(i, s, _)| (*i, *s)))
+        {
+            return None;
+        }
+        Some((self.phase)(now.at).rem_euclid(1.))
+    }
+    pub(super) fn draw(&self, source: Source, turns: f64, pan: &mut Surround) {
+        if source == self.source
+            && let Some((_, _, anchor)) = self.anchors.first()
+        {
+            self.place(anchor, turns, pan);
+        }
+    }
+    fn place(&self, anchor: &Surround, turns: f64, to: &mut Surround) {
+        let axis = self.spin.axis();
+        let angle = f64::from(anchor.spot(axis)) + turns;
+        to.set_line(axis, Default::default());
+        to.set_spot(axis, angle.rem_euclid(1.) as f32);
+        if self.spin.target == Target::Orbit {
+            let (sin, cos) = (turns * std::f64::consts::TAU).sin_cos();
+            let (x, y) = (f64::from(anchor.at.x), f64::from(anchor.at.y));
+            to.set_line(Axis::Front, Default::default());
+            to.set_line(Axis::Depth, Default::default());
+            to.at.x = (x * cos + y * sin).clamp(-1., 1.) as f32;
+            to.at.y = (y * cos - x * sin).clamp(-1., 1.) as f32;
+        }
+    }
+}
+pub(super) fn can_hold(doc: &Session, source: Source, spin: Spin) -> bool {
+    let Ok(all) = sides(doc, source) else {
+        return false;
+    };
+    !all.is_empty()
+        && all.into_iter().all(|(i, slot)| {
+            let t = &doc.tracks[i];
+            let pan = match slot {
+                None => t.props.surround.as_deref(),
+                Some(n) => t.routing.sends[n].surround.as_deref(),
+            };
+            let Some(pan) = pan else { return false };
+            doc.is_active(i)
+                && t.has_place()
+                && t.pan.is_none_or(|p| p.right.is_some())
+                && t.props.automation.mode == brotools_engine::AutomationMode::Read
+                && !t.props.automation.trim
+                && !pan.suspended.contains(&spin.axis())
+                && (spin.target != Target::Orbit
+                    || ![Axis::Front, Axis::Depth]
+                        .iter()
+                        .any(|a| pan.suspended.contains(a)))
+        })
+}
+impl Studio {
+    pub(super) fn spin_ready(&self) -> bool {
+        self.playback.as_ref().is_some_and(|p| {
+            !p.let_go && !p.ctrl.done.load(Acquire) && p.ctrl.waits.load(Relaxed) == 0
+        }) && !self.paused
+            && self.tape.live.is_none()
+            && self.alone.is_none()
+            && !self.riding.memory.enabled
+            && !self.riding.memory.sounds()
+            && !self.riding.writes_now(|_| true)
+    }
+    pub(in crate::desktop) fn stop_spin(&mut self) {
+        if self.surround.hold.take().is_some() && self.playback.is_some() {
+            self.mix();
+        }
+    }
+    pub(super) fn hold_spin(&mut self, press: Option<(Source, bool)>) -> Result<()> {
+        let Some((source, start)) = press else {
+            self.stop_spin();
+            return Ok(());
+        };
+        if start {
+            self.stop_spin();
+            if !self.spin_ready()
+                || !self
+                    .doc
+                    .as_ref()
+                    .is_some_and(|d| can_hold(d, source, self.surround.spin))
+            {
+                return Ok(());
+            }
+            self.surround.hold = Some(Hold::begin(self, source)?);
+        }
+        let Some(held) = self.surround.hold.as_ref() else {
+            return Ok(());
+        };
+        if held.source != source || held.turns(self).is_none() {
+            self.stop_spin();
+        } else {
+            self.mix();
+        }
+        Ok(())
+    }
+    /// Overlay only the requested axes on a staged copy for the current mixer.
+    pub(in crate::desktop) fn audition_spin(&self, staged: &mut std::borrow::Cow<'_, Session>) {
+        let Some(held) = &self.surround.hold else {
+            return;
+        };
+        let Some(turns) = held.turns(self) else {
+            return;
+        };
+        let doc = staged.to_mut();
+        for (i, slot, anchor) in &held.anchors {
+            let track = &mut doc.tracks[*i];
+            let pan = match slot {
+                None => track.props.surround.as_deref_mut(),
+                Some(n) => track.routing.sends[*n].surround.as_deref_mut(),
+            };
+            if let Some(pan) = pan {
+                held.place(anchor, turns, pan);
+            }
+        }
     }
 }
 
