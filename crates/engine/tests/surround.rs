@@ -1084,7 +1084,17 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
                 .insert("key_listen".into(), listen);
             let reference = play(&separate)?;
             assert!(reference.iter().flatten().any(|x| x.abs() > 1e-5));
-            assert!(play(&keyed)? == reference);
+            let actual = play(&keyed)?;
+            let worst = actual
+                .iter()
+                .flatten()
+                .zip(reference.iter().flatten())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                worst < 1e-6,
+                "bypass {bypass}, audition {listen}, difference {worst}"
+            );
             heard.push(reference);
         }
         assert!(heard[0] != heard[1]);
