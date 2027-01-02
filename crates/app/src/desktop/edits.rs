@@ -28,6 +28,8 @@ pub(super) enum Command {
     Depth(PanDepth),
     /// Delay Compensation, on or off.
     Compensate(bool),
+    Saturation(brotools_engine::saturation::Master),
+    StripSaturation(usize, brotools_engine::saturation::Channel),
     Coding(brotools_engine::Coding),
     /// What the video track shows.
     Video(brotools_engine::Cut),
@@ -151,6 +153,8 @@ impl Command {
             | Self::Reclock(_)
             | Self::Depth(_)
             | Self::Compensate(_)
+            | Self::Saturation(_)
+            | Self::StripSaturation(..)
             | Self::Coding(_)
             | Self::Video(_)
             | Self::Delay(..)
@@ -1100,6 +1104,18 @@ impl Studio {
                 }
             }
             Command::Video(cut) => doc.cut_video(cut)?.into(),
+            &Command::Saturation(master) => {
+                doc.grouping.saturation = master;
+                "Mixer Saturation changed".into()
+            }
+            &Command::StripSaturation(i, channel) => {
+                let t = doc.tracks.get_mut(i).ok_or("Unknown track")?;
+                if t.kind() != brotools_engine::Kind::Audio || t.props.aside || t.frozen.is_some() {
+                    return Err("Choose an unfrozen audio track".into());
+                }
+                t.props.saturation = channel;
+                "Track saturation changed".into()
+            }
             &Command::Compensate(on) => {
                 doc.compensate(on);
                 let on = if on { "on" } else { "off" };
