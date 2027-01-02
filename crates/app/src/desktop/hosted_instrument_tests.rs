@@ -9,12 +9,13 @@ use brotools_hosting::{
 };
 
 struct Keys {
+    accepts: bool,
     level: f32,
     events: [Option<f32>; BLOCK],
 }
 impl Unit for Keys {
     fn accepts_notes(&self) -> bool {
-        true
+        self.accepts
     }
     fn strike(&mut self, s: &Strike) {
         let value = match s.what {
@@ -58,10 +59,11 @@ fn midi_helper() {
             to,
             || std::process::exit(0),
             |how| {
-                if how.name != "test/keys" {
+                if !matches!(how.name, "test/keys" | "test/audio") {
                     return Err("missing test instrument".into());
                 }
                 Ok(Box::new(Keys {
+                    accepts: how.name == "test/keys",
                     level: 0.,
                     events: [None; BLOCK],
                 }))
@@ -166,7 +168,7 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
     let since = Instant::now();
     while !joining.ends_with(&[0.25; 256]) {
         assert!(
-            since.elapsed() < LIMIT && desk.studio.cursor < 80000,
+            since.elapsed() < LIMIT && desk.studio.playback.is_some() && desk.studio.cursor < 80000,
             "{}: {} at {} peak {:?}",
             desk.studio.status,
             desk.studio.playback_warning,
@@ -201,7 +203,13 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
         .iter()
         .position(|x| *x == -0.375)
         .expect("second note");
-    let first_end = start - (on - release) as usize;
+    let first_end = start
+        .checked_sub((on - release) as usize)
+        .expect("full silent interval");
+    eprintln!(
+        "First release {first_end}, next onset {start}, duration {} frames",
+        off - on
+    );
     let second_end = start + (off - on) as usize;
     assert!(heard[..first_end].ends_with(&[0.25; 256]));
     assert!(heard[first_end..start].iter().all(|x| *x == 0.));
@@ -218,13 +226,26 @@ fn a_held_note_joins_once_then_releases_on_time() -> Result<()> {
 }
 #[test]
 fn missing_and_cancelled_instruments_never_restart_playback() -> Result<()> {
-    let (mut failed, _) = playing()?;
-    insert(&mut failed, "test/missing")?;
-    failed.until("missing instrument stopped", |s| s.playback.is_none());
+    for missing in ["test/missing", "test/audio"] {
+        let (mut failed, _) = playing()?;
+        insert(&mut failed, missing)?;
+        failed.until("missing instrument stopped", |s| s.playback.is_none());
+        assert!(
+            failed.studio.playback_warning.contains("MIDI input"),
+            "{}",
+            failed.studio.playback_warning
+        );
+    }
+    let (mut changed, _) = playing()?;
+    insert(&mut changed, "test/keys")?;
+    changed.studio.inputs.thru_off = false;
+    changed.look();
+    assert!(changed.studio.playback.is_none());
     assert!(
-        failed.studio.playback_warning.contains("MIDI input"),
-        "{}",
-        failed.studio.playback_warning
+        changed
+            .studio
+            .playback_warning
+            .contains("changed while opening")
     );
     let (mut stopped, plugs) = playing()?;
     insert(&mut stopped, "test/keys")?;
