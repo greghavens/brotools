@@ -185,10 +185,10 @@ def separate_panners(work, tracks, sources, rate):
     return outputs, controls
 
 
-def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim):
+def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state):
     """Treat a preset and an intentionally unset device as separate choices."""
     modes = (("vst3", True, vst3), ("vst3", False, vst3_defaults),
-             ("clap", False, clap_defaults), ("trim", False, bro_trim))
+             ("clap", True, clap_state), ("clap", False, clap_defaults), ("trim", False, bro_trim))
     return {(fmt, state) for fmt, state, allowed in modes if allowed}
 
 
@@ -235,7 +235,7 @@ def import_balance(track):
 
 
 def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defaults=False,
-           balance_lane=False, vst3_defaults=False, bro_trim=False):
+           balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -260,7 +260,7 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
 
     tracks = []
     extra = {"midi", "gain_points", "mute_points"}
-    formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim)
+    formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state)
     if formats or balance_lane:
         extra.add("inserts")
     if mono_pan or split_panners:
@@ -398,6 +398,18 @@ def read_trim(device):
     return insert
 
 
+CLAP_PROFILE = "Bro Tools CLAP state v1"
+
+
+def clap_path(track, slot, attrs, data):
+    """Detect swapped or damaged blobs in our own files. This does not establish trust."""
+    require(data, "empty CLAP state")
+    identity = json.dumps([track, slot, attrs], sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(identity.encode() + b"\0")
+    digest.update(data)
+    return f"plugins/{digest.hexdigest()}.clapstate"
+
+
 def write_devices(channel, inserts, ref, archive, remaining, notes, formats):
     require(isinstance(inserts, list) and 1 <= len(inserts) <= 10, "expected one to ten devices")
     devices = ET.SubElement(channel, "Devices")
@@ -414,7 +426,7 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats):
         instrument = notes and i == 0
         require(isinstance(kept, dict) and kept.get("format") in ("vst3", "clap")
                 and (kept["format"], "state" in kept) in formats,
-                "allow each trusted device with --vst3, --vst3-defaults or --clap-defaults")
+                "allow each trusted device with --vst3, --vst3-defaults, --clap-state or --clap-defaults")
         clap = kept["format"] == "clap"
         fields = kept.keys() - {"vendor", "version", "instrument", "instance"}
         if "state" not in kept:
@@ -422,7 +434,7 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats):
                     "default devices cannot transfer parameter values or automation")
         else:
             require(fields == {"format", "id", "name", "state"},
-                    "expected only VST3 identity and embedded state")
+                    "expected only device identity and embedded state")
         require(kept.get("instrument", False) is instrument
                 and all(isinstance(v, str) for k, v in kept.items() if k not in ("instrument", "instance"))
                 and kept["name"].strip(), "invalid device identity or role")
@@ -442,9 +454,22 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats):
                 info[attr] = kept[key]
         require(all(all(ch.isprintable() for ch in value) for value in info.values()),
                 "invalid device text")
+        if clap and "state" in kept:
+            info["comment"] = CLAP_PROFILE
         device = ET.SubElement(devices, tag, **info)
         ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
         if "state" not in kept:
+            continue
+        if clap:
+            text = kept["state"]
+            require(0 < len(text) <= remaining[0] * 2 and len(text) % 2 == 0
+                    and re.fullmatch(r"[0-9a-fA-F]+", text),
+                    "expected nonempty hexadecimal CLAP state within the combined 3 MiB budget")
+            raw = bytes.fromhex(text)
+            remaining[0] -= len(raw)
+            path = clap_path(f"t{ref}", i + 1, info, raw)
+            archive.writestr(path, raw)
+            ET.SubElement(device, "State", path=path, external="false")
             continue
         raw = bytes.fromhex(kept["state"])
         require(raw[:4] == b"VST3" and len(raw) >= 8, "invalid native preset")
@@ -566,7 +591,7 @@ def vst_state(payload, class_id):
     return (b"VST3" + struct.pack("<I", component) + payload[48:table]).hex()
 
 
-def read_devices(devices, archive, entries, remaining, instances, formats, notes):
+def read_devices(devices, archive, entries, remaining, instances, formats, notes, track_id):
     node(devices, "Devices")
     require(1 <= len(devices) <= 10, "expected one to ten devices")
     inserts = []
@@ -579,9 +604,12 @@ def read_devices(devices, archive, entries, remaining, instances, formats, notes
         clap = device.tag == "ClapPlugin"
         has_state = any(child.tag == "State" for child in device)
         require(("clap" if clap else "vst3", has_state) in formats,
-                "allow each trusted device with --vst3, --vst3-defaults or --clap-defaults")
+                "allow each trusted device with --vst3, --vst3-defaults, --clap-state or --clap-defaults")
         attrs = node(device, "ClapPlugin" if clap else "Vst3Plugin",
-                     "id deviceName deviceID deviceRole deviceVendor pluginVersion loaded")
+                     "id deviceName deviceID deviceRole deviceVendor pluginVersion loaded"
+                     + (" comment" if clap and has_state else ""))
+        if clap and has_state:
+            require(attrs.get("comment") == CLAP_PROFILE, "expected this helper's own CLAP state")
         name = attrs["deviceName"]
         instrument = notes and not inserts
         role = "instrument" if instrument else "audioFX"
@@ -598,12 +626,19 @@ def read_devices(devices, archive, entries, remaining, instances, formats, notes
             ref = node(state, "State", "path external")
             path = ref["path"]
             require(not len(state) and ref.get("external") == "false"
-                    and path in entries and path.lower().endswith(".vstpreset"),
-                    "expected one embedded VST3 preset per device")
+                    and path in entries and (re.fullmatch(r"plugins/[0-9a-f]{64}\.clapstate", path)
+                                             if clap else path.lower().endswith(".vstpreset")),
+                    "expected one embedded state file per device")
             remaining[0] -= archive.getinfo(path).file_size
             require(remaining[0] >= 0, "combined presets exceed 3 MiB")
             entries.remove(path)
-            kept["state"] = vst_state(archive.read(path), kept["id"])
+            payload = archive.read(path)
+            if clap:
+                require(path == clap_path(track_id, len(inserts) + 1, attrs, payload),
+                        "CLAP state differs from its device, track or slot")
+                kept["state"] = payload.hex()
+            else:
+                kept["state"] = vst_state(payload, kept["id"])
         else:
             require(len(device) == 1 and device[0].tag == "Enabled",
                     "default devices require only Enabled, without presets or parameters")
@@ -642,7 +677,7 @@ def read_controls(track, lane, rate, devices=None, mono_pan=False, split_balance
         if item.tag == "Devices":
             require(not mono and devices is not None and not controls,
                     "expected an eligible channel and explicit consent for devices")
-            controls["inserts"] = read_devices(item, *devices, track.get("contentType") == "notes")
+            controls["inserts"] = read_devices(item, *devices, track.get("contentType") == "notes", track.get("id"))
             continue
         require(not len(item), "unexpected parameter content")
         if item.tag == "Mute":
@@ -1091,14 +1126,14 @@ def join_panned_tracks(tracks, requested):
 
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
            split_balance=False, native_ids=False, join_panners=(), sample_balance=False, print_balance=False,
-           clap_defaults=False, balance_lane=False, vst3_defaults=False, bro_trim=False):
+           clap_defaults=False, balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False):
     """Only create a new directory. Never extract archive paths directly."""
     split_balance = split_balance or sample_balance
     require(sum((split_balance, print_balance, balance_lane)) <= 1,
             "choose one stereo balance mode: split, print or editable lane")
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
-        require(len(entries) == len(archive.infolist()) <= MAX_TRACKS * (11 if vst3 else 1) + 2, "unexpected entries")
+        require(len(entries) == len(archive.infolist()) <= MAX_TRACKS * (11 if vst3 or clap_state else 1) + 2, "unexpected entries")
         require(sum(i.file_size for i in archive.infolist()) <= MAX_TOTAL + (4 << 20),
                 "archive too large")
         if "metadata.xml" in entries:
@@ -1111,10 +1146,10 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         require(node(root, "Project", "version")["version"] == "1.0", "expected version 1.0")
         application, structure, arrangement = root
         app = node(application, "Application", "name version")
-        formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim)
-        require(not bro_trim or (timeline and app == {"name": "Bro Tools", "version": "1"}),
-                "use --bro-trim only with this helper's own exports")
-        require(not native_ids or ((vst3 or vst3_defaults or clap_defaults)
+        formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state)
+        require(not (bro_trim or clap_state) or (timeline and app == {"name": "Bro Tools", "version": "1"}),
+                "use --bro-trim and --clap-state only with this helper's own exports")
+        require(not native_ids or ((vst3 or vst3_defaults or clap_defaults or clap_state)
                                    and timeline and app["name"] == "Bro Tools"),
                 "native instance IDs require a trusted device option and your own Bro Tools export")
         require(app["name"].strip() and app["version"].strip(), "missing application details")
@@ -1245,6 +1280,8 @@ if __name__ == "__main__":
                              help="exchange stereo Pan automation as one editable Bro Balance insert")
         command.add_argument("--vst3-defaults", action="store_true",
                              help="transfer trusted VST3 devices without any saved settings or automation")
+        command.add_argument("--clap-state", action="store_true",
+                             help="transfer opaque CLAP state only between trusted exports from this helper")
         command.add_argument("--clap-defaults", action="store_true",
                              help="transfer trusted CLAP devices with default settings only, no state or automation")
         command.add_argument("--mono-pan", action="store_true",
@@ -1255,14 +1292,15 @@ if __name__ == "__main__":
             pack(args.project, args.wavs)
         elif args.action == "export":
             export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners,
-                   args.clap_defaults, args.balance_lane, args.vst3_defaults, args.bro_trim)
+                   args.clap_defaults, args.balance_lane, args.vst3_defaults, args.bro_trim, args.clap_state)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
                                getattr(args, "mono_pan", False), getattr(args, "split_balance", False), getattr(args, "native_ids", False),
                                getattr(args, "join_panners", ()), getattr(args, "sample_balance", False), getattr(args, "print_balance", False),
                                getattr(args, "clap_defaults", False), getattr(args, "balance_lane", False),
-                               getattr(args, "vst3_defaults", False), getattr(args, "bro_trim", False)):
+                               getattr(args, "vst3_defaults", False), getattr(args, "bro_trim", False),
+                               getattr(args, "clap_state", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
