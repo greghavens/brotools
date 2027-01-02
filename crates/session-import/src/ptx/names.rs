@@ -2,7 +2,7 @@
 use super::{
     document::Document,
     mixer::{Kind, TAG},
-    save::{Homes, Tracks, find},
+    save::{Homes, Origin, Tracks, find, origin},
     tree::{self, Node, Part},
 };
 use brotools_engine::{Result, Session};
@@ -53,6 +53,60 @@ struct Change<'a> {
     to: &'a str,
 }
 
+/// A mono strip is carried by its ID and channel in Links, and its
+/// playlist is addressed by index. A stereo strip can also supply a bus
+/// named after the track, so keep those and other destinations unique.
+fn independent_mono(doc: &Document, homes: &Homes, now: &Tracks) -> BTreeSet<usize> {
+    let mut safe = BTreeSet::new();
+    let Ok(Some(mixer)) = &doc.mixer else {
+        return safe;
+    };
+    let mut ids = BTreeSet::new();
+    if !super::desk::matches(mixer, doc)
+        || !mixer
+            .strips
+            .iter()
+            .all(|s| s.id != [0; 8] && ids.insert(s.id))
+    {
+        return safe;
+    }
+    let mut lists = BTreeSet::new();
+    if !doc
+        .tracks
+        .iter()
+        .flat_map(|row| &row.channels)
+        .all(|&n| lists.insert(n))
+        || lists.len() != doc.playlists.len()
+    {
+        return safe;
+    }
+    let known = homes
+        .iter()
+        .map(|home| (home.strip, home.origin))
+        .collect::<BTreeMap<_, _>>();
+    let audio = mixer
+        .strips
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.kind == Kind::Audio);
+    let mut place = 0;
+    for ((index, strip), row) in audio.zip(&doc.tracks) {
+        let own = origin(Origin::Audio, place);
+        place += row.channels.len();
+        if let [list] = row.channels[..]
+            && doc.playlists[list].name == strip.name
+            && known.get(&index) == Some(&own)
+            && let Some(track) = now.get(own)
+            && track.kind() == brotools_engine::Kind::Audio
+            && track.take.is_none()
+            && track.pan.is_none_or(|p| p.right.is_none())
+        {
+            safe.insert(index);
+        }
+    }
+    safe
+}
+
 /// Names the tables can hold are written. The others stay as they were, and
 /// the comparison afterwards lists them.
 pub(super) fn rename(
@@ -78,19 +132,23 @@ pub(super) fn rename(
     if wanted.is_empty() {
         return Ok(());
     }
+    let independent = independent_mono(doc, homes, now);
     // A track that cannot give up its name keeps it from the one that wanted it,
     // so this goes on until all that are left can be written.
     while !wanted.is_empty() {
         let all = wanted.len();
-        let mut uses = BTreeMap::<&str, usize>::new();
+        let mut uses = BTreeMap::<&str, (usize, bool)>::new();
         for (n, strip) in mixer.strips.iter().enumerate() {
             let name = wanted.get(&n).copied().unwrap_or(&strip.name);
-            *uses.entry(name).or_default() += 1;
+            let (count, safe) = uses.entry(name).or_insert((0, true));
+            *count += 1;
+            *safe &= independent.contains(&n);
         }
-        // Two tracks cannot share a name. Neither gets it then.
+        // Every row sharing the proposed label needs independent identity.
         wanted.retain(|_, to| {
             let fits = !to.is_empty() && to.len() <= LONGEST && !to.contains(char::is_control);
-            fits && uses[to] == 1
+            let (count, safe) = uses[to];
+            fits && (count == 1 || safe)
         });
         if wanted.len() < all {
             continue;
