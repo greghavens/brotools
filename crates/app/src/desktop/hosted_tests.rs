@@ -1087,6 +1087,19 @@ fn verify_suffix_refusals(studio: &mut Studio, target: usize, count: usize) {
     }
 }
 fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool) -> Result<()> {
+    verify_hosted_pair(counts, target, replace_and_remove, false)
+}
+#[test]
+fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, true, true)?;
+    verify_hosted_pair(&[1, 2], 1, true, true)
+}
+fn verify_hosted_pair(
+    counts: &[usize],
+    target: usize,
+    replace_and_remove: bool,
+    peer_trim: bool,
+) -> Result<()> {
     const SHIFT: usize = 317;
     let count = counts[target];
     use crate::desktop::plugins::Change;
@@ -1120,6 +1133,16 @@ fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool
                 .rewire(mix::Wire::Found(i, Box::new(echo("test/half"))))?;
         }
     }
+    if peer_trim {
+        // Polarity makes a reset or skipped Trim audible at the first frame.
+        desk.studio.rework("Invert parallel track", |doc, _, _| {
+            let peer = 1 - target;
+            let mut trim = Insert::new("trim");
+            trim.params.insert("invert".into(), 1.);
+            doc.tracks[peer].inserts.push(trim);
+            Ok([peer].into())
+        })?;
+    }
     let ids = desk
         .studio
         .doc
@@ -1128,7 +1151,7 @@ fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool
         .tracks
         .iter()
         .flat_map(|t| &t.inserts)
-        .map(|i| i.foreign.as_ref().unwrap().instance)
+        .filter_map(|i| i.foreign.as_ref().map(|f| f.instance))
         .collect::<Vec<_>>();
     desk.until("all effects open", |_| {
         ids.iter().all(|&id| plugs.is_open(id))
@@ -1145,7 +1168,9 @@ fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    assert!(desk.studio.hosted_edit(&append).is_some());
+    if !peer_trim {
+        assert!(desk.studio.hosted_edit(&append).is_some());
+    }
     let mut delayed = append.clone();
     delayed.tracks[target].inserts[count] = Insert::new("limiter");
     assert!(desk.studio.hosted_edit(&delayed).is_none());
@@ -1207,8 +1232,9 @@ fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool
             .iter()
             .map(|h| h.statuses()[0].clone())
             .collect::<Vec<_>>();
-        let gain = 0.5f32.powi(counts[0] as i32);
-        let second_gain = counts.get(1).map_or(0., |n| 0.5 * 0.5f32.powi(*n as i32));
+        let polarity = |i| if peer_trim && i != target { -1. } else { 1. };
+        let gain = polarity(0) * 0.5f32.powi(counts[0] as i32);
+        let second_gain = polarity(1) * counts.get(1).map_or(0., |n| 0.5 * 0.5f32.powi(*n as i32));
         let delay =
             *counts.iter().max().unwrap() * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
         let start = old.reached() as usize - delay;
@@ -1269,7 +1295,7 @@ fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool
         }
         assert_eq!(new.reached() as usize, start + heard + delay);
         eprintln!(
-            "Verified {heard} stereo frames, {warmed} primed for {counts:?}, {name} on {target}"
+            "Verified {heard} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, {name} on {target}"
         );
         // Desk polls playback without App::update. Follow the window's
         // retirement path only once the old renderer has really finished.
