@@ -895,6 +895,18 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
 fn new_effects_join_running_playback() -> Result<()> {
     use crate::desktop::plugins::Change;
     let (mut desk, plugs) = Desk::hosting_long(&[])?;
+    desk.studio
+        .arrange("Repeat backing while the helper loads", |doc| {
+            let clips = &mut doc.tracks[0].clips;
+            let first = clips[0].clone();
+            for i in 1..=LIMIT.as_secs() {
+                clips.push(brotools_engine::Clip {
+                    start: i * first.frames,
+                    ..first.clone()
+                });
+            }
+            Ok(())
+        })?;
     desk.studio.run(Action::Play)?;
     desk.until("transport moving", |s| s.cursor > 4096);
     for (track, slot) in [(0, None), (1, None), (0, Some(0))] {
@@ -914,6 +926,40 @@ fn new_effects_join_running_playback() -> Result<()> {
                         .is_some_and(|v| v.state() == State::Running)
             })
         });
+        if (track, slot) == (0, None) {
+            // Match a run of stereo samples at an unknown transport position.
+            // A dry handoff, silence or double processing cannot pass.
+            let since = Instant::now();
+            loop {
+                assert!(
+                    since.elapsed() < LIMIT,
+                    "no half-level backing in the new player"
+                );
+                let out = desk.rig.turn(
+                    |out, time, now| {
+                        desk.ends
+                            .borrow_mut()
+                            .0
+                            .as_mut()
+                            .unwrap()
+                            .render(out, time, now);
+                    },
+                    |_, _, _| {},
+                );
+                assert!(out.len() >= 32 * 4);
+                if desk.music.windows(32).any(|frames| {
+                    frames.iter().zip(out.chunks_exact(4)).all(|(sample, y)| {
+                        (sample[0] * 0.5 - y[0]).abs() < 1e-6
+                            && (sample[1] * 0.5 - y[1]).abs() < 1e-6
+                    })
+                }) {
+                    break;
+                }
+                desk.poll();
+                desk.look();
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         if track == 1 {
             let first = desk.opened(&plugs, 0);
             assert!(!Arc::ptr_eq(&first, &host));
