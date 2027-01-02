@@ -147,6 +147,12 @@ pub(crate) struct Voice {
     at: usize,
 }
 impl Voice {
+    /// Per side, the window, twiddles, input and output take N doubles
+    /// each, bins take 2N, and envelope and prefix sums take N+3.
+    /// Include the additional dry delay and the box holding both sides.
+    pub fn storage(rate: u32) -> usize {
+        (16 * Self::size(rate) + 6) * size_of::<f64>() + size_of::<[Self; 2]>()
+    }
     pub fn size(rate: u32) -> usize {
         (rate as usize / 50).clamp(256, 4096).next_power_of_two()
     }
@@ -192,5 +198,21 @@ impl Voice {
             }
         }
         y
+    }
+}
+
+#[test]
+fn voice_storage_covers_both_channels_and_added_dry_delay() {
+    for rate in [8000, 48000, 96000, 192000, 768000] {
+        let voice = Voice::new(rate);
+        let singles = voice.input.capacity()
+            + voice.output.capacity()
+            + voice.envelope.capacity()
+            + voice.sum.capacity()
+            + voice.model.window.capacity();
+        let pairs = voice.bins.capacity() + voice.model.turns.capacity();
+        let side = singles * size_of::<f64>() + pairs * size_of::<[f64; 2]>() + size_of::<Voice>();
+        let dry = Voice::size(rate) * size_of::<f64>();
+        assert!(Voice::storage(rate) >= 2 * (side + dry));
     }
 }
