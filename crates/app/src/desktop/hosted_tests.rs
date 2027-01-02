@@ -892,6 +892,61 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
     Ok(())
 }
 #[test]
+fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()> {
+    use crate::desktop::plugins::Change;
+    let (mut desk, plugs) = Desk::hosting_long(&["test/half", "test/half"])?;
+    let first = desk.opened(&plugs, 0);
+    let second = desk.opened(&plugs, 1);
+    let kept = desk.kept(1).instance;
+    desk.studio.run(Action::Play)?;
+    desk.until("both hosted inserts playing", |s| {
+        s.cursor > 4096 && !first.statuses().is_empty() && !second.statuses().is_empty()
+    });
+    for edit in [
+        Change::Add("trim"),
+        Change::Swap(0, 1),
+        Change::Replace(0, "eq7"),
+        Change::Remove(1),
+    ] {
+        let prior = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+        let at = prior.reached();
+        assert!(desk.studio.change_chain(0, edit)?);
+        assert!(!desk.studio.rack.serial_chain);
+        assert!(desk.studio.playback.is_some(), "{}", desk.studio.status);
+        desk.until("serial handoff", |s| {
+            s.playback.as_ref().is_some_and(|p| {
+                p.ctrl.begun.load(std::sync::atomic::Ordering::Acquire) && p.ctrl.reached() > at
+            })
+        });
+        let next = &desk.studio.playback.as_ref().unwrap().ctrl;
+        assert!(!Arc::ptr_eq(&prior, next));
+        assert!(next.reached() > at);
+        assert!(Arc::ptr_eq(&second, &plugs.hosting(kept).unwrap()));
+    }
+    // A new take must reject a structural edit before any successor is queued.
+    let (mut recording, plugs) = Desk::hosting_long(&["test/half"])?;
+    let _host = recording.opened(&plugs, 0);
+    recording.arm(&[1]);
+    recording.record()?;
+    assert!(recording.studio.tape.live.is_some());
+    assert!(
+        recording
+            .studio
+            .change_chain(0, Change::Add("trim"))
+            .is_err()
+    );
+    assert!(recording.studio.tape.live.is_some());
+    assert_eq!(
+        recording.studio.doc.as_ref().unwrap().tracks[0]
+            .inserts
+            .len(),
+        1
+    );
+    assert!(!recording.studio.rack.serial_chain);
+    Ok(())
+}
+
+#[test]
 fn retiring_the_only_host_keeps_playback_moving() -> Result<()> {
     use crate::desktop::plugins::Change;
     for edit in [Change::Remove(0), Change::Replace(0, "trim")] {

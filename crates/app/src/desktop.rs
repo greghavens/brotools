@@ -1208,7 +1208,9 @@ impl Studio {
         let carry = carry
             && !self.paused
             && self.playback.is_some()
-            && (!self.rack.editing_chain || Self::native_chain(&doc));
+            && (!self.rack.editing_chain
+                || Self::native_chain(&doc)
+                || self.rack.serial_chain && self.ready_chain(&doc));
         // Nothing can fail from here on.
         self.hosts.install(plugs);
         match replaces {
@@ -1345,8 +1347,15 @@ impl Studio {
         self.edits += 1;
         // The old one plays on meanwhile.
         let next = carry.then(|| self.successor(&doc));
-        let next = next
-            .filter(|next| !self.rack.editing_chain || next.as_ref().is_ok_and(|(p, _)| p.ready()));
+        // Ready helpers still create an asynchronous audio client for the
+        // successor. Ordinary follow keeps rendering the prior mix until
+        // Stage::holds releases it. Only parallel priming requires readiness now.
+        let next = next.filter(|next| {
+            !self.rack.editing_chain
+                || next
+                    .as_ref()
+                    .is_ok_and(|(p, _)| self.rack.serial_chain || p.ready())
+        });
         // Once it is over it moves no more, so where it got to is read after.
         let rolling = |p: &Playback| !p.failed() && !p.ctrl.done.load(Acquire);
         let rolls = self.playback.as_ref().is_some_and(rolling);

@@ -940,7 +940,9 @@ impl Studio {
         count: stage::Count,
     ) -> Result<Playback> {
         self.open_made(player.sample_rate())?;
-        let edit = self.rack.editing_chain;
+        // Normal follow retires the old player before rendering its successor.
+        // Priming or blending here would process a shared helper twice.
+        let edit = self.rack.editing_chain && !self.rack.serial_chain;
         let out = self.open_out(player.sample_rate())?;
         match last {
             Some(last) if edit => out.following(player, last, true),

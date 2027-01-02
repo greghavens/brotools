@@ -30,6 +30,8 @@ pub(super) struct Racks {
     pub plan: Option<Trail>,
     /// Only for a structural edit to an already playing chain.
     pub editing_chain: bool,
+    /// A hosted processor may only render one block for a given device turn.
+    pub serial_chain: bool,
     /// Copied settings of a plug-in of somebody else.
     pub hosted: Option<Foreign>,
     /// One that is asked for its settings.
@@ -622,6 +624,20 @@ impl Studio {
                     || (insert.foreign.is_none() && spec(&insert.plugin).is_some()))
         })
     }
+    pub(super) fn ready_chain(&self, doc: &Session) -> bool {
+        let Some(plugs) = self.hosts.plugs() else {
+            return false;
+        };
+        !plugs.lays_any()
+            && doc.tracks.iter().flat_map(|t| &t.inserts).all(|insert| {
+                insert.hardware.is_none()
+                    && insert.outside.is_none()
+                    && match &insert.foreign {
+                        Some(kept) => plugs.fits(kept.instance, insert.key.is_some()),
+                        None => spec(&insert.plugin).is_some(),
+                    }
+            })
+    }
     /// Change the chain as one operation. Returns whether there was a change.
     pub(super) fn change_chain(&mut self, track: usize, mut change: Change) -> Result<bool> {
         if let Change::Found(_, new) = &mut change {
@@ -631,18 +647,23 @@ impl Studio {
             change,
             Change::Add(_) | Change::Remove(_) | Change::Replace(..) | Change::Swap(..)
         );
-        self.rack.editing_chain = edit
+        let moving = edit
             && !self.paused
             && !self.aside
             && self.tape.live.is_none()
-            && self.playback.as_ref().is_some_and(|p| p.clock().is_none())
+            && self.playback.as_ref().is_some_and(|p| p.clock().is_none());
+        let blend = moving
             && self
                 .doc
                 .as_ref()
                 .is_some_and(|doc| self.outgoing_chain(doc, track, &change));
+        self.rack.serial_chain =
+            moving && !blend && self.doc.as_ref().is_some_and(|doc| self.ready_chain(doc));
+        self.rack.editing_chain = blend || self.rack.serial_chain;
         self.editing.carry = self.rack.editing_chain || matches!(change, Change::Steps(..));
         let before = self.reshape(track, change);
         self.rack.editing_chain = false;
+        self.rack.serial_chain = false;
         self.editing.carry = false;
         let before = before?;
         let changed = before.is_some();
