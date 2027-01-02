@@ -241,16 +241,21 @@ fn unplaced(
     }];
     separate_controls(&mut copies, score, ppq)
         .ok_or("sustain and modulation cannot be separated safely")?;
-    // Without a playlist to order these copies, keep the original name
-    // on the first and identify each continuation explicitly.
-    let (first, rest) = copies.split_first_mut().ok_or("missing muted MIDI clip")?;
+    number_copies(&mut copies)?;
+    Ok(copies)
+}
+
+// Without a playlist to order these copies, keep the original name
+// on the first and identify each continuation explicitly.
+fn number_copies(copies: &mut [Phrase]) -> Result<()> {
+    let (first, rest) = copies.split_first_mut().ok_or("missing MIDI clip")?;
     for (i, piece) in rest.iter_mut().enumerate() {
         piece.name = format!("{}-{:02}", first.name, i + 2);
         if piece.name.len() > 255 {
             return Err("unsupported continuation name".into());
         }
     }
-    Ok(copies)
+    Ok(())
 }
 
 /// Every verified playback chunk carries at most one controller list.
@@ -344,6 +349,69 @@ fn separate_controls(phrases: &mut Vec<Phrase>, score: &Score, ppq: u64) -> Opti
         out.reverse();
         *phrases = out;
     }
+    Some(count)
+}
+
+fn mixed(phrase: &Phrase) -> bool {
+    phrase
+        .controls
+        .windows(2)
+        .any(|w| w[0].number != w[1].number)
+}
+
+/// A joined playback phrase can include other windows' releases and pedal
+/// tails. Only split a Clip List copy where playback also makes that cut.
+/// Keep its outer trims, even if the last release lies beyond the right edge.
+fn split_ringing(
+    phrases: &mut Vec<Phrase>,
+    copies: &mut Vec<Phrase>,
+    score: &Score,
+    ppq: u64,
+) -> Option<usize> {
+    let mut playback = phrases.clone();
+    let count = separate_controls(&mut playback, score, ppq)?;
+    let mut staged = Vec::with_capacity(copies.len());
+    let mut names = copies
+        .iter()
+        .map(|p| p.name.clone())
+        .collect::<BTreeSet<_>>();
+    for copy in copies.iter() {
+        if !mixed(copy) {
+            staged.push(copy.clone());
+            continue;
+        }
+        let mut pieces = vec![copy.clone()];
+        pieces[0].notes.sort_by_key(|note| note.at);
+        pieces[0].controls.sort_by_key(|control| control.at);
+        separate_controls(&mut pieces, score, ppq)?;
+        number_copies(&mut pieces).ok()?;
+        let mut edge = copy.at;
+        for (index, piece) in pieces.into_iter().enumerate() {
+            if piece.at != edge
+                || piece.end <= edge
+                || piece.end > copy.end
+                || piece
+                    .notes
+                    .iter()
+                    .any(|n| !(edge..piece.end).contains(&n.at))
+            {
+                return None;
+            }
+            if index > 0
+                && (!names.insert(piece.name.clone())
+                    || playback.binary_search_by_key(&edge, |p| p.at).is_err())
+            {
+                return None;
+            }
+            edge = piece.end;
+            staged.push(piece);
+        }
+        if edge != copy.end {
+            return None;
+        }
+    }
+    *phrases = playback;
+    *copies = staged;
     Some(count)
 }
 
@@ -452,14 +520,13 @@ pub(super) fn part(
     // Only one controller list per chunk has been verified. Keep the pedal
     // if they collide, including a final generated pedal-up. Dropping just
     // part of the wheel stream could leave it raised through later clips.
-    let mixed = |p: &Phrase| p.controls.windows(2).any(|w| w[0].number != w[1].number);
     for phrase in &mut phrases {
         phrase.notes.sort_by_key(|n| n.at);
         phrase.controls.sort_by_key(|c| c.at);
     }
-    // Clip List copies must keep their original windows intact.
+    let windows = unplaced_clips.len();
     let separated = if unplaced_clips.iter().any(mixed) {
-        None
+        split_ringing(&mut phrases, &mut unplaced_clips, score, ppq)
     } else if phrases.iter().any(mixed) {
         separate_controls(&mut phrases, score, ppq)
     } else {
@@ -526,7 +593,7 @@ pub(super) fn part(
     ];
     let lost = lost.into_iter().filter(|l| l.0).map(|l| l.1.to_owned());
     let mut unlisted = Vec::new();
-    let windows = unplaced_clips.len();
+    let ringing_cuts = unplaced_clips.len() - windows;
     let (mut muted, mut muted_cuts) = (0, 0);
     for (index, clip) in t
         .clips
@@ -549,6 +616,10 @@ pub(super) fn part(
     }
     let counted = [
         (short, "notes without any length, which are left out"),
+        (
+            ringing_cuts,
+            "extra Clip List boundaries in ringing MIDI clips to keep sustain and modulation separate",
+        ),
         (
             muted_cuts,
             "extra Clip List boundaries in muted MIDI clips to keep sustain and modulation separate",
