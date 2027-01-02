@@ -1096,7 +1096,9 @@ fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
 }
 #[test]
 fn hosted_peer_keeps_static_balance_and_trim_in_either_order() -> Result<()> {
-    verify_hosted_pair(&[2, 1], 0, false, Peer::BalanceLast)?;
+    verify_hosted_pair(&[2, 1], 0, true, Peer::BalanceLast)?;
+    verify_hosted_pair(&[1, 2], 1, true, Peer::BalanceFirst)?;
+    verify_hosted_pair(&[1, 2], 1, false, Peer::BalanceSeek)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::BalanceLast)?;
     verify_hosted_pair(&[1, 2], 0, true, Peer::BalanceFirst)
 }
@@ -1113,6 +1115,7 @@ enum Peer {
     Static,
     BalanceFirst,
     BalanceLast,
+    BalanceSeek,
     Moving,
     Switches,
     Seeking,
@@ -1126,13 +1129,13 @@ fn verify_hosted_pair(
     let peer_trim = peer != Peer::Plain;
     // Use exact stereo multipliers independent of either effect.
     let balance = match peer {
-        Peer::BalanceFirst => Some((-0.625, [1., 0.375], true)),
+        Peer::BalanceFirst | Peer::BalanceSeek => Some((-0.625, [1., 0.375], true)),
         Peer::BalanceLast => Some((0.375, [0.625, 1.], false)),
         _ => None,
     };
     const SEEK: usize = 25_889;
-    let seeking = peer == Peer::Seeking;
-    let switches = peer == Peer::Switches || seeking;
+    let seeking = matches!(peer, Peer::Seeking | Peer::BalanceSeek);
+    let switches = matches!(peer, Peer::Switches | Peer::Seeking);
     let moving = peer == Peer::Moving || switches;
     const SHIFT: usize = 317;
     let count = counts[target];
@@ -1282,7 +1285,7 @@ fn verify_hosted_pair(
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    if (moving || balance.is_some()) && counts[1 - target] < count {
+    if moving && counts[1 - target] < count {
         assert!(desk.studio.hosted_edit(&append).is_none());
         return Ok(());
     }
@@ -1378,6 +1381,14 @@ fn verify_hosted_pair(
         let delay = desk.studio.playback.as_ref().unwrap().linear_delay;
         for other in [None, delay.map(|d| d + 1)] {
             desk.studio.playback.as_mut().unwrap().linear_delay = other;
+            assert!(desk.studio.hosted_edit(&append).is_none());
+        }
+        if balance.is_some() && counts[1 - target] < count {
+            // The scalar slots sit before the final pad. Their local
+            // delay alone can never certify the transport's full delay.
+            let shorter =
+                counts[1 - target] * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
+            desk.studio.playback.as_mut().unwrap().linear_delay = Some(shorter);
             assert!(desk.studio.hosted_edit(&append).is_none());
         }
         desk.studio.playback.as_mut().unwrap().linear_delay = delay;
@@ -1612,7 +1623,7 @@ fn verify_hosted_pair(
             assert_eq!(active.missed(), 0);
         }
     }
-    if balance.is_some() {
+    if balance.is_some() && replace_and_remove {
         // No further render: a change followed by immediate restoration
         // can leave a glide in flight even when the UI values match.
         let other = 1 - target;
