@@ -925,6 +925,7 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     for (through, off) in [
         (Some(0), false),
         (Some(0), true),
+        (Some(1), true),
         (Some(2), false),
         (None, false),
     ] {
@@ -954,6 +955,34 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
             }
             let updated = play(&frozen)?;
             assert!(updated != expected && updated == play(&control)?);
+            if matches!(through, Some(1 | 2)) {
+                // Dither adds noise even to silence. A second instance on
+                // any non-front pair would be audible in these samples.
+                for track in [&mut frozen.tracks[3], &mut control.tracks[4]] {
+                    track.inserts.push(plugins::Insert::new("dither"));
+                }
+                let expected = play(&control)?;
+                assert!(expected != updated);
+                frozen.tracks[3].routing.output = Some("Room".into());
+                let mut printed = frozen.for_width(Some(12)).prepare(&project)?;
+                printed.open_outputs(512);
+                printed.play();
+                printed.render(&mut [[0.; 2]; 512]);
+                let mut seen = 0;
+                for (_, (first, _), pair) in printed.placed().filter(|p| p.1.0 < 12) {
+                    seen |= 1 << (first / 2);
+                    assert_eq!(pair.len(), 512);
+                    if first == 0 {
+                        assert!(pair == &expected[..512]);
+                    } else {
+                        assert!(
+                            pair.iter().all(|f| *f == [0.; 2]),
+                            "duplicate dither after freeze {through:?} on pair {first}"
+                        );
+                    }
+                }
+                assert_eq!(seen, 0b11_1111);
+            }
         }
     }
     let mut direct = inline.prepare(&project)?;
