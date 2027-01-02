@@ -892,6 +892,36 @@ fn a_take_tells_which_plug_ins_are_not_heard_in_it() -> Result<()> {
     Ok(())
 }
 #[test]
+fn new_effects_join_running_playback() -> Result<()> {
+    use crate::desktop::plugins::Change;
+    let (mut desk, plugs) = Desk::hosting_long(&[])?;
+    desk.studio.run(Action::Play)?;
+    desk.until("transport moving", |s| s.cursor > 4096);
+    for (track, slot) in [(0, None), (1, None), (0, Some(0))] {
+        let prior = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+        let at = prior.reached();
+        let edit = Change::Found(slot, Box::new(echo("test/half")));
+        assert!(desk.studio.change_chain(track, edit)?);
+        assert!(desk.studio.playback.is_some(), "{}", desk.studio.status);
+        let host = desk.opened(&plugs, track);
+        desk.until("new effect heard while moving", |s| {
+            s.playback.as_ref().is_some_and(|p| {
+                p.ctrl.reached() > at
+                    && !Arc::ptr_eq(&prior, &p.ctrl)
+                    && host
+                        .statuses()
+                        .last()
+                        .is_some_and(|v| v.state() == State::Running)
+            })
+        });
+        if track == 1 {
+            let first = desk.opened(&plugs, 0);
+            assert!(!Arc::ptr_eq(&first, &host));
+        }
+    }
+    Ok(())
+}
+#[test]
 fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()> {
     use crate::desktop::plugins::Change;
     let (mut desk, plugs) = Desk::hosting_long(&["test/half", "test/half"])?;
