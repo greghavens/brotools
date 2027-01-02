@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Treatment {
     Duration,
+    Shift(Shift),
     Pitch {
         cents: i16,
         corrected: bool,
@@ -33,6 +34,7 @@ impl TimeFit {
     pub fn title(self) -> &'static str {
         match self.treatment {
             Treatment::Duration => "Time Compression and Expansion",
+            Treatment::Shift(_) => "Time Shift",
             Treatment::Pitch { .. } => "Pitch Shift Legacy",
         }
     }
@@ -53,6 +55,9 @@ impl TimeFit {
     }
     pub(super) fn check(self, doc: &Session, target: &Target) -> Result<()> {
         let source = target.range.end.saturating_sub(target.range.start);
+        if let Treatment::Shift(shift) = self.treatment {
+            shift.check()?;
+        }
         if let Treatment::Pitch {
             cents,
             corrected,
@@ -85,7 +90,10 @@ impl TimeFit {
                 .start
                 .checked_add(self.frames)
                 .ok_or("Duration exceeds timeline")?;
-        for &i in &target.tracks {
+        if target.tracks.iter().any(|&i| i >= doc.tracks.len()) {
+            return Err("Missing time processing track".into());
+        }
+        for i in doc.linked(target.tracks.iter().copied()) {
             let t = doc.tracks.get(i).ok_or("Missing time processing track")?;
             for (n, c) in t.clips.iter().enumerate() {
                 if !tail.is_empty() && c.overlaps(&tail) {
@@ -108,12 +116,16 @@ impl TimeFit {
         mut audio: Vec<Frame>,
         rate: u32,
         progress: &Progress,
+        analysis: &mut shift::Analysis,
     ) -> Result<Vec<Frame>> {
         let hop = (u64::from(rate) * u64::from(self.crossfade_ms) / 1000) as usize;
         // Search half to one full period either side of the grain center.
         let reach =
             i64::from(rate) * (200 - i64::from(self.rhythm)) / (200 * i64::from(self.min_pitch));
         let pitch = match self.treatment {
+            Treatment::Shift(shift) => {
+                return analysis.render(self, shift, audio, rate, progress.watch());
+            }
             Treatment::Duration => (elastic::Elastic::Monophonic, 0, None),
             Treatment::Pitch {
                 cents,
@@ -134,7 +146,8 @@ impl TimeFit {
                 }
             }
         };
-        let sounds = warped::Sounds::offline(audio, self.frames as usize, pitch, rate, hop, reach);
+        let sounds =
+            warped::Sounds::offline(audio, self.frames as usize, pitch, rate, hop, reach, &[]);
         sounds
             .whole(progress.watch())?
             .pop()
