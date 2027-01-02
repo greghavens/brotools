@@ -3061,7 +3061,9 @@ impl Studio {
         let (Some(play), Some(doc)) = (&self.playback, &self.doc) else {
             return true;
         };
-        let Ok(levels) = self.strips(doc) else {
+        let mut staged = self.riding.staged(doc);
+        self.audition_spin(&mut staged);
+        let Ok(levels) = self.levels(&staged) else {
             return false;
         };
         self.riding.late = false;
