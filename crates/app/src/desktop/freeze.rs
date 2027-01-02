@@ -1082,6 +1082,9 @@ impl Studio {
             },
         };
         let done = match dialog {
+            Dialog::Commit if self.freezer.commit_selection != self.chosen() => {
+                Err("Selection changed. Start Commit again.".into())
+            }
             Dialog::Commit if self.freezer.split && !self.freezer.edit => {
                 let options = self.freezer.commit.clone();
                 self.render("Commit", move |doc, path, pool, reserved, watch| {
@@ -1091,11 +1094,7 @@ impl Studio {
             Dialog::Commit => {
                 let mut options = self.freezer.commit.clone();
                 options.range = range.filter(|_| self.freezer.edit);
-                if self.freezer.commit_selection != self.chosen() {
-                    Err("Selection changed. Start Commit again.".into())
-                } else {
-                    self.check_offsets(Operation::Commit(options))
-                }
+                self.check_offsets(Operation::Commit(options))
             }
             Dialog::Bounce => {
                 let mut options = self.freezer.bounce.clone();
