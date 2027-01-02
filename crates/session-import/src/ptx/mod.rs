@@ -1489,6 +1489,7 @@ fn without_views(session: &mut Session) -> Result<Vec<String>> {
     for clip in &mut session.loose {
         ids |= clip.props.recorded_on.take().is_some();
         rigs |= clip.props.amp.take().is_some();
+        rigs |= !std::mem::take(&mut clip.props.pedals).is_empty();
         omitted |= clip.props.effects.take().is_some();
     }
     if omitted {
@@ -1500,6 +1501,7 @@ fn without_views(session: &mut Session) -> Result<Vec<String>> {
         for clip in &mut track.clips {
             ids |= clip.props.recorded_on.take().is_some();
             rigs |= clip.props.amp.take().is_some();
+            rigs |= !std::mem::take(&mut clip.props.pedals).is_empty();
             omitted |= clip.props.effects.take().is_some();
         }
         if omitted {
