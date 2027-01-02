@@ -337,6 +337,33 @@ impl Face {
         depth: f32,
         rate: u32,
     ) {
+        if s.id == "pitch" {
+            for (right, name, first) in [(false, "Left ratio", 1), (true, "Right ratio", 10)] {
+                let [coarse, fine] =
+                    [first, first + 1].map(|n| insert.linked_control(&s.params[n]));
+                let mut percent = pitch_ratio(insert.value(coarse) + insert.value(fine) / 100.);
+                let x = at.center().x
+                    + if right {
+                        at.width() / 4.
+                    } else {
+                        -at.width() / 4.
+                    };
+                let label = Rect::from_center_size(pos2(x, at.top() + 14.), vec2(160., 20.));
+                caption(ui, label, name);
+                let field = egui::DragValue::new(&mut percent)
+                    .speed(0.1)
+                    .range(pitch_ratio(-24.5)..=pitch_ratio(24.5))
+                    .fixed_decimals(3)
+                    .suffix("%")
+                    .update_while_editing(false);
+                if ui.put(label.translate(vec2(0., 25.)), field).changed() {
+                    let (steps, cents) = pitch_parts(percent);
+                    insert.turn(coarse, steps);
+                    insert.turn(fine, cents);
+                }
+            }
+            return;
+        }
         if s.family == "dynamics" {
             let place = Rect::from_min_max(pos2(at.right() - METER, at.top()), at.max);
             reduction(ui, place, depth);
@@ -364,6 +391,14 @@ impl Face {
             ui.painter().image(art.id, at, uv, C::WHITE);
         }
     }
+}
+fn pitch_ratio(steps: f32) -> f32 {
+    100. * (steps / 12.).exp2()
+}
+fn pitch_parts(percent: f32) -> (f32, f32) {
+    let total = 12. * (percent / 100.).log2();
+    let whole = total.round().clamp(-24., 24.);
+    (whole, ((total - whole) * 100.).clamp(-50., 50.))
 }
 /// Every kind of processor has its own colour.
 fn accent(family: &str) -> C {
@@ -754,6 +789,16 @@ mod tests {
     use super::*;
     use brotools_engine::plugins::{CATALOG, spec};
 
+    #[test]
+    fn pitch_ratio_matches_whole_steps_and_cents() {
+        for total in [-24.5, -12., -0.5, 0., 0.3, 12., 24.5] {
+            let (whole, cents) = pitch_parts(pitch_ratio(total));
+            assert!((whole + cents / 100. - total).abs() < 1e-4);
+            assert!(whole.abs() <= 24. && cents.abs() <= 50.);
+        }
+        assert_eq!(pitch_parts(200.), (12., 0.));
+        assert_eq!(pitch_parts(50.), (-12., 0.));
+    }
     #[test]
     fn every_catalog_entry_gets_a_face_that_fits() {
         for s in CATALOG {

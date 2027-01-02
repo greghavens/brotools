@@ -266,14 +266,15 @@ pub struct Pitch {
     lines: [Line; 2],
     echoes: [Line; 2],
     dry: [Line; 2],
-    tone: Cut,
-    open: bool,
-    phase: f64,
-    step: f64,
+    tone: [Cut; 2],
+    open: [bool; 2],
+    phase: [f64; 2],
+    step: [f64; 2],
     level: f64,
-    late: f64,
-    feedback: f64,
-    mix: f64,
+    sign: [f64; 2],
+    late: [f64; 2],
+    feedback: [f64; 2],
+    mix: [f64; 2],
 }
 impl Pitch {
     pub fn new(rate: f64, ms: f32) -> Self {
@@ -287,14 +288,15 @@ impl Pitch {
             lines: line(grain),
             echoes: line(LONGEST_ECHO * rate),
             dry: line(middle as f64),
-            tone: Cut::default(),
-            open: true,
-            phase: 0.,
-            step: 0.,
+            tone: Default::default(),
+            open: [true; 2],
+            phase: [0.; 2],
+            step: [0.; 2],
             level: 1.,
-            late: 0.,
-            feedback: 0.,
-            mix: 1.,
+            sign: [1.; 2],
+            late: [0.; 2],
+            feedback: [0.; 2],
+            mix: [1.; 2],
         }
     }
 }
@@ -303,38 +305,47 @@ impl Process for Pitch {
     fn set(&mut self, p: &[f32]) {
         let v = |i: usize| f64::from(p[i]);
         self.level = gain(v(0));
-        let ratio = ((v(1) + v(2) / 100.) / 12.).exp2();
-        self.step = (1. - ratio) / self.grain;
-        self.late = v(4) / 1000. * self.rate;
-        self.feedback = v(5) / 100.;
-        self.open = p[6] >= 20_000.;
-        self.tone.design(false, v(6), 1, self.rate);
-        self.mix = v(7) / 100.;
+        for ch in 0..2 {
+            let pitch = if ch == 1 && p[8] <= 0.5 { 10 } else { 1 };
+            let effects = if ch == 1 && p[9] <= 0.5 { 12 } else { 4 };
+            self.sign[ch] = if p[16 + ch] > 0.5 { -1. } else { 1. };
+            let ratio = ((v(pitch) + v(pitch + 1) / 100.) / 12.).exp2();
+            self.step[ch] = (1. - ratio) / self.grain;
+            self.late[ch] = v(effects) / 1000. * self.rate;
+            self.feedback[ch] = v(effects + 1) / 100.;
+            self.open[ch] = p[effects + 2] >= 20_000.;
+            self.tone[ch].design(false, v(effects + 2), 1, self.rate);
+            self.mix[ch] = v(effects + 3) / 100.;
+        }
+        if p[8] > 0.5 {
+            self.phase[1] = self.phase[0];
+        }
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         for f in audio {
-            self.phase = (self.phase + self.step).rem_euclid(1.);
             for (ch, x) in f.iter_mut().enumerate() {
-                let input = f64::from(*x) * self.level;
-                self.dry[ch].push(f64::from(*x));
-                let past = self.echoes[ch].tap_between((self.late - 1.).max(0.));
-                self.lines[ch].push(input + past * self.feedback);
-                let mut y = if self.step == 0. {
+                self.phase[ch] = (self.phase[ch] + self.step[ch]).rem_euclid(1.);
+                let sample = f64::from(*x) * self.sign[ch];
+                let input = sample * self.level;
+                self.dry[ch].push(sample);
+                let past = self.echoes[ch].tap_between((self.late[ch] - 1.).max(0.));
+                self.lines[ch].push(input + past * self.feedback[ch]);
+                let mut y = if self.step[ch] == 0. {
                     self.lines[ch].tap(self.middle)
                 } else {
                     let read = |phase: f64| {
                         let weight = (phase * 2. * FRAC_PI_2).sin().powi(2);
                         self.lines[ch].tap_between(phase * self.grain) * weight
                     };
-                    read(self.phase) + read((self.phase + 0.5).fract())
+                    read(self.phase[ch]) + read((self.phase[ch] + 0.5).fract())
                 };
-                if !self.open {
-                    y = self.tone.run(ch, y);
+                if !self.open[ch] {
+                    y = self.tone[ch].run(ch, y);
                 }
                 self.echoes[ch].push(y);
-                let wet = self.echoes[ch].tap_between(self.late);
+                let wet = self.echoes[ch].tap_between(self.late[ch]);
                 let dry = self.dry[ch].tap(self.middle);
-                *x = narrow(dry * (1. - self.mix) + wet * self.mix);
+                *x = narrow(dry * (1. - self.mix[ch]) + wet * self.mix[ch]);
             }
         }
         0.
@@ -342,18 +353,28 @@ impl Process for Pitch {
     fn reset(&mut self) {
         let lines = self.lines.iter_mut().chain(&mut self.echoes);
         lines.chain(&mut self.dry).for_each(Line::reset);
-        self.tone.reset();
-        self.phase = 0.;
+        self.tone.iter_mut().for_each(Cut::reset);
+        self.phase = [0.; 2];
     }
     fn latency(&self) -> usize {
         self.middle
     }
     fn tail(&self) -> f64 {
-        if self.mix == 0. {
-            return 0.;
-        }
-        let tone = if self.open { 0. } else { self.tone.ring() };
-        super::pedals::fade((self.late + self.grain + tone) / self.rate, self.feedback)
+        let side = |ch: usize| {
+            if self.mix[ch] == 0. {
+                return 0.;
+            }
+            let tone = if self.open[ch] {
+                0.
+            } else {
+                self.tone[ch].ring()
+            };
+            super::pedals::fade(
+                (self.late[ch] + self.grain + tone) / self.rate,
+                self.feedback[ch],
+            )
+        };
+        side(0).max(side(1))
     }
 }
 

@@ -1113,7 +1113,7 @@ impl<'a> Work<'a> {
                 new.props.line = Default::default();
             }
             rebase(&mut new, clip)?;
-            attach(&mut new, file, self.project)?;
+            attach(&mut new, file, self.project, sound.len(), false)?;
             out.push(new);
         }
         Ok(out)
@@ -1268,7 +1268,13 @@ impl<'a> Work<'a> {
                         new.frames = fit.frames;
                     }
                 }
-                attach(&mut new, file, self.project)?;
+                attach(
+                    &mut new,
+                    file,
+                    self.project,
+                    sound.len(),
+                    self.job.pass == Pass::Offline(Command::Reverse),
+                )?;
                 made.push(new);
             } else {
                 for (index, piece) in slices.iter().enumerate() {
@@ -1282,7 +1288,8 @@ impl<'a> Work<'a> {
                     new.offset = 0;
                     new.frames = end - start;
                     rebase(&mut new, clip)?;
-                    attach(&mut new, file, self.project)?;
+                    let len = new.frames as usize;
+                    attach(&mut new, file, self.project, len, false)?;
                     made.push(new);
                 }
             }
@@ -1578,6 +1585,11 @@ fn rebase(new: &mut Clip, old: &Clip) -> Result<()> {
     }
     let sync = props.sync.map(|at| u64::try_from(i128::from(at) + by).ok());
     props.sync = sync.flatten();
+    props.events = props
+        .events
+        .iter()
+        .filter_map(|&at| u64::try_from(i128::from(at) + by).ok())
+        .collect();
     for group in props.groups.iter_mut().chain(&mut props.ungrouped) {
         place(&mut group.start)?;
         if let Some(from) = &mut group.cut_from {
@@ -1630,7 +1642,22 @@ fn shifted(line: &[GainPoint], by: i128) -> Arc<[GainPoint]> {
     }));
     out.into()
 }
-fn attach(clip: &mut Clip, file: PathBuf, project: &Path) -> Result<()> {
+fn attach(clip: &mut Clip, file: PathBuf, project: &Path, len: usize, reverse: bool) -> Result<()> {
+    // gather plays active effects before the offline operation. Keep
+    // bypassed settings available because those were never printed.
+    if clip.props.effects.as_ref().is_some_and(|fx| !fx.bypass) {
+        clip.props.effects = None;
+    }
+    let printed =
+        |at: u64| (at < len as u64).then(|| if reverse { len as u64 - 1 - at } else { at });
+    clip.props.events = clip
+        .props
+        .events
+        .iter()
+        .copied()
+        .filter_map(printed)
+        .collect();
+    clip.props.sync = clip.props.sync.and_then(printed);
     clip.sha256 = Some(file_sha256(&file)?);
     clip.media = portable_path(&file, &parent(project).canonicalize()?);
     clip.right = None;

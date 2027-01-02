@@ -281,8 +281,75 @@ fn places_follow_width_and_panning() -> Result<()> {
     Ok(())
 }
 
+fn master_meter() -> Result<()> {
+    use brotools_engine::plugins::master_meter::{LIMIT, Meter};
+    let signal: Vec<_> = (0..100)
+        .map(|n| [if n % 4 < 2 { 0.8 } else { -0.8 }, 0.])
+        .collect();
+    for (rate, factor) in [(44100, 8), (48000, 8), (88200, 4), (96000, 4), (192000, 2)] {
+        let mut measured = Meter::new(rate, 0.)?;
+        assert_eq!(measured.factor(), factor);
+        for block in signal.chunks(7) {
+            measured.push(block);
+        }
+        measured.gap(0);
+        assert_eq!(measured.sample.peak, [0.8, 0.]);
+        assert!(measured.sample.events().is_empty());
+        assert!(measured.reconstructed.peak[0] > 1.12);
+        assert_eq!(measured.reconstructed.lights, [true, false]);
+        let events = measured.reconstructed.events();
+        assert!(
+            events
+                .iter()
+                .all(|e| e.side == 0 && e.min >= 1. && e.min <= e.max && e.end > e.start)
+        );
+        assert!(events.iter().any(|e| e.start > 90 * factor));
+        assert!(events.last().unwrap().end <= 100 * factor);
+        let mut one = Meter::new(rate, 0.)?;
+        one.push(&signal);
+        one.gap(0);
+        assert_eq!(one.reconstructed.events(), events);
+    }
+    let mut m = Meter::new(48000, -6.)?;
+    m.push(&[[0.25, 1.], [0.6, -0.8], [-0.9, 0.]]);
+    m.gap(11);
+    m.push(&[[1., 0.]]);
+    m.gap(0);
+    let e = m.sample.events();
+    assert_eq!(e.len(), 3);
+    assert_eq!(
+        (e[0].side, e[0].start, e[0].end, e[0].min, e[0].max),
+        (1, 0, 2, 0.8, 1.)
+    );
+    assert_eq!((e[1].side, e[1].start, e[1].end), (0, 1, 3));
+    assert_eq!((e[2].start, e[2].end), (14, 15));
+    assert!(m.reconstructed.events().iter().any(|e| e.start >= 14 * 8));
+    m.clear();
+    assert!(m.sample.events().is_empty() && m.reconstructed.events().is_empty());
+    assert_eq!(m.sample.peak, [0.; 2]);
+    assert_eq!(m.reconstructed.lights, [false; 2]);
+    for _ in 0..=LIMIT {
+        m.push(&[[1., 1.], [0., 0.]]);
+    }
+    m.gap(0);
+    assert_eq!(m.sample.events().len(), LIMIT);
+    assert_eq!(m.reconstructed.events().len(), LIMIT);
+    m.sample.take_live();
+    m.reconstructed.take_live();
+    m.push(&[[2., -3.]]);
+    m.gap(0);
+    assert_eq!(m.sample.events().len(), LIMIT);
+    assert_eq!(m.reconstructed.events().len(), LIMIT);
+    assert_eq!(m.sample.take_live(), [2., 3.]);
+    assert_eq!(m.sample.take_live(), [0., 0.]);
+    assert!(m.reconstructed.take_live()[1] >= 3.);
+    assert_eq!(m.sample.peak, [2., 3.]);
+    Ok(())
+}
+
 #[test]
 fn levels_follow_their_curves() -> Result<()> {
+    master_meter()?;
     let set = [
         ("threshold", -40.),
         ("ratio", 2.),
@@ -588,6 +655,41 @@ fn time_adjuster_keeps_each_side_and_reports_no_compensable_delay() -> Result<()
     assert!(bench.play(9600, 113)?.iter().all(|x| x[0] == x[1]));
     bench.doc.tracks[0].inserts[0].set(split, 1.);
     assert_eq!(bench.play(9600, 91)?, out);
+    Ok(())
+}
+#[test]
+fn pitch_links_shift_and_effects_independently() -> Result<()> {
+    let options = [("coarse", 12.), ("r_coarse", -12.), ("link_pitch", 0.)];
+    let shifted = Bench::new(&sine(1000., -6.), with("pitch", &options))?.play(48_000, 89)?;
+    assert!(part(&shifted[24000..], 0, 2000.) > -9.);
+    assert!(part(&shifted[24000..], 1, 500.) > -9.);
+    let mut own = with(
+        "pitch",
+        &[("r_invert", 1.), ("r_delay", 10.), ("link_fx", 0.)],
+    );
+    let p = |id: &str| {
+        spec("pitch")
+            .unwrap()
+            .params
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+    };
+    let pulse = click(100, 4800);
+    let bench = Bench::new(&pulse, own.clone())?;
+    let late = bench.latency()?;
+    let out = bench.play(4800, 128)?;
+    assert_eq!(out[100 + late], [1., 0.]);
+    assert_eq!(out[580 + late], [0., -1.]);
+    own.turn(p("link_fx"), 1.);
+    let together = Bench::new(&pulse, own.clone())?.play(4800, 67)?;
+    assert_eq!(together[100 + late], [1., -1.]);
+    own.turn(p("r_delay"), 30.);
+    own.turn(p("r_coarse"), -12.);
+    assert_eq!(own.value(p("delay")), 30.);
+    assert_eq!(own.value(p("r_delay")), 10.);
+    assert_eq!(own.value(p("coarse")), -12.);
+    assert_eq!(own.value(p("r_coarse")), 0.);
     Ok(())
 }
 #[test]

@@ -3,6 +3,42 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn alternate_filters_round_trip_and_ignore_invalid_preferences() -> Result<()> {
+    use brotools_engine::{MatchCriteria, MatchTime};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(FILE);
+    let mut studio = Studio::default();
+    studio.preferences.file = Some(file.clone());
+    let rules = MatchCriteria {
+        time: MatchTime::Within,
+        family: true,
+        rating: true,
+        name: false,
+    };
+    studio.keep_match_rules(rules);
+    let mut read = Preferences {
+        file: Some(file.clone()),
+        ..Default::default()
+    };
+    read.load(&mut Default::default(), &mut false, &mut Default::default());
+    assert_eq!(read.match_rules, rules);
+    let preset = dir.path().join("Dialog.json");
+    save_preset(&preset, &rules)?;
+    assert_eq!(load_preset::<MatchCriteria>(&preset)?, rules);
+    assert!(save_preset(&preset, &MatchCriteria::default()).is_err());
+    let mut newer = json!(rules);
+    newer["future"] = true.into();
+    std::fs::write(&preset, newer.to_string())?;
+    assert!(load_preset::<MatchCriteria>(&preset).is_err());
+    std::fs::write(
+        file,
+        json!({"editing":{"match_alternates":newer}}).to_string(),
+    )?;
+    read.load(&mut Default::default(), &mut false, &mut Default::default());
+    assert_eq!(read.match_rules, MatchCriteria::default());
+    Ok(())
+}
+#[test]
 fn rename_presets_keep_clip_order_and_isolate_bad_slots() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join(FILE);
