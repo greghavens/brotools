@@ -316,6 +316,24 @@ fn time_shift_trim_uses_the_clicked_edge_and_preserves_the_other_end() -> Result
         "{}",
         rig.studio.status
     );
+    rig.studio
+        .doc
+        .as_mut()
+        .unwrap()
+        .group_clips(&[0].into(), 0..30000, None)?;
+    rig.studio.tool = tools::Tool::Trim;
+    rig.studio.warps.tce = true;
+    rig.studio.preferences.usual.tce_shift = true;
+    let before = rig.studio.doc.clone();
+    rig.studio.run(Action::Edge(0, 1, TrimEnd, 25000))?;
+    rig.wait();
+    assert!(
+        rig.studio.status.contains("ungrouped"),
+        "{}",
+        rig.studio.status
+    );
+    assert_eq!(rig.studio.doc, before);
+    assert_eq!(rig.files(), ["Voice.wav"]);
     Ok(())
 }
 #[test]
