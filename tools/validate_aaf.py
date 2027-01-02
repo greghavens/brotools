@@ -559,9 +559,6 @@ def wide_fixture(root, linked, width, issue=None):
                 order[-1] = order[0]
             if issue == "zero":
                 order[-1] = 0
-            event = master.create_source_clip(order[0], start=start, length=length)
-            if issue == "conflict":
-                event["ChannelIDs"].value = [1]
             if (issue or "").startswith("inner"):
                 event = master.create_source_clip(1 if start else 2, start=start, length=length)
                 if issue == "inner_map":
@@ -569,6 +566,9 @@ def wide_fixture(root, linked, width, issue=None):
                 if issue == "inner_group":
                     event["MonoSourceSlotIDs"].value = [1, 2]
             else:
+                event = master.create_source_clip(order[0], start=start, length=length)
+                if issue == "conflict":
+                    event["ChannelIDs"].value = [1]
                 event["MonoSourceSlotIDs"].value = order
             seq.components.append(event)
         seq.components.append(f.create.Filler("sound", 2))
