@@ -2626,7 +2626,7 @@ fn matching_channels() -> Result<()> {
     let render = |doc: &Session| -> Result<Vec<[f32; 2]>> {
         let mut player = doc.audition(&project, &mut brotools_engine::MediaPool::default())?;
         player.play();
-        let mut audio = vec![[0.; 2]; 2550];
+        let mut audio = vec![[0.; 2]; 2600];
         player.render(&mut audio);
         Ok(audio)
     };
@@ -2659,6 +2659,12 @@ fn matching_channels() -> Result<()> {
         in_shape: Default::default(),
         out_shape: Default::default(),
     });
+    // A wider recording must never overwrite either tail or its neighbors.
+    let mut neighbor = doc.tracks[0].clips[0].clone();
+    for start in [2450, 2550] {
+        neighbor.start = start;
+        faded.tracks[0].clips.push(neighbor.clone());
+    }
     let list = find(&faded)?;
     let slot = |p: &Path| list.choices(0).find(|(_, path, _)| *path == p).unwrap().0;
     let original = faded.clone();
@@ -2676,8 +2682,18 @@ fn matching_channels() -> Result<()> {
     )?;
     let reference = render(&original)?;
     let output = render(&faded)?;
-    for i in 2510..2530 {
-        assert!((output[i][0] - 2. * reference[i][0]).abs() < 1e-6);
+    let parts = &faded.tracks[0].clips;
+    assert_eq!(&parts[3..], &original.tracks[0].clips[1..]);
+    assert_eq!(
+        (parts[1].start, parts[1].offset, parts[1].frames),
+        (2510, 40, 20)
+    );
+    for i in 2450..2600 {
+        if (2510..2530).contains(&i) {
+            assert!((output[i][0] - 2. * reference[i][0]).abs() < 1e-6);
+        } else {
+            assert_eq!(output[i], reference[i]);
+        }
     }
     matches.replace(&mut doc, &project, (0, 0), choice, &watch)?;
     let clip = &doc.tracks[0].clips[0];
