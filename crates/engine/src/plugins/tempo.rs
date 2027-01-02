@@ -360,6 +360,15 @@ impl Insert {
     }
     /// Another control has taken the place of this one for now.
     pub fn rests(&self, p: &Param) -> bool {
+        if self.plugin == "strip" {
+            match p.id {
+                "gate_hysteresis" => {
+                    return self.params.get("gate_ratio").is_none_or(|v| *v < 100.);
+                }
+                "output" => return self.params.get("fader_on").is_some_and(|v| *v <= 0.5),
+                _ => {}
+            }
+        }
         if self.plugin == "pitch" && matches!(p.id, "formant" | "r_formant") {
             return self.params.get("audio_type").is_none_or(|v| *v <= 0.5);
         }

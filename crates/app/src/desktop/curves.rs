@@ -209,10 +209,21 @@ impl Law {
             }
             _ => return None,
         };
+        let mut input = get("input").or(get("trim")).unwrap_or(0.);
+        let mut output = get("output").unwrap_or(0.);
+        if s.id == "strip" {
+            if !on("fader_on") {
+                output = 0.;
+            }
+            if on("fader_position") {
+                input += output;
+                output = 0.;
+            }
+        }
         Some(Self {
             stages,
-            input: get("input").or(get("trim")).unwrap_or(0.),
-            output: get("output").unwrap_or(0.),
+            input,
+            output,
             dry: get("dry").unwrap_or(0.) / 100.,
         })
     }
