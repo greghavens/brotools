@@ -12,6 +12,7 @@ mod foreign;
 mod harmonic;
 mod impulse;
 mod level;
+pub mod master_meter;
 mod motion;
 mod moves;
 mod notes;
