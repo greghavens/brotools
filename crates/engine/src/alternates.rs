@@ -33,7 +33,7 @@ pub struct Alternate<'a> {
     lane: &'a Track,
     target: usize,
     other: Option<Box<Alternate<'a>>>,
-    rate: u32,
+    session: &'a Session,
 }
 
 fn valid(c: &Clip) -> bool {
@@ -169,7 +169,7 @@ impl Session {
                     lane: &self.tracks[target[side]],
                     target: target[side],
                     other: None,
-                    rate: self.sample_rate,
+                    session: self,
                 };
                 let side = usize::from(at.0 == right);
                 let mut first = make(side);
@@ -220,15 +220,20 @@ impl Session {
             );
         }
         let family = self.playlists(at.0);
+        let duration = |clip: &Clip| {
+            clip.props.notes.as_ref().map(|n| {
+                let window = n.window_ticks();
+                window.end - window.start
+            })
+        };
         let original = guide.row();
         let mut out = vec![];
         let mut collect = |clip: &'a Clip, track: Option<&'a str>, start: Option<u64>| {
             if !valid(clip) || clip.holds_notes()!=guide.holds_notes()
                 || !rule.origin(guide,clip)
                 || (grouped && clip.frames!=guide.frames)
-                // A move across tempo changes can resize a note window. Only copy
-                // aligned clips so the destination cannot cover neighboring notes.
-                || (guide.holds_notes() && (track.is_none() || clip.start!=guide.start || clip.frames!=guide.frames))
+                // Equal tick windows can have different durations in samples.
+                || (guide.holds_notes() && (track.is_none() || duration(clip)!=duration(guide)))
                 || !rule.time.accepts(guide, start, clip.frames)
                 || (rule.rating
                     && (guide.props.rating.is_none() || guide.props.rating != clip.props.rating))
@@ -251,7 +256,7 @@ impl Session {
                 lane,
                 target: at.0,
                 other: None,
-                rate: self.sample_rate,
+                session: self,
             });
         };
         for (i, t) in self.tracks.iter().enumerate() {
@@ -311,10 +316,25 @@ impl Alternate<'_> {
         {
             return Err("the alternate has a different channel layout".into());
         }
+        let mut next = self.clip.clone();
+        if self.guide.holds_notes() {
+            let score = midi::Score::compile(self.session)?;
+            next.start = self.guide.start;
+            next.settle_ticks(&score)?;
+            let window = |clip: &Clip| clip.props.notes.as_ref().map(|n| n.window_ticks());
+            if next.start != self.guide.start
+                || next.frames != self.guide.frames
+                || window(&next) != window(self.guide)
+            {
+                return Err(
+                    "the MIDI alternate would extend outside the selected note window".into(),
+                );
+            }
+        }
         let end = self
             .guide
             .start
-            .checked_add(self.clip.frames)
+            .checked_add(next.frames)
             .filter(|x| *x <= LATEST)
             .ok_or("the alternate exceeds the timeline")?;
         if end > self.guide.end()
@@ -326,7 +346,7 @@ impl Alternate<'_> {
         {
             return Err("the longer take would overlap another clip".into());
         }
-        let mut next = self.clip.clone();
+
         if self
             .lane
             .clips
@@ -347,7 +367,7 @@ impl Alternate<'_> {
             if !next.holds_notes() {
                 for (file, _) in next.files() {
                     let (spec, frames) = wav::inspect(&parent(project).join(file))?;
-                    if frames_at(frames, spec.sample_rate, self.rate) < fades.end {
+                    if frames_at(frames, spec.sample_rate, self.session.sample_rate) < fades.end {
                         return Err(short.into());
                     }
                 }
