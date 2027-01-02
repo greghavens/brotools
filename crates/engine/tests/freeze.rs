@@ -2285,6 +2285,18 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
         b.doc = clean;
         let live = b.play(1.2)?;
         let loops = heard_in_loop(&b)?;
+        let after_seek = |b: &Bench| -> Result<Vec<Frame>> {
+            let mut player = b.doc.prepare(&b.project)?;
+            player.play();
+            player.render(&mut [[0.; 2]; 512]);
+            player.seek(12_345);
+            let late = player.latency();
+            let mut out = vec![[0.; 2]; 1024 + late];
+            player.render(&mut out);
+            Ok(out.split_off(late))
+        };
+        let sought = after_seek(&b)?;
+        assert!(sought.iter().flatten().any(|s| s.abs() > 0.01));
         // Before the direct track starts, even a muted pre-fader
         // source must reach the bus with its own pan.
         assert!(live[3200..4900].iter().any(|x| x[1].abs() > 0.01));
@@ -2299,6 +2311,7 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
         b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
         assert!(b.doc.tracks[0].routing.output.is_none());
         assert_eq!(b.doc.tracks[0].routing.sends.len(), 1);
+        alike(&sought, &after_seek(&b)?);
         alike(&live, &b.play(1.2)?);
         alike(&loops, &heard_in_loop(&b)?);
     }
