@@ -296,9 +296,16 @@ pub(super) fn under(doc: &Session, tracks: &BTreeSet<usize>, at: u64) -> BTreeMa
         let here = clips.filter(|(_, c)| c.start <= at && at < end(c));
         let (_, top) = here.max_by_key(|(n, c)| (c.props.layer, *n))?;
         let plain = !top.muted && !top.props.lock.edit && top.props.groups.is_empty();
-        // One that is stretched while it plays has no file of its own.
-        let live = top.props.warp.iter().any(|w| w.live.is_some());
-        let plain = plain && !live;
+        let plain = plain
+            && top.props.warp.as_ref().is_none_or(|w| {
+                w.live.is_none()
+                    || (!top.props.lock.time
+                        && top.props.channel.is_none()
+                        && top.props.notes.is_none()
+                        && doc.linked([t]).len() == 1
+                        && doc.tracks[t].frozen.is_none()
+                        && doc.tracks[t].props.elastic == Some(w.how))
+            });
         plain.then(|| top.clone())
     };
     let place = |c: &Clip| (c.start, c.frames, c.offset);
@@ -400,6 +407,7 @@ fn widest(a: Depth, b: Depth) -> Depth {
 /// Writes the recording of `old` with what `new` plays of the take in its
 /// place, and returns `old` playing that. It reaches as far as the take does.
 pub(super) fn weave(
+    session: Option<&Session>,
     old: &Clip,
     new: &Clip,
     take: &TrackTake,
@@ -408,6 +416,43 @@ pub(super) fn weave(
 ) -> Result<(Clip, Made)> {
     if new.start < old.start || new.start >= end(old) {
         return Err("it began beside the clip".into());
+    }
+    if old
+        .props
+        .warp
+        .as_ref()
+        .is_some_and(|warp| warp.live.is_some())
+    {
+        let mut scratch = session.ok_or("missing stretch session")?.clone();
+        let t = take.track;
+        scratch.tracks[t].clips = vec![old.clone()];
+        scratch.tracks[t].props.real_time = false;
+        let _temporary = Made {
+            files: scratch.process_clips(
+                project,
+                &mut Default::default(),
+                &[(t, 0)],
+                reserved,
+                &Default::default(),
+            )?,
+            ..Default::default()
+        };
+        let rendered = &scratch.tracks[t].clips[0];
+        if rendered
+            .props
+            .warp
+            .as_ref()
+            .is_none_or(|warp| warp.live.is_some())
+            || rendered.media == old.media
+            || (rendered.start, rendered.offset, rendered.frames)
+                != (old.start, old.offset, old.frames)
+        {
+            return Err("the stretch could not be printed in place".into());
+        }
+        let (clip, mut made) = weave(None, rendered, new, take, project, reserved)?;
+        // This recording uses output time. Other clips retain their source map.
+        made.layout = None;
+        return Ok((clip, made));
     }
     let root = project.parent().unwrap_or(Path::new(""));
     let (mut before, mut fresh) = (Sides::open(root, old)?, Sides::open(root, new)?);
