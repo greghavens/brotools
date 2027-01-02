@@ -1098,8 +1098,33 @@ fn verify_hosted_append(counts: &[usize], target: usize) -> Result<()> {
     plugs.still(true);
     assert!(desk.studio.hosted_append(&append).is_none());
     plugs.still(false);
-    if counts.len() == 1 {
-        assert!(desk.studio.hosted_append(&append).is_some());
+    assert!(desk.studio.hosted_append(&append).is_some());
+    let mut delayed = append.clone();
+    delayed.tracks[target].inserts[count] = Insert::new("limiter");
+    assert!(desk.studio.hosted_append(&delayed).is_none());
+    if counts.len() == 2 {
+        let other = 1 - target;
+        let mut altered = append.clone();
+        altered.tracks[other].inserts[0].bypass = true;
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[other].inserts.push(Insert::new("trim"));
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[other].routing.output = Some("Bus".into());
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[other].props.delay.offset = 1;
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[other].props.input_only.0 = true;
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.compensate(false);
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[2].inserts.push(Insert::new("trim"));
+        assert!(desk.studio.hosted_append(&altered).is_none());
     }
     if count > 1 {
         let mut altered = append.clone();
