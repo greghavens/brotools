@@ -175,7 +175,9 @@ pub mod video;
 pub use video::{Cut, Shot, Video};
 mod warped;
 mod wav;
-pub use editor::{History, MediaPool, Mixer, Reserved, Step, replace_file, replace_keeping};
+pub use editor::{
+    History, MediaPool, Mixer, Reserved, Step, replace_file, replace_keeping, replace_wav,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
