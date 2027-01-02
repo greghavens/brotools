@@ -186,7 +186,7 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
         }
     }
     std::fs::write(neighbor.join("Data/second.bin"), b"second")?;
-    // A third entry uses a forwarding index. Both hops are relative
+    // A third entry uses nested indexes. All links are relative
     // to the document that contains the link, including the media path.
     let manifest = neighbor.join("manifest.ttl");
     let bank_text = std::fs::read_to_string(&manifest)?;
@@ -203,7 +203,15 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     std::fs::create_dir_all(deep.join("Data"))?;
     std::fs::write(
         neighbor.join("Banks/contents.ttl"),
-        link.replace("neighbor.ttl", "Tones/deep.ttl"),
+        link.replace("neighbor.ttl", "group.ttl"),
+    )?;
+    std::fs::write(
+        neighbor.join("Banks/group.ttl"),
+        link.replace("neighbor.ttl", "Tones/list.ttl"),
+    )?;
+    std::fs::write(
+        deep.join("list.ttl"),
+        link.replace("neighbor.ttl", "deep.ttl"),
     )?;
     let choice = std::fs::read_to_string(neighbor.join("neighbor.ttl"))?
         .replace("urn:test:neighbor", "urn:test:deep")
@@ -290,8 +298,8 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     let at = soft
         .iter()
         .position(|p| p.name == "Deep preset")
-        .ok_or("missing two-hop preset")?;
-    let deep = soft.remove(at).state.ok_or("missing two-hop state")?;
+        .ok_or("missing nested preset")?;
+    let deep = soft.remove(at).state.ok_or("missing nested state")?;
     let path = b"Tables.lv2/Banks/Tones/Data/tone.bin";
     assert!(deep.0.starts_with(b"LV2\x02"));
     assert!(deep.0.windows(path.len()).any(|s| s == path));
@@ -379,6 +387,8 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     );
     for file in [
         "Banks/contents.ttl",
+        "Banks/group.ttl",
+        "Banks/Tones/list.ttl",
         "Banks/Tones/deep.ttl",
         "Banks/Tones/Data/tone.bin",
     ] {
