@@ -436,6 +436,25 @@ impl Shelf {
             if let Some((_, params)) = self.defaults.get(s.id) {
                 list.push(Preset::made(USER, params.clone()));
             }
+            if s.id == "tuner" {
+                let tunings: &[(&str, &[u8])] = &[
+                    ("Guitar Standard", &[40, 45, 50, 55, 59, 64]),
+                    ("Guitar Drop D", &[38, 45, 50, 55, 59, 64]),
+                    ("Guitar Open D", &[38, 45, 50, 54, 57, 62]),
+                    ("Bass Standard", &[28, 33, 38, 43]),
+                    ("Violin", &[55, 62, 69, 76]),
+                    ("Cello", &[36, 43, 50, 57]),
+                    ("Ukulele", &[67, 60, 64, 69]),
+                ];
+                for &(name, notes) in tunings {
+                    let mut params =
+                        Params::from([("chrm".into(), 0.), ("target".into(), f32::from(notes[0]))]);
+                    for (n, key) in notes.iter().enumerate() {
+                        params.insert(format!("in{:02}", n + 1), f32::from(*key));
+                    }
+                    list.push(Preset::made(name, params));
+                }
+            }
             let mut left = MOST;
             if let Some(folder) = session {
                 let folder = folder.join(FOLDER).join(s.id);
@@ -652,6 +671,32 @@ pub(super) fn reshapes(s: &Spec, from: &Insert, to: &Params) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tuner_targets_and_reference_return_with_the_preset() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut shelf = Shelf::at(dir.path());
+        let s = spec("tuner").unwrap();
+        let mut params = shelf
+            .list(s, None)
+            .iter()
+            .find(|p| p.name == "Guitar Drop D")
+            .unwrap()
+            .params
+            .clone();
+        assert_eq!((params["in01"], params["in06"]), (38., 64.));
+        params.insert("a440".into(), 442.);
+        params.insert("in06".into(), 62.);
+        params.insert("mode".into(), 1.);
+        shelf.save_as(s, "Double Drop D", &params, None)?;
+        let mut fresh = Shelf::at(dir.path());
+        let preset = fresh
+            .list(s, None)
+            .iter()
+            .find(|p| p.name == "Double Drop D")
+            .unwrap();
+        assert_eq!(preset.params, params);
+        Ok(())
+    }
     #[test]
     fn drum_files_keep_patterns_when_locked_imported_and_compared() -> Result<()> {
         let dir = tempfile::tempdir()?;

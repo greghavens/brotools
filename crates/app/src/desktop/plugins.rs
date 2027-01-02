@@ -8,6 +8,7 @@ use faces::{Face, TALLEST};
 use presets::{Origin, Params, Preset, Shelf};
 use skin::*;
 use window::plate;
+mod tuner;
 
 /// The strip with the track, the settings and the switches.
 /// With the row of the key input and of what it stands in for.
@@ -168,6 +169,7 @@ pub(super) struct Rack {
     tall: bool,
     /// What it shows of the drum machine.
     drums: drum_steps::Shown,
+    tuner: tuner::Panel,
     /// Deepest recent gain reduction, falling back between updates.
     meter: f32,
     /// The running processor the meter belongs to.
@@ -879,7 +881,15 @@ impl Studio {
             true => self.ears.controls(rack.track),
             false => playing.and_then(|all| all.get(rack.track)),
         };
-        rack.listen(lane.and_then(|l| l.get(rack.slot)?.as_deref()));
+        let live = lane.and_then(|l| l.get(rack.slot)?.as_deref());
+        rack.listen(live);
+        let tunes = insert.as_ref().is_some_and(|i| i.plugin == "tuner");
+        if tunes {
+            rack.tuner.listen(
+                ctx,
+                live.filter(|_| !self.paused || self.ears.hears(rack.track)),
+            );
+        }
         let s = insert.as_ref().filter(|i| i.hardware.is_none());
         let s = s.and_then(|i| spec(&i.plugin));
         let face = s.map(Face::new);
@@ -892,7 +902,11 @@ impl Studio {
             _ => 96.,
         };
         let bare = vec2(HEADER.x, bare);
-        let inside = face.as_ref().map_or(bare, |f| f.size);
+        let inside = if tunes {
+            vec2(632., 300.)
+        } else {
+            face.as_ref().map_or(bare, |f| f.size)
+        };
         let plugs = self.hosts.plugs().cloned();
         let files = s.is_some_and(|s| s.impulse);
         let drums = s.is_some_and(|s| s.id == "drums");
@@ -978,6 +992,10 @@ impl Studio {
                 let high = ui.available_height().min(inside.y);
                 rest.max_height(high).show(ui, |ui| {
                     wish = match (&face, s, next.as_mut()) {
+                        (_, Some(s), Some(insert)) if tunes => {
+                            look.rack.tuner.show(ui, s, insert);
+                            None
+                        }
                         (_, _, Some(insert)) if drums && look.rack.drums.steps => {
                             steps = drum_steps::grid(ui, insert, look.rack.drums).or(steps.take());
                             None
@@ -2448,6 +2466,23 @@ mod tests {
         desk.key(egui::Key::Enter);
         desk.frame(vec![]);
         assert_eq!(desk.insert().params["freq"], 8_000.);
+        Ok(())
+    }
+    #[test]
+    fn tuner_locks_to_a_note_and_loads_alternate_tunings() -> Result<()> {
+        let mut desk = Desk::new(&["tuner"])?;
+        desk.click("F#4");
+        assert_eq!(desk.insert().params["target"], 66.);
+        assert_eq!(desk.insert().params["auto"], 0.);
+        desk.click("Strobe");
+        assert_eq!(desk.insert().params["mode"], 1.);
+        desk.click("…");
+        desk.click("Guitar Drop D");
+        desk.click("Done");
+        assert_eq!(desk.insert().params["chrm"], 0.);
+        assert_eq!(desk.insert().params["in01"], 38.);
+        desk.click("B3");
+        assert_eq!(desk.insert().params["target"], 59.);
         Ok(())
     }
     #[test]

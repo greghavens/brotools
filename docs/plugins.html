@@ -112,7 +112,7 @@
 <dt><a href="#modulation">Modulation</a></dt><dd><a href="#bro-chorus">Chorus</a>, <a href="#bro-flanger">Flanger</a>, <a href="#bro-ensemble">Ensemble</a>, <a href="#bro-modular">Modular</a>, <a href="#bro-ladder">Ladder</a>, <a href="#bro-phaser">Phaser</a>, <a href="#bro-rotor">Rotor</a></dd>
 <dt><a href="#harmonic">Harmonic</a></dt><dd><a href="#bro-drive">Drive</a>, <a href="#bro-lo-fi">Lo-Fi</a>, <a href="#bro-tape">Tape</a>, <a href="#bro-preamp">Preamp</a>, <a href="#bro-amp">Amp</a>, <a href="#bro-warmth">Warmth</a>, <a href="#bro-rectifier">Rectifier</a></dd>
 <dt><a href="#utility">Utility</a></dt><dd><a href="#bro-trim">Trim</a>, <a href="#bro-signal">Signal</a>, <a href="#bro-dither">Dither</a>, <a href="#bro-note-stack">Note Stack</a>, <a href="#bro-pitch-control">Pitch Control</a>, <a href="#bro-velocity-control">Velocity Control</a></dd>
-<dt><a href="#pitch">Pitch</a></dt><dd><a href="#bro-shifter">Shifter</a>, <a href="#bro-pitch">Pitch</a></dd>
+<dt><a href="#pitch">Pitch</a></dt><dd><a href="#bro-shifter">Shifter</a>, <a href="#chromatic-tuner">Chromatic Tuner</a>, <a href="#bro-pitch">Pitch</a></dd>
 <dt><a href="#spatial">Spatial</a></dt><dd><a href="#bro-width">Width</a>, <a href="#bro-auto-pan">Auto Pan</a>, <a href="#bro-down-mixer">Down Mixer</a></dd>
 <dt><a href="#instruments">Instruments</a></dt><dd><a href="#bro-click">Click</a>, <a href="#bro-grand">Grand</a>, <a href="#bro-layers">Layers</a>, <a href="#bro-solo">Solo</a>, <a href="#bro-drums">Drums</a>, <a href="#bro-organ">Organ</a></dd>
 </dl>
@@ -873,6 +873,11 @@
 </tbody></table>
 </section>
 <section class="plug">
+<h3 id="chromatic-tuner"><a href="#chromatic-tuner">Chromatic Tuner</a></h3>
+<p>Choose <strong>Pitch → Chromatic Tuner</strong> on an insert. Play one clear note through the track or monitor its input. By default the tuner passes audio through unchanged. It measures the louder side and displays frequency and cents relative to the nearest note. It provides tuning guidance without correcting pitch.</p>
+<p>Set the A4 reference in Hz, initially 440. The needle shows up to 50 cents either way. Turn on <strong>Strobe</strong> for stripes that move left when flat, right when sharp and stop when in tune. Click a note to lock the target. Select <strong>Auto</strong> to resume detection.</p>
+<p>Choose an instrument tuning from the settings list or turn off <strong>Chromatic</strong> and select <strong>Edit notes</strong>. Enter up to twelve targets from A0 to G7, such as Eb2 or F#4. Type <kbd>--</kbd> to clear a slot. Save the settings as a preset. <strong>Single octave</strong> treats octaves as the same note. <strong>Flats</strong> changes the spelling.</p>
+<p>For a comparison tone, start at a low level. Choose Sine or Triangle, then click a note to hear it or click again to stop. Audible modulates the input with the selected tone. A playing tone replaces the normal output of this insert. Stop it before recording downstream or bouncing.</p>
 <h3 id="bro-pitch"><a href="#bro-pitch">Bro Pitch</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-pitch-1200.webp" srcset="img/plugin-bro-pitch-600.webp 600w, img/plugin-bro-pitch-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="822" alt="Bro Pitch on the harmony, 8 cents up and 20 ms late, with 50% mix." loading="lazy"></figure>
 <p>Shifts the pitch by up to two octaves either way, with fine tuning, delay and feedback. A longer <strong>Grain</strong> suits low notes, a shorter one fast parts. With feedback, every repeat is shifted once more.</p>

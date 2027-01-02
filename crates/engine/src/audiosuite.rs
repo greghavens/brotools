@@ -232,7 +232,7 @@ impl Share<'_> {
 /// Whether a plug-in turns audio into audio by itself. Others need the notes
 /// or beats of the session, or a sound file.
 pub fn suits(spec: &Spec) -> bool {
-    spec.role == plugins::Role::Audio && !spec.impulse
+    spec.role == plugins::Role::Audio && !spec.impulse && spec.id != "tuner"
 }
 
 /// Effects that ring on, which can also be printed backwards.

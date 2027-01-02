@@ -6,8 +6,8 @@ use std::ops::Range;
 /// Compare a fixed span against delayed copies, choosing the first strong
 /// minimum of the cumulative mean normalized squared difference. Interpolate
 /// the lag between samples before rounding it to a semitone.
-fn key(data: &[f32], rate: f32) -> Option<u8> {
-    let longest = (rate / 55.).ceil() as usize;
+pub(crate) fn frequency(data: &[f32], rate: f32, low: f32) -> Option<f32> {
+    let longest = (rate / low).ceil() as usize;
     let width = data.len().checked_sub(longest + 1)?;
     if width < longest {
         return None;
@@ -28,14 +28,18 @@ fn key(data: &[f32], rate: f32) -> Option<u8> {
         };
         if b < 0.16 && b < a && b <= c && delay > 3 {
             let lag = (delay - 1) as f32 + 0.5 * (a - c) / (a + c - 2. * b);
-            let hz = rate / lag;
-            return (54.5..=1650.)
-                .contains(&hz)
-                .then(|| (69. + 12. * (hz / 440.).log2()).round() as u8);
+            return Some(rate / lag);
         }
         (a, b) = (b, c);
     }
     None
+}
+
+fn key(data: &[f32], rate: f32) -> Option<u8> {
+    let hz = frequency(data, rate, 55.)?;
+    (54.5..=1650.)
+        .contains(&hz)
+        .then(|| (69. + 12. * (hz / 440.).log2()).round() as u8)
 }
 
 #[derive(Default)]

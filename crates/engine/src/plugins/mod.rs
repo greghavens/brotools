@@ -22,6 +22,7 @@ mod space;
 mod synth;
 mod tempo;
 mod tools;
+mod tuner;
 mod vintage;
 use super::{Frame, Result, routing::TILE};
 pub(crate) use beats::sequenced;
@@ -491,13 +492,14 @@ pub struct Live {
     bypass: AtomicBool,
     values: Box<[AtomicU32]>,
     reduction: AtomicU32,
+    tuning: Option<tuner::Meter>,
     /// Which controls go by their points if they have any, and the bypass last.
     rides: Box<[AtomicBool]>,
     /// The controls of a plug-in of others that `values` are for.
     others: Box<[u32]>,
 }
 impl Live {
-    fn new(insert: &Insert, spec: &'static Spec) -> Self {
+    fn new(insert: &Insert, spec: &'static Spec, rate: u32) -> Self {
         Self {
             spec,
             bypass: AtomicBool::new(insert.bypass),
@@ -505,6 +507,7 @@ impl Live {
                 .map(|v| AtomicU32::new(v.to_bits()))
                 .collect(),
             reduction: AtomicU32::new(0),
+            tuning: (spec.id == "tuner").then(|| tuner::Meter::new(rate)),
             rides: Self::ridden(insert, spec, &insert.others())
                 .map(AtomicBool::new)
                 .collect(),
@@ -550,6 +553,10 @@ impl Live {
         {
             own.store(rides, Release);
         }
+    }
+    /// UI thread only. Number of input frames published and detected pitch in Hz.
+    pub fn tuning(&self) -> Option<(usize, Option<f32>)> {
+        self.tuning.as_ref().map(tuner::Meter::read)
     }
     /// Largest gain reduction in dB since the last call.
     pub fn take_reduction(&self) -> f32 {
@@ -918,7 +925,7 @@ impl Rack {
                 *keys += 1;
                 *keys - 1
             });
-            let live = Arc::new(Live::new(insert, spec));
+            let live = Arc::new(Live::new(insert, spec, rate));
             controls.push(Some(live.clone()));
             let own = process.latency();
             debug_assert_eq!(own, insert.latency(spec, rate));
@@ -1673,6 +1680,9 @@ impl Slot {
         let held = &mut self.held[..audio.len()];
         for (h, x) in held.iter_mut().zip(audio.iter()) {
             *h = self.dry.step(*x);
+        }
+        if let Some(meter) = &self.live.tuning {
+            meter.capture(audio);
         }
         let reduction = match beside {
             Some(beside) => self.process.run_linked(audio, beside),
