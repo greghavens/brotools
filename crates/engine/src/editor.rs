@@ -326,10 +326,11 @@ impl Mixer {
         }
     }
     /// Mean absolute change per sample on both sides of the last metered block.
-    pub fn saturation(&self, i: usize) -> f32 {
-        self.0
-            .get(i)
-            .map_or(0., |strip| f32::from_bits(strip.saturation.load(Relaxed)))
+    /// Returns zero until another block arrives.
+    pub fn take_saturation(&self, i: usize) -> f32 {
+        self.0.get(i).map_or(0., |strip| {
+            f32::from_bits(strip.saturation.swap(0, Relaxed))
+        })
     }
     pub(super) fn show_saturation(&self, i: usize, amount: f32) {
         self.0[i].saturation.store(amount.to_bits(), Relaxed);
