@@ -1211,8 +1211,8 @@ impl Studio {
             && (!self.rack.editing_chain
                 || Self::native_chain(&doc)
                 || self.rack.serial_chain && self.ready_chain(&doc));
-        let append = if carry && self.rack.serial_chain {
-            self.hosted_append(&doc)
+        let hosted_edit = if carry && self.rack.serial_chain {
+            self.hosted_edit(&doc)
         } else {
             None
         };
@@ -1364,8 +1364,8 @@ impl Studio {
                     .is_ok_and(|(p, _)| self.rack.serial_chain || p.ready())
         });
         // Keep serial follow unless every hosted effect has independent
-        // clients and the prepared player preserves their combined delay.
-        if let (Some(chain), Some(Ok((player, _)))) = (append, &next)
+        // clients and the prepared player preserves the longest path delay.
+        if let (Some(chain), Some(Ok((player, _)))) = (hosted_edit, &next)
             && chain.independent(player)
         {
             self.rack.serial_chain = false;
