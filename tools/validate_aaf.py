@@ -854,6 +854,86 @@ class RoundTrip(unittest.TestCase):
                 self.assertIn(expected, result.stderr)
                 self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
 
+    def test_paired_pcm(self):
+        # One interleaved stereo file slot, two sparse mono master slots.
+        for width, issue in [(n, mode) for n in (2, 3, 4) for mode in ("normal", "reverse")] + [
+                (2, mode) for mode in ("missing", "duplicate", "trim", "wrong_slot", "order",
+                                       "physical", "sequence", "linked", "mono", "source", "empty")]:
+            with self.subTest(width=width, issue=issue), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                media, source = fixture(root, issue == "linked", 1 if issue == "mono" else 2, width)
+                with aaf2.open(str(source), "rw") as f:
+                    master = next(iter(f.content.mastermobs()))
+                    left = master.slots[0]
+                    file = left.segment.mob
+                    right = master.create_timeline_slot(48000, slot_id=17)
+                    if issue == "source":
+                        other = f.create.MasterMob("Other")
+                        f.content.mobs.append(other)
+                        file = other.import_audio_essence(str(media)).segment.mob
+                    right.segment = file.create_source_clip(file.slots[0].slot_id,
+                                                            start=0 if issue == "trim" else 1, length=6)
+                    left.segment["ChannelIDs"].value = [1]
+                    if issue != "missing":
+                        right.segment["ChannelIDs"].value = [1 if issue == "duplicate" else 2]
+                    if issue == "physical":
+                        right["PhysicalTrackNumber"].value = 1
+                    if issue == "sequence":
+                        file.descriptor["SequenceOffset"].value = 1
+                    comp = next(iter(f.content.compositionmobs()))
+                    order = [17, left.slot_id] if issue == "reverse" else [left.slot_id, 17]
+                    if issue == "wrong_slot":
+                        order[1] = 18
+                    if issue == "empty":
+                        # The first slot resolves to channel 1 of the stereo
+                        # recording; the second resolves to zero recordings.
+                        comp.usage = "Usage_TopLevel"
+                        lower = f.create.CompositionMob("Sparse")
+                        lower.usage = "Usage_LowerLevel"
+                        f.content.mobs.append(lower)
+                        first = lower.create_timeline_slot(48000, slot_id=left.slot_id)
+                        first.segment = master.create_source_clip(left.slot_id, start=0, length=6)
+                        gap = lower.create_sound_slot(48000)
+                        gap.slot_id = 17
+                        gap.segment.components.append(f.create.Filler("sound", 6))
+                        gap.segment.length = 6
+                    for event in list(comp.slots[0].segment.components)[1:3]:
+                        if issue == "empty":
+                            event["SourceID"].value = lower.mob_id
+                        event["SourceMobSlotID"].value = 17 if issue == "order" else order[0]
+                        event["MonoSourceSlotIDs"].value = order
+                    # Keep an unselected reference to the original recording.
+                    whole = master.create_timeline_slot(48000, slot_id=23)
+                    whole.segment = left.segment.mob.create_source_clip(1, start=1, length=6)
+                    comp.slots[2].segment["SourceMobSlotID"].value = 23
+                before = {p.name: p.read_bytes() for p in root.iterdir()}
+                dest = root / "new"
+                result = convert(source, dest)
+                if issue not in ("normal", "reverse"):
+                    self.assertNotEqual(result.returncode, 0)
+                    if issue == "empty":
+                        self.assertIn("channel selection requires continuous edits", result.stderr)
+                    self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((dest / "Source.aaf").read_bytes(), before[source.name])
+                report = json.loads((dest / "Import.json").read_bytes())
+                assets = report["assets"]
+                self.assertEqual(len(assets), 2 if issue == "reverse" else 1)
+                self.assertEqual((dest / assets[0]["path"]).read_bytes(), before[media.name])
+                clips = report["timeline"]["tracks"][0]["clips"]
+                self.assertEqual([(c["start"], c["offset"], c["frames"]) for c in clips],
+                                 [(3, 2, 3), (6, 1, 1)])
+                source.unlink()
+                media.unlink()
+                out = root / "out.wav"
+                result = run("render", dest / "Session.brotools", out)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                data = out.read_bytes()
+                samples = list(struct.iter_unpack("<ff", data[data.index(b"data") + 8:]))
+                values = [2, 3, 4, 2, -4, -5, -2, 0, 0] if issue == "reverse" else [2, 3, 4, 8, 4, 5, 2, 0, 0]
+                self.assertEqual(samples, [(n / 16, -n / 16) for n in values])
+
     def test_terminal_mappings(self):
         for linked in (False, True):
             for width in (1, 2):
