@@ -12,31 +12,34 @@ pub const LONGEST: usize = 8_192;
 /// asked for, so it is not reported as latency.
 pub struct Adjuster {
     lines: [Line; 2],
-    late: usize,
-    level: f64,
+    late: [usize; 2],
+    level: [f64; 2],
     rate: f64,
 }
 impl Adjuster {
     pub fn new(rate: f64) -> Self {
         Self {
             lines: [Line::new(LONGEST), Line::new(LONGEST)],
-            late: 0,
-            level: 1.,
+            late: [0; 2],
+            level: [1.; 2],
             rate,
         }
     }
 }
 impl Process for Adjuster {
-    // delay, gain, invert
+    // The first three values still apply to both sides of an older session.
     fn set(&mut self, p: &[f32]) {
-        self.late = p[0].round() as usize;
-        self.level = gain(p[1].into()) * if p[2] > 0.5 { -1. } else { 1. };
+        let right = if p[3] > 0.5 { &p[4..] } else { p };
+        for (ch, values) in [p, right].into_iter().enumerate() {
+            self.late[ch] = values[0].round() as usize;
+            self.level[ch] = gain(values[1].into()) * if values[2] > 0.5 { -1. } else { 1. };
+        }
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         for f in audio {
-            for (line, x) in self.lines.iter_mut().zip(f) {
+            for (ch, (line, x)) in self.lines.iter_mut().zip(f).enumerate() {
                 line.push((*x).into());
-                *x = narrow(line.tap(self.late) * self.level);
+                *x = narrow(line.tap(self.late[ch]) * self.level[ch]);
             }
         }
         0.
@@ -45,7 +48,7 @@ impl Process for Adjuster {
         self.lines.iter_mut().for_each(Line::reset);
     }
     fn tail(&self) -> f64 {
-        self.late as f64 / self.rate
+        self.late[0].max(self.late[1]) as f64 / self.rate
     }
 }
 
