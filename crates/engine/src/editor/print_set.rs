@@ -92,15 +92,14 @@ pub fn replace_print_set(
     identities.sort();
     let digest = assets::sha256(&serde_json::to_vec(&identities)?);
     let backup = folder.with_file_name(format!("{label}-backup-{digest}"));
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    {
+    let created = {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(&backup)
-        .map_err(|e| format!("Cannot create {} ({e})", backup.display()))?;
+        fs::DirBuilder::new().mode(0o700).create(&backup)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(&backup);
+    created.map_err(|e| format!("Cannot create {} ({e})", backup.display()))?;
     let mut staged = Vec::new();
     let install = (|| -> Result<()> {
         for (p, (name, _)) in patches.iter().zip(&original) {
