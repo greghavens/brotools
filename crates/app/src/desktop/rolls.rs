@@ -134,7 +134,7 @@ impl Studio {
             let press = ui.interact(value, id.with("amount"), egui::Sense::click());
             let ink = if on { skin::NUMBER } else { skin::NUMBER_DIM };
             write(ui, value, 11., ink, &shown);
-            press.widget_info(|| {
+            super::skin::describe(&press, || {
                 let words = format!("{name} amount");
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, words)
             });
