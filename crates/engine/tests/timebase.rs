@@ -368,8 +368,8 @@ fn reclock_matches_picture_without_moving_it_or_the_source() -> Result<()> {
     let picture = doc.video.as_ref().unwrap().clips[0].since(25, 48000);
     assert_eq!(picture, 48048);
     assert_eq!(doc.tracks[0].gain_points[0].frame, picture);
-    for t in 0..2 {
-        assert_eq!(doc.tracks[t].clips[0].frames, 96096);
+    for track in &doc.tracks[..2] {
+        assert_eq!(track.clips[0].frames, 96096);
     }
     let score = Score::compile(&doc)?;
     assert_eq!(score.frame_at_tick(960)?, picture);
