@@ -274,7 +274,9 @@ fn faced(
     own: Option<C>,
 ) -> egui::Response {
     let press = ui.interact(at, ui.id().with(id), egui::Sense::click());
-    press.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, id));
+    super::skin::describe(&press, || {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, id)
+    });
     let face = match own {
         Some(own) => own,
         None if press.hovered() => FACE_OVER,
