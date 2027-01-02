@@ -1838,6 +1838,13 @@ pub static CATALOG: &[Spec] = &[
         role: Role::Notes,
         ..PLAIN
     },
+    Spec {
+        id: "balance",
+        name: "Bro Balance",
+        params: &[knob("position", "Position", -1., 1., 0., "")],
+        make: |_, _| Box::new(eq::Balance::new()),
+        ..PLAIN
+    },
 ];
 
 /// Where controls of a new insert stand, if not at their default. Inserts only keep what
