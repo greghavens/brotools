@@ -333,17 +333,23 @@ fn overwrite_a_time_range_only_inside_one_print() {
     }
     let count = rig.files().len();
     rig.select(range.clone());
-    let doc = rig.studio.doc.as_mut().unwrap();
-    doc.loose.push(row[1].clone());
-    rig.render();
-    assert!(
-        rig.studio.status.contains("unshared"),
-        "{}",
-        rig.studio.status
-    );
-    assert_eq!(rig.files().len(), count);
-    assert_eq!(std::fs::read(&path).unwrap(), changed);
-    rig.studio.doc.as_mut().unwrap().loose.pop();
+    let alias = rig.dir.path().join("Alias.wav");
+    std::fs::hard_link(&path, &alias).unwrap();
+    for media in [row[1].media.clone(), path.clone(), alias.clone()] {
+        let mut extra = row[1].clone();
+        extra.media = media;
+        rig.studio.doc.as_mut().unwrap().loose.push(extra);
+        rig.render();
+        assert!(
+            rig.studio.status.contains("unshared"),
+            "{}",
+            rig.studio.status
+        );
+        assert_eq!(rig.files().len(), count + 1);
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        rig.studio.doc.as_mut().unwrap().loose.pop();
+    }
+    std::fs::remove_file(alias).unwrap();
     picker::ANSWER.set(Some(rfd::MessageDialogResult::Cancel));
     rig.render();
     assert_eq!(rig.studio.doc.as_ref(), Some(&prior));
