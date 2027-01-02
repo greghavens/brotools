@@ -678,6 +678,48 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
     assert_eq!(restore(uri, key, &saved)?, absolute_path(&bank)?);
     assert!(restore("urn:other", key, &saved).is_err());
     assert!(restore(uri, "urn:other", &saved).is_err());
+    // A separate preset file must be tied to the same manifest subject.
+    let manifest = bank.join("manifest.ttl");
+    let sheet = bank.join("tone.ttl");
+    let index = r#"<urn:test:bank> a <http://lv2plug.in/ns/ext/presets#Preset> ;
+      <http://lv2plug.in/ns/lv2core#appliesTo> <urn:test:unit> ;
+      <http://www.w3.org/2000/01/rdf-schema#seeAlso> <tone.ttl> ."#;
+    fs::write(&sheet, declaration)?;
+    fs::write(&manifest, index)?;
+    let indirect = AssetBudget::default()
+        .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+        .ok_or("missing separate preset declaration")?;
+    assert_eq!(restore(uri, key, &indirect)?, absolute_path(&bank)?);
+    assert!(restore(uri, key, &saved).is_err());
+    for invalid in [
+        declaration.replace("urn:test:bank", "urn:test:another"),
+        declaration.replace(uri, "urn:test:another"),
+        declaration.replace("Media/tone.wav", "../Media/tone.wav"),
+        format!("{declaration}\n# different"),
+        format!("{declaration}\n{index}"),
+    ] {
+        fs::write(&sheet, invalid)?;
+        assert!(restore(uri, key, &indirect).is_err());
+    }
+    fs::write(&sheet, declaration)?;
+    for invalid in [
+        index.replace("tone.ttl", "../tone.ttl"),
+        index.replace("tone.ttl", "tone.ttl>, <other.ttl"),
+        index.replace(uri, "urn:test:another"),
+        format!("{index}\n# different"),
+    ] {
+        fs::write(&manifest, invalid)?;
+        assert!(restore(uri, key, &indirect).is_err());
+    }
+    fs::write(&manifest, index)?;
+    let mut limit = AssetBudget {
+        files: 2,
+        bytes: 1 << 20,
+    };
+    assert!(limit.resolve_preset(&plugin, uri, key, &indirect).is_err());
+    fs::remove_file(&sheet)?;
+    assert!(restore(uri, key, &indirect).is_err());
+    fs::write(&manifest, declaration)?;
     for path in [
         "",
         "../Bank.lv2/Media/tone.wav",
@@ -694,7 +736,6 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
         let malformed = [&saved[..SIBLING.len() + 64], path.as_bytes()].concat();
         assert!(restore(uri, key, &malformed).is_err());
     }
-    let manifest = bank.join("manifest.ttl");
     for changed in [
         declaration.replace(uri, "urn:different"),
         declaration.replace(key, "urn:different"),
