@@ -269,6 +269,8 @@ impl Session {
             let out = self.tracks.iter().position(|t| &t.name == name)?;
             let destination = self.source(out).ok()?;
             if out == bus
+                || destination.routing.output.is_some()
+                || !destination.routing.sends.is_empty()
                 || destination.kind() != Kind::Auxiliary
                 || !simple(out, destination)
                 || destination.pan.is_some_and(|p| p.right.is_none())
