@@ -1,4 +1,4 @@
-//! AAF audio assembly for one audio composition with one common media sample rate.
+//! AAF audio assembly for one audio composition with a common project sample rate.
 mod media;
 mod storage;
 
@@ -380,7 +380,15 @@ impl Catalog {
     }
 }
 
-pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> {
+pub(super) fn import(
+    info: &Path,
+    media: &Path,
+    root: &Path,
+    target: Option<u32>,
+) -> Result<Session> {
+    if target.is_some_and(|n| !(8_000..=192_000).contains(&n)) {
+        return Err("choose an AAF project rate from 8000 to 192000 Hz".into());
+    }
     let source = root.join("Source.aaf");
     let mut copy = File::create_new(&source)?;
     io::copy(&mut File::open(info)?, &mut copy)?;
@@ -402,7 +410,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
     let mut budget = 1_000_000;
     let mut used = BTreeSet::new();
     let mut tracks = vec![];
-    let mut rate = None;
+    let mut rate = target;
     // Leading tracks may contain only fillers and tell us no media rate.
     let mut ends = vec![];
     for slot in composition.slots {
@@ -498,12 +506,13 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                         channels,
                     } in sources
                     {
-                        if *rate.get_or_insert(media_rate) != media_rate {
-                            return Err(
-                                "mixed AAF media sample rates require conversion before import"
-                                    .into(),
-                            );
+                        let project_rate = *rate.get_or_insert(media_rate);
+                        if media_rate != project_rate && target.is_none() {
+                            return Err(crate::Trouble::MixedRates(project_rate).into());
                         }
+                        let at = units(at, media_rate, project_rate)?;
+                        let offset = units(offset, media_rate, project_rate)?;
+                        let frames = units(frames, media_rate, project_rate)?;
                         let id = mob.info.id(0x4401)?;
                         let key = (id, slot_id);
                         let index = match resolved.get(&key) {
@@ -516,6 +525,14 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                                     catalog.streams.get(&id),
                                     media_rate,
                                 )?;
+                                let index = if project_rate == media_rate {
+                                    index
+                                } else {
+                                    let converted =
+                                        files.resampled(index, media_rate, project_rate)?;
+                                    warnings.push(format!("Converted {} from {media_rate} Hz to {project_rate} Hz in {}. Original kept.",files.assets[index].path.display(),files.assets[converted].path.display()));
+                                    converted
+                                };
                                 resolved.insert(key, index);
                                 index
                             }
@@ -590,7 +607,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                             sha256: None,
                             media: asset.path.clone(),
                             right: None,
-                            start: units(start, hz, media_rate)?
+                            start: units(start, hz, project_rate)?
                                 .checked_add(at)
                                 .ok_or("AAF event position overflow")?,
                             offset,
