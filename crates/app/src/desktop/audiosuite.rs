@@ -1116,7 +1116,7 @@ impl Studio {
         }
         let mut next = before.clone();
         if let Destination::Replace(t, c, start, end) = playlist {
-            let result = self.replace_print(done, before, pool, files, (t, c), start..end);
+            let result = self.replace_print(done, before, files, (t, c), start..end);
             if result.is_ok() {
                 discard(files);
             }
@@ -1181,7 +1181,6 @@ impl Studio {
         &mut self,
         done: &Session,
         mut before: Session,
-        mut pool: MediaPool,
         files: &[PathBuf],
         (t, c): (usize, usize),
         range: std::ops::Range<u64>,
@@ -1311,6 +1310,9 @@ impl Studio {
         let previous = self.doc.replace(before.clone());
         self.suites.last_print = None;
         let placed = (|| -> Result<()> {
+            // The worker cache contains the just-rendered temporary
+            // files. Their names become available again after discard.
+            let mut pool = self.pool.clone();
             pool.read(&source, u64::MAX, &|| false)?;
             self.refresh(next, self.path.clone(), pool)
         })();
