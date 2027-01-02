@@ -1022,6 +1022,62 @@ fn new_effects_join_running_playback() -> Result<()> {
     Ok(())
 }
 #[test]
+fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Result<()> {
+    use crate::desktop::plugins::Change;
+    use std::sync::atomic::Ordering::Acquire;
+    let (mut desk, plugs) = Desk::hosting_long(&["test/half"])?;
+    let host = desk.opened(&plugs, 0);
+    desk.studio.run(Action::Play)?;
+    desk.until("half-level backing", |s| s.cursor > 8192);
+    let old = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+    let first = host.statuses()[0].clone();
+    let delay = brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
+    let start = old.reached() as usize - delay;
+    assert!(desk.studio.change_chain(0, Change::Add("trim"))?);
+    let new = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+    assert!(!Arc::ptr_eq(&new, &old));
+    let clients = host.statuses();
+    assert_eq!(clients.len(), 2);
+    assert!(Arc::ptr_eq(&first, &clients[0]) && !Arc::ptr_eq(&first, &clients[1]));
+    let mut heard = 0;
+    let mut joined = 0;
+    while joined < 8 {
+        let out = desk.rig.turn(
+            |out, time, now| {
+                desk.ends
+                    .borrow_mut()
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .render(out, time, now)
+            },
+            |_, _, _| {},
+        );
+        for frame in out.chunks_exact(4) {
+            let expected = desk.music[start + heard];
+            assert!(
+                (frame[0] - expected[0] * 0.5).abs() < 1e-6
+                    && (frame[1] - expected[1] * 0.5).abs() < 1e-6,
+                "callback frame {heard} at {start}: {:?} expected half of {expected:?}",
+                &frame[..2]
+            );
+            heard += 1;
+        }
+        if new.begun.load(Acquire) {
+            joined += 1;
+        }
+        desk.poll();
+        desk.look();
+        thread::sleep(Duration::from_millis(6));
+    }
+    assert_eq!(new.reached() as usize, start + heard + delay);
+    assert_eq!(clients[1].missed(), 0);
+    desk.until("old helper released", |_| host.statuses().len() == 1);
+    assert!(Arc::ptr_eq(&host.statuses()[0], &clients[1]));
+    Ok(())
+}
+
+#[test]
 fn shared_hosts_keep_their_instances_and_transport_through_edits() -> Result<()> {
     use crate::desktop::plugins::Change;
     let (mut desk, plugs) = Desk::hosting_long(&["test/half", "test/half"])?;
