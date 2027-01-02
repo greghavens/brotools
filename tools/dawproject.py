@@ -117,8 +117,8 @@ def export(src, dest):
     for track in doc["tracks"]:
         require(isinstance(track, dict) and track.keys() - {"midi", "gain_points", "mute_points"} == {"name", "gain", "balance", "mute", "clips"}
                 and all(type(track[k]) in (int, float) for k in ("gain", "balance"))
-                and 0 <= track["gain"] <= 4 and track["balance"] == 0 and type(track["mute"]) is bool,
-                "expected centered tracks with linear gain from zero to four")
+                and 0 <= track["gain"] <= 4 and -1 <= track["balance"] <= 1 and type(track["mute"]) is bool,
+                "expected balance from -1 to 1 and gain from zero to four")
         if "midi" in track:
             require(track["clips"] == [] and isinstance(track["name"], str),
                     "expected a named instrument without audio")
@@ -146,12 +146,17 @@ def export(src, dest):
 
 def write_controls(track, lane, source, rate, ref):
     channel = ET.Element("Channel")
-    for key, tag, default in [("mute", "Mute", False), ("gain", "Volume", 1)]:
+    for key, tag, default in [("mute", "Mute", False), ("balance", "Pan", 0), ("gain", "Volume", 1)]:
         curve = source.get(key + "_points", [])
         require(isinstance(curve, list), "invalid automation curve")
         if source[key] == default and not curve:
             continue
         target = key + ref
+        if key == "balance":
+            pan = (source[key] + 1) / 2
+            require(2 * pan - 1 == source[key], "cannot preserve normalized balance")
+            ET.SubElement(channel, tag, id=target, value=str(pan), unit="normalized", min="0", max="1")
+            continue
         unit = dict(unit="linear") if key == "gain" else {}
         ET.SubElement(channel, tag, id=target, value=str(source[key]).lower(), **unit)
         if not curve:
@@ -195,13 +200,21 @@ def read_controls(track, lane, rate):
         if item.tag == "Mute":
             v = node(item, "Mute", "value id")
             key, value = "mute", boolean(v["value"])
+        elif item.tag == "Pan":
+            v = node(item, "Pan", "value unit min max id")
+            pan = float(v["value"])
+            key, value = "balance", 2 * pan - 1
+            require(v["unit"] == "normalized" and float(v.get("min", 0)) == 0
+                    and float(v.get("max", 1)) == 1 and 0 <= pan <= 1
+                    and (value + 1) / 2 == pan, "expected normalized stereo balance")
         else:
             v = node(item, "Volume", "unit value id")
             key, value = "gain", float(v["value"])
             require(v["unit"] == "linear" and 0 <= value <= 4, "unsupported track volume")
         require(v["id"] and key not in controls, "missing ID or duplicate control")
         controls[key] = value
-        targets[v["id"]] = key
+        if key != "balance":
+            targets[v["id"]] = key
     require(controls, "empty channel")
     for points in lane[1:]:
         require(len(points) >= 2, "empty curve")
