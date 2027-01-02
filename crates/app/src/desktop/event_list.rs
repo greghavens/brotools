@@ -1773,7 +1773,13 @@ impl Studio {
         let choices = |press: &egui::Response, add: &mut dyn FnMut(&mut egui::Ui)| {
             window::choices(press, |ui| ui.add_enabled_ui(free, |ui| add(ui)).inner);
         };
+        let mut preview = false;
         choices(&press, &mut |ui| {
+            if ui.button("MIDI Playback Values").clicked() {
+                preview = true;
+                ui.close();
+            }
+            ui.separator();
             for (i, t) in doc.tracks.iter().enumerate() {
                 let indent = "    ".repeat(doc.depth(i));
                 let folder = t.props.folder.is_some();
@@ -1790,6 +1796,9 @@ impl Studio {
                 }
             }
         });
+        if preview {
+            self.preview_midi(track);
+        }
         let count = match table.count {
             1 => "1 Event".to_owned(),
             n => format!("{n} Events"),

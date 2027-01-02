@@ -18,6 +18,7 @@ pub(super) struct Editors {
     pub open: Vec<Editor>,
     last_dock: BTreeSet<usize>,
     pub properties: Option<usize>,
+    pub preview: Option<midi_projection::Preview>,
     next: u64,
     /// What is chosen on the tracks of the Edit window.
     pub edit: Hand,
@@ -382,6 +383,7 @@ enum Ask {
     Insert(Insert),
     Operations,
     Properties,
+    PlaybackValues,
     Events,
     Score,
     Notation,
@@ -1016,6 +1018,11 @@ impl Studio {
         ed.hand = hand;
         match asked {
             Some(Ask::Insert(kind)) => self.insert_from_notes(ed, kind),
+            Some(Ask::PlaybackValues) => {
+                if let Some(&track) = ed.pencil.first().or(ed.shown.first()) {
+                    self.preview_midi(track);
+                }
+            }
             Some(Ask::Properties) => {
                 self.editors.properties = ed.pencil.first().or(ed.shown.first()).copied()
             }
@@ -2863,6 +2870,16 @@ fn notes_menu(
         .clicked()
     {
         *asked = Some(Ask::Properties);
+        ui.close();
+    }
+    if ui
+        .add_enabled(
+            !ed.shown.is_empty(),
+            egui::Button::new("MIDI Playback Values"),
+        )
+        .clicked()
+    {
+        *asked = Some(Ask::PlaybackValues);
         ui.close();
     }
     if ui.button("MIDI Operations").clicked() {
