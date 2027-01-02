@@ -202,6 +202,8 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
         last = clip(0, 1)
         if issue == "mapped":
             last["ChannelIDs"].value = [1]
+        if issue == "reversed":
+            last["ChannelIDs"].value = [2, 1]
         sequence.components.append(last)
         sequence.components.append(f.create.Filler("sound", 2))
         sequence.length = 8 if issue == "duration" else 9
@@ -261,6 +263,9 @@ class RoundTrip(unittest.TestCase):
                 self.verify(Path(directory), linked, 2, 2, mixed=True)
             with self.subTest(linked=linked, nested=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 2, 2, nested=True)
+            for width, floating in ((2, False), (3, False), (4, False), (4, True)):
+                with self.subTest(linked=linked, swapped=width, floating=floating), tempfile.TemporaryDirectory() as directory:
+                    self.verify(Path(directory), linked, 2, width, riff=floating, form="reversed")
             for form in ("aiff", "aifc"):
                 with self.subTest(linked=linked, form=form), tempfile.TemporaryDirectory() as directory:
                     self.verify(Path(directory), linked, 2, 2, form=form)
@@ -274,7 +279,7 @@ class RoundTrip(unittest.TestCase):
                             self.verify(Path(directory), linked, channels, width)
 
     def verify(self, root, linked, channels, width, riff=False, mapped=False, mixed=False, form=None, nested=False):
-        chain = channels == 2 and width == 3
+        chain = channels == 2 and width == 3 and form is None
         issue = "chain" if chain else "mapped" if mapped else "mixed_edits" if mixed else form
         if nested:
             issue = "nested"
@@ -298,7 +303,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(report["timeline"], doc)
         self.assertEqual(doc["sample_rate"], 48000)
         self.assertEqual(doc["minimum_frames"], 9)
-        self.assertEqual(len(report["assets"]), 1)
+        self.assertEqual(len(report["assets"]), 2 if form == "reversed" else 1)
         self.assertIn("Video", str(report["warnings"]))
         if form:
             self.assertEqual((dest / report["assets"][0]["path"]).read_bytes(), audio)
@@ -321,6 +326,10 @@ class RoundTrip(unittest.TestCase):
         data = output.read_bytes()
         offset = data.index(b"data") + 8
         samples = list(struct.iter_unpack("<ff", data[offset:]))
+        if form == "reversed":
+            expected = [2, 3, 4, 2, -4, -5, -2, 0, 0]
+            self.assertEqual(samples, [(v / 16, -v / 16) for v in expected])
+            return
         if mapped:
             # First track selects right then left. The second remains stereo.
             pairs = [(2, -2), (3, -3), (4, -4), (2, -8), (-4, -4), (-5, -5),
@@ -332,7 +341,7 @@ class RoundTrip(unittest.TestCase):
                                    for v in expected])
 
     def test_invalid_edits_and_media(self):
-        invalid_maps = ("zero", "third", "reversed", "duplicate", "inconsistent", "separate")
+        invalid_maps = ("zero", "third", "duplicate", "inconsistent", "separate")
         for issue, message in [
             *((issue, "channel selection") for issue in invalid_maps),
             ("summary", "descriptor"), ("bad_codec", "descriptor"),
