@@ -744,7 +744,7 @@ fn paint(
                 } else {
                     color
                 };
-                p.add(egui::Shape::line(path, Stroke::new(1., ink)));
+                p.add(egui::Shape::line(path, Stroke::new(1_f32, ink)));
             }
         }
         if visible.is_positive()
@@ -764,7 +764,7 @@ fn paint(
             } else {
                 color
             };
-            p.add(egui::Shape::line(path, Stroke::new(1., color)));
+            p.add(egui::Shape::line(path, Stroke::new(1_f32, color)));
         }
         let (line, dots) = drawn(trace, lane, sight.x, sight.frame);
         p.add(egui::Shape::line(line, Stroke::new(1.5_f32, ink)));
