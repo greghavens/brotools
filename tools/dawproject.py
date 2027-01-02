@@ -100,7 +100,80 @@ def note_clip(name, midi):
     return clip
 
 
-def export(src, dest, vst3=False, mono_pan=False):
+def separate_wav(path, pair, rate, remaining):
+    """Copy only canonical stereo WAVs. Extra chunks may carry recording metadata."""
+    with path.open("rb") as src, pair[0].open("xb") as left, pair[1].open("xb") as right:
+        before = os.fstat(src.fileno())
+        channels, hz, frames = audio(src, before.st_size)
+        require(channels == 2 and hz == rate, "expected stereo audio at session rate")
+        src.seek(0)
+        header = src.read(44)
+        width = struct.unpack_from("<H", header, 34)[0] // 8
+        size = frames * width
+        require(header[12:20] == b"fmt " + struct.pack("<I", 16)
+                and header[36:] == struct.pack("<4sI", b"data", size * 2)
+                and before.st_size == 44 + size * 2, "split requires a plain stereo WAV without metadata")
+        remaining[0] -= before.st_size
+        require(remaining[0] >= 0, "too much audio")
+        mono = bytearray(header)
+        struct.pack_into("<I", mono, 4, 36 + size + size % 2)
+        struct.pack_into("<HIIH", mono, 22, 1, hz, hz * width, width)
+        struct.pack_into("<I", mono, 40, size)
+        left.write(mono)
+        right.write(mono)
+        digest = hashlib.sha256(header)
+        while frames:
+            count = min(frames, 65536)
+            block = src.read(count * width * 2)
+            require(len(block) == count * width * 2, "short stereo WAV")
+            digest.update(block)
+            for side, out in enumerate((left, right)):
+                data = bytearray(count * width)
+                for byte in range(width):
+                    data[byte::width] = block[side * width + byte::2 * width]
+                out.write(data)
+            frames -= count
+        if size % 2:
+            left.write(bytes(1))
+            right.write(bytes(1))
+        after = os.fstat(src.fileno())
+        require((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
+                "stereo recording changed")
+        return digest.hexdigest()
+
+
+def separate_panners(work, tracks, sources, rate):
+    outputs, controls, stored = [], [], {}
+    remaining = [MAX_TOTAL]
+    for (name, events), source in zip(tracks, sources, strict=True):
+        if "right" not in source.get("pan", {}):
+            outputs.append((name, events))
+            controls.append(source)
+            continue
+        curve = source.get("pan_points", [])
+        require(isinstance(curve, list) and all(isinstance(p, dict)
+                and not p.keys() - {"left", "right", "step", "frame"}
+                and {"left", "right"} <= p.keys() for p in curve), "expected paired pan points")
+        for side, key in enumerate(("left", "right")):
+            label = name + (" L", " R")[side]
+            clips = []
+            for path, event in events:
+                if path not in stored:
+                    require(len(stored) < MAX_TRACKS // 2, "too many split recordings")
+                    pair = [work / f"{len(stored)}-{i}.wav" for i in range(2)]
+                    stored[path] = pair, separate_wav(path, pair, rate, remaining)
+                pair, digest = stored[path]
+                require(event.get("sha256", digest) == digest, "stereo recording changed")
+                clips.append((pair[side], {k: v for k, v in event.items() if k != "sha256"}))
+            points = [dict(frame=p["frame"], left=p[key], step=p.get("step", False)) for p in curve]
+            outputs.append((label, clips))
+            controls.append(dict(source, name=label, pan=dict(left=source["pan"][key], center=-3),
+                                 pan_points=points))
+    require(len(outputs) <= MAX_TRACKS, "too many tracks after splitting panners")
+    return outputs, controls
+
+
+def export(src, dest, vst3=False, mono_pan=False, split_panners=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -121,7 +194,7 @@ def export(src, dest, vst3=False, mono_pan=False):
     extra = {"midi", "gain_points", "mute_points"}
     if vst3:
         extra.add("inserts")
-    if mono_pan:
+    if mono_pan or split_panners:
         extra.update({"pan", "pan_points"})
     for track in doc["tracks"]:
         require(isinstance(track, dict) and track.keys() - extra == {"name", "gain", "balance", "mute", "clips"}
@@ -131,8 +204,10 @@ def export(src, dest, vst3=False, mono_pan=False):
         if "pan" in track or "pan_points" in track:
             pan = track["pan"]
             require("midi" not in track and "inserts" not in track and track["balance"] == 0
-                    and isinstance(pan, dict) and pan.keys() == {"left", "center"}
-                    and pan["center"] == -3, "expected a plain mono pan with a -3 dB center")
+                    and isinstance(pan, dict) and pan["center"] == -3
+                    and ((mono_pan and pan.keys() == {"left", "center"})
+                         or (split_panners and pan.keys() == {"left", "right", "center"})),
+                    "expected an enabled plain panner with a -3 dB center")
         if "midi" in track:
             require(track["clips"] == [] and isinstance(track["name"], str),
                     "expected a named instrument without audio")
@@ -155,7 +230,12 @@ def export(src, dest, vst3=False, mono_pan=False):
         tracks.append((track["name"], events))
     require(rate == 48000 or any(isinstance(events, list) for _, events in tracks),
             "note-only exchange requires 48 kHz")
-    write_project(dest, tracks, rate, doc["tracks"])
+    if split_panners:
+        with tempfile.TemporaryDirectory(dir=dest.parent) as work:
+            tracks, controls = separate_panners(Path(work), tracks, doc["tracks"], rate)
+            write_project(dest, tracks, rate, controls)
+    else:
+        write_project(dest, tracks, rate, doc["tracks"])
 
 
 def write_devices(channel, inserts, ref, archive, remaining, notes):
@@ -769,6 +849,8 @@ if __name__ == "__main__":
                           help="combine disjoint note clips per track, discarding clip boundaries")
     edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
     edits.add_argument("--vst3", action="store_true", help="include plain VST3 effect and instrument presets")
+    edits.add_argument("--split-panners", action="store_true",
+                       help="export dual panners as separate mono WAVs and panned tracks")
     edits.add_argument("session", type=Path)
     edits.add_argument("project", type=Path)
     for command in (timeline, edits):
@@ -779,7 +861,7 @@ if __name__ == "__main__":
         if args.action == "pack":
             pack(args.project, args.wavs)
         elif args.action == "export":
-            export(args.session, args.project, args.vst3, args.mono_pan)
+            export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
