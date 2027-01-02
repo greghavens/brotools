@@ -734,7 +734,12 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     doc.tracks[3].inserts = vec![fold];
     let mixed = bounce(&doc, "Fold")?;
     assert_eq!(original.len(), mixed.len());
-    for (input, out) in original.chunks_exact(12).zip(mixed.chunks_exact(12)) {
+    for (input, out) in original
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .zip(mixed.as_chunks::<12>().0.iter())
+    {
         assert!((out[0] - (input[2] - input[4])).abs() < 1e-5);
         assert!((out[1] - (input[2] + input[11] * 10f32.powf(-0.3))).abs() < 1e-5);
         assert!(out[2..].iter().all(|x| *x == 0.));
@@ -758,7 +763,9 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
         Ok(audio)
     };
     let front = mixed
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|x| [x[0], x[1]])
         .collect::<Vec<_>>();
     let dry = play(&routed)?;
@@ -844,7 +851,9 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     let mut wave = hound::WavReader::open(&*files[0])?;
     assert_eq!((wave.spec().channels, wave.duration()), (2, 2000));
     let expected = mixed
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .skip(200)
         .take(2000)
         .flat_map(|frame| &frame[..2]);
