@@ -622,10 +622,18 @@ fn applies(facts: &Facts, preset: &Term, uri: &str) -> bool {
 
 fn preset_sheet(facts: &Facts, uri: &str) -> Option<(Vec<Term>, std::sync::Arc<str>)> {
     let mut presets = facts.all_of(PRESET);
-    presets.retain(|subject| applies(facts, subject, uri));
+    let target = core("appliesTo");
+    presets.retain(|subject| {
+        facts
+            .of(subject, &target)
+            .any(|value| matches!(value, Term::Name(n) if &**n == uri))
+    });
     let mut sheet = None;
     for preset in &presets {
-        if !matches!(preset, Term::Name(_)) || facts.of(preset, STATE).next().is_some() {
+        if !matches!(preset, Term::Name(_))
+            || !applies(facts, preset, uri)
+            || facts.of(preset, STATE).next().is_some()
+        {
             return None;
         }
         let Term::Name(name) = single(facts.of(preset, SEE_ALSO))? else {
@@ -802,6 +810,15 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
             .is_none()
     );
     fs::write(&sheet, format!("{chorus}\n{declaration}"))?;
+    fs::write(
+        &manifest,
+        bank_index.replacen("<urn:test:unit>", "<urn:test:unit>, <urn:test:other>", 1),
+    )?;
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
     fs::write(&manifest, bank_index.replacen("tone.ttl", "other.ttl", 1))?;
     assert!(
         AssetBudget::default()
