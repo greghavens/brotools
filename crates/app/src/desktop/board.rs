@@ -148,6 +148,12 @@ pub(super) enum Dialog {
     Batch(Box<BatchRename>),
     Playlist(playlists::Naming),
     Unused(playlists::Unused),
+    Instrument {
+        before: Box<Session>,
+        at: usize,
+        rows: Vec<usize>,
+        pick: Option<usize>,
+    },
     Either(Box<Either>),
 }
 /// The session with the level of a VCA master kept in its members, and without.
@@ -1069,6 +1075,18 @@ impl Studio {
                 &mut done,
             ),
             Dialog::Playlist(naming) => naming.show(ui, &mut ok, &mut done),
+            Dialog::Instrument{before,at,rows,pick} => {
+                ui.heading("Instrument Playlists");
+                ui.label(format!("Exchange the performance of {} with", before.title(*at)));
+                egui::ScrollArea::vertical().max_height(260.).show(ui, |ui| {
+                    for &i in rows.iter() {
+                        ui.radio_value(pick, Some(i), format!("{} · {}", i + 1, before.title(i)));
+                    }
+                });
+                ui.label("Track names, patches, mute settings and tempo stay in place.");
+                dialogs::buttons(ui, "Exchange", &mut ok, &mut done);
+                ok &= pick.is_some();
+            }
             Dialog::Unused(unused) => unused.show(ui, &mut ok, &mut done),
             Dialog::Either(e) => {
                 ui.set_width(360.);
@@ -1130,6 +1148,23 @@ impl Studio {
             Dialog::Name(naming) => self.put_names(naming),
             Dialog::Batch(how) => self.put_batch(&chosen, how),
             Dialog::Playlist(naming) => self.put_playlist(naming),
+            Dialog::Instrument {
+                before,
+                at,
+                pick: Some(b),
+                ..
+            } if self.doc.as_ref() == Some(before.as_ref()) && self.tape.live.is_none() => {
+                let original = self.original.clone();
+                self.rework("Switched instrument playlists", |next, _, _| {
+                    original
+                        .ok_or("open the original PTX session")?
+                        .switch_instrument(next, *at, *b)?;
+                    Ok(chosen)
+                })
+            }
+            Dialog::Instrument { .. } => {
+                Err("stop recording and reopen the playlist selector".into())
+            }
             Dialog::Unused(unused) => self.delete_unused(unused),
             Dialog::Either(e) if self.doc.as_ref() != Some(&e.before) => {
                 Err("the session has changed. Try the edit again.".into())
