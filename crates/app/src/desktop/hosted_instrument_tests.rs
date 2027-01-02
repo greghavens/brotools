@@ -255,3 +255,115 @@ fn missing_and_cancelled_instruments_never_restart_playback() -> Result<()> {
     assert!(stopped.studio.playback.is_none());
     Ok(())
 }
+
+#[test]
+fn undo_or_a_replacement_player_cancels_the_pending_handoff() -> Result<()> {
+    let (mut undone, _) = playing()?;
+    insert(&mut undone, "test/keys")?;
+    undone.studio.run(Action::Undo(false))?;
+    assert!(
+        undone.studio.doc.as_ref().unwrap().tracks[0]
+            .inserts
+            .is_empty()
+    );
+    // Play the built-in voice. A late answer cannot put the insert back
+    // or swap its player under this one.
+    if undone.studio.playback.is_none() {
+        undone.step(12);
+        undone.studio.run(Action::Play)?;
+    }
+    let active = undone.studio.playback.as_ref().unwrap().ctrl.clone();
+    let heard = samples(&mut undone, 24);
+    assert!(
+        heard
+            .chunks_exact(256)
+            .next_back()
+            .unwrap()
+            .iter()
+            .any(|s| s.abs() > 0.001)
+    );
+    assert!(!heard.ends_with(&[0.25; 256]));
+    assert!(Arc::ptr_eq(
+        &undone.studio.playback.as_ref().unwrap().ctrl,
+        &active
+    ));
+    assert!(
+        undone.studio.doc.as_ref().unwrap().tracks[0]
+            .inserts
+            .is_empty()
+    );
+
+    let (mut replaced, plugs) = playing()?;
+    insert(&mut replaced, "test/keys")?;
+    let id = replaced.kept(0).instance;
+    replaced.studio.run(Action::Stop)?;
+    replaced.step(12);
+    // Wait for the helper itself without dispatching the UI poll.
+    // The new transport now has it from its very first block.
+    let since = Instant::now();
+    while !plugs.is_open(id) {
+        assert!(since.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(5));
+    }
+    replaced.studio.run(Action::Seek(24000))?;
+    replaced.studio.run(Action::Play)?;
+    let fresh = replaced.studio.playback.as_ref().unwrap().ctrl.clone();
+    assert!(samples(&mut replaced, 24).ends_with(&[0.25; 256]));
+    assert!(Arc::ptr_eq(
+        &replaced.studio.playback.as_ref().unwrap().ctrl,
+        &fresh
+    ));
+    assert!(fresh.reached() > 24000);
+    Ok(())
+}
+
+#[test]
+fn only_unmonitored_direct_tracks_may_wait_for_a_first_instrument() -> Result<()> {
+    let (mut desk, _) = playing()?;
+    let studio = &mut desk.studio;
+    let mut doc = studio.doc.clone().unwrap();
+    let eligible = |doc: &Session| studio.timeline_instrument(doc, 0);
+    assert!(eligible(&doc));
+    doc.tracks[0].props.groups.insert(1);
+    assert!(!eligible(&doc));
+    doc.tracks[0].props.groups.clear();
+    doc.tracks[0].routing.sends.push(brotools_engine::Send {
+        bus: "Room".into(),
+        ..Default::default()
+    });
+    assert!(!eligible(&doc));
+    doc.tracks[0].routing.sends.clear();
+    doc.tracks[0].routing.output = Some("Room".into());
+    assert!(!eligible(&doc));
+    doc.tracks[0].routing.output = None;
+    doc.tracks[0].input = Some(Input {
+        first: 0,
+        stereo: true,
+    });
+    assert!(!eligible(&doc));
+    doc.tracks[0].input = None;
+    assert!(eligible(&doc));
+
+    let old = studio.arm.clone();
+    studio.arm.press(
+        &doc,
+        0,
+        &[0].into(),
+        arm::Press::Record(arm::Reach::One),
+        true,
+    )?;
+    assert!(studio.arm.ready(0));
+    assert!(!studio.timeline_instrument(&doc, 0));
+    studio.arm = old;
+    assert!(studio.timeline_instrument(&doc, 0));
+    studio.inputs.thru_off = false;
+    assert!(!studio.timeline_instrument(&doc, 0));
+    let mut instrument = echo("test/keys");
+    instrument.foreign.as_mut().unwrap().instrument = true;
+    assert!(studio.change_chain(0, Change::Found(None, Box::new(instrument)))?);
+    assert!(studio.playback.is_none());
+    assert_eq!(studio.doc.as_ref().unwrap().tracks[0].inserts.len(), 1);
+    desk.look();
+    assert!(desk.studio.playback.is_none());
+    Ok(())
+}
