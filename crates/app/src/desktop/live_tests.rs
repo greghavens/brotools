@@ -1253,7 +1253,6 @@ fn guitar_capture_uses_one_snapshot_for_every_pass() -> Result<()> {
         doc.tracks[1].inserts = vec![Insert::new("drive"), amp];
         Ok(())
     })?;
-    desk.arm(&[1]);
     looped(&mut desk, 0..48000, 520)?;
     assert!(!desk.studio.tape.guitar_next);
     let doc: Session =
