@@ -264,6 +264,11 @@ fn text_tags_ignore_short_and_unknown_fields() {
     let mut found = Vec::new();
     comments(&metadata, &mut found).unwrap();
     assert_eq!(found, ["Disc · 2", "Performer · Ana", "Location · Room A"]);
+    for i in 0..40 {
+        add(&mut found, "Performer", &format!("Guest {i}"));
+    }
+    assert_eq!(found.len(), 32);
+    assert_eq!(found.last().unwrap(), "Performer · Guest 28");
     let next = b"TPE1\0\0\0\x05\0\0\x03Band";
     for invalid in [
         &b"TIT2\0\0\0\x04\0\x01\xff\0\0\0"[..],
