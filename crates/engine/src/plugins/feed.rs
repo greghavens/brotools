@@ -34,6 +34,43 @@ const WINDOW: u64 = 64;
 /// first of one event.
 type Spot = (i128, usize, u8);
 
+#[test]
+fn release_only_velocity_keeps_the_strike_and_can_reach_zero() -> Result<()> {
+    let doc: Session = serde_json::from_str(
+        r#"{"version":1,"sample_rate":48000,"tracks":[
+        {"name":"Keys","gain":1,"balance":0,"mute":false,"clips":[],
+        "midi":{"format":1,"ppq":960,"events":[
+          {"tick":0,"status":144,"data":[60,100]},
+          {"tick":960,"status":128,"data":[60,12]},
+          {"tick":960,"status":255,"meta":47,"data":[]}]}}]}"#,
+    )?;
+    let mut doc = doc;
+    let mut effect = super::Insert::new("velocitycontrol");
+    effect.params.extend([
+        ("apply".into(), 1.),
+        ("mode".into(), 3.),
+        ("subtract".into(), 16.),
+    ]);
+    doc.tracks[0].inserts.push(effect);
+    let score = Score::compile(&doc)?;
+    for whole in [false, true] {
+        let result = cues(&doc, 0, &score.notes[0], &score, 0, whole)?;
+        assert!(
+            result
+                .cues
+                .iter()
+                .any(|c| matches!(c.act, Act::On { velocity: 100, .. }))
+        );
+        assert!(
+            result
+                .cues
+                .iter()
+                .any(|c| matches!(c.act, Act::Off { release: 0, .. }))
+        );
+    }
+    Ok(())
+}
+
 /// Everything an instrument on this track plays, in order. It comes so many frames later, or
 /// earlier below zero. `whole` has all that is written, and the pedal as it is, for plug-ins
 /// of others. For ours the notes are as long as the pedal holds them.
