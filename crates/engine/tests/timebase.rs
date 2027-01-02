@@ -650,7 +650,21 @@ fn extracting_midi_tracks_uses_trimmed_pages_and_the_tempo_map() -> Result<()> {
     assert_eq!(doc, before);
     let watch = Watch::default();
     let mut drums = doc.clone();
+    let guide = keys("Count");
+    drums.tracks.push(guide.clone());
+    drums.tracks[1].midi.as_mut().unwrap().format = 2;
+    let malformed = drums.clone();
+    assert!(
+        drums
+            .extract_midi(&path, &pool, &first, Extraction::Percussive(38), &watch)
+            .is_err()
+    );
+    assert_eq!(drums, malformed);
+    drums.tracks[1].midi.as_mut().unwrap().format = 0;
+    let prior = heard(&drums, 1)?;
     drums.extract_midi(&path, &pool, &first, Extraction::Percussive(38), &watch)?;
+    assert_eq!(drums.tracks[2], guide);
+    assert_eq!(heard(&drums, 2)?, prior);
     let notes = &Score::compile(&drums)?.notes[1];
     assert!(
         notes
@@ -666,7 +680,9 @@ fn extracting_midi_tracks_uses_trimmed_pages_and_the_tempo_map() -> Result<()> {
         brotools_engine::midi::TempoShape::Linear,
         1,
     )?;
+    let conductor = doc.tracks[1].clone();
     let made = doc.extract_midi(&path, &pool, &first, Extraction::Melodic, &watch)?;
+    assert_eq!(doc.tracks[2], conductor);
     assert_eq!(made, BTreeSet::from([1]));
     assert_eq!(doc.tracks[0], before.tracks[0]);
     assert_eq!(doc.tracks[2].name, "Guide");
