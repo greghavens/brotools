@@ -2628,6 +2628,18 @@ fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result
         let loops = heard_in_loop(&b)?;
         let before = b.doc.clone();
         if via_mix {
+            for route in ["inactive", "another aux", "parallel tap"] {
+                let mut other = before.clone();
+                other.tracks.push(Track::auxiliary("Third".into()));
+                let mix = &mut other.tracks[4];
+                match route {
+                    "inactive" => mix.props.inactive = true,
+                    "another aux" => mix.routing.output = Some("Third".into()),
+                    _ => mix.routing.sends.push(send("Third", 0.4, true)),
+                }
+                assert_eq!(other.freezable_bus_inputs(3), None, "{route}");
+                assert_eq!(other.bus_input_commit(&options), None, "{route}");
+            }
             assert_eq!(b.doc.freezable_bus_inputs(3), Some(vec![0, 1, 2]));
             b.doc.freeze_bus_inputs(
                 &b.project,
