@@ -129,12 +129,35 @@ fn prepared(
     wants: &[Want],
     bare: &BTreeMap<usize, u8>,
     project: &Path,
+    direct_mono: bool,
 ) -> Result<(Session, Vec<Notice>)> {
     let home = project.parent().unwrap_or(Path::new(""));
     let mut out = now.clone();
     settle_paths(&mut out, project);
     let mut lost = Vec::new();
     let coming = wants.iter().map(|w| w.at).collect::<BTreeSet<_>>();
+    // On a retry or a partial layout return to unique names. Every
+    // duplicate must pass names::rename after its channel and strip exist
+    // and then reopen at its own origin with its own clips.
+    let share = direct_mono
+        && bare.is_empty()
+        && coming.len() == now.tracks.len()
+        && doc.mixer.as_ref().is_ok_and(|mixer| {
+            mixer.as_ref().is_some_and(|mixer| {
+                let mut destinations = mixer
+                    .strips
+                    .iter()
+                    .filter_map(|s| s.main.as_ref())
+                    .flat_map(|feed| &feed.to)
+                    .peekable();
+                destinations.peek().is_some()
+                    && destinations.all(|path| {
+                        !now.tracks
+                            .iter()
+                            .any(|t| t.name.trim().eq_ignore_ascii_case(&path.name))
+                    })
+            })
+        });
     let others = now.tracks.iter().enumerate();
     let others = others.filter(|(n, _)| !coming.contains(n));
     let mut taken = others.map(|(_, t)| t.name.clone()).collect::<BTreeSet<_>>();
@@ -209,6 +232,13 @@ fn prepared(
                 false => "volume below −144 dB, which is silence there",
             };
             lost.push(Notice::detail(at, &track.name, what));
+        }
+        if share
+            && reserved.contains(track.name.as_str())
+            && !track.name.trim().is_empty()
+            && !track.name.contains(char::is_control)
+        {
+            continue;
         }
         if reserved.remove(track.name.as_str()) {
             taken.remove(&track.name);
@@ -530,7 +560,15 @@ fn save_each(
     let mut still = BTreeSet::new();
     for round in 1.. {
         wants.retain(|w| !refused.contains_key(&w.at));
-        let (ready, less) = prepared(now, &doc, &listed, &wants, &bare, project)?;
+        let (ready, less) = prepared(
+            now,
+            &doc,
+            &listed,
+            &wants,
+            &bare,
+            project,
+            earlier.direct_mono,
+        )?;
         let long = longer(raw, &before, &doc, &ready, &wants)?;
         refused.extend(long.refused);
         // What an earlier save wrote must not go with this one.
