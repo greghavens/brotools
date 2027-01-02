@@ -467,7 +467,17 @@ impl Original {
             Ok(next)
         };
         let next = switched(doc)?;
-        if switched(&next)? != *doc {
+        // A newly displayed clip acquires its source identity on the
+        // first settle. Compare against the same native windows, including
+        // every event outside the visible range, without editing the source.
+        let score = brotools_engine::midi::Score::compile(doc)?;
+        let mut expected = doc.clone();
+        for i in [a, b] {
+            for clip in &mut expected.tracks[i].clips {
+                clip.props.notes = Some(clip.note_window(&score)?);
+            }
+        }
+        if switched(&next)? != expected {
             return Err(
                 "MIDI clip edits cannot be exchanged without changing their contents".into(),
             );
