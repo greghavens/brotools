@@ -1087,19 +1087,31 @@ fn verify_suffix_refusals(studio: &mut Studio, target: usize, count: usize) {
     }
 }
 fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool) -> Result<()> {
-    verify_hosted_pair(counts, target, replace_and_remove, false)
+    verify_hosted_pair(counts, target, replace_and_remove, Peer::Plain)
 }
 #[test]
 fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
-    verify_hosted_pair(&[2, 1], 0, true, true)?;
-    verify_hosted_pair(&[2, 1], 1, true, true)
+    verify_hosted_pair(&[2, 1], 0, true, Peer::Static)?;
+    verify_hosted_pair(&[2, 1], 1, true, Peer::Static)
+}
+#[test]
+fn moving_trim_follows_the_uninterrupted_gain_on_a_longest_hosted_peer() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 1, true, Peer::Moving)
+}
+#[derive(PartialEq)]
+enum Peer {
+    Plain,
+    Static,
+    Moving,
 }
 fn verify_hosted_pair(
     counts: &[usize],
     target: usize,
     replace_and_remove: bool,
-    peer_trim: bool,
+    peer: Peer,
 ) -> Result<()> {
+    let peer_trim = peer != Peer::Plain;
+    let moving = peer == Peer::Moving;
     const SHIFT: usize = 317;
     let count = counts[target];
     use crate::desktop::plugins::Change;
@@ -1139,10 +1151,40 @@ fn verify_hosted_pair(
             let peer = 1 - target;
             let mut trim = Insert::new("trim");
             trim.params.insert("invert".into(), 1.);
+            if moving {
+                // A gradual gain ride and a step every other device block.
+                let gain = &brotools_engine::plugins::spec("trim").unwrap().params[0];
+                let points = (0..1024)
+                    .map(|n| brotools_engine::GainPoint {
+                        frame: n * 256,
+                        gain: gain.spot(if n % 2 == 0 { -18. } else { 0. }),
+                        step: n % 2 != 0,
+                    })
+                    .collect::<Vec<_>>();
+                trim.moves.insert("gain".into(), points.into());
+            }
             doc.tracks[peer].inserts.push(trim);
             Ok([peer].into())
         })?;
     }
+    let uninterrupted = if moving {
+        // Half-level helpers have no other effect on the signal. Replace
+        // them by their exact gains in a single continuous reference pass.
+        let mut reference = desk.studio.doc.clone().unwrap();
+        for (track, &slots) in reference.tracks.iter_mut().zip(counts) {
+            track.inserts.drain(..slots);
+            track.gain *= 0.5f32.powi(slots as i32);
+        }
+        let mut player = reference.prepare(&desk.studio.path)?;
+        let mut frames = vec![[0.; 2]; RATE as usize * 5];
+        player.play();
+        for part in frames.chunks_mut(256) {
+            player.render(part);
+        }
+        Some(frames)
+    } else {
+        None
+    };
     let ids = desk
         .studio
         .doc
@@ -1163,12 +1205,28 @@ fn verify_hosted_pair(
     desk.studio.run(Action::Play)?;
     assert!(hosts.iter().all(|h| !h.statuses()[0].is_processing()));
     desk.until("processed backing", |s| s.cursor > 8192);
+    if moving {
+        // Keep the replacement's start off the 32-frame automation grid.
+        desk.rig.turn(
+            |out, time, now| {
+                desk.ends
+                    .borrow_mut()
+                    .0
+                    .as_mut()
+                    .unwrap()
+                    .render(&mut out[..13 * 4], time, now)
+            },
+            |_, _, _| {},
+        );
+    }
     let mut append = desk.studio.doc.clone().unwrap();
     append.tracks[target].inserts.push(Insert::new("trim"));
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    assert!(desk.studio.hosted_edit(&append).is_some());
+    if !moving {
+        assert!(desk.studio.hosted_edit(&append).is_some());
+    }
     if peer_trim {
         let peer = 1 - target;
         let mut changed = append.clone();
@@ -1267,6 +1325,9 @@ fn verify_hosted_pair(
         let delay =
             *counts.iter().max().unwrap() * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
         let start = old.reached() as usize - delay;
+        if moving {
+            assert_eq!(start % 32, 13);
+        }
         assert!(desk.studio.change_chain(target, change)?);
         let new = desk.studio.playback.as_ref().unwrap().ctrl.clone();
         assert!(!Arc::ptr_eq(&new, &old));
@@ -1298,7 +1359,10 @@ fn verify_hosted_pair(
             for frame in out.as_chunks::<4>().0 {
                 let expected = desk.music[(start + heard) % desk.music.len()];
                 let second = desk.music[(start + heard - SHIFT) % desk.music.len()];
-                let reference = [0, 1].map(|i| expected[i] * gain + second[i] * second_gain);
+                let reference = match &uninterrupted {
+                    Some(frames) => frames[start + heard],
+                    None => [0, 1].map(|i| expected[i] * gain + second[i] * second_gain),
+                };
                 assert!(
                     (frame[0] - reference[0]).abs() < 1e-6
                         && (frame[1] - reference[1]).abs() < 1e-6,
