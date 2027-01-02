@@ -208,6 +208,8 @@ pub(super) enum Do {
     Stamp,
     SpotStamp(bool),
     Rate(Option<u8>),
+    StoreRig,
+    RecallRig,
     StoreAmp,
     RecallAmp,
     ClearAmp,
@@ -221,6 +223,8 @@ fn rating_menu(ui: &mut egui::Ui, mut pick: impl FnMut(Do)) {
         for (label, action) in [
             ("Store from selected track", Do::StoreAmp),
             ("Recall on selected track", Do::RecallAmp),
+            ("Store amp and pedals", Do::StoreRig),
+            ("Recall amp and pedals", Do::RecallRig),
             ("Clear clip settings", Do::ClearAmp),
         ] {
             if ui.button(label).clicked() {
@@ -368,6 +372,12 @@ impl Bin {
                     };
                     if let Some(voice) = amp {
                         title.push_str(&format!(" [Bro Amp · {voice}]"));
+                        for p in listed.clip.props.pedals.iter() {
+                            let name =
+                                brotools_engine::plugins::spec(&p.plugin).map_or("?", |s| s.name);
+                            let bypass = if p.bypass { " off" } else { "" };
+                            title.push_str(&format!(" [{}: {name}{bypass}]", p.slot + 1));
+                        }
                     }
                     title
                 },
@@ -1181,7 +1191,12 @@ impl Studio {
         // explicit selection, even if only some remain visible after refresh.
         let requested = (matches!(
             what,
-            Do::CopyMidi | Do::StoreAmp | Do::RecallAmp | Do::ClearAmp
+            Do::CopyMidi
+                | Do::StoreRig
+                | Do::RecallRig
+                | Do::StoreAmp
+                | Do::RecallAmp
+                | Do::ClearAmp
         ) && !self.clip_list.chosen.is_empty())
         .then(|| self.clip_list.chosen.clone());
         self.clip_list.look_again();
@@ -1198,7 +1213,7 @@ impl Studio {
                     self.status = format!("Error · {e}");
                 }
             }
-            Do::StoreAmp | Do::RecallAmp | Do::ClearAmp => {
+            Do::StoreRig | Do::RecallRig | Do::StoreAmp | Do::RecallAmp | Do::ClearAmp => {
                 let result = self.may_change_list().and_then(|()| {
                     if what == Do::ClearAmp {
                         return self.arrange("Cleared Bro Amp clip settings", |doc| {
@@ -1213,6 +1228,11 @@ impl Studio {
                         return Err("select one track with Bro Amp".into());
                     }
                     let track = *selected.first().unwrap();
+                    if what == Do::StoreRig {
+                        return self.arrange("Stored amp and pedals", |doc| {
+                            doc.store_listed_rig(&rows, track)
+                        });
+                    }
                     if what == Do::StoreAmp {
                         return self.arrange("Stored Bro Amp clip settings", |doc| {
                             doc.store_listed_amp(&rows, Some(track))
@@ -1220,6 +1240,11 @@ impl Studio {
                     }
                     if rows.len() != 1 {
                         return Err("choose one clip to recall Bro Amp".into());
+                    }
+                    if what == Do::RecallRig {
+                        return self.arrange("Recalled amp and pedals", |doc| {
+                            doc.recall_listed_rig(rows.first().unwrap(), track)
+                        });
                     }
                     self.arrange("Recalled Bro Amp clip settings", |doc| {
                         doc.recall_listed_amp(rows.first().unwrap(), track)
