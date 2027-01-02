@@ -116,7 +116,7 @@
 <dt><a href="#harmonic">Harmonic</a></dt><dd><a href="#bro-drive">Drive</a>, <a href="#bro-lo-fi">Lo-Fi</a>, <a href="#bro-tape">Tape</a>, <a href="#bro-preamp">Preamp</a>, <a href="#bro-amp">Amp</a>, <a href="#bro-warmth">Warmth</a>, <a href="#bro-rectifier">Rectifier</a></dd>
 <dt><a href="#utility">Utility</a></dt><dd><a href="#bro-balance">Balance</a>, <a href="#bro-trim">Trim</a>, <a href="#bro-signal">Signal</a>, <a href="#bro-dither">Dither</a>, <a href="#bro-note-stack">Note Stack</a>, <a href="#bro-pitch-control">Pitch Control</a>, <a href="#bro-velocity-control">Velocity Control</a></dd>
 <dt><a href="#pitch">Pitch</a></dt><dd><a href="#bro-shifter">Shifter</a>, <a href="#chromatic-tuner">Chromatic Tuner</a>, <a href="#bro-pitch">Pitch</a></dd>
-<dt><a href="#spatial">Spatial</a></dt><dd><a href="#bro-width">Width</a>, <a href="#bro-auto-pan">Auto Pan</a>, <a href="#bro-down-mixer">Down Mixer</a></dd>
+<dt><a href="#spatial">Spatial</a></dt><dd><a href="#bro-width">Width</a>, <a href="#bro-auto-pan">Auto Pan</a>, <a href="#bro-speaker-trim">Speaker Trim</a>, <a href="#bro-down-mixer">Down Mixer</a></dd>
 <dt><a href="#instruments">Instruments</a></dt><dd><a href="#bro-click">Click</a>, <a href="#bro-grand">Grand</a>, <a href="#bro-layers">Layers</a>, <a href="#bro-solo">Solo</a>, <a href="#bro-drums">Drums</a>, <a href="#bro-organ">Organ</a></dd>
 </dl>
 <p>The tables give the range of each control and where it stands when you add the plug-in. In the wide tables, the default is below the range.</p>
@@ -986,6 +986,9 @@
 </tbody></table>
 </section>
 <section class="plug">
+<h3 id="bro-speaker-trim"><a href="#bro-speaker-trim">Bro Speaker Trim</a></h3>
+<p>On a 5.1, 7.1 or 7.1.4 aux, adjust the level, mute or polarity of each speaker independently. For example, lower the center by 2 dB and mute LFE while checking the surrounds. Each speaker stays on its own channel. <strong>Output</strong> adjusts them all together. All levels start at 0 dB.</p>
+<p>Place Speaker Trim before Down Mixer to adjust the individual feeds. On a stereo track or in the <a href="mixing.html#down-mixer">stereo chain</a> after a fold, only left and right are available. Saved settings for other speakers remain in the session if you narrow the layout.</p>
 <h3 id="bro-down-mixer"><a href="#bro-down-mixer">Bro Down Mixer</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-down-mixer-1200.webp" srcset="img/plugin-bro-down-mixer-600.webp 600w, img/plugin-bro-down-mixer-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="933" alt="Bro Down Mixer on the drum bus, with level, mute and polarity for the left and the right side." loading="lazy"></figure>
 <p>On a stereo track it adds both sides together, so that left and right play the same. Each side has a level, a mute and a polarity switch.</p>
