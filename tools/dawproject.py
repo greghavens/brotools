@@ -431,7 +431,7 @@ REAL_LANES = {
 }
 SWITCH_LANES = {
     ("comp", "key_listen"): ("BoolPoint", ("false", "true")),
-    ("comp", "bypass"): TRIM_SWITCHES["bypass"],
+    **{(plugin, "bypass"): TRIM_SWITCHES["bypass"] for plugin in STEREO_PROFILES},
     ("width", "mode"): ("IntegerPoint", ("0", "1", "2")),
     **{("trim", name): switch for name, switch in TRIM_SWITCHES.items()},
 }
@@ -1499,8 +1499,8 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                 refs.add(t["id"])
                 trim_lanes = int(bro_trim_gain) + (len(TRIM_SWITCHES) if bro_trim_switches else 0)
                 comp_lanes = len(COMP_CONTROLS) + 1 if bro_comp_automation else int(bro_comp_threshold)
-                per_insert = max(trim_lanes, comp_lanes, len(WIDTH_CONTROLS) if bro_width_automation else 0,
-                                 len(WARMTH_CONTROLS) if bro_warmth_automation else 0)
+                per_insert = max(trim_lanes, comp_lanes, len(WIDTH_CONTROLS) + 1 if bro_width_automation else 0,
+                                 len(WARMTH_CONTROLS) + 1 if bro_warmth_automation else 0)
                 require(len(lane) == 1 or (len(track) and 2 <= len(lane) <= 4 + 10 * per_insert),
                         "unexpected track lanes")
                 clips = lane[0]
@@ -1613,11 +1613,11 @@ if __name__ == "__main__":
         command.add_argument("--bro-warmth", action="store_true",
                              help="transfer static Bro Warmth settings only between this helper's stereo projects")
         command.add_argument("--bro-warmth-automation", action="store_true",
-                             help="also transfer Drive and Tone curves for --bro-warmth")
+                             help="also transfer Drive, Tone and held bypass points for --bro-warmth")
         command.add_argument("--bro-width", action="store_true",
                              help="transfer static Bro Width settings only between this helper's stereo projects")
         command.add_argument("--bro-width-automation", action="store_true",
-                             help="also transfer control curves and held modes for --bro-width")
+                             help="also transfer control curves, held modes and held bypass points for --bro-width")
         command.add_argument("--bro-trim", action="store_true",
                              help="transfer static Bro Trim settings only between this helper's own projects")
         command.add_argument("--bro-trim-gain", action="store_true",
