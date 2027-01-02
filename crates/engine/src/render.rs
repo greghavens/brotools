@@ -452,8 +452,13 @@ impl Session {
         doc.locations.clear();
         let mut needed = doc.feeding(job, true);
         if job.split {
-            needed.retain(|&i| {
-                i == job.track || doc.tracks[i].props.delay.offset == job.input_offset
+            let feeds = doc
+                .split_feeds(job.track, &needed)
+                .ok_or("input routes changed during delay split")?;
+            needed.retain(|i| {
+                feeds
+                    .get(i)
+                    .is_none_or(|offset| *offset == job.input_offset)
             });
         }
         let taken = |name: &str| doc.tracks.iter().any(|t| t.name == name);
