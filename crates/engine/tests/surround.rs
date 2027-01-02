@@ -1248,6 +1248,29 @@ fn stereo_commit_preserves_the_folded_mix_and_default_pairs() -> Result<()> {
     let result = off.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
     assert_eq!(result.tracks, [2].into());
     assert_eq!(play(&off)?, dry);
+    let mut switched = stereo.clone();
+    switched.tracks[1].inserts[0].moves.insert(
+        plugins::BYPASS.into(),
+        vec![
+            GainPoint {
+                frame: 0,
+                gain: 0.,
+                step: true,
+            },
+            GainPoint {
+                frame: 1649,
+                gain: 1.,
+                step: true,
+            },
+        ]
+        .into(),
+    );
+    assert!(switched.can_commit_stereo(&options));
+    let reference = play(&switched)?;
+    assert_eq!(reference[..1300], wet[..1300]);
+    assert_eq!(reference[2600..], dry[2600..]);
+    switched.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
+    assert_eq!(play(&switched)?, reference);
     let print = stereo.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
     assert_eq!(print.files.len(), 1);
     assert!(play(&stereo)? == wet);
