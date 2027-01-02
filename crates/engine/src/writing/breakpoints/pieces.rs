@@ -181,11 +181,20 @@ impl Home {
                 surround(track, place)?;
                 scale = Some(Scale {
                     least: match axis {
+                        Axis::Yaw | Axis::Roll => -180.,
                         Axis::Front | Axis::Depth => -1.,
                         Axis::Height | Axis::Center | Axis::Lfe | Axis::Width | Axis::Object => 0.,
                     },
-                    most: 1.,
-                    unit: String::new(),
+                    most: if matches!(axis, Axis::Yaw | Axis::Roll) {
+                        180.
+                    } else {
+                        1.
+                    },
+                    unit: if matches!(axis, Axis::Yaw | Axis::Roll) {
+                        "°".into()
+                    } else {
+                        String::new()
+                    },
                     log: false,
                     steps: (axis == Axis::Object).then(BTreeMap::new),
                 });
