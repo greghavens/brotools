@@ -261,7 +261,9 @@ fn committing_delay_groups_leaves_the_selected_processor_live_until_undo() -> Re
         }
         let mut aux = Track::auxiliary("Band".into());
         aux.inserts.push(Insert::new("comp"));
+        aux.routing.output = Some("Mix".into());
         d.tracks.push(aux);
+        d.tracks.push(Track::auxiliary("Mix".into()));
         Ok(set([2]))
     })?;
     w.studio.choose(set([2]));
@@ -282,6 +284,7 @@ fn committing_delay_groups_leaves_the_selected_processor_live_until_undo() -> Re
     w.frame(key(Button::Enter, Modifiers::NONE));
     assert_eq!(wait(&mut w), "Committed");
     assert_eq!(doc(&w).tracks[2], before.tracks[2]);
+    assert_eq!(doc(&w).tracks[5], before.tracks[3]);
     assert_eq!(w.studio.chosen(), set([3, 4]));
     assert!(doc(&w).tracks[..2].iter().all(|t| t.props.inactive));
     w.studio.action(Action::Undo(false));
