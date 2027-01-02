@@ -521,6 +521,42 @@ fn the_limiter_holds_its_ceiling_and_reports_its_delay() -> Result<()> {
         let top = out.iter().flatten().fold(0f32, |a, x| a.max(x.abs()));
         assert!(top <= 10f32.powf(-1. / 20.) + 1e-6, "{top}");
     }
+    let mut linked = with(
+        "limiter",
+        &[("link", 1.), ("threshold", -8.), ("ceiling", -2.)],
+    );
+    let p = spec("limiter").unwrap().params;
+    linked.turn(&p[0], 0.);
+    assert_eq!((linked.value(&p[0]), linked.value(&p[1])), (-6., 0.));
+    linked.turn(&p[1], -30.);
+    assert_eq!((linked.value(&p[0]), linked.value(&p[1])), (-30., -24.));
+    let render = |settings: &[(&str, f32)], block| {
+        Bench::new(&loud[..4096], with("limiter", settings))?.play(4096, block)
+    };
+    assert_eq!(
+        render(&[], 64)?,
+        render(&[("bits", 2.), ("shaping", 1.)], 64)?
+    );
+    for (i, bits) in [16, 18, 20, 24].into_iter().enumerate() {
+        let mut settings = [
+            ("dither", 1.),
+            ("bits", i as f32),
+            ("ceiling", -1.),
+            ("shaping", 0.),
+        ];
+        let dry = render(&settings, 127)?;
+        settings[3].1 = 1.;
+        let shaped = render(&settings, 127)?;
+        assert_ne!(dry, shaped);
+        assert_eq!(shaped, render(&settings, 512)?);
+        let steps = (1u32 << (bits - 1)) as f32;
+        assert!(
+            shaped
+                .iter()
+                .flatten()
+                .all(|x| (*x * steps).fract() == 0. && x.abs() <= 10f32.powf(-1. / 20.))
+        );
+    }
     // Noise peaks between samples, a tone of this pitch hardly does.
     let set = [("threshold", -12.), ("ceiling", -1.)];
     near(response(with("limiter", &set), 440., -3.)?, -1., 0.1);
