@@ -89,7 +89,7 @@ fn moddelay_link_follows_either_knob_and_restores_the_right_lane() -> Result<()>
     assert_eq!(spec("moddelay").unwrap().params[23].id, "link");
     assert_eq!(echo.value(param("link")), 0.);
     for (id, v) in [
-        ("r_delay", 50.),
+        ("r_delay", 75.),
         ("r_gain", -6.),
         ("r_invert", 1.),
         ("l_mix", 100.),
@@ -99,7 +99,7 @@ fn moddelay_link_follows_either_knob_and_restores_the_right_lane() -> Result<()>
     }
     echo.turn(param("r_delay"), 100.);
     assert_eq!(echo.value(param("l_delay")), 100.);
-    assert_eq!(echo.value(param("r_delay")), 50.);
+    assert_eq!(echo.value(param("r_delay")), 75.);
     for p in spec("moddelay").unwrap().params {
         if let Some(key) = p.id.strip_prefix("r_") {
             let target = echo.linked_control(p);
@@ -123,7 +123,7 @@ fn moddelay_link_follows_either_knob_and_restores_the_right_lane() -> Result<()>
     let own = &mut doc.tracks[0].inserts[0];
     own.turn(param("link"), 0.);
     assert_eq!(own.moves, echo.moves);
-    assert_eq!(own.value(param("r_delay")), 50.);
+    assert_eq!(own.value(param("r_delay")), 75.);
     let path = dir.path().join("unlinked.brotools");
     doc.save_new(&path)?;
     let doc = Session::load(&path)?;
@@ -131,12 +131,13 @@ fn moddelay_link_follows_either_knob_and_restores_the_right_lane() -> Result<()>
     assert_eq!(saved.moves, echo.moves);
     assert_eq!(saved.value(param("link")), 0.);
     assert_eq!(saved.value(param("l_delay")), 100.);
-    assert_eq!(saved.value(param("r_delay")), 50.);
+    assert_eq!(saved.value(param("r_delay")), 75.);
     let apart = play(&doc, &path, 0, 6000, 77)?;
     near(apart[0][1], right, 1e-5);
-    near(apart[2000][1], 0., 1e-5);
-    near(apart[3000][1], right, 1e-5);
-    near(apart[3000][0], 0., 1e-5);
+    // Leave the wet/dry control time to settle before the right echo at 3600.
+    near(apart[3200][1], 0., 1e-5);
+    near(apart[4200][1], right, 1e-5);
+    near(apart[4200][0], 0., 1e-5);
     Ok(())
 }
 #[test]
