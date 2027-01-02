@@ -245,7 +245,8 @@
     <p>Dante Virtual Soundcard makes one for Dante. It is for Mac and Windows.</p>
     <p>A Mac takes AVB interfaces without another program. Choose them in Audio MIDI Setup, in the Network Device Browser.</p>
     <p>On Linux, configure the stream in PipeWire first. For AES67, use its RTP receiver. Select the ALSA device connected to that receiver in Bro Tools and match the session rate and channel order. Arm a stereo track and check both meters before you record.</p>
-    <p>We recorded two channels at 48 kHz through a local PipeWire RTP loopback with 24-bit audio and one millisecond per packet. When we withheld 1,200 packets, the receiver stayed connected. Recording continued without a warning. The take and its mix both contained silence until the signal returned. Check the recorded audio after a network interruption, even if the take saved successfully.</p>
+    <p>In a local test with PipeWire 1.6.12 we recorded two channels at 48 kHz through a private ALSA default device. The RTP stream used 24-bit big-endian audio (L24) and one millisecond per packet. We withheld 1,200 consecutive packets out of 4,600. The receiver stayed active. Bro Tools reported <strong>Recorded 1 track</strong> without a warning. The take and the rendered mix both had the same gap of 57,793 silent frames. Both channels returned in their original order.</p>
+    <p>Check the recorded audio after a network interruption, even if the take saved successfully.</p>
     <p>This check used virtual ports on one computer. Clock synchronization across machines, physical network interfaces and AVB streaming still need separate tests.</p>
   </li>
 </ul>
