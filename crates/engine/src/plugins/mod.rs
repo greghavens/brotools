@@ -650,10 +650,7 @@ impl Plan {
             plan.fed |= spec.role != Role::Audio;
             plan.paced += usize::from(insert.follows_tempo() || insert.outside.is_some());
             if spec.id == "pitch" && insert.params.get("audio_type").is_some_and(|v| *v > 0.5) {
-                // Two mono streams (seven buffers of doubles per side)
-                // and the corresponding extra dry delay.
-                let size = crate::warped::Voice::size(rate);
-                plan.bytes += ((16 * size + 16) * size_of::<f64>()) as f64;
+                plan.bytes += crate::warped::Voice::storage(rate) as f64;
             }
             plan.bytes += spec.storage * f64::from(rate) * size_of::<f64>() as f64;
             plan.bytes += late as f64 * size_of::<Frame>() as f64;
