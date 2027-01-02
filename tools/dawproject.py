@@ -187,19 +187,20 @@ def separate_panners(work, tracks, sources, rate):
 
 def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
                    bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation,
-                   bro_warmth, bro_warmth_automation, bro_comp, bro_comp_threshold):
+                   bro_warmth, bro_warmth_automation, bro_comp, bro_comp_threshold, bro_comp_automation):
     """Treat a preset and an intentionally unset device as separate choices."""
     require(not (bro_trim_gain or bro_trim_switches) or bro_trim, "Bro Trim automation requires --bro-trim")
     require(not bro_width_automation or bro_width, "Bro Width automation requires --bro-width")
     require(not bro_warmth_automation or bro_warmth, "Bro Warmth automation requires --bro-warmth")
-    require(not bro_comp_threshold or bro_comp, "Bro Comp threshold automation requires --bro-comp")
+    require(not (bro_comp_threshold or bro_comp_automation) or bro_comp, "Bro Comp automation requires --bro-comp")
     modes = (("vst3", True, vst3), ("vst3", False, vst3_defaults),
              ("clap", True, clap_state), ("clap", False, clap_defaults),
              ("trim", False, bro_trim), ("trim", "gain", bro_trim_gain),
              ("trim", "switches", bro_trim_switches), ("width", False, bro_width),
              ("width", "automation", bro_width_automation), ("warmth", False, bro_warmth),
              ("warmth", "automation", bro_warmth_automation), ("comp", False, bro_comp),
-             ("comp", "threshold", bro_comp_threshold))
+             ("comp", "threshold", bro_comp_threshold or bro_comp_automation),
+             ("comp", "automation", bro_comp_automation))
     return {(fmt, state) for fmt, state, allowed in modes if allowed}
 
 
@@ -248,7 +249,8 @@ def import_balance(track):
 def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defaults=False,
            balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False,
            bro_trim_gain=False, bro_trim_switches=False, bro_width=False, bro_width_automation=False,
-           bro_warmth=False, bro_warmth_automation=False, bro_comp=False, bro_comp_threshold=False):
+           bro_warmth=False, bro_warmth_automation=False, bro_comp=False, bro_comp_threshold=False,
+           bro_comp_automation=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -275,7 +277,7 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
     extra = {"midi", "gain_points", "mute_points"}
     formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
                              bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation,
-                             bro_warmth, bro_warmth_automation, bro_comp, bro_comp_threshold)
+                             bro_warmth, bro_warmth_automation, bro_comp, bro_comp_threshold, bro_comp_automation)
     if formats or balance_lane:
         extra.add("inserts")
     if mono_pan or split_panners:
@@ -415,16 +417,21 @@ STEREO_PROFILES = {
 }
 
 
-# Real controls below all have a linear native scale. Keep their point values
-# in the same units as the static settings, including seconds for side delay.
+# A linear segment follows native knob position. On logarithmic controls,
+# interpolate normalized points and keep the resting parameter in physical
+# units. Interpolating seconds or hertz directly would change the curve.
+COMP_LOG = {"ratio", "attack", "release", "key_hp", "key_lp"}
 REAL_LANES = {
     ("trim", "gain"): ("decibel", -96, 12),
-    ("comp", "threshold"): ("decibel", -60, 0),
+    **{("comp", name): (unit, low, high) for name, unit, low, high, _ in COMP_CONTROLS if unit == "decibel"},
+    **{("comp", name): ("normalized", 0, 1) for name in COMP_LOG},
     **{("warmth", name): (unit, low, high) for name, unit, low, high, _ in WARMTH_CONTROLS},
     **{("width", name): (unit, low, high if name != "delay" else Decimal(high) / 1000)
        for name, unit, low, high, _ in WIDTH_CONTROLS if unit},
 }
 SWITCH_LANES = {
+    ("comp", "key_listen"): ("BoolPoint", ("false", "true")),
+    ("comp", "bypass"): TRIM_SWITCHES["bypass"],
     ("width", "mode"): ("IntegerPoint", ("0", "1", "2")),
     **{("trim", name): switch for name, switch in TRIM_SWITCHES.items()},
 }
@@ -435,7 +442,7 @@ def device_ref(plugin, track, slot, name, formats):
     require(key in REAL_LANES or key in SWITCH_LANES, "unsupported insert automation lane")
     if plugin == "trim":
         mode = "gain" if name == "gain" else "switches"
-    elif plugin == "comp":
+    elif key == ("comp", "threshold"):
         mode = "threshold"
     else:
         mode = "automation"
@@ -539,6 +546,10 @@ def write_trim(devices, insert, targets):
         if attrs["name"] in targets:
             attrs = dict(attrs, id=targets[attrs["name"]])
         ET.SubElement(controls, tag, value=text, **attrs)
+    write_enabled(device, insert, targets)
+
+
+def write_enabled(device, insert, targets):
     enabled = ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
     if "bypass" in targets:
         enabled.set("id", targets["bypass"])
@@ -569,18 +580,21 @@ def read_trim(device, track, slot, formats, device_targets):
             value = int(boolean(text))
         if value:
             params[expected["name"]] = value
-    switch = node(enabled, "Enabled", "value id")
-    active = boolean(switch["value"])
-    require(not len(enabled), "expected a plain Bro Trim switch")
-    if "id" in switch:
-        target = device_ref("trim", track, slot, "bypass", formats)
-        require(switch["id"] == target, "incorrect Bro Trim bypass target")
-        device_targets[target] = (insert, "bypass")
     if params:
         insert["params"] = params
-    if not active:
-        insert["bypass"] = True
+    read_enabled(enabled, insert, track, slot, formats, device_targets)
     return insert
+
+
+def read_enabled(enabled, insert, track, slot, formats, device_targets):
+    switch = node(enabled, "Enabled", "value id")
+    require(not len(enabled), "expected a plain insert switch")
+    if "id" in switch:
+        target = device_ref(insert["plugin"], track, slot, "bypass", formats)
+        require(switch["id"] == target, "incorrect insert bypass target")
+        device_targets[target] = (insert, "bypass")
+    if not boolean(switch["value"]):
+        insert["bypass"] = True
 
 
 def require_stereo_profile(plugin, formats, notes):
@@ -635,7 +649,7 @@ def write_stereo_device(devices, insert, targets):
         else:
             text = stereo_number(name, value)
         ET.SubElement(controls, tag, value=text, **attrs)
-    ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
+    write_enabled(device, insert, targets)
 
 
 def read_stereo_device(device, track, slot, formats, device_targets):
@@ -665,12 +679,9 @@ def read_stereo_device(device, track, slot, formats, device_targets):
                     and stereo_number(name, value) == text, "cannot preserve stereo insert setting")
         if value != default:
             params[name] = value
-    active = boolean(node(enabled, "Enabled", "value")["value"])
-    require(not len(enabled), "expected a plain stereo insert switch")
     if params:
         insert["params"] = params
-    if not active:
-        insert["bypass"] = True
+    read_enabled(enabled, insert, track, slot, formats, device_targets)
     return insert
 
 
@@ -1436,7 +1447,8 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
            split_balance=False, native_ids=False, join_panners=(), sample_balance=False, print_balance=False,
            clap_defaults=False, balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False,
            bro_trim_gain=False, bro_trim_switches=False, bro_width=False, bro_width_automation=False,
-           bro_warmth=False, bro_warmth_automation=False, bro_comp=False, bro_comp_threshold=False):
+           bro_warmth=False, bro_warmth_automation=False, bro_comp=False, bro_comp_threshold=False,
+           bro_comp_automation=False):
     """Only create a new directory. Never extract archive paths directly."""
     split_balance = split_balance or sample_balance
     require(sum((split_balance, print_balance, balance_lane)) <= 1,
@@ -1458,7 +1470,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         app = node(application, "Application", "name version")
         formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
                                  bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation,
-                                 bro_warmth, bro_warmth_automation, bro_comp, bro_comp_threshold)
+                                 bro_warmth, bro_warmth_automation, bro_comp, bro_comp_threshold, bro_comp_automation)
         own = timeline and app == {"name": "Bro Tools", "version": "1"}
         require(not (bro_trim or clap_state or bro_width or bro_warmth or bro_comp) or own,
                 "use built-in inserts and --clap-state only with this helper's own exports")
@@ -1486,8 +1498,9 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                         "track reference mismatch")
                 refs.add(t["id"])
                 trim_lanes = int(bro_trim_gain) + (len(TRIM_SWITCHES) if bro_trim_switches else 0)
-                per_insert = max(trim_lanes, len(WIDTH_CONTROLS) if bro_width_automation else 0,
-                                 len(WARMTH_CONTROLS) if bro_warmth_automation else 0, int(bro_comp_threshold))
+                comp_lanes = len(COMP_CONTROLS) + 1 if bro_comp_automation else int(bro_comp_threshold)
+                per_insert = max(trim_lanes, comp_lanes, len(WIDTH_CONTROLS) if bro_width_automation else 0,
+                                 len(WARMTH_CONTROLS) if bro_warmth_automation else 0)
                 require(len(lane) == 1 or (len(track) and 2 <= len(lane) <= 4 + 10 * per_insert),
                         "unexpected track lanes")
                 clips = lane[0]
@@ -1595,6 +1608,8 @@ if __name__ == "__main__":
                              help="transfer static Bro Comp settings only between this helper's stereo projects")
         command.add_argument("--bro-comp-threshold", action="store_true",
                              help="also transfer threshold automation for --bro-comp")
+        command.add_argument("--bro-comp-automation", action="store_true",
+                             help="transfer all Bro Comp control curves and held switches, including bypass")
         command.add_argument("--bro-warmth", action="store_true",
                              help="transfer static Bro Warmth settings only between this helper's stereo projects")
         command.add_argument("--bro-warmth-automation", action="store_true",
@@ -1627,7 +1642,8 @@ if __name__ == "__main__":
             export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners,
                    args.clap_defaults, args.balance_lane, args.vst3_defaults, args.bro_trim, args.clap_state,
                    args.bro_trim_gain, args.bro_trim_switches, args.bro_width, args.bro_width_automation,
-                   args.bro_warmth, args.bro_warmth_automation, args.bro_comp, args.bro_comp_threshold)
+                   args.bro_warmth, args.bro_warmth_automation, args.bro_comp, args.bro_comp_threshold,
+                   args.bro_comp_automation)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
@@ -1639,7 +1655,7 @@ if __name__ == "__main__":
                                getattr(args, "bro_trim_switches", False), getattr(args, "bro_width", False),
                                getattr(args, "bro_width_automation", False), getattr(args, "bro_warmth", False),
                                getattr(args, "bro_warmth_automation", False), getattr(args, "bro_comp", False),
-                               getattr(args, "bro_comp_threshold", False)):
+                               getattr(args, "bro_comp_threshold", False), getattr(args, "bro_comp_automation", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
