@@ -8,6 +8,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
+mod rendered;
+pub(super) use rendered::Rendered;
+
 /// The clip that each track played there, and the one that plays it with the
 /// take in it, or why there is none.
 pub(super) type Woven = BTreeMap<usize, (Clip, std::result::Result<(Clip, Made), String>)>;
@@ -194,10 +197,7 @@ fn follow_live(doc: &mut Session, changes: &Updates<'_>) {
     }
 }
 
-/// Explicitly follow one unambiguous full-source replacement in this
-/// session only. The original bytes and the undo snapshot never change.
-pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven) {
-    let mut changes = BTreeMap::new();
+fn source_updates<'a>(doc: &Session, inside: &BTreeSet<usize>, woven: &'a Woven) -> Updates<'a> {
     let mut updates = Updates::new();
     for i in inside {
         let Some((old, Ok((new, made)))) = woven.get(i) else {
@@ -213,6 +213,23 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
                 .and_modify(|v| *v = None)
                 .or_insert(made.layout.map(|_| Update { old, new, id }));
         }
+    }
+    updates
+}
+
+/// Explicitly follow one unambiguous full-source replacement in this
+/// session only. The original bytes and the undo snapshot never change.
+pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven) {
+    let mut changes = BTreeMap::new();
+    let updates = source_updates(doc, inside, woven);
+    for i in inside {
+        let Some((old, Ok((new, made)))) = woven.get(i) else {
+            continue;
+        };
+        let id = doc.tracks[*i]
+            .props
+            .recording_id
+            .filter(|&id| Some(id) == old.props.recorded_on);
         let replacement = made.layout.map(|layout| (old, new, layout, id));
         changes
             .entry(&old.media)

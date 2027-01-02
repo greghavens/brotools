@@ -128,6 +128,12 @@ struct Lane {
 /// Clips for one track, or why there are none.
 type Placed = (TrackTake, std::result::Result<Vec<Clip>, String>);
 type Written = (Vec<Placed>, Vec<(usize, String)>);
+type Finished = (
+    Written,
+    Option<String>,
+    overwrite::Woven,
+    overwrite::Rendered,
+);
 pub(super) struct Live {
     /// Gone once the files are being finished.
     take: Option<Reel>,
@@ -174,10 +180,11 @@ pub(super) struct Live {
     by_track: bool,
     /// The clips that hold the take, if it is destructive.
     woven: overwrite::Woven,
+    rendered: overwrite::Rendered,
     /// What ended a pass that holds no punch.
     trouble: String,
     pass: u32,
-    written: Option<thread::JoinHandle<(Written, Option<String>, overwrite::Woven)>>,
+    written: Option<thread::JoinHandle<Finished>>,
 }
 impl Live {
     /// What the player of a take is to know of an insert that was changed.
@@ -1118,6 +1125,7 @@ impl Studio {
             button: quick.then_some(at_once),
             by_track: self.tape.mode == Mode::Track,
             woven: Default::default(),
+            rendered: Default::default(),
             trouble: String::new(),
             pass: 1,
             written: None,
@@ -1342,17 +1350,34 @@ impl Studio {
             let clock = self.playback.as_ref().and_then(|p| p.clock());
             let late = clock.is_some_and(|c| c.before() < 0);
             let retire = doc.is_some() && self.tape.retire_destructive;
+            let rendered = doc
+                .filter(|d| {
+                    self.tape.follow_destructive
+                        && !cancelled
+                        && !old.is_empty()
+                        && d.tracks
+                            .iter()
+                            .flat_map(|t| &t.clips)
+                            .any(|c| c.props.warp.as_ref().is_some_and(|w| w.live.is_none()))
+                })
+                .cloned();
             live.written = Some(thread::spawn(move || {
                 let Reel::Audio(take) = take else {
                     return (
                         (vec![], vec![]),
                         early.filter(|_| !cancelled),
                         Default::default(),
+                        Default::default(),
                     );
                 };
                 if cancelled {
                     let left = take.cancel().into_iter().map(|e| (0, e));
-                    return ((vec![], left.collect()), None, Default::default());
+                    return (
+                        (vec![], left.collect()),
+                        None,
+                        Default::default(),
+                        Default::default(),
+                    );
                 }
                 let done = take.finish_captures(&idle, retire);
                 let place = |take: TrackTake| {
@@ -1392,7 +1417,14 @@ impl Studio {
                     Some((take.track, (old.clone(), one.map_err(|e| e.to_string()))))
                 };
                 let woven = takes.iter().filter_map(weave).collect();
-                ((takes, done.errors), done.lapsed, woven)
+                let rendered = rendered
+                    .filter(|_| done.lapsed.is_none())
+                    .map(|doc| {
+                        let recording = takes.iter().map(|(take, _)| take.track).collect();
+                        overwrite::Rendered::prepare(doc, &woven, &recording, &project, &reserved)
+                    })
+                    .unwrap_or_default();
+                ((takes, done.errors), done.lapsed, woven, rendered)
             }));
         }
         if live.written.as_ref().is_some_and(|w| w.is_finished()) {
@@ -1404,10 +1436,11 @@ impl Studio {
             let mut written = written.map(|w| w.join());
             if let Some((live, Ok(done))) = live.as_mut().zip(written.as_mut()) {
                 live.woven = std::mem::take(&mut done.2);
+                live.rendered = std::mem::take(&mut done.3);
             }
             // It may have ended before its start even with a punch asked for.
             let mut lapsed = false;
-            if let Some((live, Ok((_, why, _)))) = live.as_mut().zip(written.as_ref())
+            if let Some((live, Ok((_, why, _, _)))) = live.as_mut().zip(written.as_ref())
                 && !live.cancelled
             {
                 lapsed = why.is_some();
@@ -1579,11 +1612,17 @@ impl Studio {
                         }
                     }
                 }
+                let mut rendered = None;
                 if self.tape.follow_destructive
                     && !inside.is_empty()
                     && let Some(live) = live
                 {
                     overwrite::follow(&mut next, &inside, &live.woven);
+                    match live.rendered.stage(&mut next, &inside) {
+                        Ok(true) => rendered = Some(&live.rendered),
+                        Ok(false) => {}
+                        Err(e) => notes.push(e.to_string()),
+                    }
                 }
                 let single = new.iter().filter(|(t, _)| !inside.contains(t));
                 let single = single.cloned().collect::<Vec<_>>();
@@ -1598,6 +1637,9 @@ impl Studio {
                 match placed {
                     Ok(()) if new.is_empty() => {}
                     Ok(()) => {
+                        if let Some(batch) = rendered {
+                            batch.keep();
+                        }
                         let now = self.doc.as_ref();
                         placed_at = now.map(|doc| solo::Solo::places(&before, doc));
                         self.history.record(before);

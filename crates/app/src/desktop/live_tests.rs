@@ -316,6 +316,7 @@ fn a_selection_sets_the_range_and_a_second_take_replaces_only_that() -> Result<(
 fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()> {
     follow_recordings()?;
     follow_shared_warps()?;
+    follow_rendered_warp()?;
     let mut desk = Desk::new()?;
     // One mono track, and a stereo one with a file for each side.
     desk.studio.doc.as_mut().unwrap().split_stereo = true;
@@ -403,6 +404,79 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
     assert_eq!((clip.start, clip.frames), (3000, first[0].frames + 2000));
     Ok(())
 }
+fn follow_rendered_warp() -> Result<()> {
+    use brotools_engine::{Elastic, WarpEdit};
+    let mut desk = Desk::new()?;
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(80);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let mono = desk.clips(1)[0].clone();
+    let mut doc = desk.studio.doc.clone().unwrap();
+    doc.tracks[2].clips = vec![mono.clone()];
+    doc.set_elastic(&[2].into(), Some(Elastic::Monophonic))?;
+    let edit = WarpEdit::Envelope(200, mono.frames, Some(0));
+    doc.warp_clips(
+        &desk.studio.path,
+        &mut Default::default(),
+        &[((2, 0), edit)],
+        &Default::default(),
+        &Default::default(),
+    )?;
+    let original = doc.tracks[2].clips[0].clone();
+    let mut locked = original.clone();
+    locked.start += locked.frames;
+    locked.props.lock.edit = true;
+    doc.tracks[2].clips.push(locked.clone());
+    let path = desk.dir.path().join(&original.media);
+    let bytes = std::fs::read(&path)?;
+    doc.tracks[1].clips[0].start = 3000;
+    desk.studio
+        .refresh(doc, desk.studio.path.clone(), desk.studio.pool.clone())?;
+    let before = desk.studio.doc.clone();
+    desk.studio.tape.mode = live::Mode::Destructive;
+    desk.studio.tape.follow_destructive = true;
+    desk.studio.span = Some(tools::Span::over(1..=1, &(5000..9000)));
+    desk.record()?;
+    desk.land();
+    let now = desk.studio.doc.as_ref().unwrap();
+    let fresh = &desk.clips(1)[0];
+    let updated = &desk.clips(2)[0];
+    assert_ne!(fresh.media, mono.media);
+    overwrite::Rendered::check_refusals(before.as_ref().unwrap(), fresh, &desk.studio.path)?;
+    assert_ne!(updated.media, original.media, "{}", desk.studio.status);
+    let map = updated.props.warp.as_ref().unwrap();
+    assert!(map.live.is_none());
+    assert_eq!(map.media, fresh.media);
+    assert_eq!(map.sha256, fresh.sha256);
+    assert_eq!(map.marks, original.props.warp.as_ref().unwrap().marks);
+    assert_eq!((map.cents, map.formants), (200, Some(0)));
+    assert_eq!(desk.clips(2)[1], locked);
+    let mut expected = now.clone();
+    let mut source = fresh.clone();
+    source.start = mono.start;
+    expected.tracks[2].clips = vec![source];
+    expected.warp_clips(
+        &desk.studio.path,
+        &mut Default::default(),
+        &[((2, 0), edit)],
+        &Default::default(),
+        &Default::default(),
+    )?;
+    assert!(desk.audio(updated) == desk.audio(&expected.tracks[2].clips[0]));
+    let save = desk.dir.path().join("Reprinted.brotools");
+    now.save_new(&save)?;
+    assert_eq!(Session::load(&save)?, *now);
+    assert_eq!(std::fs::read(&path)?, bytes);
+    let after = now.clone();
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(desk.studio.doc, before);
+    desk.studio.run(Action::Undo(true))?;
+    assert_eq!(desk.studio.doc, Some(after));
+    Ok(())
+}
+
 fn follow_shared_warps() -> Result<()> {
     use brotools_engine::{Elastic, Take, WarpEdit};
     let mut desk = Desk::new()?;
