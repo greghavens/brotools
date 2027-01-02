@@ -252,7 +252,14 @@ fn overwrite_print_keeps_original_and_undo_plays_the_backup() {
 #[test]
 fn offline_placement_is_undoable() -> Result<()> {
     use brotools_engine::audiosuite::Command;
-    for (command, playlist) in [(Command::Reverse, true), (Command::RemoveDc, false)] {
+    for (command, playlist) in [
+        (Command::Reverse, true),
+        (Command::RemoveDc, false),
+        (Command::Invert, true),
+        (Command::Invert, false),
+        (Command::Duplicate, true),
+        (Command::Duplicate, false),
+    ] {
         let mut rig = Rig::new("trim");
         let before = rig.studio.doc.clone();
         rig.select(100..900);
