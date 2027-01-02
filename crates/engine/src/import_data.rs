@@ -126,6 +126,8 @@ pub struct SessionData {
     /// Memory locations with a selection.
     pub memory: bool,
     pub windows: bool,
+    /// Replace master saturation and the individual settings on mapped tracks.
+    pub saturation: bool,
     /// New tracks go behind this one, or else to the end.
     pub after: Option<usize>,
     /// Recordings that cannot be used. Their tracks are made inactive.
@@ -534,7 +536,12 @@ impl<'a> Import<'a> {
             }
         }
         let chosen = src.chosen_tracks(what);
-        let other = what.harmony || what.tempo || what.markers || what.memory || what.windows;
+        let other = what.saturation
+            || what.harmony
+            || what.tempo
+            || what.markers
+            || what.memory
+            || what.windows;
         if chosen.is_empty() && !other {
             return Err("choose a destination for a track first".into());
         }
@@ -562,6 +569,10 @@ impl<'a> Import<'a> {
         self.what.data.contains(&data)
     }
     fn run(mut self) -> Result<Imported> {
+        if self.what.saturation {
+            self.src.grouping.saturation.validate()?;
+            self.doc.grouping.saturation = self.src.grouping.saturation;
+        }
         for &i in &self.chosen {
             let track = &mut self.src.tracks[i];
             if track.frozen.take().is_some() {
@@ -1556,6 +1567,9 @@ impl<'a> Import<'a> {
         if pan {
             t.balance = from.balance;
             t.props.surround.clone_from(&from.props.surround);
+        }
+        if self.what.saturation && from.kind() == Kind::Audio && t.kind() == Kind::Audio {
+            t.props.saturation = from.props.saturation;
         }
         if has(TrackData::Input) {
             (t.input, t.props.listen) = (from.input, from.props.listen.clone());
