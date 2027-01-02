@@ -735,6 +735,50 @@ fn commits_follow_the_selection_and_their_options() -> Result<()> {
         })
         .is_err()
     );
+    // Removing the live insert exposes the printed signal exactly as it
+    // sounded with the first insert and the requested automation alone.
+    let mut partial = Bench::new(48_000, &[("Voice", 2)])?;
+    let t = &mut partial.doc.tracks[0];
+    t.inserts = vec![
+        with("trim", &[("gain", 6.)]),
+        with("warmth", &[("drive", -6.)]),
+    ];
+    t.gain = 0.5;
+    t.balance = 0.5;
+    t.mute_points = [(0, false), (16000, true), (24000, false)]
+        .map(|(frame, mute)| brotools_engine::MutePoint { frame, mute })
+        .into();
+    let original = partial.play(1.)?;
+    let mut expected = partial.doc.clone();
+    expected.tracks[0].inserts.truncate(1);
+    let printed = play(&expected, &partial.project, 48000)?;
+    let options = Commit {
+        up_to: Some(0),
+        source: CommitSource::Delete,
+        volume: true,
+        pan: true,
+        ..plain([0])
+    };
+    partial.doc.commit_tracks(
+        &partial.project,
+        &mut partial.pool,
+        &options,
+        &Reserved::default(),
+        &Watch::default(),
+    )?;
+    let t = &partial.doc.tracks[0];
+    assert_eq!(t.inserts[0].plugin, "warmth");
+    assert_eq!((t.gain, t.balance), (1., 0.));
+    assert!(t.mute_points.is_empty());
+    let result = partial.play(1.)?;
+    assert!(
+        original
+            .iter()
+            .zip(&result)
+            .any(|(a, b)| (a[0] - b[0]).abs() > 0.001)
+    );
+    partial.doc.tracks[0].inserts.clear();
+    alike(&printed, &partial.play(1.)?);
     Ok(())
 }
 
