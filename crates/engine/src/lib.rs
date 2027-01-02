@@ -162,6 +162,8 @@ pub mod timecode;
 mod tracks;
 pub use scrub::{Aim, MOST as MOST_SHUTTLE};
 pub use tracks::{Duplicate, Folder, InputOnly, Kind, Mark, TrackProps, Vca};
+mod transcribe;
+pub use transcribe::Extraction;
 mod transients;
 pub use transients::{Emphasis, Recorded, Transient, apart};
 mod triggers;
