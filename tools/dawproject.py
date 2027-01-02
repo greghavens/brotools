@@ -352,7 +352,14 @@ TRIM_CONTROLS = (
 )
 
 
-TRIM_SWITCHES = {"range": "IntegerPoint", "invert": "BoolPoint", "mute": "BoolPoint"}
+# Each pair is indexed by the native switch position. DAWproject automates
+# Enabled, so native bypass zero means enabled and bypass one means disabled.
+TRIM_SWITCHES = {
+    "range": ("IntegerPoint", ("0", "1")),
+    "invert": ("BoolPoint", ("false", "true")),
+    "mute": ("BoolPoint", ("false", "true")),
+    "bypass": ("BoolPoint", ("true", "false")),
+}
 
 
 def trim_ref(track, slot, name, formats):
@@ -401,8 +408,8 @@ def write_trim_lane(lane, rate, target, name, curve):
         else:
             require(point.get("step") is True and type(value) in (int, float) and value in (0, 1),
                     "Bro Trim switches need held points at zero or one")
-            text = str(int(value)) if name == "range" else str(bool(value)).lower()
-            ET.SubElement(points, TRIM_SWITCHES[name], time=time, value=text)
+            tag, choices = TRIM_SWITCHES[name]
+            ET.SubElement(points, tag, time=time, value=choices[int(value)])
         previous = frame
 
 
@@ -415,14 +422,14 @@ def read_trim_lane(points, rate, target, name):
             p = node(child, "RealPoint", "time value interpolation")
             method = p["interpolation"]
         else:
-            p = node(child, TRIM_SWITCHES[name], "time value")
+            tag, choices = TRIM_SWITCHES[name]
+            p = node(child, tag, "time value")
             method = "hold"
         frame = sample(p["time"], rate)
         require(not len(child) and method in ("hold", "linear") and str(frame / rate) == p["time"]
                 and (frame > curve[-1]["frame"] if curve else frame == 0), "invalid Bro Trim point")
         text = p["value"]
-        if name in TRIM_SWITCHES:
-            choices = ("0", "1") if name == "range" else ("false", "true")
+        if name != "gain":
             require(text in choices, "invalid Bro Trim switch point")
             curve.append(dict(frame=frame, gain=choices.index(text), step=True))
             continue
@@ -455,7 +462,9 @@ def write_trim(devices, insert, targets):
         if attrs["name"] in targets:
             attrs = dict(attrs, id=targets[attrs["name"]])
         ET.SubElement(controls, tag, value=text, **attrs)
-    ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
+    enabled = ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
+    if "bypass" in targets:
+        enabled.set("id", targets["bypass"])
 
 
 def read_trim(device, track, slot, formats, trim_targets):
@@ -483,8 +492,13 @@ def read_trim(device, track, slot, formats, trim_targets):
             value = int(boolean(text))
         if value:
             params[expected["name"]] = value
-    active = boolean(node(enabled, "Enabled", "value")["value"])
+    switch = node(enabled, "Enabled", "value id")
+    active = boolean(switch["value"])
     require(not len(enabled), "expected a plain Bro Trim switch")
+    if "id" in switch:
+        target = trim_ref(track, slot, "bypass", formats)
+        require(switch["id"] == target, "incorrect Bro Trim bypass target")
+        trim_targets[target] = (insert, "bypass")
     if params:
         insert["params"] = params
     if not active:
@@ -1392,7 +1406,7 @@ if __name__ == "__main__":
         command.add_argument("--bro-trim-gain", action="store_true",
                              help="also transfer gain automation for --bro-trim")
         command.add_argument("--bro-trim-switches", action="store_true",
-                             help="transfer held range, polarity and mute points for --bro-trim")
+                             help="transfer held range, polarity, mute and bypass points for --bro-trim")
         command.add_argument("--balance-lane", action="store_true",
                              help="exchange stereo Pan automation as one editable Bro Balance insert")
         command.add_argument("--vst3-defaults", action="store_true",
