@@ -16,6 +16,24 @@ pub(super) type Woven = BTreeMap<usize, (Clip, std::result::Result<(Clip, Made),
 pub(super) struct Made {
     files: Vec<NewFile>,
     pub used: Cell<bool>,
+    pub originals: Vec<NewFile>,
+}
+impl Made {
+    pub fn retire(&self) -> String {
+        if self.originals.is_empty() || !self.used.get() {
+            return String::new();
+        }
+        if self.files.is_empty()
+            || self
+                .files
+                .iter()
+                .chain(&self.originals)
+                .any(|file| !file.ours(file))
+        {
+            return "Recording changed. Separate take retained.".into();
+        }
+        brotools_engine::discard(&self.originals, "".into()).to_string()
+    }
 }
 impl Drop for Made {
     fn drop(&mut self) {
