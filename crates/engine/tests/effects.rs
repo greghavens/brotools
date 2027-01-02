@@ -1500,6 +1500,9 @@ fn only_known_plugins_sound_without_input() -> Result<()> {
                 let out = Bench::new(&[0.; 24_000], insert)?.play(24_000, 512)?;
                 let audible = out.iter().any(|f| *f != [0.; 2]);
                 if s.id == "limiter" {
+                    if p.id == "dither" {
+                        assert_eq!((p.min, p.default, p.max), (0., 0., 1.));
+                    }
                     assert_eq!(
                         audible,
                         p.id == "dither" && value == p.max,
