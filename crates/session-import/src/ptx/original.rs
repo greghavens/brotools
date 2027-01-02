@@ -540,6 +540,25 @@ impl Original {
             return Err("Write or clear MIDI clip properties before saving PTX".into());
         }
         let picked = self.audio.is_some();
+        // Comparing event sheets alone cannot detect a split, a clip mute or
+        // hidden notes in a trimmed window. Count the native layout among
+        // the unsaved edits so a partial PTX save keeps recovery active.
+        let mut layouts = Vec::new();
+        for (at, track) in session.tracks.iter().enumerate() {
+            if track.clips.iter().any(|clip| clip.holds_notes()) || track.props.notes_end.is_some()
+            {
+                layouts.push(Notice::detail(
+                    at,
+                    &track.name,
+                    "MIDI clip layout and clip mutes. Save a native session to keep them",
+                ));
+            }
+        }
+        if session.loose.iter().any(|clip| clip.holds_notes()) {
+            layouts.push(Notice::from(
+                "Unplaced MIDI clips. Save a native session to keep them".to_owned(),
+            ));
+        }
         // The file gets the notes of a track, and nothing of the clips they lie in.
         let session = &session.without_note_clips();
         let last = match (&self.last, &self.disk) {
@@ -559,6 +578,13 @@ impl Original {
             ..last.into()
         };
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
+        if !layouts.is_empty() {
+            let reasons = out.notices.split_off(out.edits);
+            out.notices.extend(layouts);
+            out.edits = out.notices.len();
+            out.notices.extend(reasons);
+            out.missing = out.notices.iter().map(Notice::to_string).collect();
+        }
         out.seconds = Seconds::settle(&mut out.bytes, &self.answers)?;
         out.stale = Stale::of(&out.bytes);
         if self.bare.controllers {
