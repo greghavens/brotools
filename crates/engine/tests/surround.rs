@@ -1184,6 +1184,9 @@ fn stereo_commit_preserves_the_folded_mix_and_default_pairs() -> Result<()> {
             .is_err()
     );
     assert!(stereo.can_commit_stereo(&options));
+    let mut invalid = stereo.clone();
+    invalid.tracks[1].inserts.push(plugins::Insert::new("fold"));
+    assert!(!invalid.can_commit_stereo(&options));
     let wet = play(&stereo)?;
     assert!(wet != live);
     let print = stereo.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
