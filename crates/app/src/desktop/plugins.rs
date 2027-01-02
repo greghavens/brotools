@@ -784,12 +784,22 @@ impl Studio {
             }
             if t.inserts != after.inserts {
                 let (added, kept) = after.inserts.split_last()?;
-                if appended || kept!=t.inserts || kept.len()>=MAX_INSERTS
-                    || added.role()!=Some(Role::Audio) || added.key.is_some()
-                    || added.foreign.is_some() || added.hardware.is_some()
+                // The longer path can hide extra delay on the shorter one.
+                if appended
+                    || kept != t.inserts
+                    || kept.len() >= MAX_INSERTS
+                    || added.role() != Some(Role::Audio)
+                    || added.key.is_some()
+                    || added.foreign.is_some()
+                    || added.hardware.is_some()
                     || added.outside.is_some()
-                    // The longer path can hide extra delay on the shorter one.
-                    || brotools_engine::insert_latency(std::slice::from_ref(added),&t.name,before.sample_rate).ok()?!=0
+                    || brotools_engine::insert_latency(
+                        std::slice::from_ref(added),
+                        &t.name,
+                        before.sample_rate,
+                    )
+                    .ok()?
+                        != 0
                 {
                     return None;
                 }
