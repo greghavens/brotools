@@ -6,6 +6,7 @@ use crate::{
 };
 use std::{collections::BTreeSet, ops::Range, path::Path, sync::atomic::AtomicBool};
 mod melody;
+pub(crate) use melody::frequency;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Extraction {
