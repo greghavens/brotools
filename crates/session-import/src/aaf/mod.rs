@@ -594,7 +594,7 @@ pub(super) fn import(
                     if wide && side == 0 {
                         let project_rate = rate.unwrap_or(sources[0].rate);
                         let first_frame = units(start, hz, project_rate)?;
-                        let mut report = |mob, slots, at| {
+                        let mut report = |mob, slots, at| -> Result<()> {
                             splits.push(SplitEdit {
                                 composition_slot: slot.info.number(0x4801)?,
                                 source_mob_id_le: mob,
@@ -604,7 +604,7 @@ pub(super) fn import(
                                     .checked_add(at)
                                     .ok_or("AAF split position overflow")?,
                             });
-                            Ok::<(), Box<dyn std::error::Error>>(())
+                            Ok(())
                         };
                         if inner.is_some() {
                             // Filler generates no source. Require continuous groups and
