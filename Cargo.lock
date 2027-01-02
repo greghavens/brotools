@@ -533,6 +533,8 @@ name = "brotools-surface"
 version = "0.1.0"
 dependencies = [
  "alsa",
+ "core-foundation 0.10.1",
+ "coremidi",
  "midir",
  "nusb",
  "serde",

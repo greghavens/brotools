@@ -1,5 +1,8 @@
-//! MIDI ports through midir, with Linux notifications through the ALSA wrapper.
+//! MIDI ports through midir, with output notifications on Linux and macOS.
 #[cfg(target_os = "linux")]
+mod announce;
+#[cfg(target_os = "macos")]
+#[path = "midi/apple.rs"]
 mod announce;
 use crate::{
     Names, Pair, Port, Ports, Protocol, console,
@@ -249,7 +252,7 @@ fn inputs<T>(
     (list, seen)
 }
 fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let gone = announce::departures();
         if !gone.is_empty() {
@@ -662,7 +665,7 @@ mod tests {
         register.look(&[]);
         register.look(ports);
         assert_ne!(register.since(&port).unwrap(), original);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             let before = register.since(&port);
             register.departed(&[port.1.clone()].into());
