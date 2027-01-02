@@ -41,13 +41,19 @@ impl HostedEdit {
                     && brotools_engine::insert_latency(inserts, name, rate).ok() == Some(0)
             }
             [a, b] if unchanged => {
-                matches!(
-                    (a.plugin.as_str(), b.plugin.as_str()),
-                    ("trim", "balance") | ("balance", "trim")
-                ) && inserts.iter().all(|i| {
-                    i.suspended.is_empty()
-                        && Self::suffix(std::slice::from_ref(i), name, rate, i.plugin == "balance")
-                })
+                // At most one read lane set, with one fixed neighbour.
+                let allowed = match (a.plugin.as_str(), b.plugin.as_str()) {
+                    ("trim", "balance") | ("balance", "trim") => {
+                        a.moves.is_empty() || b.moves.is_empty()
+                    }
+                    ("trim", "trim") => a.moves.is_empty() != b.moves.is_empty(),
+                    _ => false,
+                };
+                allowed
+                    && inserts.iter().all(|i| {
+                        i.suspended.is_empty()
+                            && Self::suffix(std::slice::from_ref(i), name, rate, true)
+                    })
             }
             _ => false,
         }
@@ -112,8 +118,8 @@ impl HostedEdit {
     }
 }
 
-/// These gains need no audio history. Validate both actual racks on
-/// the control thread, including the outgoing one after preparation.
+/// Validate both actual racks on the control thread. Only a moving
+/// Trim needs the separate clock and gain transfer.
 struct ScalarTail {
     track: usize,
     delay: usize,
@@ -130,10 +136,19 @@ impl ScalarTail {
             return false;
         };
         tail.len() == self.settings.len()
-            && tail.iter().zip(&self.settings).all(|(slot, setting)| {
-                slot.as_ref()
-                    .is_some_and(|live| live.unchanged_scalar_at(setting, self.delay))
-            })
+            && tail
+                .iter()
+                .zip(&self.settings)
+                .enumerate()
+                .all(|(index, (slot, setting))| {
+                    slot.as_ref().is_some_and(|live| {
+                        if setting.can_pass_trim_automation() {
+                            live.reads_trim_at(setting, self.first + index, self.delay)
+                        } else {
+                            live.unchanged_scalar_at(setting, self.delay)
+                        }
+                    })
+                })
     }
 }
 
@@ -861,8 +876,8 @@ impl Studio {
             }
             let delay = chain.retain(plugs, prefix)?;
             if same {
-                // A moving Trim needs its own tick transfer. Balance can
-                // read Position directly, alone or beside a fixed Trim.
+                // Single Trim retains its existing path. Paired slots
+                // also require the exact prepared tail on both players.
                 let scalar = match old {
                     [] => false,
                     [slot] if slot.plugin == "trim" => false,
@@ -893,9 +908,11 @@ impl Studio {
                             return None;
                         }
                         chain.scalar = Some(tail);
-                    } else {
-                        let active = play.inserts.get(n)?.get(count)?.as_ref()?;
-                        chain.trim = Some((n, count, delay, active.clone()));
+                    }
+                    if let Some(index) = old.iter().position(Insert::can_pass_trim_automation) {
+                        let slot = count + index;
+                        let active = play.inserts.get(n)?.get(slot)?.as_ref()?;
+                        chain.trim = Some((n, slot, delay, active.clone()));
                     }
                 }
             } else {

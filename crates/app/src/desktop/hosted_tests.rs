@@ -644,6 +644,33 @@ fn an_input_is_heard_through_a_plug_in_that_opens_late() -> Result<()> {
     Ok(())
 }
 #[test]
+fn hosted_peer_monitor_owns_a_distinct_live_client() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting_long(&["test/half", "test/half"])?;
+    let edited = desk.opened(&plugs, 0);
+    let peer = desk.opened(&plugs, 1);
+    desk.studio.arm(1, arm::Press::Input(arm::Reach::One));
+    desk.until("monitor runs", |s| {
+        s.ears.hears(1) && peer.statuses().iter().any(|c| c.is_processing())
+    });
+    let monitor = peer.statuses()[0].clone();
+    desk.studio.run(Action::Play)?;
+    desk.until("backing runs", |s| {
+        s.cursor > 8192 && edited.statuses().iter().any(|c| c.is_processing())
+    });
+    let clients = peer.statuses();
+    eprintln!(
+        "Hosted peer with input monitoring has {} clients during playback",
+        clients.len()
+    );
+    assert!(clients.iter().any(|c| Arc::ptr_eq(c, &monitor)));
+    assert!(clients.iter().any(|c| !Arc::ptr_eq(c, &monitor)));
+    assert!(desk.studio.ears.open(1));
+    let mut append = desk.studio.doc.clone().unwrap();
+    append.tracks[0].inserts.push(Insert::new("trim"));
+    assert!(desk.studio.hosted_edit(&append).is_none());
+    Ok(())
+}
+#[test]
 fn a_pause_does_not_keep_a_plug_in_out() -> Result<()> {
     let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
     desk.studio.run(Action::Play)?;
@@ -1120,8 +1147,18 @@ fn moving_trim_follows_the_uninterrupted_gain_on_either_hosted_peer() -> Result<
     verify_hosted_pair(&[2, 1], 1, true, Peer::Switches)?;
     verify_hosted_pair(&[2, 1], 1, true, Peer::Moving)
 }
+#[test]
+fn moving_trim_follows_its_own_slot_beside_a_fixed_processor() -> Result<()> {
+    verify_hosted_pair(&[2, 1], 0, true, Peer::FixedAfter("trim"))?;
+    verify_hosted_pair(&[1, 2], 0, true, Peer::FixedBefore("trim"))?;
+    verify_hosted_pair(&[2, 1], 1, true, Peer::FixedAfter("balance"))?;
+    verify_hosted_pair(&[1, 2], 1, false, Peer::FixedBeforeSeek("balance"))
+}
 #[derive(PartialEq)]
 enum Peer {
+    FixedBefore(&'static str),
+    FixedAfter(&'static str),
+    FixedBeforeSeek(&'static str),
     Plain,
     Static,
     BalanceOnly,
@@ -1141,6 +1178,12 @@ fn verify_hosted_pair(
     replace_and_remove: bool,
     peer: Peer,
 ) -> Result<()> {
+    let companion = match peer {
+        Peer::FixedBefore(id) | Peer::FixedBeforeSeek(id) => Some((id, true)),
+        Peer::FixedAfter(id) => Some((id, false)),
+        _ => None,
+    };
+    let ridden_index = usize::from(matches!(companion, Some((_, true))));
     let panning = matches!(peer, Peer::Pan | Peer::PanLast | Peer::PanFirstSeek);
     let peer_trim = !matches!(peer, Peer::Plain | Peer::BalanceOnly | Peer::Pan);
     // Use exact stereo multipliers independent of either effect.
@@ -1154,8 +1197,11 @@ fn verify_hosted_pair(
         _ => None,
     };
     const SEEK: usize = 25_889;
-    let seeking = matches!(peer, Peer::Seeking | Peer::BalanceSeek | Peer::PanFirstSeek);
-    let switches = matches!(peer, Peer::Switches | Peer::Seeking);
+    let seeking = matches!(
+        peer,
+        Peer::Seeking | Peer::BalanceSeek | Peer::PanFirstSeek | Peer::FixedBeforeSeek(_)
+    );
+    let switches = companion.is_some() || matches!(peer, Peer::Switches | Peer::Seeking);
     let moving = peer == Peer::Moving || switches;
     const SHIFT: usize = 317;
     let count = counts[target];
@@ -1225,6 +1271,16 @@ fn verify_hosted_pair(
             if peer_trim {
                 slots.push(trim);
             }
+            if let Some((id, first)) = companion {
+                let mut fixed = Insert::new(id);
+                let (key, setting) = if id == "trim" {
+                    ("gain", -6.)
+                } else {
+                    ("position", -0.625)
+                };
+                fixed.params.insert(key.into(), setting);
+                slots.insert(slots.len() - usize::from(first), fixed);
+            }
             if let Some((position, _, first)) = balance {
                 let mut pan = Insert::new("balance");
                 pan.params.insert("position".into(), position);
@@ -1255,11 +1311,17 @@ fn verify_hosted_pair(
         if switches {
             // The drained prefix contains only half-level hosted clients.
             let tail = &reference.tracks[1 - target].inserts;
-            assert_eq!(tail.len(), 1);
-            assert_eq!(tail[0].plugin, "trim");
-            assert_eq!(tail[0].moves.len(), 3);
+            assert_eq!(tail.len(), 1 + usize::from(companion.is_some()));
+            if let Some((id, _)) = companion {
+                let fixed = &tail[1 - ridden_index];
+                assert_eq!(fixed.plugin, id);
+                assert!(!fixed.params.is_empty() && fixed.moves.is_empty());
+            }
+            let ride = &tail[ridden_index];
+            assert_eq!(ride.plugin, "trim");
+            assert_eq!(ride.moves.len(), 3);
             for id in ["gain", "invert", "mute"] {
-                assert!(!tail[0].moves[id].is_empty());
+                assert!(!ride.moves[id].is_empty());
             }
         }
         let mut player = reference.prepare(&desk.studio.path)?;
@@ -1375,6 +1437,29 @@ fn verify_hosted_pair(
         }
         assert!(desk.studio.hosted_edit(&append).is_some());
     }
+    if let Some((id, _)) = companion {
+        let other = 1 - target;
+        let fixed = counts[other] + 1 - ridden_index;
+        let original = desk.studio.doc.clone().unwrap();
+        for fault in ["bypass", "two lanes", "stale", "reordered"] {
+            let mut altered = original.clone();
+            let slots = &mut altered.tracks[other].inserts;
+            match fault {
+                "bypass" => slots[fixed].bypass = true,
+                "two lanes" => {
+                    let points = slots[counts[other] + ridden_index].moves["gain"].clone();
+                    let key = if id == "trim" { "gain" } else { "position" };
+                    slots[fixed].moves.insert(key.into(), points);
+                }
+                "stale" => slots[fixed].params.clear(),
+                _ => slots.swap(fixed, counts[other] + ridden_index),
+            }
+            desk.studio.doc = Some(altered.clone());
+            altered.tracks[target].inserts.push(Insert::new("trim"));
+            assert!(desk.studio.hosted_edit(&altered).is_none(), "{fault}");
+        }
+        desk.studio.doc = Some(original);
+    }
     if moving || balance.is_some() {
         let original = desk.studio.doc.clone().unwrap();
         for fail in [
@@ -1388,7 +1473,7 @@ fn verify_hosted_pair(
         ] {
             let mut altered = original.clone();
             let track = &mut altered.tracks[1 - target];
-            let trim = track.inserts.last_mut().unwrap();
+            let trim = &mut track.inserts[counts[1 - target] + ridden_index];
             if !moving && matches!(fail, "changed" | "suspended" | "bypass" | "range") {
                 continue;
             }
@@ -1647,7 +1732,7 @@ fn verify_hosted_pair(
             heard
         };
         eprintln!(
-            "Verified {verified} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, Balance {}, ride {panning}, {name} on {target}",
+            "Verified {verified} stereo frames, {warmed} primed for {counts:?}, peer Trim {peer_trim}, Balance {}, ride {panning}, fixed {companion:?}, {name} on {target}",
             balance.is_some()
         );
         // Desk polls playback without App::update. Follow the window's
@@ -1672,11 +1757,11 @@ fn verify_hosted_pair(
             assert_eq!(active.missed(), 0);
         }
     }
-    if balance.is_some() && replace_and_remove {
+    if (balance.is_some() || companion.is_some()) && replace_and_remove {
         // No further render: a change followed by immediate restoration
         // can leave a glide in flight even when the UI values match.
         let other = 1 - target;
-        let index = counts[other];
+        let index = counts[other] + usize::from(matches!(companion, Some((_, false))));
         let live = desk.studio.playback.as_ref().unwrap().inserts[other][index]
             .as_ref()
             .unwrap();
