@@ -6,6 +6,10 @@ use std::{borrow::Cow, collections::BTreeSet};
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrackProps {
+    /// Assigned on the first native recording, independently of the track's name,
+    /// import origin and transient edit marks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_id: Option<[u32; 4]>,
     #[serde(skip_serializing_if = "crate::saturation::Channel::is_plain")]
     pub saturation: crate::saturation::Channel,
     /// The track is a folder. As an auxiliary it also routes audio.
@@ -289,6 +293,7 @@ impl TrackProps {
     fn is_silent(&self) -> bool {
         *self
             == Self {
+                recording_id: self.recording_id,
                 saturation: self.saturation,
                 color: self.color,
                 comments: self.comments.clone(),
@@ -406,6 +411,31 @@ pub(super) fn defaults(e: &midi::Event) -> bool {
 }
 
 impl Session {
+    /// Assign the same recording identity to every pass on a track and
+    /// both channels of a linked pair. Existing clips keep their provenance.
+    pub fn identify_take(&mut self, track: usize, clips: &mut [Clip]) {
+        use std::hash::{BuildHasher, RandomState};
+        let sides = self.linked([track]);
+        if clips.is_empty()
+            || sides.is_empty()
+            || sides.iter().any(|&t| self.tracks[t].kind() != Kind::Audio)
+        {
+            return;
+        }
+        let mut known = sides
+            .iter()
+            .filter_map(|&t| self.tracks[t].props.recording_id);
+        let id = known
+            .next()
+            .filter(|id| known.all(|other| other == *id))
+            .unwrap_or_else(|| std::array::from_fn(|n| RandomState::new().hash_one(n) as u32));
+        for t in sides {
+            self.tracks[t].props.recording_id = Some(id);
+        }
+        for clip in clips {
+            clip.props.recorded_on = Some(id);
+        }
+    }
     /// Mark the tracks that are new, and the new sends of each. Of several with
     /// one mark the first is the one that had it.
     pub fn mark_tracks(&mut self) {
@@ -1124,6 +1154,7 @@ impl Session {
         for &i in unit {
             let mut t = self.tracks[i].clone();
             t.origin = None;
+            t.props.recording_id = None;
             t.props.mark = Mark::default();
             t.name = copy_name(&t.name, names);
             if !t.props.aside {
@@ -1319,6 +1350,7 @@ impl Session {
                     t.take = None;
                     t.props.playlist = None;
                     t.origin = None;
+            t.props.recording_id=None;
                     t.props.mark = Mark::default();
                 }
                 anchors.extend([sides.last().copied().unwrap_or(i); 2]);
