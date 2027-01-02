@@ -946,6 +946,7 @@ fn new_effects_join_running_playback() -> Result<()> {
                     },
                     |_, _, _| {},
                 );
+                assert!(out.len() >= 32 * 4);
                 if desk.music.windows(32).any(|frames| {
                     frames.iter().zip(out.chunks_exact(4)).all(|(sample, y)| {
                         (sample[0] * 0.5 - y[0]).abs() < 1e-6
