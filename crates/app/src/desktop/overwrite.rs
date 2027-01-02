@@ -318,7 +318,8 @@ pub(super) fn under(doc: &Session, tracks: &BTreeSet<usize>, at: u64) -> BTreeMa
         if let Some(own) = one(t).filter(|own| {
             sides.iter().all(|s| {
                 place(s) == place(own)
-                    && (own.stretched().is_none() && s.stretched().is_none()
+                    && (sides.len() == 1
+                        || own.stretched().is_none() && s.stretched().is_none()
                         || (own.props.layer == s.props.layer
                             && own.right.is_none()
                             && s.right.is_none()
