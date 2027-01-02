@@ -388,17 +388,17 @@ fn check_slider_shortcuts(ctx: &egui::Context, insert: &mut Insert, plugs: &Plug
 
 /// Opt in only with a trusted plug-in folder and locally built helper.
 #[test]
-#[ignore = "requires BROTOOLS_TEST_HELPER_PATH, BROTOOLS_TEST_LV2_FOLDER and BROTOOLS_TEST_LV2_ID"]
+#[ignore = "requires BROTOOLS_TEST_HELPER_PATH, BROTOOLS_TEST_PLUGIN_FOLDER and BROTOOLS_TEST_PLUGIN_ID"]
 fn external_instrument_slider_shortcuts() -> Result<()> {
     use brotools_hosting::scan::{Scan, Which};
     let helper =
         Helper::new(std::env::var_os("BROTOOLS_TEST_HELPER_PATH").ok_or("missing helper")?);
     let folder = std::path::PathBuf::from(
-        std::env::var_os("BROTOOLS_TEST_LV2_FOLDER").ok_or("missing LV2 folder")?,
+        std::env::var_os("BROTOOLS_TEST_PLUGIN_FOLDER").ok_or("missing plug-in folder")?,
     );
-    let id = std::env::var("BROTOOLS_TEST_LV2_ID")?;
+    let id = std::env::var("BROTOOLS_TEST_PLUGIN_ID")?;
     if !folder.is_absolute() || !folder.is_dir() {
-        return Err("choose an absolute LV2 folder".into());
+        return Err("choose an absolute plug-in folder".into());
     }
     let mut desk = Desk::new()?;
     let list = Scan {
@@ -409,15 +409,20 @@ fn external_instrument_slider_shortcuts() -> Result<()> {
     }
     .run(Which::New, |_, _, _| true)
     .map_err(|e| e.to_string())?;
-    let (found, _) = list
+    let mut matches = list
         .found()
-        .find(|(f, _)| f.id == id && f.instrument && f.not.is_none())
-        .ok_or("usable instrument not found")?;
+        .filter(|(f, _)| f.id == id && f.instrument && f.not.is_none());
+    let (found, path) = matches.next().ok_or("usable instrument not found")?;
+    let format = brotools_hosting::clap::format(path);
+    if matches.next().is_some() || !matches!(format, "clap" | "lv2" | "vst3") {
+        return Err("choose one unambiguous CLAP, VST3 or LV2 instrument".into());
+    }
+    drop(matches);
     let mut insert = echo(&id);
     let foreign = insert.foreign.as_mut().unwrap();
     foreign.instrument = true;
     foreign.name = found.name.clone();
-    foreign.format = "lv2".to_owned();
+    foreign.format = format.to_owned();
     let plugs = Plugs::new(helper, list);
     desk.studio.hosts.for_tests(plugs.clone());
     desk.studio.rewire(mix::Wire::Found(0, Box::new(insert)))?;
