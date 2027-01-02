@@ -1026,9 +1026,21 @@ fn new_effects_join_running_playback() -> Result<()> {
 }
 #[test]
 fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Result<()> {
+    verify_hosted_append(1)
+}
+#[test]
+fn appending_trim_to_several_running_hosts_keeps_the_exact_stereo_timeline() -> Result<()> {
+    verify_hosted_append(2)?;
+    verify_hosted_append(3)
+}
+fn verify_hosted_append(count: usize) -> Result<()> {
     use crate::desktop::plugins::Change;
     use std::sync::atomic::Ordering::Acquire;
     let (mut desk, plugs) = Desk::hosting_long(&["test/half"])?;
+    for _ in 1..count {
+        desk.studio
+            .rewire(mix::Wire::Found(0, Box::new(echo("test/half"))))?;
+    }
     desk.studio.arrange("Repeat reference audio", |doc| {
         let clips = &mut doc.tracks[0].clips;
         let first = clips[0].clone();
@@ -1040,30 +1052,70 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
         }
         Ok(())
     })?;
-    let host = desk.opened(&plugs, 0);
+    let ids = desk.studio.doc.as_ref().unwrap().tracks[0]
+        .inserts
+        .iter()
+        .map(|i| i.foreign.as_ref().unwrap().instance)
+        .collect::<Vec<_>>();
+    desk.until("all effects open", |_| {
+        ids.iter().all(|&id| plugs.is_open(id))
+    });
+    let hosts = ids
+        .iter()
+        .map(|&id| plugs.hosting(id).unwrap())
+        .collect::<Vec<_>>();
     desk.studio.run(Action::Play)?;
-    assert!(!host.statuses()[0].is_processing());
-    desk.until("half-level backing", |s| s.cursor > 8192);
+    assert!(hosts.iter().all(|h| !h.statuses()[0].is_processing()));
+    desk.until("processed backing", |s| s.cursor > 8192);
     let mut append = desk.studio.doc.clone().unwrap();
     append.tracks[0].inserts.push(Insert::new("trim"));
     plugs.still(true);
     assert!(desk.studio.hosted_append(&append).is_none());
     plugs.still(false);
     assert!(desk.studio.hosted_append(&append).is_some());
-    append.tracks[0].inserts[1] = Insert::new("drums");
+    if count > 1 {
+        let mut altered = append.clone();
+        altered.tracks[0].inserts.swap(0, count - 1);
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[0].inserts[count - 1] = altered.tracks[0].inserts[0].clone();
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[0].inserts[count - 1].bypass = true;
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[0].inserts[count - 1]
+            .foreign
+            .as_mut()
+            .unwrap()
+            .state = level(0.125);
+        assert!(desk.studio.hosted_append(&altered).is_none());
+    }
+    append.tracks[0].inserts[count] = Insert::new("drums");
     assert!(desk.studio.hosted_append(&append).is_none());
     let old = desk.studio.playback.as_ref().unwrap().ctrl.clone();
-    let first = host.statuses()[0].clone();
-    let delay = brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
+    let first = hosts
+        .iter()
+        .map(|h| h.statuses()[0].clone())
+        .collect::<Vec<_>>();
+    let gain = 0.5f32.powi(count as i32);
+    let delay = count * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
     let start = old.reached() as usize - delay;
     assert!(desk.studio.change_chain(0, Change::Add("trim"))?);
     let new = desk.studio.playback.as_ref().unwrap().ctrl.clone();
     assert!(!Arc::ptr_eq(&new, &old));
-    let clients = host.statuses();
-    assert_eq!(clients.len(), 2);
-    assert!(Arc::ptr_eq(&first, &clients[0]) && !Arc::ptr_eq(&first, &clients[1]));
+    let mut successors = Vec::new();
+    for (host, old) in hosts.iter().zip(&first) {
+        let clients = host.statuses();
+        assert_eq!(clients.len(), 2);
+        assert!(Arc::ptr_eq(old, &clients[0]) && !Arc::ptr_eq(old, &clients[1]));
+        assert!(clients[0].is_processing());
+        assert!(!clients[1].is_processing());
+        successors.push(clients[1].clone());
+    }
     let mut heard = 0;
     let mut joined = 0;
+    let mut warmed = 0;
     while joined < 8 {
         assert!(heard < 4 * RATE as usize, "replacement never started");
         let out = desk.rig.turn(
@@ -1080,27 +1132,37 @@ fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Resul
         for frame in out.as_chunks::<4>().0 {
             let expected = desk.music[(start + heard) % desk.music.len()];
             assert!(
-                (frame[0] - expected[0] * 0.5).abs() < 1e-6
-                    && (frame[1] - expected[1] * 0.5).abs() < 1e-6,
-                "callback frame {heard} at {start}: {:?} expected half of {expected:?}",
+                (frame[0] - expected[0] * gain).abs() < 1e-6
+                    && (frame[1] - expected[1] * gain).abs() < 1e-6,
+                "{count} effects, callback frame {heard} at {start}: {:?} expected {gain} times {expected:?}",
                 &frame[..2]
             );
             heard += 1;
         }
+        let all_processing = successors.iter().all(|client| client.is_processing());
         if new.begun.load(Acquire) {
+            assert!(all_processing);
+            assert_eq!(warmed, delay);
             joined += 1;
+        } else if all_processing {
+            // Each test helper adds 1,536 frames, exactly six simulated
+            // device blocks. The old mix still plays throughout.
+            assert!(first.iter().all(|client| client.is_processing()));
+            warmed += out.len() / 4;
         }
         desk.poll();
         desk.look();
         thread::sleep(Duration::from_millis(6));
     }
     assert_eq!(new.reached() as usize, start + heard + delay);
-    eprintln!("Verified {heard} consecutive stereo frames across the hosted handoff");
-    assert_eq!(clients[1].missed(), 0);
+    eprintln!("Verified {heard} stereo frames, {warmed} primed before the {count}-effect handoff");
     // The UI usually sweeps the finished renderer from poll_ears.
     desk.studio.open_out(RATE)?.sweep();
-    assert_eq!(host.statuses().len(), 1);
-    assert!(Arc::ptr_eq(&host.statuses()[0], &clients[1]));
+    for (host, active) in hosts.iter().zip(&successors) {
+        assert_eq!(host.statuses().len(), 1);
+        assert!(Arc::ptr_eq(&host.statuses()[0], active));
+        assert_eq!(active.missed(), 0);
+    }
     Ok(())
 }
 

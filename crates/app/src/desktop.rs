@@ -1363,10 +1363,10 @@ impl Studio {
                     .as_ref()
                     .is_ok_and(|(p, _)| self.rack.serial_chain || p.ready())
         });
-        // Keep serial follow as the default. Only the independently
-        // hosted pair can use the same warm-up as an all-native edit.
-        if let (Some(pair), Some(Ok((player, _)))) = (append, &next)
-            && pair.independent(player)
+        // Keep serial follow unless every hosted effect has independent
+        // clients and the prepared player preserves their combined delay.
+        if let (Some(chain), Some(Ok((player, _)))) = (append, &next)
+            && chain.independent(player)
         {
             self.rack.serial_chain = false;
         }
