@@ -432,6 +432,13 @@ impl Control {
             meddle();
         }
     }
+    // A request can arrive after Stage relays commands but before entry.
+    // An unacknowledged or contested seek must leave Trim on its own phase.
+    fn can_pass_trim(&self) -> bool {
+        !self.halt.load(Relaxed)
+            && self.command.load(SeqCst) == 0
+            && self.pending_seek() == Ok(None)
+    }
     fn requested_seek(&self) -> Option<(u64, u64)> {
         self.pending_seek().ok().flatten()
     }
@@ -848,7 +855,12 @@ impl Renderer {
                 && old.transition.finished()
                 && !self.ctrl.halt.load(Relaxed)
             {
-                if warmed {
+                if warmed
+                    && old.player.latency() == self.player.latency()
+                    && old.player.position() == self.player.position()
+                    && old.ctrl.can_pass_trim()
+                    && self.ctrl.can_pass_trim()
+                {
                     self.player.resume_trim_handoff(&old.player);
                 }
                 let [into, out] = monitor::Blend::pair(self.player.sample_rate());
@@ -1252,6 +1264,35 @@ fn play(player: Player, id: Option<&String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trim_transfer_checks_after_collection_and_late_acknowledgement() {
+        let c = Control::default();
+        assert!(c.can_pass_trim());
+        let collected = c.collect(|step| {
+            if step == 1 {
+                c.seek(1025)
+            }
+        });
+        assert_eq!(collected, (0, None));
+        assert!(!c.can_pass_trim());
+        let (first, _) = c.requested_seek().unwrap();
+        c.seek(2563);
+        c.publish_position(1281, Some(first));
+        assert!(!c.can_pass_trim());
+        let (last, _) = c.requested_seek().unwrap();
+        c.publish_position(2819, Some(last));
+        assert!(c.can_pass_trim());
+        let collected = c.collect(|step| {
+            if step == 1 {
+                c.command.store(PAUSE, SeqCst)
+            }
+        });
+        assert_eq!(collected, (0, None));
+        assert!(!c.can_pass_trim());
+        c.take();
+        c.seek_generation.fetch_add(1, SeqCst);
+        assert!(!c.can_pass_trim());
+    }
     #[test]
     fn pending_seek_survives_pause_and_late_acknowledgement() {
         let c = Control::default();
