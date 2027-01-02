@@ -858,8 +858,17 @@ impl crate::Player {
         graph.trim_handoff = Some((old.clone(), [track, slot]));
         true
     }
+    /// Remaining warm-up at the first valid Trim input. Zero means
+    /// transfer at entry or no planned transfer.
+    pub fn trim_handoff_pad(&self) -> usize {
+        let Some(graph) = &self.graph else { return 0 };
+        let Some((_, [track, _])) = &graph.trim_handoff else {
+            return 0;
+        };
+        graph.waits[*track]
+    }
     /// Carry only the fixed-size state selected above, once both players
-    /// have rendered through the same delay. Keep their time rings separate.
+    /// reach the same local Trim input. Keep their time rings separate.
     pub fn resume_trim_handoff(&mut self, old: &Self) {
         if let (Some(graph), Some(prior)) = (&mut self.graph, &old.graph)
             // A queued player may have been replaced. Borrow the saved
@@ -867,6 +876,8 @@ impl crate::Player {
             && let Some((source,[track,slot])) = &graph.trim_handoff
             && let Some(Some(live)) = old.controls.get(*track).and_then(|t|t.get(*slot))
             && Arc::ptr_eq(source,live)
+            && prior.waits.get(*track)==graph.waits.get(*track)
+            && prior.late.get(*track)==graph.late.get(*track)
             && let Some(rack) = prior.racks.get(*track)
         {
             graph.racks[*track].resume_trim(rack, *slot);
