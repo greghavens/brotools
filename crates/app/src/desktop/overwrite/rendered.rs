@@ -1,9 +1,10 @@
 //! Pending Elastic Audio files made on the take-finishing worker.
 use super::*;
-use brotools_engine::{Live, MediaPool, Watch, file_sha256, inspect_wav};
+use brotools_engine::{Elastic, Live, MediaPool, Take, Track, Watch, file_sha256, inspect_wav};
 
 struct Change {
-    track: usize,
+    lane: Option<Lane>,
+    render: usize,
     index: usize,
     before: Clip,
     after: Clip,
@@ -26,21 +27,89 @@ impl Drop for Rendered {
     }
 }
 
-// Track groups and clip groups are separate. Recheck both at handoff.
-fn eligible(track: &brotools_engine::Track, clip: &Clip) -> bool {
-    track.frozen.is_none()
-        && !track.props.aside
-        && !track.props.real_time
-        && track.props.groups.is_empty()
-        && track.take.is_none_or(|p| p.side == 0 && p.lane == 0)
-        && clip.props.groups.is_empty()
+// An inactive playlist inherits the main track's processing mode and
+// protection. Preserve both numbers in case a playlist is switched meanwhile.
+#[derive(Clone, Copy, PartialEq)]
+struct Lane {
+    track: usize,
+    owner: usize,
+    take: Option<Take>,
+    playlist: Option<u32>,
+    current: Option<u32>,
+    algorithm: Elastic,
+}
+impl Lane {
+    fn resolve(doc: &Session, track: usize) -> Option<Self> {
+        let lane = doc.tracks.get(track)?;
+        if lane.frozen.is_some()
+            || !lane.props.groups.is_empty()
+            || lane.take.is_some_and(|p| p.side != 0)
+        {
+            return None;
+        }
+        let owner = if lane.props.aside {
+            let take = lane.take.filter(|p| p.lane != 0)?;
+            let main = Some(Take { lane: 0, ..take });
+            let mut matching = doc
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.take == main);
+            let (at, _) = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            at
+        } else {
+            if lane.take.is_some_and(|p| p.lane != 0) {
+                return None;
+            }
+            track
+        };
+        let main = &doc.tracks[owner];
+        if main.props.aside
+            || main.frozen.is_some()
+            || main.props.real_time
+            || !main.props.groups.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            track,
+            owner,
+            take: lane.take,
+            playlist: lane.props.playlist,
+            current: main.props.playlist,
+            algorithm: main.props.elastic?,
+        })
+    }
+}
+
+fn eligible(lane: Option<Lane>, clip: &Clip) -> bool {
+    clip.props.groups.is_empty()
         && !clip.props.lock.edit
         && !clip.props.lock.time
         && clip
             .props
             .warp
             .as_ref()
-            .is_some_and(|w| w.live.is_none() && track.props.elastic == Some(w.how))
+            .is_some_and(|w| w.live.is_none() && lane.is_none_or(|l| l.algorithm == w.how))
+}
+
+impl Change {
+    fn current(&self, doc: &Session) -> bool {
+        let clips = if let Some(lane) = self.lane {
+            if Lane::resolve(doc, lane.track) != Some(lane) {
+                return false;
+            }
+            &doc.tracks[lane.track].clips
+        } else {
+            &doc.loose
+        };
+        clips
+            .get(self.index)
+            .is_some_and(|c| c == &self.before && eligible(self.lane, c))
+    }
 }
 
 impl Rendered {
@@ -75,16 +144,20 @@ impl Rendered {
             return Ok(());
         }
         let root = project.parent().ok_or("no session folder")?;
-        let mut places = Vec::new();
-        for (t, track) in doc.tracks.iter_mut().enumerate() {
-            if recording.contains(&t) {
-                continue;
-            }
-            for i in 0..track.clips.len() {
-                if !eligible(track, &track.clips[i]) {
+        // All work happens on the worker's clone. A temporary audio lane
+        // gives Clip List entries a render destination without placing them.
+        let mut scratch = Track::auxiliary("Pending stretches".into());
+        scratch.routing.auxiliary = false;
+        let lanes = doc.tracks.iter().enumerate().filter_map(|(t, track)| {
+            let lane = Lane::resolve(&doc, t)?;
+            (!recording.contains(&lane.owner)).then_some((Some(lane), &track.clips))
+        });
+        let mut by_media = BTreeMap::<PathBuf, Vec<usize>>::new();
+        for (lane, clips) in lanes.chain([(None, &doc.loose)]) {
+            for (i, c) in clips.iter().enumerate() {
+                if !eligible(lane, c) {
                     continue;
                 }
-                let c = &mut track.clips[i];
                 let Some(warp) = c.props.warp.as_ref() else {
                     continue;
                 };
@@ -125,19 +198,41 @@ impl Rendered {
                     .as_mut()
                     .ok_or("missing source map")?
                     .live = Some(Live { frames });
+                // Different trims and names can refer to the same render.
+                // Share the new file only when both its old sides and the
+                // complete replacement source map agree.
+                let known = by_media.entry(c.media.clone()).or_default();
+                let render = known
+                    .iter()
+                    .find_map(|&j| {
+                        let previous = &self.changes[j];
+                        (previous.before.sha256 == c.sha256
+                            && previous.before.right == c.right
+                            && previous.after.props.warp == changed.props.warp)
+                            .then_some(previous.render)
+                    })
+                    .unwrap_or_else(|| {
+                        known.push(self.changes.len());
+                        scratch.clips.push(changed.clone());
+                        scratch.clips.len() - 1
+                    });
                 self.changes.push(Change {
-                    track: t,
+                    lane,
                     index: i,
+                    render,
                     before: c.clone(),
-                    after: changed.clone(),
+                    after: changed,
                 });
-                *c = changed;
-                places.push((t, i));
             }
         }
-        if places.is_empty() {
+        if scratch.clips.is_empty() {
             return Ok(());
         }
+        let temp = doc.tracks.len();
+        let places = (0..scratch.clips.len())
+            .map(|i| (temp, i))
+            .collect::<Vec<_>>();
+        doc.tracks.push(scratch);
         self.files = doc.process_clips(
             project,
             &mut MediaPool::default(),
@@ -146,13 +241,16 @@ impl Rendered {
             &Watch::default(),
         )?;
         for change in &mut self.changes {
-            let next = &doc.tracks[change.track].clips[change.index];
+            let next = &doc.tracks[temp].clips[change.render];
             if next.props.warp.as_ref().is_none_or(|w| w.live.is_some())
                 || next.media == change.before.media
             {
                 return Err("a stretch could not be rendered".into());
             }
-            change.after = next.clone();
+            change.after.media.clone_from(&next.media);
+            change.after.sha256.clone_from(&next.sha256);
+            change.after.right.clone_from(&next.right);
+            change.after.props.warp.clone_from(&next.props.warp);
         }
         Ok(())
     }
@@ -172,19 +270,17 @@ impl Rendered {
         }
         if inside != &self.inside
             || self.files.iter().any(|f| !f.ours(f))
-            || self.changes.iter().any(|c| {
-                doc.tracks.get(c.track).is_none_or(|track| {
-                    track
-                        .clips
-                        .get(c.index)
-                        .is_none_or(|clip| clip != &c.before || !eligible(track, clip))
-                })
-            })
+            || self.changes.iter().any(|c| !c.current(doc))
         {
             return Err("The take or a rendered clip changed. Kept the original renders.".into());
         }
         for c in &self.changes {
-            doc.tracks[c.track].clips[c.index] = c.after.clone();
+            let clips = if let Some(lane) = c.lane {
+                &mut doc.tracks[lane.track].clips
+            } else {
+                &mut doc.loose
+            };
+            clips[c.index] = c.after.clone();
         }
         Ok(true)
     }
@@ -212,9 +308,37 @@ impl Rendered {
         let inside = BTreeSet::from([1]);
         let prepare = |doc| Self::prepare(doc, &woven, &inside, project, &Reserved::default());
         let ready = prepare(before.clone());
-        assert_eq!(ready.changes.len(), 1);
+        assert_eq!(ready.changes.len(), 3);
         assert_eq!(ready.files.len(), 1);
         let pending = ready.files[0].to_path_buf();
+        let mut changed = before.clone();
+        let aside = changed
+            .playlists(2)
+            .into_iter()
+            .find(|l| l.lane != 2)
+            .unwrap()
+            .lane;
+        changed.choose_playlist(2, aside)?;
+        let switched = changed.clone();
+        assert!(ready.stage(&mut changed, &inside).is_err());
+        assert_eq!(changed, switched);
+        let mut changed = before.clone();
+        changed.loose[0].props.name = Some("Renamed while recording".into());
+        let renamed = changed.clone();
+        assert!(ready.stage(&mut changed, &inside).is_err());
+        assert_eq!(changed, renamed);
+        let restricted = Self::prepare(
+            before.clone(),
+            &woven,
+            &[1, 2].into(),
+            project,
+            &Reserved::default(),
+        );
+        assert_eq!(restricted.changes.len(), 1);
+        assert!(restricted.changes[0].lane.is_none());
+        let loose_file = restricted.files[0].to_path_buf();
+        drop(restricted);
+        assert!(!loose_file.exists());
         for linked in [true, false] {
             let mut doc = before.clone();
             if linked {
@@ -238,6 +362,7 @@ impl Rendered {
             let untouched = doc.clone();
             assert!(ready.stage(&mut doc, &inside).is_err());
             assert_eq!(doc, untouched);
+            doc.loose.clear();
             let skipped = prepare(doc);
             assert!(
                 skipped.issue.is_none() && skipped.files.is_empty() && skipped.changes.is_empty()
