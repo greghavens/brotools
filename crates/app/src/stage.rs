@@ -1227,6 +1227,7 @@ impl Out {
             ctrl: Arc::new(ctrl),
             mixer: player.mixer(),
             inserts: player.controls(),
+            linear_delay: player.repeats().is_none().then(|| player.latency()),
             line: self.line.clone(),
             stamp: player.sources(),
             looping_preview: aside && player.repeats().is_some(),
@@ -1377,6 +1378,8 @@ pub struct Playback {
     pub ctrl: Arc<Control>,
     pub mixer: Mixer,
     pub inserts: brotools_engine::plugins::Controls,
+    /// The compiled output delay for a player with no loop.
+    pub linear_delay: Option<usize>,
     line: Arc<Line>,
     /// See `Player::stamp`.
     pub stamp: brotools_engine::SourceStamp,
