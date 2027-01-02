@@ -15,6 +15,7 @@ struct Key {
     notes: u32,
     /// Let go, but held by the pedal.
     up: bool,
+    processed_release: Option<u8>,
 }
 /// Where a keyboard has put a wheel, or whatever else goes back once it is let go.
 #[derive(Clone, Copy, PartialEq)]
@@ -213,6 +214,7 @@ impl Hand {
             first,
             notes: many,
             up: false,
+            processed_release: None,
         });
     }
     /// Where the wheel is: where it was put last, by whichever keyboard.
@@ -266,6 +268,9 @@ impl Hand {
     /// A key goes up. The pedal may hold its notes.
     fn raise(&mut self, i: usize, release: u8, to: &mut impl FnMut(bool, Act)) {
         let key = self.keys[i];
+        let processed = self.touch.release(key.key, release, key.first as usize);
+        self.keys[i].processed_release = processed;
+        let release = processed.unwrap_or(release);
         for n in 0..key.notes {
             let id = key.first.wrapping_add(n);
             to(true, Act::Off { id, release });
@@ -293,7 +298,7 @@ impl Hand {
         while let Some(key) = self.keys.get(i).copied() {
             if which(&key) {
                 self.keys.remove(i);
-                self.end(key, RELEASE, to);
+                self.end(key, key.processed_release.unwrap_or(RELEASE), to);
             } else {
                 i += 1;
             }
@@ -421,6 +426,32 @@ mod tests {
     /// Whatever is played, nothing grows, and every note that began has an end.
     #[test]
     fn no_memory_is_taken_and_no_note_is_left() {
+        for (apply, attack, release) in [(0., 42, 17), (1., 100, 42), (2., 42, 42)] {
+            let mut effect = Insert::new("velocitycontrol");
+            effect.params.extend([
+                ("apply".into(), apply),
+                ("mode".into(), 1.),
+                ("set".into(), 42.),
+            ]);
+            let mut hand = Hand::new(0, &track(vec![effect]), 48_000, &mut Instrument::default());
+            let mut seen = Vec::new();
+            for bytes in [
+                [0xb0, 64, 127],
+                [0x90, 60, 100],
+                [0x80, 60, 17],
+                [0xb0, 64, 0],
+            ] {
+                hand.play(1, bytes, 0, &[], |other, act| match act {
+                    Act::On { velocity, .. } if other => seen.push(velocity),
+                    Act::Off { release, .. } => seen.push(release),
+                    _ => {}
+                });
+            }
+            assert_eq!(
+                seen,
+                [attack, release, if apply == 0. { RELEASE } else { release }]
+            );
+        }
         let mut stack = Insert::new("notestack");
         for p in plugins::spec("notestack").unwrap().params {
             if ["note_2", "note_3"].contains(&p.id) {

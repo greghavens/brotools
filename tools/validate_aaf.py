@@ -318,6 +318,8 @@ class RoundTrip(unittest.TestCase):
         for linked in (False, True):
             with self.subTest(linked=linked, pair=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 1, 2, form="mono_pair")
+            with self.subTest(linked=linked, aligned=False), tempfile.TemporaryDirectory() as directory:
+                self.verify(Path(directory), linked, 1, 2, form="unaligned_pair")
             with self.subTest(linked=linked, riff=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 2, 2, riff=True)
             with self.subTest(linked=linked, mapped=True), tempfile.TemporaryDirectory() as directory:
@@ -370,7 +372,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(report["timeline"], doc)
         self.assertEqual(doc["sample_rate"], 48000)
         self.assertEqual(doc["minimum_frames"], 9)
-        self.assertEqual(len(report["assets"]), 2 if form in ("reversed", "nested_rate", "mono_pair", "descriptor_pair") else 1)
+        self.assertEqual(len(report["assets"]), 4 if form == "unaligned_pair" else 2 if form in ("reversed", "nested_rate", "mono_pair", "descriptor_pair") else 1)
         self.assertIn("Video", str(report["warnings"]))
         if form:
             self.assertEqual((dest / report["assets"][0]["path"]).read_bytes(), audio)
@@ -386,6 +388,10 @@ class RoundTrip(unittest.TestCase):
             self.assertIn("split stereo", str(report["warnings"]))
         self.assertEqual([t["name"] for t in doc["tracks"]], ["Chœur", "Double"])
         events = [(3, 2 + trimmed, 3), (6, 1 + trimmed, 1)]
+        if form == "unaligned_pair":
+            events[0] = (3, 0, 3)
+            self.assertIn("trimmed copies", str(report["warnings"]))
+            self.assertEqual((dest / report["assets"][1]["path"]).read_bytes(), (root / "Right.wav").read_bytes())
         if form in ("nested_sequence", "nested_rate"):
             events = [(3, 3, 1), (5, 5, 1), (6, 2, 1)]
         self.assertEqual([(c["start"], c["offset"], c["frames"])
@@ -396,6 +402,10 @@ class RoundTrip(unittest.TestCase):
         data = output.read_bytes()
         offset = data.index(b"data") + 8
         samples = list(struct.iter_unpack("<ff", data[offset:]))
+        if form == "unaligned_pair":
+            pairs = [(2,2),(3,3),(4,4),(8,3),(4,-3),(5,-4),(2,2),(0,0),(0,0)]
+            self.assertEqual(samples, [(l / 16, r / 16) for l, r in pairs])
+            return
         if form == "descriptor_pair":
             self.assertEqual([a["slot_id"] for a in report["assets"]], [1, 17])
             self.assertEqual(len({tuple(a["mob_id_le"]) for a in report["assets"]}), 1)
@@ -430,7 +440,7 @@ class RoundTrip(unittest.TestCase):
             *(("descriptor_" + case, "MultipleDescriptor") for case in
               ("shared", "short", "missing", "duplicate", "unknown", "parent", "embedded")),
             *((issue, "channel selection") for issue in invalid_maps),
-            ("unaligned_pair", "aligned distinct"), ("summary", "descriptor"), ("bad_codec", "descriptor"),
+            ("summary", "descriptor"), ("bad_codec", "descriptor"),
             ("align", "descriptor"), ("byte_rate", "descriptor"),
             ("channels", "channel selection"), ("collision", "ambiguous original"),
             ("range", "exceeds source slot"), ("duration", "duration mismatch"),

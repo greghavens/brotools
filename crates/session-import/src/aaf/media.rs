@@ -258,6 +258,66 @@ pub(super) struct Materializer<'a> {
     pub origins: BTreeMap<String, BTreeSet<String>>,
 }
 impl Materializer<'_> {
+    pub fn region(
+        &mut self,
+        index: usize,
+        offset: u64,
+        frames: u64,
+        budget: &mut u64,
+    ) -> Result<PathBuf> {
+        let original = &self.assets[index];
+        let end = offset
+            .checked_add(frames)
+            .filter(|&n| n <= original.frames)
+            .ok_or("AAF mono region outside recording")?;
+        // The common WAV/AIFF reader streams from zero. Charge skipped samples too.
+        *budget = budget
+            .checked_sub(end)
+            .ok_or("AAF mono regions exceed conversion budget")?;
+        let reader = brotools_engine::open_audio(&self.root.join(&original.path))?;
+        let spec = reader.spec();
+        if spec.channels != 1 || u64::from(reader.duration()) != original.frames {
+            return Err("invalid AAF mono region".into());
+        }
+        let path = PathBuf::from(format!("Audio/{:06}-region.wav", self.assets.len() + 1));
+        let dest = self.root.join(&path);
+        let mut out = hound::WavWriter::new(io::BufWriter::new(File::create_new(&dest)?), spec)?;
+        fn copy<T: hound::Sample>(
+            samples: impl Iterator<Item = hound::Result<T>>,
+            out: &mut hound::WavWriter<io::BufWriter<File>>,
+            offset: u64,
+            end: u64,
+        ) -> Result<()> {
+            for (i, sample) in samples.take(usize::try_from(end)?).enumerate() {
+                let value = sample?;
+                if i as u64 >= offset {
+                    out.write_sample(value)?;
+                }
+            }
+            Ok(())
+        }
+        match spec.sample_format {
+            hound::SampleFormat::Float => {
+                copy(reader.into_samples::<f32>(), &mut out, offset, end)?
+            }
+            hound::SampleFormat::Int => copy(reader.into_samples::<i32>(), &mut out, offset, end)?,
+        }
+        out.finalize()?;
+        if inspect_wav(&dest)? != (spec, frames) {
+            return Err("incomplete AAF mono region".into());
+        }
+        self.assets.push(Asset {
+            path: path.clone(),
+            frames,
+            channels: 1,
+            bits: original.bits,
+            linked_name: None,
+            mob: format!("{} (frames {offset}..{end})", original.mob),
+            mob_id_le: original.mob_id_le,
+        });
+        Ok(path)
+    }
+
     pub fn swapped(&mut self, index: usize) -> Result<usize> {
         let original = &self.assets[index];
         let path = PathBuf::from(format!("Audio/{:06}-RL.wav", index + 1));

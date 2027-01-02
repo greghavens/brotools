@@ -384,6 +384,67 @@ impl Session {
         Ok((doc, new))
     }
 
+    /// Buses reached by paths with different cumulative user offsets.
+    /// A single printed file cannot reset those paths independently on seek.
+    pub fn mixed_offset_buses(&self) -> BTreeSet<usize> {
+        if !self.is_compensated() {
+            return BTreeSet::new();
+        }
+        let active = self.chosen();
+        let rows = self.tracks.iter().enumerate();
+        let active = rows
+            .filter(|(i, _)| active[*i] && self.is_active(*i))
+            .collect::<Vec<_>>();
+        let names = active
+            .iter()
+            .filter(|(_, t)| t.routing.auxiliary && t.frozen.is_none())
+            .map(|(i, t)| (&t.name, *i))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let n = self.tracks.len();
+        let mut next = vec![Vec::new(); n];
+        let mut incoming = vec![0usize; n];
+        for &(i, t) in &active {
+            let sends = t.routing.sends.iter().map(|s| &s.bus);
+            for &j in sends
+                .chain(&t.routing.output)
+                .filter_map(|name| names.get(name))
+            {
+                next[i].push(j);
+                incoming[j] += 1;
+            }
+        }
+        // A range suffices to detect divergence, even when a source
+        // reaches the same destination through many nested sends.
+        let mut offsets = vec![None::<(i64, i64)>; n];
+        let mut ready = Vec::new();
+        for &(i, t) in &active {
+            if incoming[i] == 0 {
+                ready.push(i);
+                if !t.routing.auxiliary || t.frozen.is_some() || !t.inserts.is_empty() {
+                    offsets[i] = Some((0, 0));
+                }
+            }
+        }
+        let mut mixed = BTreeSet::new();
+        while let Some(i) = ready.pop() {
+            let by = delays::Lag::of(&self.tracks[i], 0, self.sample_rate, false).offset;
+            if offsets[i].is_some_and(|(lo, hi)| lo != hi) {
+                mixed.insert(i);
+            }
+            for &j in &next[i] {
+                if let Some((lo, hi)) = offsets[i] {
+                    let (lo, hi) = (lo.saturating_add(by), hi.saturating_add(by));
+                    let (a, b) = offsets[j].unwrap_or((lo, hi));
+                    offsets[j] = Some((a.min(lo), b.max(hi)));
+                }
+                incoming[j] -= 1;
+                if incoming[j] == 0 {
+                    ready.push(j);
+                }
+            }
+        }
+        mixed
+    }
     /// Write each track to files of its own. Existing files are never touched.
     pub fn bounce_tracks(
         &self,

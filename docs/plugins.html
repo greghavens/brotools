@@ -861,6 +861,7 @@
 <h3 id="bro-velocity-control"><a href="#bro-velocity-control">Bro Velocity Control</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-velocity-control-1200.webp" srcset="img/plugin-bro-velocity-control-600.webp 600w, img/plugin-bro-velocity-control-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="1383" alt="Bro Velocity Control on the synth track with Randomize at 15% and limits at 40 and 120." loading="lazy"></figure>
 <p>Changes how hard notes are played on their way to the instrument. It can set, add, subtract or scale, then vary the result at random and keep it within limits. <strong>Randomize</strong> and <strong>Limit</strong> also work by themselves, with None as the <strong>Change</strong>. It goes ahead of the instrument on the track.</p>
+<p><strong>Apply to</strong> selects Note On, Note Off or Both. A release uses the original input key and release velocity. Stacked voices from the same strike share that release. The receiving instrument must respond to release velocity for a change to be audible. Check the selection manually after PTX import.</p>
 <p><strong>Try it:</strong> To loosen programmed drums, turn on <strong>Randomize</strong> with 15% and <strong>Limit</strong> from 40 to 120.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Choose by key</th><td>Off, On</td><td>Off</td></tr>
@@ -871,6 +872,7 @@
 <tr><th scope="row">Apply by velocity</th><td>Inside, Outside</td><td>Inside</td></tr>
 <tr><th scope="row">Lowest velocity</th><td>1 to 127</td><td>1</td></tr>
 <tr><th scope="row">Highest velocity</th><td>1 to 127</td><td>127</td></tr>
+<tr><th scope="row">Apply to</th><td>Note On, Note Off, Both</td><td>Note On</td></tr>
 <tr><th scope="row">Change</th><td>None, Set all to, Add, Subtract, Scale by</td><td>None</td></tr>
 <tr><th scope="row">Set to</th><td>1 to 127</td><td>80</td></tr>
 <tr><th scope="row">Add</th><td>1 to 127</td><td>1</td></tr>
@@ -953,6 +955,7 @@
 <p>Moves a sound between left and right, in time with a tempo or with the loudness of the sound. <strong>Width</strong> is how far it goes, around the place set by <strong>Manual</strong>. The input is summed to mono.</p>
 <p>With <strong>Follow tempo</strong> the movement goes along with the beats and bars of the session, its tempo changes and meters, and is at the same place wherever you start. Without it, <strong>Tempo</strong> counts and a bar is always four beats.</p>
 <p><strong>Key input:</strong> another track can move it, with <strong>Envelope</strong> as the source or with <strong>Envelope trigger</strong>, which starts the movement again.</p>
+<p>Toggle <strong>Manual trigger</strong> in either direction to restart the oscillator, including a completed single sweep. Automate the switch for repeated starts. With Follow tempo on, a continuous sweep counts its phase from that trigger until the next transport reset. Start playback before the trigger to hear it. The random waveform still picks its values on the original beat boundaries when synchronized.</p>
 <p><strong>Try it:</strong> On a shaker, set <strong>Width</strong> to 50%, <strong>Duration</strong> to 1 bar and turn <strong>Follow tempo</strong> on.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Output</th><td>−24 to 12 dB</td><td>0 dB</td></tr>
@@ -964,6 +967,7 @@
 <tr><th scope="row">Duration</th><td>1/16, 1/8, 1 beat, 2 beats, 1 bar, 2 bars, 4 bars</td><td>1 bar</td></tr>
 <tr><th scope="row">Wave</th><td>Sine, Triangle, Ramp up, Ramp down, Square, Random</td><td>Sine</td></tr>
 <tr><th scope="row">Single sweep</th><td>Off, On</td><td>Off</td></tr>
+<tr><th scope="row">Manual trigger</th><td>Off, On</td><td>Off</td></tr>
 <tr><th scope="row">Envelope trigger</th><td>Off, On</td><td>Off</td></tr>
 <tr><th scope="row">Threshold</th><td>−60 to 0 dB</td><td>−20 dB</td></tr>
 <tr><th scope="row">Attack</th><td>0.1 ms to 1 s</td><td>10 ms</td></tr>

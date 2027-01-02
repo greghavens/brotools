@@ -397,6 +397,8 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
     };
     let mut resolved = BTreeMap::new();
     let mut reversed = BTreeMap::new();
+    let mut regions = BTreeMap::new();
+    let mut region_budget = 1u64 << 30;
     let mut budget = 1_000_000;
     let mut used = BTreeSet::new();
     let mut tracks = vec![];
@@ -468,6 +470,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                 let references = pair
                     .as_ref()
                     .map_or(std::slice::from_ref(&part), |p| &p[..]);
+                let mut first = None;
                 for (side, reference) in references.iter().enumerate() {
                     let sources = catalog.resolve(
                         &mut file,
@@ -550,18 +553,38 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                                 .clips
                                 .last_mut()
                                 .ok_or("missing left mono recording")?;
-                            if left.offset != offset
-                                || left.frames != frames
-                                || left.media == asset.path
-                            {
-                                return Err("mono slot channel selection requires aligned distinct recordings".into());
+                            if left.frames != frames || left.media == asset.path {
+                                return Err("mono slot channel selection requires distinct recordings of equal edit length".into());
+                            }
+                            let mut right = asset.path.clone();
+                            if left.offset != offset {
+                                let mut region = |index, from| -> Result<PathBuf> {
+                                    use std::collections::btree_map::Entry;
+                                    let key = (index, from, frames);
+                                    let entry = match regions.entry(key) {
+                                        Entry::Occupied(e) => e.into_mut(),
+                                        Entry::Vacant(e) => e.insert(files.region(
+                                            index,
+                                            from,
+                                            frames,
+                                            &mut region_budget,
+                                        )?),
+                                    };
+                                    Ok(entry.clone())
+                                };
+                                left.media =
+                                    region(first.ok_or("missing left AAF asset")?, left.offset)?;
+                                right = region(index, offset)?;
+                                warnings.push(format!("Aligned separate mono offsets {} and {offset} on {} at frame {}. The clip uses trimmed copies without handles. Both original recordings are retained.",left.offset,track.name,left.start));
+                                left.offset = 0;
                             }
                             left.right = Some(brotools_engine::Side {
-                                media: asset.path.clone(),
+                                media: right,
                                 sha256: None,
                             });
                             continue;
                         }
+                        first = Some(index);
                         track.clips.push(Clip {
                             muted: false,
                             sha256: None,

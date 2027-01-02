@@ -922,6 +922,26 @@ fn what_follows_the_tempo_is_where_the_session_is() -> Result<()> {
     let place = |x: Frame| x[1].atan2(x[0]) / std::f32::consts::FRAC_PI_2;
     // A ramp up over each beat, which ends at frame 36,000.
     let ramp = with("autopan", &[("duration", 2.), ("wave", 2.)]);
+    for single in [false, true] {
+        let mut restart = moved(
+            "autopan",
+            "restart",
+            &[(0, 0.), (9_000, 1.), (18_000, 0.)],
+            true,
+        );
+        restart.params = ramp.params.clone();
+        if single {
+            restart.params.insert("single".into(), 1.);
+            restart.params.insert("duration".into(), 0.);
+        }
+        doc.tracks[0].inserts = vec![restart];
+        let played = play(&doc, &path, 0, 24_000, 512)?;
+        assert_eq!(played, play(&doc, &path, 0, 24_000, 67)?);
+        for (frame, period) in [(9000, 24_000.), (18_000, 48_000.)] {
+            let fraction = 1200. / period * if single { 4. } else { 1. };
+            near(place(played[frame + 1200]), fraction, 0.012);
+        }
+    }
     doc.tracks[0].inserts = vec![ramp.clone()];
     let whole = play(&doc, &path, 0, LONG, 512)?;
     for (at, wanted) in [
