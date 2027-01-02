@@ -70,6 +70,7 @@ enum Print {
 impl Track {
     fn folds_to_stereo(&self, rate: u32) -> bool {
         self.frozen.is_none()
+            && plugins::check_wide(self, rate).is_ok()
             && self.wide_slots(rate).last().is_some_and(|slot| {
                 slot.plugin == "fold"
                     && slot.foreign.is_none()
