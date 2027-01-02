@@ -553,10 +553,10 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     ));
     Ok(())
 }
-#[test]
-fn down_mixer_bypass_uses_the_ordinary_stereo_weights() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let project = dir.path().join("Weights.brotools");
+fn at(speaker: usize) -> usize {
+    43 + 79 * speaker
+}
+fn pair_pulses(dir: &Path) -> Result<Vec<std::path::PathBuf>> {
     let spec = hound::WavSpec {
         channels: 2,
         sample_rate: 48000,
@@ -565,10 +565,10 @@ fn down_mixer_bypass_uses_the_ordinary_stereo_weights() -> Result<()> {
     };
     // Discrete speaker pairs avoid deriving the reference from a panner.
     // Every channel, including the LFE, has its own identifiable frame.
-    let at = |speaker: usize| 43 + 79 * speaker;
+
     let mut sources = Vec::new();
     for pair in 0..6 {
-        let path = dir.path().join(format!("Pair {pair}.wav"));
+        let path = dir.join(format!("Pair {pair}.wav"));
         let mut writer = hound::WavWriter::create(&path, spec)?;
         for frame in 0..1024 {
             for side in 0..2 {
@@ -582,6 +582,158 @@ fn down_mixer_bypass_uses_the_ordinary_stereo_weights() -> Result<()> {
         writer.finalize()?;
         sources.push(path);
     }
+
+    Ok(sources)
+}
+
+#[test]
+fn speaker_trim_preserves_each_feed_in_playback_bounce_and_freeze() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sources = pair_pulses(dir.path())?;
+    let ids = [
+        "l", "r", "c", "lfe", "ls", "rs", "lsr", "rsr", "ltf", "rtf", "ltr", "rtr",
+    ];
+    for (layout, _) in Layout::ALL {
+        let project = dir.path().join(format!("Trim{layout:?}.brotools"));
+        let channels = layout.speakers().len();
+        let mut doc = Session::stems(&project, &sources[..channels / 2])?;
+        for (n, t) in doc.tracks.iter_mut().enumerate() {
+            t.routing.pair = Some((layout, n as u8));
+            t.routing.output = Some("Bed".into());
+        }
+        let mut bed = Track::auxiliary("Bed".into());
+        bed.routing.wide = Some(layout);
+
+        let mut trim = plugins::Insert::new("speakertrim");
+        for (i, id) in ids.iter().enumerate() {
+            trim.params.insert(format!("{id}_level"), -((i + 1) as f32));
+            if i % 2 == 1 {
+                trim.params.insert(format!("{id}_invert"), 1.);
+            }
+        }
+        bed.inserts.push(trim);
+        bed.routing.output = Some("Room".into());
+        let bus = doc.tracks.len();
+        doc.tracks.push(bed);
+        doc.outputs = vec![HardwareOutput {
+            name: "Room".into(),
+            stereo: true,
+            wide: Some(layout),
+            ..Default::default()
+        }];
+        doc.save_new(&project)?;
+        let mut saved = Session::load(&project)?;
+        assert_eq!(saved, doc);
+        let check = |samples: &[f32], speaker: usize, bypass: bool| {
+            let sign = if speaker % 2 == 1 { -1. } else { 1. };
+            let level = if bypass {
+                0.25
+            } else {
+                0.25 * sign * 10f32.powf(-((speaker + 1) as f32) / 20.)
+            };
+            assert_eq!(samples.len(), 1024);
+            for (n, &sample) in samples.iter().enumerate() {
+                let want = if n == at(speaker) { level } else { 0. };
+                assert!(
+                    (sample - want).abs() < 1e-6,
+                    "{layout:?} {speaker} {n} got {sample}, expected {want}"
+                );
+            }
+        };
+        let play = |doc: &Session, bypass: bool| -> Result<()> {
+            let mut player = doc.for_width(Some(channels as u16)).prepare(&project)?;
+            assert_eq!(player.latency(), 0);
+            player.open_outputs(1024);
+            player.play();
+            player.render(&mut [[0.; 2]; 1024]);
+            let mut seen = 0;
+            for (_, (first, stereo), pair) in
+                player.placed().filter(|p| usize::from(p.1.0) < channels)
+            {
+                assert!(stereo);
+                for side in 0..2 {
+                    let speaker = usize::from(first) + side;
+                    seen |= 1 << speaker;
+                    check(
+                        &pair.iter().map(|f| f[side]).collect::<Vec<_>>(),
+                        speaker,
+                        bypass,
+                    );
+                }
+            }
+            assert_eq!(seen, (1 << channels) - 1);
+            Ok(())
+        };
+        play(&saved, false)?;
+        let options = Mixdown {
+            rate: None,
+            sources: vec![MixSource::Output(0)],
+            range: Some(0..1024),
+            name: format!("Trim{channels}"),
+            folder: dir.path().join("out"),
+            format: Format::Interleaved,
+            depth: Depth::Float,
+            stems: false,
+            flac: false,
+        };
+        let files = doc.bounce_mix(
+            &project,
+            &mut MediaPool::default(),
+            &options,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        let mut wav = hound::WavReader::open(&*files[0])?;
+
+        assert_eq!(usize::from(wav.spec().channels), channels);
+        let samples = wav
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for i in 0..channels {
+            // WAVE places the rear pair before the side pair.
+            let speaker = if channels >= 8 && (4..8).contains(&i) {
+                i ^ 2
+            } else {
+                i
+            };
+            check(
+                &samples
+                    .iter()
+                    .skip(i)
+                    .step_by(channels)
+                    .copied()
+                    .collect::<Vec<_>>(),
+                speaker,
+                false,
+            );
+        }
+        saved.freeze_tracks(
+            &project,
+            &mut MediaPool::default(),
+            &[(bus, None)],
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        play(&saved, false)?;
+        doc.tracks[bus].inserts[0].bypass = true;
+        play(&doc, true)?;
+        let track = &mut doc.tracks[bus];
+        assert_eq!(track.insert_channels(0, 48000), channels);
+        track.inserts.splice(
+            0..0,
+            [plugins::Insert::new("fold"), plugins::Insert::new("verb")],
+        );
+        assert_eq!(track.insert_channels(2, 48000), 2);
+        track.inserts[2].params.insert("c_level".into(), 13.);
+        assert!(doc.prepare(&project).is_err());
+    }
+    Ok(())
+}
+#[test]
+fn down_mixer_bypass_uses_the_ordinary_stereo_weights() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("Weights.brotools");
+    let sources = pair_pulses(dir.path())?;
     for (layout, _) in Layout::ALL {
         let channels = layout.speakers().len();
         let mut doc = Session::stems(&project, &sources[..channels / 2])?;
