@@ -1714,6 +1714,17 @@ impl Studio {
         if matches!(a, Action::Play) && idle && self.punches() {
             return self.begin_punches();
         }
+        if matches!(
+            a,
+            Action::Play
+                | Action::Pause
+                | Action::Stop
+                | Action::Home
+                | Action::Seek(_)
+                | Action::Record
+        ) {
+            self.stop_spin();
+        }
         if matches!(a, Action::Record) || self.tape.ready && matches!(a, Action::Play) && idle {
             return self.record();
         }
