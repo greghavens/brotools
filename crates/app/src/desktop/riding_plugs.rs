@@ -123,7 +123,7 @@ impl What {
         matches!(self, Self::Plugin(..) | Self::Room(..))
     }
     /// The surround panner that it belongs to.
-    fn room(self, track: &Track) -> Option<(&Surround, Axis)> {
+    pub(in crate::desktop) fn room(self, track: &Track) -> Option<(&Surround, Axis)> {
         let Self::Room(place, axis) = self else {
             return None;
         };
