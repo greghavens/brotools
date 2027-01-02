@@ -2,6 +2,8 @@
 mod adm;
 mod aiff;
 pub use aiff::{AiffFormat, name_copy as name_audio_copy, taken as aiff_take};
+mod alternates;
+pub use alternates::{Alternate, MatchCriteria, MatchTime};
 mod arrange;
 pub use arrange::{ClipMoves, Snap};
 mod assets;

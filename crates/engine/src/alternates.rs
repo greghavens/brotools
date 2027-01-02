@@ -1,0 +1,188 @@
+//! Whole-clip alternate takes. Searching uses in-session information only.
+use super::*;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatchTime {
+    Overlap,
+    Start,
+    #[default]
+    StartEnd,
+    Within,
+    Any,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MatchCriteria {
+    /// Current track and all its playlists. A recording track ID is not inferred.
+    pub family: bool,
+    pub name: bool,
+    pub rating: bool,
+    pub time: MatchTime,
+}
+
+/// The source clip is borrowed. Only a copy can be placed on the main playlist.
+pub struct Alternate<'a> {
+    pub clip: &'a Clip,
+    pub track: Option<&'a str>,
+    pub start: Option<u64>,
+    guide: &'a Clip,
+    lane: &'a Track,
+}
+
+fn valid(c: &Clip) -> bool {
+    !c.holds_notes() && c.props.groups.is_empty() && c.props.warp.is_none() && c.frames > 0
+}
+
+fn root(name: &str) -> &str {
+    // Keep channel suffixes such as .L. A numbered playlist has a .01 suffix.
+    name.rsplit_once('.')
+        .filter(|(base, n)| {
+            !base.is_empty() && n.len() >= 2 && n.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map_or(name, |s| s.0)
+}
+
+fn related(title: &str, clip: &str) -> bool {
+    let stem = root(title);
+    if title == clip || stem == clip {
+        return true;
+    }
+    let Some(suffix) = clip
+        .strip_prefix(stem)
+        .and_then(|s| s.strip_prefix(['_', '-']))
+    else {
+        return false;
+    };
+    suffix
+        .split('-')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl MatchTime {
+    fn accepts(self, guide: &Clip, at: Option<u64>, frames: u64) -> bool {
+        if self == Self::Any {
+            return true;
+        }
+        let Some(start) = at else { return false };
+        let Some(end) = start.checked_add(frames) else {
+            return false;
+        };
+        match self {
+            Self::Overlap => start < guide.end() && end > guide.start,
+            Self::Start => start == guide.start,
+            Self::StartEnd => start == guide.start && end == guide.end(),
+            Self::Within => start >= guide.start && end <= guide.end(),
+            Self::Any => true,
+        }
+    }
+}
+
+impl Session {
+    pub fn matching_alternates<'a>(
+        &'a self,
+        at: (usize, usize),
+        rule: MatchCriteria,
+    ) -> Result<Vec<Alternate<'a>>> {
+        let guide = self.clip(at)?;
+        let lane = &self.tracks[at.0];
+        lane.thawed()?;
+        guide.movable()?;
+        if !valid(guide)
+            || lane.kind() != Kind::Audio
+            || lane.take.is_some_and(|t| t.lane != 0 || t.side != 0)
+            || self.is_aside(at.0)
+        {
+            return Err(
+                "choose one ungrouped audio clip on the main playlist without Elastic Audio".into(),
+            );
+        }
+        if lane
+            .clips
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != at.1 && guide.crossfades(c))
+        {
+            return Err("remove the crossfade before replacing this clip".into());
+        }
+        let family = self.playlists(at.0);
+        let original = guide.row();
+        let mut out = vec![];
+        let mut collect = |clip: &'a Clip, track: Option<&'a str>, start: Option<u64>| {
+            if !valid(clip)
+                || !rule.time.accepts(guide, start, clip.frames)
+                || (rule.rating
+                    && (guide.props.rating.is_none() || guide.props.rating != clip.props.rating))
+            {
+                return;
+            }
+            let row = clip.row();
+            if row == original || (rule.name && !family.iter().any(|t| related(&t.name, &row.name)))
+            {
+                return;
+            }
+            out.push(Alternate {
+                clip,
+                track,
+                start,
+                guide,
+                lane,
+            });
+        };
+        for (i, t) in self.tracks.iter().enumerate() {
+            if t.kind() != Kind::Audio
+                || t.take.is_some_and(|take| take.side != 0)
+                || rule.family && !family.iter().any(|p| p.lane == i)
+            {
+                continue;
+            }
+            for clip in &t.clips {
+                collect(clip, Some(&t.name), Some(clip.start));
+            }
+        }
+        if !rule.family {
+            let zero = self.timecode.origin(self.sample_rate);
+            for clip in &self.loose {
+                // A Clip List entry has no timeline placement. Only an explicit
+                // user stamp supplies a position in the selected session day.
+                let at = clip
+                    .user_stamp(self.sample_rate)
+                    .and_then(|t| t.checked_sub(zero));
+                collect(clip, None, at);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Alternate<'_> {
+    /// Copy the take to the guide's start with its own edits. A longer
+    /// alternate must not run over a later clip.
+    pub fn replacement(&self, project: &Path) -> Result<Clip> {
+        if self.clip.is_wide(project)? != self.guide.is_wide(project)? {
+            return Err("the alternate has a different channel layout".into());
+        }
+        let end = self
+            .guide
+            .start
+            .checked_add(self.clip.frames)
+            .filter(|x| *x <= LATEST)
+            .ok_or("the alternate exceeds the timeline")?;
+        if end > self.guide.end()
+            && self
+                .lane
+                .clips
+                .iter()
+                .any(|c| c.overlaps(&(self.guide.end()..end)))
+        {
+            return Err("the longer take would overlap another clip".into());
+        }
+        let mut next = self.clip.clone();
+        next.start = self.guide.start;
+        next.muted = self.guide.muted;
+        next.props.layer = self.guide.props.layer;
+        next.props.mark = Default::default();
+        next.props.lock = Default::default();
+        next.props.ungrouped.clear();
+        next.props.moved = 0;
+        Ok(next)
+    }
+}
