@@ -1097,6 +1097,28 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     );
     assert!(print(&doc, &options).is_err());
     assert!(!options.folder.exists());
+    // With a stereo-only processor the graph folds the ordinary bus mix
+    // even on the dry side of the bypass fade.
+    for automated in [false, true] {
+        let mut live = inline.clone();
+        live.tracks[3].inserts[0].bypass = !automated;
+        if automated {
+            live.tracks[3].inserts[0]
+                .moves
+                .clone_from(&doc.tracks[3].inserts[0].moves);
+        }
+        let mut switched = options.clone();
+        switched.name = format!("FoldSwitch{automated}");
+        switched.range = Some(0..4800);
+        let expected = play(&live)?;
+        assert_ne!(expected, wet);
+        let files = print(&live, &switched)?;
+        let mut wave = hound::WavReader::open(&*files[0])?;
+        assert_eq!((wave.spec().channels, wave.duration()), (2, 4800));
+        for (sample, reference) in wave.samples::<f32>().zip(expected.iter().flatten()) {
+            assert!((sample? - reference).abs() < 1e-6);
+        }
+    }
     doc.tracks[3].inserts[0].moves.clear();
     let mut stereo = options.clone();
     stereo.name = "StereoVerbTrack".into();
@@ -1218,6 +1240,14 @@ fn stereo_commit_preserves_the_folded_mix_and_default_pairs() -> Result<()> {
     assert!(!invalid.can_commit_stereo(&options));
     let wet = play(&stereo)?;
     assert!(wet != live);
+    let mut off = stereo.clone();
+    off.tracks[1].inserts[0].bypass = true;
+    assert!(off.can_commit_stereo(&options));
+    let dry = play(&off)?;
+    assert_ne!(dry, wet);
+    let result = off.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
+    assert_eq!(result.tracks, [2].into());
+    assert_eq!(play(&off)?, dry);
     let print = stereo.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
     assert_eq!(print.files.len(), 1);
     assert!(play(&stereo)? == wet);
