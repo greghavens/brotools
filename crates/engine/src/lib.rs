@@ -177,6 +177,7 @@ mod warped;
 mod wav;
 pub use editor::{
     History, MediaPool, Mixer, Reserved, Step, replace_file, replace_keeping, replace_wav,
+    replace_wav_parts,
 };
 use serde::{Deserialize, Serialize};
 use std::{

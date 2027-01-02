@@ -1245,32 +1245,59 @@ pub fn replace_wav(
     expected: &str,
     patch: Option<(u64, std::ops::Range<u64>)>,
 ) -> Result<(PathBuf, String)> {
-    use std::io::{Seek, SeekFrom};
+    if let Some((at, span)) = patch {
+        return replace_wav_parts(path, known, at, &[(print, expected, span)]);
+    }
     let mut temp = staged_file(path, ".wav")?;
+    let hash = assets::transfer(print, temp.as_file_mut())?;
+    if hash != expected {
+        return Err("audio changed on disk during processing".into());
+    }
+    install_wav(temp, path, known, hash)
+}
+
+/// Stream consecutive byte ranges of independently rendered prints into
+/// one staged copy. Each range must come from a file with the given digest.
+/// Only install after the whole sequence has passed its checks.
+pub fn replace_wav_parts(
+    path: &Path,
+    known: &str,
+    mut at: u64,
+    parts: &[(&Path, &str, std::ops::Range<u64>)],
+) -> Result<(PathBuf, String)> {
+    use std::io::{Seek, SeekFrom};
     let changed = "audio changed on disk during processing";
-    let hash = if let Some((at, span)) = patch {
-        if span.is_empty() || assets::transfer(path, temp.as_file_mut())? != known {
+    let mut temp = staged_file(path, ".wav")?;
+    if parts.is_empty() || assets::transfer(path, temp.as_file_mut())? != known {
+        return Err(changed.into());
+    }
+    let size = temp.as_file().metadata()?.len();
+    if at >= size {
+        return Err(changed.into());
+    }
+    temp.as_file_mut().seek(SeekFrom::Start(at))?;
+    for (print, expected, span) in parts {
+        if span.is_empty() {
             return Err(changed.into());
         }
-        let size = temp.as_file().metadata()?.len();
-        if at
+        at = at
             .checked_add(span.end - span.start)
-            .is_none_or(|end| end > size)
-        {
+            .filter(|end| *end <= size)
+            .ok_or(changed)?;
+        if assets::transfer_window(print, temp.as_file_mut(), span.clone())? != *expected {
             return Err(changed.into());
         }
-        temp.as_file_mut().seek(SeekFrom::Start(at))?;
-        if assets::transfer_window(print, temp.as_file_mut(), span)? != expected {
-            return Err(changed.into());
-        }
-        assets::file_sha256(temp.path())?
-    } else {
-        let hash = assets::transfer(print, temp.as_file_mut())?;
-        if hash != expected {
-            return Err(changed.into());
-        }
-        hash
-    };
+    }
+    let hash = assets::file_sha256(temp.path())?;
+    install_wav(temp, path, known, hash)
+}
+
+fn install_wav(
+    temp: tempfile::NamedTempFile,
+    path: &Path,
+    known: &str,
+    hash: String,
+) -> Result<(PathBuf, String)> {
     let backup = install(
         temp,
         path,
@@ -1470,6 +1497,28 @@ impl History {
         std::iter::once(current)
             .chain(self.undo.iter().chain(&self.redo).map(|p| &p.state))
             .flat_map(assets::sources)
+    }
+
+    /// Count every placement of a file, including symbolic links and hard
+    /// links. History may repeat the same path many times. Open it once.
+    pub fn file_references(&self, current: &Session, root: &Path, source: &Path) -> Result<usize> {
+        let target = same_file::Handle::from_path(source)?;
+        let mut paths = HashMap::new();
+        for (file, _) in self.media(current) {
+            *paths.entry(file).or_insert(0usize) += 1;
+        }
+        let mut total = 0;
+        for (file, count) in paths {
+            let path = root.join(file);
+            if path == source
+                || (path.try_exists()?
+                    && path.metadata()?.is_file()
+                    && same_file::Handle::from_path(&path)? == target)
+            {
+                total += count;
+            }
+        }
+        Ok(total)
     }
 
     /// Files the document or an undo step still refers to, present or not.
@@ -1695,6 +1744,20 @@ mod replacing {
             (&a, &b, 1, 5..5),
         ] {
             assert!(replace_wav(&source, known, &input, expected, Some((at, range))).is_err());
+            assert_eq!(std::fs::read(&source)?, old);
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        }
+        // A stale or overrunning later piece never installs an earlier piece.
+        for (hash, span) in [(&a, 0..12), (&b, 0..13)] {
+            assert!(
+                replace_wav_parts(
+                    &source,
+                    &a,
+                    479_980,
+                    &[(&input, &b, 0..8), (&input, hash, span)]
+                )
+                .is_err()
+            );
             assert_eq!(std::fs::read(&source)?, old);
             assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
         }

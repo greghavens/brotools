@@ -311,6 +311,100 @@ fn overwrite_a_time_range_only_inside_one_print() {
     );
     rig.studio.action(Action::Undo(true));
     assert_eq!(rig.studio.doc, latest);
+
+    // The first overwrite left three adjacent trims of one recording.
+    // Cross both boundaries and leave the two outer handles intact.
+    let prior = rig.studio.doc.clone().unwrap();
+    let range = 20000..27000;
+    let row = &prior.tracks[0].clips;
+    assert_eq!(print_run(row, &range), Some(vec![1, 2, 3]));
+    for kind in 0..7 {
+        let mut bad = row.clone();
+        match kind {
+            0 => bad[2].start += 1,
+            1 => bad[2].start -= 1,
+            2 => bad[2].offset += 1,
+            3 => bad[2].media = bad[0].media.clone(),
+            4 => bad[2].props.lock.edit = true,
+            5 => bad[2].sha256 = None,
+            _ => bad[2].muted = true,
+        }
+        assert!(print_run(&bad, &range).is_none());
+    }
+    let count = rig.files().len();
+    rig.select(range.clone());
+    let alias = rig.dir.path().join("Alias.wav");
+    std::fs::hard_link(&path, &alias).unwrap();
+    for media in [row[1].media.clone(), path.clone(), alias.clone()] {
+        let mut extra = row[1].clone();
+        extra.media = media;
+        rig.studio.doc.as_mut().unwrap().loose.push(extra);
+        rig.render();
+        assert!(
+            rig.studio.status.contains("unshared"),
+            "{}",
+            rig.studio.status
+        );
+        assert_eq!(rig.files().len(), count + 1);
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        rig.studio.doc.as_mut().unwrap().loose.pop();
+    }
+    std::fs::remove_file(alias).unwrap();
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Cancel));
+    rig.render();
+    assert_eq!(rig.studio.doc.as_ref(), Some(&prior));
+    assert_eq!(rig.files().len(), count);
+    assert_eq!(std::fs::read(&path).unwrap(), changed);
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Yes));
+    rig.render();
+    assert!(
+        rig.studio.status.starts_with("Overwrote"),
+        "{}",
+        rig.studio.status
+    );
+    assert_eq!(rig.files().len(), count + 1);
+    let joined = std::fs::read(&path).unwrap();
+    let cuts = [21000, 22000, 26000, 28000].map(|n| at + n * stride);
+    assert_eq!(&changed[..cuts[0]], &joined[..cuts[0]]);
+    assert_eq!(&changed[cuts[3]..], &joined[cuts[3]..]);
+    for edge in cuts.windows(2) {
+        assert_ne!(&changed[edge[0]..edge[1]], &joined[edge[0]..edge[1]]);
+    }
+    assert_eq!(
+        rig.spans(),
+        [
+            (0, 0, 10000),
+            (19000, 20000, 1000),
+            (20000, 21000, 1000),
+            (21000, 22000, 4000),
+            (25000, 26000, 2000),
+            (27000, 28000, 2000)
+        ]
+    );
+    let next = rig.studio.doc.clone();
+    let digest = brotools_engine::sha256(&joined);
+    for piece in &next.as_ref().unwrap().tracks[0].clips[1..] {
+        assert_eq!(piece.sha256.as_ref(), Some(&digest));
+        assert_eq!(rig.dir.path().join(&piece.media), path);
+    }
+    rig.studio.action(Action::Undo(false));
+    let restored = &rig.studio.doc.as_ref().unwrap().tracks[0].clips;
+    assert_eq!(restored.len(), row.len());
+    for (c, previous) in restored[1..].iter().zip(&row[1..]) {
+        assert_eq!(c.media, restored[1].media);
+        assert_ne!(c.media, previous.media);
+        assert_eq!(c.sha256, previous.sha256);
+        assert_eq!(
+            (c.start, c.offset, c.frames),
+            (previous.start, previous.offset, previous.frames)
+        );
+    }
+    assert_eq!(
+        std::fs::read(rig.dir.path().join(&restored[1].media)).unwrap(),
+        changed
+    );
+    rig.studio.action(Action::Undo(true));
+    assert_eq!(rig.studio.doc, next);
 }
 #[test]
 fn overwrite_with_handles_preserves_every_byte_outside_the_clip() {
