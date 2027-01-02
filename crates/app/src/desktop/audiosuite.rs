@@ -1,5 +1,6 @@
 //! The AudioSuite windows: a plug-in with everything that decides how it is
 //! printed into new files, a preview, and the wait for a render.
+mod time;
 use super::*;
 use brotools_engine::Track;
 use brotools_engine::{
@@ -172,6 +173,7 @@ pub(super) fn choose(ui: &mut egui::Ui) -> Option<Choice> {
 
 #[derive(Default)]
 pub(super) struct Suites {
+    duration: Option<time::Form>,
     level_gain: f32,
     level_target: Option<f32>,
     rms: bool,
@@ -431,6 +433,12 @@ impl Drop for Work {
 impl Studio {
     pub(super) fn offline_commands(&mut self, ui: &mut egui::Ui) {
         use brotools_engine::audiosuite::Command;
+        if ui.button("Time Compression and Expansion…").clicked() {
+            ui.close();
+            if let Err(e) = self.open_time_fit() {
+                self.status = format!("Error · {e}");
+            }
+        }
         for normalize in [false, true] {
             ui.menu_button(if normalize { "Normalize" } else { "Gain" }, |ui| {
                 if ui.button("Find Peak and RMS").clicked() {
@@ -1140,6 +1148,7 @@ impl Studio {
     /// Every open window. Returns whether Space was pressed in one while a
     /// recording holds the session.
     pub(super) fn audiosuites(&mut self, ctx: &egui::Context, free: bool) -> bool {
+        self.time_fit_window(ctx, free);
         let mut space = false;
         let mut n = 0;
         while n < self.suites.open.len() {
