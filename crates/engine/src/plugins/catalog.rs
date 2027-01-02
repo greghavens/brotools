@@ -1148,6 +1148,7 @@ pub static CATALOG: &[Spec] = &[
             sweep("attack", "Attack", 0.1, 1000., 10., "ms"),
             sweep("release", "Release", 1., 5000., 20., "ms"),
             FOLLOW,
+            switch("restart", "Manual trigger", false),
         ],
         replaces: &[("TrLn", "APan")],
         make: |rate, _| Box::new(motion::AutoPan::new(rate)),
