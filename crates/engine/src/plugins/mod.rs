@@ -557,6 +557,47 @@ struct TrimRide {
     slot: usize,
 }
 
+#[test]
+fn moving_trim_respects_live_changes_on_either_player() {
+    let mut trim = Insert::new("trim");
+    trim.moves.insert(
+        "gain".into(),
+        vec![crate::GainPoint {
+            frame: 0,
+            gain: 0.5,
+            step: true,
+        }]
+        .into(),
+    );
+    let build = || Rack::build(std::slice::from_ref(&trim), 48000, &mut 0, 1536).0;
+    for outgoing in [false, true] {
+        let mut old = build();
+        let mut next = build();
+        old.slots[0].current[0] = -12.;
+        old.slots[0].clock = 19;
+        let a = &old.slots[0].live;
+        let b = &next.slots[0].live;
+        assert!(b.same_trim_gain(a, 0, 1536));
+        assert!(!b.same_trim_gain(a, 0, 3072));
+        let mut changed = trim.clone();
+        Arc::make_mut(changed.moves.get_mut("gain").unwrap())[0].gain = 0.75;
+        let other = Rack::build(&[changed], 48000, &mut 0, 1536).0;
+        assert!(!b.same_trim_gain(&other.slots[0].live, 0, 1536));
+        for bypass in [true, false] {
+            let mut manual = trim.clone();
+            manual.bypass = bypass;
+            if !bypass {
+                manual.moves.clear();
+            }
+            let source = if outgoing { &old } else { &next };
+            source.slots[0].live.update(&manual);
+            next.resume_trim(&old, 0);
+            assert_eq!(next.slots[0].clock, 0);
+            assert_eq!(next.slots[0].current[0], 0.);
+        }
+    }
+}
+
 /// Lock-free controls shared with the interface.
 pub struct Live {
     spec: &'static Spec,
@@ -573,6 +614,8 @@ pub struct Live {
 impl Live {
     fn new(insert: &Insert, spec: &'static Spec, rate: u32, delay: usize, slot: usize) -> Self {
         let trim = if spec.id == "trim"
+            && spec.params.len() == 4
+            && spec.params[0].id == "gain"
             && !insert.bypass
             && insert.moves.len() == 1
             && let Some(points) = insert.moves.get("gain")
@@ -601,6 +644,9 @@ impl Live {
             others: insert.others().into(),
         }
     }
+    fn reading_trim(&self) -> bool {
+        self.trim.is_some() && !self.bypass.load(Relaxed) && !self.holds(Some(0))
+    }
     /// Compare the curves on the control thread, never while rendering.
     pub(super) fn same_trim_gain(&self, old: &Self, slot: usize, delay: usize) -> bool {
         let Some(ride) = &self.trim else {
@@ -609,10 +655,8 @@ impl Live {
         ride.slot == slot
             && ride.delay == delay
             && old.trim == self.trim
-            && !self.bypass.load(Relaxed)
-            && !old.bypass.load(Relaxed)
-            && !self.holds(Some(0))
-            && !old.holds(Some(0))
+            && self.reading_trim()
+            && old.reading_trim()
             && self.values.len() == 4
             && old.values.len() == 4
             && self
@@ -1377,15 +1421,15 @@ impl Rack {
         let (Some(next), Some(prior)) = (self.slots.get_mut(n), old.slots.get(n)) else {
             return;
         };
-        if next.live.trim.is_none() || prior.live.trim.is_none() {
+        // A control may have been taken over by hand during warm-up.
+        // Never overwrite a newer override, bypass fade or switch.
+        if !next.live.reading_trim() || !prior.live.reading_trim() {
             return;
         }
-        next.current.copy_from_slice(&prior.current);
-        next.want.copy_from_slice(&prior.want);
+        next.current[0] = prior.current[0];
+        next.want[0] = prior.want[0];
         next.clock = prior.clock;
         next.last = prior.last;
-        next.on = prior.on;
-        next.blend = prior.blend;
         next.process.set(&next.current);
     }
     /// Return to a freshly prepared state at the settings last read, and those
