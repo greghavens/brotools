@@ -326,6 +326,32 @@ impl Studio {
 mod tests {
     use super::*;
     #[test]
+    fn time_shift_changes_units_and_preview_without_changing_the_print() {
+        let doc: Session =
+            serde_json::from_str(r#"{"version":1,"sample_rate":48000,"tracks":[]}"#).unwrap();
+        let studio = Studio::default();
+        let ctx = egui::Context::default();
+        let mut form = Form::new(2400..50400, 48000, 120.);
+        form.fit.treatment = Treatment::Shift(Shift::default());
+        form.by_ratio(100. / 100.1);
+        let exact = form.fit;
+        assert_eq!(exact.frames, 47952);
+        for (unit, _) in rulers::Units::ALL {
+            form.units = unit;
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    form.controls(ui, &doc, &rulers::Bars::new(&doc, &studio.score))
+                });
+            });
+            assert_eq!(form.fit, exact, "{unit:?}");
+        }
+        form.bypass = true;
+        assert_eq!(form.preview_job(), Command::Time(TimeFit::new(48000)).job());
+        assert_eq!(form.fit, exact);
+        form.bypass = false;
+        assert_eq!(form.preview_job(), Command::Time(exact).job());
+    }
+    #[test]
     fn time_fit_reciprocal_edits_do_not_quantize_to_whole_seconds() {
         let mut form = Form::new(700..48700, 48000, 120.);
         form.by_tempo(96.);
