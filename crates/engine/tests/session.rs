@@ -2495,8 +2495,26 @@ fn matching_channels() -> Result<()> {
         stamp(&file, at)?;
         Ok(path)
     };
+    let tags = |path: &Path, channel: &str, take: u32| -> Result<()> {
+        let xml = format!(
+            "<BWFXML><TAPE>R&amp;D</TAPE><SCENE>15</SCENE><TAKE>{take}</TAKE><TRACK_LIST><TRACK><CHANNEL_INDEX>1</CHANNEL_INDEX><NAME>{channel}</NAME></TRACK></TRACK_LIST></BWFXML>"
+        );
+        let mut bytes = fs::read(path)?;
+        bytes.extend_from_slice(b"iXML");
+        bytes.extend_from_slice(&(xml.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(xml.as_bytes());
+        if xml.len() % 2 == 1 {
+            bytes.push(0);
+        }
+        let len = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        fs::write(path, bytes)?;
+        Ok(())
+    };
     let guide = sound("Scène-Guide.wav", 48000, 1000, 100, 0.1)?;
     let boom = sound("Scène-Boom.wav", 48000, 990, 80, 0.2)?;
+    tags(&guide, "Guide", 7)?;
+    tags(&boom, "Boom", 7)?;
     sound("Room.wav", 48000, 1010, 100, 0.3)?;
     sound("Short.wav", 48000, 990, 79, 0.1)?;
     sound("Late.wav", 48000, 1021, 100, 0.1)?;
@@ -2517,6 +2535,18 @@ fn matching_channels() -> Result<()> {
     let watch = Watch::default();
     let matches = clip.field_matches(&project, 48000, dir.path(), &watch)?;
     assert_eq!(matches.choices(0).count(), 2);
+    assert_eq!(matches.guide_tags()[1].as_deref(), Some("R&D"));
+    let mut fields = [false, true, true, true, false, true];
+    assert_eq!(matches.filtered(0, fields, false).count(), 1);
+    fields[4] = true;
+    assert_eq!(matches.filtered(0, fields, false).count(), 0);
+    assert_eq!(matches.filtered(0, fields, true).count(), 1);
+    assert_eq!(
+        matches
+            .filtered(0, [true, false, false, false, false, false], false)
+            .count(),
+        0
+    );
     assert_eq!(matches.choices(7).count(), 0);
     let choices = matches.choices(6).collect::<Vec<_>>();
     assert_eq!(choices.len(), 1);
