@@ -7,7 +7,7 @@ use brotools_engine::{
 use skin::*;
 use std::collections::BTreeMap;
 
-const SIZE: egui::Vec2 = vec2(620., 454.);
+const SIZE: egui::Vec2 = vec2(620., 486.);
 /// Channels as the panel of a mixer has them, whatever the order of the device is.
 const PANEL: [&str; 14] = [
     "L", "C", "R", "Ls", "Rs", "Lss", "Rss", "Lsr", "Rsr", "LFE", "Ltf", "Rtf", "Ltr", "Rtr",
@@ -682,7 +682,7 @@ impl Window {
         let (mut spread, mut depth_scale, mut height_scale) =
             (live.spread, live.depth_scale, live.height_scale);
         let mut width = live.width;
-        let (mut yaw, mut roll) = (live.yaw, live.roll);
+        let (mut yaw, mut roll, mut pitch) = (live.yaw, live.roll, live.pitch);
         let mut levels = [live.center, live.lfe];
         let mut rides = Vec::new();
         ui.horizontal(|ui| {
@@ -837,6 +837,7 @@ impl Window {
                 if *stereo {
                     control(Axis::Yaw, "Yaw", &mut yaw, -180.);
                     control(Axis::Roll, "Roll", &mut roll, -180.);
+                    control(Axis::Pitch, "Pitch", &mut pitch, -180.);
                 }
             }
         });
@@ -851,6 +852,7 @@ impl Window {
             width,
             yaw,
             roll,
+            pitch,
             ..live.clone()
         };
         if let Some((motion, delta)) = moving {

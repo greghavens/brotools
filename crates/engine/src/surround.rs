@@ -256,9 +256,10 @@ pub enum Axis {
     RightX,
     RightY,
     RightZ,
+    Pitch,
 }
 impl Axis {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Front,
         Self::Depth,
         Self::Height,
@@ -277,12 +278,14 @@ impl Axis {
         Self::RightX,
         Self::RightY,
         Self::RightZ,
+        Self::Pitch,
     ];
     pub fn stereo_only(self) -> bool {
         matches!(
             self,
             Self::Yaw
                 | Self::Roll
+                | Self::Pitch
                 | Self::Spread
                 | Self::DepthScale
                 | Self::HeightScale
@@ -311,6 +314,7 @@ impl Axis {
             Self::Object => "Object/Bus",
             Self::Yaw => "pan yaw",
             Self::Roll => "pan roll",
+            Self::Pitch => "pan pitch",
             Self::Spread => "pan spread",
             Self::DepthScale => "pan depth scale",
             Self::HeightScale => "pan height scale",
@@ -337,6 +341,9 @@ pub struct Surround {
     /// Degrees of tilt of the stereo pair, positive for right side up.
     #[serde(default, skip_serializing_if = "neutral")]
     pub roll: f32,
+    /// Degrees of forward tilt, positive for the front going up.
+    #[serde(default, skip_serializing_if = "neutral")]
+    pub pitch: f32,
     /// Scale all local distances together, then rotate the pair.
     #[serde(default = "full", skip_serializing_if = "is_full")]
     pub spread: f32,
@@ -392,6 +399,7 @@ impl Default for Surround {
             width: 1.,
             yaw: 0.,
             roll: 0.,
+            pitch: 0.,
             spread: full(),
             depth_scale: full(),
             height_scale: full(),
@@ -421,7 +429,7 @@ impl Surround {
         .into_iter()
         .all(unit)
             && self.offsets.iter().flatten().all(|v| v.abs() <= 1.)
-            && [self.yaw, self.roll]
+            && [self.yaw, self.roll, self.pitch]
                 .iter()
                 .all(|angle| angle.abs() <= 180.)
             && place(&self.at)
@@ -463,6 +471,7 @@ impl Surround {
             Axis::Object => f32::from(u8::from(self.object)),
             Axis::Yaw => (self.yaw + 180.) / 360.,
             Axis::Roll => (self.roll + 180.) / 360.,
+            Axis::Pitch => (self.pitch + 180.) / 360.,
             Axis::Spread => self.spread,
             Axis::DepthScale => self.depth_scale,
             Axis::HeightScale => self.height_scale,
@@ -486,6 +495,7 @@ impl Surround {
             Axis::Object => self.object = spot >= 0.5,
             Axis::Yaw => self.yaw = spot * 360. - 180.,
             Axis::Roll => self.roll = spot * 360. - 180.,
+            Axis::Pitch => self.pitch = spot * 360. - 180.,
             Axis::Spread => self.spread = spot,
             Axis::DepthScale => self.depth_scale = spot,
             Axis::HeightScale => self.height_scale = spot,
@@ -569,7 +579,7 @@ impl Surround {
             self.height_scale,
             self.offsets,
         ) = (own.spread, own.depth_scale, own.height_scale, own.offsets);
-        (self.yaw, self.roll) = (own.yaw, own.roll);
+        (self.yaw, self.roll, self.pitch) = (own.yaw, own.roll, own.pitch);
         (self.at, self.center, self.lfe, self.width) = (own.at, own.center, own.lfe, own.width);
     }
     pub(super) fn rest_suspended(&mut self) {
@@ -688,11 +698,18 @@ impl Surround {
         let (sin, cos) = self.yaw.to_radians().sin_cos();
         let (tilt, flat) = self.roll.to_radians().sin_cos();
         let edge = x * flat - z * tilt;
+        let up = x * tilt + z * flat;
+        let (y, up) = if self.pitch == 0. {
+            (y, up)
+        } else {
+            let (rise, level) = self.pitch.to_radians().sin_cos();
+            (y * level - up * rise, y * rise + up * level)
+        };
         // The full height occupies one unit, the room width two.
         Position {
             x: (at.x + edge * cos + y * sin).clamp(-1., 1.),
             y: (at.y - edge * sin + y * cos).clamp(-1., 1.),
-            z: (at.z + (x * tilt + z * flat) * 0.5).clamp(0., 1.),
+            z: (at.z + up * 0.5).clamp(0., 1.),
         }
     }
     /// The frames at which its level is told anew. The way between two places is curved in

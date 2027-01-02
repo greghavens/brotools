@@ -181,17 +181,17 @@ impl Home {
                 surround(track, place)?;
                 scale = Some(Scale {
                     least: match axis {
-                        Axis::Yaw | Axis::Roll => -180.,
+                        Axis::Yaw | Axis::Roll | Axis::Pitch => -180.,
                         Axis::Front | Axis::Depth => -1.,
                         _ if axis.channel_offset() => -1.,
                         _ => 0.,
                     },
-                    most: if matches!(axis, Axis::Yaw | Axis::Roll) {
+                    most: if matches!(axis, Axis::Yaw | Axis::Roll | Axis::Pitch) {
                         180.
                     } else {
                         1.
                     },
-                    unit: if matches!(axis, Axis::Yaw | Axis::Roll) {
+                    unit: if matches!(axis, Axis::Yaw | Axis::Roll | Axis::Pitch) {
                         "°".into()
                     } else {
                         String::new()
