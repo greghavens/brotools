@@ -33,6 +33,7 @@ struct Own {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Do {
     Suspend(What, egui::Modifiers),
+    TrimPoint(What, u64, Option<f32>),
     /// Opens the lanes, or closes them.
     Toggle,
     /// Closes those of every track.
@@ -253,6 +254,7 @@ impl Lanes {
         };
         let can = What::lanes(track);
         match act {
+            Do::TrimPoint(..) => return Err("edit the point in the session"),
             Do::Suspend(..) => return Err("Suspend the control in the session"),
             Do::Toggle => {
                 let own = self.own.entry(i).or_default();
@@ -555,6 +557,36 @@ fn controls(
         .clone()
         .on_hover_text(format!("{name} · {key}-click to {how} automation"));
     window::choices(&press, |ui| {
+        if matches!(lane.what, What::Volume | What::Send(_)) {
+            ui.menu_button("Trim point at insertion", |ui| {
+                let at = sight.cursor;
+                let (gain, points) = match lane.what.slot() {
+                    None => (track.trim_at(at), track.trim_points()),
+                    Some(slot) => {
+                        let Some(send) = track.routing.sends.get(slot) else {
+                            return;
+                        };
+                        (send.trim_at(at), send.trim_points())
+                    }
+                };
+                ui.label(format!("This lane only · {} dB", mix::written(gain)));
+                let found = points.binary_search_by_key(&at, |p| p.frame).is_ok();
+                for (label, value, enabled) in [
+                    ("Insert at current level", Some(gain), !found),
+                    ("Raise 1 dB", Some(gain * 10f32.powf(0.05)), gain > 0.),
+                    ("Raise 0.1 dB", Some(gain * 10f32.powf(0.005)), gain > 0.),
+                    ("Lower 0.1 dB", Some(gain * 10f32.powf(-0.005)), gain > 0.),
+                    ("Lower 1 dB", Some(gain * 10f32.powf(-0.05)), gain > 0.),
+                    ("Set to 0 dB", Some(1.), true),
+                    ("Remove point", None, found),
+                ] {
+                    if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                        act = Some(Do::TrimPoint(lane.what, at, value));
+                        ui.close();
+                    }
+                }
+            });
+        }
         for what in What::lanes(track) {
             let own = what == lane.what;
             // On the colour of what is chosen, orange cannot be read.
@@ -904,6 +936,12 @@ impl Studio {
         Ok(())
     }
     pub(super) fn do_lanes(&mut self, i: usize, act: Do) {
+        if let Do::TrimPoint(what, frame, value) = act {
+            if let Err(e) = self.edit_trim_point(i, what, frame, value) {
+                self.status = format!("Error · {e}");
+            }
+            return;
+        }
         if let Do::Suspend(what, keys) = act {
             if let Err(e) = self.suspend_lane(i, what, keys) {
                 self.status = format!("Error · {e}");
