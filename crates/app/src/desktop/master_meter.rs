@@ -80,6 +80,18 @@ impl MasterMeter {
         }
     }
 
+    fn disconnected_status(&self) -> &'static str {
+        if self
+            .history
+            .iter()
+            .any(|h| !h.events.is_empty() || h.peak != [0.; 2] || h.lights.contains(&true))
+        {
+            "Output closed · showing history"
+        } else {
+            "Waiting for the master output"
+        }
+    }
+
     fn read(&mut self, meter: &mut Meter) {
         self.factor = meter.factor();
         for (to, trace) in self
@@ -278,7 +290,7 @@ impl MasterMeter {
                 ui.label("Output closed · showing history");
             }
         } else {
-            ui.label("Waiting for the master output");
+            ui.label(self.disconnected_status());
         }
         ui.separator();
         for (title, history) in ["Sample", "Oversampled"].into_iter().zip(&mut self.history) {
@@ -342,7 +354,12 @@ fn sample_and_reconstructed_events_use_the_same_offset() -> Result<()> {
         offset: 48000,
         ..Default::default()
     };
+    assert_eq!(panel.disconnected_status(), "Waiting for the master output");
     panel.read(&mut meter);
+    assert_eq!(
+        panel.disconnected_status(),
+        "Output closed · showing history"
+    );
     assert!(panel.export().contains("Sample\tR\t48000\t48002\t"));
     assert!(panel.export().contains("Oversampled\tR\t48000\t"));
     assert_eq!(panel.time(1, 8), "48000.125");
