@@ -386,6 +386,13 @@ fn instruments_freeze_with_their_notes_and_tempo() -> Result<()> {
 #[test]
 fn auxiliaries_freeze_what_reaches_them() -> Result<()> {
     let mut b = Bench::new(48_000, &[("A", 1), ("B", 2), ("Key", 1)])?;
+    b.doc.grouping.saturation = brotools_engine::saturation::Master {
+        enabled: true,
+        drive: 90,
+        tone: 30,
+        ..Default::default()
+    };
+    b.doc.tracks[0].props.saturation.pre = true;
     let mut verb = Track::auxiliary("Verb".into());
     verb.inserts = vec![Insert::new("limiter"), Insert::new("verb")];
     let mut squash = with("comp", &[("threshold", -40.), ("ratio", 10.)]);
@@ -412,6 +419,7 @@ fn auxiliaries_freeze_what_reaches_them() -> Result<()> {
         &watch,
     )?;
     alone.tracks.retain(|t| t.name == "Verb.cm");
+    assert!(alone.tracks[0].props.saturation.bypass);
     let mut only = b.doc.clone();
     only.tracks.iter_mut().take(3).for_each(|t| t.mute = true);
     alike(
@@ -533,6 +541,76 @@ fn rendered_clips_end_with_their_echoes() -> Result<()> {
 
 #[test]
 fn committed_tracks_sound_like_their_sources() -> Result<()> {
+    use brotools_engine::saturation::Master;
+    let master = Master {
+        enabled: true,
+        drive: -100,
+        tone: 30,
+        ..Default::default()
+    };
+    for (pre, bypass, up_to) in [
+        (false, false, None),
+        (true, false, Some(0)),
+        (false, false, Some(0)),
+        (true, true, None),
+    ] {
+        let mut b = Bench::new(48_000, &[("A", 2)])?;
+        b.doc.grouping.saturation = master;
+        let t = &mut b.doc.tracks[0];
+        t.props.saturation.pre = pre;
+        t.props.saturation.bypass = bypass;
+        t.inserts = vec![
+            with("trim", &[("gain", 3.)]),
+            with("trim", &[("gain", -6.)]),
+        ];
+        let before = b.play(1.)?;
+        b.stays_the_same(&[(0, up_to)], 1.)?;
+        b.doc.grouping.saturation.bypass = true;
+        let after = b.play(1.)?;
+        if pre || bypass {
+            alike(&before, &after);
+        } else {
+            assert_ne!(before, after);
+        }
+        b.doc.grouping.saturation = master;
+        b.doc.unfreeze_tracks(&BTreeSet::from([0]));
+        let options = Commit {
+            up_to,
+            source: CommitSource::Delete,
+            ..plain([0])
+        };
+        b.doc.commit_tracks(
+            &b.project,
+            &mut b.pool,
+            &options,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        alike(&before, &b.play(1.)?);
+        assert_eq!(
+            b.doc.tracks[0].props.saturation.bypass,
+            bypass || pre || up_to.is_none()
+        );
+    }
+    let mut b = Bench::new(48_000, &[("Keys", 1)])?;
+    b.doc.grouping.saturation = master;
+    b.doc.tracks[0].clips.clear();
+    b.doc.tracks[0].midi = Some(notes(&[(0, 60, 480)]));
+    b.doc.tracks[0].inserts = vec![Insert::new("layers")];
+    let before = b.play(1.)?;
+    let options = Commit {
+        source: CommitSource::Delete,
+        ..plain([0])
+    };
+    b.doc.commit_tracks(
+        &b.project,
+        &mut b.pool,
+        &options,
+        &Reserved::default(),
+        &Watch::default(),
+    )?;
+    assert!(b.doc.tracks[0].props.saturation.bypass);
+    alike(&before, &b.play(1.)?);
     for (volume, pan) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut b = Bench::new(48_000, &[("A", 1), ("B", 2)])?;
         let t = &mut b.doc.tracks[0];
