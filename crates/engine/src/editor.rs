@@ -1675,6 +1675,43 @@ mod replacing {
         all.sort();
         all
     }
+    #[test]
+    fn a_streamed_print_retains_the_backup_and_checks_both_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("before.wav");
+        let input = dir.path().join("new.wav");
+        let old = vec![19_u8; 480_000];
+        let incoming = vec![33_u8; 270_000];
+        std::fs::write(&source, &old)?;
+        std::fs::write(&input, &incoming)?;
+        let a = assets::sha256(&old);
+        let b = assets::sha256(&incoming);
+        for (known, expected, at, range) in [
+            (&a, &a, 0, 0..64),
+            (&b, &b, 0, 0..64),
+            (&a, &b, 0, 0..270_001),
+            (&a, &b, u64::MAX, 0..8),
+            (&a, &b, 479_999, 0..8),
+            (&a, &b, 1, 5..5),
+        ] {
+            assert!(replace_wav(&source, known, &input, expected, Some((at, range))).is_err());
+            assert_eq!(std::fs::read(&source)?, old);
+            assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        }
+        let (backup, digest) =
+            replace_wav(&source, &a, &input, &b, Some((130_991, 131_064..266_001)))?;
+        let mut expected = old.clone();
+        expected[130_991..265_928].copy_from_slice(&incoming[131_064..266_001]);
+        assert_eq!(std::fs::read(&source)?, expected);
+        assert_eq!(assets::sha256(&expected), digest);
+        assert_eq!(std::fs::read(&backup)?, old);
+        let (saved, hash) = replace_wav(&source, &digest, &backup, &a, None)?;
+        assert_eq!(hash, a);
+        assert_eq!(std::fs::read(&source)?, old);
+        assert_eq!(std::fs::read(saved)?, expected);
+        Ok(())
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn something_unreadable_goes_back_to_its_place() {
