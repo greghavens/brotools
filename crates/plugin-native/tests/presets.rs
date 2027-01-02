@@ -54,16 +54,27 @@ fn lv2_file_references_stay_beneath_their_declaring_document() -> Result<()> {
     std::fs::create_dir_all(folder.join("Data"))?;
     let regular = folder.join("Data/tone.wav");
     std::fs::write(&regular, b"test")?;
+    let read = || {
+        brotools_hosting::lv2::presets_with_state(&folder, "http://example.org/soft", |_| {
+            Some(brotools_hosting::presets::State(vec![1].into()))
+        })
+    };
+    let manifest = folder.join("manifest.ttl");
     let sees = |name: &str| -> Result<bool> {
         let text = SOFT.replace("x.wav", name).replace("LIBRARY", "fixture.so");
-        std::fs::write(folder.join("manifest.ttl"), text)?;
-        let presets =
-            brotools_hosting::lv2::presets_with_state(&folder, "http://example.org/soft", |_| {
-                Some(brotools_hosting::presets::State(vec![1].into()))
-            })?;
-        Ok(presets.iter().any(|p| p.name == "File"))
+        std::fs::write(&manifest, text)?;
+        Ok(read()?.iter().any(|p| p.name == "File"))
     };
     assert!(sees("Data/tone.wav")?);
+    let marker = "<http://example.org/soft#file>";
+    let with_base = std::fs::read_to_string(&manifest)?.replace(
+        marker,
+        &format!("@base <http://example.org/alternate/> .\n{marker}"),
+    );
+    std::fs::write(&manifest, with_base)?;
+    let remaining = read()?;
+    assert!(!remaining.iter().any(|p| p.name == "File"));
+    assert!(remaining.iter().any(|p| p.name == "Gain"));
     for name in [
         "Data",
         "missing.wav",
