@@ -1436,6 +1436,112 @@ fn strips_know_all_playlists_of_their_track() {
         assert!(now.tracks[alt].mute);
         original.switch_instrument(&mut now, alt, main).unwrap();
         assert_eq!(now, before);
+
+        // The alternate has a different performance. Its two windows
+        // include a muted section and hidden notes beyond the cut.
+        for i in [main, alt] {
+            now.show_note_clips(i, true).unwrap();
+        }
+        now.settle(None).unwrap();
+        let visible = now.clone();
+        let cut = &now.tracks[alt].clips[0];
+        now.split(alt, 0, cut.start + cut.frames / 2).unwrap();
+        now.settle(Some(&visible)).unwrap();
+        now.tracks[alt].clips[0].props.name = Some("Edited take".into());
+        now.tracks[alt].clips[1].muted = true;
+        now.mark_clips();
+        let edited = now.clone();
+        assert_eq!(original.instrument_choices(&now, main).unwrap(), [alt]);
+        for case in 0..5 {
+            let mut refused = now.clone();
+            let row = &mut refused.tracks[alt];
+            match case {
+                0 => row.clips[1].props.lock.edit = true,
+                1 => row.clips[0].props.lock.time = true,
+                2 => row.props.note_clips = false,
+                3 => row.props.notes_end = Some(1),
+                _ => row.clips[0].props.groups.push(brotools_engine::ClipGroup {
+                    id: 1,
+                    start: 0,
+                    frames: 1,
+                    cut_from: None,
+                    name: "held".into(),
+                    pass: None,
+                }),
+            }
+            let prior = refused.clone();
+            assert!(
+                original
+                    .instrument_choices(&refused, main)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(original.switch_instrument(&mut refused, main, alt).is_err());
+            assert_eq!(refused, prior);
+        }
+        original.switch_instrument(&mut now, main, alt).unwrap();
+        now.settle(Some(&edited)).unwrap();
+        let switched = now.clone();
+        let windows = |d: &Session, i: usize| {
+            let score = brotools_engine::midi::Score::compile(d).unwrap();
+            d.tracks[i]
+                .clips
+                .iter()
+                .map(|c| {
+                    let notes = c.note_window(&score).unwrap();
+                    let events = notes
+                        .window_events()
+                        .collect::<brotools_engine::Result<Vec<_>>>()
+                        .unwrap();
+                    (
+                        c.title(),
+                        c.muted,
+                        c.start,
+                        c.offset,
+                        c.frames,
+                        notes.window_ticks(),
+                        events,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let metadata = |t: &Track| {
+            t.midi
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.meta.is_some() && e.meta != Some(47))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        for (to, from) in [(main, alt), (alt, main)] {
+            assert_eq!(windows(&now, to), windows(&edited, from));
+            assert_eq!(keys(&now.tracks[to]), keys(&edited.tracks[from]));
+            assert_eq!(metadata(&now.tracks[to]), metadata(&edited.tracks[to]));
+            assert_eq!(now.tracks[to].mute, edited.tracks[to].mute);
+            assert_eq!(now.tracks[to].origin, edited.tracks[to].origin);
+            assert_eq!(now.tracks[to].name, edited.tracks[to].name);
+        }
+        let mut history = brotools_engine::History::default();
+        history.record(edited.clone());
+        assert!(history.undo(&mut now));
+        assert_eq!(now, edited);
+        assert!(history.redo(&mut now));
+        assert_eq!(now, switched);
+        let native = song.dir.path().join("Switched.brotools");
+        now.save_new(&native).unwrap();
+        let loaded = Session::load(&native).unwrap();
+        loaded.prepare(&native).unwrap();
+        for i in [main, alt] {
+            assert_eq!(windows(&loaded, i), windows(&switched, i));
+        }
+        original.switch_instrument(&mut now, alt, main).unwrap();
+        now.settle(Some(&switched)).unwrap();
+        let mut restored = edited.clone();
+        restored.settle_note_clips(None).unwrap();
+        assert_eq!(now, restored);
+        assert_eq!(fs::read(&song.path).unwrap(), raw);
         let (mut now, original) = song.open();
         put(&mut now, &["Bass", "Wide", "Hall", "Keys", "Mono"]);
         let out = original.rewrite(&now).unwrap();

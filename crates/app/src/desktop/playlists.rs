@@ -196,7 +196,7 @@ impl Studio {
                     .ok_or("open the original PTX session")?;
                 let rows = original.instrument_choices(doc, at)?;
                 if rows.is_empty() {
-                    return Err("no verified alternate for this instrument. Use unfrozen tracks before MIDI clip edits".into());
+                    return Err("No compatible alternate. Use the same MIDI view on both unfrozen tracks with unlocked, ungrouped clips and standard track ends.".into());
                 }
                 self.board.dialog = Some(board::Dialog::Instrument {
                     before: Box::new(doc.clone()),
