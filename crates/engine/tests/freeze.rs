@@ -2411,8 +2411,28 @@ fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
         alike(&live, &b.play(1.2)?);
         alike(&loops, &heard_in_loop(&b)?);
         alike(&seek, &heard_after_seek(&b)?);
+        // A later send edit remains audible without a fresh render.
+        let edit = |session: &mut Session| {
+            session.tracks[0]
+                .routing
+                .sends
+                .last_mut()
+                .unwrap()
+                .gain_points = line(&[(0, 0.8), (16_114, 0.01), (22_000, 0.9)]);
+        };
+        edit(&mut b.doc);
+        let moved = heard_after_seek(&b)?;
+        assert!(
+            moved
+                .iter()
+                .zip(&seek)
+                .any(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) > 0.001)
+        );
         b.doc.unfreeze_tracks(&BTreeSet::from([0, 1]));
-        assert_eq!(b.doc, before);
+        let mut expected = before;
+        edit(&mut expected);
+        assert_eq!(b.doc, expected);
+        alike(&moved, &heard_after_seek(&b)?);
     }
     Ok(())
 }
