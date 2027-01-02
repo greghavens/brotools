@@ -91,7 +91,10 @@ impl What {
         }
         let places = std::iter::once(None).chain((0..=u8::MAX).map(Some));
         for place in places.take(1 + track.routing.sends.len()) {
-            all.extend(Axis::ALL.map(|axis| Self::Room(place, axis)));
+            let axes = Axis::ALL
+                .into_iter()
+                .filter(|&a| a != Axis::Object || place.is_none() && track.has_place());
+            all.extend(axes.map(|axis| Self::Room(place, axis)));
         }
         all.extend(Self::plugs(track));
         all
@@ -2101,6 +2104,7 @@ impl Studio {
             What::Mute => "mute",
             What::SendMute(_) => "send mute",
             What::Plugin(..) => "plug-in",
+            What::Room(None, Axis::Object) => "Object/Bus",
             What::Room(..) => "surround pan",
         };
         let name = &doc.tracks[i].name;

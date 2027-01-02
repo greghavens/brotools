@@ -16,6 +16,7 @@ const WRITES: C = C::from_rgb(214, 38, 38);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Type {
     Plugin,
+    Object,
     Volume,
     SendLevel,
     Pan,
@@ -25,8 +26,9 @@ pub(super) enum Type {
 }
 impl Type {
     /// Each with its place, its width, its word and its name.
-    const ALL: [(Self, [f32; 3], &str, &str); 7] = [
-        (Self::Plugin, [25., 50., 52.], "PLUG IN", "Plug-In"),
+    const ALL: [(Self, [f32; 3], &str, &str); 8] = [
+        (Self::Plugin, [6., 50., 45.], "PLUG IN", "Plug-In"),
+        (Self::Object, [51., 50., 45.], "OBJ/BUS", "Object/Bus"),
         (Self::Volume, [6., 70., 45.], "VOL", "Volume"),
         (Self::SendLevel, [51., 70., 45.], "S VOL", "Send Level"),
         (Self::Pan, [6., 90., 45.], "PAN", "Pan"),
@@ -37,6 +39,7 @@ impl Type {
     fn of(what: What) -> Self {
         match what {
             What::Volume => Self::Volume,
+            What::Room(None, brotools_engine::Axis::Object) => Self::Object,
             What::Pan(_) | What::Room(None, _) => Self::Pan,
             What::Mute => Self::Mute,
             What::Send(_) => Self::SendLevel,

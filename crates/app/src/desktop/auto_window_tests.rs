@@ -302,6 +302,49 @@ fn a_track_that_is_all_barred_waits_in_write_mode() -> Result<()> {
     Ok(())
 }
 #[test]
+fn object_writes_obey_their_own_enable() -> Result<()> {
+    use brotools_engine::{Axis, Surround};
+    let mut room = Room::new()?;
+    change(&mut room, |doc| {
+        let mut pan = Surround::default();
+        pan.keep(Axis::Object, 0, 0.);
+        pan.keep(Axis::Object, 60_000, 1.);
+        doc.tracks[0].props.surround = Some(Box::new(pan));
+    })?;
+    mode(&mut room, 0, AutomationMode::Latch);
+    let what = What::Room(None, Axis::Object);
+    let line = |room: &Room| {
+        doc(room).tracks[0]
+            .props
+            .surround
+            .as_ref()
+            .unwrap()
+            .line(Axis::Object)
+    };
+    let before = line(&room);
+    for disabled in [true, false] {
+        room.studio
+            .set_writing(only(&[if disabled { Type::Object } else { Type::Pan }]));
+        room.play()?;
+        room.step(5);
+        room.studio.turn_control(0, what, 1.)?;
+        room.studio.mix();
+        release(&mut room);
+        room.step(10);
+        room.studio.run(Action::Stop)?;
+        if disabled {
+            assert_eq!(line(&room), before);
+        } else {
+            let written = line(&room);
+            assert_ne!(written, before);
+            assert!(written.iter().all(|p| p.step));
+            room.studio.run(Action::Undo(false))?;
+            assert_eq!(line(&room), before);
+        }
+    }
+    Ok(())
+}
+#[test]
 fn each_type_and_each_part_is_barred_by_itself() -> Result<()> {
     let mut room = Room::new()?;
     change(&mut room, |doc| {
@@ -585,7 +628,7 @@ fn the_buttons_turn_what_they_name() -> Result<()> {
         assert_eq!(window.studio.riding.writing, Writing::default());
         // With Alt the others go along.
         click(&mut window, at, egui::Modifiers::ALT);
-        assert_eq!(window.studio.riding.writing.off, [true; 7]);
+        assert_eq!(window.studio.riding.writing.off, [true; Type::ALL.len()]);
         click(&mut window, at, egui::Modifiers::ALT);
         assert_eq!(window.studio.riding.writing, Writing::default());
     }
