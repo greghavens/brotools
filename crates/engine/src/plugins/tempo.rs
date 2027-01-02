@@ -360,6 +360,14 @@ impl Insert {
     }
     /// Another control has taken the place of this one for now.
     pub fn rests(&self, p: &Param) -> bool {
+        if self.plugin == "click"
+            && matches!(
+                p.id,
+                "accent_note" | "accent_feel" | "beat_note" | "beat_feel"
+            )
+        {
+            return self.params.get("meter").is_none_or(|v| *v > 0.5);
+        }
         if self.plugin == "adjuster" && p.id.starts_with("r_") {
             return self.params.get("split").is_none_or(|v| *v <= 0.5);
         }
