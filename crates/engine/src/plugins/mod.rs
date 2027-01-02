@@ -10,6 +10,7 @@ mod feed;
 mod filter;
 mod foreign;
 mod harmonic;
+pub(crate) use harmonic::Warmth;
 mod impulse;
 mod level;
 pub mod master_meter;
