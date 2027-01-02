@@ -364,12 +364,13 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
         let has_data = fields.iter().skip(2).any(|v| !v.is_empty());
         let event = event_rows && has_data;
         let title = !has_data && matches!(key.as_str(), "TRACK NAME" | "SESSION NAME");
-        // A comment can also contain a column label. If a timing cell
-        // starts with a digit, let the event parser validate every field.
+        // A comment can also contain a column label. Let the event
+        // parser diagnose invalid signed times instead of losing the row.
         let timed = event
             && columns.iter().zip(&fields).any(|(heading, cell)| {
                 matches!(heading.as_str(), "START TIME" | "END TIME" | "DURATION")
-                    && cell.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && (cell.starts_with(['+', '-'])
+                        || cell.as_bytes().first().is_some_and(u8::is_ascii_digit))
             });
         let names = fields.iter().map(|v| label(v)).collect::<Vec<_>>();
         if !title && !timed && names.iter().any(|x| x == "CLIP NAME" || x == "REGION NAME") {
