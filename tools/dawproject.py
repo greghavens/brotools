@@ -158,6 +158,14 @@ def separate_panners(work, tracks, sources, rate):
             label = name + (" L", " R")[side]
             clips = []
             for path, event in events:
+                if "right" in event:
+                    single = event.copy()
+                    right = single.pop("right")
+                    if side:
+                        single.pop("sha256", None)
+                        single.update(right)
+                    clips.append((path[side], single))
+                    continue
                 if path not in stored:
                     require(len(stored) < MAX_TRACKS // 2, "too many split recordings")
                     pair = [work / f"{len(stored)}-{i}.wav" for i in range(2)]
@@ -190,6 +198,12 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False):
     require(type(rate) is int and 8000 <= rate <= 192000, "unsupported session rate")
     require(isinstance(doc["tracks"], list) and 0 < len(doc["tracks"]) <= MAX_TRACKS,
             "expected audio tracks")
+    def collected(media):
+        path = (src.parent / media).resolve(strict=True)
+        require(path.is_relative_to(src.parent.resolve()) and path.is_file(),
+                "collect audio into the project folder before export")
+        return path
+
     tracks = []
     extra = {"midi", "gain_points", "mute_points"}
     if vst3:
@@ -217,14 +231,18 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False):
         require(isinstance(track["clips"], list) and track["clips"], "expected nonempty tracks")
         for clip in track["clips"]:
             require(isinstance(clip, dict) and not clip.keys() - {"media", "start", "offset",
-                    "frames", "gain", "sha256", "muted"} and type(clip["gain"]) in (float, int) and clip["gain"] == 1
+                    "frames", "gain", "sha256", "muted", "right"} and type(clip["gain"]) in (float, int) and clip["gain"] == 1
                     and clip.get("muted", False) is False, "unsupported clip fields")
             require(all(type(clip[k]) is int and 0 <= clip[k] <= 1 << 53
                         for k in ("start", "offset", "frames")) and clip["frames"] > 0,
                     "invalid sample positions")
-            path = (src.parent / clip["media"]).resolve(strict=True)
-            require(path.is_relative_to(src.parent.resolve()) and path.is_file(),
-                    "collect audio into the project folder before export")
+            path = collected(clip["media"])
+            if "right" in clip:
+                right = clip["right"]
+                require(split_panners and "right" in track.get("pan", {})
+                        and isinstance(right, dict) and not right.keys() - {"media", "sha256"},
+                        "paired recordings require split dual panners")
+                path = (path, collected(right["media"]))
             events.append((path, clip))
         events.sort(key=lambda e: e[1]["start"])
         tracks.append((track["name"], events))
