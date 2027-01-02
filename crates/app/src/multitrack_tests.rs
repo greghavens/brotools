@@ -266,6 +266,42 @@ fn what_plays_around_a_take_is_no_part_of_it() -> Result<()> {
 }
 
 #[test]
+fn report_a_full_second_of_digital_silence_after_signal_without_cutting_the_take() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let armed = arm(dir.path(), &[Inputs::Stereo(0, 1)]);
+    let rate = 48_000;
+    for (case, quiet, start, resumed, expect) in [
+        ("rest", 47_999, true, true, false),
+        ("lost and resumed", 48_000, true, true, true),
+        ("lost to end", 57_793, true, false, true),
+        ("lead in", 48_001, false, true, false),
+    ] {
+        let (take, mut capture) = Multitrack::prepare(&armed, 2, rate, 0, None, None)?;
+        let mut data = vec![0.; (quiet + 2) * 2];
+        if start {
+            data[1] = 0.25;
+        }
+        if resumed {
+            data[2 * (quiet + 1)] = -0.5;
+        }
+        for chunk in data.chunks(3062) {
+            push(&mut capture, chunk);
+        }
+        let done = takes(take.finish());
+        let take = &done[0];
+        assert!(!take.partial);
+        assert_eq!(samples(&take.path), data, "{case}");
+        assert_eq!(
+            take.notices.contains("all inputs silent"),
+            expect,
+            "{case}: {}",
+            take.notices
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn thirty_two_inputs_stay_aligned_at_every_rate() -> Result<()> {
     for rate in RATES {
         let dir = tempfile::tempdir()?;
