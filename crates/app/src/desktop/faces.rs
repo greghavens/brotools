@@ -214,15 +214,25 @@ fn arrange(groups: Vec<Group>, width: f32, top: f32) -> (Vec<Panel>, f32) {
 }
 impl Face {
     pub fn new(s: &Spec) -> Self {
+        Self::for_channels(s, 2)
+    }
+    pub fn for_channels(s: &Spec, channels: usize) -> Self {
+        let panels = || {
+            let mut all = groups(s);
+            if s.id == "fold" {
+                all.truncate(1 + channels);
+            }
+            all
+        };
         let plain = Insert::new(s.id);
         let drawn = curves::bands(s, &plain).is_some() || Law::new(s, &plain).is_some();
         let high = if drawn { GRAPH } else { ART };
         let top = MARGIN + high + GAP;
-        let mut widths = WIDTHS.iter().map(|w| (*w, arrange(groups(s), *w, top)));
+        let mut widths = WIDTHS.iter().map(|w| (*w, arrange(panels(), *w, top)));
         let mut best = widths.next().unwrap_or_default();
         // One control for all groups may have a row above them, beside which they would
         // no longer stand in line.
-        let lone = groups(s)
+        let lone = panels()
             .first()
             .is_some_and(|g| g.title.is_empty() && g.params.len() == 1);
         let most = HIGH + if lone { CELL.y + 2. * PAD + GAP } else { 0. };
@@ -236,7 +246,7 @@ impl Face {
             if best.1.1 <= TALLEST {
                 break;
             }
-            best = (width, arrange(groups(s), width, top));
+            best = (width, arrange(panels(), width, top));
         }
         let (width, (panels, bottom)) = best;
         Self {
@@ -790,6 +800,19 @@ mod tests {
     use brotools_engine::plugins::{CATALOG, spec};
 
     #[test]
+    fn down_mixer_shows_only_present_channels() {
+        let s = spec("fold").unwrap();
+        for channels in [2, 6, 8, 12] {
+            let face = Face::for_channels(s, channels);
+            assert_eq!(face.panels.len(), channels + 1);
+            assert_eq!(
+                face.panels.iter().map(|p| p.cells.len()).sum::<usize>(),
+                3 * channels + 1
+            );
+            assert!(face.size.y <= TALLEST);
+        }
+    }
+    #[test]
     fn pitch_ratio_matches_whole_steps_and_cents() {
         for total in [-24.5, -12., -0.5, 0., 0.3, 12., 24.5] {
             let (whole, cents) = pitch_parts(pitch_ratio(total));
@@ -802,7 +825,7 @@ mod tests {
     #[test]
     fn every_catalog_entry_gets_a_face_that_fits() {
         for s in CATALOG {
-            let face = Face::new(s);
+            let face = Face::for_channels(s, 12);
             let all = Rect::from_min_size(egui::Pos2::ZERO, face.size);
             let mut shown = vec![];
             for (n, panel) in face.panels.iter().enumerate() {
