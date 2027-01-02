@@ -1507,19 +1507,21 @@ fn instrument_tracks_go_along_in_an_export() {
         }
         let back = open(&path, &Choices::default()).unwrap().session;
         let events = &back.tracks[0].midi.as_ref().unwrap().events;
-        let key = events
+        let expected = original.tracks[0]
+            .midi
+            .as_ref()
+            .unwrap()
+            .events
             .iter()
-            .filter(|e| e.meta.is_none() && e.data[0] == 60)
-            .map(|e| (e.tick, e.status, e.data[1]))
+            .filter(|e| e.meta.is_none() && (keep || e.status != 0xb0 || e.data[0] != 1))
+            .map(|e| ((e.tick * 32000 + 240) / 480, e.status, &e.data))
             .collect::<Vec<_>>();
-        assert_eq!(key, [(128000, 0x90, 1), (192000, 0x80, 127)]);
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.status == 0xb0 && e.data == [1, 32] && e.tick == 160000)
-                .count(),
-            usize::from(keep)
-        );
+        let actual = events
+            .iter()
+            .filter(|e| e.meta.is_none())
+            .map(|e| (e.tick, e.status, &e.data))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected, "{label}");
         assert_eq!(song, original);
     }
     // A second switch needs a wheel reset and a rest or a new attack. A late
