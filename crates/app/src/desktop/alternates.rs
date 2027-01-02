@@ -4,7 +4,6 @@ use brotools_engine::{MatchCriteria, MatchTime};
 
 #[derive(Default)]
 pub(super) struct Matches {
-    rules: MatchCriteria,
     dialog: Option<Dialog>,
 }
 
@@ -54,7 +53,7 @@ impl Studio {
     pub(super) fn ask_alternates(&mut self) {
         self.catch_up();
         self.commit_pending_mix();
-        match self.list_alternates(self.alternates.rules) {
+        match self.list_alternates(self.preferences.match_rules) {
             Ok(dialog) => self.alternates.dialog = Some(dialog),
             Err(e) => self.status = format!("Error · {e}"),
         }
@@ -67,7 +66,7 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let (t, c) = dialog.target;
         let guide = doc.tracks[t].clips[c].clone();
-        let found = doc.matching_alternates(dialog.target, self.alternates.rules)?;
+        let found = doc.matching_alternates(dialog.target, self.preferences.match_rules)?;
         let choice = found.get(index).ok_or("choose a matching take")?;
         let next = choice.replacement(&self.path)?;
         self.exchange_clip(
@@ -86,12 +85,21 @@ impl Studio {
             self.status = "The selected clip changed. Search again.".into();
             return;
         }
-        let mut rules = self.alternates.rules;
+        let mut rules = self.preferences.match_rules;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut replace = false;
         egui::Modal::new("matching-alternates".into()).show(ctx, |ui| {
             ui.set_width(510.);
             ui.heading("Match Alternates");
+            if let Some(saved) =
+                preferences::preset_files(ui, "Match Alternates", || rules, &mut self.status)
+            {
+                rules = saved;
+            }
+            if ui.button("Reset Criteria").clicked() {
+                rules = MatchCriteria::default();
+            }
+
             ui.label("Every checked criterion must match.");
             ui.checkbox(&mut rules.family, "Same track or one of its playlists");
             ui.checkbox(
@@ -134,7 +142,7 @@ impl Studio {
             );
             ui.horizontal(|ui| {
                 cancel |= ui.button("Cancel").clicked();
-                let ready = dialog.selected.is_some() && rules == self.alternates.rules;
+                let ready = dialog.selected.is_some() && rules == self.preferences.match_rules;
                 replace = ui
                     .add_enabled(ready, egui::Button::new("Replace Clip"))
                     .clicked();
@@ -143,8 +151,8 @@ impl Studio {
         if cancel {
             return;
         }
-        if self.alternates.rules != rules {
-            self.alternates.rules = rules;
+        if self.preferences.match_rules != rules {
+            self.keep_match_rules(rules);
             self.ask_alternates();
             ctx.request_repaint();
         } else if replace && let Some(i) = dialog.selected {
