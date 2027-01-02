@@ -106,7 +106,9 @@ impl Studio {
         let on = self.rolls.on[n];
         let id = ui.id().with(name);
         let press = ui.interact(button, id, egui::Sense::click());
-        press.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
+        super::skin::describe(&press, || {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
+        });
         if on {
             ui.painter().rect_filled(button, 2., arm::GREEN);
         }
