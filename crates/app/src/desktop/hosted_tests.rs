@@ -1072,8 +1072,17 @@ fn verify_hosted_append(count: usize) -> Result<()> {
     plugs.still(true);
     assert!(desk.studio.hosted_append(&append).is_none());
     plugs.still(false);
-    if count == 1 {
-        assert!(desk.studio.hosted_append(&append).is_some());
+    assert!(desk.studio.hosted_append(&append).is_some());
+    if count > 1 {
+        let mut altered = append.clone();
+        altered.tracks[0].inserts.swap(0, count - 1);
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[0].inserts[count - 1] = altered.tracks[0].inserts[0].clone();
+        assert!(desk.studio.hosted_append(&altered).is_none());
+        let mut altered = append.clone();
+        altered.tracks[0].inserts[count - 1].bypass = true;
+        assert!(desk.studio.hosted_append(&altered).is_none());
     }
     append.tracks[0].inserts[count] = Insert::new("drums");
     assert!(desk.studio.hosted_append(&append).is_none());
