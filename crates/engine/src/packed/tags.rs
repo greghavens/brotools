@@ -1,7 +1,7 @@
 //! Optional human-readable tags. The recording remains the authority for all metadata.
 use super::*;
 const MAX: usize = 1 << 20;
-const FIELDS: [(&str, &str, &str); 8] = [
+const FIELDS: &[(&str, &str, &str)] = &[
     ("TITLE", "TIT2", "Title"),
     ("ARTIST", "TPE1", "Artist"),
     ("ALBUM", "TALB", "Album"),
@@ -10,6 +10,16 @@ const FIELDS: [(&str, &str, &str); 8] = [
     ("GENRE", "TCON", "Genre"),
     ("DATE", "TDRC", "Date"),
     ("COMPOSER", "TCOM", "Composer"),
+    ("DISCNUMBER", "TPOS", "Disc"),
+    ("ISRC", "TSRC", "ISRC"),
+    ("BPM", "TBPM", "BPM"),
+    ("COPYRIGHT", "TCOP", "Copyright"),
+    ("PUBLISHER", "TPUB", "Publisher"),
+    ("CONDUCTOR", "TPE3", "Conductor"),
+    ("REMIXER", "TPE4", "Remixer"),
+    ("LYRICIST", "TEXT", "Lyricist"),
+    ("LANGUAGE", "TLAN", "Language"),
+    ("ENCODEDBY", "TENC", "Encoded by"),
 ];
 fn add(tags: &mut Vec<String>, name: &str, value: &str) {
     if tags.len() >= 32 || value.len() > 1024 {
@@ -46,6 +56,20 @@ fn comments(mut data: &[u8], tags: &mut Vec<String>) -> Option<()> {
         };
         if let Some((_, _, name)) = FIELDS.iter().find(|f| key.eq_ignore_ascii_case(f.0)) {
             add(tags, name, value);
+        } else {
+            for (key_name, label) in [
+                ("DESCRIPTION", "Description"),
+                ("COMMENT", "Comment"),
+                ("LICENSE", "License"),
+                ("PERFORMER", "Performer"),
+                ("LOCATION", "Location"),
+                ("ORGANIZATION", "Organization"),
+            ] {
+                if key.eq_ignore_ascii_case(key_name) {
+                    add(tags, label, value);
+                    break;
+                }
+            }
         }
     }
     Some(())
@@ -214,6 +238,32 @@ fn text_tags_ignore_short_and_unknown_fields() {
         }
     }
     assert_eq!(tags, ["Artist · Band", "Title · A"]);
+    for version in [3, 4] {
+        let mut found = Vec::new();
+        id3(
+            b"TPOS\0\0\0\x04\0\0\x031/2TBPM\0\0\0\x04\0\0\x03120TSRC\0\0\0\x0d\0\0\x03ZZAAA9900001",
+            version,
+            0,
+            &mut found,
+        );
+        assert_eq!(found, ["Disc · 1/2", "BPM · 120", "ISRC · ZZAAA9900001"]);
+    }
+    let mut metadata = vec![0u8; 4];
+    let entries = [
+        "discnumber=2",
+        "Performer=Ana",
+        "PERFORMER=Ana",
+        "LOCATION=Room A",
+        "COMMENT=bad\nline",
+    ];
+    metadata.extend((entries.len() as u32).to_le_bytes());
+    for line in entries {
+        metadata.extend((line.len() as u32).to_le_bytes());
+        metadata.extend(line.as_bytes());
+    }
+    let mut found = Vec::new();
+    comments(&metadata, &mut found).unwrap();
+    assert_eq!(found, ["Disc · 2", "Performer · Ana", "Location · Room A"]);
     let next = b"TPE1\0\0\0\x05\0\0\x03Band";
     for invalid in [
         &b"TIT2\0\0\0\x04\0\x01\xff\0\0\0"[..],
