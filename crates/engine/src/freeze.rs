@@ -315,8 +315,7 @@ impl Session {
                 }
                 match t.kind() {
                     Kind::Auxiliary
-                        if t.routing.output.as_ref() == Some(name)
-                            && t.clips.is_empty()
+                        if t.clips.is_empty()
                             && t.pan.is_none_or(|p| p.right.is_some())
                             && t.inserts.iter().all(|s| s.key.is_none()) =>
                     {
