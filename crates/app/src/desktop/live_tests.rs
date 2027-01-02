@@ -531,8 +531,10 @@ fn punch_live_pitch() -> Result<()> {
         &Default::default(),
     )?;
     let expected = desk.audio(&printed.tracks[1].clips[0]);
+    let scratch = desk.dir.path().join(&printed.tracks[1].clips[0].media);
     assert_ne!(expected, raw);
     let _ = brotools_engine::discard(&files, "".into());
+    assert!(!scratch.exists());
     desk.studio.refresh(
         live.clone(),
         desk.studio.path.clone(),
@@ -551,6 +553,7 @@ fn punch_live_pitch() -> Result<()> {
     assert_ne!(&audio[3000..9000], &expected[3000..9000]);
     assert_eq!(&audio[9000..], &expected[9000..]);
     assert_eq!(desk.audio(&source), raw);
+    assert!(!scratch.exists(), "the temporary print survived the punch");
     desk.studio.run(Action::Undo(false))?;
     assert_eq!(desk.studio.doc, prior);
     Ok(())
