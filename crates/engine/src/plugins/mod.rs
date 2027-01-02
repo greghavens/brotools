@@ -552,9 +552,23 @@ impl Process for Idle {
 /// can leave the session with different points from those in the player.
 #[derive(PartialEq)]
 struct TrimRide {
-    points: crate::automation::Points,
+    // Fixed parameter order. No curve lookup or comparison at handoff.
+    points: [Option<crate::automation::Points>; 4],
     delay: usize,
     slot: usize,
+}
+impl Insert {
+    /// Which moving Trim controls can follow a live mix without carrying
+    /// bypass history or changing the range of the gain knob.
+    pub fn can_pass_trim_automation(&self) -> bool {
+        self.plugin == "trim"
+            && !self.bypass
+            && self.suspended.is_empty()
+            && !self.moves.is_empty()
+            && self.moves.iter().all(|(id, points)| {
+                matches!(id.as_str(), "gain" | "invert" | "mute") && !points.is_empty()
+            })
+    }
 }
 
 #[test]
@@ -577,12 +591,12 @@ fn moving_trim_respects_live_changes_on_either_player() {
         old.slots[0].clock = 19;
         let a = &old.slots[0].live;
         let b = &next.slots[0].live;
-        assert!(b.same_trim_gain(a, 0, 1536));
-        assert!(!b.same_trim_gain(a, 0, 3072));
+        assert!(b.same_trim_automation(a, 0, 1536));
+        assert!(!b.same_trim_automation(a, 0, 3072));
         let mut changed = trim.clone();
         Arc::make_mut(changed.moves.get_mut("gain").unwrap())[0].gain = 0.75;
         let other = Rack::build(&[changed], 48000, &mut 0, 1536).0;
-        assert!(!b.same_trim_gain(&other.slots[0].live, 0, 1536));
+        assert!(!b.same_trim_automation(&other.slots[0].live, 0, 1536));
         let mut matched = build();
         matched.slots[0].want[2] = 1.;
         assert_ne!(matched.slots[0].current[0], old.slots[0].current[0]);
@@ -621,15 +635,15 @@ pub struct Live {
 impl Live {
     fn new(insert: &Insert, spec: &'static Spec, rate: u32, delay: usize, slot: usize) -> Self {
         let trim = if spec.id == "trim"
-            && spec.params.len() == 4
-            && spec.params[0].id == "gain"
-            && !insert.bypass
-            && insert.moves.len() == 1
-            && let Some(points) = insert.moves.get("gain")
-            && !points.is_empty()
+            && insert.can_pass_trim_automation()
+            && spec
+                .params
+                .iter()
+                .map(|p| p.id)
+                .eq(["gain", "range", "invert", "mute"])
         {
             Some(Box::new(TrimRide {
-                points: points.clone(),
+                points: std::array::from_fn(|n| insert.moves.get(spec.params[n].id).cloned()),
                 delay,
                 slot,
             }))
@@ -652,10 +666,18 @@ impl Live {
         }
     }
     fn reading_trim(&self) -> bool {
-        self.trim.is_some() && !self.bypass.load(Relaxed) && !self.holds(Some(0))
+        self.trim.as_ref().is_some_and(|ride| {
+            !self.bypass.load(Relaxed)
+                && self.holds(None)
+                && ride
+                    .points
+                    .iter()
+                    .enumerate()
+                    .all(|(n, line)| line.is_none() == self.holds(Some(n)))
+        })
     }
     /// Compare the curves on the control thread, never while rendering.
-    pub(super) fn same_trim_gain(&self, old: &Self, slot: usize, delay: usize) -> bool {
+    pub(super) fn same_trim_automation(&self, old: &Self, slot: usize, delay: usize) -> bool {
         let Some(ride) = &self.trim else {
             return false;
         };
@@ -670,8 +692,8 @@ impl Live {
                 .values
                 .iter()
                 .zip(&old.values)
-                .skip(1)
-                .all(|(a, b)| a.load(Relaxed) == b.load(Relaxed))
+                .enumerate()
+                .all(|(n, (a, b))| ride.points[n].is_some() || a.load(Relaxed) == b.load(Relaxed))
     }
     fn ridden(insert: &Insert, spec: &'static Spec, others: &[u32]) -> impl Iterator<Item = bool> {
         let own = spec.params.iter().map(|p| p.id.to_owned());
@@ -1468,8 +1490,17 @@ impl Rack {
         if !next.live.reading_trim() || !prior.live.reading_trim() {
             return;
         }
-        next.current[0] = prior.current[0];
-        next.want[0] = prior.want[0];
+        let Some(ride) = next.live.trim.as_ref() else {
+            return;
+        };
+        // All Trim lanes share the same tick. Keep manual values on the
+        // incoming side, even if they changed during warm-up.
+        for (n, line) in ride.points.iter().enumerate() {
+            if line.is_some() {
+                next.current[n] = prior.current[n];
+                next.want[n] = prior.want[n];
+            }
+        }
         next.clock = prior.clock;
         next.last = prior.last;
         next.process.set(&next.current);
