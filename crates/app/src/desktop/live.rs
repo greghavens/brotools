@@ -1358,6 +1358,7 @@ impl Studio {
                         && d.tracks
                             .iter()
                             .flat_map(|t| &t.clips)
+                            .chain(&d.loose)
                             .any(|c| c.props.warp.as_ref().is_some_and(|w| w.live.is_none()))
                 })
                 .cloned();
