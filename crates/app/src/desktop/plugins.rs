@@ -951,7 +951,7 @@ impl Studio {
                         (Some(face), Some(s), Some(insert)) => {
                             let depth = look.rack.meter;
                             let shortcut = automation_click(ui).and_then(|enable| {
-                                face.automation_at(ui, s)
+                                face.automation_at(ui, s, insert)
                                     .map(|id| Wish::Parameter(id, enable))
                             });
                             if shortcut.is_some() {
