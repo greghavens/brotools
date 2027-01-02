@@ -301,16 +301,26 @@ impl Midi {
         let direct = crate::usb::names();
         #[cfg(not(target_os = "linux"))]
         let direct = Ok(Vec::new());
+        let consoles = console::names();
+        #[cfg(target_os = "linux")]
+        let consoles = consoles
+            .into_iter()
+            .chain(crate::desk_link::names())
+            .collect();
         choices(
             input().map(|from| inputs(&from, Inputs::look).1),
             output().map(|to| outputs(&to).1),
             direct,
-            console::names(),
+            consoles,
         )
     }
 }
 impl Ports for Midi {
     fn carries(&self, protocol: Protocol, pair: &Pair) -> bool {
+        #[cfg(target_os = "linux")]
+        if crate::desk_link::owns(pair) {
+            return crate::desk_link::carries(protocol, pair);
+        }
         #[cfg(target_os = "linux")]
         if crate::usb::owns(&pair.input) || crate::usb::owns(&pair.output) {
             return protocol == Protocol::Command8 && pair.input == pair.output;
@@ -336,6 +346,10 @@ impl Ports for Midi {
         Self::scan().map(|(names, _)| names)
     }
     fn open(&mut self, pair: &Pair) -> Result<Box<dyn Port>, String> {
+        #[cfg(target_os = "linux")]
+        if crate::desk_link::owns(pair) {
+            return crate::desk_link::open(pair);
+        }
         #[cfg(target_os = "linux")]
         if crate::usb::owns(&pair.input) || crate::usb::owns(&pair.output) {
             if pair.input != pair.output {
