@@ -197,16 +197,11 @@ impl GroupIndex {
         // whole_clips follows only the outer key. A nested group can
         // have a second reference on another lane or in regroup history.
         // Require exclusive IDs both on the worker and before publishing.
-        // A multitrack operation creates two levels even without nesting.
-        let base_depth = if members.iter().any(|&(t, _)| t != at.0) {
-            2
-        } else {
-            1
-        };
+        // Include the editor's automatic row subgroups in this check.
         if inactive
             || members
                 .iter()
-                .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > base_depth)
+                .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > 1)
         {
             let mut used = BTreeMap::<u32, usize>::new();
             for &(t, i) in &members {
@@ -1058,7 +1053,7 @@ impl Rendered {
             );
         }
         edited.audition(project, &mut MediaPool::default())?;
-        for kind in 0..7 {
+        for kind in 0..9 {
             let mut stale = multi.clone();
             let inner = stale.tracks[2].clips[0].props.groups[1].id;
             let row = &mut stale.tracks[peer];
@@ -1069,8 +1064,20 @@ impl Rendered {
                 3 => row.clips[0].props.groups[1].id = inner,
                 4 => row.clips[0].frames -= 1,
                 5 => row.clips.push(row.clips[0].clone()),
-                _ => {
+                6 => {
                     row.props.groups.insert(1);
+                }
+                7 => {
+                    let mut external = row.clips[0].clone();
+                    external.props.groups.remove(0);
+                    stale.tracks[0].clips.push(external);
+                }
+                _ => {
+                    let mut external = row.clips[0].clone();
+                    external.props.ungrouped = vec![external.props.groups.pop().unwrap()];
+                    external.props.groups.clear();
+                    external.props.warp = None;
+                    stale.loose.push(external);
                 }
             }
             let prior = stale.clone();
