@@ -431,6 +431,34 @@ fn a_session_becomes_a_new_ptx_session() {
         assert!(fs::read(&path).unwrap() == bytes);
         assert!(before == mixed);
     }
+    for (folder, label, stereo) in [
+        ("Shared strip", "Voice", "Voice"),
+        ("Generated side", "Wide · L", "Wide"),
+        ("Direct output", "Voice", "Main"),
+    ] {
+        let mut mixed = mono.clone();
+        for track in &mut mixed.tracks {
+            track.name = label.into();
+        }
+        let mut extra = now.tracks[1].clone();
+        extra.name = stereo.into();
+        mixed.tracks.push(extra);
+        let target = dir.path().join(folder);
+        let made = as_built(|| export(&mixed, (&project, &MediaPool::default()), &target)).unwrap();
+        let changed = format!("its name, which is {label} 2 there");
+        assert!(
+            made.missing.iter().any(|(_, what)| what.contains(&changed)),
+            "{folder} {:?}",
+            made.missing
+        );
+        let there = open(&made.finish().unwrap(), &Choices::default())
+            .unwrap()
+            .session;
+        assert_eq!(there.tracks[0].name, label);
+        assert_eq!(there.tracks[1].name, format!("{label} 2"));
+        assert_eq!(there.tracks.len(), 3);
+        assert!(there.tracks[2].pan.unwrap().right.is_some());
+    }
     let mut input = mono.clone();
     input.tracks[0].input = Some(brotools_engine::Input {
         first: 0,
