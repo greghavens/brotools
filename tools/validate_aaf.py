@@ -508,7 +508,20 @@ def wide_fixture(root, linked, width, issue=None):
                 name = "Channel 0.wav" if issue == "shared" else path.name
                 loc["URLString"].value = "file:///Audio/" + quote(name)
                 slot.segment.mob.descriptor["Locator"].append(loc)
-        if (issue or "").startswith("nested"):
+        if (issue or "").startswith("inner"):
+            comp.usage = "Usage_TopLevel"
+            child = f.create.CompositionMob("Field source")
+            child.usage = "Usage_LowerLevel"
+            f.content.mobs.append(child)
+            for i, order in enumerate((ids[::-1], ids)):
+                layer = child.create_sound_slot(96000)
+                event = master.create_source_clip(order[0], start=2, length=10)
+                if issue == "inner_width" and i == 1:
+                    order = order[:2]
+                event["MonoSourceSlotIDs"].value = order
+                layer.segment = event
+            master = child
+        elif (issue or "").startswith("nested"):
             comp.usage = "Usage_TopLevel"
             child = f.create.CompositionMob("Field source")
             child.usage = "Usage_LowerLevel"
@@ -549,7 +562,14 @@ def wide_fixture(root, linked, width, issue=None):
             event = master.create_source_clip(order[0], start=start, length=length)
             if issue == "conflict":
                 event["ChannelIDs"].value = [1]
-            event["MonoSourceSlotIDs"].value = order
+            if (issue or "").startswith("inner"):
+                event = master.create_source_clip(1 if start else 2, start=start, length=length)
+                if issue == "inner_map":
+                    event["ChannelIDs"].value = [1, 2]
+                if issue == "inner_group":
+                    event["MonoSourceSlotIDs"].value = [1, 2]
+            else:
+                event["MonoSourceSlotIDs"].value = order
             seq.components.append(event)
         seq.components.append(f.create.Filler("sound", 2))
         seq.length = 8
@@ -635,7 +655,8 @@ class RoundTrip(unittest.TestCase):
 
     def test_wide_mono(self):
         split = "--split-aaf-mono"
-        cases = ((3, True, "file_identity"), (8, False, None), (3, False, "nested"), (8, True, "nested"))
+        cases = ((3, True, "file_identity"), (8, False, None), (3, False, "nested"), (8, True, "nested"),
+                 (3, True, "inner"), (8, False, "inner"))
         for width, linked, issue in cases:
             with self.subTest(width=width, issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -659,7 +680,11 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(edits[0]["output_tracks"], list(range(1, width + 1)))
                 self.assertEqual(len(doc["tracks"]), width)
                 self.assertIn("muted", str(report["warnings"]))
-                trim = int(issue == "nested")
+                trim = int(issue in ("nested", "inner"))
+                if issue == "inner":
+                    with aaf2.open(str(source)) as f:
+                        mob = next(iter(f.content.mastermobs()))
+                        self.assertTrue(all(bytes(e["source_mob_id_le"]) == mob.mob_id.bytes_le for e in edits))
                 if trim:
                     self.assertIn("nested composition Field source", str(report["warnings"]))
                 for i, track in enumerate(doc["tracks"]):
@@ -690,7 +715,7 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         for issue in ("duplicate", "zero", "conflict", "width", "shared", "stereo", "nine",
                       "file_ids", "file_slots", "nested_same", "nested_fraction", "nested_fragment",
-                      "nested_map", "nested_group", "nested_gap"):
+                      "nested_map", "nested_group", "nested_gap", "inner_map", "inner_group", "inner_width"):
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source = wide_fixture(root, True, 9 if issue == "nine" else 3, issue)
