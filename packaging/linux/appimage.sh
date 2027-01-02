@@ -8,6 +8,7 @@ app=$(mktemp -d)/AppDir
 share=$app/usr/share
 install -Dm755 "$CARGO_TARGET_DIR/release/brotools" "$app/usr/bin/brotools"
 install -Dm755 "$CARGO_TARGET_DIR/release/brotools-plugin-helper" "$app/usr/bin/brotools-plugin-helper"
+install -Dm644 tools/diginet.py "$share/brotools/diginet.py"
 install -Dm755 packaging/linux/AppRun "$app/AppRun"
 install -Dm644 packaging/linux/brotools.desktop "$share/applications/brotools.desktop"
 install -Dm644 packaging/linux/brotools.xml "$share/mime/packages/brotools.xml"
