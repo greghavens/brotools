@@ -607,7 +607,7 @@ impl Original {
                 }
             }
             if changed {
-                let detail = "zero-slope fade settings. PTX stores straight fades. Save a native session to keep the adjustable shape";
+                let detail = "neutral bend settings on fades. PTX stores straight fades. Save a native session to keep the adjustable shape";
                 omitted.push(Notice::detail(at, &track.name, detail));
             }
         }
