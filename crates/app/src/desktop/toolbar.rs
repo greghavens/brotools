@@ -42,6 +42,7 @@ pub(super) enum Part {
     Meters,
     Input,
     Learn,
+    Renderer,
 }
 const fn group(
     part: Part,
@@ -71,6 +72,7 @@ pub(super) const GROUPS: &[arrange::Group<Part>] = &[
         Some(("MIDI Input Display", false)),
     ),
     group(Part::Learn, "learn", Some(("Learn", false))),
+    group(Part::Renderer, "renderer", Some(("Renderer", false))),
 ];
 /// The button of the toolbar's own menu, in its upper right corner.
 const CORNER: f32 = 13.;
@@ -89,6 +91,7 @@ pub(super) fn size(part: Part) -> (f32, f32) {
         Part::Meters => (48., CORNER),
         Part::Input => (176., CORNER),
         Part::Learn => (72., CORNER),
+        Part::Renderer => (98., CORNER),
     }
 }
 
@@ -138,6 +141,24 @@ impl Studio {
                     self.midi_controls(ui, o + vec2(0., 34.), false);
                 }
                 Part::Meters => self.output_meter(ui, o + vec2(0., 17.), false),
+                Part::Renderer => {
+                    let place = at(o, 29., 7., 26., 82.);
+                    let press = key(
+                        ui,
+                        place,
+                        Key::new("Renderer", "Render surround objects to a speaker WAV")
+                            .enabled(self.doc.is_some()),
+                    );
+                    text(
+                        ui,
+                        place.center(),
+                        Align2::CENTER_CENTER,
+                        11.,
+                        LABEL,
+                        "Renderer",
+                    );
+                    egui::Popup::menu(&press).show(|ui| self.renderer_menu(ui));
+                }
                 Part::Learn => {
                     let place = at(o, 29., 7., 26., 56.);
                     let press = key(ui, place, Key::new("Learn", "Teach a MIDI controller"));
@@ -243,10 +264,11 @@ impl Studio {
             Part::Meters,
             Part::Input,
             Part::Learn,
+            Part::Renderer,
         ] {
             changed |= bar.choice(ui, part);
         }
-        menus::later(ui, &["Ableton Link", "EUCON", "Renderer"]);
+        menus::later(ui, &["Ableton Link", "EUCON"]);
         let mut expanded = !self.preferences.compact_transport;
         if ui
             .add_enabled(
