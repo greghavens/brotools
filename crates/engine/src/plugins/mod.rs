@@ -686,6 +686,27 @@ impl Plan {
         Ok(plan)
     }
 }
+impl crate::Track {
+    /// Only the front pair instantiates a terminal stereo reverb. A frozen
+    /// playback copy can have a placeholder where the validated Down Mixer
+    /// used to be when it was included in the freeze.
+    pub(super) fn wide_slots(&self) -> &[Insert] {
+        let all = &self.inserts[..];
+        if let [.., fold, verb] = all
+            && self.routing.auxiliary
+            && self.routing.master.is_none()
+            && (fold.plugin == "fold" || (self.routing.frozen && fold.spec().is_none()))
+            && verb.plugin == "verb"
+            && verb.key.is_none()
+            && verb.foreign.is_none()
+            && verb.outside.is_none()
+            && verb.hardware.is_none()
+        {
+            return &all[..all.len() - 1];
+        }
+        all
+    }
+}
 /// Whether every insert supports the speaker pairs of a surround bus.
 pub(super) fn check_wide(inserts: &[Insert], bus: &str) -> Result<()> {
     let ours = |i: &Insert| i.foreign.is_none() && i.hardware.is_none();
@@ -949,6 +970,8 @@ struct Slot {
 #[derive(Default)]
 pub(super) struct Rack {
     slots: Vec<Slot>,
+    /// A non-front speaker pair which ends before the final stereo slot.
+    pub(super) fold_into_front: Option<[Frame; 2]>,
 }
 impl Rack {
     /// Build what `Plan::new` accepted. Key buffers count up in the same order.
@@ -1260,6 +1283,21 @@ impl Rack {
     ) {
         let slots = racks[group[0]].slots.len();
         for n in 0..slots {
+            if n + 1 == slots {
+                // Active Down Mixer has already cleared these pairs. During
+                // bypass and its fade the remaining dry signal takes the same
+                // path as a route to a stereo Aux, ahead of the reverb.
+                for &i in &group[1..] {
+                    if let Some(matrix) = racks[i].fold_into_front {
+                        for j in 0..count {
+                            let sides = std::mem::take(&mut buffers[i][j]);
+                            let [l, r] = crate::pan::place(sides, matrix);
+                            buffers[group[0]][j][0] += l;
+                            buffers[group[0]][j][1] += r;
+                        }
+                    }
+                }
+            }
             let linked = racks[group[0]].slots[n].linked;
             if linked {
                 for (to, i) in spare.iter_mut().zip(group) {
