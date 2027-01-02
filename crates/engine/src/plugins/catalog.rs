@@ -234,12 +234,13 @@ const HMF_Q: Param = sweep("hmf_q", "High mid Q", 0.1, 10., 1., "");
 const HMF_GAIN: Param = knob("hmf_gain", "High mid gain", -18., 18., 0., "dB");
 
 macro_rules! with_bands {
-    ($($first:expr),* $(,)?) => {
+    ($($first:expr),* $(,)? $(; $($last:expr),* $(,)?)?) => {
         &[$($first,)*
             HP_ON, HP_TYPE, HP_FREQ, HP_Q, HP_SLOPE, LP_ON, LP_TYPE, LP_FREQ, LP_Q, LP_SLOPE,
             LF_ON, LF_TYPE, LF_FREQ, LF_Q, LF_GAIN, HF_ON, HF_TYPE, HF_FREQ, HF_Q, HF_GAIN,
             LMF_ON, LMF_FREQ, LMF_Q, LMF_GAIN, MF_ON, MF_FREQ, MF_Q, MF_GAIN,
-            HMF_ON, HMF_FREQ, HMF_Q, HMF_GAIN]
+            HMF_ON, HMF_FREQ, HMF_Q, HMF_GAIN,
+            $($($last,)*)?]
     };
 }
 const INVERT: Param = switch("invert", "Invert polarity", false);
@@ -522,7 +523,10 @@ pub static CATALOG: &[Spec] = &[
             knob("comp_depth", "Most reduction", 0., 100., 100., "dB"),
             KEY_HP,
             KEY_LP,
-            KEY_LISTEN,
+            KEY_LISTEN;
+            switch("fader_on","Fader",true),
+            pick("fader_position","Fader position",&["Post","Pre"],0.),
+            knob("gate_hysteresis","Expander hysteresis",0.,30.,0.,"dB"),
         ],
         replaces: &[(PTX_MAKER, "ChSt")],
         storage: 0.01,
