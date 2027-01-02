@@ -493,6 +493,9 @@ impl AssetBudget {
             hash.update(INDEXED);
             hash.update(index.to_le_bytes());
             if declares_state(&facts, &subject, uri, key, relative, "manifest.ttl") {
+                if !labelled(&facts, &subject) {
+                    return Ok(None);
+                }
                 None
             } else {
                 let Some(info) = one_sheet(&facts, uri, vec![subject]) else {
@@ -514,10 +517,10 @@ impl AssetBudget {
             };
             let mut body = Facts::default();
             body.read(&name, &sheet)?;
-            if !presets
-                .iter()
-                .any(|preset| declares_state(&body, preset, uri, key, relative, &name))
-            {
+            if !presets.iter().any(|preset| {
+                (slot.is_none() || labelled(&facts, preset) || labelled(&body, preset))
+                    && declares_state(&body, preset, uri, key, relative, &name)
+            }) {
                 return Ok(None);
             }
             // Leave direct manifest digests byte-compatible with older sessions.
@@ -672,6 +675,12 @@ const STATE: &str = "http://lv2plug.in/ns/ext/state#state";
 fn single<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let value = values.next()?;
     values.next().is_none().then_some(value)
+}
+
+fn labelled(facts: &Facts, preset: &Term) -> bool {
+    facts
+        .text(preset, "http://www.w3.org/2000/01/rdf-schema#label")
+        .is_some_and(|name| !name.trim().is_empty())
 }
 
 fn applies(facts: &Facts, preset: &Term, uri: &str) -> bool {
@@ -907,6 +916,36 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
             .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
             .is_none()
     );
+    // Without a catalog identity, a path cannot choose between documents.
+    // With one, only the selected subject can claim its own payload.
+    let named = declaration.replace(
+        " a ",
+        " <http://www.w3.org/2000/01/rdf-schema#label> \"Named\" ; a ",
+    );
+    let installed = bank_index.replacen("tone.ttl", "other.ttl", 1);
+    let capture_slot = |index| {
+        AssetBudget::default().capture_declared(
+            &plugin,
+            uri,
+            key,
+            &absolute_path(&bank)?,
+            Some(index),
+        )
+    };
+    assert!(capture_slot(1)?.is_none());
+    fs::write(&sheet, &named)?;
+    let slot = capture_slot(1)?.ok_or("missing named slot")?;
+    let mut changed = slot.clone();
+    changed[INDEXED.len()..INDEXED.len() + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(restore(uri, key, &changed).is_err());
+    let other = bank.join("other.ttl");
+    fs::write(&other, named.replace("urn:test:bank", "urn:test:chorus"))?;
+    assert_eq!(restore(uri, key, &slot)?, absolute_path(&bank)?);
+    changed[INDEXED.len()..INDEXED.len() + 4].fill(0);
+    assert!(restore(uri, key, &changed).is_err());
+    fs::write(&manifest, format!("{installed}\n# revised"))?;
+    assert!(restore(uri, key, &slot).is_err());
+    fs::remove_file(&other)?;
     // The same spelling beside the manifest and beside the actual sheet
     // identifies different files. Even matching bytes must not cross-bind.
     let sub = bank.join("Tones");
