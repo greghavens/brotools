@@ -588,6 +588,31 @@ impl Original {
         Ok(layouts)
     }
 
+    // Bent(0) is exactly x + 0*x*(1-x) on both sides. Only normalize
+    // this native setting on the write copy. Keep all the usual checks
+    // for cut ramps, overlapping clips and unknown original curve IDs.
+    fn straight_fades(sheet: &mut Session, omitted: &mut Vec<Notice>) {
+        use brotools_engine::FadeShape;
+        for (at, track) in sheet.tracks.iter_mut().enumerate() {
+            let mut changed = false;
+            for fade in track.clips.iter_mut().filter_map(|c| c.fades.as_mut()) {
+                for (length, shape) in [
+                    (fade.fade_in, &mut fade.in_shape),
+                    (fade.fade_out, &mut fade.out_shape),
+                ] {
+                    if length > 0 && *shape == FadeShape::Bent(0) {
+                        *shape = FadeShape::Linear;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let detail = "zero-slope fade settings. PTX stores straight fades. Save a native session to keep the adjustable shape";
+                omitted.push(Notice::detail(at, &track.name, detail));
+            }
+        }
+    }
+
     fn write(&self, session: &Session, repair: bool, direct_mono: bool) -> Result<Rewritten> {
         if session.tracks.iter().any(|t| t.has_clip_properties()) {
             return Err("Write or clear MIDI clip properties before saving PTX".into());
@@ -595,8 +620,9 @@ impl Original {
         let picked = self.audio.is_some();
         // The file gets the event sheet, not native clip windows. Merely
         // displaying that sheet as clips is reproducible on reopening.
-        let sheet = session.without_note_clips();
-        let layouts = Self::omitted_layouts(session, &sheet)?;
+        let mut sheet = session.without_note_clips();
+        let mut omitted = Self::omitted_layouts(session, &sheet)?;
+        Self::straight_fades(&mut sheet, &mut omitted);
         let session = &sheet;
         let last = match (&self.last, &self.disk) {
             (Some(last), _) => Before::Known(last),
@@ -616,9 +642,9 @@ impl Original {
             ..last.into()
         };
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
-        if !layouts.is_empty() {
+        if !omitted.is_empty() {
             let reasons = out.notices.split_off(out.edits);
-            out.notices.extend(layouts);
+            out.notices.extend(omitted);
             out.edits = out.notices.len();
             out.notices.extend(reasons);
             out.missing = out.notices.iter().map(Notice::to_string).collect();
