@@ -148,6 +148,21 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     <http://example.org/file> "Data/sine table.bin"^^atom:Path ] .
 "#,
     )?;
+    let neighbor = folder.join("Tables.lv2");
+    std::fs::create_dir_all(neighbor.join("Data"))?;
+    std::fs::write(neighbor.join("Data/tone.bin"), b"table")?;
+    std::fs::write(
+        neighbor.join("manifest.ttl"),
+        r#"
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
+@prefix state: <http://lv2plug.in/ns/ext/state#> .
+<urn:test:neighbor> a <http://lv2plug.in/ns/ext/presets#Preset> ;
+    <http://lv2plug.in/ns/lv2core#appliesTo> <http://example.org/soft> ;
+    <http://www.w3.org/2000/01/rdf-schema#label> "Neighbor" ;
+    state:state [ <http://example.org/soft#times> "8"^^<http://www.w3.org/2001/XMLSchema#float> ;
+    <http://example.org/file> "Data/tone.bin"^^atom:Path ] .
+"#,
+    )?;
     let bank = target.path().join("Factory bank");
     std::fs::create_dir_all(bank.join("Nested"))?;
     std::fs::write(bank.join("Half.gain"), "32768")?;
@@ -200,6 +215,17 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     assert_eq!(names, ["Quiet", "Half", "Loud"]);
     let mut unit = new("lv2", "http://example.org/soft");
     let mut soft = hosts.presets(&list, &unit)?;
+    let index = soft
+        .iter()
+        .position(|p| p.name == "Neighbor")
+        .ok_or("missing sibling preset")?;
+    let sibling = soft.remove(index).state.ok_or("missing sibling state")?;
+    let reference = b"Tables.lv2/Data/tone.bin";
+    assert!(sibling.0.starts_with(b"LV2\x02"));
+    assert!(sibling.0.windows(reference.len()).any(|w| w == reference));
+    let old = neighbor.canonicalize()?;
+    let old = old.to_str().ok_or("non-UTF8 fixture")?.as_bytes();
+    assert!(!sibling.0.windows(old.len()).any(|w| w == old));
     let local = soft
         .iter()
         .position(|p| p.name == "Local")
@@ -259,6 +285,19 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
             .0
             .ends_with(&3f32.to_le_bytes())
     );
+    // The old sibling still exists, but a reference cannot look back there.
+    unit.state = Some(sibling);
+    assert!(relocated.whole(&unit, 48_000, false).is_err());
+    std::fs::rename(&neighbor, moved.join("Tables.lv2"))?;
+    assert!(!neighbor.exists());
+    assert!(
+        relocated
+            .whole(&unit, 48_000, false)?
+            .0
+            .ends_with(&4f32.to_le_bytes())
+    );
+    std::fs::write(moved.join("Tables.lv2/Data/tone.bin"), b"other")?;
+    assert!(relocated.whole(&unit, 48_000, false).is_err());
     // What was set since its last state is in the file as well.
     dim.values = [(7, 0.25)].into();
     let state = hosts.whole(&dim, 48_000, false)?;
