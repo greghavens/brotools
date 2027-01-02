@@ -160,14 +160,14 @@ impl Session {
             };
             let Some(layout) = layout else { continue };
             for speaker in layout.speakers() {
-                let from = if matches!(path, MixSource::Bus(_)) {
-                    MixSource::BusSpeaker(index, speaker.name)
+                let (kind, from) = if matches!(path, MixSource::Bus(_)) {
+                    ("Bus", MixSource::BusSpeaker(index, speaker.name))
                 } else {
-                    MixSource::OutputSpeaker(index, speaker.name)
+                    ("Output", MixSource::OutputSpeaker(index, speaker.name))
                 };
                 singles.push((
                     from,
-                    format!("{name} · {} · {}", layout.name(), speaker.name),
+                    format!("{kind} · {name} · {} · {}", layout.name(), speaker.name),
                 ));
             }
         }
