@@ -105,6 +105,48 @@ fn four() -> Session {
 }
 
 #[test]
+fn alternate_notes_rebuild_the_destination_sheet() -> Result<()> {
+    let mut doc = session(&[(0, 240, 60, 80)], &[]);
+    let mut other = session(&[(0, 240, 72, 99)], &[event(100, 0xb0, &[1, 48])])
+        .tracks
+        .remove(0);
+    other.name = "Keys.01".into();
+    doc.tracks.push(other);
+    for i in 0..2 {
+        doc.show_note_clips(i, true)?;
+    }
+    doc.settle_note_clips(None)?;
+    let before = doc.clone();
+    let choices = doc.matching_alternates((0, 0), Default::default())?;
+    assert_eq!(choices.len(), 1);
+    let next = choices[0].replacement(std::path::Path::new("unused"))?;
+    assert!(
+        doc.matching_alternates(
+            (0, 0),
+            brotools_engine::MatchCriteria {
+                family: true,
+                ..Default::default()
+            }
+        )?
+        .is_empty()
+    );
+    doc.tracks[0].clips[0] = next;
+    doc.settle_note_clips(Some(&before))?;
+    assert_eq!(notes(&doc), [(0, 240, 72, 99)]);
+    assert!(
+        doc.tracks[0]
+            .midi
+            .as_ref()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.tick == 100 && e.status == 0xb0 && e.data == [1, 48])
+    );
+    assert_eq!(doc.tracks[1].clips, before.tracks[1].clips);
+    assert_eq!(notes(&before), [(0, 240, 60, 80)]);
+    Ok(())
+}
+#[test]
 fn midi_clip_controls_replace_track_controls_before_writing() -> Result<()> {
     let mut live = four();
     live.show_note_clips(0, true)?;
