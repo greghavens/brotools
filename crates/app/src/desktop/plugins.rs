@@ -1322,7 +1322,7 @@ impl Studio {
         let s = insert.as_ref().filter(|i| i.hardware.is_none());
         let s = s.and_then(|i| spec(&i.plugin));
         let face =
-            s.map(|s| Face::for_channels(s, track.routing.wide.map_or(2, |l| l.speakers().len())));
+            s.map(|s| Face::for_channels(s, track.insert_channels(rack.slot, doc.sample_rate)));
         let own = insert.as_ref().is_some_and(|i| i.foreign.is_some());
         let bare = match (own, rack.own.sliders) {
             (true, true) => 260.,
