@@ -343,8 +343,33 @@ def shared_fixture(root, width, issue=None, linked=False):
         guid = b"\x03" + guid[1:]
     fmt = struct.pack("<HHIIHHHHI", 0xfffe, 2, 48000, 96000 * width, width * 2,
                       bits, 22, bits, 0 if issue == "mask" else 3) + guid
-    payload = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt
-    payload += b"data" + struct.pack("<I", len(samples)) + samples
+    def chunk(name, body):
+        return name + struct.pack("<I", len(body)) + body + bytes(len(body) % 2)
+
+    format_chunk = chunk(b"fmt ", fmt)
+    audio = chunk(b"data", samples)
+    payload = b"WAVE" + format_chunk + audio
+    if issue == "metadata":
+        info = chunk(b"LIST", b"INFO" + chunk(b"INAM", b"Take"+bytes(1)))
+        payload = (b"WAVE" + chunk(b"JUNK", b"x") + chunk(b"bext", bytes(602)) +
+                   format_chunk + chunk(b"fact", struct.pack("<I", 7)) + audio +
+                   info + chunk(b"PAD ", b"abc"))
+    if issue == "format_late":
+        payload = b"WAVE" + audio + format_chunk
+    payload += {
+        "double_data": audio,
+        "double_fmt": format_chunk,
+        "double_bext": chunk(b"bext", bytes(602)) * 2,
+        "double_fact": chunk(b"fact", struct.pack("<I", 7)) * 2,
+        "bad_fact": chunk(b"fact", struct.pack("<I", 8)),
+        "short_bext": chunk(b"bext", bytes(601)),
+        "no_pad": chunk(b"JUNK", b"abc")[:-1],
+        "bad_pad": chunk(b"JUNK", b"abc")[:-1] + b"!",
+        "partial_tail": b"JUNK",
+        "oversize": b"JUNK" + bytes([255]) * 4,
+        "playlist": chunk(b"LIST", b"wavl" + audio),
+        "routing": chunk(b"chna", bytes(8)),
+    }.get(issue, b"")
     stream = b"RIFF" + struct.pack("<I", len(payload)) + payload
     with aaf2.open(str(source), "rw") as f:
         mob = next(iter(f.content.sourcemobs()))
@@ -536,10 +561,12 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual({p.name: p.read_bytes() for p in root.iterdir()}, before)
 
     def test_shared_stereo(self):
-        for linked, width in ((l, w) for l in (False, True) for w in (2, 3, 4)):
-            with self.subTest(linked=linked, width=width), tempfile.TemporaryDirectory() as directory:
+        layouts = [(l, w, None) for l in (False, True) for w in (2, 3, 4)]
+        layouts.extend((l, 3, "metadata") for l in (False, True))
+        for linked, width, issue in layouts:
+            with self.subTest(linked=linked, width=width, issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                source = shared_fixture(root, width, linked=linked)
+                source = shared_fixture(root, width, issue, linked)
                 stereo = root / "Shared pair.wav"
                 if linked:
                     audio = stereo.read_bytes()
@@ -550,6 +577,7 @@ class RoundTrip(unittest.TestCase):
                 self.assertEqual(source.read_bytes(), original)
                 self.assertEqual((dest / "Source.aaf").read_bytes(), original)
                 report = json.loads((dest / "Import.json").read_bytes())
+                self.assertIn("Recording metadata remains", str(report["warnings"]))
                 self.assertEqual([(a["slot_id"], a["physical_track"]) for a in report["assets"]],
                                  [(1, 2), (17, 1)])
                 if linked:
@@ -571,7 +599,10 @@ class RoundTrip(unittest.TestCase):
                 samples = list(struct.iter_unpack("<ff", data[data.index(b"data") + 8:]))
                 pairs = [(2, 2), (3, 3), (4, 4), (8, 2), (4, -4), (5, -5), (2, 2), (0, 0), (0, 0)]
                 self.assertEqual(samples, [(l / 16, r / 16) for l, r in pairs])
-        invalid = ("codec", "mask", "raw", "short", "depth", "locator", "missing", "duplicate")
+        invalid = ("codec", "mask", "raw", "short", "depth", "locator", "missing", "duplicate",
+                   "double_fmt", "double_data", "double_bext", "double_fact", "bad_fact",
+                   "short_bext", "no_pad", "bad_pad", "partial_tail", "oversize", "playlist",
+                   "routing", "format_late")
         for linked, issue in ([(False, i) for i in (*invalid, "both")] +
                               [(True, i) for i in (*invalid, "absent", "ambiguous")]):
             with self.subTest(linked=linked, issue=issue), tempfile.TemporaryDirectory() as directory:
