@@ -93,7 +93,7 @@ impl What {
         for place in places.take(1 + track.routing.sends.len()) {
             let axes = Axis::ALL.into_iter().filter(|&a| match a {
                 Axis::Object => place.is_none() && track.has_place(),
-                Axis::Yaw | Axis::Roll => track.pan.is_none_or(|p| p.right.is_some()),
+                _ if a.stereo_only() => track.pan.is_none_or(|p| p.right.is_some()),
                 _ => true,
             });
             all.extend(axes.map(|axis| Self::Room(place, axis)));
