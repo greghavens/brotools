@@ -1368,12 +1368,24 @@ impl Studio {
                         return Some((take.track, (old.clone(), Err(why.into()))));
                     }
                     let mut one = overwrite::weave(old, new, take, &project, &reserved);
-                    if let Ok((_, made)) = &mut one
+                    if let Ok((joined, made)) = &mut one
                         && new.offset == 0
                         && new.frames == take.kept
                         && clips.as_ref().is_ok_and(|c| c.len() == 1)
                         && let Some(files) = done.originals.get(&take.track)
                         && files.len() == new.files().count()
+                        && made.files.len() == joined.files().count()
+                        && made
+                            .files
+                            .iter()
+                            .chain(files)
+                            .zip(joined.files().chain(new.files()))
+                            .all(|(file, (_, expected))| {
+                                expected.is_some_and(|hash| {
+                                    brotools_engine::file_sha256(file)
+                                        .is_ok_and(|actual| actual == hash)
+                                })
+                            })
                     {
                         made.originals.clone_from(files);
                     }
