@@ -2516,6 +2516,19 @@ fn ordinary_commit_keeps_one_shared_delay_after_subgroups_cancel_only_part_of_it
         alike(&normal, &b.play(1.2)?);
         alike(&seek, &heard_after_seek(&b)?);
         alike(&loops, &heard_in_loop(&b)?);
+        b.doc = before.clone();
+        let selection = Commit {
+            range: Some(4400..12_000),
+            ..options.clone()
+        };
+        b.doc.commit_tracks(
+            &b.project,
+            &mut b.pool,
+            &selection,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        assert_eq!(b.doc.tracks[4].props.delay.offset, top);
         b.doc = before;
         b.doc.tracks[2].gain_points = line(&[(0, 0.4), (8224, 1.)]);
         commit(&mut b)?;
