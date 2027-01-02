@@ -286,6 +286,21 @@ fn committing_delay_groups_leaves_the_selected_processor_live_until_undo() -> Re
     assert!(doc(&w).tracks[..2].iter().all(|t| t.props.inactive));
     w.studio.action(Action::Undo(false));
     assert_eq!(doc(&w), &before);
+
+    w.studio.choose(set([2]));
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert_eq!(w.studio.freezer.live_bus, Some((vec![0, 1], 2)));
+    w.studio.freezer.inputs = true;
+    w.studio.doc.as_mut().unwrap().tracks[0].props.delay.offset = 0;
+    let changed = doc(&w).clone();
+    let folder = w.studio.path.parent().unwrap().join("Rendered Files");
+    let files = || std::fs::read_dir(&folder).map_or(0, Iterator::count);
+    let count = files();
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    assert!(status.contains("Bus inputs changed"), "{status}");
+    assert_eq!(doc(&w), &changed);
+    assert_eq!(files(), count);
     Ok(())
 }
 
