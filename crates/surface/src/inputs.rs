@@ -37,7 +37,7 @@ impl Inputs {
         self.forget();
         self.called.names(listed)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn departed(&mut self, ids: &BTreeSet<String>) {
         self.latest.retain(|p, _| !ids.contains(&p.1));
     }
