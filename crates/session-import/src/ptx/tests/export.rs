@@ -1526,12 +1526,16 @@ fn instrument_tracks_go_along_in_an_export() {
     }
     // A second switch needs a wheel reset and a rest or a new attack. A late
     // conflict must undo the first planned cut and drop the entire wheel.
-    for (label, reset, up) in [
-        ("Three runs", true, 3300),
-        ("Before the next attack", true, 3000),
-        ("Under a ringing key", true, 2820),
-        ("Raised wheel", false, 3300),
-        ("Same tick", true, 2460),
+    for (label, reset, up, before) in [
+        ("Three runs", true, 3300, false),
+        ("Before the next attack", true, 3000, false),
+        ("On the key release", true, 2880, false),
+        ("Ahead of the same tick release", true, 2880, true),
+        ("Just before release", true, 2877, false),
+        ("Wheel still raised at release", false, 2880, false),
+        ("Under a ringing key", true, 2820, false),
+        ("Raised wheel", false, 3300, false),
+        ("Same tick", true, 2460, false),
     ] {
         let mut song = now.clone();
         let events = Arc::make_mut(&mut song.tracks[0].midi.as_mut().unwrap().events);
@@ -1539,8 +1543,13 @@ fn instrument_tracks_go_along_in_an_export() {
             event(2400, 0xb0, &[1, 32]),
             event(3120, 0x90, &[53, 70]),
             event(3360, 0x80, &[53, 120]),
-            event(up, 0xb0, &[64, 0]),
         ]);
+        let pedal = event(up, 0xb0, &[64, 0]);
+        if before {
+            events.insert(7, pedal);
+        } else {
+            events.push(pedal);
+        }
         if reset {
             events.push(event(2460, 0xb0, &[1, 0]));
         }
@@ -1552,7 +1561,7 @@ fn instrument_tracks_go_along_in_an_export() {
             &dir.path().join(label),
         )
         .unwrap();
-        let saved = reset && up >= 2880;
+        let saved = reset && up >= 2880 && !before;
         let warnings = made.missing.iter().flat_map(|(_, w)| w);
         assert_eq!(
             warnings
@@ -1580,6 +1589,31 @@ fn instrument_tracks_go_along_in_an_export() {
             doc.controls.iter().all(|list| list.odd.is_empty()
                 && list.moves.windows(2).all(|w| w[0].number == w[1].number))
         );
+        if saved && up == 2880 {
+            let second = &doc.midi_clips[1];
+            assert_eq!(second.ticks, 960 * 2000);
+            let last = &doc.midi_clips[2];
+            assert_eq!(doc.controls[last.chunk].moves[0].at, 0);
+            assert_eq!(doc.notes[last.chunk][0].at, 240 * 2000);
+        }
+        if saved && up == 3300 {
+            // Cut at the next attack. The pedal move is inside that new
+            // note, well after the preceding key was released at 2880.
+            let previous = &doc.midi_clips[1];
+            assert_eq!(previous.ticks, (3120 - 1920) * 2000);
+            let note = &doc.notes[previous.chunk][0];
+            assert_eq!(
+                (note.at, note.key, note.ticks, note.release),
+                (0, 60, 960 * 2000, 127)
+            );
+            let last = &doc.midi_clips[2];
+            let note = &doc.notes[last.chunk][0];
+            assert_eq!(
+                (note.at, note.key, note.ticks, note.release),
+                (0, 53, 240 * 2000, 120)
+            );
+            assert_eq!(doc.controls[last.chunk].moves[0].at, 180 * 2000);
+        }
         if saved && up == 3000 {
             let last = &doc.midi_clips[2];
             let note = &doc.notes[last.chunk][0];
@@ -1601,8 +1635,26 @@ fn instrument_tracks_go_along_in_an_export() {
         if saved {
             expected.extend([(160000, 1, 32), (164000, 1, 0)]);
         }
-        expected.push((up * 32000 / 480, 64, 0));
+        expected.push((up * 32000 / 480 - u64::from(before), 64, 0));
         assert_eq!(controllers, expected, "{label}");
+        if saved {
+            let expected = own.tracks[0]
+                .midi
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.meta.is_none())
+                .map(|e| ((e.tick * 32000 + 240) / 480, e.status, &e.data))
+                .collect::<Vec<_>>();
+            let actual = midi
+                .events
+                .iter()
+                .filter(|e| e.meta.is_none())
+                .map(|e| (e.tick, e.status, &e.data))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{label}");
+        }
         assert!(
             midi.events
                 .iter()

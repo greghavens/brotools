@@ -288,14 +288,27 @@ fn separate_controls(phrases: &mut Vec<Phrase>, score: &Score, ppq: u64) -> Opti
                         if note == first
                             || !scaled.is_multiple_of(quarter)
                             || !change.is_multiple_of(super::REDUCE)
-                            || change.saturating_sub(released.max(after)) < super::REDUCE
+                            || change.saturating_sub(after) < super::REDUCE
                             || attack.at - change < super::REDUCE
                         {
                             return None;
                         }
                         let tick = u64::try_from(scaled / quarter).ok()?;
                         let frame = score.frame_at_tick(tick).ok()?;
-                        if frame <= sounding || (attack.start != 0 && frame >= attack.start) {
+                        // Opening keeps a release exactly at the clip edge and
+                        // orders it before controllers. A pedal move before a
+                        // same-tick release has already moved earlier in stream().
+                        // Muted windows have no playback frames to prove this.
+                        let at_release = control.number == PEDAL
+                            && control.value == 0
+                            && change == released
+                            && frame == sounding
+                            && attack.start > frame;
+                        if !at_release
+                            && (change.saturating_sub(released) < super::REDUCE
+                                || frame <= sounding)
+                            || (attack.start != 0 && frame >= attack.start)
+                        {
                             return None;
                         }
                         cuts.push((index, note, i, change));
