@@ -185,9 +185,10 @@ def separate_panners(work, tracks, sources, rate):
     return outputs, controls
 
 
-def device_formats(vst3, clap_defaults, vst3_defaults):
+def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim):
     """Treat a preset and an intentionally unset device as separate choices."""
-    modes = (("vst3", True, vst3), ("vst3", False, vst3_defaults), ("clap", False, clap_defaults))
+    modes = (("vst3", True, vst3), ("vst3", False, vst3_defaults),
+             ("clap", False, clap_defaults), ("trim", False, bro_trim))
     return {(fmt, state) for fmt, state, allowed in modes if allowed}
 
 
@@ -234,7 +235,7 @@ def import_balance(track):
 
 
 def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defaults=False,
-           balance_lane=False, vst3_defaults=False):
+           balance_lane=False, vst3_defaults=False, bro_trim=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -259,7 +260,7 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
 
     tracks = []
     extra = {"midi", "gain_points", "mute_points"}
-    formats = device_formats(vst3, clap_defaults, vst3_defaults)
+    formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim)
     if formats or balance_lane:
         extra.add("inserts")
     if mono_pan or split_panners:
@@ -336,16 +337,83 @@ def project_instances(root, *, allow_native):
     return instances
 
 
+# Our own BuiltinDevice profile. Keep these parameter numbers stable even
+# if the native controls are later rearranged in the editor.
+TRIM = dict(deviceID="trim", deviceName="Bro Trim", deviceRole="audioFX", deviceVendor="Bro Tools")
+TRIM_CONTROLS = (
+    ("RealParameter", dict(parameterID="0", name="gain", unit="decibel", min="-96", max="12")),
+    ("IntegerParameter", dict(parameterID="1", name="range", min="0", max="1")),
+    ("BoolParameter", dict(parameterID="2", name="invert")),
+    ("BoolParameter", dict(parameterID="3", name="mute")),
+)
+
+
+def write_trim(devices, insert):
+    params = insert.get("params", {})
+    require(not insert.keys() - {"plugin", "params", "bypass"}
+            and type(insert.get("bypass", False)) is bool
+            and isinstance(params, dict) and not params.keys() - {a["name"] for _, a in TRIM_CONTROLS},
+            "expected only static Bro Trim settings and bypass")
+    device = ET.SubElement(devices, "BuiltinDevice", **TRIM)
+    controls = ET.SubElement(device, "Parameters")
+    for tag, attrs in TRIM_CONTROLS:
+        value = params.get(attrs["name"], 0)
+        require(type(value) in (int, float), "expected numeric Bro Trim settings")
+        if tag == "RealParameter":
+            require(-96 <= value <= 12, "invalid Bro Trim gain")
+            text = str(float(value))
+        else:
+            require(value in (0, 1), "invalid Bro Trim switch")
+            text = str(int(value)) if tag == "IntegerParameter" else str(bool(value)).lower()
+        ET.SubElement(controls, tag, value=text, **attrs)
+    ET.SubElement(device, "Enabled", value=str(not insert.get("bypass", False)).lower())
+
+
+def read_trim(device):
+    require(node(device, "BuiltinDevice", " ".join(TRIM)) == TRIM, "unknown built-in device")
+    controls, enabled = device
+    node(controls, "Parameters")
+    params = {}
+    for child, (tag, expected) in zip(controls, TRIM_CONTROLS, strict=True):
+        fields = node(child, tag, " ".join(expected) + " value").copy()
+        text = fields.pop("value")
+        require(not len(child) and fields == expected, "unsupported Bro Trim parameter")
+        if tag == "RealParameter":
+            value = float(text)
+            require(-96 <= value <= 12 and text == str(value), "invalid Bro Trim gain")
+        elif tag == "IntegerParameter":
+            require(text in ("0", "1"), "invalid Bro Trim range")
+            value = int(text)
+        else:
+            value = int(boolean(text))
+        if value:
+            params[expected["name"]] = value
+    active = boolean(node(enabled, "Enabled", "value")["value"])
+    require(not len(enabled), "expected a plain Bro Trim switch")
+    insert = dict(plugin="trim")
+    if params:
+        insert["params"] = params
+    if not active:
+        insert["bypass"] = True
+    return insert
+
+
 def write_devices(channel, inserts, ref, archive, remaining, notes, formats):
     require(isinstance(inserts, list) and 1 <= len(inserts) <= 10, "expected one to ten devices")
     devices = ET.SubElement(channel, "Devices")
     for i, insert in enumerate(inserts):
+        if isinstance(insert, dict) and insert.get("plugin") == "trim":
+            require(("trim", False) in formats and not (notes and i == 0),
+                    "Bro Trim needs --bro-trim and an audio effect slot")
+            write_trim(devices, insert)
+            continue
         require(isinstance(insert, dict) and insert.keys() - {"bypass"} == {"plugin", "foreign"}
                 and insert["plugin"] == "" and type(insert.get("bypass", False)) is bool,
                 "expected an ordinary hosted device without automation or sidechain")
         kept = insert["foreign"]
         instrument = notes and i == 0
-        require(isinstance(kept, dict) and (kept.get("format"), "state" in kept) in formats,
+        require(isinstance(kept, dict) and kept.get("format") in ("vst3", "clap")
+                and (kept["format"], "state" in kept) in formats,
                 "allow each trusted device with --vst3, --vst3-defaults or --clap-defaults")
         clap = kept["format"] == "clap"
         fields = kept.keys() - {"vendor", "version", "instrument", "instance"}
@@ -503,6 +571,11 @@ def read_devices(devices, archive, entries, remaining, instances, formats, notes
     require(1 <= len(devices) <= 10, "expected one to ten devices")
     inserts = []
     for device in devices:
+        if device.tag == "BuiltinDevice":
+            require(("trim", False) in formats and not (notes and not inserts),
+                    "Bro Trim needs --bro-trim and an audio effect slot")
+            inserts.append(read_trim(device))
+            continue
         clap = device.tag == "ClapPlugin"
         has_state = any(child.tag == "State" for child in device)
         require(("clap" if clap else "vst3", has_state) in formats,
@@ -568,7 +641,7 @@ def read_controls(track, lane, rate, devices=None, mono_pan=False, split_balance
     for item in channel:
         if item.tag == "Devices":
             require(not mono and devices is not None and not controls,
-                    "use --vst3, --vst3-defaults or --clap-defaults only for trusted devices")
+                    "expected an eligible channel and explicit consent for devices")
             controls["inserts"] = read_devices(item, *devices, track.get("contentType") == "notes")
             continue
         require(not len(item), "unexpected parameter content")
@@ -1018,7 +1091,7 @@ def join_panned_tracks(tracks, requested):
 
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
            split_balance=False, native_ids=False, join_panners=(), sample_balance=False, print_balance=False,
-           clap_defaults=False, balance_lane=False, vst3_defaults=False):
+           clap_defaults=False, balance_lane=False, vst3_defaults=False, bro_trim=False):
     """Only create a new directory. Never extract archive paths directly."""
     split_balance = split_balance or sample_balance
     require(sum((split_balance, print_balance, balance_lane)) <= 1,
@@ -1038,8 +1111,11 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         require(node(root, "Project", "version")["version"] == "1.0", "expected version 1.0")
         application, structure, arrangement = root
         app = node(application, "Application", "name version")
-        formats = device_formats(vst3, clap_defaults, vst3_defaults)
-        require(not native_ids or (formats and timeline and app["name"] == "Bro Tools"),
+        formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim)
+        require(not bro_trim or (timeline and app == {"name": "Bro Tools", "version": "1"}),
+                "use --bro-trim only with this helper's own exports")
+        require(not native_ids or ((vst3 or vst3_defaults or clap_defaults)
+                                   and timeline and app["name"] == "Bro Tools"),
                 "native instance IDs require a trusted device option and your own Bro Tools export")
         require(app["name"].strip() and app["version"].strip(), "missing application details")
         require(not len(application), "unexpected application data")
@@ -1163,6 +1239,8 @@ if __name__ == "__main__":
     edits.add_argument("session", type=Path)
     edits.add_argument("project", type=Path)
     for command in (timeline, edits):
+        command.add_argument("--bro-trim", action="store_true",
+                             help="transfer static Bro Trim settings only between this helper's own projects")
         command.add_argument("--balance-lane", action="store_true",
                              help="exchange stereo Pan automation as one editable Bro Balance insert")
         command.add_argument("--vst3-defaults", action="store_true",
@@ -1177,14 +1255,14 @@ if __name__ == "__main__":
             pack(args.project, args.wavs)
         elif args.action == "export":
             export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners,
-                   args.clap_defaults, args.balance_lane, args.vst3_defaults)
+                   args.clap_defaults, args.balance_lane, args.vst3_defaults, args.bro_trim)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
                                getattr(args, "mono_pan", False), getattr(args, "split_balance", False), getattr(args, "native_ids", False),
                                getattr(args, "join_panners", ()), getattr(args, "sample_balance", False), getattr(args, "print_balance", False),
                                getattr(args, "clap_defaults", False), getattr(args, "balance_lane", False),
-                               getattr(args, "vst3_defaults", False)):
+                               getattr(args, "vst3_defaults", False), getattr(args, "bro_trim", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
