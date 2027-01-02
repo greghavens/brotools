@@ -1412,7 +1412,7 @@ impl Studio {
                     (take, clips)
                 };
                 let takes = done.takes.into_iter().map(place).collect::<Vec<_>>();
-                let mut prints = stretch.map(overwrite::Prints::new);
+                let mut prints = stretch.map(|doc| overwrite::Prints::new(doc, &old));
                 let weave = |(take, clips): &Placed| {
                     let old = old.get(&take.track)?;
                     let new = clips.as_ref().ok()?.first()?;
