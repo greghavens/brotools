@@ -554,6 +554,80 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     Ok(())
 }
 #[test]
+fn down_mixer_bypass_uses_the_ordinary_stereo_weights() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("Weights.brotools");
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    // Discrete speaker pairs avoid deriving the reference from a panner.
+    // Every channel, including the LFE, has its own identifiable frame.
+    let at = |speaker: usize| 43 + 79 * speaker;
+    let mut sources = Vec::new();
+    for pair in 0..6 {
+        let path = dir.path().join(format!("Pair {pair}.wav"));
+        let mut writer = hound::WavWriter::create(&path, spec)?;
+        for frame in 0..1024 {
+            for side in 0..2 {
+                writer.write_sample(if frame == at(2 * pair + side) {
+                    0.25_f32
+                } else {
+                    0.
+                })?;
+            }
+        }
+        writer.finalize()?;
+        sources.push(path);
+    }
+    for (layout, _) in Layout::ALL {
+        let channels = layout.speakers().len();
+        let mut doc = Session::stems(&project, &sources[..channels / 2])?;
+        for (n, t) in doc.tracks.iter_mut().enumerate() {
+            t.routing.pair = Some((layout, n as u8));
+            t.routing.output = Some("Bed".into());
+        }
+        let mut bed = Track::auxiliary("Bed".into());
+        bed.routing.wide = Some(layout);
+        let mut fold = plugins::Insert::new("fold");
+        fold.params.insert("output".into(), 0.);
+        bed.inserts.push(fold);
+        doc.tracks.push(bed);
+        let play = |doc: &Session| -> Result<Vec<[f32; 2]>> {
+            let mut player = doc.prepare(&project)?;
+            player.play();
+            let mut out = vec![[0.; 2]; 1024];
+            player.render(&mut out);
+            Ok(out)
+        };
+        // Confirm that every test pulse reaches the bus before bypass.
+        let active = play(&doc)?;
+        let mut expected = vec![[0.; 2]; 1024];
+        for speaker in 0..channels {
+            assert_eq!(active[at(speaker)][speaker % 2], 0.25);
+            match speaker {
+                0 | 1 => expected[at(speaker)][speaker] = 0.25,
+                2 => expected[at(speaker)] = [0.25 * 10_f32.powf(-3.01 / 20.); 2],
+                3 => (), // No LFE in the ordinary stereo fold.
+                _ => expected[at(speaker)][speaker % 2] = 0.25 / 2_f32.sqrt(),
+            }
+        }
+        doc.tracks[channels / 2].inserts[0].bypass = true;
+        let bypass = play(&doc)?;
+        for (frame, (got, want)) in bypass.iter().zip(&expected).enumerate() {
+            assert!(
+                got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6),
+                "{layout:?} frame {frame}: {got:?} versus {want:?}"
+            );
+        }
+        doc.tracks[channels / 2].inserts.clear();
+        assert!(play(&doc)? == bypass);
+    }
+    Ok(())
+}
+#[test]
 fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let project = dir.path().join("wide.brotools");
