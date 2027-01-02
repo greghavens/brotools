@@ -375,8 +375,11 @@ fn direct(text: &str, bytes: usize, parts: usize) -> bool {
         && text.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
-/// Shared across one preset listing or state restore. Only preset properties
-/// from the plug-in's own installed bundle qualify for relocation.
+// A same-bundle reference begins with hexadecimal digits. Older readers
+// will reject a sibling reference rather than mistake it for a local path.
+const SIBLING: &[u8] = b":sibling:";
+
+/// Shared across one preset listing or state restore.
 pub struct AssetBudget {
     bytes: u64,
     files: usize,
@@ -390,7 +393,7 @@ impl Default for AssetBudget {
     }
 }
 impl AssetBudget {
-    fn digest(&mut self, folder: &Path, relative: &str) -> Result<Option<String>> {
+    fn open(&mut self, folder: &Path, relative: &str) -> Result<Option<(std::fs::File, u64)>> {
         if !direct(relative, 8192, 63) || relative.split('/').any(|s| s.ends_with([' ', '.'])) {
             return Err("invalid LV2 bundle asset name".into());
         }
@@ -401,7 +404,7 @@ impl AssetBudget {
         let path = Path::new(relative);
         regular(folder, path).ok_or("missing or linked LV2 bundle asset")?;
         #[cfg(unix)]
-        let mut file = {
+        let file = {
             use rustix::fs::{Mode, OFlags, openat};
             let dir = parent_dir(folder, path).ok_or("invalid LV2 asset directory")?;
             let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -413,7 +416,7 @@ impl AssetBudget {
             )?)
         };
         #[cfg(not(unix))]
-        let mut file = std::fs::File::open(folder.join(path))?;
+        let file = std::fs::File::open(folder.join(path))?;
         let info = file.metadata()?;
         if !info.is_file() {
             return Err("invalid LV2 bundle asset".into());
@@ -422,10 +425,125 @@ impl AssetBudget {
             return Ok(None);
         };
         self.bytes = left;
-        Ok(Some(crate::scan::asset_hash(&mut file, info.len())?))
+        Ok(Some((file, info.len())))
     }
 
-    /// Other installed bundles and files over budget retain their local paths.
+    fn digest(&mut self, folder: &Path, relative: &str) -> Result<Option<String>> {
+        let Some((mut file, size)) = self.open(folder, relative)? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::scan::asset_hash(&mut file, size)?))
+    }
+
+    // Only direct manifest declarations. Never follow seeAlso or a link to
+    // discover a sibling asset on behalf of a session. Verify the declaration
+    // before reading the payload, even for a state with a plausible digest.
+    fn sibling(&mut self, root: &Path, uri: &str, key: &str, path: &str) -> Result<Option<String>> {
+        use sha2::{Digest, Sha256};
+        let Some((bundle, relative)) = path.split_once('/') else {
+            return Ok(None);
+        };
+        if !direct(bundle, 255, 1)
+            || !bundle.ends_with(".lv2")
+            || bundle == ".lv2"
+            || root.file_name() == Some(bundle.as_ref())
+            || !direct(relative, 4096, 32)
+        {
+            return Ok(None);
+        }
+        let parent = root.parent().ok_or("missing LV2 installation")?;
+        let Some((mut file, size)) = self.open(parent, &format!("{bundle}/manifest.ttl"))? else {
+            return Ok(None);
+        };
+        if size > BYTES {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        if (&mut file).take(size).read_to_string(&mut text)? as u64 != size
+            || file.metadata()?.len() != size
+        {
+            return Err("LV2 preset manifest changed during verification".into());
+        }
+        let mut facts = Facts::default();
+        facts.read("manifest.ttl", &text)?;
+        if !declares(&facts, uri, key, relative) {
+            return Ok(None);
+        }
+        let Some(asset) = self.digest(parent, path)? else {
+            return Ok(None);
+        };
+        let mut hash = Sha256::new();
+        for field in [uri, key, path, &text, &asset] {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+        Ok(Some(
+            hash.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+        ))
+    }
+
+    /// Paths without a direct declaration and over-budget files remain local.
+    pub fn capture_preset(
+        &mut self,
+        folder: &Path,
+        uri: &str,
+        key: &str,
+        name: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let root = folder.canonicalize()?;
+        let file = Path::new(std::ffi::CStr::from_bytes_with_nul(name)?.to_str()?);
+        if file.starts_with(&root) {
+            return self.capture(folder, name);
+        }
+        if regular(folder, Path::new("manifest.ttl")).is_none() {
+            return Ok(None);
+        }
+        let Some(parent) = root.parent() else {
+            return Ok(None);
+        };
+        let Ok(local) = file.strip_prefix(parent) else {
+            return Ok(None);
+        };
+        let path = local
+            .to_str()
+            .ok_or("invalid LV2 path")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let Some(mark) = self.sibling(&root, uri, key, &path)? else {
+            return Ok(None);
+        };
+        Ok(Some([SIBLING, mark.as_bytes(), path.as_bytes()].concat()))
+    }
+
+    /// Resolve only in the original sibling basename beside the scanned plug-in.
+    pub fn resolve_preset(
+        &mut self,
+        folder: &Path,
+        uri: &str,
+        key: &str,
+        saved: &[u8],
+    ) -> Result<Vec<u8>> {
+        let Some(rest) = saved.strip_prefix(SIBLING) else {
+            return self.resolve(folder, saved);
+        };
+        let (expected, name) = rest
+            .split_at_checked(64)
+            .ok_or("missing LV2 sibling digest")?;
+        let path = std::str::from_utf8(name)?;
+        regular(folder, Path::new("manifest.ttl")).ok_or("missing or linked LV2 plug-in bundle")?;
+        let root = folder.canonicalize()?;
+        let mark = self
+            .sibling(&root, uri, key, path)?
+            .ok_or("unverified LV2 sibling preset or verification limit exceeded")?;
+        if mark.as_bytes() != expected {
+            return Err("the installed LV2 sibling preset or asset changed".into());
+        }
+        absolute(
+            root.parent().ok_or("missing LV2 installation")?.to_owned(),
+            path,
+        )
+    }
+
+    /// Capture a file in the plug-in's own bundle.
     pub fn capture(&mut self, folder: &Path, name: &[u8]) -> Result<Option<Vec<u8>>> {
         let name = std::ffi::CStr::from_bytes_with_nul(name)?.to_str()?;
         let root = folder.canonicalize()?;
@@ -455,13 +573,164 @@ impl AssetBudget {
         if expected != mark.as_bytes() {
             return Err("the installed LV2 preset file has changed".into());
         }
-        let mut full = folder.canonicalize()?;
-        full.extend(relative.split('/'));
-        if full.canonicalize()? != full {
-            return Err("invalid LV2 asset path".into());
-        }
-        Ok(std::ffi::CString::new(full.to_str().ok_or("invalid LV2 path")?)?.into_bytes_with_nul())
+        absolute(folder.canonicalize()?, relative)
     }
+}
+
+fn absolute(mut full: PathBuf, relative: &str) -> Result<Vec<u8>> {
+    full.extend(relative.split('/'));
+    if full.canonicalize()? != full {
+        return Err("invalid LV2 asset path".into());
+    }
+    Ok(std::ffi::CString::new(full.to_str().ok_or("invalid LV2 path")?)?.into_bytes_with_nul())
+}
+
+fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
+    fn only<'a>(mut values: impl Iterator<Item = &'a Term>) -> Option<&'a Term> {
+        let value = values.next()?;
+        values.next().is_none().then_some(value)
+    }
+    let applies = core("appliesTo");
+    let see = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
+    let state = "http://lv2plug.in/ns/ext/state#state";
+    let presets = facts.all_of("http://lv2plug.in/ns/ext/presets#Preset");
+    presets.into_iter().any(|preset| {
+        if !matches!(only(facts.of(&preset, &applies)), Some(Term::Name(n)) if &**n == uri)
+            || facts.of(&preset, see).next().is_some()
+        {
+            return false;
+        }
+        let Some(node @ Term::Blank(_)) = only(facts.of(&preset, state)) else {
+            return false;
+        };
+        let value = only(facts.of(node, key));
+        matches!(value, Some(Term::Text(name, Literal::LocalPath(doc)))
+            if &**doc == "manifest.ttl" && &**name == path)
+    })
+}
+
+#[test]
+fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
+    use std::{ffi::CString, fs};
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().join("Before");
+    let plugin = base.join("Unit.lv2");
+    let bank = base.join("Bank.lv2");
+    fs::create_dir_all(&plugin)?;
+    fs::write(plugin.join("manifest.ttl"), "")?;
+    fs::create_dir_all(bank.join("Media"))?;
+    let declaration = r#"<urn:test:bank> a <http://lv2plug.in/ns/ext/presets#Preset> ;
+      <http://lv2plug.in/ns/lv2core#appliesTo> <urn:test:unit> ;
+      <http://lv2plug.in/ns/ext/state#state> [ <urn:test:wave> "Media/tone.wav"^^<http://lv2plug.in/ns/ext/atom#Path> ] ."#;
+    fs::write(bank.join("manifest.ttl"), declaration)?;
+    fs::write(bank.join("Media/tone.wav"), b"wave")?;
+    let absolute_path = |bank: &Path| -> Result<Vec<u8>> {
+        let full = bank.join("Media/tone.wav").canonicalize()?;
+        Ok(CString::new(full.to_str().ok_or("non-UTF8 fixture")?)?.into_bytes_with_nul())
+    };
+    let (uri, key) = ("urn:test:unit", "urn:test:wave");
+    let name = absolute_path(&bank)?;
+    let mut budget = AssetBudget::default();
+    for (id, property) in [("urn:other", key), (uri, "urn:other")] {
+        assert!(
+            budget
+                .capture_preset(&plugin, id, property, &name)?
+                .is_none()
+        );
+    }
+    for unsupported in [
+        declaration.replace("<urn:test:unit>", "<urn:test:unit>, <urn:test:other>"),
+        declaration.replace("<urn:test:wave>", "<urn:test:wave> 1 ; <urn:test:wave>"),
+        declaration.replace("Media/tone.wav", "Media/../Media/tone.wav"),
+        format!(
+            "{declaration}\n<urn:test:bank> <http://www.w3.org/2000/01/rdf-schema#seeAlso> <other.ttl> ."
+        ),
+        format!("@base <http://example.org/> .\n{declaration}"),
+    ] {
+        fs::write(bank.join("manifest.ttl"), unsupported)?;
+        assert!(budget.capture_preset(&plugin, uri, key, &name)?.is_none());
+    }
+    fs::write(bank.join("manifest.ttl"), declaration)?;
+    let saved = budget
+        .capture_preset(&plugin, uri, key, &name)?
+        .ok_or("missing sibling reference")?;
+    for mut tiny in [
+        AssetBudget {
+            files: 1,
+            bytes: 1 << 20,
+        },
+        AssetBudget {
+            files: 3,
+            bytes: declaration.len() as u64,
+        },
+    ] {
+        assert!(tiny.capture_preset(&plugin, uri, key, &name)?.is_none());
+        assert!(tiny.resolve_preset(&plugin, uri, key, &saved).is_err());
+    }
+    let after = temp.path().join("After");
+    fs::rename(&base, &after)?;
+    assert!(!base.exists());
+    let plugin = after.join("Unit.lv2");
+    let bank = after.join("Bank.lv2");
+    let restore = |id, property, data: &[u8]| {
+        AssetBudget::default().resolve_preset(&plugin, id, property, data)
+    };
+    assert_eq!(restore(uri, key, &saved)?, absolute_path(&bank)?);
+    assert!(restore("urn:other", key, &saved).is_err());
+    assert!(restore(uri, "urn:other", &saved).is_err());
+    for path in [
+        "",
+        "../Bank.lv2/Media/tone.wav",
+        "Bank.lv2//Media/tone.wav",
+        "Bank.lv2/./Media/tone.wav",
+        "Bank.lv2/../Media/tone.wav",
+        "Bank.lv2/Media/%74one.wav",
+        "/Bank.lv2/Media/tone.wav",
+        "Bank.lv2/Media\\tone.wav",
+        "Bank.lv2/Media/tone.wav:extra",
+        "Bank.lv2/Media",
+        "Bank.lv2/Media/tone.wav/",
+    ] {
+        let malformed = [&saved[..SIBLING.len() + 64], path.as_bytes()].concat();
+        assert!(restore(uri, key, &malformed).is_err());
+    }
+    let manifest = bank.join("manifest.ttl");
+    for changed in [
+        declaration.replace(uri, "urn:different"),
+        declaration.replace(key, "urn:different"),
+        declaration.replace("Media/tone.wav", "Media/other.wav"),
+        format!("{declaration}\n# changed"),
+    ] {
+        fs::write(&manifest, changed)?;
+        assert!(restore(uri, key, &saved).is_err());
+    }
+    fs::write(&manifest, declaration)?;
+    let file = bank.join("Media/tone.wav");
+    fs::write(&file, b"wAve")?;
+    assert!(restore(uri, key, &saved).is_err());
+    fs::remove_file(&file)?;
+    assert!(restore(uri, key, &saved).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let other = bank.join("Media/copy.wav");
+        fs::write(&other, b"wave")?;
+        symlink(other, &file)?;
+        assert!(restore(uri, key, &saved).is_err());
+        fs::remove_file(&file)?;
+        fs::write(&file, b"wave")?;
+        let other = bank.join("copy.ttl");
+        fs::rename(&manifest, &other)?;
+        symlink(&other, &manifest)?;
+        assert!(restore(uri, key, &saved).is_err());
+        fs::remove_file(&manifest)?;
+        fs::rename(other, &manifest)?;
+        let alias = after.join("Alias.lv2");
+        fs::rename(&bank, &alias)?;
+        symlink(alias, &bank)?;
+        assert!(restore(uri, key, &saved).is_err());
+    }
+    Ok(())
 }
 
 #[test]
