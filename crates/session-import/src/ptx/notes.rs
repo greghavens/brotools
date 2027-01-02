@@ -30,6 +30,8 @@ pub(super) struct Note {
     velocity: u8,
     release: u8,
     channel: u8,
+    /// Sounding interval of a playlist note, in actual playback frames.
+    start: u64,
     /// The frame where it is silent, which is later with the sustain pedal.
     stop: u64,
 }
@@ -74,6 +76,7 @@ fn heard(session: &Session, score: &Score, track: usize) -> Result<(Vec<(u64, No
             velocity: n.velocity,
             release: n.off.map_or(0, |off| midi.events[off].data[1]),
             channel: n.channel,
+            start: n.start,
             stop: n.stop,
         };
         Ok((on, note))
@@ -211,6 +214,7 @@ fn unplaced(
                     velocity: *velocity,
                     release: off.data[1],
                     channel: 0,
+                    start: 0,
                     stop: 0,
                 });
             }
@@ -236,6 +240,78 @@ fn unplaced(
         notes,
         controls,
     })
+}
+
+/// Every verified playback chunk carries at most one controller list.
+/// Find a new attack between successive runs only after every earlier
+/// release, including pedal tails. Plan the whole track first so that one
+/// unsafe switch cannot leave a partial wheel stream or a needless cut.
+fn separate_controls(phrases: &mut Vec<Phrase>) -> Option<usize> {
+    let mut cuts = Vec::new();
+    let (mut pedal, mut wheel) = (false, false);
+    let mut sounding = 0;
+    for (index, phrase) in phrases.iter().enumerate() {
+        let mut note = 0;
+        let mut released = phrase.at;
+        for (i, control) in phrase.controls.iter().enumerate() {
+            if i > 0 && phrase.controls[i - 1].number != control.number {
+                if pedal || wheel {
+                    return None;
+                }
+                let after = phrase.controls[i - 1].at as u64;
+                loop {
+                    let attack = phrase.notes.get(note)?;
+                    if attack.at > control.at as u64 {
+                        return None;
+                    }
+                    if note > 0
+                        && attack.at > after
+                        && attack.at >= released
+                        && attack.start >= sounding
+                    {
+                        cuts.push((index, note, i));
+                        break;
+                    }
+                    released = released.max(attack.end);
+                    sounding = sounding.max(attack.stop);
+                    note += 1;
+                }
+            }
+            match control.number {
+                PEDAL => pedal = control.value >= 64,
+                WHEEL => wheel = control.value != 0,
+                _ => return None,
+            }
+        }
+        for n in &phrase.notes[note..] {
+            sounding = sounding.max(n.stop);
+        }
+    }
+    let count = cuts.len();
+    if count != 0 {
+        let mut out = Vec::with_capacity(phrases.len() + count);
+        // Work backwards so each note and controller moves at most once.
+        for (index, mut phrase) in phrases.drain(..).enumerate().rev() {
+            while let Some(&(p, n, c)) = cuts.last()
+                && p == index
+            {
+                cuts.pop();
+                let at = phrase.notes[n].at;
+                out.push(Phrase {
+                    name: String::new(),
+                    at,
+                    end: phrase.end,
+                    notes: phrase.notes.split_off(n),
+                    controls: phrase.controls.split_off(c),
+                });
+                phrase.end = at;
+            }
+            out.push(phrase);
+        }
+        out.reverse();
+        *phrases = out;
+    }
+    Some(count)
 }
 
 /// What the file has of a track, and what not. `parts` are its clips as they are heard.
@@ -344,7 +420,19 @@ pub(super) fn part(
     // if they collide, including a final generated pedal-up. Dropping just
     // part of the wheel stream could leave it raised through later clips.
     let mixed = |p: &Phrase| p.controls.windows(2).any(|w| w[0].number != w[1].number);
-    let conflict = phrases.iter().any(mixed);
+    for phrase in &mut phrases {
+        phrase.notes.sort_by_key(|n| n.at);
+        phrase.controls.sort_by_key(|c| c.at);
+    }
+    // Clip List copies must keep their original windows intact.
+    let separated = if unplaced_clips.iter().any(mixed) {
+        None
+    } else if phrases.iter().any(mixed) {
+        separate_controls(&mut phrases)
+    } else {
+        Some(0)
+    };
+    let conflict = separated.is_none();
     if conflict {
         controls.retain(|c| c.number == PEDAL);
         for phrase in &mut phrases {
@@ -355,8 +443,6 @@ pub(super) fn part(
         }
     }
     for (n, p) in phrases.iter_mut().enumerate() {
-        p.notes.sort_by_key(|n| n.at);
-        p.controls.sort_by_key(|c| c.at);
         if p.name.is_empty() {
             p.name = format!("{}-{:02}", t.name, n + 1);
         }
@@ -425,6 +511,10 @@ pub(super) fn part(
     }
     let counted = [
         (short, "notes without any length, which are left out"),
+        (
+            separated.unwrap_or_default(),
+            "extra MIDI clip boundaries to keep sustain and modulation separate",
+        ),
         (
             joined,
             "edges between MIDI clips that a note rings across on the playlist",
