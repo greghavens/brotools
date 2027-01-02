@@ -28,6 +28,8 @@ pub struct Alternate<'a> {
     pub start: Option<u64>,
     guide: &'a Clip,
     lane: &'a Track,
+    target: usize,
+    other: Option<Box<Alternate<'a>>>,
     rate: u32,
 }
 
@@ -80,6 +82,92 @@ impl MatchTime {
 }
 
 impl Session {
+    // Pairing comes from playlist identity and clip placement, never filenames.
+    fn pair_alternates(
+        &self,
+        at: (usize, usize),
+        rule: MatchCriteria,
+    ) -> Result<Vec<Alternate<'_>>> {
+        let pairs = self.clip_pairs();
+        let &(left, right) = pairs
+            .iter()
+            .find(|&&(l, r)| l == at.0 || r == at.0)
+            .ok_or("the linked tracks disagree on placement")?;
+        let target = [left, right];
+        let guides = [self.clip((left, at.1))?, self.clip((right, at.1))?];
+        for (t, guide) in target.into_iter().zip(guides) {
+            let lane = &self.tracks[t];
+            lane.thawed()?;
+            guide.movable()?;
+            if !self.is_shown(t)
+                || lane.kind() != Kind::Audio
+                || lane.take.is_none_or(|p| p.lane != 0)
+                || !valid(guide)
+                || guide.holds_notes()
+                || guide.right.is_some()
+            {
+                return Err("choose a visible ungrouped linked pair on the main playlist without Elastic Audio".into());
+            }
+        }
+        let families = target.map(|t| self.playlists(t));
+        let mut found = Vec::new();
+        for (l, r) in pairs {
+            let sources = [l, r];
+            if sources
+                .iter()
+                .any(|&t| self.tracks[t].kind() != Kind::Audio)
+                || rule.family && !families[0].iter().any(|p| p.lane == l)
+            {
+                continue;
+            }
+            for j in 0..self.tracks[l].clips.len() {
+                let clips = sources.map(|t| &self.tracks[t].clips[j]);
+                if !rule
+                    .time
+                    .accepts(guides[0], Some(clips[0].start), clips[0].frames)
+                {
+                    continue;
+                }
+                let eligible = |side: usize| {
+                    let c = clips[side];
+                    let guide = guides[side];
+                    valid(c)
+                        && !c.holds_notes()
+                        && c.right.is_none()
+                        && c.frames == guide.frames
+                        && (!rule.rating
+                            || (guide.props.rating.is_some()
+                                && guide.props.rating == c.props.rating))
+                        && (!rule.name
+                            || related(&self.tracks[target[side]].name, &c.listed_name())
+                            || families[side]
+                                .iter()
+                                .any(|p| related(&p.name, &c.listed_name())))
+                };
+                if !eligible(0)
+                    || !eligible(1)
+                    || (0..2).all(|side| clips[side].row() == guides[side].row())
+                {
+                    continue;
+                }
+                let make = |side: usize| Alternate {
+                    clip: clips[side],
+                    track: Some(&self.tracks[sources[side]].name),
+                    start: Some(clips[side].start),
+                    guide: guides[side],
+                    lane: &self.tracks[target[side]],
+                    target: target[side],
+                    other: None,
+                    rate: self.sample_rate,
+                };
+                let side = usize::from(at.0 == right);
+                let mut first = make(side);
+                first.other = Some(Box::new(make(1 - side)));
+                found.push(first);
+            }
+        }
+        Ok(found)
+    }
     pub fn matching_alternates<'a>(
         &'a self,
         at: (usize, usize),
@@ -89,6 +177,9 @@ impl Session {
         let lane = &self.tracks[at.0];
         lane.thawed()?;
         guide.movable()?;
+        if lane.take.is_some_and(|p| p.side != 0) {
+            return self.pair_alternates(at, rule);
+        }
         let grouped = !guide.props.groups.is_empty();
         if grouped {
             if guide.holds_notes() || guide.props.groups.iter().any(|group| group.pass.is_some()) {
@@ -146,6 +237,8 @@ impl Session {
                 start,
                 guide,
                 lane,
+                target: at.0,
+                other: None,
                 rate: self.sample_rate,
             });
         };
@@ -180,7 +273,30 @@ impl Alternate<'_> {
     /// Copy the take to the guide's start with its own edits. A longer
     /// alternate must not run over a later clip.
     pub fn replacement(&self, project: &Path) -> Result<Clip> {
-        if self.clip.is_wide(project)? != self.guide.is_wide(project)? {
+        if self.lane.take.is_some_and(|p| p.side != 0) {
+            return Err("replace both linked sides together".into());
+        }
+        self.build(project)
+    }
+
+    pub fn partner(&self) -> Option<&Self> {
+        self.other.as_deref()
+    }
+
+    /// Both replacements must succeed before either can enter the playlist.
+    pub fn linked_replacements(&self, project: &Path) -> Result<[(usize, Clip); 2]> {
+        let other = self.partner().ok_or("choose a linked pair")?;
+        Ok([
+            (self.target, self.build(project)?),
+            (other.target, other.build(project)?),
+        ])
+    }
+
+    fn build(&self, project: &Path) -> Result<Clip> {
+        let wide = self.clip.is_wide(project)?;
+        if wide != self.guide.is_wide(project)?
+            || wide && self.lane.take.is_some_and(|p| p.side != 0)
+        {
             return Err("the alternate has a different channel layout".into());
         }
         let end = self
