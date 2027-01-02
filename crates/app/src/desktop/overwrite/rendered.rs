@@ -926,17 +926,29 @@ impl Rendered {
         drop(pending_group);
         assert!(!path.exists());
 
-        // Two overlapping layers still address the same output frame.
-        // Compare playback with the updated full render, in both orders.
-        for layer in [1, -1] {
+        // All layers cover the same 256 frames. Compare playback with
+        // the updated full render for several depths and stacking orders.
+        for (layer, count) in [(1, 2), (-1, 2), (1, 3), (-1, 4)] {
             let mut stack = grouped.clone();
             stack.tracks[0].mute = true;
             stack.tracks[2].mute = false;
             stack.tracks[2].clips[0].frames += 256;
             stack.tracks[2].clips[0].props.layer = layer;
-            assert!(stack.tracks[2].clips.iter().all(|c| c.span() == span));
+            let row = &mut stack.tracks[2].clips;
+            for i in 1..count - 1 {
+                let mut c = row[0].clone();
+                c.start = half - 32 * (count - 1 - i) as u64;
+                c.offset += c.start - row[0].start;
+                c.frames = half + 256 + 32 * i as u64 - c.start;
+                c.props.layer = layer * (1 + i as i32);
+                row.insert(i, c);
+            }
+            assert!(
+                row.iter()
+                    .all(|c| c.span() == span && c.start <= half && end(c) >= half + 256)
+            );
             let batch = prepare(stack.clone());
-            assert_eq!(batch.changes.len(), 2);
+            assert_eq!(batch.changes.len(), count);
             assert_eq!(batch.files.len(), 1);
             let generated = batch.files[0].to_path_buf();
             let mut result = stack.clone();
@@ -969,7 +981,7 @@ impl Rendered {
             whole[0].frames = span.end - span.start;
             whole[0].props.groups.clear();
             assert!(mixed == play(&result)?);
-            for kind in 0..7 {
+            for kind in 0..9 {
                 let mut stale = stack.clone();
                 let row = &mut stale.tracks[2].clips;
                 match kind {
@@ -977,6 +989,16 @@ impl Rendered {
                     1 => row[1].offset += 1,
                     2 => row[1].props.lock.time = true,
                     3 => row[1].props.warp.as_mut().unwrap().cents += 1,
+                    7 => row[count - 1].props.layer = layer,
+                    8 => {
+                        // A fully covered trim adds no new samples.
+                        let mut hidden = row[0].clone();
+                        hidden.start += 1;
+                        hidden.offset += 1;
+                        hidden.frames -= 2;
+                        hidden.props.layer = 99;
+                        row.push(hidden);
+                    }
                     _ => {
                         let mut extra = row[1].clone();
                         extra.props.groups.clear();
