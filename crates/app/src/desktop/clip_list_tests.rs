@@ -1804,3 +1804,21 @@ fn a_missing_file_is_not_looked_for_while_drawing() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn missing_audio_rows_refuse_the_entire_midi_copy() -> Result<()> {
+    let mut w = listed()?;
+    w.studio.sync_list();
+    let row = doc(&w).loose[0].row();
+    let mut absent = row.clone();
+    absent.name = "A missing clip".into();
+    w.studio.clip_list.chosen = [row, absent].into();
+    w.studio.clip_list_do(Do::CopyMidi);
+    assert!(
+        w.studio.status.contains("rows changed"),
+        "{}",
+        w.studio.status
+    );
+    assert!(w.studio.board.dialog.is_none() && !w.studio.rendering());
+    Ok(())
+}

@@ -207,6 +207,7 @@ pub(super) enum Do {
     SpotStamp(bool),
     Rate(Option<u8>),
     Compact,
+    CopyMidi,
     ExportAudio,
     ExportDefinitions,
 }
@@ -477,6 +478,7 @@ impl Bin {
         item(ui, any, "Clear…", Do::Clear);
         item(ui, any, "Rename…", Do::Rename);
         item(ui, any, "Batch Rename…", Do::Batch);
+        item(ui, any, board::COPY_MIDI, Do::CopyMidi);
         item(ui, any, "Export Clip Definitions…", Do::ExportDefinitions);
         item(ui, any, "Export Clips as Files…", Do::ExportAudio);
         item(ui, any, "Time Stamp…", Do::Stamp);
@@ -868,6 +870,7 @@ impl Studio {
                         ("Clear…", Do::Clear),
                         ("Rename…", Do::Rename),
                         ("Batch Rename…", Do::Batch),
+                        (board::COPY_MIDI, Do::CopyMidi),
                         ("Export Clip Definitions…", Do::ExportDefinitions),
                         ("Export Clips as Files…", Do::ExportAudio),
                     ] {
@@ -1109,14 +1112,52 @@ impl Studio {
         });
         Ok(())
     }
+    fn copy_midi_rows(&mut self, rows: &BTreeSet<Row>) -> Result<()> {
+        let mut clips = Vec::new();
+        let mut at = self.score.start();
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        let list = doc.clip_list();
+        for row in self.clip_list.rows.iter().filter(|s| rows.contains(&s.row)) {
+            let mut clip = list
+                .get(&row.row)
+                .ok_or("this clip is gone")?
+                .clip
+                .as_ref()
+                .clone();
+            clip.start = at;
+            at = at
+                .checked_add(clip.frames)
+                .ok_or("clips are too long to copy together")?;
+            clips.push(clip);
+        }
+        if clips.len() != rows.len() {
+            return Err("the selected Clip List rows changed. Select the audio clips again".into());
+        }
+        self.ask_midi_for(clips);
+        Ok(())
+    }
     pub(super) fn clip_list_do(&mut self, what: Do) {
         if self.doc.is_none() {
             return;
         }
+        // A refresh can remove stale rows. A MIDI copy must include every
+        // explicit selection, even if only some remain visible after refresh.
+        let requested = (what == Do::CopyMidi && !self.clip_list.chosen.is_empty())
+            .then(|| self.clip_list.chosen.clone());
         self.clip_list.look_again();
         let rows = self.listed_rows();
+        if requested.is_some_and(|was| was != rows) {
+            self.status =
+                "Error · the selected Clip List rows changed. Select the audio clips again".into();
+            return;
+        }
         let bin = &mut self.clip_list;
         match what {
+            Do::CopyMidi => {
+                if let Err(e) = self.copy_midi_rows(&rows) {
+                    self.status = format!("Error · {e}");
+                }
+            }
             Do::Rate(rating) => {
                 let result = self.may_change_list().and_then(|()| {
                     self.arrange("Changed clip ratings", |doc| doc.rate_listed(&rows, rating))

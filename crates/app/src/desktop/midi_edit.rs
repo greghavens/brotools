@@ -824,6 +824,15 @@ impl Studio {
     }
 }
 impl Held {
+    pub(super) fn from_audio(notes: Vec<NoteEdit>) -> Self {
+        let length = notes.iter().map(|n| n.tick + n.length).max().unwrap_or(0);
+        Self {
+            tracks: BTreeSet::from([0]),
+            length,
+            notes: notes.into_iter().map(|n| (0, n, (None, None))).collect(),
+            ..Default::default()
+        }
+    }
     /// Where the copied tracks go: one to the track of the pencil, several
     /// to themselves while they are in view, or else to as many others.
     fn places(&self, reach: &Reach) -> Result<BTreeMap<usize, usize>> {

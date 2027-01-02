@@ -237,3 +237,80 @@ impl Session {
         })
     }
 }
+
+impl Session {
+    /// An independent MIDI clipboard in ticks relative to the earliest clip.
+    /// Clip List material may not be present in the open session's media pool.
+    pub fn audio_as_midi(
+        &self,
+        path: &Path,
+        pool: &mut MediaPool,
+        clips: &[Clip],
+        mode: Extraction,
+        watch: &Watch,
+    ) -> Result<Vec<NoteEdit>> {
+        watch.go_on()?;
+        if clips.is_empty() || clips.iter().any(Clip::holds_notes) {
+            return Err("choose one or more audio clips".into());
+        }
+        let rate = self.sample_rate;
+        if !(8000..=768000).contains(&rate) {
+            return Err("unsupported analysis rate".into());
+        }
+        let score = if self.ppq().is_some() {
+            Score::compile(self)?
+        } else {
+            // Use the clock a first MIDI instrument will get, even in manual tempo.
+            let mut temp = self.clone();
+            let mut blank = Track::blank("MIDI");
+            blank.midi = Some(MidiTrack::empty(480, "MIDI"));
+            temp.tracks.push(blank);
+            Score::compile(&temp)?
+        };
+        let mut found = vec![];
+        let first = clips
+            .iter()
+            .map(|c| c.start)
+            .min()
+            .ok_or("choose audio clips")?;
+        let start = first.max(score.start());
+        let mut checked = BTreeSet::new();
+        for (index, clip) in clips.iter().enumerate() {
+            watch.reach(index as f32 / clips.len() as f32)?;
+            for (file, hash) in clip.files() {
+                if checked.insert((file, hash)) {
+                    let file = crate::parent(path).join(file).canonicalize()?;
+                    pool.open(file, rate, hash, true)?;
+                }
+            }
+            let work = Analysis {
+                path,
+                pool,
+                rate,
+                mode,
+                watch,
+            };
+            let mut notes = work.part(clip, clip.start..clip.end())?;
+            for note in &mut notes {
+                note.start = (note.start - first)
+                    .checked_add(start)
+                    .ok_or("audio starts too late")?;
+                note.end = (note.end - first)
+                    .checked_add(start)
+                    .ok_or("audio ends too late")?;
+            }
+            limit(found.len() + notes.len())?;
+            found.extend(notes);
+        }
+        if found.is_empty() {
+            return Err("no clear notes or attacks in this mode".into());
+        }
+        let origin = score.tick_at_frame(start)?;
+        let mut notes = timed(found, &score)?;
+        for note in &mut notes {
+            note.tick -= origin;
+        }
+        watch.reach(1.)?;
+        Ok(notes)
+    }
+}

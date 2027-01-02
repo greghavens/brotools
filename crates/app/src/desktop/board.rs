@@ -3,6 +3,7 @@
 use super::*;
 use brotools_engine::{BatchRename, Clips, Committed, Duplicate, Extraction, Kind, SortBy, Track};
 pub(super) const EXTRACT: &str = "Extract MIDI to New Track";
+pub(super) const COPY_MIDI: &str = "Copy Audio as MIDI";
 use egui::{Key, Modifiers};
 use skin::*;
 use std::collections::BTreeSet;
@@ -131,6 +132,7 @@ impl Bank {
 pub(super) enum Dialog {
     Duplicate(Duplicate),
     Extract(Extraction),
+    CopyMidi(Extraction, Vec<brotools_engine::Clip>),
     /// Some of the tracks to delete are folders with tracks in them.
     Delete {
         folders: bool,
@@ -892,6 +894,29 @@ impl Studio {
         Ok(())
     }
 
+    pub(super) fn ask_copy_midi(&mut self) {
+        let picked = self.work().and_then(|area| {
+            let doc = self.doc.as_ref().ok_or("open a session")?;
+            let clips = area
+                .whole()?
+                .iter()
+                .map(|&(t, c)| doc.tracks[t].clips[c].clone());
+            Ok(clips.collect())
+        });
+        match picked {
+            Ok(clips) => self.ask_midi_for(clips),
+            Err(e) => self.status = format!("Error · {e}"),
+        }
+    }
+
+    pub(super) fn ask_midi_for(&mut self, clips: Vec<brotools_engine::Clip>) {
+        if clips.is_empty() || clips.iter().any(|c| c.holds_notes()) {
+            self.status = "Error · select audio clips first".into();
+        } else {
+            self.board.dialog = Some(Dialog::CopyMidi(Extraction::Melodic, clips));
+        }
+    }
+
     pub(super) fn track_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.board.dialog.take() else {
             return;
@@ -904,9 +929,10 @@ impl Studio {
         let empty = blank();
         let doc = self.doc.as_ref().unwrap_or(&empty);
         let chosen = self.chosen();
+        let copy = matches!(dialog, Dialog::CopyMidi(..));
         let id = egui::Id::new("track dialog").with(std::mem::discriminant(&dialog));
         egui::Modal::new(id).show(ctx, |ui| match &mut dialog {
-            Dialog::Extract(mode)=>{
+            Dialog::Extract(mode) | Dialog::CopyMidi(mode,_) => {
                 ui.set_width(335.);
                 ui.heading("Audio to MIDI");
                 ui.radio_value(mode,Extraction::Melodic,"Melodic · one pitch at a time");
@@ -919,11 +945,18 @@ impl Studio {
                         ui.add(egui::DragValue::new(key).range(0..=127));
                     });
                 }
-                ui.label("Analyze source audio before effects, gain and fades. Each selected track gets a new instrument track beside it. The original audio stays in place.");
+                ui.label("Analyze source audio before effects, gain and fades.");
+                let action=if copy{
+                    ui.label("Paste the notes in the MIDI editor or on an instrument track in Notes view.");
+                    COPY_MIDI
+                }else{
+                    ui.label("Each selected track gets a new instrument track beside it. The original audio stays in place.");
+                    EXTRACT
+                };
                 ui.separator();
                 ui.horizontal(|ui|{
                     done|=ui.button("Cancel").clicked();
-                    ok|=ui.add(egui::Button::new(EXTRACT).fill(PICKED)).clicked();
+                    ok|=ui.add(egui::Button::new(action).fill(PICKED)).clicked();
                 });
             }
             Dialog::Duplicate(what) => {
@@ -1049,6 +1082,7 @@ impl Studio {
             return;
         }
         let result = match &dialog {
+            Dialog::CopyMidi(mode, clips) => self.copy_notes_from_audio(clips.clone(), *mode),
             Dialog::Extract(mode) => {
                 let mode = *mode;
                 self.render(EXTRACT, move |doc, path, pool, _, watch| {

@@ -3161,6 +3161,7 @@ impl Studio {
         let mut identify = None;
         let mut warped = None;
         let mut gain_asked = None;
+        let mut midi_from = None;
         let p = ui.painter();
         let mut divisions = Vec::new();
         if gridded && self.show.grid && scale > 0. {
@@ -4360,13 +4361,24 @@ impl Studio {
                 if touch.secondary_clicked() {
                     let at = touch.interact_pointer_pos().unwrap_or_default();
                     let hit = icons.iter().find(|(_, icon)| !frozen && icon.contains(at));
-                    self.editing.gain_icon = hit.map(|(j, _)| (i, *j));
+                    self.editing.gain_icon = hit.map(|(j, _)| (i, *j)).or_else(|| {
+                        if frozen || track.midi.is_some() || self.auto_lanes.view(i).is_some() {
+                            return None;
+                        }
+                        let mut top = order.iter().rev().copied();
+                        let j = top.find(|&j| place(&shown[j]).contains(at))?;
+                        Some((i, j))
+                    });
                 }
                 let asks = self.editing.gain_icon.filter(|icon| icon.0 == i);
                 if let Some((clip, on)) = asks.and_then(|a| Some((track.clips.get(a.1)?, a))) {
                     egui::Popup::context_menu(&touch).show(|ui| {
                         let line = self.clip_show.gain_line;
                         gain_asked = gain_commands::menu(ui, clip, line).map(|what| (on, what));
+                        if !clip.holds_notes() && ui.button(board::COPY_MIDI).clicked() {
+                            ui.close();
+                            midi_from = Some(on);
+                        }
                     });
                 }
                 if self.auto_lanes.view(i).is_some() {
@@ -4796,6 +4808,17 @@ impl Studio {
         }
         if let Some(at) = identify {
             self.ask_trigger(at);
+        }
+        if let Some(on) = midi_from {
+            if self.work().is_ok_and(|area| area.clips.contains(&on)) {
+                self.ask_copy_midi();
+            } else if let Some(clip) = self
+                .doc
+                .as_ref()
+                .and_then(|doc| doc.tracks.get(on.0)?.clips.get(on.1))
+            {
+                self.ask_midi_for(vec![clip.clone()]);
+            }
         }
         if let Some((on, what)) = gain_asked {
             match what {

@@ -834,5 +834,46 @@ fn audio_to_midi_dialog_preserves_sources_and_undo() -> Result<()> {
     assert_eq!(doc(&w).tracks[0], before.tracks[0]);
     w.studio.action(Action::Undo(false));
     assert_eq!(doc(&w), &before);
+
+    w.frame(vec![]);
+    w.frame(vec![]);
+    w.hit(w.at(0.15, 0, 0.5), egui::PointerButton::Secondary);
+    w.frame(vec![]);
+    let copy = w
+        .word(board::COPY_MIDI)
+        .ok_or("no clip context menu after release")?;
+    w.hit(copy + vec2(5., 5.), egui::PointerButton::Primary);
+    assert!(matches!(
+        w.studio.board.dialog,
+        Some(board::Dialog::CopyMidi(..))
+    ));
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    assert_eq!(wait(&mut w), "Copied 1 MIDI notes");
+    assert_eq!(doc(&w), &before);
+    w.studio.copy_notes_from_audio(
+        vec![before.tracks[0].clips[0].clone()],
+        brotools_engine::Extraction::Percussive(36),
+    )?;
+    w.studio.freezer.job.as_ref().unwrap().watch.cancel();
+    assert!(wait(&mut w).contains("cancelled"));
+    w.studio.add_midi(None)?;
+    let empty = doc(&w).clone();
+    w.studio.choose(set([2]));
+    w.studio.cursor = 24_000;
+    w.studio.paste_notes()?;
+    let note = &w.studio.score.notes[2][0];
+    assert_eq!((note.key, note.start, note.stop), (69, 24000, 36000));
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &empty);
+    w.studio.clip_list_do(clip_list::Do::All);
+    w.studio.clip_list_do(clip_list::Do::CopyMidi);
+    assert!(matches!(
+        w.studio.board.dialog,
+        Some(board::Dialog::CopyMidi(..))
+    ));
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    assert!(status.starts_with("Copied "), "{status}");
+    assert_eq!(doc(&w), &empty);
     Ok(())
 }
