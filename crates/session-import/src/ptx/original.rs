@@ -535,13 +535,66 @@ impl Original {
     pub fn rewrite_repaired(&self, session: &Session) -> Result<Rewritten> {
         self.write(session, true)
     }
+    /// A split, clip mute, or edit beyond a trim can leave every event on
+    /// the sheet unchanged. Compare to the windows the sheet itself makes
+    /// so only irreproducible native details keep recovery active.
+    fn omitted_layouts(session: &Session, sheet: &Session) -> Result<Vec<Notice>> {
+        let mut layouts = Vec::new();
+        let rows = session
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.clips.iter().any(|c| c.holds_notes()) || t.props.notes_end.is_some())
+            .collect::<Vec<_>>();
+        if !rows.is_empty() {
+            let mut generated = sheet.clone();
+            for &(at, _) in &rows {
+                generated.tracks[at].props.note_clips = true;
+            }
+            generated.settle_note_clips(None)?;
+            let score = brotools_engine::midi::Score::compile(&generated)?;
+            for (at, track) in rows {
+                let fresh = &mut generated.tracks[at];
+                let mut differs = false;
+                // The first trim or tempo change initializes an otherwise
+                // lazy source identity even on an untouched window.
+                if track.clips.iter().any(|c| c.holds_notes()) {
+                    differs = track.clips.len() != fresh.clips.len();
+                    for (clip, window) in track.clips.iter().zip(&mut fresh.clips) {
+                        if clip != window {
+                            window.props.notes = Some(window.note_window(&score)?);
+                            differs |= clip != window;
+                        }
+                    }
+                }
+                if differs {
+                    let detail = "Native MIDI clip positions, names and mutes require a native session to retain the edited layout";
+                    layouts.push(Notice::detail(at, &track.name, detail));
+                }
+                if track.props.notes_end != fresh.props.notes_end {
+                    let detail = "The original MIDI end before clip extensions is omitted. Save a native session to keep it";
+                    layouts.push(Notice::detail(at, &track.name, detail));
+                }
+            }
+        }
+        if session.loose.iter().any(|clip| clip.holds_notes()) {
+            layouts.push(Notice::from(
+                "Unplaced MIDI clips are omitted. Save a native session to keep them".to_owned(),
+            ));
+        }
+        Ok(layouts)
+    }
+
     fn write(&self, session: &Session, repair: bool) -> Result<Rewritten> {
         if session.tracks.iter().any(|t| t.has_clip_properties()) {
             return Err("Write or clear MIDI clip properties before saving PTX".into());
         }
         let picked = self.audio.is_some();
-        // The file gets the notes of a track, and nothing of the clips they lie in.
-        let session = &session.without_note_clips();
+        // The file gets the event sheet, not native clip windows. Merely
+        // displaying that sheet as clips is reproducible on reopening.
+        let sheet = session.without_note_clips();
+        let layouts = Self::omitted_layouts(session, &sheet)?;
+        let session = &sheet;
         let last = match (&self.last, &self.disk) {
             (Some(last), _) => Before::Known(last),
             (None, Some(disk)) if disk != &self.raw => Before::File(disk),
@@ -559,6 +612,13 @@ impl Original {
             ..last.into()
         };
         let mut out = super::save(&self.raw, audio, picked, &self.project, session, earlier)?;
+        if !layouts.is_empty() {
+            let reasons = out.notices.split_off(out.edits);
+            out.notices.extend(layouts);
+            out.edits = out.notices.len();
+            out.notices.extend(reasons);
+            out.missing = out.notices.iter().map(Notice::to_string).collect();
+        }
         out.seconds = Seconds::settle(&mut out.bytes, &self.answers)?;
         out.stale = Stale::of(&out.bytes);
         if self.bare.controllers {
