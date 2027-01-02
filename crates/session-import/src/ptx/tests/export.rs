@@ -746,6 +746,80 @@ fn crossfaded_guitars_go_along_in_an_export() {
         player.render(&mut frames);
         frames
     };
+    // Zero bend is exactly linear at every sample, including the outgoing
+    // side. The PTX cannot retain the native adjustable shape setting.
+    let mut flat = now.clone();
+    let guitar = &mut flat.tracks[0];
+    guitar.pan = Some(Pan {
+        left: 0.,
+        right: None,
+        center: -3.,
+    });
+    guitar.clips[0].frames = 2_600;
+    let mut second = guitar.clips[0].clone();
+    (second.start, second.offset) = (2_199, 3_000);
+    guitar.clips.push(second);
+    guitar.crossfade(None, FadeShape::Bent(0)).unwrap();
+    let first = guitar.clips[0].fades.as_mut().unwrap();
+    (first.fade_in, first.in_shape) = (191, FadeShape::Bent(0));
+    let last = guitar.clips[1].fades.as_mut().unwrap();
+    (last.fade_out, last.out_shape) = (337, FadeShape::Bent(0));
+    flat.bind_media(&project).unwrap();
+    let before = flat.clone();
+    let folder = dir.path().join("Adjustable");
+    let made = export(&flat, (&project, &MediaPool::default()), &folder).unwrap();
+    let notice = "neutral bend settings on fades. PTX stores straight fades. Save a native session to keep the adjustable shape";
+    assert_eq!(
+        made.missing,
+        [("Guitar".to_owned(), vec![format!("its {notice}")])]
+    );
+    let file = made.finish().unwrap();
+    let bytes = fs::read(&file).unwrap();
+    check::indexed(&bytes).unwrap();
+    let fresh = open(&file, &Choices::default()).unwrap();
+    assert_eq!(
+        render(&fresh.session, &fresh.project),
+        render(&flat, &project)
+    );
+    let mut moved = fresh.session.clone();
+    for (clip, source) in moved.tracks[0].clips.iter_mut().zip(&flat.tracks[0].clips) {
+        let there = clip.fades.unwrap();
+        let here = source.fades.unwrap();
+        assert_eq!(
+            (there.fade_in, there.fade_out),
+            (here.fade_in, here.fade_out)
+        );
+        for at in here.first..here.end {
+            assert_eq!(there.level(at), here.level(at));
+        }
+        clip.start += 80;
+        clip.fades = Some(here);
+    }
+    let base = fresh.original.unwrap();
+    let saved = base.rewrite(&moved).unwrap();
+    assert_eq!(saved.missing, [format!("Guitar: {notice}")]);
+    assert_eq!(saved.edits, 1);
+    let after = file.with_file_name("Moved fades.ptx");
+    fs::write(&after, &saved.bytes).unwrap();
+    let again = open(&after, &Choices::default()).unwrap();
+    assert_eq!(again.session.tracks[0].clips[0].start, 80);
+    assert_eq!(again.session.tracks[0].clips[1].start, 2_279);
+    assert_eq!(
+        render(&again.session, &again.project),
+        render(&moved, &fresh.project)
+    );
+    for shape in [FadeShape::Bent(1), FadeShape::Bent(-1), FadeShape::BentS(0)] {
+        let mut curved = moved.clone();
+        for clip in &mut curved.tracks[0].clips {
+            let f = clip.fades.as_mut().unwrap();
+            (f.in_shape, f.out_shape) = (shape, shape);
+        }
+        let refused = base.rewrite(&curved).unwrap();
+        assert!(!refused.missing.is_empty());
+        assert!(refused.bytes == bytes);
+    }
+    assert!(flat == before);
+    assert!(fs::read(&file).unwrap() == bytes);
     let before = render(&mix, &project);
     let to = dir.path().join("Balances");
     let made = export(&mix, (&project, &MediaPool::default()), &to).unwrap();
