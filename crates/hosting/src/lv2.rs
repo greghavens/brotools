@@ -213,6 +213,26 @@ impl Bundle {
         let read = self.facts.read(name, &text);
         read.map_err(|e| format!("{name}, {e}").into())
     }
+    fn indexed_sheet(
+        &mut self,
+        folder: &Path,
+        file: &str,
+        preset: &Term,
+        uri: &str,
+    ) -> Option<Sheet> {
+        let parent = folder.parent()?;
+        let bundle = folder.file_name()?.to_str()?;
+        if !direct(bundle, 255, 1) || !bundle.ends_with(".lv2") || bundle == ".lv2" {
+            return None;
+        }
+        regular(folder, Path::new("manifest.ttl"))?;
+        // Re-read this one declaration on its own, charging it and the
+        // final sheet to the same limits as ordinary bundle documents.
+        let index = self.remaining.sheet(parent, bundle, file).ok()??;
+        self.remaining
+            .forwarded(parent, bundle, &index, preset, uri)
+            .ok()?
+    }
     /// It may be a link out of the bundle, as the program of any other format may. What
     /// that leads to is part of what the bundle is known by.
     fn library(&self, of: &Term) -> Option<PathBuf> {
@@ -1320,6 +1340,16 @@ pub fn presets_with_origin(
     uri: &str,
     mut encode: impl FnMut(u32, Vec<Property>) -> Option<super::presets::State>,
 ) -> Result<Vec<Preset>> {
+    presets_with_references(folder, uri, |slot, values, _| encode(slot, values))
+}
+
+/// The final argument requires verified references for a preset reached
+/// through an index. Never fall back to a captured absolute path there.
+pub fn presets_with_references(
+    folder: &Path,
+    uri: &str,
+    mut encode: impl FnMut(u32, Vec<Property>, bool) -> Option<super::presets::State>,
+) -> Result<Vec<Preset>> {
     let mut room = super::wire::SAYS - 64;
     let mut assets = FILES;
     const SETS: &str = "http://lv2plug.in/ns/ext/presets#";
@@ -1333,7 +1363,10 @@ pub fn presets_with_origin(
     let around = around.into_iter().flatten().flatten().map(|e| e.path());
     let others = around.take(MOST).filter(|p| p != folder);
     let (mut made, kind) = (vec![], format!("{SETS}Preset"));
-    for folder in std::iter::once(folder.to_path_buf()).chain(others) {
+    for (which, folder) in std::iter::once(folder.to_path_buf())
+        .chain(others)
+        .enumerate()
+    {
         if made.len() == super::presets::MOST {
             break;
         }
@@ -1341,13 +1374,30 @@ pub fn presets_with_origin(
             continue;
         };
         let mut bad = BTreeSet::new();
-        for (n, one) in own.facts.all_of(&kind).into_iter().enumerate() {
+        // Preserve the manifest's link before a shared document contributes
+        // links for other entries. Those names are relative to that document.
+        let subjects = own
+            .facts
+            .all_of(&kind)
+            .into_iter()
+            .map(|one| {
+                let link = if which > 0 {
+                    forwarding_link(&own.facts, &one, uri)
+                } else {
+                    None
+                };
+                (one, link)
+            })
+            .collect::<Vec<_>>();
+        for (n, (one, link)) in subjects.into_iter().enumerate() {
             let is = |t: &Term| matches!(t, Term::Name(n) if **n == *uri);
             if !own.facts.of(&one, &core("appliesTo")).any(is) {
                 continue;
             }
-            let see = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
-            let files = own.facts.of(&one, see).cloned().collect::<Vec<_>>();
+            let files = match &link {
+                Some(file) => vec![Term::Name(file.clone())],
+                None => own.facts.of(&one, SEE_ALSO).cloned().collect::<Vec<_>>(),
+            };
             let mut reads = |file: Term| {
                 let Term::Name(file) = file else { return false };
                 let good = !bad.contains(&file) && own.file(&file).is_ok();
@@ -1361,15 +1411,25 @@ pub fn presets_with_origin(
             if !files.into_iter().all(&mut reads) {
                 continue;
             }
-            let (facts, more) = (&own.facts, "http://lv2plug.in/ns/ext/state#state");
+            let leaf = if let Some(index) = link
+                && own.facts.of(&one, SEE_ALSO).nth(1).is_some()
+            {
+                let Some(sheet) = own.indexed_sheet(&folder, &index, &one, uri) else {
+                    continue;
+                };
+                Some(sheet)
+            } else {
+                None
+            };
+            let facts = leaf.as_ref().map_or(&own.facts, |s| &s.facts);
             let name = facts.text(&one, "http://www.w3.org/2000/01/rdf-schema#label");
             let Some(name) = name else { continue };
-            let mut states = facts.of(&one, more);
+            let mut states = facts.of(&one, STATE);
             let state = match (states.next(), states.next()) {
                 (None, None) => None,
                 (Some(node), None) => {
                     let Some(saved) = properties(facts, node, &folder, &mut assets)
-                        .and_then(|values| encode(n as u32, values))
+                        .and_then(|values| encode(n as u32, values, leaf.is_some()))
                     else {
                         continue;
                     };
