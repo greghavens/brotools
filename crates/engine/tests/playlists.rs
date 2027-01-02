@@ -343,6 +343,9 @@ fn shared_warp_alternate(live: bool) -> Result<()> {
     for t in [2, 3, other[0], other[1]] {
         b.doc.tracks[t].take = None;
         b.doc.tracks[t].props.aside = false;
+        b.doc.tracks[t].props.playlist = None;
+        b.doc.tracks[t].props.elastic = Some(Elastic::Varispeed);
+        b.doc.tracks[t].props.real_time = live;
     }
     b.doc.tracks[other[1]].clips.clear();
     b.doc.group_clips(&set([2, 3]), 0..1000, Some("Shared"))?;
