@@ -1060,9 +1060,54 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
             "{bad}: {error}"
         );
     }
+    // The external detector sees one pre-fader feed. Compare the
+    // actual sum and the key audition independently through the fold.
     let mut keyed = inline.clone();
-    keyed.tracks[3].inserts[3].key = Some(keyed.tracks[0].name.clone());
-    assert!(keyed.prepare(&project).is_err());
+    keyed.tracks[3].routing.output = None;
+    let mut separate = routed.clone();
+    let source = inline.tracks[0].name.clone();
+    for (track, slot) in [(&mut keyed.tracks[3], 3), (&mut separate.tracks[4], 2)] {
+        let comp = &mut track.inserts[slot];
+        comp.key = Some(source.clone());
+        comp.params.insert("threshold".into(), -42.);
+        comp.params.insert("ratio".into(), 10.);
+    }
+    for bypass in [false, true] {
+        keyed.tracks[3].inserts[0].bypass = bypass;
+        separate.tracks[3].inserts[0].bypass = bypass;
+        let mut heard = Vec::new();
+        for listen in [0., 1.] {
+            keyed.tracks[3].inserts[3]
+                .params
+                .insert("key_listen".into(), listen);
+            separate.tracks[4].inserts[2]
+                .params
+                .insert("key_listen".into(), listen);
+            let reference = play(&separate)?;
+            assert!(reference.iter().flatten().any(|x| x.abs() > 1e-5));
+            let actual = play(&keyed)?;
+            assert!(
+                actual
+                    .iter()
+                    .flatten()
+                    .zip(reference.iter().flatten())
+                    .all(|(a, b)| (a - b).abs() < 1e-6),
+                "bypass {bypass}, audition {listen}"
+            );
+            heard.push(reference);
+        }
+        assert!(heard[0] != heard[1]);
+        // A silent external key stays silent in Listen even with the
+        // ordinary bed playing. Its detector must not hear the program.
+        let mut silent = keyed.clone();
+        silent.tracks.push(Track::auxiliary("Silent".into()));
+        silent.tracks[3].inserts[3].key = Some("Silent".into());
+        assert!(play(&silent)?.iter().flatten().all(|&sample| sample == 0.));
+    }
+    for name in ["Bed", "Missing"] {
+        keyed.tracks[3].inserts[3].key = Some(name.into());
+        assert!(keyed.prepare(&project).is_err());
+    }
     // An old chain with no stereo-only slot following Down Mixer must
     // still deliver the original bed during bypass.
     let mut legacy = doc.clone();
