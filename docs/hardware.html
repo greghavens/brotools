@@ -221,6 +221,10 @@
 <p>They are in <strong>Setup → Peripherals…</strong>, on <strong>Synchronization</strong> and <strong>Machine Control</strong>. <a href="recording.html#timecode">Follow timecode, and lead others</a> explains them. MIDI Beat Clock is not there yet.</p>
 <figure class="shot"><img src="img/synchronization-1160.webp" srcset="img/synchronization-1000.webp 1000w, img/synchronization-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="632" alt="The Synchronization page with a port to read timecode from, LTC Input and Output, and a freewheel of 8 frames." loading="lazy"></figure>
 <figure class="shot"><img src="img/machine-control-1160.webp" srcset="img/machine-control-1000.webp 1000w, img/machine-control-1160.webp 1160w" sizes="(max-width: 860px) 92vw, 720px" width="1160" height="612" alt="The Machine Control page: Bro Tools runs the machine on the chosen port and gives it 60 frames of preroll." loading="lazy"></figure>
+<h2 id="midi-preamp-preview">Preview a preamp MIDI message</h2>
+<p>Open <strong>Setup → Peripherals → Mic Preamps → MIDI preview</strong>. Choose the MIDI channel (1–16), preamp input (1–8), control and value. The preview shows three hexadecimal bytes, followed by the controller number and value in decimal. It runs offline, opens no device and sends no messages. Choosing 48 V here only previews the code. Switching between the preview and MOTU AVB clears any pending power confirmation.</p>
+<p>The preview uses the PRE emulation mapping in the <cite>Focusrite Pro MIDI Controller User Guide</cite> 1.01, tables A and B. Source codes are 0 for Mic, 1 for Line and 2 for Instrument. Pad, 48 V, Invert phase and High-pass use 0 for off and 127 for on. Gain uses codes 0–23. These are example messages. The display does not report the state of a preamp.</p>
+<p>For example, MIDI channel 16, input 8 and gain code 23 show <code>BF 79 17</code>. Keep preamp messages separate from instrument MIDI. Input 8 gain uses CC 121, which instruments may interpret as Reset All Controllers.</p>
 <h2 id="mic-preamps">Read a MOTU AVB input</h2>
 <p>Open <strong>Setup → Peripherals → Mic Preamps</strong>. Enter the interface IP address on a trusted local network. The connection uses HTTP on port 80 unless you specify a port. Bank and channel numbering starts at zero. Choose <strong>Read input</strong> and check the input name before making changes.</p>
 <p>The page shows the controls the input reports. Choose <strong>Apply trim</strong> to set gain within the reported range. Pad and phase changes take effect immediately. Changing 48 V requires a separate confirmation. Check the connected equipment and the selected channel first. The app reads back each change. If verification fails, read the input again before retrying.</p>
@@ -256,6 +260,7 @@
       <a class="sub" href="#other-controllers">Another controller</a>
       <a href="#keyboards">MIDI keyboards</a>
       <a href="#timecode">Timecode and other machines</a>
+      <a href="#midi-preamp-preview">Preamp MIDI preview</a>
       <a href="#mic-preamps">MOTU AVB inputs</a>
       <a href="#not-working">What does not work</a>
     </nav>
