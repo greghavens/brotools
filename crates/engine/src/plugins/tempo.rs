@@ -360,6 +360,9 @@ impl Insert {
     }
     /// Another control has taken the place of this one for now.
     pub fn rests(&self, p: &Param) -> bool {
+        if self.plugin == "pitch" && matches!(p.id, "formant" | "r_formant") {
+            return self.params.get("audio_type").is_none_or(|v| *v <= 0.5);
+        }
         if self.plugin == "click"
             && matches!(
                 p.id,
