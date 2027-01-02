@@ -855,6 +855,7 @@
 <h3 id="bro-velocity-control"><a href="#bro-velocity-control">Bro Velocity Control</a></h3>
 <figure class="shot small"><img src="img/plugin-bro-velocity-control-1200.webp" srcset="img/plugin-bro-velocity-control-600.webp 600w, img/plugin-bro-velocity-control-1200.webp 1200w" sizes="(max-width: 640px) 92vw, 300px" width="1200" height="1383" alt="Bro Velocity Control on the synth track with Randomize at 15% and limits at 40 and 120." loading="lazy"></figure>
 <p>Changes how hard notes are played on their way to the instrument. It can set, add, subtract or scale, then vary the result at random and keep it within limits. <strong>Randomize</strong> and <strong>Limit</strong> also work by themselves, with None as the <strong>Change</strong>. It goes ahead of the instrument on the track.</p>
+<p><strong>Apply to</strong> selects Note On, Note Off or Both. A release uses the original input key and release velocity. Stacked voices from the same strike share that release. The receiving instrument must respond to release velocity for a change to be audible. Check the selection manually after PTX import.</p>
 <p><strong>Try it:</strong> To loosen programmed drums, turn on <strong>Randomize</strong> with 15% and <strong>Limit</strong> from 40 to 120.</p>
 <table class="set"><thead><tr><th scope="col">Control</th><th scope="col">Range</th><th scope="col">Default</th></tr></thead><tbody>
 <tr><th scope="row">Choose by key</th><td>Off, On</td><td>Off</td></tr>
@@ -865,6 +866,7 @@
 <tr><th scope="row">Apply by velocity</th><td>Inside, Outside</td><td>Inside</td></tr>
 <tr><th scope="row">Lowest velocity</th><td>1 to 127</td><td>1</td></tr>
 <tr><th scope="row">Highest velocity</th><td>1 to 127</td><td>127</td></tr>
+<tr><th scope="row">Apply to</th><td>Note On, Note Off, Both</td><td>Note On</td></tr>
 <tr><th scope="row">Change</th><td>None, Set all to, Add, Subtract, Scale by</td><td>None</td></tr>
 <tr><th scope="row">Set to</th><td>1 to 127</td><td>80</td></tr>
 <tr><th scope="row">Add</th><td>1 to 127</td><td>1</td></tr>
