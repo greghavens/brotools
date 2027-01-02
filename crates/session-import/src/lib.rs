@@ -358,10 +358,21 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
             clip_rows = false;
             continue;
         }
+        // Track declarations have a key and value, possibly followed by
+        // empty cells. A full event also has a start and an end or length.
+        // Never let its first cell silently start another track.
+        let has_data = fields.iter().skip(2).any(|v| !v.is_empty());
+        let event = event_rows && has_data;
+        let title = !has_data && matches!(key.as_str(), "TRACK NAME" | "SESSION NAME");
         let names = fields.iter().map(|v| label(v)).collect::<Vec<_>>();
-        if names.iter().any(|x| x == "CLIP NAME" || x == "REGION NAME") {
-            event_rows = names.iter().any(|x| x == "START TIME");
-            clip_rows = !event_rows && names.iter().any(|x| x == "FILE NAME" || x == "SOURCE FILE");
+        let start = names.iter().any(|x| x == "START TIME");
+        let file = names.iter().any(|x| x == "FILE NAME" || x == "SOURCE FILE");
+        if !title
+            && (!event || start || file)
+            && names.iter().any(|x| x == "CLIP NAME" || x == "REGION NAME")
+        {
+            event_rows = start;
+            clip_rows = !event_rows && file;
             if !clip_rows && !event_rows {
                 return Err(format!("line {number}: unknown clip table").into());
             }
@@ -379,7 +390,7 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                     .set(&key, value)
                     .map_err(|e| format!("line {number}: {e}"))?;
             }
-            "SAMPLE RATE" => {
+            "SAMPLE RATE" if !event => {
                 let (integer, decimal) = value.split_once('.').unwrap_or((value, ""));
                 if decimal.chars().any(|c| c != '0') || rate.is_some() {
                     return Err("ambiguous sample rate".into());
@@ -390,8 +401,8 @@ fn parse(text: &str, encoding: &'static str) -> Result<Report> {
                 }
                 rate = Some(hz);
             }
-            "# OF AUDIO TRACKS" => declared = Some(value.parse::<usize>()?),
-            "TRACK NAME" => {
+            "# OF AUDIO TRACKS" if !event => declared = Some(value.parse::<usize>()?),
+            "TRACK NAME" if !event => {
                 if value.is_empty() {
                     return Err(format!("line {number}: missing track name").into());
                 }
