@@ -2,7 +2,81 @@
 use super::*;
 use std::fs;
 
+#[derive(Default)]
+struct Tags([Option<String>; 6]);
+impl Tags {
+    fn load(path: &Path) -> Self {
+        wav::ixml(path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| Self::parse(&bytes))
+            .unwrap_or_default()
+    }
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        use xml::reader::{EventReader, XmlEvent};
+        let text = std::str::from_utf8(bytes)
+            .ok()?
+            .trim_end_matches(char::from(0));
+        if text.contains("<!DOCTYPE") || text.contains(char::from(0)) {
+            return None;
+        }
+        let mut stack: Vec<String> = Vec::new();
+        let mut tags = Self::default();
+        let mut value = String::new();
+        let mut tracks = 0;
+        let mut leaf = true;
+        for event in EventReader::from_str(text) {
+            match event.ok()? {
+                XmlEvent::StartElement { name, .. } => {
+                    if stack.len() >= 32 || name.namespace.is_some() {
+                        return None;
+                    }
+                    stack.push(name.local_name);
+                    if stack[0] != "BWFXML" {
+                        return None;
+                    }
+                    if stack == ["BWFXML", "TRACK_LIST", "TRACK"] {
+                        tracks += 1;
+                    }
+                    value.clear();
+                    leaf = true;
+                }
+                XmlEvent::Characters(part) | XmlEvent::CData(part) | XmlEvent::Whitespace(part) => {
+                    value.push_str(&part)
+                }
+                XmlEvent::EndElement { .. } => {
+                    let key = stack.pop()?;
+                    let field = if stack == ["BWFXML"] {
+                        ["PROJECT", "TAPE", "SCENE", "TAKE"]
+                            .iter()
+                            .position(|k| *k == key)
+                    } else if stack == ["BWFXML", "TRACK_LIST", "TRACK"] && tracks == 1 {
+                        ["NAME", "CHANNEL_INDEX"]
+                            .iter()
+                            .position(|k| *k == key)
+                            .map(|i| i + 4)
+                    } else {
+                        None
+                    };
+                    if let Some(i) = field {
+                        if !leaf || tags.0[i].is_some() || value.len() > 1024 {
+                            return None;
+                        }
+                        tags.0[i] = Some(value.trim().into());
+                    }
+                    leaf = false;
+                }
+                _ => {}
+            }
+        }
+        if tracks != 1 {
+            tags.0[4..].fill(None);
+        }
+        Some(tags)
+    }
+}
 struct Channel {
+    tags: Tags,
     path: PathBuf,
     digest: String,
     offset: u64,
@@ -12,6 +86,7 @@ struct Channel {
 /// Candidates have compatible timing. Only the user can confirm a performance.
 pub struct FieldMatches {
     guide: Clip,
+    tags: Tags,
     project: PathBuf,
     rate: u32,
     source: String,
@@ -99,6 +174,7 @@ impl Clip {
             let digest = watch.hash(&path)?;
             if digest != source {
                 channels.push(Channel {
+                    tags: Tags::load(&path),
                     path,
                     digest,
                     offset,
@@ -109,6 +185,7 @@ impl Clip {
         channels.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(FieldMatches {
             guide: self.clone(),
+            tags: Tags::load(&guide),
             project: project.to_owned(),
             rate,
             source,
@@ -121,6 +198,25 @@ impl Clip {
 impl FieldMatches {
     /// Compare the first N characters of the recording names. Zero means time only.
     pub fn choices(&self, prefix: usize) -> impl Iterator<Item = (usize, &Path, u64)> {
+        self.filtered(prefix, [false; 6], false)
+    }
+    pub const FIELDS: [&'static str; 6] = [
+        "Project",
+        "Tape",
+        "Scene",
+        "Take",
+        "Channel name",
+        "Channel number",
+    ];
+    pub fn guide_tags(&self) -> &[Option<String>; 6] {
+        &self.tags.0
+    }
+    pub fn filtered(
+        &self,
+        prefix: usize,
+        fields: [bool; 6],
+        any: bool,
+    ) -> impl Iterator<Item = (usize, &Path, u64)> {
         let stem = self
             .guide
             .media
@@ -131,7 +227,21 @@ impl FieldMatches {
         let enough = head.chars().count() == prefix;
         self.channels.iter().enumerate().filter_map(move |(i, c)| {
             let name = c.path.file_stem()?.to_string_lossy();
-            (enough && name.starts_with(&head)).then_some((i, c.path.as_path(), c.offset))
+            let file = (prefix > 0).then(|| enough && name.starts_with(&head));
+            let selected = fields.iter().enumerate().filter(|(_, on)| **on);
+            let mut checks = selected
+                .map(|(n, _)| {
+                    self.tags.0[n]
+                        .as_ref()
+                        .is_some_and(|v| !v.is_empty() && Some(v) == c.tags.0[n].as_ref())
+                })
+                .chain(file);
+            let matched = if any && (prefix > 0 || fields.contains(&true)) {
+                checks.any(|m| m)
+            } else {
+                checks.all(|m| m)
+            };
+            matched.then_some((i, c.path.as_path(), c.offset))
         })
     }
 
