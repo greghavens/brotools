@@ -423,6 +423,109 @@ fn convolution_matches_a_direct_sum() -> Result<()> {
     Ok(())
 }
 
+fn downmix_layouts() -> Result<()> {
+    use brotools_engine::{
+        Watch,
+        plugins::downmix::{Plan, Trim},
+    };
+    let t = tempfile::tempdir()?;
+    let root = t.path();
+    // One impulse per speaker, one frame apart. B reaches both outputs.
+    for (layout, names, directions) in [
+        ("Stereo", "L R", "MM"),
+        ("LCR", "L C R", "LBR"),
+        ("LCRS", "L C R S", "LBRB"),
+        ("5.0", "L C R Ls Rs", "LBRLR"),
+        ("5.1", "L C R Ls Rs LFE", "LBRLRB"),
+        ("7.1 DTS", "L C R Lss Rss Lsr Rsr LFE", "LBRLRLRB"),
+        ("7.1 SDDS", "L Lc C Rc R Ls Rs LFE", "LLBRRLRB"),
+        ("7.0.2", "L C R Lss Rss Lsr Rsr Lts Rts", "LBRLRLRLR"),
+        ("7.1.2", "L C R Lss Rss Lsr Rsr LFE Lts Rts", "LBRLRLRBLR"),
+    ] {
+        let n = directions.len();
+        let mut plan = Plan {
+            layout: layout.into(),
+            files: vec!["wide.wav".into()],
+            trims: Default::default(),
+            output: 0.,
+        };
+        assert_eq!(plan.speakers()?.join(" "), names);
+        let mut source = hound::WavWriter::create(
+            root.join("wide.wav"),
+            hound::WavSpec {
+                channels: n as u16,
+                sample_rate: RATE,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for i in 0..n {
+            for j in 0..n {
+                source.write_sample(if i == j { 8192i16 } else { 0 })?;
+            }
+        }
+        source.finalize()?;
+        for pass in 0..3 {
+            if pass > 0 {
+                plan.output = -3.;
+                for &name in plan.speakers()? {
+                    plan.trims.insert(
+                        name.into(),
+                        Trim {
+                            level: 9.,
+                            invert: true,
+                            mute: pass == 2,
+                        },
+                    );
+                }
+            }
+            let out = root.join(format!("{layout}-{pass}.wav"));
+            let peaks = plan.render(root, &out, &Watch::default())?;
+            assert!(peaks.input.values().all(|&v| v == 0.25));
+            let f = match pass {
+                0 => 0.25,
+                1 => (-0.25 * 10f64.powf(0.3)) as f32,
+                _ => 0.,
+            };
+            let mut reader = hound::WavReader::open(&out)?;
+            let expected = if n == 2 { 1 } else { 2 };
+            assert_eq!(reader.spec().channels, expected);
+            assert_eq!(peaks.output, vec![f.abs(); usize::from(expected)]);
+            let mut got = reader.samples::<f32>();
+            for code in directions.bytes() {
+                let left = if code == b'R' { 0. } else { f };
+                let right = if code == b'L' { 0. } else { f };
+                assert_eq!(got.next().unwrap()?, left);
+                if n != 2 {
+                    assert_eq!(got.next().unwrap()?, right);
+                }
+            }
+            assert!(got.next().is_none());
+            assert!(plan.render(root, &out, &Watch::default()).is_err());
+        }
+    }
+    for name in ["l", "c", "r"] {
+        write(&root.join(name), RATE, &[0.5])?;
+    }
+    let mut plan: Plan = serde_json::from_str(
+        r#"{"layout":"LCR","files":["l","c","r"],"output":0,"trims":{"L":{"invert":true},"R":{"mute":true}}}"#,
+    )?;
+    let peaks = plan.render(root, &root.join("sum.wav"), &Watch::default())?;
+    assert_eq!(peaks.output, [0., 0.5]);
+    let bad = root.join("bad.wav");
+    let watch = Watch::default();
+    watch.cancel();
+    assert!(plan.render(root, &bad, &watch).is_err());
+    write(&root.join("c"), 44100, &[0.5])?;
+    assert!(plan.render(root, &bad, &Watch::default()).is_err());
+    write(&root.join("c"), RATE, &[f32::NAN])?;
+    assert!(plan.render(root, &bad, &Watch::default()).is_err());
+    plan.output = 13.;
+    assert!(plan.render(root, &bad, &Watch::default()).is_err());
+    assert!(!bad.exists());
+    Ok(())
+}
+
 #[test]
 fn lofi_noise_follows_input_level_and_is_silent_at_rest() -> Result<()> {
     let mut input = vec![0.; 48000];
@@ -452,6 +555,7 @@ fn lofi_noise_follows_input_level_and_is_silent_at_rest() -> Result<()> {
 }
 #[test]
 fn tools_do_exactly_what_they_say() -> Result<()> {
+    downmix_layouts()?;
     let set = [("delay", 777.), ("gain", -6.), ("invert", 1.)];
     let bench = Bench::new(&click(100, 4800), with("adjuster", &set))?;
     // This delay is the point of the effect, so nothing makes up for it.

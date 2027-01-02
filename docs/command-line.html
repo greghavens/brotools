@@ -80,6 +80,29 @@ brotools render Mix.brotools Mix.wav
 brotools play Mix.brotools</code></pre>
 <p><a href="scripting.html">Scripts</a> work on the Bro Tools that is running.</p>
 <p>CLI outputs require new filenames. Play accepts an optional output device ID and the lines <code>pause</code>, <code>seek 48000</code>, <code>play</code>, <code>stop</code> and <code>quit</code>.</p>
+<h2 id="downmix">Down Mixer</h2>
+<p>Run <code>brotools downmix plan.json Mix.wav</code> to print a new 32-bit float WAV. Stereo sums both left and right inputs to one mono channel. Wider layouts fold to stereo. This offline command leaves your tracks and insert settings alone. Here is a plan for three aligned mono recordings.</p>
+<pre tabindex="0"><code>{
+  "layout": "LCR",
+  "files": ["Left.wav", "Center.wav", "Right.wav"],
+  "output": -6,
+  "trims": {"C": {"level": -3}, "R": {"invert": true}}
+}</code></pre>
+<p>Input paths are relative to the plan file. Supply one interleaved WAV or one mono WAV per speaker with the same sample rate, frame count and start. Check the channel order before rendering. Use 8-, 16-, 24- or 32-bit integer PCM or 32-bit float audio. The Down Mixer ignores WAV channel masks and reads channels in file order. Reorder your audio or supply mono files if it differs from the selected layout.</p>
+<table>
+<thead><tr><th>Layout</th><th>Input order</th></tr></thead>
+<tbody>
+<tr><td>Stereo</td><td>L R</td></tr>
+<tr><td>LCR</td><td>L C R</td></tr>
+<tr><td>LCRS</td><td>L C R S</td></tr>
+<tr><td>5.0</td><td>L C R Ls Rs</td></tr>
+<tr><td>5.1</td><td>L C R Ls Rs LFE</td></tr>
+<tr><td>7.1 DTS</td><td>L C R Lss Rss Lsr Rsr LFE</td></tr>
+<tr><td>7.1 SDDS</td><td>L Lc C Rc R Ls Rs LFE</td></tr>
+<tr><td>7.0.2</td><td>L C R Lss Rss Lsr Rsr Lts Rts</td></tr>
+<tr><td>7.1.2</td><td>L C R Lss Rss Lsr Rsr LFE Lts Rts</td></tr>
+</tbody></table>
+<p>Left and right speakers, including height channels, feed their own side. C, S and LFE feed both sides at the specified level. To omit the low-frequency channel, add <code>"LFE": {"mute": true}</code> inside <code>trims</code>. Input <code>level</code> and master <code>output</code> range from −45 to +12 dB. Unspecified inputs use 0 dB, normal polarity and no mute. Check the printed pre-fader input and final output peaks. A value above 1 exceeds full scale. Lower the output and render to a fresh name if needed.</p>
 <nav class="next" aria-label="More documentation"><a rel="prev" href="collaboration.html"><span>Previous</span>Working together</a><a rel="next" href="scripting.html"><span>Next</span>Scripting</a></nav>
     </main>
   </div>
