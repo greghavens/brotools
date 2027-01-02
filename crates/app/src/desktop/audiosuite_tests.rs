@@ -406,7 +406,7 @@ fn overwrite_a_time_range_only_inside_one_print() {
     rig.studio.action(Action::Undo(true));
     assert_eq!(rig.studio.doc, next);
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn overwrite_adjacent_prints_together_and_relink_pre_edit_autosave() -> Result<()> {
     let mut rig = Rig::new("trim");
