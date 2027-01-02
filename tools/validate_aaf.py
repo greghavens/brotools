@@ -361,6 +361,7 @@ def shared_fixture(root, width, issue=None, linked=False):
         "double_fmt": format_chunk,
         "double_bext": chunk(b"bext", bytes(602)) * 2,
         "double_fact": chunk(b"fact", struct.pack("<I", 7)) * 2,
+        "double_info": chunk(b"LIST", b"INFO" + chunk(b"INAM", b"Take" + bytes(1))) * 2,
         "bad_fact": chunk(b"fact", struct.pack("<I", 8)),
         "short_bext": chunk(b"bext", bytes(601)),
         "no_pad": chunk(b"JUNK", b"abc")[:-1],
@@ -600,7 +601,7 @@ class RoundTrip(unittest.TestCase):
                 pairs = [(2, 2), (3, 3), (4, 4), (8, 2), (4, -4), (5, -5), (2, 2), (0, 0), (0, 0)]
                 self.assertEqual(samples, [(l / 16, r / 16) for l, r in pairs])
         invalid = ("codec", "mask", "raw", "short", "depth", "locator", "missing", "duplicate",
-                   "double_fmt", "double_data", "double_bext", "double_fact", "bad_fact",
+                   "double_fmt", "double_data", "double_bext", "double_fact", "double_info", "bad_fact",
                    "short_bext", "no_pad", "bad_pad", "partial_tail", "oversize", "playlist",
                    "routing", "format_late")
         for linked, issue in ([(False, i) for i in (*invalid, "both")] +
