@@ -160,7 +160,26 @@ fn variable_frames_keep_their_presentation_times() -> Result<()> {
         movie::open(&file)
     };
     assert!(composed(&[2, 2, 1, 2]).is_err());
-    assert!(composed(&[1, 2, 3, 0]).is_err());
+    assert!(composed(&[1, 1, 3, 0]).is_err()); // identical presentation timestamps
+    let reordered = composed(&[1, 2, 3, 0])?;
+    assert_eq!(
+        reordered.timing.as_ref().unwrap().boundaries,
+        [0, 1, 3, 5, 6]
+    );
+    let mut decode = Reader::new(reordered, Arc::default())?;
+    for (n, red) in [(2, 2), (0, 1), (3, 3), (1, 0)] {
+        assert_eq!(decode.picture(n)?.pixels[0], red);
+    }
+    // The last displayed picture is decoded earlier and has a longer duration.
+    let reordered = composed(&[1, 0, 1, 6, 2, 0])?;
+    assert_eq!(
+        reordered.timing.as_ref().unwrap().boundaries,
+        [0, 4, 6, 7, 10]
+    );
+    assert_eq!(
+        Reader::new(reordered, Arc::default())?.picture(3)?.pixels[0],
+        1
+    );
     assert_eq!(
         composed(&[2, 2, 2, 3])?.timing.unwrap().boundaries,
         [0, 1, 5, 7, 8]
