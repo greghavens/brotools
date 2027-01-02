@@ -232,11 +232,19 @@ fn open(path: &Path) -> Result<(File, u64)> {
     }
 }
 /// All of an open file, which stays as long as it is.
-pub(crate) fn hash(file: &mut File, long: u64) -> Result<String> {
+fn hash(file: &mut File, long: u64) -> Result<String> {
+    hash_with_limit(file, long, long.saturating_add(1))
+}
+/// Per-listing LV2 budgets leave no room for even one extra byte. Check
+/// metadata after reading to reject a file that outgrew the initial size.
+pub(crate) fn asset_hash(file: &mut File, long: u64) -> Result<String> {
+    hash_with_limit(file, long, long)
+}
+fn hash_with_limit(file: &mut File, long: u64, limit: u64) -> Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut hash = Sha256::new();
     // One that grows all the time has an end here too.
-    let read = std::io::copy(&mut file.take(long + 1), &mut Taker(&mut hash))?;
+    let read = std::io::copy(&mut file.take(limit), &mut Taker(&mut hash))?;
     match read == long && file.metadata()?.len() == long {
         true => Ok(hex(&hash.finalize())),
         false => Err("it changes while it is read".into()),
@@ -841,6 +849,19 @@ pub(crate) fn look(helper: &Helper, args: &[&OsStr], limit: Duration) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_asset_that_grew_stays_within_its_read_budget() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"abc")?;
+        let original = file.metadata()?.len();
+        let digest = asset_hash(&mut file, original)?;
+        assert_eq!(digest, hash(&mut file, original)?);
+        file.write_all(b"d")?;
+        assert!(asset_hash(&mut file, original).is_err());
+        assert_eq!(file.stream_position()?, original);
+        Ok(())
+    }
 
     #[test]
     fn every_system_has_its_folders() {
