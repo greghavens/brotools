@@ -848,6 +848,9 @@ impl Renderer {
                 && old.transition.finished()
                 && !self.ctrl.halt.load(Relaxed)
             {
+                if warmed {
+                    self.player.resume_trim_handoff(&old.player);
+                }
                 let [into, out] = monitor::Blend::pair(self.player.sample_rate());
                 self.blend = Some(into);
                 old.blend = Some(out);
