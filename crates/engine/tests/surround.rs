@@ -832,7 +832,15 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     for bad in ["limiter", "space", "fold", "drums", "signal"] {
         let mut invalid = inline.clone();
         invalid.tracks[3].inserts.push(plugins::Insert::new(bad));
-        assert!(invalid.prepare(&project).is_err(), "{bad} in stereo chain");
+        let error = invalid
+            .prepare(&project)
+            .err()
+            .expect("unsupported stereo chain")
+            .to_string();
+        assert!(
+            error.contains(plugins::spec(bad).unwrap().name),
+            "{bad}: {error}"
+        );
     }
     let mut keyed = inline.clone();
     keyed.tracks[3].inserts[3].key = Some(keyed.tracks[0].name.clone());
@@ -857,6 +865,57 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
                 assert!((frame[side] - stereo[side]).abs() < 1e-6);
             }
         }
+    }
+    // Drive the live input strip graph too. No recorded clip can supply
+    // this signal, and all three feeds start on non-front speakers.
+    let monitor = |session: &Session| -> Result<Strips> {
+        let heard = [0, 1, 2].into();
+        let (bare, _) = session.monitor_strips(&heard, &heard);
+        let mut live = bare.live_strips(&project, &mut MediaPool::default(), &heard, 512)?;
+        live.open_outputs(512);
+        live.start(|_| true);
+        Ok(live)
+    };
+    let mut physical = monitor(&inline.for_width(Some(12)))?;
+    let mut stereo = monitor(&routed)?;
+    for (n, off) in [false, true, true, false].into_iter().enumerate() {
+        let mut mix = inline.tracks[3].inserts[0].clone();
+        mix.bypass = off;
+        for live in [&physical, &stereo] {
+            live.controls()[3][0].as_ref().unwrap().update(&mix);
+        }
+        let feed = |i: usize, k: usize, out: &mut [Frame]| {
+            for (j, x) in out.iter_mut().enumerate() {
+                let phase = (n * 512 + k + j) as f32 * [0.05, 0.08, 0.12][i];
+                *x = [phase.sin() * 0.25; 2];
+            }
+        };
+        let mut expected = [[0.; 2]; 512];
+        stereo.render(&mut [[0.; 2]; 512], &mut expected, None, |_| true, feed);
+        physical.render(
+            &mut [[0.; 2]; 512],
+            &mut [[0.; 2]; 512],
+            None,
+            |_| true,
+            feed,
+        );
+        assert!(expected.iter().flatten().any(|v| v.abs() > 0.001));
+        let mut seen = 0;
+        for (_, (first, _), pair) in physical.placed().filter(|p| p.1.0 < 12) {
+            seen |= 1 << (first / 2);
+            if first == 0 {
+                assert!(
+                    pair.iter()
+                        .flatten()
+                        .zip(expected.iter().flatten())
+                        .all(|(a, b)| (a - b).abs() < 1e-6),
+                    "live bypass {off}"
+                );
+            } else {
+                assert!(pair.iter().all(|f| *f == [0.; 2]));
+            }
+        }
+        assert_eq!(seen, 0b11_1111);
     }
     let mut hardware = inline.for_width(Some(12)).prepare(&project)?;
     hardware.open_outputs(811);
