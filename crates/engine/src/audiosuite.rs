@@ -27,6 +27,48 @@ pub enum Pass {
     ClipByClip,
     /// The plug-in hears the selection in one go.
     Selection,
+    /// A selection-wide edit with no live insert.
+    Offline(Command),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Reverse,
+    RemoveDc,
+}
+impl Command {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Reverse => "Reverse",
+            Self::RemoveDc => "DC Offset Removal",
+        }
+    }
+    pub fn job(self) -> AudioSuite {
+        AudioSuite {
+            pass: Pass::Offline(self),
+            files: Files::Continuous,
+            ..AudioSuite::new("trim")
+        }
+    }
+    fn apply(self, audio: &mut [Frame]) {
+        match self {
+            Self::Reverse => audio.reverse(),
+            Self::RemoveDc if !audio.is_empty() => {
+                let mut means = [0f64; 2];
+                for frame in audio.iter() {
+                    for (sum, x) in means.iter_mut().zip(frame) {
+                        *sum += f64::from(*x);
+                    }
+                }
+                let bias = means.map(|sum| sum / audio.len() as f64);
+                for frame in audio {
+                    for (x, mean) in frame.iter_mut().zip(bias) {
+                        *x = (f64::from(*x) - mean) as f32;
+                    }
+                }
+            }
+            Self::RemoveDc => {}
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handles {
@@ -197,6 +239,14 @@ impl AudioSuite {
         }
     }
     fn check(&self, rate: u32) -> Result<&'static Spec> {
+        if let Pass::Offline(command) = self.pass
+            && *self != command.job()
+        {
+            return Err(
+                "Offline commands require one continuous selection without handles or effects"
+                    .into(),
+            );
+        }
         let spec = self.insert.spec().ok_or("choose a plug-in")?;
         if !suits(spec) {
             return Err(format!("{} does not work in AudioSuite", spec.name).into());
@@ -310,6 +360,9 @@ impl AudioSuite {
         progress: &Progress,
     ) -> Result<(Session, u64)> {
         super::render::whole(None, || {
+            if matches!(self.pass, Pass::Offline(_)) {
+                return Err("Render this offline command to hear it".into());
+            }
             self.preview_once(doc, project, pool, target, folder, progress)
         })
     }
@@ -1007,7 +1060,7 @@ impl<'a> Work<'a> {
             }
             inputs.push(lists);
         }
-        let sound = if self.job.pass == Pass::Selection {
+        let sound = if !alone {
             let mut lists = vec![Vec::new(); sides.len()];
             for piece in inputs {
                 for (list, clips) in lists.iter_mut().zip(piece) {
@@ -1120,6 +1173,11 @@ impl<'a> Work<'a> {
                 }
                 _ => audio = own,
             }
+        }
+        if let Pass::Offline(command) = self.job.pass {
+            command.apply(&mut audio);
+            share.at(1.)?;
+            return Ok(audio);
         }
         let mut key = None;
         if let Some(name) = &self.job.insert.key {
@@ -1279,7 +1337,10 @@ impl<'a> Work<'a> {
         temp.as_file().sync_all()?;
         let insert = &self.job.insert;
         let spec = insert.spec().ok_or("choose a plug-in")?;
-        let name = insert.foreign.as_ref().map_or(spec.name, |f| &f.name);
+        let name = match self.job.pass {
+            Pass::Offline(command) => command.title(),
+            _ => insert.foreign.as_ref().map_or(spec.name, |f| &f.name),
+        };
         let code = name.chars().take(60).filter(|c| c.is_alphanumeric());
         let code = code.collect::<String>();
         let stem = clip.stem_of(&clip.media);
