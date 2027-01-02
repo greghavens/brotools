@@ -14,7 +14,7 @@ mod tuner;
 pub(super) struct HostedEdit {
     effects: Vec<RetainedEffect>,
     trim: Option<(usize, usize, Arc<brotools_engine::plugins::Live>)>,
-    pair: Option<Box<ScalarPair>>,
+    scalar: Option<ScalarTail>,
     delay: usize,
 }
 impl HostedEdit {
@@ -98,10 +98,10 @@ impl HostedEdit {
     pub(super) fn independent(&self, player: &mut Player) -> bool {
         player.latency() == self.delay
             && self.effects.iter().all(RetainedEffect::independent)
-            && self.pair.as_ref().is_none_or(|pair| {
-                player.aligned_scalar_path(pair.track, pair.delay)
-                    && pair.matches(&pair.running)
-                    && pair.matches(&player.controls())
+            && self.scalar.as_ref().is_none_or(|tail| {
+                player.aligned_scalar_path(tail.track, tail.delay)
+                    && tail.matches(&tail.running)
+                    && tail.matches(&player.controls())
             })
             && self
                 .trim
@@ -110,25 +110,28 @@ impl HostedEdit {
     }
 }
 
-/// Neither processor needs an audio history. Validate both actual racks on
+/// Fixed scalars need no audio history. Validate both actual racks on
 /// the control thread, including the outgoing one after preparation.
-struct ScalarPair {
+struct ScalarTail {
     track: usize,
     delay: usize,
     first: usize,
     running: brotools_engine::plugins::Controls,
-    settings: [Insert; 2],
+    settings: Box<[Insert]>,
 }
-impl ScalarPair {
+impl ScalarTail {
     fn matches(&self, controls: &brotools_engine::plugins::Controls) -> bool {
-        let Some([Some(a), Some(b)]) = controls
+        let Some(tail) = controls
             .get(self.track)
             .and_then(|slots| slots.get(self.first..))
         else {
             return false;
         };
-        a.fixed_scalar_at(&self.settings[0], self.delay)
-            && b.fixed_scalar_at(&self.settings[1], self.delay)
+        tail.len() == self.settings.len()
+            && tail.iter().zip(&self.settings).all(|(slot, setting)| {
+                slot.as_ref()
+                    .is_some_and(|live| live.fixed_scalar_at(setting, self.delay))
+            })
     }
 }
 
@@ -821,7 +824,7 @@ impl Studio {
         let mut chain = HostedEdit {
             effects: Vec::new(),
             trim: None,
-            pair: None,
+            scalar: None,
             delay: 0,
         };
         let mut paths = 0;
@@ -856,15 +859,19 @@ impl Studio {
             }
             let delay = chain.retain(plugs, prefix)?;
             if same {
-                // A single Trim may carry automation. A pair must stay
-                // fixed on both sides, so no glide history needs copying.
-                if matches!(old,[i] if i.plugin!="trim") {
-                    return None;
-                }
-                if old.len() == 2 || old.first().is_some_and(Insert::is_ridden) {
+                // Only a single Trim may carry automation. Balance alone
+                // or paired with Trim must stay fixed on both players.
+                let scalar = match old {
+                    [] => false,
+                    [slot] if slot.plugin == "trim" => false,
+                    [slot] if slot.plugin == "balance" => true,
+                    [_, _] => true, // suffix verified both identities
+                    _ => return None,
+                };
+                if scalar || old.first().is_some_and(Insert::is_ridden) {
                     // A moving Trim's read tick is copied at entry. A pad
                     // after it would still contain the wrong history.
-                    if (old.len() == 1 && play.linear_delay != Some(delay))
+                    if (!scalar && play.linear_delay != Some(delay))
                         || self.looped(self.cursor).is_some()
                         || t.props.automation.mode != brotools_engine::AutomationMode::Read
                         || after.props.automation.mode != brotools_engine::AutomationMode::Read
@@ -875,18 +882,18 @@ impl Studio {
                     {
                         return None;
                     }
-                    if let [a, b] = old {
-                        let pair = Box::new(ScalarPair {
+                    if scalar {
+                        let tail = ScalarTail {
                             track: n,
                             delay,
                             first: count,
                             running: play.inserts.clone(),
-                            settings: [a.clone(), b.clone()],
-                        });
-                        if !pair.matches(&pair.running) {
+                            settings: old.into(),
+                        };
+                        if !tail.matches(&tail.running) {
                             return None;
                         }
-                        chain.pair = Some(pair);
+                        chain.scalar = Some(tail);
                     } else {
                         let active = play.inserts.get(n)?.get(count)?.as_ref()?;
                         chain.trim = Some((n, count, active.clone()));
@@ -904,9 +911,9 @@ impl Studio {
                 changed = true;
             }
         }
-        // A fixed pair can be on either path. Compare the outgoing
+        // A fixed scalar tail can be on either path. Compare the outgoing
         // mix with the maximum after checking both hosted prefixes.
-        if chain.pair.is_some() && play.linear_delay != Some(chain.delay) {
+        if chain.scalar.is_some() && play.linear_delay != Some(chain.delay) {
             return None;
         }
         changed.then_some(chain)
