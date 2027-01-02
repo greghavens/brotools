@@ -864,7 +864,7 @@ impl Studio {
             return;
         }
         let Some(doc) = &self.doc else { return };
-        let offered = doc.mix_sources();
+        let offered = doc.bounce_sources();
         let mut old = std::mem::take(&mut self.freezer.sources);
         if self.freezer.mixed != self.path {
             self.freezer.mixed.clone_from(&self.path);
@@ -1569,8 +1569,20 @@ impl Freezer {
         });
         self.location(ui);
         ui.add_space(4.);
-        ui.checkbox(&mut self.mix.stems, "Stems: One File per Track")
-            .on_hover_text("Writes each track that plays or sends into a source by itself");
+        if self.sources.iter().any(|s| {
+            matches!(
+                s.0,
+                MixSource::OutputSpeaker(..) | MixSource::BusSpeaker(..)
+            )
+        }) {
+            self.mix.stems = false;
+            ui.label(
+                "Each selected speaker prints one mono file. Select complete paths for stems.",
+            );
+        } else {
+            ui.checkbox(&mut self.mix.stems, "Stems: One File per Track")
+                .on_hover_text("Writes each track that plays or sends into a source by itself");
+        }
         if self.mix.flac {
             self.listening = None;
         } else {
@@ -1730,8 +1742,13 @@ fn source_rows(ui: &mut egui::Ui, sources: &mut Vec<Source>, offered: &[Source])
                 .width(170.)
                 .selected_text(&own.1)
                 .show_ui(ui, |ui| {
-                    for (bus, title) in [(false, "Output"), (true, "Bus")] {
-                        let is = |s: &Source| matches!(s.0, MixSource::Bus(_)) == bus;
+                    for title in ["Output", "Bus", "Output speakers", "Bus speakers"] {
+                        let is = |s: &Source| match s.0 {
+                            MixSource::Master|MixSource::Output(_) => "Output",
+                            MixSource::Bus(_) => "Bus",
+                            MixSource::OutputSpeaker(..) => "Output speakers",
+                            MixSource::BusSpeaker(..) => "Bus speakers",
+                        }==title;
                         let all = offered.iter().filter(|o| is(o));
                         let mut all = all.filter(|o| *o == own || rest.contains(o)).peekable();
                         if all.peek().is_some() {
