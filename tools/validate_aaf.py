@@ -153,7 +153,7 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
                 nested.segment = child.create_source_clip(nested.slot_id, start=0, length=5)
             master, slot = child, nested
 
-        if issue in ("nested", "nested_sequence", "disconnected", "nested_cycle", "two_roots"):
+        if issue in ("nested", "nested_sequence", "bad_nested_length", "disconnected", "nested_cycle", "two_roots"):
             comp.usage = "Usage_TopLevel"
             child = f.create.CompositionMob("Phrase")
             child.usage = "Usage_SubClip"
@@ -165,9 +165,11 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
             f.content.mobs.append(lower)
             layer = lower.create_sound_slot(48000)
             ref = child.create_source_clip(trimmed.slot_id, start=0, length=5)
-            if issue == "nested_sequence":
-                layer.segment.components.append(ref)
-                layer.segment.length = 5
+            if issue in ("nested_sequence", "bad_nested_length"):
+                layer.segment.components.append(child.create_source_clip(trimmed.slot_id, start=0, length=2))
+                layer.segment.components.append(f.create.Filler("sound", 1))
+                layer.segment.components.append(child.create_source_clip(trimmed.slot_id, start=3, length=2))
+                layer.segment.length = 6 if issue == "bad_nested_length" else 5
             else:
                 layer.segment = ref
             if issue == "nested_cycle":
@@ -266,6 +268,8 @@ class RoundTrip(unittest.TestCase):
             for width, floating in ((2, False), (3, False), (4, False), (4, True)):
                 with self.subTest(linked=linked, swapped=width, floating=floating), tempfile.TemporaryDirectory() as directory:
                     self.verify(Path(directory), linked, 2, width, riff=floating, form="reversed")
+            with self.subTest(linked=linked, sequence=True), tempfile.TemporaryDirectory() as directory:
+                self.verify(Path(directory), linked, 2, 2, form="nested_sequence")
             for form in ("aiff", "aifc"):
                 with self.subTest(linked=linked, form=form), tempfile.TemporaryDirectory() as directory:
                     self.verify(Path(directory), linked, 2, 2, form=form)
@@ -318,8 +322,11 @@ class RoundTrip(unittest.TestCase):
             self.assertIn("Chœur (physical track 2)", str(report["warnings"]))
             self.assertIn("split stereo", str(report["warnings"]))
         self.assertEqual([t["name"] for t in doc["tracks"]], ["Chœur", "Double"])
+        events = [(3, 2 + trimmed, 3), (6, 1 + trimmed, 1)]
+        if form == "nested_sequence":
+            events = [(3, 3, 1), (5, 5, 1), (6, 2, 1)]
         self.assertEqual([(c["start"], c["offset"], c["frames"])
-                          for c in doc["tracks"][0]["clips"]], [(3, 2 + trimmed, 3), (6, 1 + trimmed, 1)])
+                          for c in doc["tracks"][0]["clips"]], events)
         output = root / "render.wav"
         result = run("render", project, output)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -337,6 +344,8 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(samples, [(lft / 16, rgt / 16) for lft, rgt in pairs])
             return
         expected = [3, 4, 5, 10, 5, 6, 3, 0, 0] if trimmed else [2, 3, 4, 8, 4, 5, 2, 0, 0]
+        if form == "nested_sequence":
+            expected = [3, 4, 0, 10, 0, 6, 3, 0, 0]
         self.assertEqual(samples, [(v / 16, (v if channels == 1 else -v) / 16)
                                    for v in expected])
 
@@ -351,7 +360,7 @@ class RoundTrip(unittest.TestCase):
             ("orphan", "top-level timeline"), ("orphan_subclip", "top-level timeline"),
             ("multiple", "multiple AAF audio compositions"),
             ("disconnected", "disconnected timeline"), ("two_roots", "multiple AAF"),
-            ("nested_cycle", "cyclic AAF"), ("nested_sequence", "nested AAF"),
+            ("nested_cycle", "cyclic AAF"), ("bad_nested_length", "nested AAF"),
             ("chain_range", "exceeds source slot"), ("cycle", "cyclic AAF source"),
             ("fade", "clip fades"), ("rate", "mixed AAF edit rates"),
             ("fractional_start", "fractional"), ("fractional_trim", "fractional"),
