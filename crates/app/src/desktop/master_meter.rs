@@ -329,12 +329,7 @@ impl Studio {
         if let Some(view) = panel.worker.as_ref().map(|w| w.display.clone())
             && let Ok(mut meter) = view.try_lock()
         {
-            assert_eq!(panel.disconnected_status(), "Waiting for the master output");
             panel.read(&mut meter);
-            assert_eq!(
-                panel.disconnected_status(),
-                "Output closed · showing history"
-            );
         }
         ctx.request_repaint_after(Duration::from_millis(40));
         let shell = window::Shell {
@@ -359,7 +354,12 @@ fn sample_and_reconstructed_events_use_the_same_offset() -> Result<()> {
         offset: 48000,
         ..Default::default()
     };
+    assert_eq!(panel.disconnected_status(), "Waiting for the master output");
     panel.read(&mut meter);
+    assert_eq!(
+        panel.disconnected_status(),
+        "Output closed · showing history"
+    );
     assert!(panel.export().contains("Sample\tR\t48000\t48002\t"));
     assert!(panel.export().contains("Oversampled\tR\t48000\t"));
     assert_eq!(panel.time(1, 8), "48000.125");
