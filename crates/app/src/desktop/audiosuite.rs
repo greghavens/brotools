@@ -1129,7 +1129,6 @@ impl Studio {
         };
         if *last != source
             || old.sha256.as_ref() != Some(digest)
-            || old.offset != 0
             || old.right.is_some()
             || self.history.is_open()
             || self
@@ -1160,20 +1159,55 @@ impl Studio {
                 return Err("Overwrite requires writable WAV prints up to 32 MiB".into());
             }
             let reader = open_audio(path)?;
-            if u64::from(reader.duration()) != old.frames {
-                return Err(no.into());
-            }
-            Ok(reader.spec())
+            Ok((reader.spec(), u64::from(reader.duration())))
         };
-        if check(&source)? != check(printed)? {
+        let (spec, total) = check(&source)?;
+        if old
+            .offset
+            .checked_add(old.frames)
+            .is_none_or(|end| end > total)
+            || check(printed)? != (spec, old.frames)
+        {
             return Err("Overwrite requires the same channel and sample format".into());
         }
         let original = std::fs::read(&source)?;
         let replacement = std::fs::read(printed)?;
-        let hash = sha256(&replacement);
-        if sha256(&original) != *digest || new.sha256.as_ref() != Some(&hash) {
+        if sha256(&original) != *digest || new.sha256.as_ref() != Some(&sha256(&replacement)) {
             return Err("Audio changed on disk during rendering".into());
         }
+        let replacement = if total == old.frames {
+            replacement
+        } else {
+            // Preserve the original header and both handles. Only use contiguous,
+            // byte-aligned sample data ending exactly at the end of each print.
+            let samples = |bytes: &[u8], frames: u64| -> Result<usize> {
+                let reader = hound::WavReader::new(std::io::Cursor::new(bytes))?;
+                if reader.spec() != spec
+                    || u64::from(reader.duration()) != frames
+                    || !matches!(spec.bits_per_sample, 16 | 24 | 32)
+                {
+                    return Err(no.into());
+                }
+                let at = usize::try_from(reader.into_inner().position())?;
+                let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
+                if at + usize::try_from(frames)? * stride != bytes.len() {
+                    return Err(no.into());
+                }
+                Ok(at)
+            };
+            let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
+            let at = samples(&original, total)? + usize::try_from(old.offset)? * stride;
+            let data = &replacement[samples(&replacement, old.frames)?..];
+            let mut patched = original.clone();
+            patched
+                .get_mut(at..at + data.len())
+                .ok_or(no)?
+                .copy_from_slice(data);
+            new.offset = old.offset;
+            patched
+        };
+        let hash = sha256(&replacement);
+        new.sha256 = Some(hash.clone());
         let prompt = format!(
             "Replace {}? Other sessions using this file may need relinking. A WAV backup will be kept. Undo plays the backup and leaves the replacement on disk.",
             source.display()
