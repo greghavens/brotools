@@ -1817,6 +1817,7 @@ fn instrument_tracks_go_along_in_an_export() {
     }
     for reason in [
         "late start",
+        "late point",
         "different tempo",
         "continuous",
         "long end",
@@ -1826,6 +1827,7 @@ fn instrument_tracks_go_along_in_an_export() {
         let events = Arc::make_mut(&mut refused.tracks[0].midi.as_mut().unwrap().events);
         match reason {
             "late start" => Arc::make_mut(refused.song.as_mut().unwrap()).start = 1,
+            "late point" => Arc::make_mut(refused.song.as_mut().unwrap()).events[0].tick = 1,
             "long end" => events.last_mut().unwrap().tick += 3,
             "off grid" => events[5].tick += 1,
             _ => {
@@ -1838,6 +1840,14 @@ fn instrument_tracks_go_along_in_an_export() {
         let target = dir.path().join(reason);
         let made = export(&refused, (&project, &MediaPool::default()), &target).unwrap();
         assert!(made.missing.iter().any(|(name, _)| name == "Keys"));
+        if reason == "late point" {
+            assert!(made.missing.iter().any(|(name, issues)| {
+                name == "Session"
+                    && issues
+                        .iter()
+                        .any(|s| s.contains("first tempo point is after tick zero"))
+            }));
+        }
         if reason == "late start" {
             assert!(made.missing.iter().any(|(name, issues)| {
                 name == "Session"
