@@ -857,8 +857,7 @@ impl crate::Player {
         slots: &[(usize, Arc<plugins::Live>)],
     ) -> bool {
         if !matches!(slots.len(), 1 | 2)
-            || !slots.is_sorted_by_key(|(slot, _)| *slot)
-            || slots.len() == 2 && slots[0].0 == slots[1].0
+            || slots.windows(2).any(|pair| pair[0].0 >= pair[1].0)
             || !self.aligned_scalar_path(track, delay)
         {
             return false;
