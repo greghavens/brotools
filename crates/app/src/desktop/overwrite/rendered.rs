@@ -818,6 +818,72 @@ impl Rendered {
         drop(pending_group);
         assert!(!path.exists());
 
+        // The second lane uses the whole render, the first two trims.
+        let mut multi = grouped.clone();
+        multi.ungroup_clips(&key, true)?;
+        let peer = multi.tracks.len();
+        let mut track = Track::auxiliary("Second render".into());
+        track.routing.auxiliary = false;
+        track.props.elastic = multi.tracks[2].props.elastic;
+        track.clips.push(before.tracks[2].clips[0].clone());
+        multi.tracks.push(track);
+        multi.group_clips(&[2, peer].into(), span.clone(), Some("Aligned renders"))?;
+        let all = multi.whole_clips(&key)?;
+        assert_eq!(all.len(), 3);
+        let pending = prepare(multi.clone());
+        assert_eq!(pending.changes.len(), 3);
+        assert_eq!(pending.files.len(), 1);
+        let file = pending.files[0].to_path_buf();
+        let mut edited = multi.clone();
+        assert!(pending.stage(&mut edited, &inside)?);
+        assert_eq!(edited.whole_clips(&key)?, all);
+        for (t, i) in all {
+            let c = &edited.tracks[t].clips[i];
+            let prior = &multi.tracks[t].clips[i];
+            assert_ne!(c.media, prior.media);
+            assert_eq!(c.media, edited.tracks[2].clips[0].media);
+            assert_eq!(c.props.warp.as_ref().unwrap().media, fresh.media);
+            assert_eq!(c.props.groups, prior.props.groups);
+            assert_eq!(
+                (c.start, c.frames, c.offset),
+                (prior.start, prior.frames, prior.offset)
+            );
+        }
+        edited.audition(project, &mut MediaPool::default())?;
+        for kind in 0..7 {
+            let mut stale = multi.clone();
+            let inner = stale.tracks[2].clips[0].props.groups[1].id;
+            let row = &mut stale.tracks[peer];
+            match kind {
+                0 => row.props.hidden = true,
+                1 => row.clips[0].props.lock.edit = true,
+                2 => row.clips[0].props.warp.as_mut().unwrap().cents += 1,
+                3 => row.clips[0].props.groups[1].id = inner,
+                4 => row.clips[0].frames -= 1,
+                5 => row.clips.push(row.clips[0].clone()),
+                _ => {
+                    row.props.groups.insert(1);
+                }
+            }
+            let prior = stale.clone();
+            assert!(pending.stage(&mut stale, &inside).is_err());
+            assert_eq!(prior, stale);
+            let skipped = prepare(stale);
+            assert!(
+                skipped.issue.is_none() && skipped.files.is_empty() && skipped.changes.is_empty()
+            );
+        }
+        let busy = Self::prepare(
+            multi,
+            &woven,
+            &[1, peer].into(),
+            project,
+            &Reserved::default(),
+        );
+        assert!(busy.issue.is_none() && busy.files.is_empty() && busy.changes.is_empty());
+        drop(pending);
+        assert!(!file.exists());
+
         let mut inactive = grouped.clone();
         inactive.new_playlists(&[2].into(), None, false)?;
         let lists = inactive.playlists(2);
