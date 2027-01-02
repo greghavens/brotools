@@ -392,8 +392,6 @@ fn discard(files: &[PathBuf]) {
         let _ = std::fs::remove_file(file);
     }
 }
-/// Where this clip is among the clips after a render: itself, or else the print
-/// that has taken its place. Of clips that are all alike one is gone then.
 /// Range of contiguous sample bytes, excluding chunk padding and later metadata.
 fn print_samples(
     bytes: &[u8],
@@ -418,6 +416,8 @@ fn print_samples(
     Ok(start..end)
 }
 
+/// Where this clip is among the clips after a render: itself, or else the print
+/// that has taken its place. Of clips that are all alike one is gone then.
 fn successor(
     old: &brotools_engine::Clip,
     before: &[brotools_engine::Clip],
