@@ -234,6 +234,8 @@ fn single_choices_are_kept_and_count_at_once() -> Result<()> {
         compensate_inputs: false,
         copies: true,
         quality: brotools_engine::Quality::Best,
+        tce_shift: true,
+        tce_mode: brotools_engine::Elastic::Rhythmic,
         tips: false,
         latch: false,
         undo: 2,
