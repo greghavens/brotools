@@ -200,9 +200,6 @@ impl Reader<'_> {
         }
         on
     }
-    fn on(&mut self, id: &str) -> bool {
-        self.switch(id) == Some(true)
-    }
     /// Turns a control on if all of these are. Without them it keeps its default.
     fn both(&mut self, ids: [&str; 2], control: &str) -> Option<bool> {
         let on = self.all(ids)?;
@@ -486,8 +483,18 @@ fn channel_strip(r: &mut Reader) {
         ("d_EQ High Q", "hf_q", 1.),
         ("l_EQ High Type", "hf_type", 1.),
     ]);
-    if r.on("l_Fader Volume On/Off") {
-        r.copy(&[("d_Fader Volume", "output", 1.)]);
+    // The saved level is useful even when the fader is disabled.
+    // Without a valid enable flag we cannot safely apply that level.
+    match r.get("l_Fader Volume On/Off") {
+        Some(enabled @ (0. | 1.)) => {
+            r.put("fader_on", enabled);
+            if let Some(level) = r.get("d_Fader Volume") {
+                r.put("output", level);
+            } else if enabled == 1. {
+                r.unread.push("d_Fader Volume".into());
+            }
+        }
+        _ => r.unread.push("Fader Volume On/Off".into()),
     }
     r.both(["l_Dynamics On/Off", "l_Cmp In/Out"], "comp_on");
     // A ratio of one leaves the audio alone, so its other controls do not matter.
@@ -506,7 +513,6 @@ fn channel_strip(r: &mut Reader) {
             ("d_Exp Threshold", "gate_threshold", 1.),
             ("d_Exp Depth", "gate_range", 1.),
         ]);
-        r.expect("d_Exp Hysteresis", "Exp Hysteresis", 0.);
     } else if expand == Some(false) {
         r.skip(&[
             "d_Exp Ratio",
@@ -516,8 +522,16 @@ fn channel_strip(r: &mut Reader) {
             "d_Exp Hold Time",
             "d_Exp Threshold",
             "d_Exp Depth",
-            "d_Exp Hysteresis",
         ]);
+    }
+    if let Some(hysteresis) = r.get("d_Exp Hysteresis") {
+        r.put("gate_hysteresis", hysteresis);
+    }
+    if let Some(listen) = r.get("l_Sc Listen In/Out") {
+        match listen {
+            0. | 1. => r.put("key_listen", listen),
+            _ => r.unread.push("Sc Listen In/Out".into()),
+        }
     }
     for (id, control) in [
         ("l_EQ Low In/Out", "lf_on"),
@@ -546,7 +560,6 @@ fn channel_strip(r: &mut Reader) {
         "EQ High",
         "Filter 1",
         "Filter 2",
-        "Sc",
     ] {
         let name = format!("{part} Listen In/Out");
         r.expect(&format!("l_{name}"), &name, 0.);
@@ -561,8 +574,11 @@ fn channel_strip(r: &mut Reader) {
         "l_Dynamics Range",
         "l_Dynamics Reveal",
     ]);
-    if r.switch("l_Sc Filter In/Out") == Some(false) {
-        r.skip(&["l_Sc Filter Type"]);
+    match r.switch("l_Sc Filter In/Out") {
+        Some(false) => r.skip(&["l_Sc Filter Type"]),
+        // Even at its resting frequency an enabled filter affects the key.
+        Some(true) => r.unread.push("Sc Filter In/Out".into()),
+        None => {}
     }
     let mut used = [false; 2];
     for (n, on) in ["1", "2"].into_iter().zip(filters) {
@@ -1495,6 +1511,46 @@ mod tests {
     }
     fn told(unread: &[String], name: &str) -> bool {
         unread.iter().any(|u| u == name)
+    }
+    #[test]
+    fn channel_strip_keeps_disabled_volume_hysteresis_and_listen() {
+        let mut strip = stand_in(PTX_MAKER, "ChSt");
+        let saved = slot(&[
+            ("l_Fader Volume On/Off", 0.),
+            ("d_Fader Volume", -7.),
+            ("l_Dynamics On/Off", 1.),
+            ("l_Exp In/Out", 1.),
+            ("d_Exp Ratio", 100.),
+            ("d_Exp Hysteresis", 9.),
+            ("l_Sc Listen In/Out", 1.),
+            ("l_Sc Source", 7.),
+            ("l_Sc Filter In/Out", 1.),
+            ("d_Sc Filter Frequency", 20.),
+            ("l_Fader Volume Pre/Post", 1.),
+        ]);
+        let unread = apply(&saved, &mut strip);
+        for (name, value) in [
+            ("fader_on", 0.),
+            ("output", -7.),
+            ("gate_hysteresis", 9.),
+            ("key_listen", 1.),
+        ] {
+            near(&strip, name, value);
+        }
+        for name in ["Sc Source", "Fader Volume Pre/Post", "Sc Filter In/Out"] {
+            assert!(told(&unread, name));
+        }
+        for name in ["Fader Volume On/Off", "Exp Hysteresis", "Sc Listen In/Out"] {
+            assert!(!told(&unread, name));
+        }
+        let mut incomplete = stand_in(PTX_MAKER, "ChSt");
+        let missing = apply(
+            &slot(&[("d_Fader Volume", -8.), ("l_Sc Listen In/Out", 2.)]),
+            &mut incomplete,
+        );
+        assert!(told(&missing, "Fader Volume On/Off") && told(&missing, "Sc Listen In/Out"));
+        near(&incomplete, "output", 0.);
+        near(&incomplete, "key_listen", 0.);
     }
     #[test]
     fn a_hall_reads_seconds_meters_and_reflections() {
