@@ -1399,6 +1399,34 @@ fn strips_know_all_playlists_of_their_track() {
     for more in [[("Keys", 2), ("Mono", 2)], [("Bass", 2), ("Wide", 2)]] {
         let (song, raw) = song(&several(&more));
         let (mut now, original) = song.open();
+        let find = |name: &str| now.tracks.iter().position(|t| t.name == name).unwrap();
+        let (main, alt) = (find(more[0].0), find("Old notes"));
+        let other = find(if more[0].0 == "Keys" { "Bass" } else { "Keys" });
+        assert!(original.switch_instrument(&mut now, other, alt).is_err());
+        let events = &mut now.tracks[alt].midi.as_mut().unwrap().events;
+        for event in std::sync::Arc::make_mut(events) {
+            if matches!(event.status >> 4, 8 | 9) {
+                event.data[0] ^= 1;
+            }
+        }
+        let before = now.clone();
+        let keys = |t: &brotools_engine::Track| {
+            t.midi
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.status >> 4 == 9)
+                .map(|e| e.data[0])
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(keys(&before.tracks[alt]), keys(&before.tracks[main]));
+        original.switch_instrument(&mut now, main, alt).unwrap();
+        assert_eq!(keys(&now.tracks[main]), keys(&before.tracks[alt]));
+        assert!(now.tracks[alt].mute);
+        original.switch_instrument(&mut now, alt, main).unwrap();
+        assert_eq!(now, before);
+        let (mut now, original) = song.open();
         put(&mut now, &["Bass", "Wide", "Hall", "Keys", "Mono"]);
         let out = original.rewrite(&now).unwrap();
         assert_eq!(out.missing, Vec::<String>::new());

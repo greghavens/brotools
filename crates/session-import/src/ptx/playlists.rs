@@ -70,6 +70,38 @@ fn owners(raw: &[u8], doc: &Document) -> (Vec<Owner>, BTreeMap<u64, String>) {
     }
     (out, parents)
 }
+pub(super) fn instrument_pair(raw: &[u8], a: u64, b: u64) -> Result<()> {
+    let doc = Document::decode(raw)?;
+    let container = Container::parse(raw)?;
+    let numbers = Numbers::for_playlists(&container, &doc)?;
+    let mixer = doc
+        .mixer
+        .as_ref()
+        .ok()
+        .and_then(|m| m.as_ref())
+        .ok_or("missing instrument mixer")?;
+    let instruments = mixer
+        .strips
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.kind == Kind::Instrument);
+    let count = instruments.clone().count();
+    let mut pairs = Vec::new();
+    for (row, (strip, _)) in instruments.enumerate() {
+        let main = origin(Origin::Midi, row);
+        for other in numbers.others(strip) {
+            let alt = origin(Origin::Midi, other);
+            if other >= count && other < doc.midi_playlists.len() && (alt == a || alt == b) {
+                pairs.push((main, alt));
+            }
+        }
+    }
+    if pairs.as_slice() == [(a, b)] || pairs.as_slice() == [(b, a)] {
+        Ok(())
+    } else {
+        Err("select one instrument and its verified alternate playlist".into())
+    }
+}
 fn at(session: &Session, origins: &[u64]) -> Option<usize> {
     let own = |t: &brotools_engine::Track| t.origin.is_some_and(|o| origins.contains(&o));
     session.tracks.iter().position(own)

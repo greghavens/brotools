@@ -337,6 +337,75 @@ impl Original {
             ..Self::new(path, raw, None, project)
         }
     }
+    /// Exchange the performances, never strip identity, patches or conductor events.
+    pub fn switch_instrument(&self, doc: &mut Session, a: usize, b: usize) -> Result<()> {
+        let origin = |i: usize| -> Result<u64> {
+            let t = doc.tracks.get(i).ok_or("missing instrument")?;
+            let id = t.origin.ok_or("not an imported instrument")?;
+            if t.frozen.is_some()
+                || t.midi.is_none()
+                || !t.clips.is_empty()
+                || t.props.note_clips
+                || doc
+                    .tracks
+                    .iter()
+                    .filter(|other| other.origin == Some(id))
+                    .count()
+                    != 1
+            {
+                return Err(
+                    "select two unique unfrozen instrument rows without MIDI clip edits".into(),
+                );
+            }
+            Ok(id)
+        };
+        super::playlists::instrument_pair(&self.raw, origin(a)?, origin(b)?)?;
+        let [first, second] = doc
+            .tracks
+            .get_disjoint_mut([a, b])
+            .map_err(|_| "select two different tracks")?;
+        let first = first.midi.as_mut().ok_or("missing MIDI")?;
+        let second = second.midi.as_mut().ok_or("missing MIDI")?;
+        if first.ppq != second.ppq || first.format != second.format {
+            return Err("the MIDI clocks differ".into());
+        }
+        use brotools_engine::midi::{Event, MidiTrack};
+        let combine = |own: &MidiTrack, other: &MidiTrack| -> Result<Arc<Vec<Event>>> {
+            let mut events = own
+                .events
+                .iter()
+                .filter(|e| e.meta.is_some() && e.meta != Some(47))
+                .cloned()
+                .collect::<Vec<_>>();
+            for event in other.events.iter().filter(|e| e.meta.is_none()) {
+                if !matches!(event.status >> 4, 8 | 9 | 11) {
+                    return Err("unsupported instrument playlist events".into());
+                }
+                events.push(event.clone());
+            }
+            events.sort_by_key(|e| e.tick);
+            let mut end = other
+                .events
+                .last()
+                .filter(|e| e.meta == Some(47))
+                .cloned()
+                .ok_or("missing MIDI end")?;
+            // PTX import ends each sheet on its last event. A later tempo
+            // change belongs to the conductor, never to the exchanged take.
+            if end.tick != other.events.iter().rev().nth(1).map_or(0, |e| e.tick) {
+                return Err("a custom MIDI end cannot be exchanged".into());
+            }
+            end.tick = events.last().map_or(0, |e| e.tick);
+            events.push(end);
+            Ok(Arc::new(events))
+        };
+        let left = combine(first, second)?;
+        let right = combine(second, first)?;
+        first.events = left;
+        second.events = right;
+        Ok(())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
