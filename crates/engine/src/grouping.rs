@@ -194,6 +194,8 @@ impl Group {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Grouping {
+    #[serde(skip_serializing_if = "crate::saturation::Master::is_plain")]
+    pub saturation: crate::saturation::Master,
     /// By number. The All group is listed once it was changed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
@@ -280,6 +282,7 @@ impl Default for Grouping {
     fn default() -> Self {
         use Attribute::*;
         Self {
+            saturation: Default::default(),
             groups: vec![],
             globals: BTreeSet::from([Volume, Mute, Solo, AutomationMode]),
             suspended: false,
@@ -316,6 +319,7 @@ impl Grouping {
         if let Some(saved) = &self.beat_collection {
             saved.validate()?;
         }
+        self.saturation.validate()?;
         self.manual_tempo.validate()?;
         if self.film.rate.drops() {
             return Err("Feet+Frames needs a continuous count of film frames".into());

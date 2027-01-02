@@ -53,6 +53,7 @@ struct Strip {
     places: [AtomicU64; 2],
     /// Loudest samples since the last look, ahead of the fader and behind it.
     peaks: [[AtomicU32; 2]; 2],
+    saturation: AtomicU32,
     /// Tells what was set last from what was before, if anybody asks.
     mark: AtomicU64,
     /// The mark that is heard, and the frame and turn of the loop since when.
@@ -107,6 +108,7 @@ impl Mixer {
         };
         let strip = |(t, asleep): (&Track, bool)| {
             Arc::new(Strip {
+                saturation: Default::default(),
                 taps: t.routing.sends.iter().map(tap).collect(),
                 placed: t.pan.is_some(),
                 asleep,
@@ -322,6 +324,16 @@ impl Mixer {
         for (to, from) in all.zip(taken.into_iter().flatten()) {
             to.store(from, Relaxed);
         }
+    }
+    /// Mean absolute change per sample on both sides of the last metered block.
+    /// Returns zero until another block arrives.
+    pub fn take_saturation(&self, i: usize) -> f32 {
+        self.0.get(i).map_or(0., |strip| {
+            f32::from_bits(strip.saturation.swap(0, Relaxed))
+        })
+    }
+    pub(super) fn show_saturation(&self, i: usize, amount: f32) {
+        self.0[i].saturation.store(amount.to_bits(), Relaxed);
     }
     /// Called while the device plays. Peaks are magnitudes, and the bits of
     /// those sort like the numbers.

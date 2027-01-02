@@ -439,6 +439,19 @@ impl Session {
         doc.minimum_frames = Some(end);
         doc.locations.clear();
         let needed = doc.feeding(job, true);
+        // A print can stop at any insert, and its result may re-enter the
+        // strip. Until that boundary is represented, avoid losing the color
+        // or applying it twice. Check actual dependencies, including keys.
+        for &i in &needed {
+            let source = &self.tracks[i];
+            if !doc.tracks[i].routing.frozen
+                && !doc.tracks[i].routing.shut
+                && self.is_active(i)
+                && self.grouping.saturation.active(source)
+            {
+                return Err(format!("Bypass Mixer Saturation on {} before printing individual tracks, or bounce the mix to include its sound",source.name).into());
+            }
+        }
         let taken = |name: &str| doc.tracks.iter().any(|t| t.name == name);
         let mut names = (0..).map(|n| format!("elsewhere {n}"));
         let nowhere = names.find(|n| !taken(n)).ok_or("no name left")?;

@@ -117,6 +117,7 @@ mod restore;
 pub use restore::Performed;
 mod safe;
 pub use safe::Part;
+pub mod saturation;
 mod schedule;
 mod scrub;
 pub mod shared;
@@ -589,11 +590,12 @@ impl Session {
             player.score = midi::Score::compile(self)?;
             return Ok(player);
         }
-        let (mut graph, controls) = routing::Graph::compile(
+        let (mut graph, controls) = routing::Graph::with_saturation(
             &self.tracks,
             false,
             self.sample_rate,
             self.grouping.uncompensated,
+            self.grouping.saturation,
         )?;
         if let Some(graph) = &mut graph {
             graph.place_outputs(&self.outputs);

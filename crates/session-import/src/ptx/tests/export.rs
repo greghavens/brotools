@@ -79,6 +79,9 @@ fn a_session_becomes_a_new_ptx_session() {
     let mut annotated = now.clone();
     annotated.grouping.project_notes = "Keep this in the native session".into();
     annotated.grouping.film.offset = -16;
+    annotated.grouping.saturation.enabled = true;
+    annotated.grouping.saturation.drive = -60;
+    annotated.tracks[2].props.saturation.pre = true;
     annotated.tracks[2].props.automation.suspended.volume = true;
     annotated.tracks[2].clips[0].props.effects = Some(Default::default());
     annotated.tracks[2].set_trim_points(
@@ -96,8 +99,10 @@ fn a_session_becomes_a_new_ptx_session() {
             "Session".into(),
             vec![
                 "Clip Effects on Quiet (render first to include the sound)".into(),
+                "Mixer Saturation placement and bypass on Quiet".into(),
                 "Separate Trim automation on Quiet (coalesced)".into(),
                 "Suspended automation lanes on Quiet".into(),
+                "Mixer Saturation master settings and processing (bounce the mix to include the sound)".into(),
                 "Project Notes".into(),
                 "Feet+Frames rate and offset".into()
             ]
@@ -105,6 +110,9 @@ fn a_session_becomes_a_new_ptx_session() {
     );
     drop(staged);
     assert_eq!(annotated.grouping.film.offset, -16);
+    assert!(annotated.tracks[2].props.saturation.pre);
+    assert!(annotated.grouping.saturation.enabled);
+    assert_eq!(annotated.grouping.saturation.drive, -60);
     assert!(annotated.tracks[2].suspended().volume);
     assert!(annotated.tracks[2].has_trim());
     assert!(annotated.tracks[2].clips[0].props.effects.is_some());

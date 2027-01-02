@@ -532,6 +532,21 @@ fn long_playlists_are_saved_quickly() {
 #[test]
 fn track_state_the_format_does_not_get_is_reported() {
     let mut desk = Desk::new(&sample());
+    desk.now.grouping.saturation.enabled = true;
+    desk.now.grouping.saturation.drive = 75;
+    desk.track("Mono").props.saturation.bypass = true;
+    let (saved, lost) = desk.save();
+    assert_eq!(saved, desk.raw);
+    assert_eq!(
+        lost,
+        [
+            "Mixer Saturation placement and bypass on Mono",
+            "Mixer Saturation master settings and processing (bounce the mix to include the sound)",
+        ]
+    );
+    assert!(desk.track("Mono").props.saturation.bypass);
+    assert_eq!(desk.now.grouping.saturation.drive, 75);
+    let mut desk = Desk::new(&sample());
     desk.track("Mono").props.hidden = true;
     let group = brotools_engine::Group::new(1, "Kit");
     desk.now.grouping.groups.push(group);

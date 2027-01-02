@@ -149,6 +149,11 @@ impl Session {
             // Who plays by hand is told where the controls are.
             strip.inserts.iter_mut().for_each(|i| i.calm());
             strip.props.mark = track.props.mark;
+            strip.props.saturation = track.props.saturation;
+            // A MIDI track without a live input can lose its MIDI here.
+            if track.kind() != crate::Kind::Audio || !reached.contains(&i) {
+                strip.props.saturation.bypass = true;
+            }
             strip.props.delay = track.props.delay;
             strip.routing.frozen = track.frozen.is_some();
             if !reached.contains(&i) || strip.routing.frozen {
@@ -167,6 +172,7 @@ impl Session {
             locations: vec![],
             grouping: Box::new(super::Grouping {
                 listen: self.grouping.listen.clone(),
+                saturation: self.grouping.saturation,
                 uncompensated: self.grouping.uncompensated,
                 ..Default::default()
             }),
@@ -207,7 +213,7 @@ impl Session {
     /// such as levels, pans and most of what plug-ins are set to.
     pub fn same_strips(&self, other: &Self) -> BTreeSet<usize> {
         let whole = |d: &Self| (d.sample_rate, d.tracks.len(), d.is_compensated());
-        if whole(self) != whole(other) {
+        if whole(self) != whole(other) || self.grouping.saturation != other.grouping.saturation {
             return BTreeSet::new();
         }
         let pan = |p: Option<super::Pan>| p.map(|p| (p.center, p.right.is_some()));
@@ -223,6 +229,7 @@ impl Session {
                 && a.inserts.iter().zip(&b.inserts).all(|(a, b)| a.reaches(b))
                 && a.midi.as_ref().map(|m| m.patch) == b.midi.as_ref().map(|m| m.patch)
                 && a.props.delay == b.props.delay
+                && a.props.saturation == b.props.saturation
                 && a.routing.raw_input == b.routing.raw_input
                 && pan(a.pan) == pan(b.pan)
                 && (a.routing.auxiliary, a.routing.frozen)
