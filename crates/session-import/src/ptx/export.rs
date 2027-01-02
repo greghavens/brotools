@@ -308,6 +308,34 @@ fn collect(
     Ok(())
 }
 
+// The reader ends the track at its last move. For the implicit-clock
+// fallback require the end and all moves to fit its tick resolution.
+fn fits_default_clock(track: &Track) -> bool {
+    let Some(midi) = &track.midi else {
+        return false;
+    };
+    let mut last = None;
+    for event in midi.events.iter().filter(|e| e.meta.is_none()) {
+        if !(u128::from(event.tick) * u128::from(super::PPQ)).is_multiple_of(u128::from(midi.ppq)) {
+            return false;
+        }
+        last = Some(event.tick);
+    }
+    last.is_some() && last == midi.events.last().map(|e| e.tick)
+}
+
+fn performance<'a>(score: &Score, track: &'a Track) -> Result<Vec<(u64, u8, &'a [u8])>> {
+    let midi = track
+        .midi
+        .as_ref()
+        .ok_or("missing instrument performance")?;
+    midi.events
+        .iter()
+        .filter(|e| e.meta.is_none() || e.meta == Some(0x2f))
+        .map(|e| Ok((score.frame_at_tick(e.tick)?, e.status, e.data.as_slice())))
+        .collect()
+}
+
 /// Write the session into a hidden folder next to `to`, which must not exist. All that a
 /// PTX session of ours cannot hold is named.
 pub fn export(
@@ -367,6 +395,14 @@ pub fn export(
     let timed = missing.len() == stay;
     let (plays, note_clips) = whole.as_played()?;
     let score = Score::compile(&plays)?;
+    let repeated = timed && tempos.is_empty() && score.tempo_events().len() > 1;
+    if repeated {
+        missing.push(
+            "Repeated 120 BPM tempo points. Playback uses the default 120 BPM throughout"
+                .to_owned()
+                .into(),
+        );
+    }
     let mut played = BTreeMap::new();
     if fresh::has_meters(&session) {
         missing.push("Meters".to_owned().into());
@@ -435,14 +471,17 @@ pub fn export(
                 let narrow = t.pan.is_some_and(|p| p.right.is_none());
                 let own = t.origin.and_then(|n| usize::try_from(n).ok());
                 let part = |n: usize| notes::part((&whole, &plays), &score, &note_clips[n], n);
-                let own = own.map(part);
+                let own = own.map(|row| (row, part(row)));
                 match (timed, narrow, own) {
                     (false, ..) => "as the tempo map stays out, which its notes need",
                     (_, true, _) => "as it is an Instrument track with one channel",
-                    (_, _, Some(Ok((part, lost)))) => {
+                    (_, _, Some((row, _))) if repeated && !fits_default_clock(&plays.tracks[row]) => {
+                        "as its MIDI events or track end cannot be kept exactly with the default clock"
+                    }
+                    (_, _, Some((row, Ok((part, lost))))) => {
                         let lost = lost.into_iter();
                         missing.extend(lost.map(|l| Notice::detail(n - 1, &t.name, l)));
-                        played.insert(n - 1, part);
+                        played.insert(n - 1, (row, part));
                         // It is made like an Aux Input without a bus, and becomes what
                         // it is at the end.
                         t.routing.auxiliary = true;
@@ -640,8 +679,8 @@ pub fn export(
                 continue;
             };
             lead.strip.clone_from(&file.name);
-            if let Some(part) = played.remove(&rows[at]) {
-                places.insert(file.name.clone(), rows[at]);
+            if let Some((source, part)) = played.remove(&rows[at]) {
+                places.insert(file.name.clone(), (rows[at], source));
                 instruments.push((file.name.clone(), part));
             }
             // The fader has a limit, and some of it does what the pan of the track needs.
@@ -699,11 +738,29 @@ pub fn export(
     if now.song.is_some() && Score::compile(&opened.session)?.start() != score.start() {
         return Err("the song start changed while assembling the session".into());
     }
+    let implicit = repeated
+        .then(|| Score::compile(&opened.session))
+        .transpose()?;
+    if let Some(clock) = &implicit
+        && (opened.session.sample_rate != rate
+            || clock.start() != 0
+            || clock.tempo_events() != [(0, 0, 500_000)])
+    {
+        return Err("the default tempo changed while assembling the session".into());
+    }
     for (name, part) in &instruments {
         let mut there = opened.session.tracks.iter();
         let there = there.position(|t| t.midi.is_some() && t.name == *name);
         let there = there.ok_or("an Instrument track does not open again")?;
-        let row = places[name];
+        let (row, source) = places[name];
+        if let Some(clock) = &implicit
+            && performance(&score, &plays.tracks[source])?
+                != performance(clock, &opened.session.tracks[there])?
+        {
+            return Err(
+                format!("the MIDI performance of {name} changed with the default tempo").into(),
+            );
+        }
         let lost = notes::differences(&opened.session, there, part)?.into_iter();
         missing.extend(lost.map(|what| Notice::detail(row, &names[row], what)));
     }
