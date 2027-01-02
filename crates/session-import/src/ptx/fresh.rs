@@ -31,8 +31,32 @@ pub(super) fn tempos(session: &Session) -> std::result::Result<Tempos, &'static 
         return Err("as continuous tempo interpolation cannot be represented by stepped events");
     }
     let all = score.tempo_events();
-    let steady = matches!(all[..], [(0, _, 500_000)]);
     if session.sample_rate != RATE {
+        // The bundled default clock is exactly half a second per
+        // quarter. Repeated points can use it only for the entire song.
+        let steady = matches!(all.first(), Some((0, _, 500_000)))
+            && all.iter().all(|&(_, _, micros)| micros == 500_000);
+        if steady && score.start() == 0 && all.len() > 1 {
+            // The engine inserts a default at tick zero even if the first
+            // authored point is later. Only collapse an explicit full map.
+            let tracks = session.tracks.iter().filter_map(|t| t.midi.as_ref());
+            let song = session.song.iter().flat_map(|s| &s.events);
+            let points = song
+                .chain(tracks.flat_map(|m| m.events.iter()))
+                .filter(|e| e.meta == Some(0x51));
+            let mut initial = false;
+            for event in points {
+                if event.data != 500_000u32.to_be_bytes()[1..] {
+                    return Err("as its tempo points do not all specify 120 BPM");
+                }
+                initial |= event.tick == 0;
+            }
+            if !initial {
+                return Err(
+                    "as the first tempo point is after tick zero and the map is only known at 48 kHz",
+                );
+            }
+        }
         return match (steady, score.start()) {
             (true, 0) => Ok(vec![]),
             (_, 0) => Err("as it is only known for sessions of 48 kHz"),
