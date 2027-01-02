@@ -205,7 +205,7 @@ impl Studio {
                 },
             );
             ui.label(
-                "MIDI takes must align at both ends. Audio crossfades keep the guide fades and require equal lengths. Shorter audio takes can leave a gap.",
+                "MIDI takes must have the same length in ticks and follow the tempo at their destination. Audio crossfades keep the guide fades and require equal lengths. Shorter audio takes can leave a gap.",
             );
             ui.horizontal(|ui| {
                 cancel |= ui.button("Cancel").clicked();
