@@ -394,23 +394,30 @@ fn discard(files: &[PathBuf]) {
 }
 /// Range of contiguous sample bytes, excluding chunk padding and later metadata.
 fn print_samples(
-    bytes: &[u8],
+    data: impl std::io::Read + std::io::Seek,
     spec: hound::WavSpec,
     frames: u64,
 ) -> Result<std::ops::Range<usize>> {
     let no = "Expected a complete packed WAV print";
-    let reader = hound::WavReader::new(std::io::Cursor::new(bytes))?;
+    use std::io::SeekFrom;
+    let reader = hound::WavReader::new(data)?;
     if reader.spec() != spec
         || u64::from(reader.duration()) != frames
         || !matches!(spec.bits_per_sample, 16 | 24 | 32)
     {
         return Err(no.into());
     }
-    let start = usize::try_from(reader.into_inner().position())?;
-    let size = u32::from_le_bytes(bytes[start - 4..start].try_into()?);
+    let mut file = reader.into_inner();
+    let start = usize::try_from(file.stream_position()?)?;
+    file.seek(SeekFrom::Current(-4))?;
+    let mut bytes = [0; 4];
+    file.read_exact(&mut bytes)?;
+    let size = u32::from_le_bytes(bytes);
     let stride = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
     let end = start.checked_add(usize::try_from(size)?).ok_or(no)?;
-    if frames.checked_mul(stride) != Some(u64::from(size)) || end > bytes.len() {
+    if frames.checked_mul(stride) != Some(u64::from(size))
+        || end as u64 > file.seek(SeekFrom::End(0))?
+    {
         return Err(no.into());
     }
     Ok(start..end)
@@ -1152,7 +1159,7 @@ impl Studio {
         (t, c): (usize, usize),
         range: std::ops::Range<u64>,
     ) -> Result<()> {
-        use brotools_engine::{open_audio, replace_file, sha256};
+        use brotools_engine::{open_audio, replace_wav};
         let no = "Select a range within the last unshared AudioSuite print in this session";
         let [printed] = files else {
             return Err(no.into());
@@ -1200,8 +1207,11 @@ impl Studio {
         let offset = old.offset.checked_add(new.start - old.start).ok_or(no)?;
         let check = |path: &std::path::Path| -> Result<_> {
             let meta = path.symlink_metadata()?;
-            if !meta.is_file() || meta.permissions().readonly() || meta.len() > 32 * 1024 * 1024 {
-                return Err("Overwrite requires writable WAV prints up to 32 MiB".into());
+            if !meta.is_file()
+                || meta.permissions().readonly()
+                || meta.len() > u64::from(u32::MAX) + 8
+            {
+                return Err("Overwrite requires a writable RIFF WAV print".into());
             }
             let reader = open_audio(path)?;
             Ok((reader.spec(), u64::from(reader.duration())))
@@ -1215,33 +1225,19 @@ impl Studio {
         {
             return Err("Overwrite requires the same channel and sample format".into());
         }
-        let original = std::fs::read(&source)?;
-        let replacement = std::fs::read(printed)?;
-        if sha256(&original) != *digest || new.sha256.as_ref() != Some(&sha256(&replacement)) {
-            return Err("Audio changed on disk during rendering".into());
-        }
-        let replacement = if total == new.frames {
-            replacement
+        let print_hash = new.sha256.as_deref().ok_or(no)?.to_owned();
+        let patch = if total == new.frames {
+            None
         } else {
-            let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
-            let at =
-                print_samples(&original, spec, total)?.start + usize::try_from(offset)? * stride;
-            let data = &replacement[print_samples(&replacement, spec, new.frames)?];
-            let mut patched = original.clone();
-            patched
-                .get_mut(at..at + data.len())
-                .ok_or(no)?
-                .copy_from_slice(data);
+            let stride = u64::from(spec.channels) * u64::from(spec.bits_per_sample / 8);
+            let data = |file: &std::path::Path, frames| -> Result<_> {
+                let span = print_samples(std::fs::File::open(file)?, spec, frames)?;
+                Ok(span.start as u64..span.end as u64)
+            };
+            let at = data(&source, total)?.start + offset * stride;
             new.offset = offset;
-            patched
+            Some((at, data(printed, new.frames)?))
         };
-        let hash = sha256(&replacement);
-        new.media.clone_from(&old.media);
-        // Only the original clip used this file. Refresh all pieces made
-        // by splitting that clip so the handles and both trims still load.
-        for part in clips.iter_mut().filter(|part| part.media == old.media) {
-            part.sha256 = Some(hash.clone());
-        }
         let prompt = format!(
             "Replace {}? Other sessions using this file may need relinking. A WAV backup will be kept. Undo plays the backup and leaves the replacement on disk.",
             source.display()
@@ -1250,7 +1246,13 @@ impl Studio {
             self.status = "Overwrite cancelled".into();
             return Ok(());
         }
-        let backup = replace_file(&source, &original, &replacement, ".wav")?;
+        let (backup, hash) = replace_wav(&source, digest, printed, &print_hash, patch)?;
+        new.media.clone_from(&old.media);
+        // Only the original clip used this file. Refresh all pieces made
+        // by splitting that clip so the handles and both trims still load.
+        for part in clips.iter_mut().filter(|part| part.media == old.media) {
+            part.sha256 = Some(hash.clone());
+        }
         before.tracks[t].clips[c].media = backup.strip_prefix(&root).unwrap_or(&backup).to_owned();
         let previous = self.doc.replace(before.clone());
         self.suites.last_print = None;
@@ -1259,7 +1261,7 @@ impl Studio {
             self.refresh(next, self.path.clone(), pool)
         })();
         if let Err(e) = placed {
-            if replace_file(&source, &replacement, &original, ".wav").is_ok() {
+            if replace_wav(&source, &hash, &backup, digest, None).is_ok() {
                 self.doc = previous;
                 return Err(format!("Placement failed ({e}). Restored the original file.").into());
             }
