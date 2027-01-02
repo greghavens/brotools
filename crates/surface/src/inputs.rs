@@ -37,9 +37,15 @@ impl Inputs {
         self.forget();
         self.called.names(listed)
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub fn departed(&mut self, ids: &BTreeSet<String>) {
-        self.latest.retain(|p, _| !ids.contains(&p.1));
+        self.latest.retain(|p, _| {
+            #[cfg(target_os = "windows")]
+            let id = &p.1.to_ascii_lowercase();
+            #[cfg(not(target_os = "windows"))]
+            let id = &p.1;
+            !ids.contains(id)
+        });
     }
     /// The number of the list since which a port has been there.
     pub fn since(&self, port: &Port) -> Option<u64> {
