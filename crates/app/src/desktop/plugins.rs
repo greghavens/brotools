@@ -14,7 +14,7 @@ mod tuner;
 pub(super) struct HostedEdit {
     effects: Vec<RetainedEffect>,
     trim: Option<TrimSlots>,
-    scalar: Option<ScalarTail>,
+    scalars: Vec<ScalarTail>,
     delay: usize,
 }
 struct TrimSlots {
@@ -112,7 +112,7 @@ impl HostedEdit {
     pub(super) fn independent(&self, player: &mut Player) -> bool {
         player.latency() == self.delay
             && self.effects.iter().all(RetainedEffect::independent)
-            && self.scalar.as_ref().is_none_or(|tail| {
+            && self.scalars.iter().all(|tail| {
                 player.aligned_scalar_path(tail.track, tail.delay)
                     && tail.matches(&tail.running)
                     && tail.matches(&player.controls())
@@ -847,12 +847,11 @@ impl Studio {
         let mut chain = HostedEdit {
             effects: Vec::new(),
             trim: None,
-            scalar: None,
+            scalars: Vec::new(),
             delay: 0,
         };
         let mut paths = 0;
         let mut changed = false;
-        let mut retained_tail = false;
         for (n, (t, after)) in before.tracks.iter().zip(&next.tracks).enumerate() {
             if self.arm.ready(n) || !t.props.outlets.is_empty() || !after.props.outlets.is_empty() {
                 return None;
@@ -883,14 +882,6 @@ impl Studio {
             }
             let delay = chain.retain(plugs, prefix)?;
             if same {
-                // The replacement carries one native rack. A second
-                // unchanged peer may only contribute its hosted prefix.
-                if !old.is_empty() {
-                    if retained_tail {
-                        return None;
-                    }
-                    retained_tail = true;
-                }
                 // Single Trim retains its existing path. Paired slots
                 // also require the exact prepared tail on both players.
                 let scalar = match old {
@@ -934,7 +925,7 @@ impl Studio {
                         if !tail.matches(&tail.running) {
                             return None;
                         }
-                        chain.scalar = Some(tail);
+                        chain.scalars.push(tail);
                     }
                     let mut slots = Vec::new();
                     for (index, insert) in old.iter().enumerate() {
@@ -945,6 +936,11 @@ impl Studio {
                         }
                     }
                     if !slots.is_empty() {
+                        // Balance reads the compensated frame directly.
+                        // Only one track can inherit Trim smoothing state.
+                        if chain.trim.is_some() {
+                            return None;
+                        }
                         chain.trim = Some(TrimSlots {
                             track: n,
                             delay,
@@ -964,9 +960,9 @@ impl Studio {
                 changed = true;
             }
         }
-        // Compare the full delay after checking both prefixes. A shorter
+        // Compare the full delay after checking all prefixes. A shorter
         // peer's local Trim clock runs ahead of its final master pad.
-        if (chain.scalar.is_some() || chain.trim.is_some())
+        if (!chain.scalars.is_empty() || chain.trim.is_some())
             && play.linear_delay != Some(chain.delay)
         {
             return None;
