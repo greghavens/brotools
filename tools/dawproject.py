@@ -59,6 +59,50 @@ def unique(name, names):
 
 def pack(dest, paths):
     require(0 < len(paths) <= MAX_TRACKS, "choose 1 to 512 stems")
+    write_project(dest, [(path.stem, [(path, None)]) for path in paths])
+
+
+def export(src, dest):
+    """Only accept sessions whose entire musical content can be represented."""
+    def fields(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate session field")
+        return result
+
+    with src.open("rb") as stream:
+        data = stream.read((8 << 20) + 1)
+    require(len(data) <= 8 << 20, "session description too large")
+    doc = json.loads(data, object_pairs_hook=fields)
+    require(isinstance(doc, dict) and doc.keys() == {"version", "sample_rate", "tracks"}
+            and doc["version"] == 1, "expected a plain version 1 audio session")
+    rate = doc["sample_rate"]
+    require(type(rate) is int and 8000 <= rate <= 192000, "unsupported session rate")
+    require(isinstance(doc["tracks"], list) and 0 < len(doc["tracks"]) <= MAX_TRACKS,
+            "expected audio tracks")
+    tracks = []
+    for track in doc["tracks"]:
+        require(isinstance(track, dict) and track.keys() == {"name", "gain", "balance", "mute", "clips"}
+                and track["gain"] == 1 and track["balance"] == 0 and track["mute"] is False,
+                "only plain unity-gain tracks are supported")
+        events = []
+        require(isinstance(track["clips"], list) and track["clips"], "expected nonempty tracks")
+        for clip in track["clips"]:
+            require(isinstance(clip, dict) and not clip.keys() - {"media", "start", "offset",
+                    "frames", "gain", "sha256", "muted"} and clip["gain"] == 1
+                    and clip.get("muted", False) is False, "unsupported clip fields")
+            require(all(type(clip[k]) is int and 0 <= clip[k] <= 1 << 53
+                        for k in ("start", "offset", "frames")) and clip["frames"] > 0,
+                    "invalid sample positions")
+            path = (src.parent / clip["media"]).resolve(strict=True)
+            require(path.is_relative_to(src.parent.resolve()) and path.is_file(),
+                    "collect audio into the project folder before export")
+            events.append((path, clip))
+        events.sort(key=lambda e: e[1]["start"])
+        tracks.append((track["name"], events))
+    write_project(dest, tracks, rate)
+
+
+def write_project(dest, timeline, expected=None):
     require(dest.suffix.lower() == ".dawproject", "select a .dawproject output")
     if os.path.lexists(dest):
         raise FileExistsError(dest)
@@ -73,31 +117,50 @@ def pack(dest, paths):
         staged = Path(work) / "session.dawproject"
         with ZipFile(staged, "w") as archive:
             archive.writestr("metadata.xml", "<MetaData/>")
-            for i, path in enumerate(paths, 1):
-                unique(path.stem, names)
+            stored = {}
+            for i, (name, events) in enumerate(timeline, 1):
+                unique(name, names)
                 ref = f"t{i}"
-                entry = f"audio/{i}.wav"
-                with path.open("rb") as source:
-                    before = os.fstat(source.fileno())
-                    total += before.st_size
-                    require(total <= MAX_TOTAL, "too much audio")
-                    channels, rate, frames = audio(source, before.st_size)
-                    rates.add(rate)
-                    require(len(rates) == 1, "mixed sample rates")
-                    source.seek(0)
-                    with archive.open(entry, "w", force_zip64=before.st_size >= (1 << 31)) as out:
-                        shutil.copyfileobj(source, out)
-                    after = os.fstat(source.fileno())
-                    require((before.st_size, before.st_mtime_ns) ==
-                            (after.st_size, after.st_mtime_ns), "source changed")
-                ET.SubElement(tracks, "Track", id=ref, name=path.stem, contentType="audio")
+                ET.SubElement(tracks, "Track", id=ref, name=name, contentType="audio")
                 clips = ET.SubElement(ET.SubElement(lanes, "Lanes", track=ref), "Clips")
-                duration = str(frames / rate)
-                clip = ET.SubElement(clips, "Clip", time="0", duration=duration,
-                                     playStart="0", contentTimeUnit="seconds")
-                item = ET.SubElement(clip, "Audio", duration=duration,
-                                     channels=str(channels), sampleRate=str(rate))
-                ET.SubElement(item, "File", path=entry)
+                previous = 0
+                for path, event in events:
+                    if path not in stored:
+                        require(len(stored) < MAX_TRACKS, "too many audio files")
+                        entry = f"audio/{len(stored) + 1}.wav"
+                        with path.open("rb") as source:
+                            before = os.fstat(source.fileno())
+                            total += before.st_size
+                            require(total <= MAX_TOTAL, "too much audio")
+                            channels, rate, frames = audio(source, before.st_size)
+                            rates.add(rate)
+                            require(len(rates) == 1 and expected in (None, rate), "mixed sample rates")
+                            source.seek(0)
+                            digest = hashlib.sha256()
+                            with archive.open(entry, "w", force_zip64=before.st_size >= (1 << 31)) as out:
+                                for block in iter(lambda: source.read(1 << 20), b""):
+                                    digest.update(block)
+                                    out.write(block)
+                            after = os.fstat(source.fileno())
+                            require((before.st_size, before.st_mtime_ns) ==
+                                    (after.st_size, after.st_mtime_ns), "source changed")
+                        stored[path] = entry, channels, rate, frames, digest.hexdigest()
+                    entry, channels, rate, frames, digest_hex = stored[path]
+                    start, offset, length = 0, 0, frames
+                    if event is not None:
+                        start, offset, length = event["start"], event["offset"], event["frames"]
+                        require(event.get("sha256", digest_hex) == digest_hex, "recording changed")
+                        require(start >= previous and offset + length <= frames
+                                and start + length <= 1 << 53, "overlap or invalid extent")
+                        previous = start + length
+                    times = [str(n / rate) for n in (start, offset, length)]
+                    require([sample(t, rate) for t in times] == [start, offset, length],
+                            "cannot represent edit in seconds")
+                    clip = ET.SubElement(clips, "Clip", time=times[0], duration=times[2],
+                                         playStart=times[1], contentTimeUnit="seconds")
+                    item = ET.SubElement(clip, "Audio", duration=str(frames / rate),
+                                         channels=str(channels), sampleRate=str(rate))
+                    ET.SubElement(item, "File", path=entry)
             xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
             require(len(xml) <= 2 << 20, "project description too large")
             archive.writestr("project.xml", xml)
@@ -258,12 +321,17 @@ if __name__ == "__main__":
     timeline = commands.add_parser("timeline", help="import whole-sample WAV edits into a new session")
     timeline.add_argument("project", type=Path)
     timeline.add_argument("folder", type=Path)
+    edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
+    edits.add_argument("session", type=Path)
+    edits.add_argument("project", type=Path)
     args = parser.parse_args()
     try:
         if args.action == "pack":
             pack(args.project, args.wavs)
+        elif args.action == "export":
+            export(args.session, args.project)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline"):
                 print(file)
-    except (OSError, ValueError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
