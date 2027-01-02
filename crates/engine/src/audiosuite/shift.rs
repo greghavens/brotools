@@ -50,34 +50,59 @@ impl Shift {
         if let Some(level) = self.threshold {
             let floor = 10f32.powf(f32::from(level) / 200.);
             let hop = rate / 1000;
-            let mut prior = 0_f32;
+            let mut prior = [0_f32; 2];
             for (index, part) in audio.chunks(hop).enumerate() {
                 if index % 128 == 0 {
                     watch.go_on()?;
                 }
-                let max = peak(part);
-                if max >= floor && max > prior * 2. {
-                    let offset = part
-                        .iter()
-                        .position(|f| peak(std::slice::from_ref(f)) >= floor)
-                        .unwrap_or(0);
-                    let at = index * hop + offset;
+                let mut first = part.len();
+                for side in 0..2 {
+                    let max = part.iter().map(|f| f[side].abs()).fold(0., f32::max);
+                    if max >= floor && max > prior[side] * 2. {
+                        first = first.min(
+                            part.iter()
+                                .position(|f| f[side].abs() >= floor)
+                                .unwrap_or(0),
+                        );
+                    }
+                    prior[side] = max.max(prior[side] * 0.92);
+                }
+                if first < part.len() {
+                    let at = index * hop + first;
                     if at >= points.last().copied().unwrap_or(0) + rate / 50
                         && audio.len() - at >= rate / 50
                     {
                         points.push(at);
                     }
                 }
-                prior = max.max(prior * 0.92);
             }
-        }
-        if self.mode == Elastic::Rhythmic && points.is_empty() && self.threshold.is_some() {
-            points.extend((rate * 3..audio.len()).step_by(rate * 3));
         }
         Ok(points)
     }
-    fn plan(self, fit: TimeFit, audio: Vec<Frame>, rate: u32, watch: &Watch) -> Result<Plan> {
-        let mut marks = self.marks(&audio, rate as usize, watch)?;
+    fn plan(
+        self,
+        fit: TimeFit,
+        audio: Vec<Frame>,
+        rate: u32,
+        watch: &Watch,
+        combined: Option<BTreeSet<usize>>,
+    ) -> Result<Plan> {
+        let mut marks = match combined {
+            None => self.marks(&audio, rate as usize, watch)?,
+            Some(all) => {
+                let mut list = Vec::new();
+                for at in all {
+                    if at >= list.last().copied().unwrap_or(0) + rate as usize / 50 {
+                        list.push(at);
+                    }
+                }
+                list
+            }
+        };
+        if self.mode == Elastic::Rhythmic && marks.is_empty() && self.threshold.is_some() {
+            let step = rate as usize * 3;
+            marks.extend((step..audio.len()).step_by(step));
+        }
         let length = fit.frames as usize;
         let source = audio.len();
         let step = (rate as usize / 250).max(1);
@@ -186,14 +211,26 @@ impl Plan {
 pub(super) struct Analysis {
     guide: Vec<Frame>,
     channels: usize,
+    attacks: BTreeSet<usize>,
     plan: Option<Plan>,
 }
 impl Analysis {
-    pub fn include(&mut self, audio: &[Frame], stereo: bool, watch: &Watch) -> Result<()> {
+    pub fn include(
+        &mut self,
+        audio: &[Frame],
+        stereo: bool,
+        mut shift: Shift,
+        rate: u32,
+        watch: &Watch,
+    ) -> Result<()> {
         self.channels += if stereo { 2 } else { 1 };
         if self.channels > 48 {
             return Err("Time Shift links up to 48 input channels".into());
         }
+        // The prepass sees raw samples. Refer the threshold to input gain.
+        shift.threshold = shift.threshold.map(|level| level - shift.gain_tenths);
+        self.attacks
+            .extend(shift.marks(audio, rate as usize, watch)?);
         if self.guide.is_empty() {
             self.guide = silence(audio.len() as u64)?;
         }
@@ -230,7 +267,7 @@ impl Analysis {
             let mut out = silence(fit.frames)?;
             for side in 0..2 {
                 let mono = audio.iter().map(|f| [f[side]; 2]).collect::<Vec<_>>();
-                let mut plan = shift.plan(fit, mono.clone(), rate, watch)?;
+                let mut plan = shift.plan(fit, mono.clone(), rate, watch, None)?;
                 for (frame, own) in out.iter_mut().zip(plan.render(mono, shift, watch)?) {
                     frame[side] = own[0];
                 }
@@ -246,7 +283,8 @@ impl Analysis {
                     *frame = frame.map(|v| v * gain);
                 }
             }
-            self.plan = Some(shift.plan(fit, guide, rate, watch)?);
+            let combined = (self.channels > 0).then(|| std::mem::take(&mut self.attacks));
+            self.plan = Some(shift.plan(fit, guide, rate, watch, combined)?);
         }
         self.plan
             .as_mut()
