@@ -259,7 +259,9 @@ fn overwrite_a_time_range_only_inside_one_print() {
     let reader = hound::WavReader::new(std::io::Cursor::new(&bytes)).unwrap();
     let spec = reader.spec();
     let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
-    let at = print_samples(&bytes, spec, 48000).unwrap().start;
+    let at = print_samples(std::io::Cursor::new(&bytes), spec, 48000)
+        .unwrap()
+        .start;
     rig.own().overwrite = true;
     rig.own()
         .job
@@ -326,9 +328,16 @@ fn overwrite_with_handles_preserves_every_byte_outside_the_clip() {
     extended.extend_from_slice(b"JUNK\x04\0\0\0test");
     let size = u32::try_from(extended.len() - 8).unwrap();
     extended[4..8].copy_from_slice(&size.to_le_bytes());
-    let samples = print_samples(&extended, format, 48_000).unwrap();
+    let samples = print_samples(std::io::Cursor::new(&extended), format, 48_000).unwrap();
     assert_eq!(samples.end, original.len());
-    assert!(print_samples(&original[..samples.end - 1], format, 48_000).is_err());
+    assert!(
+        print_samples(
+            std::io::Cursor::new(&original[..samples.end - 1]),
+            format,
+            48_000
+        )
+        .is_err()
+    );
     let start = reader.into_inner().position() as usize + 20_000 * stride;
     let end = start + 10_000 * stride;
     rig.own().overwrite = true;
