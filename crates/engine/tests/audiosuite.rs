@@ -185,6 +185,21 @@ fn time_shift_has_independent_pitch_and_speed_and_coherent_inputs() -> Result<()
     let (_, files) = hits.render(&job(36000, shift), 0..24000)?;
     let (_, data) = read(&files[0]);
     assert_eq!((data[9000], data[21300]), (1., 1.));
+    let mut later = Rig::new(vec![
+        vec![clip("bed.wav", 0, 0, 24000)],
+        vec![clip("quiet.wav", 0, 0, 24000)],
+    ]);
+    wav(&later.dir.path().join("bed.wav"), 2, 24000, |_, _| 0.9);
+    wav(&later.dir.path().join("quiet.wav"), 1, 24000, |i, _| {
+        if i == 11231 { 0.6 } else { 0. }
+    });
+    let (_, files) = later.render(&job(36000, shift), 0..24000)?;
+    assert_eq!(read(&files[1]).1[16847], 0.6);
+    let mut wide = Rig::new(vec![vec![clip("three.wav", 0, 0, 24000)]]);
+    wav(&wide.dir.path().join("three.wav"), 3, 24000, |_, _| 0.);
+    let before = wide.names();
+    assert!(wide.render(&job(36000, shift), 0..24000).is_err());
+    assert_eq!(wide.names(), before);
     let mut many = Rig::new(vec![vec![clip("mono.wav", 0, 0, 4800)]; 48]);
     let linked = job(
         6500,
