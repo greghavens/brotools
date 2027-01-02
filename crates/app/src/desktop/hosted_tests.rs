@@ -1026,22 +1026,26 @@ fn new_effects_join_running_playback() -> Result<()> {
 }
 #[test]
 fn appending_trim_to_one_running_host_keeps_the_exact_stereo_timeline() -> Result<()> {
-    verify_hosted_append(1)
+    verify_hosted_append(&[1], 0)
 }
 #[test]
 fn appending_trim_to_several_running_hosts_keeps_the_exact_stereo_timeline() -> Result<()> {
-    verify_hosted_append(2)?;
-    verify_hosted_append(3)
+    verify_hosted_append(&[2], 0)?;
+    verify_hosted_append(&[3], 0)
 }
-fn verify_hosted_append(count: usize) -> Result<()> {
+#[test]
+fn appending_trim_to_parallel_hosted_chains_keeps_both_timelines() -> Result<()> {
+    verify_hosted_append(&[1, 2], 0)?;
+    verify_hosted_append(&[1, 2], 1)?;
+    verify_hosted_append(&[1, 1], 1)
+}
+fn verify_hosted_append(counts: &[usize], target: usize) -> Result<()> {
+    const SHIFT: usize = 317;
+    let count = counts[target];
     use crate::desktop::plugins::Change;
     use std::sync::atomic::Ordering::Acquire;
-    let (mut desk, plugs) = Desk::hosting_long(&["test/half"])?;
-    for _ in 1..count {
-        desk.studio
-            .rewire(mix::Wire::Found(0, Box::new(echo("test/half"))))?;
-    }
-    desk.studio.arrange("Repeat reference audio", |doc| {
+    let (mut desk, plugs) = Desk::hosting_long(&[])?;
+    desk.studio.rework("Repeat reference audio", |doc, _, _| {
         let clips = &mut doc.tracks[0].clips;
         let first = clips[0].clone();
         for n in 1..5 {
@@ -1050,11 +1054,33 @@ fn verify_hosted_append(count: usize) -> Result<()> {
                 ..first.clone()
             });
         }
-        Ok(())
+        if counts.len() == 2 {
+            // A different start and level distinguish the two timelines.
+            let mut other = brotools_engine::Track::auxiliary("Parallel".into());
+            other.routing.auxiliary = false;
+            other.clips = clips.clone();
+            other.gain = 0.5;
+            for clip in &mut other.clips {
+                clip.start += SHIFT as u64;
+            }
+            doc.tracks[1] = other;
+        }
+        Ok([target].into())
     })?;
-    let ids = desk.studio.doc.as_ref().unwrap().tracks[0]
-        .inserts
+    for (i, &slots) in counts.iter().enumerate() {
+        for _ in 0..slots {
+            desk.studio
+                .rewire(mix::Wire::Found(i, Box::new(echo("test/half"))))?;
+        }
+    }
+    let ids = desk
+        .studio
+        .doc
+        .as_ref()
+        .unwrap()
+        .tracks
         .iter()
+        .flat_map(|t| &t.inserts)
         .map(|i| i.foreign.as_ref().unwrap().instance)
         .collect::<Vec<_>>();
     desk.until("all effects open", |_| {
@@ -1068,40 +1094,44 @@ fn verify_hosted_append(count: usize) -> Result<()> {
     assert!(hosts.iter().all(|h| !h.statuses()[0].is_processing()));
     desk.until("processed backing", |s| s.cursor > 8192);
     let mut append = desk.studio.doc.clone().unwrap();
-    append.tracks[0].inserts.push(Insert::new("trim"));
+    append.tracks[target].inserts.push(Insert::new("trim"));
     plugs.still(true);
     assert!(desk.studio.hosted_append(&append).is_none());
     plugs.still(false);
-    assert!(desk.studio.hosted_append(&append).is_some());
+    if counts.len() == 1 {
+        assert!(desk.studio.hosted_append(&append).is_some());
+    }
     if count > 1 {
         let mut altered = append.clone();
-        altered.tracks[0].inserts.swap(0, count - 1);
+        altered.tracks[target].inserts.swap(0, count - 1);
         assert!(desk.studio.hosted_append(&altered).is_none());
         let mut altered = append.clone();
-        altered.tracks[0].inserts[count - 1] = altered.tracks[0].inserts[0].clone();
+        altered.tracks[target].inserts[count - 1] = altered.tracks[target].inserts[0].clone();
         assert!(desk.studio.hosted_append(&altered).is_none());
         let mut altered = append.clone();
-        altered.tracks[0].inserts[count - 1].bypass = true;
+        altered.tracks[target].inserts[count - 1].bypass = true;
         assert!(desk.studio.hosted_append(&altered).is_none());
         let mut altered = append.clone();
-        altered.tracks[0].inserts[count - 1]
+        altered.tracks[target].inserts[count - 1]
             .foreign
             .as_mut()
             .unwrap()
             .state = level(0.125);
         assert!(desk.studio.hosted_append(&altered).is_none());
     }
-    append.tracks[0].inserts[count] = Insert::new("drums");
+    append.tracks[target].inserts[count] = Insert::new("drums");
     assert!(desk.studio.hosted_append(&append).is_none());
     let old = desk.studio.playback.as_ref().unwrap().ctrl.clone();
     let first = hosts
         .iter()
         .map(|h| h.statuses()[0].clone())
         .collect::<Vec<_>>();
-    let gain = 0.5f32.powi(count as i32);
-    let delay = count * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
+    let gain = 0.5f32.powi(counts[0] as i32);
+    let second_gain = counts.get(1).map_or(0., |n| 0.5 * 0.5f32.powi(*n as i32));
+    let delay =
+        *counts.iter().max().unwrap() * brotools_hosting::LEAD * brotools_hosting::wire::BLOCK;
     let start = old.reached() as usize - delay;
-    assert!(desk.studio.change_chain(0, Change::Add("trim"))?);
+    assert!(desk.studio.change_chain(target, Change::Add("trim"))?);
     let new = desk.studio.playback.as_ref().unwrap().ctrl.clone();
     assert!(!Arc::ptr_eq(&new, &old));
     let mut successors = Vec::new();
@@ -1131,10 +1161,11 @@ fn verify_hosted_append(count: usize) -> Result<()> {
         );
         for frame in out.as_chunks::<4>().0 {
             let expected = desk.music[(start + heard) % desk.music.len()];
+            let second = desk.music[(start + heard - SHIFT) % desk.music.len()];
+            let reference = [0, 1].map(|i| expected[i] * gain + second[i] * second_gain);
             assert!(
-                (frame[0] - expected[0] * gain).abs() < 1e-6
-                    && (frame[1] - expected[1] * gain).abs() < 1e-6,
-                "{count} effects, callback frame {heard} at {start}: {:?} expected {gain} times {expected:?}",
+                (frame[0] - reference[0]).abs() < 1e-6 && (frame[1] - reference[1]).abs() < 1e-6,
+                "{counts:?}, append to {target}, callback frame {heard} at {start}: {:?} expected {reference:?}",
                 &frame[..2]
             );
             heard += 1;
@@ -1155,7 +1186,7 @@ fn verify_hosted_append(count: usize) -> Result<()> {
         thread::sleep(Duration::from_millis(6));
     }
     assert_eq!(new.reached() as usize, start + heard + delay);
-    eprintln!("Verified {heard} stereo frames, {warmed} primed before the {count}-effect handoff");
+    eprintln!("Verified {heard} stereo frames, {warmed} primed for {counts:?}, append to {target}");
     // The UI usually sweeps the finished renderer from poll_ears.
     desk.studio.open_out(RATE)?.sweep();
     for (host, active) in hosts.iter().zip(&successors) {
