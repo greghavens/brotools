@@ -22,6 +22,8 @@ pub(super) struct Asset {
     pub slot_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub physical_track: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_wave: Option<PathBuf>,
 }
 
 fn linked(
@@ -246,7 +248,7 @@ fn stereo_channel(
     let mut header = [0; 68];
     let mut input = io::BufReader::new(input);
     if size != u64::from(riff) + 8 {
-        return Err("unsupported embedded AAF MultipleDescriptor stream size".into());
+        return Err("unsupported shared AAF MultipleDescriptor stream size".into());
     }
     input.read_exact(&mut header)?;
     const PCM_GUID: [u8; 16] = [1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
@@ -294,7 +296,7 @@ fn stereo_channel(
 
 enum MonoSource {
     Linked(PathBuf),
-    Embedded(u32),
+    Shared(u32),
 }
 
 fn validate_audio(
@@ -354,6 +356,7 @@ pub(super) struct Materializer<'a> {
     pub media: &'a Path,
     pub assets: Vec<Asset>,
     pub origins: BTreeMap<String, BTreeSet<String>>,
+    pub shared: BTreeMap<super::Id, (PathBuf, String)>,
 }
 impl Materializer<'_> {
     pub fn resampled(&mut self, index: usize, from: u32, to: u32) -> Result<usize> {
@@ -389,6 +392,7 @@ impl Materializer<'_> {
             mob_id_le: original.mob_id_le,
             slot_id: original.slot_id,
             physical_track: original.physical_track,
+            shared_wave: original.shared_wave.clone(),
         });
         Ok(next)
     }
@@ -451,6 +455,7 @@ impl Materializer<'_> {
             mob_id_le: original.mob_id_le,
             slot_id: original.slot_id,
             physical_track: original.physical_track,
+            shared_wave: original.shared_wave.clone(),
         });
         Ok(path)
     }
@@ -495,8 +500,35 @@ impl Materializer<'_> {
             mob_id_le: original.mob_id_le,
             slot_id: original.slot_id,
             physical_track: original.physical_track,
+            shared_wave: original.shared_wave.clone(),
         });
         Ok(next)
+    }
+
+    // Both sides are decoded from the same snapshot even if linked media
+    // changes between edits. The complete original stays beside the stems.
+    fn shared_wave(
+        &mut self,
+        file: &mut Container,
+        parent: &Object,
+        id: super::Id,
+    ) -> Result<(PathBuf, String)> {
+        if let Some(saved) = self.shared.get(&id) {
+            return Ok(saved.clone());
+        }
+        let source = linked(file, parent, self.media, &mut self.origins)?;
+        let name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("invalid linked stereo file name")?
+            .to_owned();
+        let path = PathBuf::from(format!("Audio/{:06}-stereo.wav", self.shared.len() + 1));
+        let mut copy = File::create_new(self.root.join(&path))?;
+        crate::copy_recording(&source, &mut copy)?;
+        copy.sync_all()?;
+        let saved = (path, name);
+        self.shared.insert(id, saved.clone());
+        Ok(saved)
     }
 
     // A slot ID selects a descriptor, never a byte lane in a shared stream.
@@ -509,8 +541,9 @@ impl Materializer<'_> {
         hz: u32,
         embedded: bool,
     ) -> Result<(Object, MonoSource, hound::WavSpec)> {
-        if (embedded && (parent.has(0x3004) || parent.has(0x3005)))
-            || parent.has(0x2f01)
+        let shared = embedded || parent.has(0x2f01);
+        if (shared && (parent.has(0x3004) || parent.has(0x3005)))
+            || (embedded && parent.has(0x2f01))
             || parent.has(0x3006)
             || mob.slots.len() != 2
             || parent.rate(0x3001)? != hz
@@ -532,7 +565,7 @@ impl Materializer<'_> {
             let desc = Object::read(file, path)?;
             if !matches!(desc.kind, 0x48 | 0x2c | 0x26)
                 || !desc.has(0x3006)
-                || desc.has(0x2f01) == embedded
+                || desc.has(0x2f01) == shared
                 || desc.rate(0x3001)? != hz
                 || desc.frames(0x3002)? != frames
             {
@@ -552,7 +585,7 @@ impl Materializer<'_> {
             {
                 return Err("inconsistent AAF MultipleDescriptor slots".into());
             }
-            let (source, spec) = if embedded {
+            let (source, spec) = if shared {
                 if id == 0
                     || desc.kind != 0x48
                     || !slot.info.has(0x4804)
@@ -560,7 +593,7 @@ impl Materializer<'_> {
                         .into_iter()
                         .any(|field| desc.has(field))
                 {
-                    return Err("unsupported embedded AAF MultipleDescriptor channel layout".into());
+                    return Err("unsupported shared AAF MultipleDescriptor channel layout".into());
                 }
                 let track = slot.info.number(0x4804)?;
                 if !matches!(track, 1 | 2) || !physical.insert(track) {
@@ -568,7 +601,7 @@ impl Materializer<'_> {
                 }
                 let pcm = pcm_format(&desc, hz)?;
                 (
-                    MonoSource::Embedded(track),
+                    MonoSource::Shared(track),
                     hound::WavSpec {
                         channels: pcm.channels,
                         sample_rate: hz,
@@ -607,9 +640,16 @@ impl Materializer<'_> {
     ) -> Result<usize> {
         let src = &mob.info;
         let desc = src.child(file, 0x4701)?;
+        let mut shared_wave = None;
+        let mut linked_name = None;
         let (desc, selected, expected) = if desc.kind == 0x44 {
             let (child, source, spec) =
                 self.mono_slot(file, &desc, mob, slot_id, hz, stream.is_some())?;
+            if matches!(source, MonoSource::Shared(_)) && stream.is_none() {
+                let (path, name) = self.shared_wave(file, &desc, src.id(0x4401)?)?;
+                shared_wave = Some(path);
+                linked_name = Some(name);
+            }
             (child, Some(source), Some(spec))
         } else {
             if mob
@@ -639,20 +679,19 @@ impl Materializer<'_> {
         let path = PathBuf::from(format!("Audio/{:06}.{ext}", index + 1));
         let dest = self.root.join(&path);
         let mut out = File::create_new(&dest)?;
-        let mut linked_name = None;
         let mut physical_track = None;
-        if let (Some(path), Some(MonoSource::Embedded(track))) = (stream, &selected) {
-            let input = file.open_stream(path)?;
-            let size = input.len();
-            stereo_channel(
-                input,
-                size,
-                &mut out,
-                &desc,
-                hz,
-                pcm.as_ref().ok_or("missing stereo PCM format")?,
-                *track,
-            )?;
+        if let Some(MonoSource::Shared(track)) = &selected {
+            let pcm = pcm.as_ref().ok_or("missing stereo PCM format")?;
+            if let Some(path) = stream {
+                let input = file.open_stream(path)?;
+                let size = input.len();
+                stereo_channel(input, size, &mut out, &desc, hz, pcm, *track)?;
+            } else {
+                let path = shared_wave.as_ref().ok_or("missing linked stereo WAV")?;
+                let input = File::open(self.root.join(path))?;
+                let size = input.metadata()?.len();
+                stereo_channel(input, size, &mut out, &desc, hz, pcm, *track)?;
+            }
             physical_track = Some(*track);
         } else if let Some(path) = stream {
             let mut input = file.open_stream(path)?;
@@ -674,8 +713,8 @@ impl Materializer<'_> {
         } else {
             let source = match selected {
                 Some(MonoSource::Linked(path)) => path,
-                Some(MonoSource::Embedded(_)) => {
-                    return Err("missing embedded stereo stream".into());
+                Some(MonoSource::Shared(_)) => {
+                    return Err("missing shared stereo stream".into());
                 }
                 None => linked(file, &desc, self.media, &mut self.origins)?,
             };
@@ -713,6 +752,7 @@ impl Materializer<'_> {
             mob_id_le: src.id(0x4401)?,
             slot_id: expected.map(|_| slot_id),
             physical_track,
+            shared_wave,
         });
         Ok(index)
     }
