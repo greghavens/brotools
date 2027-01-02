@@ -569,7 +569,10 @@ pub(super) fn import(
                         };
                         if wide {
                             let source = &files.assets[original];
-                            if source.slot_id.is_some()
+                            if mob.slots.len() != 1
+                                || slot_id == 0
+                                || mob.slots[0].segment.has(0x1103)
+                                || mob.slots[0].segment.has(0x1104)
                                 || source.channels != 1
                                 || !matches!(channels, Channels::Whole)
                                 || !recordings.insert(id)
