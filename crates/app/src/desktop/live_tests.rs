@@ -410,35 +410,53 @@ fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()
     changed.tracks[1].clips.pop();
     changed.tracks[1].clips[0].props.lock.time = true;
     assert!(overwrite::under(&changed, &[1].into(), end).is_empty());
-    desk.studio.span = Some(tools::Span::over(1..=1, &(end..end + 2000)));
-    desk.record()?;
-    desk.land();
-    for (i, t) in [1, 3].into_iter().enumerate() {
-        let [joined] = desk.clips(t) else {
-            panic!("append failed: {}", desk.studio.status)
-        };
-        assert_eq!(
-            (joined.start, joined.frames),
-            (first[i].start, first[i].frames + 2000)
-        );
-        assert_ne!(joined.media, first[i].media);
-        assert_eq!(joined.right.is_some(), t == 3);
-        let samples = desk.audio(joined);
-        assert_eq!(&samples[..old[i].len()], old[i].as_slice());
-        assert_eq!(desk.audio(&first[i]), old[i]);
-        if t == 1 {
-            assert!(
-                samples[old[i].len() + 500..]
-                    .iter()
-                    .copied()
-                    .eq(desk.music[end as usize + 500..end as usize + 2000]
-                        .iter()
-                        .map(|x| x[0]))
-            );
+    // The rig captures a short tail beyond the requested stop. Extend
+    // these two placements to their actual file ends for the append.
+    let original = desk.studio.doc.clone().unwrap();
+    {
+        let mut session = original.clone();
+        for t in [1, 3] {
+            let c = &mut session.tracks[t].clips[0];
+            let total = brotools_engine::open_audio(&desk.dir.path().join(&c.media))?.duration();
+            c.frames = u64::from(total) - c.offset;
         }
+        desk.studio
+            .refresh(session, desk.studio.path.clone(), desk.studio.pool.clone())?;
+        let first = [1, 3].map(|t| desk.clips(t)[0].clone());
+        let old = first.each_ref().map(|c| desk.audio(c));
+        let end = first[0].start + first[0].frames;
+        desk.studio.span = Some(tools::Span::over(1..=1, &(end..end + 2000)));
+        desk.record()?;
+        desk.land();
+        for (i, t) in [1, 3].into_iter().enumerate() {
+            let [joined] = desk.clips(t) else {
+                panic!("append failed: {}", desk.studio.status)
+            };
+            assert_eq!(
+                (joined.start, joined.frames),
+                (first[i].start, first[i].frames + 2000)
+            );
+            assert_ne!(joined.media, first[i].media);
+            assert_eq!(joined.right.is_some(), t == 3);
+            let samples = desk.audio(joined);
+            assert_eq!(&samples[..old[i].len()], old[i].as_slice());
+            assert_eq!(desk.audio(&first[i]), old[i]);
+            if t == 1 {
+                assert!(
+                    samples[old[i].len() + 500..]
+                        .iter()
+                        .copied()
+                        .eq(desk.music[end as usize + 500..end as usize + 2000]
+                            .iter()
+                            .map(|x| x[0]))
+                );
+            }
+        }
+        desk.studio.run(Action::Undo(false))?;
+        assert_eq!([1, 3].map(|t| desk.clips(t)[0].clone()), first);
     }
-    desk.studio.run(Action::Undo(false))?;
-    assert_eq!([1, 3].map(|t| desk.clips(t)[0].clone()), first);
+    desk.studio
+        .refresh(original, desk.studio.path.clone(), desk.studio.pool.clone())?;
     let mut span = tools::Span::new(1, end - 1000);
     span.extend(1, end + 2000);
     desk.studio.span = Some(span);
