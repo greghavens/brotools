@@ -12,6 +12,7 @@ fn main() -> brotools_engine::Result<()> {
     };
     let takes = flag("--takes");
     let strict = flag("--require-hashes");
+    let split_mono = flag("--split-aaf-mono");
     let rate = if flag("--aaf-rate") {
         if takes || strict || args.is_empty() {
             return Err("expected --aaf-rate HZ SOURCE [AUDIO] NEW_FOLDER".into());
@@ -35,11 +36,20 @@ fn main() -> brotools_engine::Result<()> {
         [source, audio, dest] => (source, Path::new(audio), dest),
         _ => return Err("[--takes] [--require-hashes] SOURCE [AUDIO] NEW_FOLDER".into()),
     };
-    if let Some(hz) = rate {
+    if split_mono || rate.is_some() {
+        if takes || strict {
+            return Err("AAF options cannot be combined with companion options".into());
+        }
+        let options = brotools_session_import::AafOptions { rate, split_mono };
         println!(
             "{}",
-            brotools_session_import::convert_aaf_at(Path::new(source), audio, Path::new(dest), hz)?
-                .display()
+            brotools_session_import::convert_aaf(
+                Path::new(source),
+                audio,
+                Path::new(dest),
+                options
+            )?
+            .display()
         );
         return Ok(());
     }
