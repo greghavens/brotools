@@ -284,11 +284,11 @@ fn session_text(original: &[u8]) -> Result<(std::borrow::Cow<'_, str>, &'static 
             } else {
                 u16::from_be_bytes
             };
-            let pairs = bytes.chunks_exact(2);
-            if !pairs.remainder().is_empty() {
+            let (pairs, remainder) = bytes.as_chunks::<2>();
+            if !remainder.is_empty() {
                 return Err("truncated UTF-16 session text".into());
             }
-            let units = pairs.map(|b| read([b[0], b[1]]));
+            let units = pairs.iter().copied().map(read);
             let text = char::decode_utf16(units)
                 .collect::<std::result::Result<String, _>>()
                 .map_err(|_| "invalid UTF-16 session text")?;
