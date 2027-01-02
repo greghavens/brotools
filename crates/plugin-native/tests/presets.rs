@@ -169,6 +169,23 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     <http://example.org/file> "Data/tone.bin"^^atom:Path ] .
 "#,
     )?;
+    // One manifest, two sheets and distinct paths for the same property.
+    // The stored state must stay with the original named subject.
+    for (file, target_name) in [("manifest.ttl", "second.ttl"), ("neighbor.ttl", "unused")] {
+        let path = neighbor.join(file);
+        let original = std::fs::read_to_string(&path)?;
+        let second = original
+            .replace("urn:test:neighbor", "urn:test:second")
+            .replace("neighbor.ttl", target_name)
+            .replace("Neighbor", "Second bank entry")
+            .replace("Data/tone.bin", "Data/second.bin");
+        if file == "manifest.ttl" {
+            std::fs::write(&path, format!("{original}\n{second}"))?;
+        } else {
+            std::fs::write(neighbor.join("second.ttl"), second)?;
+        }
+    }
+    std::fs::write(neighbor.join("Data/second.bin"), b"second")?;
     let bank = target.path().join("Factory bank");
     std::fs::create_dir_all(bank.join("Nested"))?;
     std::fs::write(bank.join("Half.gain"), "32768")?;
@@ -232,6 +249,19 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
     let old = neighbor.canonicalize()?;
     let old = old.to_str().ok_or("non-UTF8 fixture")?.as_bytes();
     assert!(!sibling.0.windows(old.len()).any(|w| w == old));
+    let at = soft
+        .iter()
+        .position(|p| p.name == "Second bank entry")
+        .ok_or("missing second sheet")?;
+    let backup = soft.remove(at).state.ok_or("missing second preset state")?;
+    let other_asset = b"Tables.lv2/Data/second.bin";
+    assert!(
+        backup
+            .0
+            .windows(other_asset.len())
+            .any(|s| s == other_asset)
+    );
+    assert!(!backup.0.windows(reference.len()).any(|s| s == reference));
     let local = soft
         .iter()
         .position(|p| p.name == "Local")
@@ -292,7 +322,9 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
             .ends_with(&3f32.to_le_bytes())
     );
     // The old sibling still exists, but a reference cannot look back there.
-    unit.state = Some(sibling);
+    unit.state = Some(backup.clone());
+    assert!(relocated.whole(&unit, 48_000, false).is_err());
+    unit.state = Some(sibling.clone());
     assert!(relocated.whole(&unit, 48_000, false).is_err());
     std::fs::rename(&neighbor, moved.join("Tables.lv2"))?;
     assert!(!neighbor.exists());
@@ -302,6 +334,15 @@ fn presets_are_named_heard_and_go_through_files() -> Result<()> {
             .0
             .ends_with(&4f32.to_le_bytes())
     );
+    let peer = moved.join("Tables.lv2/second.ttl");
+    let text = std::fs::read_to_string(&peer)?;
+    std::fs::write(&peer, format!("{text}\n# revised"))?;
+    assert!(relocated.whole(&unit, 48_000, false).is_ok());
+    unit.state = Some(backup.clone());
+    assert!(relocated.whole(&unit, 48_000, false).is_err());
+    std::fs::write(&peer, text)?;
+    assert!(relocated.whole(&unit, 48_000, false).is_ok());
+    unit.state = Some(sibling);
     let metadata = moved.join("Tables.lv2/neighbor.ttl");
     let saved_metadata = std::fs::read_to_string(&metadata)?;
     std::fs::write(&metadata, format!("{saved_metadata}\n# updated"))?;

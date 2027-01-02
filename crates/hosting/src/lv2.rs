@@ -378,6 +378,9 @@ fn direct(text: &str, bytes: usize, parts: usize) -> bool {
 // A same-bundle reference begins with hexadecimal digits. Older readers
 // will reject a sibling reference rather than mistake it for a local path.
 const SIBLING: &[u8] = b":sibling:";
+// A position among unique preset subjects in the installed manifest, never
+// a filename supplied by the session. The digest also binds that position.
+const INDEXED: &[u8] = b":indexed:";
 
 /// Shared across one preset listing or state restore.
 pub struct AssetBudget {
@@ -451,9 +454,16 @@ impl AssetBudget {
         Ok(Some(text))
     }
 
-    // Only a direct state or one shared preset sheet next to the manifest.
-    // The saved session supplies neither a sheet name nor a search path.
-    fn sibling(&mut self, root: &Path, uri: &str, key: &str, path: &str) -> Result<Option<String>> {
+    // Resolve at most one locally declared state sheet. Sessions without
+    // the declaring slot still require a common sheet or an inline state.
+    fn sibling(
+        &mut self,
+        root: &Path,
+        uri: &str,
+        key: &str,
+        path: &str,
+        slot: Option<u32>,
+    ) -> Result<Option<String>> {
         use sha2::{Digest, Sha256};
         let Some((bundle, relative)) = path.split_once('/') else {
             return Ok(None);
@@ -473,19 +483,44 @@ impl AssetBudget {
         let mut facts = Facts::default();
         facts.read("manifest.ttl", &text)?;
         let mut hash = Sha256::new();
-        if !declares(&facts, uri, key, relative) {
-            let Some((presets, name)) = preset_sheet(&facts, uri) else {
+        let sheet = if let Some(index) = slot {
+            let mut subjects = facts.all_of(PRESET);
+            let i = index as usize;
+            if i >= subjects.len() {
+                return Ok(None);
+            }
+            let subject = subjects.swap_remove(i);
+            hash.update(INDEXED);
+            hash.update(index.to_le_bytes());
+            if declares_state(&facts, &subject, uri, key, relative, "manifest.ttl") {
+                if !labelled(&facts, &subject) {
+                    return Ok(None);
+                }
+                None
+            } else {
+                let Some(info) = one_sheet(&facts, uri, vec![subject]) else {
+                    return Ok(None);
+                };
+                Some(info)
+            }
+        } else if declares(&facts, uri, key, relative) {
+            None
+        } else {
+            let Some(info) = preset_sheet(&facts, uri) else {
                 return Ok(None);
             };
+            Some(info)
+        };
+        if let Some((presets, name)) = sheet {
             let Some(sheet) = self.metadata(parent, bundle, &name)? else {
                 return Ok(None);
             };
             let mut body = Facts::default();
             body.read(&name, &sheet)?;
-            if !presets
-                .iter()
-                .any(|preset| declares_state(&body, preset, uri, key, relative, &name))
-            {
+            if !presets.iter().any(|preset| {
+                (slot.is_none() || labelled(&facts, preset) || labelled(&body, preset))
+                    && declares_state(&body, preset, uri, key, relative, &name)
+            }) {
                 return Ok(None);
             }
             // Leave direct manifest digests byte-compatible with older sessions.
@@ -512,6 +547,19 @@ impl AssetBudget {
         key: &str,
         name: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        self.capture_declared(folder, uri, key, name, None)
+    }
+
+    /// Supply the manifest slot passed by presets_with_origin for this property.
+    /// Direct bundle paths and sessions with the original tags remain readable.
+    pub fn capture_declared(
+        &mut self,
+        folder: &Path,
+        uri: &str,
+        key: &str,
+        name: &[u8],
+        slot: Option<u32>,
+    ) -> Result<Option<Vec<u8>>> {
         let root = folder.canonicalize()?;
         let file = Path::new(std::ffi::CStr::from_bytes_with_nul(name)?.to_str()?);
         if file.starts_with(&root) {
@@ -530,10 +578,16 @@ impl AssetBudget {
             .to_str()
             .ok_or("invalid LV2 path")?
             .replace(std::path::MAIN_SEPARATOR, "/");
-        let Some(mark) = self.sibling(&root, uri, key, &path)? else {
+        let Some(mark) = self.sibling(&root, uri, key, &path, slot)? else {
             return Ok(None);
         };
-        Ok(Some([SIBLING, mark.as_bytes(), path.as_bytes()].concat()))
+        let prefix = match slot {
+            Some(i) => [INDEXED, &i.to_le_bytes()].concat(),
+            None => SIBLING.to_vec(),
+        };
+        Ok(Some(
+            [&prefix[..], mark.as_bytes(), path.as_bytes()].concat(),
+        ))
     }
 
     /// Resolve only in the original sibling basename beside the scanned plug-in.
@@ -544,7 +598,14 @@ impl AssetBudget {
         key: &str,
         saved: &[u8],
     ) -> Result<Vec<u8>> {
-        let Some(rest) = saved.strip_prefix(SIBLING) else {
+        let (slot, rest) = if let Some(rest) = saved.strip_prefix(INDEXED) {
+            let (index, rest) = rest
+                .split_first_chunk::<4>()
+                .ok_or("missing LV2 preset index")?;
+            (Some(u32::from_le_bytes(*index)), rest)
+        } else if let Some(rest) = saved.strip_prefix(SIBLING) {
+            (None, rest)
+        } else {
             return self.resolve(folder, saved);
         };
         let (expected, name) = rest
@@ -554,7 +615,7 @@ impl AssetBudget {
         regular(folder, Path::new("manifest.ttl")).ok_or("missing or linked LV2 plug-in bundle")?;
         let root = folder.canonicalize()?;
         let mark = self
-            .sibling(&root, uri, key, path)?
+            .sibling(&root, uri, key, path, slot)?
             .ok_or("unverified LV2 sibling preset or verification limit exceeded")?;
         if mark.as_bytes() != expected {
             return Err("the installed LV2 sibling preset or asset changed".into());
@@ -616,6 +677,12 @@ fn single<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     values.next().is_none().then_some(value)
 }
 
+fn labelled(facts: &Facts, preset: &Term) -> bool {
+    facts
+        .text(preset, "http://www.w3.org/2000/01/rdf-schema#label")
+        .is_some_and(|name| !name.trim().is_empty())
+}
+
 fn applies(facts: &Facts, preset: &Term, uri: &str) -> bool {
     matches!(single(facts.of(preset, &core("appliesTo"))), Some(Term::Name(n)) if &**n == uri)
 }
@@ -628,6 +695,14 @@ fn preset_sheet(facts: &Facts, uri: &str) -> Option<(Vec<Term>, std::sync::Arc<s
             .of(subject, &target)
             .any(|value| matches!(value, Term::Name(n) if &**n == uri))
     });
+    one_sheet(facts, uri, presets)
+}
+
+fn one_sheet(
+    facts: &Facts,
+    uri: &str,
+    presets: Vec<Term>,
+) -> Option<(Vec<Term>, std::sync::Arc<str>)> {
     let mut sheet = None;
     for preset in &presets {
         if !matches!(preset, Term::Name(_))
@@ -841,6 +916,36 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
             .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
             .is_none()
     );
+    // Without a catalog identity, a path cannot choose between documents.
+    // With one, only the selected subject can claim its own payload.
+    let named = declaration.replace(
+        " a ",
+        " <http://www.w3.org/2000/01/rdf-schema#label> \"Named\" ; a ",
+    );
+    let installed = bank_index.replacen("tone.ttl", "other.ttl", 1);
+    let capture_slot = |index| {
+        AssetBudget::default().capture_declared(
+            &plugin,
+            uri,
+            key,
+            &absolute_path(&bank)?,
+            Some(index),
+        )
+    };
+    assert!(capture_slot(1)?.is_none());
+    fs::write(&sheet, &named)?;
+    let slot = capture_slot(1)?.ok_or("missing named slot")?;
+    let mut changed = slot.clone();
+    changed[INDEXED.len()..INDEXED.len() + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(restore(uri, key, &changed).is_err());
+    let other = bank.join("other.ttl");
+    fs::write(&other, named.replace("urn:test:bank", "urn:test:chorus"))?;
+    assert_eq!(restore(uri, key, &slot)?, absolute_path(&bank)?);
+    changed[INDEXED.len()..INDEXED.len() + 4].fill(0);
+    assert!(restore(uri, key, &changed).is_err());
+    fs::write(&manifest, format!("{installed}\n# revised"))?;
+    assert!(restore(uri, key, &slot).is_err());
+    fs::remove_file(&other)?;
     // The same spelling beside the manifest and beside the actual sheet
     // identifies different files. Even matching bytes must not cross-bind.
     let sub = bank.join("Tones");
@@ -1016,6 +1121,16 @@ pub fn presets_with_state(
     uri: &str,
     mut encode: impl FnMut(Vec<Property>) -> Option<super::presets::State>,
 ) -> Result<Vec<Preset>> {
+    presets_with_origin(folder, uri, |_, properties| encode(properties))
+}
+
+/// Pass the ordinal from manifest.ttl before reading any separate preset
+/// sheets. Catalog sorting and labels have no role in that identity.
+pub fn presets_with_origin(
+    folder: &Path,
+    uri: &str,
+    mut encode: impl FnMut(u32, Vec<Property>) -> Option<super::presets::State>,
+) -> Result<Vec<Preset>> {
     let mut room = super::wire::SAYS - 64;
     let mut assets = FILES;
     const SETS: &str = "http://lv2plug.in/ns/ext/presets#";
@@ -1037,7 +1152,7 @@ pub fn presets_with_state(
             continue;
         };
         let mut bad = BTreeSet::new();
-        for one in own.facts.all_of(&kind) {
+        for (n, one) in own.facts.all_of(&kind).into_iter().enumerate() {
             let is = |t: &Term| matches!(t, Term::Name(n) if **n == *uri);
             if !own.facts.of(&one, &core("appliesTo")).any(is) {
                 continue;
@@ -1064,8 +1179,8 @@ pub fn presets_with_state(
             let state = match (states.next(), states.next()) {
                 (None, None) => None,
                 (Some(node), None) => {
-                    let Some(saved) =
-                        properties(facts, node, &folder, &mut assets).and_then(&mut encode)
+                    let Some(saved) = properties(facts, node, &folder, &mut assets)
+                        .and_then(|values| encode(n as u32, values))
                     else {
                         continue;
                     };
