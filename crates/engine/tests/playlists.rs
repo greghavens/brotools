@@ -480,6 +480,43 @@ fn matching_alternates() -> Result<()> {
     use brotools_engine::{MatchCriteria, MatchTime};
     let mut b = bench()?;
     let doc = &mut b.doc;
+    let mut ids = doc.clone();
+    let mut takes = [clip("K.wav", 0, 10, 100), clip("K.wav", 0, 110, 100)];
+    ids.identify_take(0, &mut takes);
+    let mut other = clip("K.wav", 0, 210, 100);
+    ids.identify_take(1, std::slice::from_mut(&mut other));
+    let rule = MatchCriteria {
+        recorded: true,
+        ..Default::default()
+    };
+    ids.tracks[1].clips = vec![clip("S.wav", 0, 0, 600)];
+    assert!(
+        !ids.matching_alternates((0, 0), MatchCriteria::default())?
+            .is_empty()
+    );
+    assert!(ids.matching_alternates((0, 0), rule)?.is_empty());
+    let mut pair = [clip("K.wav", 0, 20, 100), clip("S.wav", 0, 20, 100)];
+    for (t, c) in [2, 3].into_iter().zip(&mut pair) {
+        ids.identify_take(t, std::slice::from_mut(c));
+    }
+    assert!(pair[0].props.recorded_on.is_some());
+    assert_eq!(pair[0].props.recorded_on, pair[1].props.recorded_on);
+    ids.tracks[0].clips = vec![takes[0].clone(), other];
+    ids.tracks[1].clips = vec![takes[1].clone()];
+    ids.tracks[0].name = "Renamed".into();
+    let matches = ids.matching_alternates((0, 0), rule)?;
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].clip, &takes[1]);
+    let made = ids.duplicate_tracks(&set([0]), &Duplicate::default())?;
+    let copy = *made.first().unwrap();
+    assert_eq!(ids.tracks[copy].props.recording_id, None);
+    assert_eq!(
+        ids.tracks[copy].clips[0].props.recorded_on,
+        takes[0].props.recorded_on
+    );
+    let mut fresh = takes[0].clone();
+    ids.identify_take(copy, std::slice::from_mut(&mut fresh));
+    assert_ne!(fresh.props.recorded_on, takes[0].props.recorded_on);
     let mut group = doc.clone();
     group.tracks.truncate(2);
     group.tracks[0].clips.push(clip("K.wav", 600, 600, 400));
@@ -536,6 +573,7 @@ fn matching_alternates() -> Result<()> {
     doc.loose.push(unknown);
     let mut rule = MatchCriteria {
         family: true,
+        recorded: false,
         name: true,
         rating: true,
         time: MatchTime::StartEnd,

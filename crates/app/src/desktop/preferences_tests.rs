@@ -10,6 +10,7 @@ fn alternate_filters_round_trip_and_ignore_invalid_preferences() -> Result<()> {
     let mut studio = Studio::default();
     studio.preferences.file = Some(file.clone());
     let rules = MatchCriteria {
+        recorded: true,
         time: MatchTime::Within,
         family: true,
         rating: true,
@@ -26,6 +27,11 @@ fn alternate_filters_round_trip_and_ignore_invalid_preferences() -> Result<()> {
     save_preset(&preset, &rules)?;
     assert_eq!(load_preset::<MatchCriteria>(&preset)?, rules);
     assert!(save_preset(&preset, &MatchCriteria::default()).is_err());
+    let mut older = json!(rules);
+    older.as_object_mut().unwrap().remove("recorded");
+    let loaded: MatchCriteria = serde_json::from_value(older)?;
+    assert!(!loaded.recorded);
+    assert!(loaded.rating && loaded.family);
     let mut newer = json!(rules);
     newer["future"] = true.into();
     std::fs::write(&preset, newer.to_string())?;

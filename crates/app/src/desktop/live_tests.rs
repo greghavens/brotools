@@ -477,6 +477,8 @@ fn follow_recordings() -> Result<()> {
     assert_eq!(now.loose[1], left);
     assert_eq!(now.loose[2].media, desk.clips(1)[0].media);
     assert!(now.loose[2].props.channel.is_none());
+    assert_eq!(now.loose[2].props.recorded_on, None);
+    assert_eq!(desk.clips(1)[0].props.recorded_on, None);
     let sound = desk.audio(&now.loose[2]);
     assert_eq!(sound[1000], original[2001]);
     assert_eq!(desk.audio(&pair), original);
@@ -1135,6 +1137,13 @@ fn loop_takes_leave_the_latest_on_the_track_and_the_rest_beside_it() -> Result<(
     assert!(names.skip(4).eq(added));
     for (own, others) in [(1, [4, 6]), (3, [5, 7])] {
         let main = doc.tracks[own].take.unwrap();
+        let id = doc.tracks[own].props.recording_id.unwrap();
+        assert_eq!(doc.tracks[own].clips[0].props.recorded_on, Some(id));
+        assert!(
+            others
+                .iter()
+                .all(|&t| doc.tracks[t].clips[0].props.recorded_on == Some(id))
+        );
         assert_eq!(main.lane, 0);
         for (n, i) in others.into_iter().enumerate() {
             let track = &doc.tracks[i];
@@ -1153,6 +1162,19 @@ fn loop_takes_leave_the_latest_on_the_track_and_the_rest_beside_it() -> Result<(
                 .all(|&i| doc.tracks[i].clips[0].media == last.media)
         );
     }
+    assert_ne!(
+        doc.tracks[1].props.recording_id,
+        doc.tracks[3].props.recording_id
+    );
+    let saved = desk.dir.path().join("Loops.brotools");
+    doc.save_new(&saved)?;
+    let restored = Session::load(&saved)?;
+    let rules = brotools_engine::MatchCriteria {
+        recorded: true,
+        time: brotools_engine::MatchTime::Any,
+        ..Default::default()
+    };
+    assert_eq!(restored.matching_alternates((1, 0), rules)?.len(), 2);
     // Every pass heard the same music through the cable.
     for i in [4, 6, 1] {
         let taken = desk.audio(&desk.clips(i)[0]);
@@ -1577,6 +1599,12 @@ fn punches_are_cut_from_one_background_recording() -> Result<()> {
     let mut clips = desk.clips(1).to_vec();
     clips.sort_by_key(|c| c.start);
     assert_eq!(clips.len(), 5);
+    assert!(old.props.recorded_on.is_some());
+    assert!(
+        clips
+            .iter()
+            .all(|c| c.props.recorded_on == old.props.recorded_on)
+    );
     let names = clips.iter().map(clip_list::title).collect::<Vec<_>>();
     assert_eq!(
         names,

@@ -2600,6 +2600,7 @@ fn matching_channels() -> Result<()> {
     let slice = sound("Slice.wav", 48000, 1030, 20, 0.4)?.canonicalize()?;
     let mut cut = doc.clone();
     let guide = &mut cut.tracks[0].clips[0];
+    guide.props.recorded_on = Some([2, 4, 6, 8]);
     guide.props.line = vec![
         GainPoint {
             frame: 20,
@@ -2642,6 +2643,13 @@ fn matching_channels() -> Result<()> {
         [(2500, 20, 10), (2510, 0, 20), (2530, 50, 20)]
     );
     assert_eq!(pieces[1].props.sync, None);
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|c| c.props.recorded_on)
+            .collect::<Vec<_>>(),
+        [Some([2, 4, 6, 8]), None, Some([2, 4, 6, 8])]
+    );
     assert!(pieces[1].props.events.is_empty());
     let output = render(&cut)?;
     for i in 2500..2550 {

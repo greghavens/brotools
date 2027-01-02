@@ -446,6 +446,7 @@ impl FieldMatches {
         next.sha256 = Some(channel.digest.clone());
         next.offset = channel.offset;
         next.props.channel = channel.side;
+        next.props.recorded_on = None;
         watch.go_on()?;
         if self.original.is_none() {
             return Ok(vec![next]);

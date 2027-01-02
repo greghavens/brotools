@@ -16,6 +16,9 @@ pub enum MatchTime {
 pub struct MatchCriteria {
     /// Current track and all its playlists. A recording track ID is not inferred.
     pub family: bool,
+    /// Both clips must have been recorded on the same known native track.
+    #[serde(default)]
+    pub recorded: bool,
     pub name: bool,
     pub rating: bool,
     pub time: MatchTime,
@@ -62,6 +65,13 @@ fn related(title: &str, clip: &str) -> bool {
         .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
+impl MatchCriteria {
+    fn origin(self, guide: &Clip, clip: &Clip) -> bool {
+        !self.recorded
+            || (guide.props.recorded_on.is_some()
+                && guide.props.recorded_on == clip.props.recorded_on)
+    }
+}
 impl MatchTime {
     fn accepts(self, guide: &Clip, at: Option<u64>, frames: u64) -> bool {
         if self == Self::Any {
@@ -135,6 +145,7 @@ impl Session {
                         && !c.holds_notes()
                         && c.right.is_none()
                         && c.frames == guide.frames
+                        && rule.origin(guide, c)
                         && (!rule.rating
                             || (guide.props.rating.is_some()
                                 && guide.props.rating == c.props.rating))
@@ -213,6 +224,7 @@ impl Session {
         let mut out = vec![];
         let mut collect = |clip: &'a Clip, track: Option<&'a str>, start: Option<u64>| {
             if !valid(clip) || clip.holds_notes()!=guide.holds_notes()
+                || !rule.origin(guide,clip)
                 || (grouped && clip.frames!=guide.frames)
                 // A move across tempo changes can resize a note window. Only copy
                 // aligned clips so the destination cannot cover neighboring notes.

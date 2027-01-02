@@ -168,6 +168,7 @@ impl Studio {
             }
 
             ui.label("Every checked criterion must match.");
+            ui.checkbox(&mut rules.recorded,"Same recording track ID");
             ui.checkbox(&mut rules.family, "Same track or one of its playlists");
             ui.checkbox(
                 &mut rules.name,
