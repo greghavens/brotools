@@ -533,18 +533,6 @@ impl Rendered {
         let woven = Woven::from([(3, (old, Ok((fresh.clone(), made))))]);
         let inside = BTreeSet::from([3]);
         let prepare = |doc| Self::prepare(doc, &woven, &inside, project, &Reserved::default());
-        let mut missing = grouped;
-        missing.tracks[2].clips[1].props.warp = None;
-        missing.loose.clone_from(&before.loose);
-        let untouched = missing.tracks[2].clips.clone();
-        let independent = prepare(missing.clone());
-        assert!(independent.groups.is_empty());
-        assert_eq!(independent.changes.len(), 1);
-        assert!(independent.stage(&mut missing, &inside)?);
-        assert_eq!(missing.tracks[2].clips, untouched);
-        assert_ne!(missing.loose[0].media, before.loose[0].media);
-        drop(independent);
-
         let ready = prepare(before.clone());
         assert_eq!(ready.changes.len(), 2);
         assert_eq!(ready.files.len(), 2);
@@ -732,6 +720,18 @@ impl Rendered {
         }
         drop(pending_group);
         assert!(!path.exists());
+
+        let mut missing = grouped;
+        missing.tracks[2].clips[1].props.warp = None;
+        missing.loose.clone_from(&before.loose);
+        let untouched = missing.tracks[2].clips.clone();
+        let independent = prepare(missing.clone());
+        assert!(independent.groups.is_empty());
+        assert_eq!(independent.changes.len(), 1);
+        assert!(independent.stage(&mut missing, &inside)?);
+        assert_eq!(missing.tracks[2].clips, untouched);
+        assert_ne!(missing.loose[0].media, before.loose[0].media);
+        drop(independent);
 
         let ready = prepare(before.clone());
         assert_eq!(ready.changes.len(), 3);
