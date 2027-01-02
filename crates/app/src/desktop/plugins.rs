@@ -621,10 +621,15 @@ impl Studio {
         if !plugs.fits(kept.instance, old.key.is_some()) {
             return false;
         }
+        Self::otherwise_native(doc, old)
+    }
+    /// A processor on only one side of a handoff can run while the
+    /// other player renders, provided all remaining inserts are native.
+    pub(super) fn otherwise_native(doc: &Session, only: &Insert) -> bool {
         doc.tracks.iter().flat_map(|t| &t.inserts).all(|insert| {
             insert.hardware.is_none()
                 && insert.outside.is_none()
-                && (std::ptr::eq(insert, old)
+                && (std::ptr::eq(insert, only)
                     || (insert.foreign.is_none() && spec(&insert.plugin).is_some()))
         })
     }
