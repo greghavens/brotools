@@ -244,7 +244,9 @@
   <li><p><strong>Dante, AVB and AES67.</strong> Bro Tools has no network sound of its own. It uses what your system shows as an audio device:</p>
     <p>Dante Virtual Soundcard makes one for Dante. It is for Mac and Windows.</p>
     <p>A Mac takes AVB interfaces without another program. Choose them in Audio MIDI Setup, in the Network Device Browser.</p>
-    <p>On Linux, AES67 and AVB streams can be PipeWire devices, as the projects that make this possible say. We have not tried it.</p>
+    <p>On Linux, configure the stream in PipeWire first. For AES67, use its RTP receiver. Select the ALSA device connected to that receiver in Bro Tools and match the session rate and channel order. Arm a stereo track and check both meters before you record.</p>
+    <p>We recorded two channels at 48 kHz through a local PipeWire RTP loopback with 24-bit audio and one millisecond per packet. When we withheld 1,200 packets, the receiver stayed connected. Recording continued without a warning. The take and its mix both contained silence until the signal returned. Check the recorded audio after a network interruption, even if the take saved successfully.</p>
+    <p>This check used virtual ports on one computer. Clock synchronization across machines, physical network interfaces and AVB streaming still need separate tests.</p>
   </li>
 </ul>
 <nav class="next" aria-label="More documentation"><a rel="prev" href="midi.html"><span>Previous</span>MIDI</a><a rel="next" href="projects.html"><span>Next</span>Projects and backups</a></nav>
