@@ -540,6 +540,40 @@ fn bypass_brings_back_the_sound_ahead_of_a_reversed_print() {
     assert!(turned(&doc, false, true).is_empty());
 }
 #[test]
+fn pitch_preview_leaves_the_reference_out_of_the_session() -> Result<()> {
+    use brotools_engine::audiosuite::{Command, TimeFit};
+    let mut rig = Rig::new("trim");
+    rig.select(0..10000);
+    let before = rig.studio.doc.clone();
+    rig.studio.open_time_fit(true)?;
+    let id = rig.studio.suites.duration.as_ref().unwrap().id;
+    let mut own = Suite::new(id, Choice::Own(spec("trim").unwrap()));
+    own.job = Command::Time(TimeFit::new(10000).pitch(10000, 0, true, 0)).job();
+    own.handle = 0.;
+    rig.studio.begin_audiosuite(&own, true)?;
+    rig.wait();
+    let preview = rig
+        .studio
+        .suites
+        .preview
+        .as_ref()
+        .ok_or_else(|| rig.studio.status.clone())?;
+    assert_eq!(
+        preview.doc.tracks.last().unwrap().inserts[0].plugin,
+        "signal"
+    );
+    assert_eq!(preview.owner, id);
+    let folder = preview._folder.as_ref().unwrap().path().to_owned();
+    assert!(folder.is_dir());
+    rig.studio.suites.duration = None;
+    rig.frame(vec![]);
+    assert!(rig.studio.suites.preview.is_none());
+    assert!(!folder.exists());
+    assert_eq!(rig.studio.doc, before);
+    assert_eq!(rig.files(), ["Voice.wav"]);
+    Ok(())
+}
+#[test]
 fn preview_starts_follows_and_stops() {
     let mut rig = Rig::new("verb");
     rig.studio.selection = Some((0, 0));
