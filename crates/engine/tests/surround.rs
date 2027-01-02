@@ -1176,6 +1176,16 @@ fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
         &[0., 0.5, 0., 0.25, less * 0.5, less * 0.5],
     );
     near(&bounce(&grouped, MixSource::Bus(2), false)?[0], &whole);
+    // The same pose reached through the automation reader survives native re-open.
+    let mut moving = Surround::bed();
+    moving.keep(Axis::Yaw, 0, 0.5);
+    moving.keep(Axis::Yaw, 12_000, 1.);
+    grouped.tracks[2].props.surround = Some(Box::new(moving));
+    let loaded: Session = serde_json::from_slice(&serde_json::to_vec(&grouped)?)?;
+    near(
+        &bounce(&loaded, MixSource::Output(0), false)?[0],
+        &[0., 0.5, 0., 0.25, less * 0.5, less * 0.5],
+    );
     // A send has its own anchor independent of the direct path.
     grouped.tracks[2].routing.output = Some("Quiet".into());
     grouped.tracks[2].routing.sends.push(Send {
@@ -1188,6 +1198,18 @@ fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
         &bounce(&grouped, MixSource::Output(0), false)?[0],
         &[0., 0., 0.5, 0.25, 0.5, 0.],
     );
+    let mut fixed = Surround::bed();
+    for (layout, _) in Layout::ALL {
+        for source in layout.speakers() {
+            if let Some(point) = source.position() {
+                assert_eq!(fixed.bed_position(fixed.at, point), point);
+            }
+        }
+    }
+    fixed.yaw = 90.;
+    let high = Layout::Dome.speakers()[8].position().unwrap();
+    let turned = fixed.bed_position(fixed.at, high);
+    assert!((turned.x - 1.).abs() < 1e-6 && (turned.y - 1.).abs() < 1e-6 && turned.z == 1.);
     // One detector: what is loud behind turns the center down as well.
     let mut comp = plugins::Insert::new("comp");
     let set = [("threshold", -30.), ("ratio", 20.), ("knee", 0.)];
