@@ -884,7 +884,7 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
         for live in [&physical, &stereo] {
             live.controls()[3][0].as_ref().unwrap().update(&mix);
         }
-        let feed = |i: usize, k: usize, out: &mut [Frame]| {
+        let feed = |i: usize, k: usize, out: &mut [[f32; 2]]| {
             for (j, x) in out.iter_mut().enumerate() {
                 let phase = (n * 512 + k + j) as f32 * [0.05, 0.08, 0.12][i];
                 *x = [phase.sin() * 0.25; 2];
