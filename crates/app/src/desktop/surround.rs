@@ -244,7 +244,7 @@ pub(super) struct Window {
     view: View,
     channel: Option<usize>,
     grip: Option<Grip>,
-    motion: Option<(Source, Motion)>,
+    motion: Option<(Source, Motion, f32)>,
     pub open: bool,
     chosen: Option<WideStrips>,
     source: Option<Source>,
@@ -580,6 +580,42 @@ impl Window {
             text(ui, foot, Align2::CENTER_CENTER, 9., LABEL, name);
         }
     }
+    fn macro_drag(
+        &mut self,
+        ui: &mut egui::Ui,
+        source: Source,
+        live: &Surround,
+    ) -> Option<(Motion, f32)> {
+        let scale = self.channel.is_some();
+        let (name, hint) = if scale {
+            (
+                "↔ Spread Together",
+                "Drag horizontally to adjust Width, Depth scale and Height scale by the same percentage points.",
+            )
+        } else {
+            (
+                "↔ Orbit",
+                "Drag horizontally to rotate the anchor around the center and turn Yaw with it.",
+            )
+        };
+        let handle = egui::Button::new(name).sense(egui::Sense::drag());
+        let drag = ui
+            .add(handle)
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text(hint);
+        if drag.drag_started() {
+            let start = ui.input(|i| i.pointer.press_origin())?;
+            self.motion = Some((source, Motion::start(live, scale), start.x));
+        }
+        let (id, motion, start) = self.motion?;
+        if source != id || !(drag.dragged() || drag.drag_stopped()) {
+            return None;
+        }
+        let end = drag
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))?;
+        Some((motion, end.x - start))
+    }
     fn panner(
         &mut self,
         ui: &mut egui::Ui,
@@ -744,25 +780,8 @@ impl Window {
                             }
                         }
                     });
-                if *stereo{
-                    let scale=self.channel.is_some();
-                    let (name,hint)=if scale{
-                        ("↔ Spread Together","Drag horizontally to adjust Width, Depth scale and Height scale by the same percentage points.")
-                    }else{
-                        ("↔ Orbit","Drag horizontally to rotate the anchor around the center and turn Yaw with it.")
-                    };
-                    let handle=egui::Button::new(name).sense(egui::Sense::drag());
-                    let drag=ui.add(handle).on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text(hint);
-                    if drag.dragged()
-                        && let Some(mouse)=drag.interact_pointer_pos()
-                        && let Some(start)=ui.input(|i|i.pointer.press_origin()){
-                        if drag.drag_started(){
-                            self.motion=Some((own_id,Motion::start(&live,scale)));
-                        }
-                        if let Some((id,motion))=self.motion && id==own_id{
-                            moving=Some((motion,mouse.x-start.x));
-                        }
-                    }
+                if *stereo {
+                    moving = self.macro_drag(ui, own_id, &live);
                 }
             });
         });
