@@ -201,7 +201,10 @@ impl Session {
     /// of finishing the previous pass. Each distinct timing needs its own
     /// output track. Only move delays across a static bus when they fit.
     fn input_offsets(&self, job: &Job) -> Option<BTreeSet<i64>> {
-        let bus = &self.tracks[job.track];
+        self.offsets_through(job, &self.tracks[job.track])
+    }
+
+    fn offsets_through(&self, job: &Job, bus: &Track) -> Option<BTreeSet<i64>> {
         if !bus.routing.auxiliary
             || !self.is_compensated()
             || job.range.is_some()
@@ -305,40 +308,28 @@ impl Session {
     }
     /// Render only the dry sum. Keep a single copy of the original
     /// processor chain, including its state across seeks and loop turns.
-    fn live_bus_inputs(&self, options: &Commit) -> Option<LiveBus<'_>> {
+    fn live_bus_inputs(&self, options: &Commit) -> Option<(LiveBus<'_>, BTreeSet<i64>)> {
         let &bus = options.tracks.first()?;
         if options.tracks.len() != 1 || options.up_to.is_some() || options.range.is_some() {
             return None;
         }
         let inputs = self.freezable_bus_inputs(bus)?;
         let original = &self.tracks[bus];
-        for &i in &inputs {
-            let t = &self.tracks[i];
-            if !t.simple_split_feed(original)
-                || t.routing
-                    .output
-                    .as_ref()
-                    .is_some_and(|name| name != &original.name)
-                || !t.gain_points.is_empty()
-                || !t.trim_points().is_empty()
-                || !t.pan_points.is_empty()
-                || !t.mute_points.is_empty()
-            {
-                return None;
-            }
-        }
-        Some(LiveBus { original, inputs })
+        // A nested return is also freezable, but its leaf tracks do not
+        // directly replace the selected bus's routes.
+        let job = Job {
+            split: true,
+            ..Job::new(bus, 0)
+        };
+        let dry = Track::auxiliary(original.name.clone());
+        let offsets = self.offsets_through(&job, &dry)?;
+        (offsets.len() > 1).then_some((LiveBus { original, inputs }, offsets))
     }
 
     /// The exact strips the user agrees to replace and the number of dry sums.
     pub fn bus_input_commit(&self, options: &Commit) -> Option<(Vec<usize>, usize)> {
-        let live = self.live_bus_inputs(options)?;
-        let offsets = live
-            .inputs
-            .iter()
-            .map(|&i| self.tracks[i].props.delay.offset)
-            .collect::<BTreeSet<_>>();
-        (offsets.len() > 1).then_some((live.inputs, offsets.len()))
+        let (live, offsets) = self.live_bus_inputs(options)?;
+        Some((live.inputs, offsets.len()))
     }
 
     /// Whether a single whole auxiliary bus can become an ordinary stereo
@@ -423,9 +414,9 @@ impl Session {
         reserved: &Reserved,
         watch: &Watch,
     ) -> Result<Committed> {
-        let live = self
+        let (live, offsets) = self
             .live_bus_inputs(options)
-            .filter(|p| p.inputs == expected)
+            .filter(|(p, _)| p.inputs == expected)
             .ok_or("Bus inputs changed. Start Commit again.")?;
         let mut dry = self.clone();
         let bus = *options.tracks.first().ok_or("select a bus first")?;
@@ -440,9 +431,6 @@ impl Session {
             source: Source::Keep,
             ..options.clone()
         };
-        let offsets = dry
-            .split_offsets(&options)
-            .ok_or("Select static inputs with different delays")?;
         let made = dry.commit_jobs(
             project,
             pool,
