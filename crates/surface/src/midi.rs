@@ -255,13 +255,19 @@ fn inputs<T>(
     (list, seen)
 }
 fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
+    #[cfg(target_os = "windows")]
+    let list = list(to, MidiOutputPort::id);
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
+        #[cfg(target_os = "windows")]
+        let gone = announce::departures(&list.listed);
+        #[cfg(not(target_os = "windows"))]
         let gone = announce::departures();
         if !gone.is_empty() {
             called(|c| c.1.departed(&gone));
         }
     }
+    #[cfg(not(target_os = "windows"))]
     let list = list(to, MidiOutputPort::id);
     let names = called(|c| c.1.look(&list.listed));
     (list, names)
