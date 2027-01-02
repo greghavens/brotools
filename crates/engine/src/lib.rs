@@ -845,7 +845,7 @@ impl Session {
                 if !t.routing.auxiliary && !t.is_master() {
                     return Err(format!("{} cannot be a surround bus", t.name).into());
                 }
-                plugins::check_wide(t.wide_slots(self.sample_rate), &t.name)?;
+                plugins::check_wide(t, self.sample_rate)?;
             }
             let places = t.routing.sends.iter().map(|s| &s.surround);
             let mut places = places.chain([&t.props.surround]).flatten();
