@@ -328,6 +328,49 @@ fn tracks_stand_among_the_speakers_and_objects_keep_their_way() -> Result<()> {
     ] {
         assert!(text.contains(wanted), "{wanted}\n{text}");
     }
+    // Pass the rear left bed signal to a new object and back, between
+    // sample block boundaries. Keep its LFE at the original level throughout.
+    let active = 12011..19553;
+    let near = doc.tracks[0].props.surround.as_mut().unwrap();
+    near.keep(Axis::Object, 0, 0.);
+    near.keep(Axis::Object, active.start, 1.);
+    near.keep(Axis::Object, active.end, 0.);
+    assert!(near.line(Axis::Object).iter().all(|p| p.step));
+    assert!(!near.now(active.start - 1).object);
+    assert!(near.now(active.start).object);
+    assert!(!near.now(active.end).object);
+    near.suspended.insert(Axis::Object);
+    assert!(!near.now(active.start).object);
+    near.suspended.clear();
+    options.name = "Switched".into();
+    let before = doc.clone();
+    let made = doc.export_adm(&path, &mut pool, &options, &reserved, &watch)?;
+    let switched = read(&made[0])?;
+    assert_eq!(switched.len(), 14);
+    printed.name = "Switch render".into();
+    let made = doc.render_objects(&path, &mut pool, &printed, Layout::Five, &reserved, &watch)?;
+    let rendered = read(&made[0])?;
+    assert_eq!(doc, before);
+    for frame in 0..24000 {
+        let object = active.contains(&(frame as u64));
+        let (on, off) = if object { (12, 6) } else { (6, 12) };
+        assert!(
+            (switched[on][frame] - all[6][frame]).abs() < 1e-5,
+            "frame {frame}"
+        );
+        assert!(switched[off][frame].abs() < 1e-5, "frame {frame}");
+        assert!((switched[3][frame] - all[3][frame]).abs() < 1e-5);
+        assert!((switched[13][frame] - all[12][frame]).abs() < 1e-5);
+        let level = if object { std::f32::consts::SQRT_2 } else { 1. };
+        assert!(
+            (rendered[4][frame] - channels[4][frame] * level).abs() < 1e-5,
+            "rear {frame}"
+        );
+        assert!(
+            (rendered[3][frame] - channels[3][frame]).abs() < 1e-5,
+            "LFE {frame}"
+        );
+    }
     // Kept with the session. One without surround is just what it was.
     let saved = dir.path().join("Again.brotools");
     doc.save_new(&saved)?;
