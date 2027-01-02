@@ -213,6 +213,8 @@ impl Process for Compressor {
 
 pub struct Gate {
     rate: f64,
+    hysteresis: f64,
+    raised: bool,
     threshold: f64,
     slope: f64,
     knee: f64,
@@ -242,6 +244,8 @@ impl Gate {
         let ahead = look_ahead_frames(rate, look_ahead);
         Self {
             rate,
+            hysteresis: 0.,
+            raised: false,
             threshold: 0.,
             slope: 0.,
             knee: 0.,
@@ -270,14 +274,13 @@ impl Gate {
     ) {
         for (i, f) in audio.iter_mut().enumerate() {
             let [side, heard] = (self.key).run(key.map_or(*f, |k| k[i]), own.map(|o| o[i]));
+            let level = db(self.key.level(side, beside, i, 1.));
+            let rising = self.threshold + self.hysteresis;
+            self.raised = level >= if self.raised { self.threshold } else { rising };
+            let threshold = if self.raised { self.threshold } else { rising };
             // Mirror the level around the threshold to reuse the knee.
-            let want = over(
-                2. * self.threshold - db(self.key.level(side, beside, i, 1.)),
-                self.threshold,
-                self.slope,
-                self.knee,
-            )
-            .max(self.range);
+            let want =
+                over(2. * threshold - level, threshold, self.slope, self.knee).max(self.range);
             if want >= self.open {
                 self.open = want;
                 self.wait = self.hold;
@@ -346,6 +349,7 @@ impl Process for Gate {
     fn reset(&mut self) {
         self.held = 0.;
         self.open = 0.;
+        self.raised = false;
         self.wait = 0;
         self.key.reset();
         self.lines.iter_mut().for_each(Line::reset);
@@ -470,6 +474,7 @@ pub struct Strip {
     comp: Compressor,
     output: Trim,
     eq_first: bool,
+    pre: bool,
     on: [bool; 3],
 }
 impl Strip {
@@ -481,6 +486,7 @@ impl Strip {
             comp: Compressor::new(rate),
             output: Trim::new(),
             eq_first: false,
+            pre: false,
             on: [false; 3],
         }
     }
@@ -489,7 +495,11 @@ impl Process for Strip {
     // trim, invert, output, EQ first, EQ/gate/comp on, gate(7), comp(7), key(3), EQ(32)
     fn set(&mut self, p: &[f32]) {
         self.input.set(&[p[0], 2., p[1], 0.]);
-        self.output.set(&[p[2], 1., 0., 0.]);
+        // Keep the existing output parameter as the fader level.
+        self.output
+            .set(&[if p[56] > 0.5 { p[2] } else { 0. }, 1., 0., 0.]);
+        self.pre = p[57] > 0.5;
+        self.gate.hysteresis = if p[8] >= 100. { p[58].into() } else { 0. };
         self.eq_first = p[3] > 0.5;
         self.on = [p[4] > 0.5, p[5] > 0.5, p[6] > 0.5];
         let (gate, comp, key) = (&p[7..14], &p[14..21], &p[21..24]);
@@ -515,6 +525,9 @@ impl Process for Strip {
         own: Option<&[Frame]>,
     ) -> f32 {
         self.input.run(audio, None);
+        if self.pre {
+            self.output.run(audio, None);
+        }
         if self.eq_first && self.on[0] {
             self.eq.run(audio, None);
         }
@@ -530,7 +543,9 @@ impl Process for Strip {
         if !self.eq_first && self.on[0] {
             self.eq.run(audio, None);
         }
-        self.output.run(audio, None);
+        if !self.pre {
+            self.output.run(audio, None);
+        }
         most
     }
     fn reset(&mut self) {
