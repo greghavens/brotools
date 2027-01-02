@@ -235,7 +235,7 @@ impl Session {
         let used = used.map(|f| f.made).max().unwrap_or_default();
         Ok(now.max(used.checked_add(1).ok_or("freeze limit")?))
     }
-    /// The audio inputs of a mixed-delay stereo aux, including automated sends. Freezing them
+    /// The audio inputs of a mixed-delay stereo aux, including parallel taps. Freezing them
     /// separately keeps their delay lines and the actual bus processing live.
     /// Offer the entire input set or none, never just the eligible subset.
     pub fn freezable_bus_inputs(&self, bus: usize) -> Option<Vec<usize>> {
@@ -283,6 +283,8 @@ impl Session {
             if !names.insert(name) {
                 return None;
             }
+            // One source contributes consecutive edges for all of its routes.
+            // Visit it just once even when several taps reach this parent.
             let mut upstream = feeds.remove(name)?;
             upstream.dedup();
             for i in upstream {
@@ -299,11 +301,7 @@ impl Session {
                 // Freeze the source once. Its main route and every pre/post
                 // tap stay live, even when all feed the selected bus.
                 if !sends.is_empty()
-                    && (t
-                        .routing
-                        .output
-                        .as_ref()
-                        .is_some_and(|out| index != bus || out != name)
+                    && (t.routing.output.as_ref().is_some_and(|out| out != name)
                         || sends.iter().any(|s| {
                             // Send automation is downstream of the frozen audio.
                             // Keep the actual send and its clock in the live graph.
@@ -317,7 +315,7 @@ impl Session {
                 }
                 match t.kind() {
                     Kind::Auxiliary
-                        if sends.is_empty()
+                        if t.routing.output.as_ref() == Some(name)
                             && t.clips.is_empty()
                             && t.pan.is_none_or(|p| p.right.is_some())
                             && t.inserts.iter().all(|s| s.key.is_none()) =>
