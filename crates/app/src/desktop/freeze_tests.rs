@@ -180,6 +180,7 @@ fn split_commit_is_an_explicit_single_undo() -> Result<()> {
     let before = doc(&w).clone();
     w.frame(key(COMMIT.1, COMMIT.0));
     assert_eq!(w.studio.freezer.split_count, Some(2));
+    assert_eq!(w.studio.freezer.stereo_commit, None);
     assert!(!w.studio.freezer.split);
     w.studio.freezer.split = true;
     w.frame(key(Button::Escape, Modifiers::NONE));
@@ -212,6 +213,49 @@ fn bounce_writes_files_and_changes_nothing() -> Result<()> {
         assert!(folder.join(name).is_file(), "{name}");
     }
     assert_eq!((doc(&w), w.studio.history.revision()), (&before, done));
+    Ok(())
+}
+#[test]
+fn stereo_commit_requires_an_explicit_choice_and_keeps_the_delay_warning() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |doc, _, _| {
+        let mut bus = Track::auxiliary("Bed".into());
+        bus.routing.wide = Some(brotools_engine::Layout::Five);
+        bus.inserts.push(Insert::new("fold"));
+        doc.tracks[0].props.delay.offset = 100;
+        for track in &mut doc.tracks {
+            track.routing.output = Some(bus.name.clone());
+        }
+        doc.tracks.push(bus);
+        Ok(set([2]))
+    })?;
+    w.studio.choose(set([2]));
+    let before = doc(&w).clone();
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert_eq!(w.studio.freezer.stereo_commit, Some(false));
+    assert_eq!(w.studio.freezer.split_count, None);
+    assert!(!w.studio.freezer.split);
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let at = w
+        .word("Commit stereo output")
+        .expect("stereo commit checkbox");
+    w.hit(at + vec2(5., 5.), egui::PointerButton::Primary);
+    assert_eq!(w.studio.freezer.stereo_commit, Some(true));
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    assert!(w.studio.freezer.pending.is_some() && !w.studio.rendering());
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let at = w.word("Commit Anyway").expect("mixed offset warning");
+    w.hit(at + vec2(5., 5.), egui::PointerButton::Primary);
+    assert_eq!(wait(&mut w), "Committed");
+    assert_eq!(w.studio.chosen(), set([3]));
+    assert_eq!(doc(&w).tracks[3].name, "Bed.cm");
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    w.studio.choose(set([2]));
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert_eq!(w.studio.freezer.stereo_commit, Some(false));
     Ok(())
 }
 #[test]

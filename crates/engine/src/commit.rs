@@ -62,7 +62,27 @@ pub struct Bounce {
     pub flac: bool,
 }
 
+enum Print {
+    Normal,
+    Split(BTreeSet<i64>),
+    Stereo,
+}
 impl Track {
+    fn folds_to_stereo(&self) -> bool {
+        self.frozen.is_none()
+            && self.inserts.last().is_some_and(|slot| {
+                slot.plugin == "fold"
+                    && slot.foreign.is_none()
+                    && slot.outside.is_none()
+                    && slot.hardware.is_none()
+                    && !slot.bypass
+                    && slot
+                        .moves
+                        .get(plugins::BYPASS)
+                        .is_none_or(|line| line.is_empty())
+            })
+    }
+
     /// A strip of its own that keeps what the render left out.
     fn committed(&self, name: String, options: &Commit, inserts: usize, clips: Vec<Clip>) -> Self {
         let mut track = self.clone();
@@ -248,6 +268,44 @@ impl Session {
     pub fn split_commit_count(&self, options: &Commit) -> Option<usize> {
         self.split_offsets(options).map(|set| set.len())
     }
+    /// Whether a single whole auxiliary bus can become an ordinary stereo
+    /// track without losing outgoing routing or carrying over a dormant pan curve.
+    pub fn can_commit_stereo(&self, options: &Commit) -> bool {
+        let Some(&i) = options.tracks.first() else {
+            return false;
+        };
+        let Ok(t) = self.source(i) else { return false };
+        options.tracks.len() == 1
+            && options.up_to.is_none()
+            && options.range.is_none()
+            && self.sides(i).len() == 1
+            && t.kind() == Kind::Auxiliary
+            && t.routing.wide.is_some()
+            && t.routing.output.is_none()
+            && t.routing.sends.is_empty()
+            && t.props.surround.is_none()
+            && t.pan_points.is_empty()
+            && t.folds_to_stereo()
+            && !self
+                .tracks
+                .iter()
+                .flat_map(|track| &track.inserts)
+                .any(|slot| slot.key.as_ref() == Some(&t.name))
+    }
+    /// Commit just the folded pair, retaining the usual source and automation choices.
+    pub fn commit_stereo(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        options: &Commit,
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Committed> {
+        if !self.can_commit_stereo(options) {
+            return Err("Select one whole surround aux routed directly to the stereo master with an active Down Mixer last and no bypass automation, pan automation, sends or sidechain destinations.".into());
+        }
+        self.commit_jobs(project, pool, options, reserved, watch, Print::Stereo)
+    }
     /// Put the sound of these tracks on new audio tracks.
     pub fn commit_tracks(
         &mut self,
@@ -257,7 +315,7 @@ impl Session {
         reserved: &Reserved,
         watch: &Watch,
     ) -> Result<Committed> {
-        self.commit_jobs(project, pool, options, reserved, watch, None)
+        self.commit_jobs(project, pool, options, reserved, watch, Print::Normal)
     }
     /// Print one track per input delay, refusing unsupported mixes before
     /// creating files. The original track is handled once for all groups.
@@ -272,7 +330,14 @@ impl Session {
         let offsets = self
             .split_offsets(options)
             .ok_or("Select a whole static stereo bus with different direct audio input offsets")?;
-        self.commit_jobs(project, pool, options, reserved, watch, Some(offsets))
+        self.commit_jobs(
+            project,
+            pool,
+            options,
+            reserved,
+            watch,
+            Print::Split(offsets),
+        )
     }
     fn commit_jobs(
         &mut self,
@@ -281,7 +346,7 @@ impl Session {
         options: &Commit,
         reserved: &Reserved,
         watch: &Watch,
-        split: Option<BTreeSet<i64>>,
+        print: Print,
     ) -> Result<Committed> {
         // Both sides of a linked pair are one track.
         let mut options = options.clone();
@@ -301,9 +366,10 @@ impl Session {
                 pan: options.pan,
                 range: range.clone(),
                 whole: options.consolidate,
+                front_only: matches!(print, Print::Stereo),
                 ..Job::new(i, track.reach(options.up_to)?)
             };
-            if let Some(offsets) = &split {
+            if let Print::Split(offsets) = &print {
                 for &input_offset in offsets {
                     jobs.push(Job {
                         split: true,
@@ -329,9 +395,7 @@ impl Session {
             return Err(format!("{name} is a surround bus, whose channels share their plug-ins. Commit it with all of them.").into());
         }
         // Refuse before rendering what could not be put in place.
-        let silent = jobs
-            .iter()
-            .map(|j| (vec![vec![]; self.pairs_of(j.track)], 0));
+        let silent = jobs.iter().map(|j| (vec![vec![]; self.pairs_of(j)], 0));
         let silent = silent.collect();
         self.placed(options, &jobs, silent, last)?;
         let root = parent(project).canonicalize()?;
@@ -380,7 +444,11 @@ impl Session {
             let i = job.track;
             let source = &self.tracks[i];
             // A surround bus becomes a track for each pair of its channels.
-            let pair = source.routing.wide.map(|w| (w, k as u8));
+            let pair = source
+                .routing
+                .wide
+                .filter(|_| !job.front_only)
+                .map(|w| (w, k as u8));
             let title = match pair {
                 Some((wide, _)) => format!("{} {}", source.name, wide.pair_name(k)),
                 None => source.name.clone(),
@@ -402,8 +470,21 @@ impl Session {
             if baked || converted || (pre && source.frozen.is_some()) {
                 new.props.saturation.bypass = true;
             }
-            if pair.is_some() {
+            if source.routing.wide.is_some() {
                 (new.routing.wide, new.routing.pair) = (None, pair);
+            }
+            if job.front_only {
+                // A wide bus ignores its strip pan. Start the new stereo fader
+                // fully open even when the bus was originally a mono aux.
+                new.balance = 0.;
+                new.pan = Some(Pan {
+                    left: -1.,
+                    right: Some(1.),
+                    center: self.pan_depth.decibels(),
+                });
+                if let Some(still) = &mut new.props.automation.still {
+                    still.pan = new.pan;
+                }
             }
             if shut[i] {
                 // A lane that is not chosen is silent, and stays so without the
@@ -558,21 +639,8 @@ impl Session {
         for (n, &i) in options.tracks.iter().enumerate() {
             let track = self.source(i)?;
             let front_only = track.routing.wide.is_some();
-            if front_only {
-                let folded = track.inserts.last().is_some_and(|slot| {
-                    slot.plugin == "fold"
-                        && slot.foreign.is_none()
-                        && slot.outside.is_none()
-                        && slot.hardware.is_none()
-                        && !slot.bypass
-                        && slot
-                            .moves
-                            .get(plugins::BYPASS)
-                            .is_none_or(|line| line.is_empty())
-                });
-                if track.frozen.is_some() || !folded {
-                    return Err(format!("{} is a surround bus. Use Bounce Mix, or unfreeze and put an active Down Mixer last with no bypass automation.",track.name).into());
-                }
+            if front_only && !track.folds_to_stereo() {
+                return Err(format!("{} is a surround bus. Use Bounce Mix, or unfreeze and put an active Down Mixer last with no bypass automation.",track.name).into());
             }
             let name = match options.tracks.len() {
                 1 => base.to_owned(),

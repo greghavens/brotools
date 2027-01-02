@@ -705,6 +705,90 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     Ok(())
 }
 #[test]
+fn stereo_commit_preserves_the_folded_mix_and_default_pairs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("Fold.brotools");
+    let file = dir.path().join("Center.wav");
+    tone(&file, 440.)?;
+    let mut doc = Session::stems(&project, &[file])?;
+    let layout = Layout::Dome;
+    doc.tracks[0].routing.output = Some("Bed".into());
+    doc.tracks[0].props.surround = Some(Box::new(Surround {
+        at: layout.speakers()[2].position().unwrap(),
+        width: 0.,
+        ..Default::default()
+    }));
+    let mut bed = Track::auxiliary("Bed".into());
+    bed.routing.wide = Some(layout);
+    bed.gain = 0.5;
+    bed.pan = Some(Pan {
+        left: 0.,
+        right: None,
+        center: -3.,
+    });
+    bed.inserts.push(plugins::Insert::new("fold"));
+    doc.tracks.push(bed);
+    let mut pool = MediaPool::default();
+    let reserved = Reserved::default();
+    let watch = Watch::default();
+    let mut options = Commit {
+        tracks: [1].into(),
+        up_to: None,
+        range: None,
+        consolidate: true,
+        volume: false,
+        pan: false,
+        sends: true,
+        groups: true,
+        after_last: false,
+        source: CommitSource::Inactive,
+    };
+    let play = |doc: &Session| -> Result<Vec<[f32; 2]>> {
+        let mut player = doc.prepare(&project)?;
+        player.play();
+        let mut audio = vec![[0.; 2]; 4096];
+        player.render(&mut audio);
+        Ok(audio)
+    };
+    let live = play(&doc)?;
+    assert!(live.iter().any(|s| s[0].abs() > 0.01));
+    assert!(live.iter().all(|s| s[0] == s[1]));
+    assert!(doc.can_commit_stereo(&options));
+    options.range = Some(0..100);
+    assert!(!doc.can_commit_stereo(&options));
+    options.range = None;
+    options.up_to = Some(0);
+    assert!(!doc.can_commit_stereo(&options));
+    options.up_to = None;
+    doc.tracks[1].routing.output = Some("Other".into());
+    assert!(!doc.can_commit_stereo(&options));
+    doc.tracks[1].routing.output = None;
+    doc.tracks[1].inserts[0].bypass = true;
+    let before = doc.clone();
+    assert!(
+        doc.commit_stereo(&project, &mut pool, &options, &reserved, &watch)
+            .is_err()
+    );
+    assert_eq!(doc, before);
+    doc.tracks[1].inserts[0].bypass = false;
+    let ordinary = doc
+        .clone()
+        .commit_tracks(&project, &mut pool, &options, &reserved, &watch)?;
+    assert_eq!(ordinary.tracks.len(), 6);
+    let made = doc.commit_stereo(&project, &mut pool, &options, &reserved, &watch)?;
+    assert_eq!(made.tracks, [2].into());
+    assert_eq!(made.files.len(), 1);
+    assert_eq!(hound::WavReader::open(&*made.files[0])?.spec().channels, 2);
+    let track = &doc.tracks[2];
+    assert_eq!(track.kind(), Kind::Audio);
+    assert!(
+        track.inserts.is_empty() && track.routing.pair.is_none() && track.routing.wide.is_none()
+    );
+    assert_eq!(track.pan.unwrap().right, Some(1.));
+    assert!(play(&doc)? == live);
+    Ok(())
+}
+#[test]
 fn a_surround_bus_keeps_its_channels_apart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("Song.brotools");
