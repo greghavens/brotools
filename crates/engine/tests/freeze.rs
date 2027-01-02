@@ -2474,6 +2474,82 @@ fn freeze_input_sends_keep_dry_and_delayed_returns() -> Result<()> {
     Ok(())
 }
 #[test]
+fn committed_inputs_keep_one_live_compressor_through_seeks_and_loops() -> Result<()> {
+    for tapped in [false, true] {
+        let mut b = Bench::new(48000, &[("A", 1), ("B", 2), ("C", 1)])?;
+        for (i, t) in b.doc.tracks.iter_mut().enumerate() {
+            t.clips[0].start = 2400 + i as u64 * 1800;
+            t.props.delay.offset = [120, -135, 120][i];
+            t.gain = 0.65;
+            if tapped && i == 1 {
+                t.routing.sends.push(send("Bus", 0.7, true));
+                t.routing.sends.push(send("Bus", 0.21, false));
+            } else {
+                t.routing.output = Some("Bus".into());
+            }
+        }
+        b.doc.tracks[0].inserts.push(with("trim", &[("gain", -3.)]));
+        let mut bus = Track::auxiliary("Bus".into());
+        bus.props.delay.offset = 270;
+        bus.inserts
+            .push(with("comp", &[("threshold", -26.), ("ratio", 5.)]));
+        bus.gain_points = line(&[(0, 0.23), (19_300, 0.9), (21_750, 0.1)]);
+        b.doc.tracks.push(bus.clone());
+        let options = plain([3]);
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        assert_eq!(b.doc.bus_input_commit(&options), Some((vec![0, 1, 2], 2)));
+        let live = b.play(1.2)?;
+        let seek = heard_after_seek(&b)?;
+        let loops = heard_in_loop(&b)?;
+        let before = b.doc.clone();
+        let commit = |b: &mut Bench, watch: &Watch| {
+            b.doc.commit_bus_inputs(
+                &b.project,
+                &mut b.pool,
+                &options,
+                &[0, 1, 2],
+                &Reserved::default(),
+                watch,
+            )
+        };
+        b.doc.tracks[0].gain_points = line(&[(0, 1.), (1600, 0.2)]);
+        assert_eq!(b.doc.bus_input_commit(&options), None);
+        assert!(commit(&mut b, &Watch::default()).is_err());
+        b.doc = before.clone();
+        let stop = Watch::default();
+        stop.cancel();
+        assert!(commit(&mut b, &stop).unwrap_err().is::<Cancelled>());
+        assert_eq!(b.doc, before);
+        let made = commit(&mut b, &Watch::default())?;
+        assert_eq!(made.tracks, BTreeSet::from([4, 5]));
+        assert_eq!(b.doc.tracks[3], bus);
+        assert_eq!(b.doc.tracks[1].props.inactive, !tapped);
+        assert!(b.doc.tracks[1].routing.sends.is_empty());
+        for (t, offset) in b.doc.tracks[4..].iter().zip([-135, 120]) {
+            assert_eq!(t.props.delay.offset, offset);
+            assert_eq!(t.routing.output.as_deref(), Some("Bus"));
+            assert!(t.inserts.is_empty());
+        }
+        b.doc.save_new(&b.project)?;
+        b.doc = Session::load(&b.project)?;
+        alike(&live, &b.play(1.2)?);
+        alike(&seek, &heard_after_seek(&b)?);
+        alike(&loops, &heard_in_loop(&b)?);
+        b.doc.tracks[3].inserts.clear();
+        let changed = b.play(1.2)?;
+        assert!(
+            live.iter()
+                .zip(&changed)
+                .any(|(a, b)| (a[0] - b[0]).abs() > 0.001)
+        );
+        b.doc = before;
+        b.doc.tracks[3].inserts.clear();
+        alike(&changed, &b.play(1.2)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn split_commit_keeps_mixed_input_delays_across_loop_turns() -> Result<()> {
     for (a, other, bus, source) in [
         (100, 0, 0, CommitSource::Inactive),

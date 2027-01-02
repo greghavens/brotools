@@ -62,9 +62,14 @@ pub struct Bounce {
     pub flac: bool,
 }
 
-enum Print {
+struct LiveBus<'a> {
+    original: &'a Track,
+    inputs: Vec<usize>,
+}
+
+enum Print<'a> {
     Normal,
-    Split(BTreeSet<i64>),
+    Split(BTreeSet<i64>, Option<LiveBus<'a>>),
     Stereo,
 }
 impl Track {
@@ -196,7 +201,10 @@ impl Session {
     /// of finishing the previous pass. Each distinct timing needs its own
     /// output track. Only move delays across a static bus when they fit.
     fn input_offsets(&self, job: &Job) -> Option<BTreeSet<i64>> {
-        let bus = &self.tracks[job.track];
+        self.offsets_through(job, &self.tracks[job.track])
+    }
+
+    fn offsets_through(&self, job: &Job, bus: &Track) -> Option<BTreeSet<i64>> {
         if !bus.routing.auxiliary
             || !self.is_compensated()
             || job.range.is_some()
@@ -298,6 +306,32 @@ impl Session {
     pub fn split_commit_count(&self, options: &Commit) -> Option<usize> {
         self.split_offsets(options).map(|set| set.len())
     }
+    /// Render only the dry sum. Keep a single copy of the original
+    /// processor chain, including its state across seeks and loop turns.
+    fn live_bus_inputs(&self, options: &Commit) -> Option<(LiveBus<'_>, BTreeSet<i64>)> {
+        let &bus = options.tracks.first()?;
+        if options.tracks.len() != 1 || options.up_to.is_some() || options.range.is_some() {
+            return None;
+        }
+        let inputs = self.freezable_bus_inputs(bus)?;
+        let original = &self.tracks[bus];
+        // A nested return is also freezable, but its leaf tracks do not
+        // directly replace the selected bus's routes.
+        let job = Job {
+            split: true,
+            ..Job::new(bus, 0)
+        };
+        let dry = Track::auxiliary(original.name.clone());
+        let offsets = self.offsets_through(&job, &dry)?;
+        (offsets.len() > 1).then_some((LiveBus { original, inputs }, offsets))
+    }
+
+    /// The exact strips the user agrees to replace and the number of dry sums.
+    pub fn bus_input_commit(&self, options: &Commit) -> Option<(Vec<usize>, usize)> {
+        let (live, offsets) = self.live_bus_inputs(options)?;
+        Some((live.inputs, offsets.len()))
+    }
+
     /// Whether a single whole auxiliary bus can become an ordinary stereo
     /// track without losing outgoing routing or carrying over a dormant pan curve.
     pub fn can_commit_stereo(&self, options: &Commit) -> bool {
@@ -366,8 +400,47 @@ impl Session {
             options,
             reserved,
             watch,
-            Print::Split(offsets),
+            Print::Split(offsets, None),
         )
+    }
+
+    /// Replace only the input routes approved in the Commit dialog.
+    pub fn commit_bus_inputs(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        options: &Commit,
+        expected: &[usize],
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Committed> {
+        let (live, offsets) = self
+            .live_bus_inputs(options)
+            .filter(|(p, _)| p.inputs == expected)
+            .ok_or("Bus inputs changed. Start Commit again.")?;
+        let mut dry = self.clone();
+        let bus = *options.tracks.first().ok_or("select a bus first")?;
+        dry.tracks[bus] = Track::auxiliary(live.original.name.clone());
+        let options = Commit {
+            consolidate: true,
+            volume: false,
+            pan: false,
+            sends: false,
+            groups: true,
+            after_last: false,
+            source: Source::Keep,
+            ..options.clone()
+        };
+        let made = dry.commit_jobs(
+            project,
+            pool,
+            &options,
+            reserved,
+            watch,
+            Print::Split(offsets, Some(live)),
+        )?;
+        *self = dry;
+        Ok(made)
     }
     fn commit_jobs(
         &mut self,
@@ -376,7 +449,7 @@ impl Session {
         options: &Commit,
         reserved: &Reserved,
         watch: &Watch,
-        print: Print,
+        print: Print<'_>,
     ) -> Result<Committed> {
         // Both sides of a linked pair are one track.
         let mut options = options.clone();
@@ -405,7 +478,7 @@ impl Session {
             {
                 return Err(format!("Commit {} through its last stereo insert to avoid copying the stereo chain to every surround pair.",track.name).into());
             }
-            if let Print::Split(offsets) = &print {
+            if let Print::Split(offsets, _) = &print {
                 for &input_offset in offsets {
                     jobs.push(Job {
                         split: true,
@@ -433,10 +506,14 @@ impl Session {
         // Refuse before rendering what could not be put in place.
         let silent = jobs.iter().map(|j| (vec![vec![]; self.pairs_of(j)], 0));
         let silent = silent.collect();
-        self.placed(options, &jobs, silent, last)?;
+        let live = match &print {
+            Print::Split(_, live) => live.as_ref(),
+            _ => None,
+        };
+        self.placed(options, &jobs, silent, last, live)?;
         let root = parent(project).canonicalize()?;
         let made = self.render(project, pool, &jobs, &root, "cm", (reserved, watch))?;
-        match self.placed(options, &jobs, made.clips, last) {
+        match self.placed(options, &jobs, made.clips, last, live) {
             Ok((doc, tracks)) => {
                 *self = doc;
                 Ok(Committed {
@@ -465,6 +542,7 @@ impl Session {
         jobs: &[Job],
         clips: Vec<(Vec<Vec<Clip>>, u64)>,
         last: usize,
+        live: Option<&LiveBus<'_>>,
     ) -> Result<(Self, BTreeSet<usize>)> {
         let mut doc = self.clone();
         let count = self.tracks.len();
@@ -553,6 +631,21 @@ impl Session {
             doc.tracks.push(new);
             let near = if options.after_last { last } else { i };
             anchors.push(self.sides(near).last().copied().unwrap_or(near));
+        }
+        if let Some(bus) = live {
+            doc.tracks[last] = bus.original.clone();
+            for track in &mut doc.tracks[count..] {
+                track.routing.output = Some(bus.original.name.clone());
+            }
+            for &i in &bus.inputs {
+                let t = &mut doc.tracks[i];
+                if t.routing.output.is_some() {
+                    t.props.inactive = true;
+                } else {
+                    // The dry master feed still needs the original track.
+                    t.keep_sends(|s| s.bus != bus.original.name);
+                }
+            }
         }
         let old = &options.tracks;
         match options.source {

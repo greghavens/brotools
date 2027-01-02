@@ -252,6 +252,59 @@ fn split_commit_is_an_explicit_single_undo() -> Result<()> {
 }
 
 #[test]
+fn committing_delay_groups_leaves_the_selected_processor_live_until_undo() -> Result<()> {
+    let mut w = Window::new()?;
+    w.studio.rework("", |d, _, _| {
+        d.tracks[0].props.delay.offset = 100;
+        for t in &mut d.tracks {
+            t.routing.output = Some("Band".into());
+        }
+        let mut aux = Track::auxiliary("Band".into());
+        aux.inserts.push(Insert::new("comp"));
+        d.tracks.push(aux);
+        Ok(set([2]))
+    })?;
+    w.studio.choose(set([2]));
+    let before = doc(&w).clone();
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert_eq!(w.studio.freezer.split_count, None);
+    assert_eq!(w.studio.freezer.live_bus, Some((vec![0, 1], 2)));
+    assert!(!w.studio.freezer.inputs);
+    w.frame(vec![]);
+    w.frame(vec![]);
+    let at = w.word("Commit inputs · keep bus live (2 tracks)").unwrap();
+    w.hit(at + vec2(5., 5.), egui::PointerButton::Primary);
+    assert!(w.studio.freezer.inputs);
+    w.frame(key(Button::Escape, Modifiers::NONE));
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert!(!w.studio.freezer.inputs);
+    w.studio.freezer.inputs = true;
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    assert_eq!(wait(&mut w), "Committed");
+    assert_eq!(doc(&w).tracks[2], before.tracks[2]);
+    assert_eq!(w.studio.chosen(), set([3, 4]));
+    assert!(doc(&w).tracks[..2].iter().all(|t| t.props.inactive));
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+
+    w.studio.choose(set([2]));
+    w.frame(key(COMMIT.1, COMMIT.0));
+    assert_eq!(w.studio.freezer.live_bus, Some((vec![0, 1], 2)));
+    w.studio.freezer.inputs = true;
+    w.studio.doc.as_mut().unwrap().tracks[0].props.delay.offset = 0;
+    let changed = doc(&w).clone();
+    let folder = w.studio.path.parent().unwrap().join("Rendered Files");
+    let files = || std::fs::read_dir(&folder).map_or(0, Iterator::count);
+    let count = files();
+    w.frame(key(Button::Enter, Modifiers::NONE));
+    let status = wait(&mut w);
+    assert!(status.contains("Bus inputs changed"), "{status}");
+    assert_eq!(doc(&w), &changed);
+    assert_eq!(files(), count);
+    Ok(())
+}
+
+#[test]
 fn bounce_writes_files_and_changes_nothing() -> Result<()> {
     let mut w = Window::new()?;
     w.studio.choose(set([0, 1]));
