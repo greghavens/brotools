@@ -302,7 +302,7 @@ def vst_state(payload, class_id):
     return (b"VST3" + struct.pack("<I", component) + payload[48:table]).hex()
 
 
-def read_devices(devices, archive, entries, remaining, native, notes):
+def read_devices(devices, archive, entries, remaining, native, restore_ids, notes):
     node(devices, "Devices")
     require(1 <= len(devices) <= 10, "expected one to ten VST3 devices")
     inserts = []
@@ -333,6 +333,7 @@ def read_devices(devices, archive, entries, remaining, native, notes):
             kept["instrument"] = True
         identifier = attrs.get("id", "")
         if native and identifier.startswith(INSTANCE_PREFIX):
+            require(restore_ids, "confirm your own unmodified export with --native-ids")
             digits = identifier[len(INSTANCE_PREFIX):]
             require(1 <= len(digits) <= 20 and digits.isascii() and digits.isdecimal()
                     and digits[0] != "0" and int(digits) < 1 << 64,
@@ -644,7 +645,7 @@ def split_sides(tracks):
 
 
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
-           split_balance=False):
+           split_balance=False, native_ids=False):
     """Only create a new directory. Never extract archive paths directly."""
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
@@ -661,6 +662,8 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         require(node(root, "Project", "version")["version"] == "1.0", "expected version 1.0")
         application, structure, arrangement = root
         app = node(application, "Application", "name version")
+        require(not native_ids or (vst3 and timeline and app["name"] == "Bro Tools"),
+                "native instance IDs require --vst3 and your own Bro Tools export")
         require(app["name"].strip() and app["version"].strip(), "missing application details")
         require(not len(application), "unexpected application data")
         node(structure, "Structure")
@@ -727,7 +730,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
             if timeline:
                 project = Path(work) / "Session.brotools"
                 doc = dict(version=1, sample_rate=next(iter(rates), 48000), tracks=tracks)
-                devices = (archive, entries, [3 << 20], app["name"] == "Bro Tools") if vst3 else None
+                devices = (archive, entries, [3 << 20], app["name"] == "Bro Tools", native_ids) if vst3 else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
                         item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan, split_balance))
@@ -758,6 +761,8 @@ if __name__ == "__main__":
     timeline.add_argument("folder", type=Path)
     timeline.add_argument("--vst3", action="store_true",
                           help="restore embedded VST3 effects and instruments from trusted projects only")
+    timeline.add_argument("--native-ids", action="store_true",
+                          help="restore instance numbers only from your own unmodified VST3 export")
     timeline.add_argument("--split-balance", action="store_true",
                           help="convert stereo Pan curves into separate left and right gain lanes")
     timeline.add_argument("--join-notes", action="store_true",
@@ -778,7 +783,7 @@ if __name__ == "__main__":
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
-                               getattr(args, "mono_pan", False), getattr(args, "split_balance", False)):
+                               getattr(args, "mono_pan", False), getattr(args, "split_balance", False), getattr(args, "native_ids", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
