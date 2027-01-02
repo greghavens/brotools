@@ -1772,6 +1772,74 @@ mod tests {
     }
     #[test]
     fn note_effects_read_every_control() {
+        // Serialized state prefixes distinguish integer from floating-point fields.
+        let pitch = [
+            ("l_SelByPitch_ID", 1., "key_on", 1.),
+            ("l_SelByPitch_Filter_ID", 1., "key_side", 1.),
+            ("l_SelByPitch_RangeMin_ID", 13., "key_low", 13.),
+            ("l_SelByPitch_RangeMax_ID", 87., "key_high", 87.),
+            ("l_SelByVel_ID", 1., "vel_on", 1.),
+            ("l_SelByVel_Filter_ID", 1., "vel_side", 1.),
+            ("l_SelByVel_RangeMin_ID", 7., "vel_low", 7.),
+            ("l_SelByVel_RangeMax_ID", 92., "vel_high", 92.),
+            ("l_PitchTrans_Type_ID", 3., "mode", 3.),
+            ("l_PitchTrans_ByOctaves_ID", -2., "octaves", -2.),
+            ("l_PitchTrans_BySemitones_ID", 4., "semitones", 4.),
+            ("l_PitchTrans_ByRangeMin_ID", 35., "from", 35.),
+            ("l_PitchTrans_ByRangeMax_ID", 61., "to", 61.),
+            ("l_PitchTrans_AllNotesToPitch_ID", 65., "all", 65.),
+            ("l_PitchTrans_InKeyScaleSteps_ID", -3., "steps", -3.),
+        ];
+        let velocity = [
+            ("l_VelSelByPitch_ID", 1., "key_on", 1.),
+            ("l_VelSelByPitch_Filter_ID", 1., "key_side", 1.),
+            ("l_VelSelByPitch_RangeMin_ID", 18., "key_low", 18.),
+            ("l_VelSelByPitch_RangeMax_ID", 84., "key_high", 84.),
+            ("l_VelSelByVel_ID", 1., "vel_on", 1.),
+            ("l_VelSelByVel_Filter_ID", 1., "vel_side", 1.),
+            ("l_VelSelByVel_RangeMin_ID", 9., "vel_low", 9.),
+            ("l_VelSelByVel_RangeMax_ID", 97., "vel_high", 97.),
+            ("l_VelCtrl_Type_ID", 4., "mode", 4.),
+            ("l_VelCtrl_SetAllTo_ID", 107., "set", 107.),
+            ("l_VelCtrl_Add_ID", 14., "add", 14.),
+            ("l_VelCtrl_Subtract_ID", 32., "subtract", 32.),
+            ("d_VelCtrl_ScaleBy_ID", 1.27, "scale", 127.),
+            ("l_VelCtrl_EnableLimit_ID", 1., "limit", 1.),
+            ("l_VelCtrl_LimitMin_ID", 5., "limit_low", 5.),
+            ("l_VelCtrl_LimitMax_ID", 121., "limit_high", 121.),
+            ("l_VelCtrl_EnableRandomize_ID", 1., "randomize", 1.),
+            ("d_VelCtrl_Randomize_ID", 0.29, "amount", 29.),
+        ];
+        for (product, controls) in [("PtCt", &pitch[..]), ("VlCr", &velocity[..])] {
+            let mut effect = stand_in(PTX_MAKER, product);
+            let mut saved = controls
+                .iter()
+                .map(|&(id, x, _, _)| (id, x))
+                .collect::<Vec<_>>();
+            if product == "VlCr" {
+                saved.push(("l_VelCtrl_ApplyNoteType_ID", 0.));
+            }
+            let unread = apply(&slot(&saved), &mut effect);
+            assert!(unread.is_empty(), "{unread:?}");
+            for &(_, _, key, value) in controls {
+                near(&effect, key, value);
+            }
+            if product == "VlCr" {
+                saved.last_mut().unwrap().1 = 1.;
+                assert!(told(&apply(&slot(&saved), &mut effect), "Apply to"));
+            }
+            let mode = saved
+                .iter_mut()
+                .find(|(id, _)| id.ends_with("_Type_ID"))
+                .unwrap();
+            mode.1 = 99.;
+            let label = if product == "VlCr" {
+                "Change"
+            } else {
+                "Transpose"
+            };
+            assert!(told(&apply(&slot(&saved), &mut effect), label));
+        }
         let mut names = vec![];
         for n in 1..=9 {
             let on = f64::from(u8::from(n < 3));
