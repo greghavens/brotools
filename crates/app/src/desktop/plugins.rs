@@ -13,9 +13,14 @@ mod tuner;
 /// Keep the original client identities across construction of the next player.
 pub(super) struct HostedEdit {
     effects: Vec<RetainedEffect>,
-    trim: Option<(usize, usize, usize, Arc<brotools_engine::plugins::Live>)>,
+    trim: Option<TrimSlots>,
     scalar: Option<ScalarTail>,
     delay: usize,
+}
+struct TrimSlots {
+    track: usize,
+    delay: usize,
+    slots: Vec<(usize, Arc<brotools_engine::plugins::Live>)>,
 }
 impl HostedEdit {
     // The longer path can hide latency added to or removed from the
@@ -42,11 +47,11 @@ impl HostedEdit {
             }
             [a, b] if unchanged => {
                 // Position is evaluated at each compensated input frame.
-                // Only Trim carries a tick and smoothing state across the
-                // handoff. Never accept a second moving Trim.
+                // Each moving Trim needs its own tick and smoothed gains.
+                // Two fixed Trims still use the existing fallback.
                 let allowed = match (a.plugin.as_str(), b.plugin.as_str()) {
                     ("trim", "balance") | ("balance", "trim") => true,
-                    ("trim", "trim") => a.moves.is_empty() != b.moves.is_empty(),
+                    ("trim", "trim") => !a.moves.is_empty() || !b.moves.is_empty(),
                     _ => false,
                 };
                 allowed
@@ -112,9 +117,10 @@ impl HostedEdit {
                     && tail.matches(&tail.running)
                     && tail.matches(&player.controls())
             })
-            && self.trim.as_ref().is_none_or(|(track, slot, delay, old)| {
-                player.plan_padded_trim_handoff(old, *track, *slot, *delay)
-            })
+            && self
+                .trim
+                .as_ref()
+                .is_none_or(|plan| player.plan_trim_slots(plan.track, plan.delay, &plan.slots))
     }
 }
 
@@ -921,10 +927,20 @@ impl Studio {
                         }
                         chain.scalar = Some(tail);
                     }
-                    if let Some(index) = old.iter().position(Insert::can_pass_trim_automation) {
-                        let slot = count + index;
-                        let active = play.inserts.get(n)?.get(slot)?.as_ref()?;
-                        chain.trim = Some((n, slot, delay, active.clone()));
+                    let mut slots = Vec::new();
+                    for (index, insert) in old.iter().enumerate() {
+                        if insert.can_pass_trim_automation() {
+                            let slot = count + index;
+                            let active = play.inserts.get(n)?.get(slot)?.as_ref()?;
+                            slots.push((slot, active.clone()));
+                        }
+                    }
+                    if !slots.is_empty() {
+                        chain.trim = Some(TrimSlots {
+                            track: n,
+                            delay,
+                            slots,
+                        });
                     }
                 }
             } else {
