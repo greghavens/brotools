@@ -96,7 +96,32 @@ fn repeated_listed_offsets_are_absolute_and_diagnostics_name_the_event() -> Resu
         assert_eq!(sound, [[0.25; 2], [-0.25; 2], [-0.25; 2]]);
         assert_eq!(fs::read_to_string(target.join("Source.txt"))?, text);
     }
+    let transitions = concat!(
+        "SAMPLE RATE:\t48000\nTRACK NAME:\tFirst\n",
+        "CLIP NAME\tSTART TIME\tDURATION\tSOURCE FILE\tCOMMENTS\n",
+        "Track Name\t0\t5\tAudio.wav\tFirst event\n",
+        "TRACK NAME:\tClip Name\t\t\t\n",
+        "EVENT\tREGION NAME\tSTART TIME\tDURATION\tFILE NAME\tCOMMENTS\n",
+        "1\tClip Name\t5\t5\tAudio.wav\tStart Time\n",
+        "2\tRegion Name\t10\t5\tAudio.wav\tSource File\n"
+    );
+    fs::write(&info, transitions)?;
+    let target = dir.path().join("Transitions");
+    let doc = Session::load(&convert(&info, dir.path(), &target)?)?;
+    assert_eq!(doc.tracks.len(), 2);
+    assert_eq!(doc.tracks[0].clips.len(), 1);
+    assert_eq!(doc.tracks[1].name, "Clip Name");
+    assert_eq!(doc.tracks[1].clips.len(), 2);
+    assert_eq!(doc.tracks[1].clips[1].start, 10);
     for (invalid, why) in [
+        (
+            transitions.replace("Track Name\t0\t5", "Track Name\t0\t"),
+            "line 4: missing or inconsistent event boundaries",
+        ),
+        (
+            transitions.replace("Clip Name\t5\t5", "Clip Name\tbad\t5"),
+            "line 7: START TIME",
+        ),
         (
             edl.replace("Phrase\t10\t1\t2", "Phrase\t10\t1\t3"),
             "line 9: conflicting source offsets for Phrase",
