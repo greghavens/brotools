@@ -247,20 +247,13 @@ impl Bar {
         });
     }
     fn press(&mut self, name: &str) {
-        let named = |ctx: &egui::Context, on| {
-            ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = on);
-        };
-        named(&self.ctx, true);
         self.frame(vec![]);
         self.frame(vec![]);
-        named(&self.ctx, false);
+        let labels = skin::labels(&self.ctx);
         let at = self.ctx.viewport(|v| {
             let all = &v.prev_pass.widgets;
             let mut rects = all.layers().flat_map(|(_, rects)| rects);
-            let own = rects.find(|r| {
-                let info = all.info(r.id);
-                info.is_some_and(|i| i.label.as_deref() == Some(name))
-            });
+            let own = rects.find(|r| labels.get(&r.id).is_some_and(|s| s == name));
             own.unwrap_or_else(|| panic!("no {name}")).rect.center()
         });
         self.frame(vec![Event::PointerMoved(at)]);
