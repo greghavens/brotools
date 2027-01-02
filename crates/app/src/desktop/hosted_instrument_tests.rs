@@ -347,6 +347,49 @@ fn undo_or_a_replacement_player_cancels_the_pending_handoff() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn empty_strip_slots_use_rack_handoffs_and_one_undo() -> Result<()> {
+    use mix::{View, Wire};
+    use tracks::Ask;
+    for view in [View::Edit, View::Mix] {
+        let (mut desk, plugs) = playing()?;
+        let prior = desk.studio.playback.as_ref().unwrap().ctrl.clone();
+        desk.studio.view = view;
+        desk.studio.show.inserts = false;
+        desk.studio.mixer_show.inserts = false;
+        let wire = if view == View::Mix {
+            let mut keys = echo("test/keys");
+            keys.foreign.as_mut().unwrap().instrument = true;
+            Wire::Found(usize::MAX, Box::new(keys))
+        } else {
+            Wire::Insert(usize::MAX, "trim")
+        };
+        desk.studio.answer(0, Ask::Wire(wire));
+        assert_eq!(desk.studio.show.inserts, view == View::Edit);
+        assert_eq!(desk.studio.mixer_show.inserts, view == View::Mix);
+        assert_eq!(desk.studio.doc.as_ref().unwrap().tracks[0].inserts.len(), 1);
+        if view == View::Mix {
+            assert!(Arc::ptr_eq(
+                &desk.studio.playback.as_ref().unwrap().ctrl,
+                &prior
+            ));
+            desk.opened(&plugs, 0);
+            assert!(samples(&mut desk, 24).ends_with(&[0.25; 256]));
+        } else {
+            desk.step(12);
+            assert!(desk.turn() > 0.001);
+        }
+        let now = &desk.studio.playback.as_ref().unwrap().ctrl;
+        assert!(!Arc::ptr_eq(now, &prior) && now.reached() > prior.reached());
+        desk.studio.run(Action::Undo(false))?;
+        assert!(
+            desk.studio.doc.as_ref().unwrap().tracks[0]
+                .inserts
+                .is_empty()
+        );
+    }
+    Ok(())
+}
 #[derive(Debug, Clone, Copy)]
 enum Exclusion {
     Group,
