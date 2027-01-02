@@ -105,7 +105,8 @@ fn repeated_listed_offsets_are_absolute_and_diagnostics_name_the_event() -> Resu
         "1\tClip Name\t5\t5\tAudio.wav\tStart Time\n",
         "2\tRegion Name\t10\t5\tAudio.wav\tSource File\n"
     );
-    fs::write(&info, transitions)?;
+    let repeated = format!("# OF AUDIO TRACKS:\t2\n# of audio tracks:\t2\n{transitions}");
+    fs::write(&info, repeated)?;
     let target = dir.path().join("Transitions");
     let doc = Session::load(&convert(&info, dir.path(), &target)?)?;
     assert_eq!(doc.tracks.len(), 2);
@@ -114,6 +115,10 @@ fn repeated_listed_offsets_are_absolute_and_diagnostics_name_the_event() -> Resu
     assert_eq!(doc.tracks[1].clips.len(), 2);
     assert_eq!(doc.tracks[1].clips[1].start, 10);
     for (invalid, why) in [
+        (
+            format!("# OF AUDIO TRACKS:\t7\n# of audio tracks:\t2\n{transitions}"),
+            "line 2: conflicting audio track count",
+        ),
         (
             transitions.replace(
                 "Track Name\t0\t5\tAudio.wav\tFirst event",
