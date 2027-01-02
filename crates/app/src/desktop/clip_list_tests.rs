@@ -193,6 +193,28 @@ fn rating_sort_places_unrated_clips_below_one_star() -> Result<()> {
     Ok(())
 }
 #[test]
+fn workspace_guitar_matches_exact_paths_and_only_saved_settings() -> Result<()> {
+    let mut w = listed()?;
+    w.studio.arrange("Remember amp", |doc| {
+        doc.loose[0].props.amp = Some(Default::default());
+        doc.loose[1].props.amp = Some(Default::default());
+        Ok(())
+    })?;
+    let home = w.studio.path.parent().unwrap().to_owned();
+    w.studio.clip_list.find = "missing".into();
+    w.studio.clip_list.hide_parts = true;
+    w.studio.show_guitar_clips(vec![home.join("one.wav")]);
+    let expected = [doc(&w).loose[0].row()].into();
+    assert_eq!(w.studio.listed_rows(), expected);
+    assert!(w.studio.show.clips);
+    assert_eq!(w.studio.clip_list.sort, By::Amp);
+    w.studio
+        .show_guitar_clips(vec![home.join("different/both.wav")]);
+    assert_eq!(w.studio.listed_rows(), expected);
+    assert!(w.studio.status.contains("No Bro Amp"));
+    Ok(())
+}
+#[test]
 fn listed_pedal_chains_require_matching_slots() -> Result<()> {
     let mut w = listed()?;
     let mut chain = ["tuner", "drive", "amp", "chorus"].map(brotools_engine::plugins::Insert::new);
