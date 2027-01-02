@@ -81,6 +81,12 @@ fn playback_follows_a_code_from_its_place_until_it_stops() -> Result<()> {
 /// The code of a machine comes in on input 4, and what the machine plays on input 1.
 #[test]
 fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<()> {
+    check_online_take(None)?;
+    // Neither edge coincides with a callback or timecode frame.
+    check_online_take(Some(60_017..72_319))
+}
+
+fn check_online_take(range: Option<std::ops::Range<u64>>) -> Result<()> {
     const HZ: u32 = 48_000;
     let mut room = Room::new()?;
     let ctx = egui::Context::default();
@@ -93,6 +99,9 @@ fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<(
     room.studio.preferences.insertion = true;
     room.press(1, crate::desktop::arm::Press::Record);
     room.studio.cursor = 60_000;
+    if let Some(span) = &range {
+        room.studio.span = Some(crate::desktop::tools::Span::over(1..=1, span));
+    }
     room.studio.turn_online();
     room.studio.tape.ready = true;
     // No two places close to each other sound alike.
@@ -117,7 +126,12 @@ fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<(
         room.studio.poll_sync(&ctx, true);
     }
     assert!(room.studio.tape.live.is_none(), "{}", room.studio.status);
-    assert!(room.studio.sync.online, "{}", room.studio.sync.trouble);
+    assert_eq!(
+        room.studio.sync.online,
+        range.is_none(),
+        "{}",
+        room.studio.sync.trouble
+    );
     // Each frame that goes out is heard as the same one of the machine ends there.
     assert!(told.len() > 20, "{told:?}");
     for (_, word) in &told {
@@ -132,18 +146,20 @@ fn a_take_begins_at_the_insertion_to_the_sample_by_linear_timecode() -> Result<(
     // What the machine played at each place lies there.
     let doc = room.studio.doc.as_ref().unwrap();
     let clip = doc.tracks[1].clips.last().unwrap();
-    // The code runs for 60,000 more, and the take goes on a little. That goes by the clock,
-    // which a busy computer falls behind here.
-    assert!(
-        clip.start == 60_000 && clip.frames > 50_000,
-        "{} {}",
-        clip.start,
-        clip.frames
-    );
+    let check = if let Some(range) = range {
+        assert_eq!(clip.start..clip.start + clip.frames, range);
+        range
+    } else {
+        // Code loss stops the unbounded take after a short timeout.
+        assert_eq!(clip.start, 60_000);
+        assert!(clip.frames > 50_000, "{}", clip.frames);
+        60_000..61_000
+    };
     let path = room.studio.path.parent().unwrap().join(&clip.media);
     let file = hound::WavReader::open(path)?;
+    assert!(u64::from(file.duration()) >= clip.offset + clip.frames);
     let all = file.into_samples::<f32>().skip(clip.offset as usize);
-    for (n, x) in (60_000..61_000).zip(all) {
+    for (n, x) in check.zip(all) {
         let (got, wanted) = (x?, sound(n));
         assert!((got - wanted).abs() < 0.001, "{n}: {got} {wanted}");
     }
