@@ -427,6 +427,25 @@ def nested_pair(root, linked, issue):
         f.content.mobs.append(child)
         child.usage = "Usage_LowerLevel"
         layer = child.create_sound_slot(96000)
+        if issue.startswith("deeper"):
+            lower = f.create.CompositionMob("Channel edits")
+            f.content.mobs.append(lower)
+            lower.usage = "Usage_LowerLevel"
+            for i, slot in enumerate((left, right)):
+                part = lower.create_sound_slot(48000)
+                part.slot_id = slot.slot_id
+                side = left.slot_id if issue == "deeper_alias" else slot.slot_id
+                if issue == "deeper_cycle" and i == 0:
+                    part.segment = lower.create_source_clip(part.slot_id, start=0, length=5)
+                elif issue == "deeper_gap" and i == 1:
+                    part.segment.components.append(f.create.Filler("sound", 2))
+                    part.segment.components.append(master.create_source_clip(side, start=2, length=3))
+                    part.segment.length = 5
+                else:
+                    part.segment = master.create_source_clip(side, start=0, length=5)
+                if issue == "deeper_recursive":
+                    part.segment["MonoSourceSlotIDs"].value = [left.slot_id, right.slot_id]
+            master = lower
 
         def pair(start, length):
             clip = master.create_source_clip(left.slot_id, start=start, length=length)
@@ -444,6 +463,8 @@ def nested_pair(root, linked, issue):
         else:
             layer.segment = pair(1 if issue == "fractional" else 0, 10)
         event = child.create_source_clip(layer.slot_id, start=1, length=3)
+        if issue == "deeper_reverse":
+            event["ChannelIDs"].value = [2, 1]
         if issue in ("reversed", "stereo", "single"):
             event["ChannelIDs"].value = {"reversed": [2, 1], "stereo": [1, 2], "single": [1]}[issue]
         if issue == "group":
@@ -576,7 +597,8 @@ class RoundTrip(unittest.TestCase):
 
     def test_nested_pairs(self):
         direct = [(8, 2), (4, -4), (5, -5)]
-        edits = {"direct": direct, "stereo": direct,
+        edits = {"direct": direct, "stereo": direct, "deeper": direct,
+                 "deeper_reverse": [(2, 8), (-4, 4), (-5, 5)],
                  "reversed": [(2, 8), (-4, 4), (-5, 5)],
                  "gap": [(8, 2), (0, 0), (5, -5)], "unequal": [(8, 3), (4, -3), (5, -4)]}
         for linked in (False, True):
@@ -601,7 +623,8 @@ class RoundTrip(unittest.TestCase):
                     samples = list(struct.iter_unpack("<ff", data[data.index(b"data") + 8:]))
                     expected = [(2, 2), (3, 3), (4, 4)] + middle + [(2, 2), (0, 0), (0, 0)]
                     self.assertEqual(samples, [(l / 16, r / 16) for l, r in expected])
-        for issue in ("single", "wide", "group", "same", "shared", "mapped", "fractional"):
+        for issue in ("single", "wide", "group", "same", "shared", "mapped", "fractional",
+                      "deeper_alias", "deeper_gap", "deeper_recursive", "deeper_cycle"):
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source = nested_pair(root, True, issue)
