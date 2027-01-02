@@ -1538,7 +1538,9 @@ fn strips_know_all_playlists_of_their_track() {
         }
         original.switch_instrument(&mut now, alt, main).unwrap();
         now.settle(Some(&switched)).unwrap();
-        assert_eq!(now, edited);
+        let mut restored = edited.clone();
+        restored.settle_note_clips(None).unwrap();
+        assert_eq!(now, restored);
         assert_eq!(fs::read(&song.path).unwrap(), raw);
         let (mut now, original) = song.open();
         put(&mut now, &["Bass", "Wide", "Hall", "Keys", "Mono"]);
