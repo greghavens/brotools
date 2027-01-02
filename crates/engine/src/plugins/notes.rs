@@ -52,6 +52,7 @@ fn apply(
     match spec.id {
         "notestack" => stack(v, &note, chance).for_each(to),
         "pitchcontrol" => pitch(v, note, scales).into_iter().for_each(to),
+        _ if v[19] as u8 == 1 => Some(note).into_iter().for_each(to),
         _ => Some(velocity(v, note, chance(0))).into_iter().for_each(to),
     }
 }
@@ -86,6 +87,27 @@ impl Touch {
         let mut both = [self.notes.capacity(), self.next.capacity()];
         both.sort_unstable();
         both
+    }
+    /// One release per source strike, including stacked notes. The key
+    /// filter uses the input key, and the velocity range uses the release.
+    pub(crate) fn release(&self, key: u8, velocity: u8, index: usize) -> Option<u8> {
+        let mut off = Note {
+            key,
+            velocity,
+            on: index,
+            off: None,
+            start: 0,
+            stop: 0,
+            channel: 0,
+        };
+        let mut enabled = false;
+        for (place, spec, v) in &self.steps {
+            if spec.id == "velocitycontrol" && v[19] > 0.5 {
+                enabled = true;
+                off = self::velocity(v, off, chance(*place, index, 1));
+            }
+        }
+        enabled.then_some(off.velocity)
     }
     /// What the instrument gets for a note. More than can sound are left out.
     pub fn strike(&mut self, note: Note, scales: &[(u64, u16)]) -> &[Note] {
