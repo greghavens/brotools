@@ -1,8 +1,11 @@
-//! MIDI ports through midir, with output notifications on Linux and macOS.
+//! MIDI ports through midir, with output notifications on Linux, macOS and Windows.
 #[cfg(target_os = "linux")]
 mod announce;
 #[cfg(target_os = "macos")]
 #[path = "midi/apple.rs"]
+mod announce;
+#[cfg(target_os = "windows")]
+#[path = "midi/windows.rs"]
 mod announce;
 use crate::{
     Names, Pair, Port, Ports, Protocol, console,
@@ -252,13 +255,19 @@ fn inputs<T>(
     (list, seen)
 }
 fn outputs(to: &MidiOutput) -> (List<MidiOutputPort>, Vec<String>) {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let list = list(to, MidiOutputPort::id);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
+        #[cfg(target_os = "windows")]
+        let gone = announce::departures(&list.listed);
+        #[cfg(not(target_os = "windows"))]
         let gone = announce::departures();
         if !gone.is_empty() {
             called(|c| c.1.departed(&gone));
         }
     }
+    #[cfg(not(target_os = "windows"))]
     let list = list(to, MidiOutputPort::id);
     let names = called(|c| c.1.look(&list.listed));
     (list, names)
@@ -665,7 +674,7 @@ mod tests {
         register.look(&[]);
         register.look(ports);
         assert_ne!(register.since(&port).unwrap(), original);
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             let before = register.since(&port);
             register.departed(&[port.1.clone()].into());
