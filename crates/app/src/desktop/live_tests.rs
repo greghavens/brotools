@@ -316,6 +316,7 @@ fn a_selection_sets_the_range_and_a_second_take_replaces_only_that() -> Result<(
 fn a_destructive_take_goes_into_a_new_file_with_the_old_recording() -> Result<()> {
     follow_recordings()?;
     punch_live_pitch()?;
+    punch_live_pair()?;
     follow_shared_warps()?;
     follow_rendered_warp()?;
     let mut desk = Desk::new()?;
@@ -497,6 +498,65 @@ fn follow_rendered_warp() -> Result<()> {
     assert_eq!(desk.studio.doc, before);
     desk.studio.run(Action::Undo(true))?;
     assert_eq!(desk.studio.doc, Some(after));
+    Ok(())
+}
+
+fn punch_live_pair() -> Result<()> {
+    use brotools_engine::{Elastic, WarpEdit};
+    let mut desk = Desk::new()?;
+    split_pair(&mut desk)?;
+    desk.arm(&[1]);
+    desk.record()?;
+    desk.step(80);
+    desk.studio.run(Action::Stop)?;
+    desk.land();
+    let mut doc = desk.studio.doc.clone().unwrap();
+    let tracks = [1, 2].into();
+    let length = doc.tracks[1].clips[0].frames;
+    doc.set_elastic(&tracks, Some(Elastic::Monophonic))?;
+    doc.stretch_live(&tracks, true)?;
+    doc.warp_clips(
+        &desk.studio.path,
+        &mut Default::default(),
+        &[((1, 0), WarpEdit::Tune(110, length + 700))],
+        &Default::default(),
+        &Default::default(),
+    )?;
+    let both = [1, 2].into();
+    assert_eq!(overwrite::under(&doc, &both, 3000).len(), 2);
+    assert!(overwrite::under(&doc, &[1].into(), 3000).is_empty());
+    let mut protected = doc.clone();
+    protected.tracks[2].clips[0].props.lock.time = true;
+    assert!(overwrite::under(&protected, &both, 3000).is_empty());
+    let mut offline = doc.clone();
+    offline.stretch_live(&tracks, false)?;
+    let files = offline.process_clips(
+        &desk.studio.path,
+        &mut Default::default(),
+        &[(1, 0)],
+        &Default::default(),
+        &Default::default(),
+    )?;
+    let expected = [1, 2].map(|i| desk.audio(&offline.tracks[i].clips[0]));
+    let _ = brotools_engine::discard(&files, "".into());
+    desk.studio
+        .refresh(doc, desk.studio.path.clone(), desk.studio.pool.clone())?;
+    let before = desk.studio.doc.clone();
+    desk.studio.tape.mode = live::Mode::Destructive;
+    desk.studio.span = Some(tools::Span::over(1..=2, &(3000..9000)));
+    desk.record()?;
+    desk.land();
+    for (side, prior) in expected.iter().enumerate() {
+        let clips = desk.clips(side + 1);
+        assert_eq!(clips.len(), 1, "{}", desk.studio.status);
+        assert!(clips[0].props.warp.is_none());
+        let audio = desk.audio(&clips[0]);
+        assert_eq!(&audio[..3000], &prior[..3000]);
+        assert_eq!(&audio[9000..], &prior[9000..]);
+        assert_ne!(&audio[3000..9000], &prior[3000..9000]);
+    }
+    desk.studio.run(Action::Undo(false))?;
+    assert_eq!(desk.studio.doc, before);
     Ok(())
 }
 
