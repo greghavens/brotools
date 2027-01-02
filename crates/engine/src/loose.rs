@@ -139,7 +139,7 @@ impl Clip {
 impl Session {
     /// Left and right track of every linked pair whose clips belong together one
     /// by one, as edits of both sides take them.
-    fn clip_pairs(&self) -> Vec<(usize, usize)> {
+    pub(super) fn clip_pairs(&self) -> Vec<(usize, usize)> {
         let mut pairs = BTreeMap::<_, [Option<usize>; 2]>::new();
         for (i, t) in self.tracks.iter().enumerate() {
             if let Some(take) = t.take

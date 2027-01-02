@@ -272,6 +272,54 @@ fn both_sides_of_a_pair_switch_together() -> Result<()> {
     assert_eq!(b.doc.tracks[2].clips, before.tracks[2].clips);
     assert_eq!(b.doc.tracks[3].clips, before.tracks[3].clips);
     assert_eq!(b.render()?, full);
+    // Either side can choose a complete alternate pair from an inactive playlist.
+    b.doc = before.clone();
+    b.doc.new_playlists(&set([2]), None, true)?;
+    let source = [2, 3].map(|t| {
+        b.doc
+            .playlists(t)
+            .into_iter()
+            .find(|p| p.lane != t)
+            .unwrap()
+            .lane
+    });
+    let [l, r] = source;
+    for (t, s) in [2, 3].into_iter().zip(source) {
+        b.doc.tracks[t].clips[0].props.rating = Some(4);
+        let alternate = &mut b.doc.tracks[s].clips[0];
+        alternate.offset = 100 + t as u64;
+        alternate.props.rating = Some(4);
+    }
+    let rule = brotools_engine::MatchCriteria {
+        family: true,
+        rating: true,
+        ..Default::default()
+    };
+    for (selected, other) in [(2, 3), (3, 2)] {
+        let choices = b.doc.matching_alternates((selected, 0), rule)?;
+        assert_eq!(choices.len(), 1);
+        assert!(choices[0].replacement(&b.path).is_err());
+        let [(first, a), (second, b)] = choices[0].linked_replacements(&b.path)?;
+        assert_eq!((first, second), (selected, other));
+        assert_eq!(
+            (a.offset, b.offset),
+            (100 + first as u64, 100 + second as u64)
+        );
+    }
+    b.doc.tracks[l].clips[0].props.rating = Some(3);
+    assert!(b.doc.matching_alternates((3, 0), rule)?.is_empty());
+    b.doc.tracks[l].clips[0].props.rating = Some(4);
+    b.doc.tracks[l].clips[0].frames -= 1;
+    assert!(b.doc.matching_alternates((3, 0), rule)?.is_empty());
+    b.doc.tracks[l].clips[0].frames += 1;
+    b.doc.tracks[r].clips[0].media = "missing-recording.wav".into();
+    let unchanged = b.doc.clone();
+    let choices = b.doc.matching_alternates((2, 0), rule)?;
+    assert_eq!(choices.len(), 1);
+    assert!(choices[0].linked_replacements(&b.path).is_err());
+    assert_eq!(b.doc, unchanged);
+    b.doc.tracks[2].clips[0].props.lock.edit = true;
+    assert!(b.doc.matching_alternates((3, 0), rule).is_err());
     // Pairs whose names do not say the side get one.
     b.doc = before.clone();
     (b.doc.tracks[2].name, b.doc.tracks[3].name) = ("Room a".into(), "Room b".into());
