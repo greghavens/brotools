@@ -220,6 +220,21 @@ impl Insert {
     /// The knob shown and edited on the face. Keep the saved values and
     /// automation on the other side intact until it is unlinked.
     pub fn linked_control<'a>(&self, p: &'a Param) -> &'a Param {
+        if self.plugin == "pitch"
+            && let Some(suffix) = p.id.strip_prefix("r_")
+        {
+            let link = match suffix {
+                "coarse" | "fine" => "link_pitch",
+                "delay" | "feedback" | "low_pass" | "mix" => "link_fx",
+                _ => return p,
+            };
+            if self.params.get(link).is_none_or(|x| *x > 0.5)
+                && let Some(s) = self.spec()
+                && let Some(left) = s.params.iter().find(|q| q.id == suffix)
+            {
+                return left;
+            }
+        }
         if self.plugin == "moddelay"
             && self.params.get("link").is_some_and(|x| *x > 0.5)
             && !matches!(p.id, "r_invert" | "r_gain")
