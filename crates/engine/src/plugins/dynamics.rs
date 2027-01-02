@@ -477,8 +477,27 @@ impl Process for DeEsser {
     }
 }
 
+/// The first pair prepares these independent pre-dynamics filters for
+/// the whole bus. No detector depends on a previously processed pair.
+struct Probe {
+    eq: Seven,
+    focus: Section,
+    key: Key,
+}
+fn focus_key(section: &mut Section, frames: &mut [Frame], band: bool) {
+    for f in frames {
+        for (ch, x) in f.iter_mut().enumerate() {
+            let sample = f64::from(*x);
+            let y = section.run(ch, sample);
+            *x = narrow(if band { sample - y } else { y });
+        }
+    }
+}
 /// Trim, expander, compressor, filters and EQ in one insert.
 pub struct Strip {
+    seat: Option<usize>,
+    lfe: Option<Box<Strip>>,
+    probes: Vec<Probe>,
     source: u8,
     side: Key,
     focus: [Section; 2],
@@ -496,6 +515,9 @@ pub struct Strip {
 impl Strip {
     pub fn new(rate: f64) -> Self {
         Self {
+            seat: None,
+            lfe: None,
+            probes: Vec::new(),
             source: 0,
             side: Key::new(rate),
             focus: Default::default(),
@@ -524,7 +546,30 @@ impl Process for Strip {
         self.eq_first = p[3] > 0.5;
         self.on = [p[4] > 0.5, p[5] > 0.5, p[6] > 0.5];
         let (gate, comp, key) = (&p[7..14], &p[14..21], &p[21..24]);
-        self.source = p[59].round() as u8;
+        if let Some(lfe) = &mut self.lfe {
+            lfe.set(p);
+        }
+        // The existing three source values and normalized lanes stay put.
+        let linked = self.source == 3;
+        self.source = if p[64] > 0.5 {
+            if self.seat.is_some() && p[23] <= 0.5 {
+                3
+            } else {
+                1
+            }
+        } else {
+            p[59].round() as u8
+        };
+        // Previously independent envelopes must start together when linking.
+        if linked != (self.source == 3) {
+            self.gate.reset();
+            self.comp.reset();
+            for probe in &mut self.probes {
+                probe.eq.reset();
+                probe.focus.reset();
+                probe.key.reset();
+            }
+        }
         let average = p[60] > 0.5;
         let response = if average {
             1. - pole(0.01, self.side.rate)
@@ -541,7 +586,11 @@ impl Process for Strip {
             _ => Shape::Notch,
         };
         self.side.set(key);
-        for filter in &mut self.focus {
+        for filter in self
+            .focus
+            .iter_mut()
+            .chain(self.probes.iter_mut().map(|p| &mut p.focus))
+        {
             filter.design(
                 shape,
                 p[63].into(),
@@ -564,6 +613,93 @@ impl Process for Strip {
         let mut e = [0.; 35];
         e[3..].copy_from_slice(&p[24..56]);
         self.eq.set(&e);
+        for probe in &mut self.probes {
+            probe.eq.set(&e);
+            probe.key.set(key);
+        }
+        if self.source == 3 {
+            // Each pair was filtered before taking the maximum. Filtering
+            // that rectified envelope again would change the detector.
+            self.gate.key.on = [false; 2];
+            self.comp.key.on = [false; 2];
+        }
+    }
+    fn seat(&mut self, pair: usize) {
+        self.seat = Some(pair);
+    }
+    fn link_with_key(&self) -> bool {
+        true
+    }
+    fn link(&mut self, others: usize) -> bool {
+        let rate = self.side.rate;
+        if self.seat == Some(1) {
+            self.lfe = Some(Box::new(Self::new(rate)));
+        }
+        if self.seat == Some(0) {
+            self.probes = (0..=others)
+                .map(|_| Probe {
+                    eq: Seven::new(rate),
+                    focus: Section::default(),
+                    key: Key::new(rate),
+                })
+                .collect();
+        }
+        true
+    }
+    fn run_bus(
+        &mut self,
+        audio: &mut [Frame],
+        key: Option<&[Frame]>,
+        own: Option<&[Frame]>,
+        beside: Rest<'_>,
+        tile: &mut [Frame],
+    ) -> f32 {
+        if self.source == 3 && beside.own == 0 {
+            tile.fill([0.; 2]);
+            let mut buffer = [[0.; 2]; TILE];
+            let part = &mut buffer[..audio.len()];
+            for (n, (probe, input)) in self.probes.iter_mut().zip(beside.all).enumerate() {
+                part.copy_from_slice(&input[beside.from..beside.from + audio.len()]);
+                self.input.run(part, None);
+                if self.pre {
+                    self.output.run(part, None);
+                }
+                if self.eq_first && self.on[0] {
+                    probe.eq.run(part, None);
+                }
+                if self.filter {
+                    focus_key(&mut probe.focus, part, self.band);
+                }
+                for (level, sample) in tile.iter_mut().zip(part.iter()) {
+                    let [left, right] = probe.key.run(*sample, None)[0];
+                    level[0] = level[0].max(left.abs());
+                    if n != 1 {
+                        level[0] = level[0].max(right.abs());
+                    }
+                }
+            }
+        }
+        let mut bass = [[0.; 2]; TILE];
+        let bass = &mut bass[..audio.len()];
+        let split = self.lfe.is_some();
+        let mut reduction = 0f32;
+        if let Some(lfe) = &mut self.lfe {
+            for (main, sub) in audio.iter_mut().zip(bass.iter_mut()) {
+                sub[1] = std::mem::take(&mut main[1]);
+            }
+            reduction = lfe.run_apart(bass, key, own);
+        }
+        let gain = if self.source == 3 {
+            self.run_apart(audio, Some(tile), None)
+        } else {
+            self.run_apart(audio, key, own)
+        };
+        if split {
+            for (main, sub) in audio.iter_mut().zip(bass) {
+                main[1] = sub[1];
+            }
+        }
+        reduction.min(gain)
     }
     fn run(&mut self, audio: &mut [Frame], key: Option<&[Frame]>) -> f32 {
         self.run_apart(audio, key, None)
@@ -591,18 +727,12 @@ impl Process for Strip {
             2 => (Some(key.unwrap_or(&silence)), own),
             _ => (key, own),
         };
-        if self.filter || self.source == 1 {
+        if (self.filter && self.source != 3) || self.source == 1 {
             let source = key.unwrap_or(audio);
             signal[..audio.len()].copy_from_slice(&source[..audio.len()]);
             let process = |filter: &mut Section, frames: &mut [Frame]| {
                 if self.filter {
-                    for f in frames {
-                        for (ch, x) in f.iter_mut().enumerate() {
-                            let sample = f64::from(*x);
-                            let y = filter.run(ch, sample);
-                            *x = narrow(if self.band { sample - y } else { y });
-                        }
-                    }
+                    focus_key(filter, frames, self.band);
                 }
             };
             process(&mut self.focus[0], &mut signal[..audio.len()]);
@@ -637,6 +767,14 @@ impl Process for Strip {
         most
     }
     fn reset(&mut self) {
+        if let Some(lfe) = &mut self.lfe {
+            lfe.reset();
+        }
+        for probe in &mut self.probes {
+            probe.eq.reset();
+            probe.focus.reset();
+            probe.key.reset();
+        }
         self.side.reset();
         self.focus.iter_mut().for_each(Section::reset);
         self.eq.reset();
