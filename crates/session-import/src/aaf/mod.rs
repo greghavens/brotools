@@ -132,12 +132,14 @@ struct Slice {
     offset: u64,
     channels: Channels,
     nested: bool,
+    allow_pair: bool,
     visited: BTreeSet<(Id, u32)>,
     depth: usize,
 }
 
 struct Source<'a> {
     at: u64,
+    nested_side: Option<usize>,
     mob: &'a Mob,
     slot_id: u32,
     offset: u64,
@@ -256,6 +258,7 @@ impl Catalog {
             mut offset,
             mut channels,
             nested: mut allow_nested,
+            mut allow_pair,
             mut visited,
             depth,
         } = part;
@@ -270,6 +273,43 @@ impl Catalog {
                     reference.path.display()
                 )
                 .into());
+            }
+            // Expand a pair only on a composition event. Resolve each half
+            // directly through master or file slots, with the incoming trim,
+            // never through another group or another nested composition.
+            if allow_pair && let Some(mut sides) = reference.mono_group()? {
+                if sides.len() != 2 || matches!(channels, Channels::Side(_)) {
+                    return Err("unsupported nested AAF mono group selection".into());
+                }
+                if matches!(channels, Channels::Reversed) {
+                    sides.reverse();
+                }
+                let mut pair = Vec::with_capacity(2);
+                for (side, child) in sides.iter().enumerate() {
+                    let span = Slice {
+                        hz,
+                        frames,
+                        offset,
+                        channels: Channels::Whole,
+                        nested: false,
+                        allow_pair: false,
+                        visited: visited.clone(),
+                        depth,
+                    };
+                    let mut sources = self.resolve(file, child, span, used, budget)?;
+                    let [source] = sources.as_mut_slice() else {
+                        return Err("nested AAF pair requires continuous mono sides".into());
+                    };
+                    if source.at != 0
+                        || source.frames != units(frames, hz, source.rate)?
+                        || !matches!(source.channels, Channels::Whole)
+                    {
+                        return Err("unsupported nested AAF mono side mapping".into());
+                    }
+                    source.nested_side = Some(side);
+                    pair.append(&mut sources);
+                }
+                return Ok(pair);
             }
             channels = channels.follow(reference)?;
             if [0x1202, 0x1204]
@@ -307,6 +347,7 @@ impl Catalog {
                     }
                     return Ok(vec![Source {
                         at: 0,
+                        nested_side: None,
                         mob,
                         slot_id: index,
                         offset,
@@ -344,6 +385,7 @@ impl Catalog {
                                     offset: start - pos,
                                     channels,
                                     nested: allow_nested,
+                                    allow_pair,
                                     visited: visited.clone(),
                                     depth: depth + 1,
                                 };
@@ -371,6 +413,7 @@ impl Catalog {
                 }
                 0x36 => {
                     allow_nested = false;
+                    allow_pair = false;
                     reference = &slot.segment;
                 }
                 _ => return Err("unsupported nested AAF reference".into()),
@@ -510,6 +553,7 @@ pub(super) fn import(
                     // A group can address nested mono slots. Each side still
                     // has to resolve to one continuous recording below.
                     nested: true,
+                    allow_pair: group.is_none(),
                     visited: BTreeSet::new(),
                     depth: 0,
                 };
@@ -529,8 +573,10 @@ pub(super) fn import(
                     {
                         return Err("mono slot channel selection requires continuous edits".into());
                     }
+                    let mut nested_left = None;
                     for Source {
                         at,
+                        nested_side,
                         mob,
                         slot_id,
                         offset,
@@ -588,6 +634,27 @@ pub(super) fn import(
                                 );
                             }
                         }
+                        let side = nested_side.unwrap_or(side);
+                        if let Some(nested) = nested_side {
+                            let current = &files.assets[original];
+                            if nested == 0 {
+                                nested_left = Some(original);
+                            } else {
+                                let previous = nested_left
+                                    .take()
+                                    .ok_or("missing nested AAF left channel")?;
+                                let left = &files.assets[previous];
+                                if original == previous
+                                    || (left.mob_id_le != current.mob_id_le
+                                        && left.linked_name.is_some()
+                                        && left.linked_name == current.linked_name)
+                                {
+                                    return Err(
+                                        "nested AAF pair requires distinct recordings".into()
+                                    );
+                                }
+                            }
+                        }
                         let channel = channels.select(files.assets[index].channels)?;
                         let index = if matches!(channels, Channels::Reversed) {
                             match reversed.entry(index) {
@@ -602,7 +669,7 @@ pub(super) fn import(
                             index
                         };
                         let asset = &files.assets[index];
-                        if group.is_some() {
+                        if group.is_some() || nested_side.is_some() {
                             if asset.channels != 1 || channel.is_some() {
                                 return Err(
                                     "mono slot channel selection requires mono recordings".into()
