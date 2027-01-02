@@ -793,6 +793,48 @@ impl Drop for Audio {
 }
 
 #[test]
+fn changed_preset_file_follows_the_installed_bundle() -> Result<()> {
+    use std::{ffi::CString, fs};
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("Bank.lv2");
+    let moved = temp.path().join("Moved.lv2");
+    fs::create_dir_all(folder.join("Data"))?;
+    let path = |folder: &Path, name: &str| -> Result<Vec<u8>> {
+        let root = folder.canonicalize()?;
+        Ok(
+            CString::new(root.join(name).to_str().ok_or("invalid fixture path")?)?
+                .into_bytes_with_nul(),
+        )
+    };
+    let original = "Data/first";
+    let next = "Data/second";
+    fs::write(folder.join(original), b"before")?;
+    fs::write(folder.join(next), b"after")?;
+    let key = "urn:test:wave";
+    let uri = "urn:test:unit";
+    let old = path(&folder, original)?;
+    let saved = lv2::AssetBudget::default()
+        .capture(&folder, &old)?
+        .ok_or("no initial reference")?;
+    let retained = Assets::from([(key.to_owned(), (old, saved))]);
+    let changed = (
+        vec![],
+        vec![(key.to_owned(), PATH.to_owned(), 1, path(&folder, next)?)],
+    );
+    let bytes = write(&changed, &retained);
+    assert!(
+        bytes.starts_with(REFERENCES),
+        "lost same-bundle file reference"
+    );
+    fs::rename(&folder, &moved)?;
+    let (reopened, _) = restore_state(&moved, uri, &bytes)?;
+    assert_eq!(reopened.1[0].3, path(&moved, next)?);
+    fs::write(moved.join(next), b"other")?;
+    assert!(restore_state(&moved, uri, &bytes).is_err());
+    Ok(())
+}
+
+#[test]
 fn installed_asset_references_follow_only_the_verified_file() -> Result<()> {
     use std::{ffi::CString, fs};
     let temp = tempfile::tempdir()?;
