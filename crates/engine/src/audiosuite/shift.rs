@@ -108,6 +108,22 @@ impl Shift {
             reach.into(),
             &marks,
         );
+        // A linked envelope must not drift toward the loudest side.
+        // Measure the rendered guide once and keep only its gain curve.
+        let levels = if levels.is_empty() {
+            levels
+        } else {
+            let guide = sounds.whole(watch)?.pop().ok_or("Missing envelope guide")?;
+            let scale = length as f64 / source as f64;
+            guide
+                .chunks(step)
+                .enumerate()
+                .map(|(n, part)| {
+                    let i = ((n as f64 / scale) as usize).min(levels.len() - 1);
+                    (levels[i] / peak(part).max(1e-8)).min(1.)
+                })
+                .collect()
+        };
         marks.insert(0, 0);
         marks.push(source);
         Ok(Plan {
@@ -154,8 +170,7 @@ impl Plan {
                 if n % 64 == 0 {
                     watch.go_on()?;
                 }
-                let i = ((n as f64 / scale) as usize).min(self.levels.len() - 1);
-                let gain = (self.levels[i] / peak(part).max(1e-8)).min(1.);
+                let gain = self.levels[n];
                 let step = (gain - last) / part.len() as f32;
                 for frame in part {
                     last += step;
