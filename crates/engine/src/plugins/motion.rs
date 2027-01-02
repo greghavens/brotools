@@ -294,6 +294,9 @@ pub struct AutoPan {
     attack: f64,
     release: f64,
     phase: f64,
+    restart: Option<bool>,
+    pending: bool,
+    origin: f64,
     /// A single sweep has finished.
     done: bool,
     held: f64,
@@ -336,6 +339,9 @@ impl AutoPan {
             release: 0.,
             phase: 0.,
             done: false,
+            restart: None,
+            pending: false,
+            origin: 0.,
             held: 0.,
             armed: true,
             noise: Self::SEED,
@@ -377,6 +383,14 @@ impl Process for AutoPan {
         self.wave = p[7] as u8;
         self.once = p[8] > 0.5;
         self.trigger = p[9] > 0.5;
+        let restart = p[14] > 0.5;
+        if self
+            .restart
+            .replace(restart)
+            .is_some_and(|prior| prior != restart)
+        {
+            self.pending = true;
+        }
         self.threshold = v(10);
         self.attack = pole(v(11) / 1000., self.rate);
         self.release = pole(v(12) / 1000., self.rate);
@@ -400,6 +414,12 @@ impl Process for AutoPan {
         // One that waits for its start runs by itself, at the tempo there is.
         let step = on.map_or(self.step, |on| on.pace());
         let mut on = on.filter(|_| !(self.once || self.trigger));
+        if self.pending && !audio.is_empty() {
+            self.pending = false;
+            self.phase = 0.;
+            self.done = false;
+            self.origin = on.as_ref().map_or(0., |wave| wave.phase());
+        }
         for (i, f) in audio.iter_mut().enumerate() {
             let over = db(peak(key.map_or(*f, |k| k[i]))) - self.threshold;
             // Twenty decibels over the threshold cross the whole field.
@@ -417,7 +437,7 @@ impl Process for AutoPan {
             }
             if let Some(on) = &mut on {
                 self.random = chance(on.cycle, meter);
-                (self.phase, self.done) = (on.phase(), false);
+                (self.phase, self.done) = ((on.phase() - self.origin).rem_euclid(1.), false);
                 on.go_on();
             } else if !self.done {
                 self.phase += step;
@@ -458,6 +478,7 @@ impl Process for AutoPan {
     fn reset(&mut self) {
         (self.phase, self.done, self.held) = (0., false, 0.);
         (self.armed, self.noise, self.random) = (true, Self::SEED, 0.5);
+        (self.restart, self.pending, self.origin) = (None, false, 0.);
         self.place = -1.;
     }
 }
