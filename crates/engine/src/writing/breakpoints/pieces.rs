@@ -182,12 +182,12 @@ impl Home {
                 scale = Some(Scale {
                     least: match axis {
                         Axis::Front | Axis::Depth => -1.,
-                        Axis::Height | Axis::Center | Axis::Lfe | Axis::Width => 0.,
+                        Axis::Height | Axis::Center | Axis::Lfe | Axis::Width | Axis::Object => 0.,
                     },
                     most: 1.,
                     unit: String::new(),
                     log: false,
-                    steps: None,
+                    steps: (axis == Axis::Object).then(BTreeMap::new),
                 });
             }
             _ => {}
