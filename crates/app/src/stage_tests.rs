@@ -1610,6 +1610,58 @@ fn compensated_insert_warmup_keeps_alignment_when_resumed() -> Result<()> {
     Ok(())
 }
 #[test]
+fn compensated_insert_warmup_restarts_if_pause_prevents_the_trim_transfer() -> Result<()> {
+    use brotools_engine::plugins::Insert;
+    let dir = tempfile::tempdir()?;
+    drop(backing(dir.path(), 48000, 48000)?);
+    let path = dir.path().join("Backing.brotools");
+    let mut doc = Session::stems(&path, &[dir.path().join("Backing.wav")])?;
+    let mut gate = Insert::new("gate");
+    gate.params
+        .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+    let mut trim = Insert::new("trim");
+    trim.moves.insert(
+        "gain".into(),
+        vec![brotools_engine::GainPoint {
+            frame: 0,
+            gain: 0.5,
+            step: true,
+        }]
+        .into(),
+    );
+    let mut other = doc.tracks[0].clone();
+    other.name = "Longer".into();
+    other.inserts = vec![gate.clone(), gate.clone()];
+    doc.tracks.push(other);
+    doc.tracks[0].inserts = vec![gate, trim];
+    let mut old = Renderer::new(doc.prepare(&path)?, Arc::default(), None);
+    let mut incoming = doc.prepare(&path)?;
+    let controls = old.player.controls();
+    let live = controls[0][1].as_ref().unwrap();
+    assert!(!incoming.plan_padded_trim_handoff(live, 0, 1, 192));
+    assert!(incoming.plan_padded_trim_handoff(live, 0, 1, 96));
+    let mut new = Renderer::new(incoming, Arc::default(), None);
+    assert!(new.prime(&old));
+    for n in [83, 13] {
+        let mut block = [[0.; 2]; 83];
+        new.warm_up(&mut block[..n], &[]);
+        old.fill(&mut block[..n], &[]);
+        if n == 83 {
+            assert_eq!(new.warm, Some(109));
+            assert_eq!(new.warm_span(&old, 109), 13);
+        }
+    }
+    assert_eq!(new.warm, Some(96));
+    // Pause arrived just after the stage collected commands.
+    new.ctrl.command.store(PAUSE, SeqCst);
+    new.warm_span(&old, 96);
+    assert_eq!(new.warm, None);
+    assert_eq!(new.ctrl.take(), (PAUSE, None));
+    assert!(new.prime(&old));
+    assert_eq!(new.warm, Some(192));
+    Ok(())
+}
+#[test]
 fn compensated_insert_warmup_tracks_pause_seek_and_replacement() -> Result<()> {
     let mut desk = Desk::new(2, 0, 32, &[])?;
     drop(backing(desk.dir.path(), 48_000, 48_000)?);
