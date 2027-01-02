@@ -239,7 +239,7 @@ fn stereo_data(
         return Err("invalid AAF MultipleDescriptor RIFF size or type".into());
     }
     let (mut fmt, mut audio) = (None, None);
-    let (mut fact, mut bext) = (false, false);
+    let (mut fact, mut bext, mut info) = (false, false, false);
     let mut pos = 12;
     for _ in 0..4096 {
         if pos == size {
@@ -276,7 +276,8 @@ fn stereo_data(
                 }
                 fact = true;
             }
-            b"LIST" if len >= 4 => {
+            b"LIST" if !info && len >= 4 => {
+                info = true;
                 let mut kind = [0; 4];
                 input.read_exact(&mut kind)?;
                 if &kind != b"INFO" {
