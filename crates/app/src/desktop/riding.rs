@@ -93,6 +93,7 @@ impl What {
         for place in places.take(1 + track.routing.sends.len()) {
             let axes = Axis::ALL.into_iter().filter(|&a| match a {
                 Axis::Object => place.is_none() && track.has_place(),
+                _ if track.routing.wide.is_some() => !a.channel_offset() && a != Axis::Lfe,
                 _ if a.stereo_only() => track.pan.is_none_or(|p| p.right.is_some()),
                 _ => true,
             });
