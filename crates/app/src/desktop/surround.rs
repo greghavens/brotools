@@ -7,7 +7,7 @@ use brotools_engine::{
 use skin::*;
 use std::collections::BTreeMap;
 
-const SIZE: egui::Vec2 = vec2(620., 406.);
+const SIZE: egui::Vec2 = vec2(620., 454.);
 /// Channels as the panel of a mixer has them, whatever the order of the device is.
 const PANEL: [&str; 14] = [
     "L", "C", "R", "Ls", "Rs", "Lss", "Rss", "Lsr", "Rsr", "LFE", "Ltf", "Rtf", "Ltr", "Rtr",
@@ -519,21 +519,28 @@ impl Window {
         let ways = tracks.flat_map(|t| {
             let (own, id) = (&doc.tracks[t], doc.tracks[t].props.mark.id());
             let off = own.is_automation_off();
+            let stereo = own.pan.is_none_or(|p| p.right.is_some());
             let plays = own.routing.output.as_deref() == Some(name);
             let sends = own.routing.sends.iter().enumerate();
             let sends = sends.filter(|(_, s)| s.bus == name);
             let sends = sends.filter_map(move |(n, s)| {
                 let title = format!("{} · Send {}", own.name, n + 1);
-                Some(((id?, Some(s.mark.id()?)), title, s.surround.as_deref(), off))
+                Some((
+                    (id?, Some(s.mark.id()?)),
+                    title,
+                    s.surround.as_deref(),
+                    off,
+                    stereo,
+                ))
             });
             let place = own.props.surround.as_deref();
             let track = id.filter(|_| plays);
-            let track = track.map(|id| ((id, None), own.name.clone(), place, off));
+            let track = track.map(|id| ((id, None), own.name.clone(), place, off, stereo));
             track.into_iter().chain(sends)
         });
         let ways = ways.collect::<Vec<_>>();
         let known = ways.iter().find(|w| Some(w.0) == self.source);
-        let Some((own_id, title, now, off)) = known.or(ways.first()) else {
+        let Some((own_id, title, now, off, stereo)) = known.or(ways.first()) else {
             self.forget();
             ui.label("No track plays or sends into it.");
             return None;
@@ -560,6 +567,7 @@ impl Window {
         let live = if off { own.held() } else { own.now(cursor) };
         let mut at = live.at;
         let mut width = live.width;
+        let (mut yaw, mut roll) = (live.yaw, live.roll);
         let mut levels = [live.center, live.lfe];
         let mut rides = Vec::new();
         ui.horizontal(|ui| {
@@ -603,6 +611,20 @@ impl Window {
                 pad.left() + spot.x * pad.width(),
                 pad.bottom() - spot.y * pad.height(),
             );
+            if *stereo && live.width > 0. {
+                for (side, label) in [(-1., "L"), (1., "R")] {
+                    let p = self.view.point(live.side(at, side));
+                    let pos = pos2(
+                        pad.left() + p.x * pad.width(),
+                        pad.bottom() - p.y * pad.height(),
+                    );
+                    ui.painter().line_segment([spot, pos], thin);
+                    if (pos - spot).length() > 10. {
+                        let pos = pad.shrink(7.).clamp(pos);
+                        text(ui, pos, Align2::CENTER_CENTER, 11., LABEL, label);
+                    }
+                }
+            }
             ui.painter().circle_filled(spot, 5., ACCENT);
             ui.vertical(|ui| {
                 ui.label("Snap to speaker");
@@ -635,15 +657,20 @@ impl Window {
         egui::Grid::new("surround panner").show(ui, |ui| {
             let row = |ui: &mut egui::Ui, name: &str, value: &mut f32, from: f32| {
                 let label = ui.label(name);
-                let mut shown = *value * 100.;
-                let slider = egui::Slider::new(&mut shown, from..=100.).suffix(" %");
+                let (scale, to, suffix) = if from == -180. {
+                    (1., 180., "°")
+                } else {
+                    (100., 100., " %")
+                };
+                let mut shown = *value * scale;
+                let slider = egui::Slider::new(&mut shown, from..=to).suffix(suffix);
                 let slider = ui.add(slider.fixed_decimals(0)).labelled_by(label.id);
                 ui.end_row();
                 // It also rounds what it shows, which is no change by anybody.
-                let same = shown.round() == (*value * 100.).round();
+                let same = shown.round() == (*value * scale).round();
                 let changed = slider.changed() && (slider.dragged() || !same);
                 if changed {
-                    *value = shown / 100.;
+                    *value = shown / scale;
                 }
                 let ends = slider.drag_stopped() || changed && !slider.dragged();
                 (changed || slider.dragged(), ends)
@@ -656,7 +683,12 @@ impl Window {
                 (Axis::Center, "Center %", center, 0.),
                 (Axis::Lfe, "LFE", lfe, 0.),
                 (Axis::Width, "Width", &mut width, 0.),
+                (Axis::Yaw, "Yaw", &mut yaw, -180.),
+                (Axis::Roll, "Roll", &mut roll, -180.),
             ] {
+                if !*stereo && matches!(axis, Axis::Yaw | Axis::Roll) {
+                    continue;
+                }
                 let (moving, ended) = row(ui, name, value, from);
                 rides.extend(moving.then_some(axis));
                 settled |= ended;
@@ -667,6 +699,8 @@ impl Window {
             center: levels[0],
             lfe: levels[1],
             width,
+            yaw,
+            roll,
             ..live.clone()
         };
         let rides = rides.into_iter().map(|a| (a, to.spot(a)));
