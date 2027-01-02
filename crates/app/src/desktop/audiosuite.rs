@@ -1246,7 +1246,8 @@ impl Studio {
             self.status = "Overwrite cancelled".into();
             return Ok(());
         }
-        let (backup, hash) = replace_wav(&source, digest, printed, &print_hash, patch)?;
+        let saved = digest.clone();
+        let (backup, hash) = replace_wav(&source, &saved, printed, &print_hash, patch)?;
         new.media.clone_from(&old.media);
         // Only the original clip used this file. Refresh all pieces made
         // by splitting that clip so the handles and both trims still load.
@@ -1261,7 +1262,7 @@ impl Studio {
             self.refresh(next, self.path.clone(), pool)
         })();
         if let Err(e) = placed {
-            if replace_wav(&source, &hash, &backup, digest, None).is_ok() {
+            if replace_wav(&source, &hash, &backup, &saved, None).is_ok() {
                 self.doc = previous;
                 return Err(format!("Placement failed ({e}). Restored the original file.").into());
             }
