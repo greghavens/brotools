@@ -2281,7 +2281,14 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
         b.doc.tracks[0].routing.sends[0].trim_points = line(&[(0, 0.5)]);
         assert_eq!(b.doc.split_commit_count(&options), None);
         b.doc = clean.clone();
-        b.doc.tracks[0].routing.sends.push(send("Bus", 1., true));
+        b.doc.tracks[0].routing.sends.push(send("Bus", 0.26, !pre));
+        assert_eq!(b.doc.split_commit_count(&options), Some(2));
+        let paired = b.doc.clone();
+        b.doc.tracks[0].routing.sends[1].gain_points = line(&[(0, 0.5), (9600, 1.)]);
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = paired.clone();
+        b.doc.tracks.push(Track::auxiliary("Other".into()));
+        b.doc.tracks[0].routing.sends[1].bus = "Other".into();
         assert_eq!(b.doc.split_commit_count(&options), None);
         b.doc = clean.clone();
         b.doc.tracks[0].props.delay.offset_off = true;
@@ -2289,7 +2296,8 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
         b.doc = clean.clone();
         b.doc.tracks[0].routing.output = Some("Bus".into());
         assert_eq!(b.doc.split_commit_count(&options), None);
-        b.doc = clean;
+        b.doc = if trim || mute { paired } else { clean };
+        let send_count = b.doc.tracks[0].routing.sends.len();
         let live = b.play(1.2)?;
         let loops = heard_in_loop(&b)?;
         let after_seek = |b: &Bench| -> Result<Vec<Frame>> {
@@ -2317,7 +2325,7 @@ fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> 
         assert_eq!(made.tracks.len(), 2);
         b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
         assert!(b.doc.tracks[0].routing.output.is_none());
-        assert_eq!(b.doc.tracks[0].routing.sends.len(), 1);
+        assert_eq!(b.doc.tracks[0].routing.sends.len(), send_count);
         alike(&sought, &after_seek(&b)?);
         alike(&live, &b.play(1.2)?);
         alike(&loops, &heard_in_loop(&b)?);
