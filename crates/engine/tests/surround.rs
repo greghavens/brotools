@@ -1063,6 +1063,7 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     // The external detector sees one pre-fader feed. Compare the
     // actual sum and the key audition independently through the fold.
     let mut keyed = inline.clone();
+    keyed.tracks[3].routing.output = None;
     let mut separate = routed.clone();
     let source = inline.tracks[0].name.clone();
     for (track, slot) in [(&mut keyed.tracks[3], 3), (&mut separate.tracks[4], 2)] {
