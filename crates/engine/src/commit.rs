@@ -298,6 +298,16 @@ impl Session {
             let name = tries.find(|n| !names.contains(n)).ok_or("no name left")?;
             names.insert(name.clone());
             let mut new = source.committed(name, options, job.inserts, clips);
+            // This audio strip must not acquire a stage its instrument or
+            // bus never had, or process saturation already in its waveform.
+            let pre = source.props.saturation.pre;
+            let through = pre || job.inserts == source.inserts.len();
+            let baked = through && self.grouping.saturation.active(source);
+            let converted =
+                source.kind() != crate::Kind::Audio && self.grouping.saturation.active(&new);
+            if baked || converted || (pre && source.frozen.is_some()) {
+                new.props.saturation.bypass = true;
+            }
             if pair.is_some() {
                 (new.routing.wide, new.routing.pair) = (None, pair);
             }

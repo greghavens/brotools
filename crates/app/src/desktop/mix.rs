@@ -1107,7 +1107,11 @@ fn saturation_master(
     let mut sum = 0.;
     let mut tracks = 0usize;
     for (i, t) in doc.tracks.iter().enumerate() {
-        if t.kind() == Kind::Audio && doc.is_active(i) && t.frozen.is_none() && chosen[i] {
+        if t.kind() == Kind::Audio
+            && doc.is_active(i)
+            && (t.frozen.is_none() || !t.props.saturation.pre)
+            && chosen[i]
+        {
             tracks += 1;
             sum += meters.strips.get(i).map_or(0., |m| m.saturation);
         }

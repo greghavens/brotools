@@ -90,6 +90,8 @@ pub(super) struct Job {
     pub track: usize,
     /// How many inserts, from the top, to go through.
     pub inserts: usize,
+    /// Freeze stops before the post-insert mixer stage even with every slot frozen.
+    pub freezing: bool,
     pub volume: bool,
     /// The fader and mute include those of VCA masters.
     pub masters: bool,
@@ -115,6 +117,7 @@ impl Job {
         Self {
             track,
             inserts,
+            freezing: false,
             volume: false,
             masters: false,
             mute: false,
@@ -398,11 +401,13 @@ impl Session {
         (track.gain, track.gain_points) = (line.gain, line.gain_points);
         // Folders, groups and masters have done their part.
         *doc.grouping = Grouping {
+            saturation: self.grouping.saturation,
             uncompensated: self.grouping.uncompensated,
             ..Grouping::default()
         };
         for (i, t) in doc.tracks.iter_mut().enumerate() {
             *t.props = TrackProps {
+                saturation: t.props.saturation,
                 inactive: !self.is_active(i),
                 delay: t.props.delay,
                 // What plays into a surround bus stands among its speakers.
@@ -439,19 +444,6 @@ impl Session {
         doc.minimum_frames = Some(end);
         doc.locations.clear();
         let needed = doc.feeding(job, true);
-        // A print can stop at any insert, and its result may re-enter the
-        // strip. Until that boundary is represented, avoid losing the color
-        // or applying it twice. Check actual dependencies, including keys.
-        for &i in &needed {
-            let source = &self.tracks[i];
-            if !doc.tracks[i].routing.frozen
-                && !doc.tracks[i].routing.shut
-                && self.is_active(i)
-                && self.grouping.saturation.active(source)
-            {
-                return Err(format!("Bypass Mixer Saturation on {} before printing individual tracks, or bounce the mix to include its sound",source.name).into());
-            }
-        }
         let taken = |name: &str| doc.tracks.iter().any(|t| t.name == name);
         let mut names = (0..).map(|n| format!("elsewhere {n}"));
         let nowhere = names.find(|n| !taken(n)).ok_or("no name left")?;
@@ -469,6 +461,11 @@ impl Session {
                 // All of a surround bus is wanted, and two channels as they are.
                 t.routing.pair = None;
                 t.routing.apart = t.routing.wide.map(|_| MOST_OUTPUTS);
+                // A partial commit leaves post saturation behind the remaining
+                // slots on the new track. Freeze always leaves that stage live.
+                if !t.props.saturation.pre && (job.freezing || job.inserts < t.inserts.len()) {
+                    t.props.saturation.bypass = true;
+                }
                 t.inserts.truncate(job.inserts);
                 if !job.pan {
                     (t.balance, t.pan, t.pan_points) = (0., None, Default::default());
@@ -480,6 +477,7 @@ impl Session {
             }
             if !needed.contains(&i) {
                 t.routing.wide = None;
+                t.props.saturation.bypass = true;
                 t.clips.clear();
                 t.inserts.clear();
                 if let Some(midi) = &mut t.midi {
@@ -592,7 +590,10 @@ impl Session {
             whole: job.whole,
             // Plug-ins can sound without a clip to play.
             loose: job.range.is_none()
-                && (track.routing.auxiliary || track.midi.is_some() || !track.inserts.is_empty()),
+                && (track.routing.auxiliary
+                    || track.midi.is_some()
+                    || !track.inserts.is_empty()
+                    || doc.grouping.saturation.active(track)),
             from_start: job.from_start,
             spans,
             next: 0,
