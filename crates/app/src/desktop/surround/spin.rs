@@ -47,33 +47,70 @@ impl Spin {
     pub(super) fn menu(&mut self, ui: &mut egui::Ui, ready: bool) -> bool {
         let mut write = false;
         ui.menu_button("Spin…",|ui|{
-        ui.horizontal(|ui|{
-            for (target,label) in [(Target::Orbit,"Orbit"),(Target::Yaw,"Yaw"),(Target::Pitch,"Pitch"),(Target::Roll,"Roll")]{
-                ui.selectable_value(&mut self.target,target,label);
+            self.controls(ui);
+            let button=ui.add_enabled(ready,egui::Button::new("Write to selection"));
+            let hint="Replace the target lanes inside the timeline selection. Stop playback and turn automation on first.";
+            if button.on_hover_text(hint).clicked(){
+                write=true;
+                ui.close();
             }
         });
-        ui.horizontal(|ui|{
-            for (period,label) in [(Period::Free,"Free"),(Period::Note,"Note"),(Period::Bar,"Bar")]{
-                ui.selectable_value(&mut self.period,period,label);
-            }
-        });
-        match self.period{
-            Period::Free=>{ui.add(egui::DragValue::new(&mut self.millis).range(100..=60000).suffix(" ms per turn"));},
-            Period::Bar=>{ui.add(egui::DragValue::new(&mut self.bars).range(1..=32).suffix(" bars per turn"));},
-            Period::Note=>{
-                ui.horizontal(|ui|{for d in [2,4,8]{ui.selectable_value(&mut self.denominator,d,format!("1/{d}"));}});
-                ui.horizontal(|ui|{for (n,label) in [(0,"Straight"),(1,"Dotted"),(2,"Triplet")]{ui.selectable_value(&mut self.rhythm,n,label);}});
-            }
-        }
-        ui.add(egui::Slider::new(&mut self.percent,1..=400).suffix(" %").text("Rate"));
-        ui.checkbox(&mut self.reverse,"Reverse");
-        let button=ui.add_enabled(ready,egui::Button::new("Write to selection"));
-        if button.on_hover_text("Replace the target lanes inside the timeline selection. Stop playback and turn automation on first.").clicked(){
-            write=true;
-            ui.close();
-        }
-    });
         write
+    }
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (target, label) in [
+                (Target::Orbit, "Orbit"),
+                (Target::Yaw, "Yaw"),
+                (Target::Pitch, "Pitch"),
+                (Target::Roll, "Roll"),
+            ] {
+                ui.selectable_value(&mut self.target, target, label);
+            }
+        });
+        ui.horizontal(|ui| {
+            for (period, label) in [
+                (Period::Free, "Free"),
+                (Period::Note, "Note"),
+                (Period::Bar, "Bar"),
+            ] {
+                ui.selectable_value(&mut self.period, period, label);
+            }
+        });
+        match self.period {
+            Period::Free => {
+                ui.add(
+                    egui::DragValue::new(&mut self.millis)
+                        .range(100..=60000)
+                        .suffix(" ms per turn"),
+                );
+            }
+            Period::Bar => {
+                ui.add(
+                    egui::DragValue::new(&mut self.bars)
+                        .range(1..=32)
+                        .suffix(" bars per turn"),
+                );
+            }
+            Period::Note => {
+                ui.horizontal(|ui| {
+                    for d in [2, 4, 8] {
+                        ui.selectable_value(&mut self.denominator, d, format!("1/{d}"));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for (n, label) in [(0, "Straight"), (1, "Dotted"), (2, "Triplet")] {
+                        ui.selectable_value(&mut self.rhythm, n, label);
+                    }
+                });
+            }
+        }
+        ui.add(
+            egui::Slider::new(&mut self.percent, 1..=400)
+                .suffix(" %")
+                .text("Rate"),
+        );
+        ui.checkbox(&mut self.reverse, "Reverse");
     }
     fn phase(&self, doc: &Session, score: &Score, start: u64) -> impl Fn(u64) -> f64 + use<> {
         let rate = doc.sample_rate;
@@ -100,7 +137,9 @@ impl Spin {
             }
         }
         let count = move |frame: u64| match own.period {
-            Period::Free => frame as f64 * 1000. / (f64::from(rate) * f64::from(own.millis)),
+            Period::Free => {
+                (frame - start) as f64 * 1000. / (f64::from(rate) * f64::from(own.millis))
+            }
             Period::Note => clock.phase(frame) / note,
             Period::Bar => {
                 let i = marks.partition_point(|m| m.0 <= frame) - 1;
@@ -208,7 +247,7 @@ impl Spin {
 fn spin_crosses_the_wrap_in_one_frame_and_stays_inside_the_range() -> Result<()> {
     let mut w = tools::tests::Window::new()?;
     let mut doc = w.studio.doc.clone().unwrap();
-    let pan = Surround {
+    let mut pan = Surround {
         at: Position {
             x: 0.,
             y: 0.75,
@@ -217,12 +256,21 @@ fn spin_crosses_the_wrap_in_one_frame_and_stays_inside_the_range() -> Result<()>
         ..Default::default()
     };
     let i = 0;
-    doc.tracks[i].props.surround = Some(Box::new(pan.clone()));
+    doc.tracks[i].pan = Some(brotools_engine::Pan {
+        left: -1.,
+        right: Some(1.),
+        center: -3.,
+    });
     doc.mark_tracks();
     let id = (doc.tracks[i].props.mark.id().unwrap(), None);
     let second = u64::from(doc.sample_rate);
     let start = 100;
     let end = start + second * 2;
+    pan.keep(Axis::Yaw, start, 0.5);
+    pan.keep(Axis::Yaw, start + 20, 0.25);
+    pan.keep(Axis::Yaw, end, 0.625);
+    pan.keep(Axis::Yaw, end + 100, 0.75);
+    doc.tracks[i].props.surround = Some(Box::new(pan.clone()));
     let spin = Spin::default();
     w.studio.put_curves(doc.clone())?;
     let prior = w.studio.doc.clone();
@@ -235,7 +283,8 @@ fn spin_crosses_the_wrap_in_one_frame_and_stays_inside_the_range() -> Result<()>
     let actual = doc.tracks[i].props.surround.as_ref().unwrap();
     assert_eq!(actual.now(start - 1).at, pan.at);
     assert_eq!(actual.now(end).at, pan.at);
-    assert_eq!(actual.now(end).yaw, pan.yaw);
+    assert_eq!(actual.now(end).yaw, pan.now(end).yaw);
+    assert_eq!(actual.now(end + 50).yaw, pan.now(end + 50).yaw);
     let quarter = actual.now(start + second / 2);
     assert!((quarter.at.x - 0.75).abs() < 0.001 && quarter.at.y.abs() < 0.001);
     assert!((quarter.yaw - 90.).abs() < 0.01);
