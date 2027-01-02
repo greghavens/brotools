@@ -808,16 +808,33 @@ impl Studio {
         );
         let owner = own.id;
         let playlist = if !preview && own.overwrite {
-            let (t, c) = self
-                .selection
-                .ok_or("Select one complete AudioSuite print")?;
-            if target.clip != Some(c)
-                || target.tracks.len() != 1
-                || !own.has_whole()
-                || !own.playlist
-            {
-                return Err("Overwrite needs one clip, clip by clip, with Use in Playlist".into());
+            let no = "Overwrite needs a range inside one clip, clip by clip, with Use in Playlist";
+            let &t = target.tracks.first().ok_or(no)?;
+            if target.tracks.len() != 1 || !own.has_whole() || !own.playlist {
+                return Err(no.into());
             }
+            let c = if let Some(index) = target.clip {
+                index
+            } else {
+                let mut hits = doc.tracks[t]
+                    .clips
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, clip)| clip.overlaps(&target.range));
+                let (index, clip) = hits.next().ok_or(no)?;
+                if hits.next().is_some()
+                    || target.range.start < clip.start
+                    || target.range.end > clip.start + clip.frames
+                    || target.range.is_empty()
+                    || !clip.props.groups.is_empty()
+                    || clip.props.warp.is_some()
+                    || clip.props.notes.is_some()
+                    || clip.props.channel.is_some()
+                {
+                    return Err(no.into());
+                }
+                index
+            };
             job.handles = Handles::Frames(0);
             Destination::Replace(t, c)
         } else if own.playlist {
@@ -1172,11 +1189,13 @@ impl Studio {
         if root.join(&new.media) != *printed
             || new.right.is_some()
             || new.offset != 0
-            || new.frames != old.frames
-            || new.start != old.start
+            || new.frames == 0
+            || new.start < old.start
+            || new.start + new.frames > old.start + old.frames
         {
             return Err(no.into());
         }
+        let offset = old.offset + (new.start - old.start);
         let check = |path: &std::path::Path| -> Result<_> {
             let meta = path.symlink_metadata()?;
             if !meta.is_file() || meta.permissions().readonly() || meta.len() > 32 * 1024 * 1024 {
@@ -1190,7 +1209,7 @@ impl Studio {
             .offset
             .checked_add(old.frames)
             .is_none_or(|end| end > total)
-            || check(printed)? != (spec, old.frames)
+            || check(printed)? != (spec, new.frames)
         {
             return Err("Overwrite requires the same channel and sample format".into());
         }
@@ -1199,23 +1218,28 @@ impl Studio {
         if sha256(&original) != *digest || new.sha256.as_ref() != Some(&sha256(&replacement)) {
             return Err("Audio changed on disk during rendering".into());
         }
-        let replacement = if total == old.frames {
+        let replacement = if total == new.frames {
             replacement
         } else {
             let stride = usize::from(spec.channels) * usize::from(spec.bits_per_sample / 8);
-            let at = print_samples(&original, spec, total)?.start
-                + usize::try_from(old.offset)? * stride;
-            let data = &replacement[print_samples(&replacement, spec, old.frames)?];
+            let at =
+                print_samples(&original, spec, total)?.start + usize::try_from(offset)? * stride;
+            let data = &replacement[print_samples(&replacement, spec, new.frames)?];
             let mut patched = original.clone();
             patched
                 .get_mut(at..at + data.len())
                 .ok_or(no)?
                 .copy_from_slice(data);
-            new.offset = old.offset;
+            new.offset = offset;
             patched
         };
         let hash = sha256(&replacement);
-        new.sha256 = Some(hash.clone());
+        new.media.clone_from(&old.media);
+        // Only the original clip used this file. Refresh all pieces made
+        // by splitting that clip so the handles and both trims still load.
+        for part in clips.iter_mut().filter(|part| part.media == old.media) {
+            part.sha256 = Some(hash.clone());
+        }
         let prompt = format!(
             "Replace {}? Other sessions using this file may need relinking. A WAV backup will be kept. Undo plays the backup and leaves the replacement on disk.",
             source.display()
@@ -1224,7 +1248,6 @@ impl Studio {
             self.status = "Overwrite cancelled".into();
             return Ok(());
         }
-        new.media.clone_from(&old.media);
         let backup = replace_file(&source, &original, &replacement, ".wav")?;
         before.tracks[t].clips[c].media = backup.strip_prefix(&root).unwrap_or(&backup).to_owned();
         let previous = self.doc.replace(before.clone());
