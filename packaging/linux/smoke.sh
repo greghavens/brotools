@@ -12,6 +12,11 @@ root=$work/squashfs-root
 # Alone it only says that Bro Tools has to start it, so it runs here.
 ("$root/usr/bin/brotools-plugin-helper" 2>&1 < /dev/null || true) | grep -q "only Bro Tools"
 test -f "$root/usr/share/mime/packages/brotools.xml"
+desk=$root/usr/share/brotools/diginet.py
+test -s "$desk" && test ! -x "$desk" || exit 1
+if command -v python3 >/dev/null; then
+  python3 -I -B "$desk" --help >/dev/null
+fi
 test -f "$root/$(sed -n 's/^Icon=//p' "$root/brotools.desktop").png"
 if [ "${3:-}" = window ]; then
   printf 'pcm.!default { type null }\nctl.!default { type null }\n' > "$work/silent.conf"
