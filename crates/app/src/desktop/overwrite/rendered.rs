@@ -209,6 +209,7 @@ impl GroupIndex {
         if overlap {
             // Adding an unrelated layer while rendering could change which
             // part is audible. Check this both before and after the worker.
+            // Clip::span includes the whole outer group on either trim.
             let span = doc.tracks[at.0].clips[at.1].span();
             if inactive
                 || doc.tracks[at.0]
@@ -928,6 +929,7 @@ impl Rendered {
             stack.tracks[2].mute = false;
             stack.tracks[2].clips[0].frames += 256;
             stack.tracks[2].clips[0].props.layer = layer;
+            assert!(stack.tracks[2].clips.iter().all(|c| c.span() == span));
             let batch = prepare(stack.clone());
             assert_eq!(batch.changes.len(), 2);
             assert_eq!(batch.files.len(), 1);
@@ -962,7 +964,7 @@ impl Rendered {
             whole[0].frames = span.end - span.start;
             whole[0].props.groups.clear();
             assert!(mixed == play(&result)?);
-            for kind in 0..5 {
+            for kind in 0..7 {
                 let mut stale = stack.clone();
                 let row = &mut stale.tracks[2].clips;
                 match kind {
@@ -974,6 +976,15 @@ impl Rendered {
                         let mut extra = row[1].clone();
                         extra.props.groups.clear();
                         extra.props.warp = None;
+                        if kind == 5 {
+                            extra.start = span.start + 1;
+                            extra.frames = 8;
+                            assert!(end(&extra) < row[1].start);
+                        } else if kind == 6 {
+                            extra.start = span.end - 9;
+                            extra.frames = 8;
+                            assert!(extra.start > end(&row[0]));
+                        }
                         row.push(extra);
                     }
                 }
