@@ -1488,6 +1488,98 @@ fn instrument_tracks_go_along_in_an_export() {
         );
         assert_eq!(song, own);
     }
+    // A muted window is independent of the audible playlist. Store both
+    // runs only when every switch has a safe cut, even the last one.
+    for (label, held, late) in [
+        ("Muted runs", false, false),
+        ("Muted held", true, false),
+        ("Muted late conflict", false, true),
+    ] {
+        let mut song = now.clone();
+        let events = Arc::make_mut(&mut song.tracks[0].midi.as_mut().unwrap().events);
+        events.insert(7, event(2400, 0xb0, &[1, 32]));
+        if held {
+            events.remove(4);
+        }
+        if late {
+            events.insert(8, event(2460, 0xb0, &[1, 0]));
+            events.insert(9, event(2640, 0xb0, &[64, 0]));
+        }
+        song.show_note_clips(0, true).unwrap();
+        song.settle_note_clips(None).unwrap();
+        let clip = &mut song.tracks[0].clips[0];
+        clip.muted = true;
+        clip.props.name = Some("Quiet".into());
+        let original = song.clone();
+        let made = export(
+            &song,
+            (&project, &MediaPool::default()),
+            &dir.path().join(label),
+        )
+        .unwrap();
+        let warnings = made.missing.iter().flat_map(|(_, w)| w);
+        let kept = !held && !late;
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("extra Clip List boundaries") && s.contains("(1)")),
+            kept
+        );
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("muted MIDI clip placements") && s.contains("(1)")),
+            kept
+        );
+        assert_eq!(
+            warnings
+                .clone()
+                .any(|s| s.contains("cannot be separated safely")),
+            !kept
+        );
+        let path = made.finish().unwrap();
+        let raw = fs::read(&path).unwrap();
+        check::indexed(&raw).unwrap();
+        let doc = Document::decode(&raw).unwrap();
+        assert!(doc.midi_playlists.iter().all(|p| p.events.is_empty()));
+        let copies = &doc.midi_clips;
+        if kept {
+            assert_eq!(copies.len(), 2);
+            assert_eq!((&*copies[0].name, &*copies[1].name), ("Quiet", "Quiet-02"));
+            assert_eq!(copies[0].ticks, 1920 * 2000);
+            let first = copies[0].chunk;
+            let second = copies[1].chunk;
+            let moves = |i: usize| {
+                doc.controls[i]
+                    .moves
+                    .iter()
+                    .map(|c| (c.at, c.number, c.value))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(moves(first), [(0, 64, 127), (1200 * 2000, 64, 0)]);
+            assert_eq!(moves(second), [(480 * 2000, 1, 32)]);
+            assert_eq!(doc.notes[first].len(), 2);
+            assert_eq!(doc.notes[second].len(), 1);
+            let note = &doc.notes[second][0];
+            assert_eq!(
+                (note.at, note.key, note.ticks, note.release),
+                (0, 60, 960 * 2000, 127)
+            );
+        } else {
+            assert!(copies.is_empty());
+        }
+        let reopened = open(&path, &Choices::default()).unwrap().session;
+        assert!(
+            reopened.tracks[0]
+                .midi
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .all(|e| e.meta.is_some())
+        );
+        assert_eq!(song, original);
+    }
     // Never expose a separately muted note by copying its parent as a plain clip.
     let mut hidden = now.clone();
     let events = &mut hidden.tracks[0].midi.as_mut().unwrap().events;
