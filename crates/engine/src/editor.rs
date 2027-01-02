@@ -1499,6 +1499,28 @@ impl History {
             .flat_map(assets::sources)
     }
 
+    /// Count every placement of a file, including symbolic links and hard
+    /// links. History may repeat the same path many times. Open it once.
+    pub fn file_references(&self, current: &Session, root: &Path, source: &Path) -> Result<usize> {
+        let target = same_file::Handle::from_path(source)?;
+        let mut paths = HashMap::new();
+        for (file, _) in self.media(current) {
+            *paths.entry(file).or_insert(0usize) += 1;
+        }
+        let mut total = 0;
+        for (file, count) in paths {
+            let path = root.join(file);
+            if path == source
+                || (path.try_exists()?
+                    && path.metadata()?.is_file()
+                    && same_file::Handle::from_path(&path)? == target)
+            {
+                total += count;
+            }
+        }
+        Ok(total)
+    }
+
     /// Files the document or an undo step still refers to, present or not.
     pub fn reserved(&self, project: &Path, current: &Session) -> Reserved {
         Self::resolved(&self.needed(project, current))
