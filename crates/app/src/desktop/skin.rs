@@ -51,6 +51,44 @@ impl<'a> Key<'a> {
     }
 }
 
+// WidgetInfo storage in egui is debug-only. Capture the same labels for
+// simulated pointer events without enabling the debug overlay in test builds.
+#[cfg(test)]
+type Labels = std::collections::HashMap<egui::Id, String>;
+
+#[cfg(test)]
+fn label_key(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("test widget labels", ctx.viewport_id()))
+}
+
+#[cfg(test)]
+pub(super) fn labels(ctx: &egui::Context) -> Labels {
+    let key = label_key(ctx);
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, Labels)>(key))
+        .filter(|(n, _)| n.checked_add(1) == Some(pass))
+        .map(|(_, labels)| labels)
+        .unwrap_or_default()
+}
+
+pub(super) fn describe(response: &egui::Response, make: impl Fn() -> egui::WidgetInfo) {
+    #[cfg(test)]
+    if let Some(label) = make().label {
+        let ctx = &response.ctx;
+        let key = label_key(ctx);
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| {
+            let (n, labels) = d.get_temp_mut_or_default::<(u64, Labels)>(key);
+            if *n != pass {
+                labels.clear();
+                *n = pass;
+            }
+            labels.insert(response.id, label);
+        });
+    }
+    response.widget_info(make);
+}
+
 /// A button face at an exact place. The caller draws the symbol on it.
 pub(super) fn key(ui: &mut egui::Ui, at: Rect, key: Key<'_>) -> egui::Response {
     let sense = match key.enabled {
@@ -58,7 +96,7 @@ pub(super) fn key(ui: &mut egui::Ui, at: Rect, key: Key<'_>) -> egui::Response {
         false => egui::Sense::hover(),
     };
     let touch = ui.interact(at, ui.id().with(key.name), sense);
-    touch.widget_info(|| {
+    describe(&touch, || {
         egui::WidgetInfo::selected(
             egui::WidgetType::Button,
             key.enabled,

@@ -2511,18 +2511,13 @@ fn play_in_the_transport_ends_a_pass() -> Result<()> {
             });
         });
     };
-    let named = |on| ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = on);
-    named(true);
     show(vec![]);
     show(vec![]);
-    named(false);
+    let labels = skin::labels(&ctx);
     let pos = ctx.viewport(|v| {
         let all = &v.prev_pass.widgets;
         let mut rects = all.layers().flat_map(|(_, rects)| rects);
-        let play = rects.find(|r| {
-            let info = all.info(r.id);
-            info.is_some_and(|i| i.label.as_deref() == Some("Play"))
-        });
+        let play = rects.find(|r| labels.get(&r.id).is_some_and(|s| s == "Play"));
         play.expect("Play").rect.center()
     });
     show(vec![Event::PointerMoved(pos)]);
@@ -5091,11 +5086,11 @@ thread_local! {
     static CLOSED: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
 }
 fn note_labels(ctx: &egui::Context, id: egui::ViewportId) {
+    let names = skin::labels(ctx);
     let labels = ctx.viewport(|v| {
         let all = &v.prev_pass.widgets;
         let rects = all.layers().flat_map(|(_, rects)| rects);
-        let label =
-            |r: &egui::WidgetRect| Some((id, all.info(r.id)?.label.clone()?, r.rect.center()));
+        let label = |r: &egui::WidgetRect| Some((id, names.get(&r.id)?.clone(), r.rect.center()));
         rects.filter_map(label).collect::<Vec<_>>()
     });
     SEEN.with_borrow_mut(|seen| {
@@ -5109,8 +5104,6 @@ impl Windows {
     fn new() -> Result<Self> {
         let mut desk = Desk::new()?;
         desk.ctx.set_embed_viewports(false);
-        desk.ctx
-            .all_styles_mut(|s| s.debug.show_interactive_widgets = true);
         desk.studio.floats.transport = true;
         // One that can ask for the name of its settings.
         let doc = desk.studio.doc.as_mut().unwrap();

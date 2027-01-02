@@ -106,7 +106,9 @@ impl Studio {
         let on = self.rolls.on[n];
         let id = ui.id().with(name);
         let press = ui.interact(button, id, egui::Sense::click());
-        press.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name));
+        super::skin::describe(&press, || {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, name)
+        });
         if on {
             ui.painter().rect_filled(button, 2., arm::GREEN);
         }
@@ -134,7 +136,7 @@ impl Studio {
             let press = ui.interact(value, id.with("amount"), egui::Sense::click());
             let ink = if on { skin::NUMBER } else { skin::NUMBER_DIM };
             write(ui, value, 11., ink, &shown);
-            press.widget_info(|| {
+            super::skin::describe(&press, || {
                 let words = format!("{name} amount");
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, words)
             });
