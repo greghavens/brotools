@@ -103,6 +103,9 @@
 </ul>
 <p>Some plug-ins need to hear the sound a moment early and delay it for that. Their latency is given below. Bro Tools <a href="mixing.html#delay-compensation">keeps all tracks in time</a>.</p>
 <p>Plug-ins of other makers work too, as CLAP, VST3, LV2 or Audio Units. See <a href="mixing.html#clap-plug-ins">Plug-ins of other makers</a>.</p>
+<h2 id="legacy-rewire">Sessions that used ReWire</h2>
+<p>Bro Tools has no ReWire host on Linux, Windows or macOS, including Apple silicon. <a href="https://developer.reasonstudios.com/downloads/other-products">Reason Studios retired ReWire in 2020</a> and no longer offers it for download. Bro Tools cannot discover or launch a client, select its return channels, stream its audio, exchange timestamped MIDI or follow a shared transport. An unavailable or disconnected client cannot supply sound through an imported insert.</p>
+<p>If you can still open the original setup, match the client and session sample rates. Export each return as a separate WAV starting at the same point, including any silence before the first note. In Bro Tools choose <a href="editing.html#sample-rates">File → Import → Audio</a> and align those files at the common start. Check the returns before saving a new session. Keep the original session and client project for later edits.</p>
 <h2 id="all-plug-ins">All plug-ins</h2>
 <dl class="index">
 <dt><a href="#dynamics">Dynamics</a></dt><dd><a href="#bro-strip">Strip</a>, <a href="#bro-comp">Comp</a>, <a href="#bro-pro-comp">Pro Comp</a>, <a href="#bro-76">76</a>, <a href="#bro-opto">Opto</a>, <a href="#bro-gate">Gate</a>, <a href="#bro-de-esser">De-Esser</a>, <a href="#bro-expander">Expander</a>, <a href="#bro-limiter">Limiter</a>, <a href="#bro-bus-comp">Bus Comp</a>, <a href="#bro-multiband">Multiband</a></dd>
