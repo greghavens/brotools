@@ -15,7 +15,11 @@ pub(super) struct Meter {
 }
 impl Meter {
     pub(super) fn new(rate: u32) -> Self {
-        let rate = rate.clamp(8000, 768000);
+        let rate = if (8000..=768000).contains(&rate) {
+            rate
+        } else {
+            0
+        };
         let size = (rate as usize * 32 / 100).max(2).next_power_of_two();
         Self {
             rate,
@@ -35,7 +39,7 @@ impl Meter {
     pub(super) fn read(&self) -> (usize, Option<f32>) {
         let end = self.written.load(Acquire);
         let width = self.rate as usize * 16 / 100;
-        if end < width {
+        if width == 0 || end < width {
             return (end, None);
         }
         let first = end - width;
@@ -142,8 +146,11 @@ impl Process for Tone {
         } else {
             10f64.powf(f64::from(p[5]) / 20.)
         };
-        self.step = (f64::from(p[0]) * ((f64::from(p[2].round()) - 69.) / 12.).exp2() / self.rate)
-            .min(0.499);
+        self.step = f64::from(p[0]) * ((f64::from(p[2].round()) - 69.) / 12.).exp2() / self.rate;
+        if self.step >= 0.5 {
+            // Keep the input intact if the requested note cannot be sounded.
+            self.wave = 0;
+        }
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         if self.wave == 0 {
@@ -242,5 +249,13 @@ mod tests {
             let ratio = if wave == 3. { -0.5 } else { 1. };
             assert!(audio.iter().all(|f| f[0] * ratio == f[1]));
         }
+        let mut low_rate = Tone::new(8000.);
+        let mut p = insert.values(s);
+        p[2] = 119.;
+        p[3] = 1.;
+        low_rate.set(&p);
+        let mut input = [[0.5, -0.25]; 32];
+        low_rate.run(&mut input, None);
+        assert_eq!(input, [[0.5, -0.25]; 32]);
     }
 }
