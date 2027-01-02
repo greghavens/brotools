@@ -591,6 +591,14 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
         assert!((out[1] - (input[2] + input[11] * 10f32.powf(-0.3))).abs() < 1e-5);
         assert!(out[2..].iter().all(|x| *x == 0.));
     }
+    doc.tracks[3].inserts[0]
+        .params
+        .insert("output".into(), -12.);
+    let lower = bounce(&doc, "Quieter")?;
+    assert_eq!(lower.len(), mixed.len());
+    for (sample, quiet) in mixed.iter().zip(lower) {
+        assert!((quiet - sample * 10f32.powf(-12. / 20.)).abs() < 1e-5);
+    }
     doc.tracks[3].inserts[0].bypass = true;
     assert!(bounce(&doc, "Bypass")? == original);
     Ok(())
