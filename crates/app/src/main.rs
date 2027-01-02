@@ -84,7 +84,10 @@ fn main() -> Result<()> {
             let recipe: brotools_engine::plugins::downmix::Plan =
                 serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(source)?))?;
             let peaks = recipe.render(
-                source.parent().unwrap_or(Path::new(".")),
+                source
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new(".")),
                 Path::new(dest),
                 &brotools_engine::Watch::default(),
             )?;
