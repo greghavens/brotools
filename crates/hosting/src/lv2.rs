@@ -647,10 +647,12 @@ fn preset_sheet(facts: &Facts, uri: &str) -> Option<(Vec<Term>, std::sync::Arc<s
         sheet = Some(name);
     }
     let name = sheet?.clone();
-    (direct(&name, 255, 1)
-        && name.ends_with(".ttl")
-        && &*name != ".ttl"
-        && !name.eq_ignore_ascii_case("manifest.ttl"))
+    let leaf = name.rsplit('/').next()?;
+    (direct(&name, 4096, 32)
+        && direct(leaf, 255, 1)
+        && leaf.ends_with(".ttl")
+        && leaf != ".ttl"
+        && !leaf.eq_ignore_ascii_case("manifest.ttl"))
     .then_some((presets, name))
 }
 
@@ -678,8 +680,22 @@ fn declares_state(
     let Some(node @ Term::Blank(_)) = single(facts.of(preset, STATE)) else {
         return false;
     };
-    matches!(single(facts.of(node, key)), Some(Term::Text(name, Literal::LocalPath(doc)))
-        if &**doc == file && &**name == path)
+    let Some(Term::Text(name, Literal::LocalPath(doc))) = single(facts.of(node, key)) else {
+        return false;
+    };
+    // Use the same document-relative spelling as local_file, before opening
+    // the payload. Both strings must consist solely of normal components.
+    if &**doc != file || !direct(name, 4096, 32) {
+        return false;
+    }
+    match file.rsplit_once('/') {
+        Some((dir, _)) => {
+            path.strip_prefix(dir)
+                .and_then(|tail| tail.strip_prefix('/'))
+                == Some(&**name)
+        }
+        None => path == &**name,
+    }
 }
 
 #[test]
@@ -825,6 +841,33 @@ fn sibling_assets_require_the_same_declared_preset_and_payload() -> Result<()> {
             .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
             .is_none()
     );
+    // The same spelling beside the manifest and beside the actual sheet
+    // identifies different files. Even matching bytes must not cross-bind.
+    let sub = bank.join("Tones");
+    fs::create_dir_all(sub.join("Media"))?;
+    fs::write(sub.join("tone.ttl"), declaration)?;
+    fs::write(sub.join("Media/tone.wav"), b"wave")?;
+    fs::write(&manifest, index.replace("tone.ttl", "Tones/tone.ttl"))?;
+    let inner = absolute_path(&sub)?;
+    let nested = AssetBudget::default()
+        .capture_preset(&plugin, uri, key, &inner)?
+        .ok_or("missing nested preset sheet")?;
+    assert_eq!(restore(uri, key, &nested)?, inner);
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
+    fs::write(
+        sub.join("tone.ttl"),
+        declaration.replace("Media/tone.wav", "../Media/tone.wav"),
+    )?;
+    assert!(
+        AssetBudget::default()
+            .capture_preset(&plugin, uri, key, &absolute_path(&bank)?)?
+            .is_none()
+    );
+    assert!(restore(uri, key, &nested).is_err());
     fs::write(&manifest, index)?;
     fs::write(&sheet, declaration)?;
     let mut limit = AssetBudget {
