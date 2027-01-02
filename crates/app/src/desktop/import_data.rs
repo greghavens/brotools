@@ -326,6 +326,8 @@ impl Window {
         cluster(ui, "Session Data", |ui| {
             ui.checkbox(&mut self.what.tempo, "Tempo/Meter Map");
             ui.add_enabled_ui(!self.source.foreign, |ui| {
+                ui.checkbox(&mut self.what.saturation, "Mixer Saturation")
+                    .on_hover_text("Replace master settings and the bypass and placement on mapped audio tracks");
                 ui.checkbox(&mut self.what.harmony, "Key Signature/Chord Map")
                     .on_hover_text(
                         "Replace all key signatures and chord symbols using a MIDI track",
