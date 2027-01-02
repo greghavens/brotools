@@ -125,6 +125,56 @@ impl Rig {
     }
 }
 #[test]
+fn time_fit_keeps_pitch_attacks_and_stereo_alignment() -> Result<()> {
+    use brotools_engine::audiosuite::{Command, TimeFit};
+    let mut c = clip("test.wav", 100, 0, 48000);
+    c.props.sync = Some(24000);
+    c.props.events.insert(12000);
+    let mut rig = Rig::new(vec![vec![c]]);
+    let input = rig.dir.path().join("test.wav");
+    wav(&input, 2, 48000, |n, ch| {
+        let sign = if ch == 0 { 1. } else { -1. };
+        sign * if matches!(n, 0 | 47999) {
+            0.9
+        } else {
+            0.25 * (std::f32::consts::TAU * 220. * n as f32 / 48000.).sin()
+        }
+    });
+    let original = std::fs::read(&input)?;
+    for length in [32003, 48000, 72317] {
+        let job = Command::Time(TimeFit::new(length)).job();
+        let (doc, files) = rig.render(&job, 100..48100)?;
+        let c = &doc.tracks[0].clips[0];
+        assert_eq!((c.start, c.frames, c.offset), (100, length, 0));
+        assert_eq!(c.props.sync, Some(length.div_ceil(2)));
+        assert!(c.props.events.contains(&((length + 2) / 4)));
+        let (channels, data) = read(&files[0]);
+        assert_eq!((channels, data.len()), (2, length as usize * 2));
+        assert!(data.chunks_exact(2).all(|f| f[0] == -f[1]));
+        assert!((data[0] - 0.9).abs() < 0.001);
+        assert!((data[data.len() - 2] - 0.9).abs() < 0.001);
+        let mono: Vec<_> = data.iter().step_by(2).copied().collect();
+        let middle = &mono[4000..mono.len() - 4000];
+        let crossings = middle
+            .windows(2)
+            .filter(|p| p[0] <= 0. && p[1] > 0.)
+            .count();
+        let hz = crossings as f64 * 48000. / middle.len() as f64;
+        assert!((hz - 220.).abs() < 2.1, "{length}: {hz}");
+    }
+    assert_eq!(std::fs::read(input)?, original);
+    rig.doc.tracks[0]
+        .clips
+        .push(clip("mono.wav", 48101, 0, 100));
+    let before = rig.names();
+    assert!(
+        rig.render(&Command::Time(TimeFit::new(60000)).job(), 100..48100)
+            .is_err()
+    );
+    assert_eq!(before, rig.names());
+    Ok(())
+}
+#[test]
 fn offline_commands_keep_the_selection_and_treat_channels_independently() -> Result<()> {
     use brotools_engine::audiosuite::Command;
     let mut rig = Rig::new(vec![vec![clip("wide.wav", 0, 0, 12)]]);

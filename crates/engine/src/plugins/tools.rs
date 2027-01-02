@@ -372,6 +372,7 @@ pub struct Click {
     rate: f64,
     levels: [f64; 2],
     sounds: [usize; 2],
+    manual: Option<[u16; 2]>,
     pitch: [f64; 2],
     phase: [f64; 2],
     step: [f64; 2],
@@ -388,6 +389,7 @@ impl Click {
             rate,
             levels: [1.; 2],
             sounds: [0; 2],
+            manual: None,
             pitch: [1.; 2],
             phase: [0.; 2],
             step: [0.; 2],
@@ -407,12 +409,19 @@ impl Process for Click {
         self.sounds = [p[2], p[3]].map(|x| (x as usize).min(SOUNDS.len() - 1));
         self.pitch = [(f64::from(p[4]) / 12.).exp2(), 1.];
         self.level = gain(p[5].into());
+        let bit = |n: usize| 1u16 << (p[n].round() as u32 + 5 * p[n + 1].round() as u32);
+        self.manual = (p[6] <= 0.5).then(|| [bit(7), bit(9)]);
     }
     fn cue(&mut self, act: Act) {
-        let Act::Beat { first } = act else {
+        let Act::Beat { meter, divisions } = act else {
             return;
         };
-        let i = usize::from(!first);
+        let i = match self.manual {
+            Some([accent, _]) if divisions & accent != 0 => 0,
+            Some([_, beat]) if divisions & beat != 0 => 1,
+            None if meter.is_some() => usize::from(meter == Some(false)),
+            _ => return,
+        };
         let [low, high, rough, seconds] = SOUNDS[self.sounds[i]];
         self.step = [low, high].map(|hz| hz * self.pitch[i] / self.rate);
         // A quarter turn in, so the click starts at once.

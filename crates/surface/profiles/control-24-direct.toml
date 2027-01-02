@@ -1,0 +1,6 @@
+schema = 1
+name = "Digidesign Control 24 direct (experimental)"
+protocol = "control24"
+units = 1
+status = "unverified"
+note = "Requires the optional Linux DigiNet desk helper on a dedicated interface. Choose the same helper port for input and output. Simulated only."

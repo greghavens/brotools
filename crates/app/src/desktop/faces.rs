@@ -246,7 +246,7 @@ impl Face {
         }
     }
     /// Hit test before drawing so a shortcut never switches the parameter itself.
-    pub fn automation_at(&self, ui: &egui::Ui, s: &Spec) -> Option<u32> {
+    pub fn automation_at(&self, ui: &egui::Ui, s: &Spec, insert: &Insert) -> Option<u32> {
         let shift = ui.next_widget_position().to_vec2();
         let index = |p: &Param| s.params.iter().position(|q| q.id == p.id).map(|n| n as u32);
         for panel in &self.panels {
@@ -259,7 +259,7 @@ impl Face {
             }
             for cell in &panel.cells {
                 if ui.rect_contains_pointer(cell.at.translate(shift)) {
-                    return index(cell.param);
+                    return index(insert.linked_control(cell.param));
                 }
             }
         }
@@ -472,7 +472,7 @@ fn control(
     lit: bool,
 ) -> Option<f32> {
     let p = cell.param;
-    let old = insert.value(p);
+    let old = insert.value(insert.linked_control(p));
     let mut value = old;
     let label = Rect::from_min_size(at.min + vec2(1., 0.), vec2(at.width() - 2., 23.));
     caption(ui, label, &cell.label);

@@ -234,7 +234,20 @@ fn ports_that_are_not_for_it_are_refused() {
         }
     }
     for profile in simulated() {
-        assert!(!built_in().iter().any(|p| p.protocol == profile.protocol));
+        assert_eq!(
+            built_in().iter().any(|p| p.protocol == profile.protocol),
+            cfg!(target_os = "linux")
+        );
+        let port = String::from("DigiNet (local desk helper)");
+        let pair = Pair {
+            input: port.clone(),
+            output: port,
+        };
+        assert_eq!(
+            Midi::default().carries(profile.protocol, &pair),
+            cfg!(target_os = "linux")
+        );
+        assert!(!Udp::network().carries(profile.protocol, &pair));
         let refused = Driver::new(Plain, &profile, vec![Pair::default()]);
         assert!(refused.is_err());
         let pair = Pair::default();

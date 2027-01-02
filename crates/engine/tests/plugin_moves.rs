@@ -75,6 +75,72 @@ fn near(got: f32, want: f32, by: f32) {
 }
 
 #[test]
+fn moddelay_link_follows_either_knob_and_restores_the_right_lane() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut echo = moved("moddelay", "r_mix", &[(0, 0.), (1000, 100.)], true);
+    let param = |id: &str| {
+        spec("moddelay")
+            .unwrap()
+            .params
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap()
+    };
+    assert_eq!(spec("moddelay").unwrap().params[23].id, "link");
+    assert_eq!(echo.value(param("link")), 0.);
+    for (id, v) in [
+        ("r_delay", 75.),
+        ("r_gain", -6.),
+        ("r_invert", 1.),
+        ("l_mix", 100.),
+        ("link", 1.),
+    ] {
+        echo.turn(param(id), v);
+    }
+    echo.turn(param("r_delay"), 100.);
+    assert_eq!(echo.value(param("l_delay")), 100.);
+    assert_eq!(echo.value(param("r_delay")), 75.);
+    for p in spec("moddelay").unwrap().params {
+        if let Some(key) = p.id.strip_prefix("r_") {
+            let target = echo.linked_control(p);
+            if matches!(key, "gain" | "invert") {
+                assert_eq!(target.id, p.id);
+            } else {
+                assert_eq!(target.id.strip_prefix("l_"), Some(key));
+            }
+        }
+    }
+    let (path, doc) = steady(dir.path(), vec![echo.clone()])?;
+    doc.save_new(&path)?;
+    let mut doc = Session::load(&path)?;
+    let linked = play(&doc, &path, 0, 6000, 123)?;
+    let right = -0.25 * 10f32.powf(-6. / 20.);
+    for n in [0, 2000, 3000, 4799, 4800, 5000] {
+        let on = f32::from(n >= 4800);
+        near(linked[n][0], on * 0.25, 1e-5);
+        near(linked[n][1], on * right, 1e-5);
+    }
+    let own = &mut doc.tracks[0].inserts[0];
+    own.turn(param("link"), 0.);
+    assert_eq!(own.moves, echo.moves);
+    assert_eq!(own.value(param("r_delay")), 75.);
+    let path = dir.path().join("unlinked.brotools");
+    doc.save_new(&path)?;
+    let doc = Session::load(&path)?;
+    let saved = &doc.tracks[0].inserts[0];
+    assert_eq!(saved.moves, echo.moves);
+    assert_eq!(saved.value(param("link")), 0.);
+    assert_eq!(saved.value(param("l_delay")), 100.);
+    assert_eq!(saved.value(param("r_delay")), 75.);
+    let apart = play(&doc, &path, 0, 6000, 77)?;
+    near(apart[0][1], right, 1e-5);
+    // Leave the wet/dry control time to settle before the right echo at 3600.
+    near(apart[3200][1], 0., 1e-5);
+    near(apart[4200][1], right, 1e-5);
+    near(apart[4200][0], 0., 1e-5);
+    Ok(())
+}
+#[test]
 fn a_control_follows_its_line_wherever_playback_starts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let ramp = moved("trim", "gain", &[(0, -24.), (40_000, 0.)], false);

@@ -831,24 +831,58 @@ impl Score {
 }
 /// Most beats one session may count, far beyond a day at any playable tempo.
 const MAX_BEATS: usize = 1 << 22;
+#[derive(Clone, Copy)]
+pub(crate) struct ClickSpot {
+    pub frame: u64,
+    pub meter: Option<bool>,
+    pub divisions: u16,
+}
+/// One bit per note and feel. A whole note contains 96 units, so
+/// sixteenths take 6, 9 or 4 units for straight, dotted or triplet.
+fn divisions(at: u64) -> u16 {
+    let mut bits = 0;
+    for (feel, whole) in [96u64, 144, 64].into_iter().enumerate() {
+        for note in 0..5 {
+            if at.is_multiple_of(whole >> note) {
+                bits |= 1 << (5 * feel + note);
+            }
+        }
+    }
+    bits
+}
 impl Score {
     /// Every beat before the end, and whether it opens a bar. Without a meter
     /// a bar has four quarters.
-    pub(super) fn beats(&self, doc: &Session, end: u64) -> Result<Vec<(u64, bool)>> {
+    pub(super) fn beats(&self, doc: &Session, end: u64) -> Result<Vec<ClickSpot>> {
+        let manual = doc
+            .tracks
+            .iter()
+            .flat_map(|t| &t.inserts)
+            .any(|i| i.plugin == "click" && i.params.get("meter").is_some_and(|v| *v <= 0.5));
         let mut meters = BTreeMap::from([(0, (4u8, 2u8))]);
         for event in events(doc).filter(|e| e.meta == Some(0x58)) {
             meters.insert(event.tick, (event.data[0], event.data[1]));
         }
         let clock = self.timing(doc.sample_rate);
         let mut out = Vec::new();
+        let mut remaining = MAX_BEATS;
         let mut meters = meters.into_iter().peekable();
         while let Some((from, (count, unit))) = meters.next() {
             let until = meters.peek().map_or(u64::MAX, |m| m.0);
             // No beat is shorter than a tick.
             let unit = u32::from(unit).min((u32::from(clock.ppq) * 4).ilog2());
-            for n in 0u64.. {
-                // Each beat is counted from the meter, so nothing drifts.
-                let past = (u128::from(n) * u128::from(clock.ppq) * 4) >> unit;
+            let mut n = 0u64;
+            let mut at = 0u64;
+            let ppw = u128::from(clock.ppq) * 4;
+            loop {
+                // Compute both positions from the meter change to avoid drift.
+                let beat = (u128::from(n) * ppw) >> unit;
+                let grid = if manual {
+                    u128::from(at) * ppw / 96
+                } else {
+                    u128::MAX
+                };
+                let past = beat.min(grid);
                 let Some(tick) = u64::try_from(past).ok().and_then(|p| from.checked_add(p)) else {
                     break;
                 };
@@ -859,10 +893,41 @@ impl Score {
                 if frame >= end {
                     return Ok(out);
                 }
-                if out.len() == MAX_BEATS {
+                if remaining == 0 {
                     return Err("the session has too many beats to click".into());
                 }
-                out.push((frame, n.is_multiple_of(count.into())));
+                remaining -= 1;
+                let meter = (past == beat).then(|| {
+                    let first = n.is_multiple_of(count.into());
+                    n += 1;
+                    first
+                });
+                let mut mask = 0;
+                if past == grid {
+                    mask = divisions(at);
+                    // No other position can start even the shortest note.
+                    at += [4, 6, 9]
+                        .into_iter()
+                        .map(|step| step - at % step)
+                        .min()
+                        .unwrap();
+                }
+                if let Some(ClickSpot {
+                    frame: prev,
+                    meter: held,
+                    divisions,
+                }) = out.last_mut()
+                    && *prev == frame
+                {
+                    *held = held.or(meter);
+                    *divisions |= mask;
+                    continue;
+                }
+                out.push(ClickSpot {
+                    frame,
+                    meter,
+                    divisions: mask,
+                });
             }
         }
         Ok(out)

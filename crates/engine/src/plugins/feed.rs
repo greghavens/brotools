@@ -191,18 +191,18 @@ pub fn cues(
     }))
 }
 
-/// Beats and whether each opens a bar.
-pub fn beats(list: &[(u64, bool)]) -> Cues {
-    let mut cues = Vec::<Cue>::with_capacity(list.len());
-    for &(frame, first) in list {
-        // Beats closer than a frame sound once.
-        if cues.last().is_none_or(|c| c.frame != frame) {
-            cues.push(Cue {
-                frame,
-                act: Act::Beat { first },
-            });
-        }
-    }
+/// Meter and subdivision positions, already merged at frame precision.
+pub fn beats(list: &[crate::midi::ClickSpot]) -> Cues {
+    let cues = list
+        .iter()
+        .map(|pos| Cue {
+            frame: pos.frame,
+            act: Act::Beat {
+                meter: pos.meter,
+                divisions: pos.divisions,
+            },
+        })
+        .collect();
     Arc::new(Timeline {
         cues,
         marks: vec![],
