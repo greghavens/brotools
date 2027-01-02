@@ -172,6 +172,7 @@ pub(super) fn choose(ui: &mut egui::Ui) -> Option<Choice> {
 
 #[derive(Default)]
 pub(super) struct Suites {
+    last_print: Option<(PathBuf, String)>,
     open: Vec<Suite>,
     next: u64,
     work: Option<Work>,
@@ -188,6 +189,7 @@ struct Suite {
     job: AudioSuite,
     /// Takes the next plug-in that is chosen in the menu.
     target: bool,
+    overwrite: bool,
     playlist: bool,
     whole: bool,
     /// Seconds.
@@ -207,8 +209,14 @@ struct Work {
     /// The settings that it prints with are there. Until then the plug-in gets no others.
     taken: Arc<AtomicBool>,
 }
+#[derive(Clone, Copy)]
+enum Destination {
+    List,
+    Playlist,
+    Replace(usize, usize),
+}
 enum Done {
-    Render(Session, Vec<PathBuf>, MediaPool, bool),
+    Render(Session, Vec<PathBuf>, MediaPool, Destination),
     /// With the frame of the session that it begins at.
     Preview((Session, u64), MediaPool, tempfile::TempDir, u64),
 }
@@ -241,6 +249,7 @@ impl Suite {
                 ..AudioSuite::new("")
             },
             target: true,
+            overwrite: false,
             playlist: true,
             whole: false,
             handle: 2.,
@@ -574,7 +583,24 @@ impl Studio {
             path.clone(),
         );
         let owner = own.id;
-        let playlist = own.playlist;
+        let playlist = if !preview && own.overwrite {
+            let (t, c) = self
+                .selection
+                .ok_or("Select one complete AudioSuite print")?;
+            if target.clip != Some(c)
+                || target.tracks.len() != 1
+                || !own.has_whole()
+                || !own.playlist
+            {
+                return Err("Overwrite needs one clip, clip by clip, with Use in Playlist".into());
+            }
+            job.handles = Handles::Frames(0);
+            Destination::Replace(t, c)
+        } else if own.playlist {
+            Destination::Playlist
+        } else {
+            Destination::List
+        };
         // It prints with the sound that the plug-in has by now.
         let capture = self.hosts.capture_of(plugs.as_ref(), &part);
         let taken = Arc::new(AtomicBool::new(other.is_none()));
@@ -741,7 +767,22 @@ impl Studio {
                 }
                 result.map(|()| {
                     let s = if files.len() == 1 { "" } else { "s" };
-                    self.status = format!("Rendered {} new audio file{s}", files.len());
+                    if !matches!(playlist, Destination::Replace(..)) {
+                        self.status = format!("Rendered {} new audio file{s}", files.len());
+                        self.suites.last_print = match files.as_slice() {
+                            [file] => self
+                                .doc
+                                .as_ref()
+                                .and_then(|d| {
+                                    d.tracks
+                                        .iter()
+                                        .flat_map(|t| &t.clips)
+                                        .find(|c| file.ends_with(&c.media))
+                                })
+                                .and_then(|c| Some((file.clone(), c.sha256.clone()?))),
+                            _ => None,
+                        };
+                    }
                 })
             }
         };
@@ -757,7 +798,7 @@ impl Studio {
         path: &PathBuf,
         pool: MediaPool,
         files: &[PathBuf],
-        playlist: bool,
+        playlist: Destination,
     ) -> Result<()> {
         self.commit_pending_mix();
         let before = self.doc.clone().ok_or("open a session")?;
@@ -769,7 +810,14 @@ impl Studio {
             return Err("The session changed while rendering. Render again.".into());
         }
         let mut next = before.clone();
-        if !playlist {
+        if let Destination::Replace(t, c) = playlist {
+            let result = self.replace_print(done, before, pool, files, (t, c));
+            if result.is_ok() {
+                discard(files);
+            }
+            return result;
+        }
+        if matches!(playlist, Destination::List) {
             let root = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -822,6 +870,111 @@ impl Studio {
         // The new clips stay selected for the next plug-in.
         self.span = span;
         self.selection = selection;
+        Ok(())
+    }
+    fn replace_print(
+        &mut self,
+        done: &Session,
+        mut before: Session,
+        mut pool: MediaPool,
+        files: &[PathBuf],
+        (t, c): (usize, usize),
+    ) -> Result<()> {
+        use brotools_engine::{open_audio, replace_file, sha256};
+        let no = "Select the last complete, unshared AudioSuite print in this session";
+        let [printed] = files else {
+            return Err(no.into());
+        };
+        let old = &before.tracks[t].clips[c];
+        let root = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."))
+            .canonicalize()?;
+        let source = root.join(&old.media);
+        let Some((last, digest)) = &self.suites.last_print else {
+            return Err(no.into());
+        };
+        if *last != source
+            || old.sha256.as_ref() != Some(digest)
+            || old.offset != 0
+            || old.right.is_some()
+            || self.history.is_open()
+            || self
+                .history
+                .media(&before)
+                .filter(|(p, _)| root.join(p).canonicalize().is_ok_and(|p| p == source))
+                .count()
+                != 1
+        {
+            return Err(no.into());
+        }
+        let mut next = before.clone();
+        let clips = &mut next.tracks[t].clips;
+        clips.clone_from(&done.tracks[t].clips);
+        let index = successor(old, &before.tracks[t].clips, clips, files).ok_or(no)?;
+        let new = &mut clips[index];
+        if root.join(&new.media) != *printed
+            || new.right.is_some()
+            || new.offset != 0
+            || new.frames != old.frames
+            || new.start != old.start
+        {
+            return Err(no.into());
+        }
+        let check = |path: &std::path::Path| -> Result<_> {
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file() || meta.permissions().readonly() || meta.len() > 32 * 1024 * 1024 {
+                return Err("Overwrite requires writable WAV prints up to 32 MiB".into());
+            }
+            let reader = open_audio(path)?;
+            if u64::from(reader.duration()) != old.frames {
+                return Err(no.into());
+            }
+            Ok(reader.spec())
+        };
+        if check(&source)? != check(printed)? {
+            return Err("Overwrite requires the same channel and sample format".into());
+        }
+        let original = std::fs::read(&source)?;
+        let replacement = std::fs::read(printed)?;
+        let hash = sha256(&replacement);
+        if sha256(&original) != *digest || new.sha256.as_ref() != Some(&hash) {
+            return Err("Audio changed on disk during rendering".into());
+        }
+        let prompt = format!(
+            "Replace {}? Other sessions using this file may need relinking. A WAV backup will be kept. Undo plays the backup and leaves the replacement on disk.",
+            source.display()
+        );
+        if picker::ask("Overwrite Files", prompt) != rfd::MessageDialogResult::Yes {
+            self.status = "Overwrite cancelled".into();
+            return Ok(());
+        }
+        new.media.clone_from(&old.media);
+        let backup = replace_file(&source, &original, &replacement, ".wav")?;
+        before.tracks[t].clips[c].media = backup.strip_prefix(&root).unwrap_or(&backup).to_owned();
+        self.doc = Some(before.clone());
+        self.suites.last_print = None;
+        let placed = (|| -> Result<()> {
+            pool.read(&source, u64::MAX, &|| false)?;
+            self.refresh(next, self.path.clone(), pool)
+        })();
+        if let Err(e) = placed {
+            return Err(format!(
+                "Replaced file, but placement failed ({e}). Original audio at {}",
+                backup.display()
+            )
+            .into());
+        }
+        self.history.record(before);
+        self.selection = Some((t, index));
+        self.status = format!(
+            "Overwrote {} · original at {}",
+            source.display(),
+            backup.display()
+        );
+        self.suites.last_print = Some((source, hash));
         Ok(())
     }
     /// The wait for a render.
@@ -1143,9 +1296,13 @@ impl Studio {
             own.playlist = !own.playlist;
         }
 
-        let files = match own.job.files {
-            Files::Individual => "create individual files",
-            Files::Continuous => "create continuous file",
+        let files = if own.overwrite {
+            "overwrite files"
+        } else {
+            match own.job.files {
+                Files::Individual => "create individual files",
+                Files::Continuous => "create continuous file",
+            }
         };
         let press = plate(
             ui,
@@ -1155,17 +1312,37 @@ impl Studio {
             true,
         );
         egui::Popup::menu(&press.on_hover_text("Processing Output Mode")).show(|ui| {
-            ui.add_enabled(false, egui::Button::new("overwrite files"));
-            ui.selectable_value(
-                &mut own.job.files,
-                Files::Individual,
-                "create individual files",
-            );
-            ui.selectable_value(
-                &mut own.job.files,
-                Files::Continuous,
-                "create continuous file",
-            );
+            if ui
+                .selectable_label(own.overwrite, "overwrite files")
+                .clicked()
+            {
+                own.overwrite = true;
+                own.playlist = true;
+                own.job.files = Files::Individual;
+                own.job.pass = Pass::ClipByClip;
+                own.whole = false;
+                own.handle = 0.;
+            }
+            if ui
+                .selectable_label(
+                    !own.overwrite && own.job.files == Files::Individual,
+                    "create individual files",
+                )
+                .clicked()
+            {
+                own.overwrite = false;
+                own.job.files = Files::Individual;
+            }
+            if ui
+                .selectable_label(
+                    !own.overwrite && own.job.files == Files::Continuous,
+                    "create continuous file",
+                )
+                .clicked()
+            {
+                own.overwrite = false;
+                own.job.files = Files::Continuous;
+            }
         });
         let pass = match own.job.pass {
             Pass::ClipByClip => "clip by clip",
