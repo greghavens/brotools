@@ -308,7 +308,7 @@ pub(super) fn under(doc: &Session, tracks: &BTreeSet<usize>, at: u64) -> BTreeMa
             });
         plain.then(|| top.clone())
     };
-    let place = |c: &Clip| (c.start, c.frames, c.offset, c.props.layer);
+    let place = |c: &Clip| (c.start, c.frames, c.offset);
     let mut found = BTreeMap::new();
     for &t in tracks {
         let sides = doc.linked([t]).into_iter().map(one);
@@ -319,7 +319,8 @@ pub(super) fn under(doc: &Session, tracks: &BTreeSet<usize>, at: u64) -> BTreeMa
             sides.iter().all(|s| {
                 place(s) == place(own)
                     && (own.stretched().is_none() && s.stretched().is_none()
-                        || (own.right.is_none()
+                        || (own.props.layer == s.props.layer
+                            && own.right.is_none()
                             && s.right.is_none()
                             && own.stretched() == s.stretched()))
             })
@@ -420,7 +421,10 @@ pub(super) struct Prints {
 }
 
 impl Prints {
-    pub(super) fn new(session: Session) -> Self {
+    pub(super) fn new(mut session: Session, selected: &BTreeMap<usize, Clip>) -> Self {
+        for (&track, clip) in selected {
+            session.tracks[track].clips = vec![clip.clone()];
+        }
         Self {
             session,
             prepared: BTreeSet::new(),
@@ -441,15 +445,6 @@ impl Prints {
             // Both inputs must reach the very same Elastic Audio analysis.
             for &i in &peers {
                 let lane = &mut self.session.tracks[i];
-                let chosen = lane
-                    .clips
-                    .iter()
-                    .filter(|c| c.start <= old.start && old.start < end(c))
-                    .enumerate()
-                    .max_by_key(|(n, c)| (c.props.layer, *n))
-                    .map(|(_, c)| c.clone())
-                    .ok_or("missing stretch partner")?;
-                lane.clips = vec![chosen];
                 lane.props.real_time = false;
             }
             self.scratch.push(Made {
