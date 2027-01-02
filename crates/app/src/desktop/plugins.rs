@@ -33,6 +33,8 @@ pub(super) struct Racks {
     pub editing_chain: bool,
     /// A hosted processor may only render one block for a given device turn.
     pub serial_chain: bool,
+    /// Only while applying the first hosted instrument on a MIDI strip.
+    pub opening_instrument: Option<usize>,
     /// Copied settings of a plug-in of somebody else.
     pub hosted: Option<Foreign>,
     /// One that is asked for its settings.
@@ -640,6 +642,39 @@ impl Studio {
                     }
             })
     }
+    pub(super) fn timeline_instrument(&self, doc: &Session, track: usize) -> bool {
+        let Some(t) = doc.tracks.get(track) else {
+            return false;
+        };
+        t.midi.is_some()
+            && t.frozen.is_none()
+            && doc.is_active(track)
+            && t.props.outlets.is_empty()
+            && !t.props.input_only.0
+            && t.input.is_none()
+            && t.routing.output.is_none()
+            && t.routing.sends.is_empty()
+            && t.props.groups.is_empty()
+            && t.props.within.is_none()
+            && t.take.is_none()
+            && !self.arm.ready(track)
+            && self.inputs.thru_off
+            && !self.rendering()
+            && self.collection.is_none()
+            && !self.suites.busy()
+            && self.playback.as_ref().is_some_and(|p| {
+                p.count.is_none()
+                    && p.clock().is_none()
+                    // Only a successor sets begun. All players publish beats.
+                    && p.ctrl.beats.load(std::sync::atomic::Ordering::Acquire) != 0
+                    && !p.failed()
+            })
+            && self.part.is_none()
+            && !self.paused
+            && !self.aside
+            && self.recording.is_none()
+            && self.tape.live.is_none()
+    }
     /// Change the chain as one operation. Returns whether there was a change.
     pub(super) fn change_chain(&mut self, track: usize, mut change: Change) -> Result<bool> {
         if let Change::Found(_, new) = &mut change {
@@ -652,8 +687,17 @@ impl Studio {
         // A newly selected effect opens asynchronously. Use ordinary follow
         // so it can join after opening, just as on first play. Never prime
         // two renderers with the same audio client.
+        let instrument = matches!(&change, Change::Found(None, insert)
+            if insert.foreign.as_ref().is_some_and(|f| f.instrument && f.instance == 0)
+            && !insert.bypass && insert.moves.is_empty())
+            && self.doc.as_ref().is_some_and(|doc| {
+                self.timeline_instrument(doc, track)
+                    && doc.tracks[track].inserts.is_empty()
+                    && Self::native_chain(doc)
+                    && doc.tracks.iter().all(|t| t.props.outlets.is_empty())
+            });
         let opening = matches!(&change, Change::Found(_, insert)
-            if insert.foreign.as_ref().is_some_and(|f| !f.instrument && f.instance == 0)
+            if insert.foreign.as_ref().is_some_and(|f| (!f.instrument || instrument) && f.instance == 0)
             && insert.hardware.is_none() && insert.outside.is_none() && insert.key.is_none())
             && self.hosts.plugs().is_some();
         let moving = (edit || opening)
@@ -673,7 +717,9 @@ impl Studio {
             edit && moving && !blend && self.doc.as_ref().is_some_and(|doc| self.ready_chain(doc));
         self.rack.editing_chain = blend || self.rack.serial_chain;
         self.editing.carry = late || self.rack.editing_chain || matches!(change, Change::Steps(..));
+        self.rack.opening_instrument = (late && instrument).then_some(track);
         let before = self.reshape(track, change);
+        self.rack.opening_instrument = None;
         self.rack.editing_chain = false;
         self.rack.serial_chain = false;
         self.editing.carry = false;
