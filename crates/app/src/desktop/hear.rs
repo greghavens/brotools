@@ -87,6 +87,7 @@ pub(super) struct Ports {
 }
 /// What was heard through a strip, whatever has become of it since.
 struct Levels {
+    saturation: f32,
     track: usize,
     strip: [[f32; 2]; 2],
     /// Each with the mark of its send.
@@ -454,14 +455,16 @@ impl Ears {
             let mixer = &sound.live.mixer;
             for &track in &sound.reached {
                 let strip = mixer.take_peaks(track);
+                let saturation = mixer.take_saturation(track);
                 let sends = mixer.take_send_peaks(track).collect::<Vec<_>>();
                 let mut every = strip.iter().chain(&sends).flatten();
                 let own = sound.made.tracks.get(track);
-                let Some(made) = own.filter(|_| every.any(|x| *x > 0.)) else {
+                let Some(made) = own.filter(|_| saturation > 0. || every.any(|x| *x > 0.)) else {
                     continue;
                 };
                 let marks = made.routing.sends.iter().map(|s| s.mark.id());
                 all.push(Levels {
+                    saturation,
                     track,
                     strip,
                     sends: marks.zip(sends).collect(),
@@ -1228,6 +1231,9 @@ impl Studio {
         for level in levels {
             if let Some(i) = level.place(doc) {
                 self.meters.feed(i, level.strip);
+                if let Some(meter) = self.meters.strips.get_mut(i) {
+                    meter.saturation = meter.saturation.max(level.saturation);
+                }
                 self.meters.feed_sends(i, level.slots(&doc.tracks[i]));
             }
         }
