@@ -380,19 +380,23 @@ impl Session {
         if options.tracks.len() != 1 || options.up_to.is_some() || options.range.is_some() {
             return None;
         }
-        let inputs = self.freezable_bus_inputs(bus)?;
+        // Require the same complete, independently routed source graph as
+        // Freeze Inputs Instead. The confirmation needs only the strips
+        // that actually change on the final hop into the selected bus.
+        self.freezable_bus_inputs(bus)?;
         let original = &self.tracks[bus];
-        // A nested return is also freezable, but its leaf tracks do not
-        // directly replace the selected bus's routes.
         let job = Job {
             split: true,
             ..Job::new(bus, 0)
         };
-        if self.feeding(&job, false).len() != inputs.len() + 1 {
-            return None;
-        }
         let dry = Track::auxiliary(original.name.clone());
         let offsets = self.offsets_through(&job, &dry)?;
+        let inputs = self
+            .feeding(&job, false)
+            .into_iter()
+            .filter(|&i| i != bus && self.tracks[i].print_destination() == Some(&original.name))
+            .collect();
+
         (offsets.len() > 1).then_some((LiveBus { original, inputs }, offsets))
     }
 

@@ -2746,7 +2746,7 @@ fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -
         let options = plain([5]);
         let before = b.doc.clone();
         assert_eq!(b.doc.split_commit_count(&options), Some(2));
-        assert_eq!(b.doc.bus_input_commit(&options), None);
+        assert_eq!(b.doc.bus_input_commit(&options), Some((vec![1, 4], 2)));
         for n in [3, 4] {
             b.doc.tracks[n].gain_points = line(&[(0, 0.1), (2441, 0.5)]);
             assert_eq!(b.doc.split_commit_count(&options), None);
@@ -2768,6 +2768,38 @@ fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -
         let seek = heard_after_seek(&b)?;
         let turns = heard_in_loop(&b)?;
         assert!(turns.iter().flatten().any(|x| x.abs() > 0.01));
+        let mut processed = before.clone();
+        processed.tracks[5]
+            .inserts
+            .push(with("comp", &[("threshold", -28.), ("ratio", 4.)]));
+        processed.tracks[5].gain_points = line(&[(0, 0.15), (17990, 0.67), (21500, 0.36)]);
+        b.doc = processed.clone();
+        let wet = b.play(1.2)?;
+        let sought = heard_after_seek(&b)?;
+        let loops = heard_in_loop(&b)?;
+        let live_commit = |b: &mut Bench, approved: &[usize]| {
+            b.doc.commit_bus_inputs(
+                &b.project,
+                &mut b.pool,
+                &options,
+                approved,
+                &Reserved::default(),
+                &Watch::default(),
+            )
+        };
+        assert!(live_commit(&mut b, &[0, 1, 2]).is_err());
+        assert_eq!(b.doc, processed);
+        let printed = live_commit(&mut b, &[1, 4])?;
+        assert_eq!(printed.tracks, BTreeSet::from([6, 7]));
+        assert_eq!(b.doc.tracks[..1], processed.tracks[..1]);
+        assert_eq!(b.doc.tracks[2..4], processed.tracks[2..4]);
+        assert!(b.doc.tracks[1].props.inactive && b.doc.tracks[4].props.inactive);
+        assert_eq!(b.doc.tracks[5], processed.tracks[5]);
+        b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+        alike(&wet, &b.play(1.2)?);
+        alike(&sought, &heard_after_seek(&b)?);
+        alike(&loops, &heard_in_loop(&b)?);
+        b.doc = before;
         let done = b.doc.commit_split_offsets(
             &b.project,
             &mut b.pool,
