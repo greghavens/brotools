@@ -649,6 +649,21 @@ fn extracting_midi_tracks_uses_trimmed_pages_and_the_tempo_map() -> Result<()> {
     );
     assert_eq!(doc, before);
     let watch = Watch::default();
+    // Clip List sources can be outside the open project's prepared pool.
+    let mut cold = MediaPool::default();
+    cold.limit = Some(0);
+    let mut a = doc.tracks[0].clips[0].clone();
+    a.frames = 12_000;
+    let mut b = a.clone();
+    b.start += BEAT;
+    b.offset = 124_800;
+    let copied = doc.audio_as_midi(&path, &mut cold, &[a, b], Extraction::Melodic, &watch)?;
+    let copied = copied
+        .iter()
+        .map(|n| (n.tick, n.length, n.key))
+        .collect::<Vec<_>>();
+    assert_eq!(copied, [(0, 240, 57), (480, 240, 72)]);
+    assert_eq!(doc, before);
     let mut drums = doc.clone();
     let guide = keys("Count");
     drums.tracks.push(guide.clone());
