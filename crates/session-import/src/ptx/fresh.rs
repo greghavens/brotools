@@ -32,7 +32,7 @@ pub(super) fn tempos(session: &Session) -> std::result::Result<Tempos, &'static 
     }
     let all = score.tempo_events();
     if session.sample_rate != RATE {
-        // The reader's empty-table clock is exactly half a second per
+        // The bundled default clock is exactly half a second per
         // quarter. Repeated points can use it only for the entire song.
         let steady = matches!(all.first(), Some((0, _, 500_000)))
             && all.iter().all(|&(_, _, micros)| micros == 500_000);
