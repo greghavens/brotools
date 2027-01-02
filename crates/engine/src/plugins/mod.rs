@@ -3,6 +3,7 @@
 mod beats;
 mod catalog;
 mod channels;
+pub mod downmix;
 mod dynamics;
 mod eq;
 mod feed;
