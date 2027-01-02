@@ -1529,6 +1529,9 @@ fn instrument_tracks_go_along_in_an_export() {
     for (label, reset, up) in [
         ("Three runs", true, 3300),
         ("Before the next attack", true, 3000),
+        ("On the key release", true, 2880),
+        ("Just before release", true, 2877),
+        ("Wheel still raised at release", false, 2880),
         ("Under a ringing key", true, 2820),
         ("Raised wheel", false, 3300),
         ("Same tick", true, 2460),
@@ -1580,6 +1583,13 @@ fn instrument_tracks_go_along_in_an_export() {
             doc.controls.iter().all(|list| list.odd.is_empty()
                 && list.moves.windows(2).all(|w| w[0].number == w[1].number))
         );
+        if saved && up == 2880 {
+            let second = &doc.midi_clips[1];
+            assert_eq!(second.ticks, 960 * 2000);
+            let last = &doc.midi_clips[2];
+            assert_eq!(doc.controls[last.chunk].moves[0].at, 0);
+            assert_eq!(doc.notes[last.chunk][0].at, 240 * 2000);
+        }
         if saved && up == 3000 {
             let last = &doc.midi_clips[2];
             let note = &doc.notes[last.chunk][0];
@@ -1603,6 +1613,24 @@ fn instrument_tracks_go_along_in_an_export() {
         }
         expected.push((up * 32000 / 480, 64, 0));
         assert_eq!(controllers, expected, "{label}");
+        if saved && up == 2880 {
+            let expected = own.tracks[0]
+                .midi
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.meta.is_none())
+                .map(|e| ((e.tick * 32000 + 240) / 480, e.status, &e.data))
+                .collect::<Vec<_>>();
+            let actual = midi
+                .events
+                .iter()
+                .filter(|e| e.meta.is_none())
+                .map(|e| (e.tick, e.status, &e.data))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{label}");
+        }
         assert!(
             midi.events
                 .iter()
