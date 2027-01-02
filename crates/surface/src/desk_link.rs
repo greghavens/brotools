@@ -54,7 +54,10 @@ impl Port for Link {
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         // Any incomplete send drops the connection. The next handshake
         // starts with an empty stream instead of appending to a partial frame.
-        self.0.write_all(bytes).map_err(|e| e.to_string())
+        self.0.write_all(bytes).map_err(|e| {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+            e.to_string()
+        })
     }
     fn check(&mut self) -> Result<(), String> {
         match self.0.take_error().map_err(|e| e.to_string())? {
@@ -66,6 +69,20 @@ impl Port for Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_blocked_writer_cannot_append_another_frame() {
+        let (desk, mut peer) = UnixStream::pair().unwrap();
+        desk.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut port = Link(desk);
+        let block = [0; 4096];
+        assert!((0..4096).any(|_| port.write(&block).is_err()));
+        let mut all = Vec::new();
+        peer.read_to_end(&mut all).unwrap();
+        assert!(!all.is_empty());
+        assert!(port.write(&[0; 16]).is_err());
+    }
     #[test]
     fn separate_from_midi_and_reports_disconnect() -> Result<(), String> {
         let mut pair = Pair {
