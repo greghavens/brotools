@@ -31,7 +31,7 @@ pub struct Alternate<'a> {
 }
 
 fn valid(c: &Clip) -> bool {
-    !c.holds_notes() && c.props.groups.is_empty() && c.props.warp.is_none() && c.frames > 0
+    c.props.groups.is_empty() && c.props.warp.is_none() && c.frames > 0
 }
 
 fn root(name: &str) -> &str {
@@ -89,19 +89,23 @@ impl Session {
         lane.thawed()?;
         guide.movable()?;
         if !valid(guide)
-            || lane.kind() != Kind::Audio
+            || !matches!(lane.kind(), Kind::Audio | Kind::Instrument)
+            || guide.holds_notes() != (lane.kind() == Kind::Instrument)
             || lane.take.is_some_and(|t| t.lane != 0 || t.side != 0)
             || self.is_aside(at.0)
         {
             return Err(
-                "choose one ungrouped audio clip on the main playlist without Elastic Audio".into(),
+                "choose one ungrouped audio or MIDI clip on the main playlist without Elastic Audio".into(),
             );
         }
         let family = self.playlists(at.0);
         let original = guide.row();
         let mut out = vec![];
         let mut collect = |clip: &'a Clip, track: Option<&'a str>, start: Option<u64>| {
-            if !valid(clip)
+            if !valid(clip) || clip.holds_notes()!=guide.holds_notes()
+                // A move across tempo changes can resize a note window. Only copy
+                // aligned clips so the destination cannot cover neighboring notes.
+                || (guide.holds_notes() && (track.is_none() || clip.start!=guide.start || clip.frames!=guide.frames))
                 || !rule.time.accepts(guide, start, clip.frames)
                 || (rule.rating
                     && (guide.props.rating.is_none() || guide.props.rating != clip.props.rating))
@@ -109,7 +113,10 @@ impl Session {
                 return;
             }
             let row = clip.row();
-            if row == original || (rule.name && !family.iter().any(|t| related(&t.name, &row.name)))
+            if row == original
+                || (rule.name
+                    && !related(&lane.name, &row.name)
+                    && !family.iter().any(|t| related(&t.name, &row.name)))
             {
                 return;
             }
@@ -122,9 +129,10 @@ impl Session {
             });
         };
         for (i, t) in self.tracks.iter().enumerate() {
-            if t.kind() != Kind::Audio
+            if t.kind() != lane.kind()
+                || t.frozen.is_some()
                 || t.take.is_some_and(|take| take.side != 0)
-                || rule.family && !family.iter().any(|p| p.lane == i)
+                || rule.family && i != at.0 && !family.iter().any(|p| p.lane == i)
             {
                 continue;
             }
