@@ -115,6 +115,20 @@ fn repeated_listed_offsets_are_absolute_and_diagnostics_name_the_event() -> Resu
     assert_eq!(doc.tracks[1].clips[1].start, 10);
     for (invalid, why) in [
         (
+            transitions.replace(
+                "Track Name\t0\t5\tAudio.wav\tFirst event",
+                "Clip Name\t-1\t+5\tAudio.wav\tStart Time",
+            ),
+            "line 4: use integer samples",
+        ),
+        (
+            transitions.replace(
+                "Track Name\t0\t5\tAudio.wav\tFirst event",
+                "Region Name\t +3 \t -2\tAudio.wav\tStart Time",
+            ),
+            "line 4: use integer samples",
+        ),
+        (
             transitions.replace("Track Name\t0\t5", "Track Name\t0\t"),
             "line 4: missing or inconsistent event boundaries",
         ),
