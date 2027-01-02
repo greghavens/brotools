@@ -450,6 +450,16 @@ impl Surround {
     }
 
     pub(super) fn valid(&self) -> bool {
+        if self.bed_anchor
+            && (self.object
+                || !self.line(Axis::Object).is_empty()
+                || self
+                    .lines
+                    .keys()
+                    .any(|a| a.channel_offset() || *a == Axis::Lfe))
+        {
+            return false;
+        }
         let unit = |x: f32| (0.0..=1.0).contains(&x);
         let place = |p: &Position| p.x.abs() <= 1. && p.y.abs() <= 1. && unit(p.z);
         [
@@ -722,8 +732,17 @@ impl Surround {
         if side == 0. {
             return at;
         }
-        let [x, y, z] = self.offsets[usize::from(side > 0.)];
-        let radius = side.abs() * self.spread;
+        self.transform(
+            at,
+            self.offsets[usize::from(side > 0.)],
+            side.abs() * self.spread,
+        )
+    }
+    /// Where a directional channel of a bed stands after this transform.
+    pub fn bed_position(&self, at: Position, point: Position) -> Position {
+        self.transform(at, [point.x, point.y, point.z * 2. - 1.], self.spread)
+    }
+    fn transform(&self, at: Position, [x, y, z]: [f32; 3], radius: f32) -> Position {
         let (x, y, z) = (
             x * radius * self.width,
             y * radius * self.depth_scale,
@@ -1240,7 +1259,7 @@ impl Session {
                 if send.bus != name {
                     continue;
                 }
-                let own = send.surround.clone();
+                let own = send.surround.clone().filter(|p| !p.bed_anchor);
                 let into = match &own {
                     Some(own) => self.stand(layout, pairs, own, mono),
                     None => *front.get_or_insert_with(|| self.stand(layout, pairs, &plain, false)),
