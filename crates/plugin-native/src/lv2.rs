@@ -921,8 +921,85 @@ fn changed_preset_file_follows_the_installed_bundle() -> Result<()> {
         uri: uri.into(),
         known: retained,
     });
+    // Unsupported replacements keep their original bytes. In particular,
+    // a prior absolute session cannot start trusting returned paths.
+    let raw = write(&changed, &Assets::new());
+    let legacy = Arc::new(Installed {
+        folder: folder.clone(),
+        uri: uri.into(),
+        known: Assets::new(),
+    });
+    assert_eq!(legacy.snapshot(&changed).0, raw);
+    for (new_key, kind, flags) in [
+        ("urn:test:other", PATH, 1),
+        (key, PATH, 3),
+        (key, "urn:test:custom", 1),
+    ] {
+        let mut opaque = changed.clone();
+        opaque.1[0].0 = new_key.to_owned();
+        opaque.1[0].1 = kind.to_owned();
+        opaque.1[0].2 = flags;
+        assert_eq!(files.snapshot(&opaque).0, write(&opaque, &Assets::new()));
+    }
+    let other = temp.path().join("Other.lv2");
+    fs::create_dir(&other)?;
+    fs::write(other.join("table"), b"after")?;
+    let outside = path(&other, "table")?;
+    let sibling = Arc::new(Installed {
+        folder: folder.clone(),
+        uri: uri.into(),
+        known: Assets::from([(key.to_owned(), (outside.clone(), b":sibling:".to_vec()))]),
+    });
+    assert_eq!(sibling.snapshot(&changed).0, raw);
+    let reject = |name: Vec<u8>| {
+        let mut opaque = changed.clone();
+        opaque.1[0].3 = name;
+        let (saved, kept) = files.snapshot(&opaque);
+        assert!(Arc::ptr_eq(&kept, &files));
+        assert_eq!(saved, write(&opaque, &Assets::new()));
+    };
+    for invalid in [
+        outside,
+        path(&folder, "Data/../Data/second")?,
+        path(&folder, "missing")?,
+        b"Data/second\0".to_vec(),
+        b"not terminated".to_vec(),
+    ] {
+        reject(invalid);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(folder.join(next), folder.join("link"))?;
+        reject(path(&folder, "link")?);
+    }
+    // A retained digest must agree before adding a new reference to
+    // the same state. Do not refresh it from different file contents.
+    let mut pair = changed.clone();
+    pair.1.push((
+        "urn:test:keep".into(),
+        PATH.into(),
+        1,
+        path(&folder, original)?,
+    ));
+    let mut known = files.known.clone();
+    known.insert("urn:test:keep".into(), known[key].clone());
+    let combined = Arc::new(Installed {
+        folder: folder.clone(),
+        uri: uri.into(),
+        known,
+    });
+    let mixed = combined.snapshot(&pair).0;
+    assert_eq!(restore_state(&folder, uri, &mixed)?.0, pair);
+    assert_eq!(read(&mixed).unwrap().1.len(), 2);
+    fs::write(folder.join(original), b"edited")?;
+    assert_eq!(combined.snapshot(&pair).0, write(&pair, &combined.known));
+    assert!(restore_state(&folder, uri, &mixed).is_err());
+    fs::write(folder.join(original), b"before")?;
     let (bytes, pinned) = files.snapshot(&changed);
+    fs::write(folder.join(next), b"other")?;
     assert_eq!(pinned.snapshot(&changed).0, bytes);
+    assert!(restore_state(&folder, uri, &bytes).is_err());
+    fs::write(folder.join(next), b"after")?;
     assert!(
         bytes.starts_with(REFERENCES),
         "lost same-bundle file reference"
