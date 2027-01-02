@@ -137,6 +137,7 @@ impl Studio {
             ("sends_f", &mut s.more_sends),
             ("io", &mut s.io),
             ("delays", &mut s.delays),
+            ("saturation", &mut s.saturation),
             ("faders", &mut s.faders),
             ("narrow", &mut s.narrow),
         ]
