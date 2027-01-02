@@ -1808,8 +1808,15 @@ impl Slot {
         if let Some(feed) = &mut self.feed {
             feed.enter(frame, audio.len());
         }
+        // Stereo balance automation is a gain envelope. Apply each point
+        // at its exact frame, including after a held point or a transport
+        // jump. Manual knob changes retain the usual glide.
+        let balance = self.spec.id == "balance" && self.lines.has(Some(0));
+        if balance {
+            self.clock = 0;
+        }
         while !audio.is_empty() {
-            let mut count = audio.len();
+            let mut count = if balance { 1 } else { audio.len() };
             let (mut place, mut jumps) = (None, false);
             if let Some(pace) = &self.pace
                 && let Some(map) = &pace.map
@@ -1860,8 +1867,8 @@ impl Slot {
                 }
             }
             if self.clock == 0 {
-                self.steer(0.2);
-                self.clock = TICK;
+                self.steer(if balance { 1. } else { 0.2 });
+                self.clock = if balance { 1 } else { TICK };
             }
             count = count.min(self.clock);
             if let Some(feed) = &mut self.feed {
