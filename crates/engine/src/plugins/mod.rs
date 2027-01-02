@@ -548,6 +548,15 @@ impl Process for Idle {
     fn reset(&mut self) {}
 }
 
+/// Immutable proof of what a running Trim actually reads. A live edit
+/// can leave the session with different points from those in the player.
+#[derive(PartialEq)]
+struct TrimRide {
+    points: crate::automation::Points,
+    delay: usize,
+    slot: usize,
+}
+
 /// Lock-free controls shared with the interface.
 pub struct Live {
     spec: &'static Spec,
@@ -555,14 +564,30 @@ pub struct Live {
     values: Box<[AtomicU32]>,
     reduction: AtomicU32,
     tuning: Option<tuner::Meter>,
+    trim: Option<Box<TrimRide>>,
     /// Which controls go by their points if they have any, and the bypass last.
     rides: Box<[AtomicBool]>,
     /// The controls of a plug-in of others that `values` are for.
     others: Box<[u32]>,
 }
 impl Live {
-    fn new(insert: &Insert, spec: &'static Spec, rate: u32) -> Self {
+    fn new(insert: &Insert, spec: &'static Spec, rate: u32, delay: usize, slot: usize) -> Self {
+        let trim = if spec.id == "trim"
+            && !insert.bypass
+            && insert.moves.len() == 1
+            && let Some(points) = insert.moves.get("gain")
+            && !points.is_empty()
+        {
+            Some(Box::new(TrimRide {
+                points: points.clone(),
+                delay,
+                slot,
+            }))
+        } else {
+            None
+        };
         Self {
+            trim,
             spec,
             bypass: AtomicBool::new(insert.bypass),
             values: (insert.values(spec).iter())
@@ -575,6 +600,27 @@ impl Live {
                 .collect(),
             others: insert.others().into(),
         }
+    }
+    /// Compare the curves on the control thread, never while rendering.
+    pub(super) fn same_trim_gain(&self, old: &Self, slot: usize, delay: usize) -> bool {
+        let Some(ride) = &self.trim else {
+            return false;
+        };
+        ride.slot == slot
+            && ride.delay == delay
+            && old.trim == self.trim
+            && !self.bypass.load(Relaxed)
+            && !old.bypass.load(Relaxed)
+            && !self.holds(Some(0))
+            && !old.holds(Some(0))
+            && self.values.len() == 4
+            && old.values.len() == 4
+            && self
+                .values
+                .iter()
+                .zip(&old.values)
+                .skip(1)
+                .all(|(a, b)| a.load(Relaxed) == b.load(Relaxed))
     }
     fn ridden(insert: &Insert, spec: &'static Spec, others: &[u32]) -> impl Iterator<Item = bool> {
         let own = spec.params.iter().map(|p| p.id.to_owned());
@@ -1012,7 +1058,7 @@ impl Rack {
                 *keys += 1;
                 *keys - 1
             });
-            let live = Arc::new(Live::new(insert, spec, rate));
+            let live = Arc::new(Live::new(insert, spec, rate, late, rack.slots.len()));
             controls.push(Some(live.clone()));
             let own = process.latency();
             debug_assert_eq!(own, insert.latency(spec, rate));
@@ -1324,6 +1370,23 @@ impl Rack {
                 }
             }
         }
+    }
+    /// One preselected Trim, immediately before the first audible frame.
+    /// The two delayed timelines have already reached the same point.
+    pub(super) fn resume_trim(&mut self, old: &Self, n: usize) {
+        let (Some(next), Some(prior)) = (self.slots.get_mut(n), old.slots.get(n)) else {
+            return;
+        };
+        if next.live.trim.is_none() || prior.live.trim.is_none() {
+            return;
+        }
+        next.current.copy_from_slice(&prior.current);
+        next.want.copy_from_slice(&prior.want);
+        next.clock = prior.clock;
+        next.last = prior.last;
+        next.on = prior.on;
+        next.blend = prior.blend;
+        next.process.set(&next.current);
     }
     /// Return to a freshly prepared state at the settings last read, and those
     /// that what moves has at this frame.
