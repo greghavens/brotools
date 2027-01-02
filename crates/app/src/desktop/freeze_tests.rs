@@ -112,23 +112,41 @@ fn mixed_bus_offsets_require_a_current_explicit_choice() -> Result<()> {
     w.frame(key(Button::Enter, Modifiers::NONE));
     w.frame(key(Button::Enter, Modifiers::NONE));
     assert!(w.studio.freezer.pending.is_some() && !w.studio.rendering());
+    assert!(w.studio.freezer.pending.as_ref().unwrap().inputs.is_none());
     w.frame(key(Button::Escape, Modifiers::NONE));
     assert!(!w.studio.freezer.busy());
     assert_eq!(doc(&w), &before);
-    let accept = |w: &mut Window| {
+    let accept = |w: &mut Window, button: &str| {
         w.frame(vec![]);
         w.frame(vec![]);
-        let at = w.word("Freeze Anyway").expect("mixed offset warning");
+        let at = w.word(button).expect("mixed offset warning");
         w.hit(at + vec2(5., 5.), egui::PointerButton::Primary);
     };
     w.studio.press_render(2, Press::Toggle);
     w.studio.choose(set([1]));
-    accept(&mut w);
+    accept(&mut w, "Freeze Anyway");
     assert!(!w.studio.freezer.busy());
     assert_eq!(doc(&w), &before);
     w.studio.choose(set([2]));
     w.studio.press_render(2, Press::Toggle);
-    accept(&mut w);
+    w.studio.choose(set([1]));
+    accept(&mut w, "Freeze Inputs Instead");
+    assert!(!w.studio.freezer.busy());
+    assert_eq!(doc(&w), &before);
+    w.studio.choose(set([2]));
+    w.studio.press_render(2, Press::Toggle);
+    assert_eq!(
+        w.studio.freezer.pending.as_ref().unwrap().inputs,
+        Some((2, vec![0, 1]))
+    );
+    accept(&mut w, "Freeze Inputs Instead");
+    assert_eq!(wait(&mut w), "Frozen");
+    assert_eq!(frozen(&w), [true, true, false]);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(doc(&w), &before);
+    w.studio.choose(set([2]));
+    w.studio.press_render(2, Press::Toggle);
+    accept(&mut w, "Freeze Anyway");
     assert_eq!(wait(&mut w), "Frozen");
     w.studio.press_render(2, Press::Toggle);
     assert_eq!(w.studio.status, "Unfrozen");
