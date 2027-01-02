@@ -197,11 +197,16 @@ impl GroupIndex {
         // whole_clips follows only the outer key. A nested group can
         // have a second reference on another lane or in regroup history.
         // Require exclusive IDs both on the worker and before publishing.
+        // A multitrack operation creates two levels even without nesting.
+        let base_depth = if members.iter().any(|&(t, _)| t != at.0) {
+            2
+        } else {
+            1
+        };
         if inactive
-            || members.iter().all(|&(t, _)| t == at.0)
-                && members
-                    .iter()
-                    .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > 1)
+            || members
+                .iter()
+                .any(|&(t, i)| doc.tracks[t].clips[i].props.groups.len() > base_depth)
         {
             let mut used = BTreeMap::<u32, usize>::new();
             for &(t, i) in &members {
@@ -223,7 +228,7 @@ impl GroupIndex {
 // On one row every trim has the same source zero. Check each nested
 // span in recording samples, where group.start is measured. The outer
 // coverage, offset alignment and identical render are checked below.
-fn complete_subgroups(clips: &[&Clip], outer: &ClipGroup) -> bool {
+fn complete_subgroups(clips: &[&Clip], outer: &ClipGroup, seen: &mut BTreeSet<u32>) -> bool {
     let mut covered = BTreeMap::<u32, (&ClipGroup, u32, u64)>::new();
     for c in clips {
         let mut parent = outer.id;
@@ -245,11 +250,14 @@ fn complete_subgroups(clips: &[&Clip], outer: &ClipGroup) -> bool {
             parent = g.id;
         }
     }
+    // Every subgroup belongs to exactly one row. A shared inner
+    // ID could describe a cross-track edit we cannot follow separately.
     covered.values().all(|(g, _, end)| {
-        u64::try_from(g.start)
-            .ok()
-            .and_then(|start| start.checked_add(g.frames))
-            == Some(*end)
+        seen.insert(g.id)
+            && u64::try_from(g.start)
+                .ok()
+                .and_then(|start| start.checked_add(g.frames))
+                == Some(*end)
     })
 }
 
@@ -280,21 +288,21 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
         }
         clips.sort_by_key(|c| c.start);
         let first = clips[0];
-        let group = match first.props.groups.as_slice() {
-            [group, ..] if !multi && complete_subgroups(&clips, group) => group,
-            [outer, inner]
-                if multi
-                    && outer.id != inner.id
-                    && inner.pass.is_none()
-                    && inner.cut_from.is_none()
-                    && inner.start == outer.start
-                    && inner.frames == outer.frames
-                    && subgroups.insert(inner.id) =>
-            {
-                outer
-            }
-            _ => return false,
+        let Some(group) = first.props.groups.first() else {
+            return false;
         };
+        if multi
+            && first
+                .props
+                .groups
+                .get(1)
+                .is_none_or(|inner| inner.start != group.start || inner.frames != group.frames)
+        {
+            return false;
+        }
+        if !complete_subgroups(&clips, group, &mut subgroups) {
+            return false;
+        }
         let span = first.span();
         if group.pass.is_some()
             || group.cut_from.is_some()
@@ -323,7 +331,7 @@ fn compatible_group(doc: &Session, members: &Clips, recording: &BTreeSet<usize>)
                 || c.props.channel.is_some()
                 || c.holds_notes()
                 || c.props.groups.first() != Some(group)
-                || (multi && c.props.groups != first.props.groups)
+                || (multi && c.props.groups.get(1) != first.props.groups.get(1))
                 || c.media != first.media
                 || c.sha256 != first.sha256
                 || c.right != first.right
