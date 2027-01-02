@@ -402,6 +402,20 @@ impl Session {
         }
         Ok(pedals.into())
     }
+    /// Only the two native guitar fields are populated.
+    pub fn recording_guitar(&self, track: usize) -> Result<ClipProps> {
+        let slot = self.amp_slot(track)?;
+        let inserts = &self.tracks[track].inserts;
+        Ok(ClipProps {
+            amp: Some(Arc::new(inserts[slot].params.clone())),
+            pedals: if inserts.len() == 1 {
+                Arc::default()
+            } else {
+                self.track_pedals(track, slot)?
+            },
+            ..Default::default()
+        })
+    }
     /// None clears only the native snapshot.
     pub fn store_listed_amp(&mut self, rows: &BTreeSet<Row>, track: Option<usize>) -> Result<()> {
         self.store_guitar(rows, track, false)
