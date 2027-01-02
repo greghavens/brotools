@@ -1461,7 +1461,7 @@ impl Freezer {
             .filter_map(|&i| doc?.tracks.get(i))
             .any(|t| t.routing.wide.is_some())
         {
-            ui.label("To print a surround bus in stereo, use a final active Down Mixer or follow it directly with a stereo-only effect such as Bro Width. Unfreeze first and remove Down Mixer bypass automation. Use Bounce Mix for all channels.");
+            ui.label("Unfreeze first. A final active Down Mixer prints stereo if its bypass is fixed. Follow Down Mixer directly with a stereo-only effect such as Bro Width to print the stereo mix even during bypass changes. Use Bounce Mix for all channels.");
         }
         egui::Grid::new("track bounce")
             .num_columns(2)
