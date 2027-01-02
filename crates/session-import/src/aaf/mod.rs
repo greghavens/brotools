@@ -68,6 +68,7 @@ impl Mob {
 // AAF Object Specification 1.1 §SourceReference. ChannelIDs is a one-based
 // UInt32 array. Walk from the composition toward the file. Once a reference
 // requests a channel, every lower reference must supply a stereo pair.
+#[derive(Clone, Copy)]
 enum Channels {
     Whole,
     Stereo,
@@ -124,7 +125,19 @@ impl Channels {
     }
 }
 
+#[derive(Clone)]
+struct Slice {
+    hz: u32,
+    frames: u64,
+    offset: u64,
+    channels: Channels,
+    nested: bool,
+    visited: BTreeSet<(Id, u32)>,
+    depth: usize,
+}
+
 struct Source<'a> {
+    at: u64,
     info: &'a Object,
     offset: u64,
     frames: u64,
@@ -230,19 +243,26 @@ impl Catalog {
     // regardless of the physical tape history further up the source chain.
     fn resolve(
         &self,
+        file: &mut Container,
         clip: &Object,
-        mut hz: u32,
-        mut frames: u64,
+        part: Slice,
         used: &mut BTreeSet<Id>,
-    ) -> Result<Source<'_>> {
-        let mut channels = Channels::Whole;
+        budget: &mut usize,
+    ) -> Result<Vec<Source<'_>>> {
+        let Slice {
+            mut hz,
+            mut frames,
+            mut offset,
+            mut channels,
+            nested: mut allow_nested,
+            mut visited,
+            depth,
+        } = part;
         let mut reference = clip;
-        let mut allow_nested = true;
-        let mut offset = 0u64;
-        // A master can refer to a different slot of the same mob. Bound the
-        // work per edit even for long acyclic chains shared by many edits.
-        let mut visited = BTreeSet::new();
-        for _ in 0..64 {
+        while visited.len() < 64 {
+            *budget = budget
+                .checked_sub(1)
+                .ok_or("too many AAF source references")?;
             if reference.kind != 0x11 {
                 return Err(format!(
                     "unsupported AAF audio operation at {}",
@@ -291,23 +311,67 @@ impl Catalog {
                     {
                         return Err("unsupported AAF file source or channel mapping".into());
                     }
-                    return Ok(Source {
+                    return Ok(vec![Source {
+                        at: 0,
                         info: &mob.info,
                         offset,
                         frames,
                         rate: hz,
                         channels,
-                    });
+                    }]);
                 }
                 0x35 if allow_nested && self.nested.contains(&id) => {
-                    if slot.segment.kind != 0x11 {
-                        return Err(
-                            "nested AAF timelines require one source clip per referenced slot"
-                                .into(),
-                        );
-                    }
                     used.insert(id);
                     allow_nested = mob.usage()? == Some(8);
+                    if slot.segment.kind == 0x0f {
+                        if depth >= 8 {
+                            return Err("nested AAF sequence limit reached".into());
+                        }
+                        let mut pos = 0u64;
+                        let mut clips = Vec::new();
+                        for path in slot.segment.children(file, 0x1001)? {
+                            *budget = budget
+                                .checked_sub(1)
+                                .ok_or("too many nested AAF components")?;
+                            let child = Object::read(file, path)?;
+                            if !child.audio()? || !matches!(child.kind, 0x09 | 0x11) {
+                                return Err("unsupported nested AAF operation".into());
+                            }
+                            let next = pos
+                                .checked_add(child.frames(0x0202)?)
+                                .ok_or("nested AAF duration overflow")?;
+                            let start = offset.max(pos);
+                            let end = (offset + frames).min(next);
+                            if start < end && child.kind == 0x11 {
+                                let inside = Slice {
+                                    hz,
+                                    frames: end - start,
+                                    offset: start - pos,
+                                    channels,
+                                    nested: allow_nested,
+                                    visited: visited.clone(),
+                                    depth: depth + 1,
+                                };
+                                let mut events =
+                                    self.resolve(file, &child, inside, used, budget)?;
+                                for event in &mut events {
+                                    event.at = event
+                                        .at
+                                        .checked_add(units(start - offset, hz, event.rate)?)
+                                        .ok_or("nested AAF position overflow")?;
+                                }
+                                clips.append(&mut events);
+                            }
+                            pos = next;
+                        }
+                        if pos != available {
+                            return Err("nested AAF sequence duration mismatch".into());
+                        }
+                        return Ok(clips);
+                    }
+                    if slot.segment.kind != 0x11 {
+                        return Err("unsupported nested AAF segment".into());
+                    }
                     reference = &slot.segment;
                 }
                 0x36 => {
@@ -338,6 +402,7 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
     };
     let mut resolved = BTreeMap::new();
     let mut reversed = BTreeMap::new();
+    let mut budget = 1_000_000;
     let mut used = BTreeSet::new();
     let mut tracks = vec![];
     let mut rate = None;
@@ -392,61 +457,82 @@ pub(super) fn import(info: &Path, media: &Path, root: &Path) -> Result<Session> 
                 return Err("non-audio component in AAF audio sequence".into());
             }
             if part.kind != 0x09 {
-                let Source {
+                if frames == 0 {
+                    return Err("empty AAF edit".into());
+                }
+                let part_span = Slice {
+                    hz,
+                    frames,
+                    offset: 0,
+                    channels: Channels::Whole,
+                    nested: true,
+                    visited: BTreeSet::new(),
+                    depth: 0,
+                };
+                for Source {
+                    at,
                     info: src,
                     offset,
                     frames,
                     rate: media_rate,
                     channels,
-                } = catalog.resolve(&part, hz, frames, &mut used)?;
-                if *rate.get_or_insert(media_rate) != media_rate {
-                    return Err(
-                        "mixed AAF media sample rates require conversion before import".into(),
-                    );
-                }
-                let id = src.id(0x4401)?;
-                let index = match resolved.get(&id) {
-                    Some(&index) => index,
-                    None => {
-                        let index =
-                            files.extract(&mut file, src, catalog.streams.get(&id), media_rate)?;
-                        resolved.insert(id, index);
-                        index
+                } in catalog.resolve(&mut file, &part, part_span, &mut used, &mut budget)?
+                {
+                    if *rate.get_or_insert(media_rate) != media_rate {
+                        return Err(
+                            "mixed AAF media sample rates require conversion before import".into(),
+                        );
                     }
-                };
-                let channel = channels.select(files.assets[index].channels)?;
-                let index = if matches!(channels, Channels::Reversed) {
-                    match reversed.entry(index) {
-                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let new = files.swapped(index)?;
-                            warnings.push(format!("Reversed stereo channels in {}. Original retained beside the swapped WAV.",files.assets[new].path.display()));
-                            *entry.insert(new)
+                    let id = src.id(0x4401)?;
+                    let index = match resolved.get(&id) {
+                        Some(&index) => index,
+                        None => {
+                            let index = files.extract(
+                                &mut file,
+                                src,
+                                catalog.streams.get(&id),
+                                media_rate,
+                            )?;
+                            resolved.insert(id, index);
+                            index
                         }
+                    };
+                    let channel = channels.select(files.assets[index].channels)?;
+                    let index = if matches!(channels, Channels::Reversed) {
+                        match reversed.entry(index) {
+                            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let new = files.swapped(index)?;
+                                warnings.push(format!("Reversed stereo channels in {}. Original retained beside the swapped WAV.",files.assets[new].path.display()));
+                                *entry.insert(new)
+                            }
+                        }
+                    } else {
+                        index
+                    };
+                    let asset = &files.assets[index];
+                    has_mono |= asset.channels == 1 || channel.is_some();
+                    if frames == 0 || offset.checked_add(frames).is_none_or(|n| n > asset.frames) {
+                        return Err("AAF clip outside audio data".into());
                     }
-                } else {
-                    index
-                };
-                let asset = &files.assets[index];
-                has_mono |= asset.channels == 1 || channel.is_some();
-                if frames == 0 || offset.checked_add(frames).is_none_or(|n| n > asset.frames) {
-                    return Err("AAF clip outside audio data".into());
+                    track.clips.push(Clip {
+                        muted: false,
+                        sha256: None,
+                        media: asset.path.clone(),
+                        right: None,
+                        start: units(start, hz, media_rate)?
+                            .checked_add(at)
+                            .ok_or("AAF event position overflow")?,
+                        offset,
+                        frames,
+                        gain: 1.,
+                        fades: None,
+                        props: Box::new(ClipProps {
+                            channel,
+                            ..Default::default()
+                        }),
+                    });
                 }
-                track.clips.push(Clip {
-                    muted: false,
-                    sha256: None,
-                    media: asset.path.clone(),
-                    right: None,
-                    start: units(start, hz, media_rate)?,
-                    offset,
-                    frames,
-                    gain: 1.,
-                    fades: None,
-                    props: Box::new(ClipProps {
-                        channel,
-                        ..Default::default()
-                    }),
-                });
             }
             start = start.checked_add(frames).ok_or("AAF timeline overflow")?;
         }
