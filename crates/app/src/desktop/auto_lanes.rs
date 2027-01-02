@@ -132,7 +132,15 @@ impl Lanes {
         let trace = sight.riding.trace(sight.drawn, i, view.what, &self.sums);
         ui.painter_at(body)
             .rect_filled(body, 0., C::from_black_alpha(150));
-        paint(ui, body, sight, i, trace.as_ref(), marked, true);
+        paint(
+            ui,
+            body,
+            sight,
+            (i, view.what),
+            trace.as_ref(),
+            marked,
+            true,
+        );
         let own = (i, view.id, view.what);
         lane_edit::show(ui, body, sight, own, &trace?, marked, self.hand.as_ref())
     }
@@ -428,7 +436,15 @@ impl Lanes {
             }
             let [head, body] = row.split_left_right_at_x(sight.left).into();
             let trace = sight.riding.trace(sight.drawn, i, lane.what, &self.sums);
-            paint(ui, body, sight, i, trace.as_ref(), marked.as_ref(), false);
+            paint(
+                ui,
+                body,
+                sight,
+                (i, lane.what),
+                trace.as_ref(),
+                marked.as_ref(),
+                false,
+            );
             if let Some(trace) = &trace {
                 let own = (i, lane.id, lane.what);
                 let hand = self.hand.as_ref();
@@ -665,7 +681,7 @@ fn paint(
     ui: &egui::Ui,
     lane: Rect,
     sight: &Sight,
-    i: usize,
+    (i, what): (usize, What),
     trace: Option<&Trace>,
     marked: Option<&Range<u64>>,
     over: bool,
@@ -730,6 +746,25 @@ fn paint(
                 };
                 p.add(egui::Shape::line(path, Stroke::new(1., ink)));
             }
+        }
+        if visible.is_positive()
+            && let Some((pan, axis)) = what.room(&sight.drawn.tracks[i])
+            && let Some(mut sample) = pan.composite(axis)
+        {
+            let samples = (visible.width() / STEP).ceil().clamp(1., 4096.) as usize;
+            let path = (0..=samples)
+                .map(|n| {
+                    let x = egui::lerp(visible.x_range(), n as f32 / samples as f32);
+                    pos2(x, y(sample((sight.frame)(x))))
+                })
+                .collect();
+            let color = C::from_rgb(86, 217, 236);
+            let color = if still {
+                color.gamma_multiply(0.48)
+            } else {
+                color
+            };
+            p.add(egui::Shape::line(path, Stroke::new(1., color)));
         }
         let (line, dots) = drawn(trace, lane, sight.x, sight.frame);
         p.add(egui::Shape::line(line, Stroke::new(1.5_f32, ink)));

@@ -37,6 +37,80 @@ impl View {
         vec2((at.x + 1.) * 0.5, y)
     }
 }
+// Always measure from the press. A trip beyond a room edge and back
+// should leave the original scale or radius intact.
+#[derive(Clone, Copy)]
+enum Motion {
+    Orbit(f32, f32, f32),
+    Spread([f32; 3]),
+}
+impl Motion {
+    fn start(own: &Surround, scale: bool) -> Self {
+        if scale {
+            Self::Spread([own.width, own.depth_scale, own.height_scale])
+        } else {
+            Self::Orbit(own.at.x, own.at.y, own.yaw)
+        }
+    }
+    fn apply(self, delta: f32, to: &mut Surround) -> [Axis; 3] {
+        match self {
+            Self::Orbit(x, y, yaw) => {
+                // Keep each stored yaw segment continuous across its two endpoints.
+                to.yaw = (yaw + delta).clamp(-180., 180.);
+                let (sin, cos) = (to.yaw - yaw).to_radians().sin_cos();
+                to.at.x = (x * cos + y * sin).clamp(-1., 1.);
+                to.at.y = (y * cos - x * sin).clamp(-1., 1.);
+                [Axis::Front, Axis::Depth, Axis::Yaw]
+            }
+            Self::Spread(scales) => {
+                [to.width, to.depth_scale, to.height_scale] =
+                    scales.map(|s| (s + delta / 100.).clamp(0., 1.));
+                [Axis::Width, Axis::DepthScale, Axis::HeightScale]
+            }
+        }
+    }
+}
+#[test]
+fn stereo_macros_use_initial_values_and_only_their_three_axes() {
+    let mut pan = Surround {
+        at: Position {
+            x: 0.,
+            y: 0.75,
+            z: 0.4,
+        },
+        yaw: 60.,
+        width: 0.75,
+        depth_scale: 0.25,
+        height_scale: 0.5,
+        spread: 0.7,
+        ..Surround::default()
+    };
+    let original = pan.clone();
+    let orbit = Motion::start(&pan, false);
+    assert_eq!(
+        orbit.apply(90., &mut pan),
+        [Axis::Front, Axis::Depth, Axis::Yaw]
+    );
+    assert!((pan.at.x - 0.75).abs() < 1e-6 && pan.at.y.abs() < 1e-6);
+    assert_eq!(pan.yaw, 150.);
+    orbit.apply(400., &mut pan);
+    assert_eq!(pan.yaw, 180.);
+    assert!((pan.at.y + 0.375).abs() < 1e-6);
+    orbit.apply(0., &mut pan);
+    let spread = Motion::start(&pan, true);
+    assert_eq!(
+        spread.apply(50., &mut pan),
+        [Axis::Width, Axis::DepthScale, Axis::HeightScale]
+    );
+    assert_eq!(
+        [pan.width, pan.depth_scale, pan.height_scale],
+        [1., 0.75, 1.]
+    );
+    spread.apply(-20., &mut pan);
+    assert!((pan.width - 0.55).abs() < 1e-6);
+    spread.apply(0., &mut pan);
+    assert_eq!(pan, original);
+}
 struct Grip {
     origin: egui::Vec2,
     start: egui::Vec2,
@@ -170,6 +244,7 @@ pub(super) struct Window {
     view: View,
     channel: Option<usize>,
     grip: Option<Grip>,
+    motion: Option<(Source, Motion, f32)>,
     pub open: bool,
     chosen: Option<WideStrips>,
     source: Option<Source>,
@@ -222,7 +297,7 @@ impl Window {
     }
     /// Another session has other tracks, also where they have the same marks.
     pub fn forget(&mut self) {
-        (self.source, self.draft) = (None, None);
+        (self.source, self.draft, self.motion) = (None, None, None);
     }
     pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>) {
         for (output, strips) in &self.strips {
@@ -505,6 +580,42 @@ impl Window {
             text(ui, foot, Align2::CENTER_CENTER, 9., LABEL, name);
         }
     }
+    fn macro_drag(
+        &mut self,
+        ui: &mut egui::Ui,
+        source: Source,
+        live: &Surround,
+    ) -> Option<(Motion, f32)> {
+        let scale = self.channel.is_some();
+        let (name, hint) = if scale {
+            (
+                "↔ Spread Together",
+                "Drag horizontally to adjust Width, Depth scale and Height scale by the same percentage points.",
+            )
+        } else {
+            (
+                "↔ Orbit",
+                "Drag horizontally to rotate the anchor around the center and turn Yaw with it.",
+            )
+        };
+        let handle = egui::Button::new(name).sense(egui::Sense::drag());
+        let drag = ui
+            .add(handle)
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+            .on_hover_text(hint);
+        if drag.drag_started() {
+            let start = ui.input(|i| i.pointer.press_origin())?;
+            self.motion = Some((source, Motion::start(live, scale), start.x));
+        }
+        let (id, motion, start) = self.motion?;
+        if source != id || !(drag.dragged() || drag.drag_stopped()) {
+            return None;
+        }
+        let end = drag
+            .interact_pointer_pos()
+            .or_else(|| ui.input(|i| i.pointer.interact_pos()))?;
+        Some((motion, end.x - start))
+    }
     fn panner(
         &mut self,
         ui: &mut egui::Ui,
@@ -591,6 +702,7 @@ impl Window {
             Some(_) => [Axis::RightX, Axis::RightY, Axis::RightZ],
             None => [Axis::Front, Axis::Depth, Axis::Height],
         };
+        let mut moving = None;
         ui.horizontal_top(|ui| {
             let (pad, touch) =
                 ui.allocate_exact_size(vec2(130., 130.), egui::Sense::click_and_drag());
@@ -668,8 +780,14 @@ impl Window {
                             }
                         }
                     });
+                if *stereo {
+                    moving = self.macro_drag(ui, own_id, &live);
+                }
             });
         });
+        if moving.is_none() {
+            self.motion = None;
+        }
         let mut settled = false;
         egui::Grid::new("surround panner").show(ui, |ui| {
             let row = |ui: &mut egui::Ui, name: &str, value: &mut f32, from: f32| {
@@ -722,7 +840,7 @@ impl Window {
                 }
             }
         });
-        let to = Surround {
+        let mut to = Surround {
             at,
             offsets,
             spread,
@@ -735,6 +853,9 @@ impl Window {
             roll,
             ..live.clone()
         };
+        if let Some((motion, delta)) = moving {
+            rides.extend(motion.apply(delta, &mut to));
+        }
         let rides = rides.into_iter().map(|a| (a, to.spot(a)));
         if plays || off || !own.is_ridden() {
             self.rides = rides.collect();
