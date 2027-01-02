@@ -546,9 +546,11 @@ fn pitch_preview_leaves_the_reference_out_of_the_session() -> Result<()> {
     rig.select(0..10000);
     let before = rig.studio.doc.clone();
     rig.studio.open_time_fit(true)?;
-    let id = rig.studio.suites.duration.as_ref().unwrap().id;
+    let form = rig.studio.suites.duration.as_mut().unwrap();
+    form.fit = TimeFit::new(10000).pitch(10000, 1200, false, 0);
+    let id = form.id;
     let mut own = Suite::new(id, Choice::Own(spec("trim").unwrap()));
-    own.job = Command::Time(TimeFit::new(10000).pitch(10000, 0, true, 0)).job();
+    own.job = Command::Time(form.fit).job();
     own.handle = 0.;
     rig.studio.begin_audiosuite(&own, true)?;
     rig.wait();
@@ -564,13 +566,29 @@ fn pitch_preview_leaves_the_reference_out_of_the_session() -> Result<()> {
     );
     assert_eq!(preview.owner, id);
     {
+        let mut player = preview
+            .doc
+            .metered(&rig.studio.path, &mut rig.studio.pool)?;
+        assert_eq!(player.end(), 5000);
+        let mut print = vec![[0.; 2]; 5000];
+        player.play();
+        player.render(&mut print);
+        let cycles = print
+            .windows(2)
+            .filter(|p| p[0][0] <= 0. && p[1][0] > 0.)
+            .count();
+        assert!(cycles.abs_diff(80) <= 1, "{cycles}");
         let mut isolate = preview.doc.clone();
         let (tone, rest) = isolate.tracks.split_last_mut().unwrap();
         for track in rest {
             track.mute = true;
         }
-        tone.inserts[0].set(&spec("signal").unwrap().params[1], -24.);
-        let mut player = isolate.audition(&rig.studio.path, &mut rig.studio.pool)?;
+        let mut insert = tone.inserts[0].clone();
+        insert.set(&spec("signal").unwrap().params[1], -24.);
+        let mut player = isolate.metered(&rig.studio.path, &mut rig.studio.pool)?;
+        let controls = player.controls();
+        let reference = controls.last().unwrap()[0].as_ref().unwrap();
+        reference.update(&insert);
         let mut frames = vec![[0.; 2]; 4800];
         player.play();
         player.render(&mut frames);
