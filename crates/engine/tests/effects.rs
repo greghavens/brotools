@@ -200,6 +200,78 @@ fn preamp_and_amp_follow_their_panels() -> Result<()> {
 }
 
 #[test]
+fn mixer_saturation_follows_the_audio_track() -> Result<()> {
+    use brotools_engine::{Destination, SessionData, saturation::Master};
+    let input = sine(1000., -6.);
+    let mut bench = Bench::at(RATE, &input, &[])?;
+    let plain = bench.play(48000, 512)?;
+    let path = bench.dir.path().join("mix.json");
+    let original = bench.doc.clone();
+    bench.doc.grouping.saturation = Master {
+        enabled: true,
+        tone: 80,
+        ..Default::default()
+    };
+    assert_eq!(bench.play(48000, 91)?, plain);
+    bench.doc.grouping.saturation.tone = 0;
+    bench.doc.grouping.saturation.drive = -100;
+    let odd = bench.play(48000, 512)?;
+    let third = part(&odd[24000..], 0, 3000.);
+    assert!(third > -50. && part(&odd[24000..], 0, 2000.) < third - 40.);
+    bench.doc.grouping.saturation.drive = 100;
+    let both = bench.play(48000, 79)?;
+    assert!(part(&both[24000..], 0, 2000.) > -40.);
+    assert!(part(&both[24000..], 0, 3000.) > -65.);
+    let mut player = bench.doc.metered(&path, &mut MediaPool::default())?;
+    player.play();
+    let mut block = [[0.; 2]; 128];
+    player.render(&mut block);
+    assert_eq!(block[..], both[..128]);
+    let change = block
+        .iter()
+        .flatten()
+        .zip(plain.iter().flatten())
+        .map(|(x, y)| (x - y).abs())
+        .sum::<f32>()
+        / 256.;
+    assert!(change > 0.);
+    near(
+        f64::from(player.mixer().saturation(0)),
+        f64::from(change),
+        1e-6,
+    );
+
+    bench.doc.grouping.saturation.bypass = true;
+    assert_eq!(bench.play(48000, 512)?, plain);
+    bench.doc.tracks[0].props.saturation.bypass = true;
+    bench.doc.grouping.saturation.bypass = false;
+    assert_eq!(bench.play(48000, 512)?, plain);
+    bench.doc.tracks[0].props.saturation.bypass = false;
+    bench.doc.tracks[0].inserts = vec![with("trim", &[("gain", -12.)])];
+    let post = bench.play(48000, 512)?;
+    bench.doc.tracks[0].props.saturation.pre = true;
+    let pre = bench.play(48000, 512)?;
+    assert!(part(&pre[24000..], 0, 3000.) > part(&post[24000..], 0, 3000.) + 10.);
+    bench.doc.grouping.saturation.tone = 75;
+    assert_ne!(bench.play(48000, 512)?, pre);
+    bench.doc.save_new(&path)?;
+    let source = Session::load(&path)?;
+    assert_eq!(source.grouping.saturation, bench.doc.grouping.saturation);
+    assert!(source.tracks[0].props.saturation.pre);
+    let mut target = original;
+    let what = SessionData {
+        to: vec![Destination::New],
+        saturation: true,
+        ..Default::default()
+    };
+    target.import_session(&source, &what)?;
+    assert_eq!(target.grouping.saturation, source.grouping.saturation);
+    assert!(!target.tracks[0].props.saturation.pre);
+    assert!(target.tracks[1].props.saturation.pre);
+    Ok(())
+}
+
+#[test]
 fn warmth_and_rectifier_make_the_harmonics_they_promise() -> Result<()> {
     let input = sine(1000., -6.);
     let plain = Bench::new(&input, Insert::new("trim"))?.play(48_000, 512)?;
