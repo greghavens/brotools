@@ -453,8 +453,8 @@ def write_project(dest, timeline, expected=None, sources=None):
                         start, offset, length = event["start"], event["offset"], event["frames"]
                         require(event.get("sha256", digest_hex) == digest_hex, "recording changed")
                         if sources and "pan" in sources[i - 1]:
-                        require(channels == 1, "mono pan requires mono recordings")
-                    require(start >= previous and offset + length <= frames
+                            require(channels == 1, "mono pan requires mono recordings")
+                        require(start >= previous and offset + length <= frames
                                 and start + length <= 1 << 53, "overlap or invalid extent")
                         previous = start + length
                     times = [str(n / rate) for n in (start, offset, length)]
