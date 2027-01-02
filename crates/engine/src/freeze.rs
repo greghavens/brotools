@@ -318,7 +318,13 @@ impl Session {
                         if !t.clips.is_empty()
                             && t.props.elastic.is_none()
                             && !self.grouping.saturation.active(t)
-                            && t.only_static_trim() =>
+                            && t.inserts.iter().all(|slot| {
+                                !slot.plays()
+                                    && slot.hardware.is_none()
+                                    && slot.key.is_none()
+                                    && slot.foreign.is_none()
+                                    && slot.outside.is_none()
+                            }) =>
                     {
                         names.insert(&t.name);
                         inputs.push(i);
@@ -339,6 +345,25 @@ impl Session {
         }
         (!inputs.is_empty()).then_some(inputs)
     }
+    /// Freeze the original sources of a delayed bus, rechecking the exact set
+    /// shown in the warning. Stateful effects must continue to process across
+    /// loop boundaries and seeks, so freeze only their input audio.
+    pub fn freeze_bus_inputs(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        bus: usize,
+        expected: &[usize],
+        reserved: &Reserved,
+        watch: &Watch,
+    ) -> Result<Vec<NewFile>> {
+        if self.freezable_bus_inputs(bus).as_deref() != Some(expected) {
+            return Err("Inputs changed. Start Freeze again.".into());
+        }
+        let jobs = expected.iter().map(|&i| (i, None)).collect::<Vec<_>>();
+        self.freeze_sources(project, pool, &jobs, reserved, watch, true)
+    }
+
     /// Render these tracks, each through its inserts or up to the one named,
     /// and play the audio in their place. Names in `reserved` belong to files
     /// that undo may still need. Returns the new files.
@@ -349,6 +374,18 @@ impl Session {
         tracks: &[(usize, Option<usize>)],
         reserved: &Reserved,
         watch: &Watch,
+    ) -> Result<Vec<NewFile>> {
+        self.freeze_sources(project, pool, tracks, reserved, watch, false)
+    }
+
+    fn freeze_sources(
+        &mut self,
+        project: &Path,
+        pool: &mut MediaPool,
+        tracks: &[(usize, Option<usize>)],
+        reserved: &Reserved,
+        watch: &Watch,
+        bus_inputs: bool,
     ) -> Result<Vec<NewFile>> {
         let stamp = self.free_stamp()?;
         stamp
@@ -365,7 +402,11 @@ impl Session {
             if track.frozen.is_some() || !seen.insert(i) {
                 return Err(format!("{} is already frozen", track.name).into());
             }
-            let inserts = track.reach(up_to)?;
+            let inserts = if bus_inputs && !track.only_static_trim() {
+                0
+            } else {
+                track.reach(up_to)?
+            };
             jobs.push(Job {
                 // Its input is only known by listening.
                 freezing: true,

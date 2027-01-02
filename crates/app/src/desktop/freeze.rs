@@ -522,7 +522,7 @@ impl Studio {
             ui.label(help);
             if let Some((_,inputs)) = &warning.inputs {
                 ui.separator();
-                ui.label("Keep the bus and its effects live by freezing these input tracks separately. Unfreeze them to edit their clips.");
+                ui.label("Freeze the input tracks separately. The bus stays live. Tracks with more than static Trim freeze before the first insert. Unfreeze to edit their clips.");
                 egui::ScrollArea::vertical().max_height(96.).show(ui,|ui|{
                     for &i in inputs {ui.label(&warning.session.tracks[i].name);}
                 });
@@ -555,11 +555,7 @@ impl Studio {
                 };
                 self.render("Freeze", move |doc, path, pool, reserved, watch| {
                     // Input-only mode can change without a session revision.
-                    if doc.freezable_bus_inputs(bus).as_ref() != Some(&inputs) {
-                        return Err("Inputs changed. Start Freeze again.".into());
-                    }
-                    let jobs = inputs.into_iter().map(|i| (i, None)).collect::<Vec<_>>();
-                    let files = doc.freeze_tracks(path, pool, &jobs, reserved, watch)?;
+                    let files = doc.freeze_bus_inputs(path, pool, bus, &inputs, reserved, watch)?;
                     Ok(Committed {
                         files,
                         ..Default::default()
