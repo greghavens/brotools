@@ -1451,8 +1451,78 @@ fn delayed_player(desk: &Desk, inserts: usize, repeat: bool) -> Result<Player> {
     }
     Ok(p)
 }
+// Optional local timing probe. No clock reads or reporting in the actual callback.
+fn time_handoffs() -> Result<()> {
+    for block in [32, 64, 128] {
+        let mut times = Vec::new();
+        for round in 0..64 {
+            let mut desk = Desk::new(2, 0, block, &[])?;
+            drop(backing(desk.dir.path(), 48_000, 4800)?);
+            let make = |count| -> Result<Player> {
+                let path = desk.dir.path().join("Backing.brotools");
+                let mut doc = Session::stems(&path, &[desk.dir.path().join("Backing.wav")])?;
+                let mut gate = brotools_engine::plugins::Insert::new("gate");
+                gate.params
+                    .extend([("look_ahead".into(), 1.), ("range".into(), 0.)]);
+                doc.tracks[0].inserts = vec![gate; count];
+                for i in 1..24 {
+                    let mut copy = doc.tracks[0].clone();
+                    copy.name = format!("Layer {i}");
+                    copy.inserts.clear();
+                    copy.gain = 0.01;
+                    doc.tracks.push(copy);
+                }
+                doc.prepare(&path)
+            };
+            let (old, new) = (make(0)?, make(3)?);
+            assert_eq!(new.latency(), 288);
+            let mut prior = desk.out.play(old, None)?;
+            desk.steps(10);
+            let next = desk.out.following(new, &mut prior, true)?;
+            // A seek may wait for a 240-frame transition before 288 frames of warmup
+            // and another 240-frame fade. Keep whole spare blocks at either end.
+            for n in 0..(1024usize.div_ceil(block) + 4) {
+                if n == 1 {
+                    next.ctrl.seek(512);
+                }
+                let mut elapsed = std::time::Duration::ZERO;
+                let samples = desk.rig.turn(
+                    |out, time, now| {
+                        let start = std::time::Instant::now();
+                        desk.stage.render(out, time, now);
+                        elapsed = start.elapsed();
+                    },
+                    |data, now, late| desk.intake.push(data, now, late),
+                );
+                assert!(samples.iter().all(|x| x.is_finite()));
+                if round >= 4 {
+                    times.push(elapsed.as_nanos());
+                }
+            }
+            assert!(next.ctrl.begun.load(Acquire));
+            assert_eq!(next.ctrl.pending_seek(), Ok(None));
+            assert!(prior.ctrl.done.load(Acquire));
+        }
+        times.sort_unstable();
+        let over = times
+            .iter()
+            .filter(|&&n| n * 48_000 > block as u128 * 1_000_000_000)
+            .count();
+        eprintln!(
+            "handoff block={block} n={} p99_ns={} max_ns={} over={over}",
+            times.len(),
+            times[(times.len() * 99).div_ceil(100) - 1],
+            times.last().unwrap()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn compensated_insert_changes_do_not_repeat_or_skip_audio() -> Result<()> {
+    if std::env::var_os("BROTOOLS_HANDOFF_TIMING").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        time_handoffs()?;
+    }
     for (before, after, block, repeat) in [
         (0, 1, 64, false),
         (1, 0, 127, false),
