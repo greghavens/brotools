@@ -608,7 +608,7 @@ const SEE_ALSO: &str = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
 const PRESET: &str = "http://lv2plug.in/ns/ext/presets#Preset";
 const STATE: &str = "http://lv2plug.in/ns/ext/state#state";
 
-fn single(mut values: impl Iterator<Item = &Term>) -> Option<&Term> {
+fn single<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let value = values.next()?;
     values.next().is_none().then_some(value)
 }
