@@ -647,20 +647,30 @@ impl Studio {
             change,
             Change::Add(_) | Change::Remove(_) | Change::Replace(..) | Change::Swap(..)
         );
-        let moving = edit
+        // A newly selected effect opens asynchronously. Use ordinary follow
+        // so it can join after opening, just as on first play. Never prime
+        // two renderers with the same audio client.
+        let opening = matches!(&change, Change::Found(_, insert)
+            if insert.foreign.as_ref().is_some_and(|f| !f.instrument && f.instance == 0)
+            && insert.hardware.is_none() && insert.outside.is_none() && insert.key.is_none())
+            && self.hosts.plugs().is_some();
+        let moving = (edit || opening)
+            && self.recording.is_none()
             && !self.paused
             && !self.aside
             && self.tape.live.is_none()
             && self.playback.as_ref().is_some_and(|p| p.clock().is_none());
-        let blend = moving
+        let blend = edit
+            && moving
             && self
                 .doc
                 .as_ref()
                 .is_some_and(|doc| self.outgoing_chain(doc, track, &change));
+        let late = opening && moving && self.doc.as_ref().is_some_and(|doc| self.ready_chain(doc));
         self.rack.serial_chain =
-            moving && !blend && self.doc.as_ref().is_some_and(|doc| self.ready_chain(doc));
+            edit && moving && !blend && self.doc.as_ref().is_some_and(|doc| self.ready_chain(doc));
         self.rack.editing_chain = blend || self.rack.serial_chain;
-        self.editing.carry = self.rack.editing_chain || matches!(change, Change::Steps(..));
+        self.editing.carry = late || self.rack.editing_chain || matches!(change, Change::Steps(..));
         let before = self.reshape(track, change);
         self.rack.editing_chain = false;
         self.rack.serial_chain = false;
