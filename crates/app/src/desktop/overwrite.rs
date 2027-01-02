@@ -34,6 +34,7 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
             continue;
         };
         let replacement = (old.props.channel.is_none()
+            && new.props.channel.is_none()
             && old.right.is_some() == new.right.is_some())
         .then_some((old, new));
         changes
