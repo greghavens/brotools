@@ -186,15 +186,17 @@ def separate_panners(work, tracks, sources, rate):
 
 
 def device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
-                   bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth):
+                   bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth, bro_warmth_automation):
     """Treat a preset and an intentionally unset device as separate choices."""
     require(not (bro_trim_gain or bro_trim_switches) or bro_trim, "Bro Trim automation requires --bro-trim")
     require(not bro_width_automation or bro_width, "Bro Width automation requires --bro-width")
+    require(not bro_warmth_automation or bro_warmth, "Bro Warmth automation requires --bro-warmth")
     modes = (("vst3", True, vst3), ("vst3", False, vst3_defaults),
              ("clap", True, clap_state), ("clap", False, clap_defaults),
              ("trim", False, bro_trim), ("trim", "gain", bro_trim_gain),
              ("trim", "switches", bro_trim_switches), ("width", False, bro_width),
-             ("width", "automation", bro_width_automation), ("warmth", False, bro_warmth))
+             ("width", "automation", bro_width_automation), ("warmth", False, bro_warmth),
+             ("warmth", "automation", bro_warmth_automation))
     return {(fmt, state) for fmt, state, allowed in modes if allowed}
 
 
@@ -243,7 +245,7 @@ def import_balance(track):
 def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defaults=False,
            balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False,
            bro_trim_gain=False, bro_trim_switches=False, bro_width=False, bro_width_automation=False,
-           bro_warmth=False):
+           bro_warmth=False, bro_warmth_automation=False):
     """Only accept sessions whose entire musical content can be represented."""
     def fields(pairs):
         result = dict(pairs)
@@ -269,7 +271,7 @@ def export(src, dest, vst3=False, mono_pan=False, split_panners=False, clap_defa
     tracks = []
     extra = {"midi", "gain_points", "mute_points"}
     formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
-                             bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth)
+                             bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth, bro_warmth_automation)
     if formats or balance_lane:
         extra.add("inserts")
     if mono_pan or split_panners:
@@ -397,6 +399,7 @@ STEREO_PROFILES = {
 # in the same units as the static settings, including seconds for side delay.
 REAL_LANES = {
     ("trim", "gain"): ("decibel", -96, 12),
+    **{("warmth", name): (unit, low, high) for name, unit, low, high, _ in WARMTH_CONTROLS},
     **{("width", name): (unit, low, high if name != "delay" else Decimal(high) / 1000)
        for name, unit, low, high, _ in WIDTH_CONTROLS if unit},
 }
@@ -409,7 +412,7 @@ SWITCH_LANES = {
 def device_ref(plugin, track, slot, name, formats):
     key = (plugin, name)
     require(key in REAL_LANES or key in SWITCH_LANES, "unsupported insert automation lane")
-    mode = "automation" if plugin == "width" else ("gain" if name == "gain" else "switches")
+    mode = "automation" if plugin in STEREO_PROFILES else ("gain" if name == "gain" else "switches")
     require((plugin, mode) in formats, f"confirm insert automation with --bro-{plugin}-{mode}")
     require(re.fullmatch(r"t[1-9][0-9]{0,2}", track), "expected a native track ID")
     return f"bro-{plugin}-{track}-{slot}-{name}"
@@ -655,7 +658,6 @@ def write_devices(channel, inserts, ref, archive, remaining, notes, formats, lan
                         "Bro Trim needs --bro-trim and an audio effect slot")
             targets = {}
             if "moves" in insert:
-                require(plugin != "warmth", "Bro Warmth supports only static settings")
                 moves = insert["moves"]
                 require(isinstance(moves, dict) and moves, "expected insert automation lanes")
                 for name, curve in moves.items():
@@ -1392,7 +1394,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
            split_balance=False, native_ids=False, join_panners=(), sample_balance=False, print_balance=False,
            clap_defaults=False, balance_lane=False, vst3_defaults=False, bro_trim=False, clap_state=False,
            bro_trim_gain=False, bro_trim_switches=False, bro_width=False, bro_width_automation=False,
-           bro_warmth=False):
+           bro_warmth=False, bro_warmth_automation=False):
     """Only create a new directory. Never extract archive paths directly."""
     split_balance = split_balance or sample_balance
     require(sum((split_balance, print_balance, balance_lane)) <= 1,
@@ -1413,7 +1415,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
         application, structure, arrangement = root
         app = node(application, "Application", "name version")
         formats = device_formats(vst3, clap_defaults, vst3_defaults, bro_trim, clap_state,
-                                 bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth)
+                                 bro_trim_gain, bro_trim_switches, bro_width, bro_width_automation, bro_warmth, bro_warmth_automation)
         own = timeline and app == {"name": "Bro Tools", "version": "1"}
         require(not (bro_trim or clap_state or bro_width or bro_warmth) or own,
                 "use built-in inserts and --clap-state only with this helper's own exports")
@@ -1441,7 +1443,8 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                         "track reference mismatch")
                 refs.add(t["id"])
                 trim_lanes = int(bro_trim_gain) + (len(TRIM_SWITCHES) if bro_trim_switches else 0)
-                per_insert = max(trim_lanes, len(WIDTH_CONTROLS) if bro_width_automation else 0)
+                per_insert = max(trim_lanes, len(WIDTH_CONTROLS) if bro_width_automation else 0,
+                                 len(WARMTH_CONTROLS) if bro_warmth_automation else 0)
                 require(len(lane) == 1 or (len(track) and 2 <= len(lane) <= 4 + 10 * per_insert),
                         "unexpected track lanes")
                 clips = lane[0]
@@ -1547,6 +1550,8 @@ if __name__ == "__main__":
     for command in (timeline, edits):
         command.add_argument("--bro-warmth", action="store_true",
                              help="transfer static Bro Warmth settings only between this helper's stereo projects")
+        command.add_argument("--bro-warmth-automation", action="store_true",
+                             help="also transfer Drive and Tone curves for --bro-warmth")
         command.add_argument("--bro-width", action="store_true",
                              help="transfer static Bro Width settings only between this helper's stereo projects")
         command.add_argument("--bro-width-automation", action="store_true",
@@ -1575,7 +1580,7 @@ if __name__ == "__main__":
             export(args.session, args.project, args.vst3, args.mono_pan, args.split_panners,
                    args.clap_defaults, args.balance_lane, args.vst3_defaults, args.bro_trim, args.clap_state,
                    args.bro_trim_gain, args.bro_trim_switches, args.bro_width, args.bro_width_automation,
-                   args.bro_warmth)
+                   args.bro_warmth, args.bro_warmth_automation)
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
@@ -1585,7 +1590,8 @@ if __name__ == "__main__":
                                getattr(args, "vst3_defaults", False), getattr(args, "bro_trim", False),
                                getattr(args, "clap_state", False), getattr(args, "bro_trim_gain", False),
                                getattr(args, "bro_trim_switches", False), getattr(args, "bro_width", False),
-                               getattr(args, "bro_width_automation", False), getattr(args, "bro_warmth", False)):
+                               getattr(args, "bro_width_automation", False), getattr(args, "bro_warmth", False),
+                               getattr(args, "bro_warmth_automation", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
