@@ -376,10 +376,8 @@ def timeline_clip(archive, clip, work, entries, rates, assets):
     return dict(media=path.name, sha256=digest, start=start, offset=offset, frames=length, gain=1)
 
 
-def note_track(name, clips):
-    # A single unlooped window can be represented by the native MIDI sheet.
+def note_window(clip):
     # At the session default of 120 BPM, 960 PPQ gives 1920 ticks per second.
-    clip, = clips
     c = node(clip, "Clip", "time duration playStart contentTimeUnit id")
     require(c["contentTimeUnit"] == "seconds" and float(c.get("playStart", 0)) == 0,
             "expected an untrimmed seconds-based note clip")
@@ -412,13 +410,26 @@ def note_track(name, clips):
             held.add(voice)
         else:
             held.remove(voice)
-    events.insert(0, dict(tick=0, status=255, meta=3, data=list(name.encode())))
-    events.append(dict(tick=start + length, status=255, meta=47, data=[]))
+    return start, start + length, events
+
+
+def note_track(name, clips, join=False):
+    require(len(clips) > 0, "expected a note clip")
+    require(join or len(clips) == 1,
+            "multiple note clips need --join-notes to discard their clip boundaries")
+    windows = sorted((note_window(c) for c in clips), key=lambda window: window[0])
+    events = [dict(tick=0, status=255, meta=3, data=list(name.encode()))]
+    end = 0
+    for start, stop, notes in windows:
+        require(start >= end, "overlapping note clips cannot be joined")
+        events.extend(notes)
+        end = stop
+    events.append(dict(tick=end, status=255, meta=47, data=[]))
     return dict(name=name, gain=1, balance=0, mute=False, clips=[],
                 midi=dict(format=1, ppq=960, events=events))
 
 
-def unpack(src, dest, timeline=False):
+def unpack(src, dest, timeline=False, join_notes=False):
     """Only create a new directory. Never extract archive paths directly."""
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
@@ -460,7 +471,7 @@ def unpack(src, dest, timeline=False):
                 clips = lane[0]
                 node(clips, "Clips", "id")
                 if timeline and t["contentType"] == "notes":
-                    tracks.append(note_track(t["name"], clips))
+                    tracks.append(note_track(t["name"], clips, join_notes))
                     continue
                 if timeline:
                     require(len(clips) > 0, "expected clips on each track")
@@ -527,6 +538,8 @@ if __name__ == "__main__":
     timeline = commands.add_parser("timeline", help="import whole-sample WAV edits and plain note tracks into a new session")
     timeline.add_argument("project", type=Path)
     timeline.add_argument("folder", type=Path)
+    timeline.add_argument("--join-notes", action="store_true",
+                          help="combine disjoint note clips per track, discarding clip boundaries")
     edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
     edits.add_argument("session", type=Path)
     edits.add_argument("project", type=Path)
@@ -537,7 +550,8 @@ if __name__ == "__main__":
         elif args.action == "export":
             export(args.session, args.project)
         else:
-            for file in unpack(args.project, args.folder, args.action == "timeline"):
+            for file in unpack(args.project, args.folder, args.action == "timeline",
+                               getattr(args, "join_notes", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
