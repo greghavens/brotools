@@ -299,6 +299,8 @@ fn shared_warp_alternate(live: bool) -> Result<()> {
             2
         );
     }
+    let ungrouped = b.doc.clone();
+    b.doc.group_clips(&set([2]), 0..400, Some("Warp pair"))?;
     let before = b.doc.clone();
     let heard = b.render()?;
     let choices = b.doc.matching_alternates((3, 0), Default::default())?;
@@ -339,7 +341,7 @@ fn shared_warp_alternate(live: bool) -> Result<()> {
             .is_empty()
     );
     // A single unlinked group member can still carry the complete analysis.
-    b.doc = before;
+    b.doc = ungrouped;
     for t in [2, 3, other[0], other[1]] {
         b.doc.tracks[t].take = None;
         b.doc.tracks[t].props.aside = false;
@@ -415,6 +417,38 @@ fn both_sides_of_a_pair_switch_together() -> Result<()> {
             (100 + first as u64, 100 + second as u64)
         );
     }
+    let mut grouped = b.doc.clone();
+    grouped.group_clips(&set([0, 2]), 0..700, Some("Ensemble"))?;
+    grouped.separate_range(&set([0, 2]), 0..500)?;
+    let before_group = grouped.clone();
+    let choices = grouped.matching_alternates((3, 0), rule)?;
+    assert_eq!(choices.len(), 1);
+    for (t, next) in choices[0].linked_replacements(&b.path)? {
+        let original = &before_group.tracks[t].clips[0];
+        let shift = next.offset as i64 - original.offset as i64;
+        let mut expected = original.props.groups.clone();
+        assert!(expected.iter().any(|g| g.cut_from.is_some()));
+        for g in &mut expected {
+            g.start += shift;
+            if let Some(origin) = &mut g.cut_from {
+                origin.start += shift;
+            }
+        }
+        assert_eq!(next.props.groups, expected);
+        grouped.tracks[t].clips[0] = next;
+    }
+    assert_eq!(grouped.tracks[0], before_group.tracks[0]);
+    assert_eq!(grouped.whole_clips(&[(3, 0)].into())?.len(), 3);
+    grouped.matching_alternates((2, 0), rule)?;
+    grouped.tracks[0].clips[0].props.lock.edit = true;
+    assert!(grouped.matching_alternates((3, 0), rule).is_err());
+    grouped.tracks[0].clips[0].props.lock.edit = false;
+    grouped.tracks[2].clips[0].props.groups[0]
+        .cut_from
+        .as_mut()
+        .unwrap()
+        .id += 1;
+    assert!(grouped.matching_alternates((2, 0), rule).is_err());
     b.doc.tracks[l].clips[0].props.rating = Some(3);
     assert!(b.doc.matching_alternates((3, 0), rule)?.is_empty());
     b.doc.tracks[l].clips[0].props.rating = Some(4);

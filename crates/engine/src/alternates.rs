@@ -37,11 +37,7 @@ pub struct Alternate<'a> {
 }
 
 fn valid_side(c: &Clip, lane: &Track) -> bool {
-    c.props.groups.is_empty()
-        && c.frames > 0
-        && c.right.is_none()
-        && !c.holds_notes()
-        && compatible_warp(c, lane)
+    c.frames > 0 && c.right.is_none() && !c.holds_notes() && compatible_warp(c, lane)
 }
 
 // A replacement must still be one editable pair. Matching cuts include
@@ -153,6 +149,20 @@ impl Session {
             .ok_or("the linked tracks disagree on placement")?;
         let target = [left, right];
         let guides = [self.clip((left, at.1))?, self.clip((right, at.1))?];
+        // Compare group positions on the timeline, since the two source
+        // recordings can have different offsets into the same group.
+        let [a, b] = guides;
+        let roots = |c: &Clip| {
+            c.props
+                .groups
+                .iter()
+                .map(|g| g.cut_from.map(|o| o.id))
+                .collect::<Vec<_>>()
+        };
+        if !a.group_keys().eq(b.group_keys()) || a.corners() != b.corners() || roots(a) != roots(b)
+        {
+            return Err("the linked clips disagree on group membership or cut history".into());
+        }
         if !paired_warps(guides) {
             return Err("the linked warp settings or analysis channels disagree".into());
         }
@@ -165,7 +175,7 @@ impl Session {
                 || lane.take.is_none_or(|p| p.lane != 0)
                 || !valid_side(guide, lane)
             {
-                return Err("choose a visible ungrouped linked pair on the main playlist with compatible Elastic Audio settings".into());
+                return Err("choose a visible linked pair on the main playlist with compatible Elastic Audio settings".into());
             }
         }
         let families = target.map(|t| self.playlists(t));
@@ -190,7 +200,8 @@ impl Session {
                 let eligible = |side: usize| {
                     let c = clips[side];
                     let guide = guides[side];
-                    valid_side(c, &self.tracks[target[side]])
+                    c.props.groups.is_empty()
+                        && valid_side(c, &self.tracks[target[side]])
                         && c.props.warp.is_some() == guide.props.warp.is_some()
                         && c.frames == guide.frames
                         && rule.origin(guide, c)
@@ -237,25 +248,28 @@ impl Session {
         let lane = &self.tracks[at.0];
         lane.thawed()?;
         guide.movable()?;
-        if lane.take.is_some_and(|p| p.side != 0) {
-            return self.pair_alternates(at, rule);
-        }
         let grouped = !guide.props.groups.is_empty();
         if grouped {
-            if guide.holds_notes() || guide.props.groups.iter().any(|group| group.pass.is_some()) {
-                return Err("choose an audio clip outside a loop".into());
+            if guide.holds_notes() {
+                return Err("choose an audio member of the group".into());
             }
             for (t, c) in self.whole_clips(&[at].into())? {
                 let track = &self.tracks[t];
                 track.thawed()?;
                 track.clips[c].movable()?;
-                if !self.is_shown(t) || track.take.is_some_and(|p| p.side != 0) {
-                    return Err(
-                        "show all group members and unlink side tracks before replacing a take"
-                            .into(),
-                    );
+                let clip = &track.clips[c];
+                if clip.outer() != guide.outer()
+                    || clip.props.groups.iter().any(|g| g.pass.is_some())
+                {
+                    return Err("choose a complete clip group outside a loop".into());
+                }
+                if !self.is_shown(t) {
+                    return Err("show all group members before replacing a take".into());
                 }
             }
+        }
+        if lane.take.is_some_and(|p| p.side != 0) {
+            return self.pair_alternates(at, rule);
         }
         if !compatible_warp(guide, lane)
             || guide.frames == 0
