@@ -780,3 +780,76 @@ impl Drop for Audio {
         }
     }
 }
+
+#[test]
+fn installed_asset_references_follow_only_the_verified_file() -> Result<()> {
+    use std::{ffi::CString, fs};
+    let temp = tempfile::tempdir()?;
+    let first = temp.path().join("First.lv2");
+    let second = temp.path().join("Second.lv2");
+    fs::create_dir_all(first.join("Data"))?;
+    let name = "Data/sine table";
+    let absolute = |bundle: &Path| -> Result<Vec<u8>> {
+        let full = bundle.join(name).canonicalize()?;
+        Ok(CString::new(full.to_str().ok_or("non-UTF8 fixture")?)?.into_bytes_with_nul())
+    };
+    fs::write(first.join(name), b"wave")?;
+    let key = "urn:test:table".to_string();
+    let original = absolute(&first)?;
+    let mut budget = lv2::AssetBudget::default();
+    let reference = budget
+        .capture(&first, &original)?
+        .ok_or("missing reference")?;
+    let assets = Assets::from([(key.clone(), (original.clone(), reference.clone()))]);
+    let state = (
+        vec![("level".into(), 0.75)],
+        vec![(key, PATH.into(), 1, original)],
+    );
+    let bytes = write(&state, &assets);
+    let legacy = write(&state, &Assets::new());
+    assert!(legacy.starts_with(HEAD));
+    fs::rename(&first, &second)?;
+    // An old absolute state remains byte for byte as it was.
+    assert_eq!(restore_state(&second, &legacy)?.0, state);
+    let (mut relocated, retained) = restore_state(&second, &bytes)?;
+    assert_eq!(relocated.0, state.0);
+    assert_eq!(relocated.1[0].3, absolute(&second)?);
+    assert_eq!(write(&relocated, &retained), bytes);
+    relocated.1[0].3 = b"new file\0".to_vec();
+    assert_eq!(
+        write(&relocated, &retained),
+        write(&relocated, &Assets::new())
+    );
+
+    let asset = second.join(name);
+    let sibling = temp.path().join("Other.lv2");
+    fs::create_dir(&sibling)?;
+    assert!(budget.capture(&sibling, &absolute(&second)?)?.is_none());
+    for path in [
+        "../Second.lv2/Data/sine table",
+        "Data/../Data/sine table",
+        "/outside",
+        "C:/outside",
+        "Data\\sine table",
+        "Data//sine table",
+        "Data",
+    ] {
+        let invalid = [&reference[..64], path.as_bytes()].concat();
+        assert!(budget.resolve(&second, &invalid).is_err());
+    }
+    fs::write(&asset, b"wAve")?;
+    assert!(restore_state(&second, &bytes).is_err());
+    fs::File::create(&asset)?.set_len((64 << 20) + 1)?;
+    assert!(budget.capture(&second, &absolute(&second)?)?.is_none());
+    assert!(restore_state(&second, &bytes).is_err());
+    fs::remove_file(&asset)?;
+    assert!(restore_state(&second, &bytes).is_err());
+    #[cfg(unix)]
+    {
+        let copy = second.join("Data/copy");
+        fs::write(&copy, b"wave")?;
+        std::os::unix::fs::symlink(copy, &asset)?;
+        assert!(restore_state(&second, &bytes).is_err());
+    }
+    Ok(())
+}
