@@ -1,6 +1,7 @@
 """Offline DAWproject stem exchange and plain WAV timeline import."""
 import argparse
 from decimal import Decimal
+from fractions import Fraction
 import json
 import hashlib
 import math
@@ -334,10 +335,14 @@ def read_devices(devices, archive, entries, remaining, notes):
     return inserts
 
 
-def read_controls(track, lane, rate, devices=None, mono_pan=False):
+def read_controls(track, lane, rate, devices=None, mono_pan=False, split_balance=False):
     channel, = track
-    fields = node(channel, "Channel", "audioChannels" if mono_pan else "")
-    mono = "audioChannels" in fields
+    fields = node(channel, "Channel", "audioChannels" if mono_pan or split_balance else "")
+    width = fields.get("audioChannels")
+    mono = width == "1" and mono_pan
+    stereo = (split_balance and track.get("contentType") == "audio"
+              and all(c[0].get("channels") == "2" for c in lane[0]))
+    require(width is None or mono or (width == "2" and stereo), "unsupported channel width")
     if mono:
         require(fields["audioChannels"] == "1" and track.get("contentType") == "audio"
                 and all(c[0].get("channels") == "1" for c in lane[0]),
@@ -367,7 +372,7 @@ def read_controls(track, lane, rate, devices=None, mono_pan=False):
             require(v["unit"] == "linear" and 0 <= value <= 4, "unsupported track volume")
         require(v["id"] and key not in controls, "missing ID or duplicate control")
         controls[key] = value
-        if key != "balance":
+        if key != "balance" or stereo:
             targets[v["id"]] = key
     require(controls and (not mono or "pan" in controls), "expected explicit channel controls")
     for points in lane[1:]:
@@ -377,7 +382,7 @@ def read_controls(track, lane, rate, devices=None, mono_pan=False):
         require(not len(target) and ref in targets, "unexpected or repeated automation target")
         key = targets.pop(ref)
         attrs = node(points, "Points", "timeUnit unit id")
-        unit = {"gain": "linear", "pan": "normalized"}.get(key)
+        unit = {"gain": "linear", "pan": "normalized", "balance": "normalized"}.get(key)
         require(attrs.get("unit") == unit and attrs.get("timeUnit", "seconds") == "seconds",
                 "unsupported automation units")
         curve = []
@@ -390,7 +395,9 @@ def read_controls(track, lane, rate, devices=None, mono_pan=False):
                 value = float(p["value"])
                 method = p.get("interpolation", "hold")
                 require(method in ("hold", "linear"), "invalid interpolation")
-                if key == "pan":
+                if key == "balance":
+                    data = dict(balance=signed(p["value"]), step=method == "hold")
+                elif key == "pan":
                     data = dict(left=signed(p["value"]), step=method == "hold")
                 else:
                     require(0 <= value <= 4, "invalid gain point")
@@ -586,7 +593,44 @@ def note_track(name, clips, join=False):
                 midi=dict(format=1, ppq=960, events=events))
 
 
-def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False):
+def split_sides(tracks):
+    """Expand a stereo balance into isolated sides without altering the WAV."""
+    out, names = [], set()
+    for track in tracks:
+        if "balance_points" not in track:
+            unique(track["name"], names)
+            out.append(track)
+            continue
+        require("gain_points" not in track and "inserts" not in track,
+                "print volume automation and devices before splitting stereo balance")
+        curve = []
+        for point in track.pop("balance_points"):
+            if curve and not curve[-1]["step"]:
+                prev = curve[-1]
+                a, b = Fraction(str(prev["balance"])), Fraction(str(point["balance"]))
+                if a * b < 0:
+                    # Both gains have a corner at the crossing, even when
+                    # neither endpoint is centered.
+                    frame = prev["frame"] + (point["frame"] - prev["frame"]) * a / (a - b)
+                    require(frame.denominator == 1, "balance crosses center between samples")
+                    curve.append(dict(frame=int(frame), balance=0, step=False))
+            curve.append(point)
+        for channel, suffix in enumerate((" L", " R")):
+            name = track["name"] + suffix
+            unique(name, names)
+            side = 1 if channel else -1
+            gain = track["gain"]
+            points = [dict(frame=p["frame"], step=p["step"],
+                           gain=gain * (1 + min(0, side * p["balance"]))) for p in curve]
+            clips = [dict(c, props=dict(channel=channel)) for c in track["clips"]]
+            out.append(dict(track, name=name, clips=clips, gain_points=points,
+                            gain=gain * (1 + min(0, side * track["balance"])), balance=side))
+    require(len(out) <= MAX_TRACKS, "too many tracks after splitting balance")
+    return out
+
+
+def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
+           split_balance=False):
     """Only create a new directory. Never extract archive paths directly."""
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
@@ -672,7 +716,9 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                 devices = (archive, entries, [3 << 20]) if vst3 else None
                 for item, track, lane in zip(tracks, structure, lanes):
                     if len(track):
-                        item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan))
+                        item.update(read_controls(track, lane, doc["sample_rate"], devices, mono_pan, split_balance))
+                if split_balance:
+                    doc["tracks"] = split_sides(tracks)
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
                 files = [asset[0] for asset in assets.values()] + [project]
             require(not entries, "unexpected media or data")
@@ -698,6 +744,8 @@ if __name__ == "__main__":
     timeline.add_argument("folder", type=Path)
     timeline.add_argument("--vst3", action="store_true",
                           help="restore embedded VST3 effects and instruments from trusted projects only")
+    timeline.add_argument("--split-balance", action="store_true",
+                          help="convert stereo Pan curves into separate left and right gain lanes")
     timeline.add_argument("--join-notes", action="store_true",
                           help="combine disjoint note clips per track, discarding clip boundaries")
     edits = commands.add_parser("export", help="write plain native WAV edits to DAWproject")
@@ -716,7 +764,7 @@ if __name__ == "__main__":
         else:
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
-                               getattr(args, "mono_pan", False)):
+                               getattr(args, "mono_pan", False), getattr(args, "split_balance", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
