@@ -2210,6 +2210,9 @@ fn delayed_input_effects_keep_their_memory_at_seeks_and_loops() -> Result<()> {
         .inserts
         .push(stepped("trim", "gain", &[(0, 0.4), (21_510, 0.7)]));
     b.doc.tracks[1].inserts.push(with("trim", &[("gain", -5.)]));
+    b.doc.tracks[1]
+        .inserts
+        .push(with("speakertrim", &[("l_level", -3.), ("r_invert", 1.)]));
     let mut bus = Track::auxiliary("Live".into());
     bus.inserts
         .push(with("comp", &[("threshold", -21.), ("ratio", 4.)]));
@@ -2235,6 +2238,7 @@ fn delayed_input_effects_keep_their_memory_at_seeks_and_loops() -> Result<()> {
     assert!(!b.doc.tracks[0].holds_insert(0));
     assert!(!b.doc.tracks[0].holds_insert(1));
     assert!(b.doc.tracks[1].holds_insert(0));
+    assert!(b.doc.tracks[1].holds_insert(1));
     assert_eq!(b.doc.tracks[2], before.tracks[2]);
     b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
     alike(&live, &b.play(2.)?);
@@ -2905,6 +2909,11 @@ fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -
         b.doc.tracks[0]
             .inserts
             .push(with("balance", &[("position", 0.35)]));
+        b.doc.tracks[1]
+            .inserts
+            .push(with("speakertrim", &[("l_invert", 1.), ("r_level", -4.)]));
+        sub.inserts
+            .push(with("speakertrim", &[("l_level", -5.), ("r_invert", 1.)]));
         sub.inserts.push(with("trim", &[("gain", -2.)]));
         sub.inserts.push(with("balance", &[("position", -0.3)]));
         let mut middle = Track::auxiliary("Middle".into());
@@ -2919,7 +2928,15 @@ fn split_commit_carries_cumulative_offsets_through_one_destination_subgroups() -
         let before = b.doc.clone();
         assert_eq!(b.doc.split_commit_count(&options), Some(2));
         assert_eq!(b.doc.bus_input_commit(&options), Some((vec![1, 4], 2)));
-        for n in [0, 3, 4] {
+        for n in [0, 1, 3, 4] {
+            b.doc.tracks[n].inserts.push(stepped(
+                "speakertrim",
+                "r_level",
+                &[(0, 0.15), (20_000, 0.72)],
+            ));
+            assert_eq!(b.doc.split_commit_count(&options), None);
+            assert_eq!(b.doc.bus_input_commit(&options), None);
+            b.doc = before.clone();
             b.doc.tracks[n].inserts.push(stepped(
                 "balance",
                 "position",
