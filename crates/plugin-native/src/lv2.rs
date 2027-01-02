@@ -197,6 +197,94 @@ fn restore_state(folder: &Path, uri: &str, bytes: &[u8]) -> Result<(State, Asset
     Ok((state, assets))
 }
 
+/// Only properties restored from a verified reference can grant a new
+/// reference. The plug-in still sees the original absolute POD values.
+struct Installed {
+    folder: PathBuf,
+    uri: String,
+    known: Assets,
+}
+impl Installed {
+    fn replacements(&self, state: &State) -> Option<Assets> {
+        let linked = state.1.iter().filter_map(|(key, kind, flags, data)| {
+            let (old, saved) = self.known.get(key)?;
+            (kind == PATH).then_some((key, *flags, data, old, saved))
+        });
+        // Unknown, portable and abstract values stay opaque. Avoid any
+        // filesystem work at all when only ordinary controls changed.
+        let mut changed = linked
+            .clone()
+            .filter(|(_, flags, data, old, _)| *flags == 1 && data != old)
+            .peekable();
+        changed.peek()?;
+        let root = self.folder.canonicalize().ok()?;
+        let local = |value: &[u8]| {
+            let Some(name) = std::ffi::CStr::from_bytes_with_nul(value)
+                .ok()
+                .and_then(|v| v.to_str().ok())
+            else {
+                return false;
+            };
+            let path = Path::new(name);
+            let Ok(tail) = path.strip_prefix(&root) else {
+                return false;
+            };
+            // No sibling, traversal, or spelling that would change when
+            // reconstructed from its relative name after moving the bundle.
+            tail.components()
+                .all(|p| matches!(p, std::path::Component::Normal(_)))
+                && root
+                    .join(tail.components().collect::<PathBuf>())
+                    .as_os_str()
+                    == path.as_os_str()
+        };
+        let mut changed = changed
+            .filter(|(_, _, data, old, _)| local(old) && local(data))
+            .peekable();
+        changed.peek()?;
+        // Reserve the unchanged entries first, including any sibling
+        // documents. The combined state must fit one restore budget.
+        let mut budget = lv2::AssetBudget::default();
+        let mut next = Assets::new();
+        for (key, _, data, old, saved) in linked {
+            if data == old {
+                if budget
+                    .resolve_preset(&self.folder, &self.uri, key, saved)
+                    .ok()?
+                    .as_slice()
+                    != old.as_slice()
+                {
+                    return None;
+                }
+                next.insert(key.clone(), (old.clone(), saved.clone()));
+            }
+        }
+        let kept = next.len();
+        for (key, _, data, _, _) in changed {
+            if let Ok(Some(reference)) = budget.capture(&self.folder, data) {
+                next.insert(key.clone(), (data.clone(), reference));
+            }
+        }
+        (next.len() > kept).then_some(next)
+    }
+    fn snapshot(self: &Arc<Self>, state: &State) -> (Vec<u8>, Arc<Self>) {
+        if let Some(known) = self.replacements(state) {
+            let bytes = write(state, &known);
+            if bytes.len() <= STATE {
+                return (
+                    bytes,
+                    Arc::new(Self {
+                        folder: self.folder.clone(),
+                        uri: self.uri.clone(),
+                        known,
+                    }),
+                );
+            }
+        }
+        (write(state, &self.known), self.clone())
+    }
+}
+
 /// A plug-in that was made. Each step is taken back once, and only if it was taken, on
 /// the main thread.
 struct Core {
@@ -246,7 +334,7 @@ struct Audio {
     /// The port of each of them.
     lines: Vec<Option<usize>>,
     omitted: u32,
-    saved: Option<Receiver<Saved>>,
+    saved: Option<Receiver<(Saved, Arc<Installed>)>>,
     rate: f32,
     places: Places,
     /// The notes of the next block.
@@ -259,8 +347,7 @@ struct Audio {
     broken: Option<String>,
     /// What its window has to know of the ports, and where the bundle is.
     values: Values,
-    bundle: PathBuf,
-    assets: Arc<Assets>,
+    installed: Arc<Installed>,
     /// The control of each port, if that is one.
     heads: Vec<Option<usize>>,
     /// The ports that a hand is on. Many windows do not tell when it lets go, and then
@@ -356,6 +443,11 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
     });
     let heads = heads.collect();
     let values = plugin.ports.iter().map(|_| AtomicU32::new(NONE)).collect();
+    let installed = Arc::new(Installed {
+        folder,
+        uri: plugin.uri.clone(),
+        known: assets,
+    });
     let mut unit = Audio {
         core: Some(core),
         main,
@@ -377,8 +469,7 @@ pub(super) fn open(how: &Opening, main: Sender<Word>) -> Result<Box<dyn Unit>> {
         waits: None,
         broken: None,
         values,
-        bundle: folder,
-        assets: Arc::new(assets),
+        installed,
         held: Vec::with_capacity(KNOBS),
         news: Vec::with_capacity(KNOBS),
         line,
@@ -585,7 +676,7 @@ impl Unit for Audio {
         self.line.check()
     }
     fn door(&mut self) -> Option<brotools_hosting::Door> {
-        let own = (self.plugin.uri.clone(), self.bundle.clone());
+        let own = (self.plugin.uri.clone(), self.installed.folder.clone());
         let (face, values) = (self.plugin.face.clone(), self.values.clone());
         let (rate, talk) = (self.rate as u32, self.line.talk.clone());
         let core = Arc::downgrade(&self.core());
@@ -656,7 +747,10 @@ impl Unit for Audio {
         let saved = match self.saved.as_ref()?.try_recv() {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Saved::Failed(ENDED.into()),
-            Ok(saved) => saved,
+            Ok((saved, installed)) => {
+                self.installed = installed;
+                saved
+            }
         };
         self.saved = None;
         Some(saved)
@@ -757,17 +851,18 @@ impl Audio {
             Some((self.plugin.ports[port].symbol.clone(), k.now as f32))
         });
         let own = own.collect::<Vec<_>>();
-        let assets = self.assets.clone();
-        // It may say its state while it runs.
+        let installed = self.installed.clone();
+        // Save and verify on the helper main thread. Only a successful
+        // answer changes which file is pinned for the next save.
         let call = Box::new(move || {
             let saved = core
                 .instance
                 .save(STATE)
-                .map(|all| write(&(own, all), &assets));
+                .map(|all| installed.snapshot(&(own, all)));
             let _ = answer.send(match saved {
-                Ok(all) if all.len() <= STATE => Saved::State(all.into()),
-                Ok(_) => Saved::Failed("its state is too large".into()),
-                Err(e) => Saved::Failed(e.to_string()),
+                Ok((all, next)) if all.len() <= STATE => (Saved::State(all.into()), next),
+                Ok(_) => (Saved::Failed("its state is too large".into()), installed),
+                Err(e) => (Saved::Failed(e.to_string()), installed),
             });
         });
         // If it has ended, `saved` tells.
@@ -790,6 +885,131 @@ impl Drop for Audio {
             std::mem::forget(e);
         }
     }
+}
+
+#[test]
+fn changed_preset_file_follows_the_installed_bundle() -> Result<()> {
+    use std::{ffi::CString, fs};
+    let temp = tempfile::tempdir()?;
+    let folder = temp.path().join("Bank.lv2");
+    let moved = temp.path().join("Moved.lv2");
+    fs::create_dir_all(folder.join("Data"))?;
+    let path = |folder: &Path, name: &str| -> Result<Vec<u8>> {
+        let root = folder.canonicalize()?;
+        Ok(
+            CString::new(root.join(name).to_str().ok_or("invalid fixture path")?)?
+                .into_bytes_with_nul(),
+        )
+    };
+    let original = "Data/first";
+    let next = "Data/second";
+    fs::write(folder.join(original), b"before")?;
+    fs::write(folder.join(next), b"after")?;
+    let key = "urn:test:wave";
+    let uri = "urn:test:unit";
+    let old = path(&folder, original)?;
+    let saved = lv2::AssetBudget::default()
+        .capture(&folder, &old)?
+        .ok_or("no initial reference")?;
+    let retained = Assets::from([(key.to_owned(), (old, saved))]);
+    let changed = (
+        vec![],
+        vec![(key.to_owned(), PATH.to_owned(), 1, path(&folder, next)?)],
+    );
+    let files = Arc::new(Installed {
+        folder: folder.clone(),
+        uri: uri.into(),
+        known: retained,
+    });
+    // Unsupported replacements keep their original bytes. In particular,
+    // a prior absolute session cannot start trusting returned paths.
+    let raw = write(&changed, &Assets::new());
+    let legacy = Arc::new(Installed {
+        folder: folder.clone(),
+        uri: uri.into(),
+        known: Assets::new(),
+    });
+    assert_eq!(legacy.snapshot(&changed).0, raw);
+    for (new_key, kind, flags) in [
+        ("urn:test:other", PATH, 1),
+        (key, PATH, 3),
+        (key, "urn:test:custom", 1),
+    ] {
+        let mut opaque = changed.clone();
+        opaque.1[0].0 = new_key.to_owned();
+        opaque.1[0].1 = kind.to_owned();
+        opaque.1[0].2 = flags;
+        assert_eq!(files.snapshot(&opaque).0, write(&opaque, &Assets::new()));
+    }
+    let other = temp.path().join("Other.lv2");
+    fs::create_dir(&other)?;
+    fs::write(other.join("table"), b"after")?;
+    let outside = path(&other, "table")?;
+    let sibling = Arc::new(Installed {
+        folder: folder.clone(),
+        uri: uri.into(),
+        known: Assets::from([(key.to_owned(), (outside.clone(), b":sibling:".to_vec()))]),
+    });
+    assert_eq!(sibling.snapshot(&changed).0, raw);
+    let reject = |name: Vec<u8>| {
+        let mut opaque = changed.clone();
+        opaque.1[0].3 = name;
+        let (saved, kept) = files.snapshot(&opaque);
+        assert!(Arc::ptr_eq(&kept, &files));
+        assert_eq!(saved, write(&opaque, &Assets::new()));
+    };
+    for invalid in [
+        outside,
+        path(&folder, "Data/../Data/second")?,
+        path(&folder, "missing")?,
+        b"Data/second\0".to_vec(),
+        b"not terminated".to_vec(),
+    ] {
+        reject(invalid);
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(folder.join(next), folder.join("link"))?;
+        reject(path(&folder, "link")?);
+    }
+    // A retained digest must agree before adding a new reference to
+    // the same state. Do not refresh it from different file contents.
+    let mut pair = changed.clone();
+    pair.1.push((
+        "urn:test:keep".into(),
+        PATH.into(),
+        1,
+        path(&folder, original)?,
+    ));
+    let mut known = files.known.clone();
+    known.insert("urn:test:keep".into(), known[key].clone());
+    let combined = Arc::new(Installed {
+        folder: folder.clone(),
+        uri: uri.into(),
+        known,
+    });
+    let mixed = combined.snapshot(&pair).0;
+    assert_eq!(restore_state(&folder, uri, &mixed)?.0, pair);
+    assert_eq!(read(&mixed).unwrap().1.len(), 2);
+    fs::write(folder.join(original), b"edited")?;
+    assert_eq!(combined.snapshot(&pair).0, write(&pair, &combined.known));
+    assert!(restore_state(&folder, uri, &mixed).is_err());
+    fs::write(folder.join(original), b"before")?;
+    let (bytes, pinned) = files.snapshot(&changed);
+    fs::write(folder.join(next), b"other")?;
+    assert_eq!(pinned.snapshot(&changed).0, bytes);
+    assert!(restore_state(&folder, uri, &bytes).is_err());
+    fs::write(folder.join(next), b"after")?;
+    assert!(
+        bytes.starts_with(REFERENCES),
+        "lost same-bundle file reference"
+    );
+    fs::rename(&folder, &moved)?;
+    let (reopened, _) = restore_state(&moved, uri, &bytes)?;
+    assert_eq!(reopened.1[0].3, path(&moved, next)?);
+    fs::write(moved.join(next), b"other")?;
+    assert!(restore_state(&moved, uri, &bytes).is_err());
+    Ok(())
 }
 
 #[test]
