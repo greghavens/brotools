@@ -607,14 +607,16 @@ pub(super) fn import(
                             Ok(())
                         };
                         if inner.is_some() {
-                            // Filler generates no source. Require continuous groups and
-                            // account for every channel before writing a split report.
-                            let mut next = 0;
+                            // The resolver emits no sources for filler. Preserve the
+                            // gap only when every channel in an edit shares both edges.
+                            let limit = units(frames, hz, project_rate)?;
+                            let mut previous_end = 0;
                             for event in sources.chunks(width) {
                                 let first = event[0]
                                     .nested_side
                                     .as_ref()
                                     .ok_or("mixed nested AAF split")?;
+                                let at = units(event[0].at, event[0].rate, project_rate)?;
                                 let length = units(event[0].frames, event[0].rate, project_rate)?;
                                 let mut slots = Vec::with_capacity(width);
                                 for (i, source) in event.iter().enumerate() {
@@ -625,7 +627,7 @@ pub(super) fn import(
                                     if channel.index != i
                                         || channel.width != width
                                         || channel.mob != first.mob
-                                        || units(source.at, source.rate, project_rate)? != next
+                                        || units(source.at, source.rate, project_rate)? != at
                                         || units(source.frames, source.rate, project_rate)?
                                             != length
                                     {
@@ -636,13 +638,11 @@ pub(super) fn import(
                                 if slots.len() != width || length == 0 {
                                     return Err("incomplete nested AAF split".into());
                                 }
-                                report(first.mob, slots, next)?;
-                                next = next
+                                previous_end = at
                                     .checked_add(length)
-                                    .ok_or("nested AAF split duration overflow")?;
-                            }
-                            if next != units(frames, hz, project_rate)? {
-                                return Err("incomplete nested AAF split".into());
+                                    .filter(|&end| at >= previous_end && end <= limit)
+                                    .ok_or("overlapping or out-of-bounds nested AAF split")?;
+                                report(first.mob, slots, at)?;
                             }
                         } else {
                             let slots = references
