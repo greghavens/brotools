@@ -920,6 +920,77 @@ impl Rendered {
         drop(pending_group);
         assert!(!path.exists());
 
+        // Two overlapping layers still address the same output frame.
+        // Compare playback with the updated full render, in both orders.
+        for layer in [1, -1] {
+            let mut stack = grouped.clone();
+            stack.tracks[0].mute = true;
+            stack.tracks[2].mute = false;
+            stack.tracks[2].clips[0].frames += 256;
+            stack.tracks[2].clips[0].props.layer = layer;
+            let batch = prepare(stack.clone());
+            assert_eq!(batch.changes.len(), 2);
+            assert_eq!(batch.files.len(), 1);
+            let generated = batch.files[0].to_path_buf();
+            let mut result = stack.clone();
+            assert!(batch.stage(&mut result, &inside)?);
+            assert_eq!(
+                stack.tracks[2].audible_parts(),
+                result.tracks[2].audible_parts()
+            );
+            for (c, old) in result.tracks[2].clips.iter().zip(&stack.tracks[2].clips) {
+                assert_ne!(c.media, old.media);
+                assert_eq!(c.media, result.tracks[2].clips[0].media);
+                assert_eq!(c.props.groups, old.props.groups);
+                assert_eq!(c.props.layer, old.props.layer);
+                assert_eq!(
+                    (c.start, c.offset, c.frames),
+                    (old.start, old.offset, old.frames)
+                );
+            }
+            let play = |doc: &Session| -> Result<_> {
+                let mut player = doc.audition(project, &mut MediaPool::default())?;
+                player.play();
+                let mut out = vec![[0.; 2]; span.end as usize];
+                player.render(&mut out);
+                Ok(out)
+            };
+            let mixed = play(&result)?;
+            assert!(mixed.iter().any(|x| x[0] != 0.));
+            let whole = &mut result.tracks[2].clips;
+            whole.truncate(1);
+            whole[0].frames = span.end - span.start;
+            whole[0].props.groups.clear();
+            assert!(mixed == play(&result)?);
+            for kind in 0..5 {
+                let mut stale = stack.clone();
+                let row = &mut stale.tracks[2].clips;
+                match kind {
+                    0 => row[1].props.layer = layer,
+                    1 => row[1].offset += 1,
+                    2 => row[1].props.lock.time = true,
+                    3 => row[1].props.warp.as_mut().unwrap().cents += 1,
+                    _ => {
+                        let mut extra = row[1].clone();
+                        extra.props.groups.clear();
+                        extra.props.warp = None;
+                        row.push(extra);
+                    }
+                }
+                let prior = stale.clone();
+                assert!(batch.stage(&mut stale, &inside).is_err());
+                assert_eq!(stale, prior);
+                let skipped = prepare(stale);
+                assert!(
+                    skipped.changes.is_empty()
+                        && skipped.files.is_empty()
+                        && skipped.issue.is_none()
+                );
+            }
+            drop(batch);
+            assert!(!generated.exists());
+        }
+
         // The nested tail has a nonzero source anchor. Grouping all
         // trims twice also exercises a third level with a different span.
         let mut nested = grouped.clone();
