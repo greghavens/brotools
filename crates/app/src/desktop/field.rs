@@ -19,6 +19,8 @@ pub(super) struct Search {
     job: Option<Job>,
     matches: Option<Box<FieldMatches>>,
     prefix: usize,
+    any: bool,
+    fields: [bool; 6],
     selected: Option<usize>,
 }
 
@@ -114,6 +116,8 @@ impl Studio {
             job: Some(job),
             matches: None,
             prefix: 0,
+            any: false,
+            fields: [false; 6],
             selected: None,
         }));
         Ok(())
@@ -171,7 +175,18 @@ impl Search {
                         self.selected=None;
                     }
                 });
-                let rows=found.choices(self.prefix).collect::<Vec<_>>();
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("Timecode plus");
+                    if ui.selectable_value(&mut self.any,false,"All").changed(){self.selected=None;}
+                    if ui.selectable_value(&mut self.any,true,"Any").changed(){self.selected=None;}
+                    for (i,label) in FieldMatches::FIELDS.iter().enumerate(){
+                        if let Some(value)=found.guide_tags()[i].as_ref().filter(|v|!v.is_empty())
+                            && ui.checkbox(&mut self.fields[i],format!("{label} · {value}")).changed(){
+                            self.selected=None;
+                        }
+                    }
+                });
+                let rows=found.filtered(self.prefix,self.fields,self.any).collect::<Vec<_>>();
                 ui.label(format!("{} matching · {} unreadable",rows.len(),found.unreadable));
                 let height=ui.spacing().interact_size.y;
                 egui::ScrollArea::vertical().max_height(260.).show_rows(ui,height,rows.len(),|ui,range|{
