@@ -153,7 +153,7 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
                 nested.segment = child.create_source_clip(nested.slot_id, start=0, length=5)
             master, slot = child, nested
 
-        if issue in ("nested", "nested_sequence", "bad_nested_length", "disconnected", "nested_cycle", "two_roots"):
+        if issue in ("nested", "nested_sequence", "nested_rate", "sequence_cycle", "bad_nested_length", "disconnected", "nested_cycle", "two_roots"):
             comp.usage = "Usage_TopLevel"
             child = f.create.CompositionMob("Phrase")
             child.usage = "Usage_SubClip"
@@ -165,11 +165,22 @@ def fixture(root, linked, channels=1, width=2, issue=None, riff=False):
             f.content.mobs.append(lower)
             layer = lower.create_sound_slot(48000)
             ref = child.create_source_clip(trimmed.slot_id, start=0, length=5)
-            if issue in ("nested_sequence", "bad_nested_length"):
+            if issue == "sequence_cycle":
+                layer.segment.components.append(lower.create_source_clip(layer.slot_id, start=0, length=5))
+                layer.segment.length = 5
+            elif issue in ("nested_sequence", "nested_rate", "bad_nested_length"):
                 layer.segment.components.append(child.create_source_clip(trimmed.slot_id, start=0, length=2))
                 layer.segment.components.append(f.create.Filler("sound", 1))
                 layer.segment.components.append(child.create_source_clip(trimmed.slot_id, start=3, length=2))
                 layer.segment.length = 6 if issue == "bad_nested_length" else 5
+                if issue == "nested_rate":
+                    layer.edit_rate = 96000
+                    for idx, sub in enumerate(layer.segment.components):
+                        sub.length *= 2
+                        if idx != 1:
+                            sub.start *= 2
+                            sub["ChannelIDs"].value = [2, 1]
+                    layer.segment.length = 10
             else:
                 layer.segment = ref
             if issue == "nested_cycle":
@@ -270,6 +281,8 @@ class RoundTrip(unittest.TestCase):
                     self.verify(Path(directory), linked, 2, width, riff=floating, form="reversed")
             with self.subTest(linked=linked, sequence=True), tempfile.TemporaryDirectory() as directory:
                 self.verify(Path(directory), linked, 2, 2, form="nested_sequence")
+            with self.subTest(linked=linked, nested_rate=True), tempfile.TemporaryDirectory() as directory:
+                self.verify(Path(directory), linked, 2, 2, form="nested_rate")
             for form in ("aiff", "aifc"):
                 with self.subTest(linked=linked, form=form), tempfile.TemporaryDirectory() as directory:
                     self.verify(Path(directory), linked, 2, 2, form=form)
@@ -307,7 +320,7 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(report["timeline"], doc)
         self.assertEqual(doc["sample_rate"], 48000)
         self.assertEqual(doc["minimum_frames"], 9)
-        self.assertEqual(len(report["assets"]), 2 if form == "reversed" else 1)
+        self.assertEqual(len(report["assets"]), 2 if form in ("reversed", "nested_rate") else 1)
         self.assertIn("Video", str(report["warnings"]))
         if form:
             self.assertEqual((dest / report["assets"][0]["path"]).read_bytes(), audio)
@@ -323,7 +336,7 @@ class RoundTrip(unittest.TestCase):
             self.assertIn("split stereo", str(report["warnings"]))
         self.assertEqual([t["name"] for t in doc["tracks"]], ["Chœur", "Double"])
         events = [(3, 2 + trimmed, 3), (6, 1 + trimmed, 1)]
-        if form == "nested_sequence":
+        if form in ("nested_sequence", "nested_rate"):
             events = [(3, 3, 1), (5, 5, 1), (6, 2, 1)]
         self.assertEqual([(c["start"], c["offset"], c["frames"])
                           for c in doc["tracks"][0]["clips"]], events)
@@ -344,8 +357,10 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(samples, [(lft / 16, rgt / 16) for lft, rgt in pairs])
             return
         expected = [3, 4, 5, 10, 5, 6, 3, 0, 0] if trimmed else [2, 3, 4, 8, 4, 5, 2, 0, 0]
-        if form == "nested_sequence":
+        if form in ("nested_sequence", "nested_rate"):
             expected = [3, 4, 0, 10, 0, 6, 3, 0, 0]
+            if form == "nested_rate":
+                expected = [-x for x in expected]
         self.assertEqual(samples, [(v / 16, (v if channels == 1 else -v) / 16)
                                    for v in expected])
 
@@ -360,7 +375,7 @@ class RoundTrip(unittest.TestCase):
             ("orphan", "top-level timeline"), ("orphan_subclip", "top-level timeline"),
             ("multiple", "multiple AAF audio compositions"),
             ("disconnected", "disconnected timeline"), ("two_roots", "multiple AAF"),
-            ("nested_cycle", "cyclic AAF"), ("bad_nested_length", "nested AAF"),
+            ("nested_cycle", "cyclic AAF"), ("sequence_cycle", "cyclic AAF"), ("bad_nested_length", "nested AAF"),
             ("chain_range", "exceeds source slot"), ("cycle", "cyclic AAF source"),
             ("fade", "clip fades"), ("rate", "mixed AAF edit rates"),
             ("fractional_start", "fractional"), ("fractional_trim", "fractional"),
