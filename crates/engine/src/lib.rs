@@ -817,7 +817,7 @@ impl Session {
         all.any(|i| i.outside.is_some())
     }
     /// What clicks follow, where there are any.
-    fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<(u64, bool)>> {
+    fn beats(&self, score: &midi::Score, end: u64) -> Result<Vec<midi::ClickSpot>> {
         match self.has_clicks() {
             true => score.beats(self, end),
             false => Ok(vec![]),
