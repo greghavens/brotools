@@ -86,6 +86,8 @@ fn moddelay_link_follows_either_knob_and_restores_the_right_lane() -> Result<()>
             .find(|p| p.id == id)
             .unwrap()
     };
+    assert_eq!(spec("moddelay").unwrap().params[23].id, "link");
+    assert_eq!(echo.value(param("link")), 0.);
     for (id, v) in [
         ("r_delay", 50.),
         ("r_gain", -6.),
@@ -122,6 +124,14 @@ fn moddelay_link_follows_either_knob_and_restores_the_right_lane() -> Result<()>
     own.turn(param("link"), 0.);
     assert_eq!(own.moves, echo.moves);
     assert_eq!(own.value(param("r_delay")), 50.);
+    let path = dir.path().join("unlinked.brotools");
+    doc.save_new(&path)?;
+    let doc = Session::load(&path)?;
+    let saved = &doc.tracks[0].inserts[0];
+    assert_eq!(saved.moves, echo.moves);
+    assert_eq!(saved.value(param("link")), 0.);
+    assert_eq!(saved.value(param("l_delay")), 100.);
+    assert_eq!(saved.value(param("r_delay")), 50.);
     let apart = play(&doc, &path, 0, 6000, 77)?;
     near(apart[0][1], right, 1e-5);
     near(apart[2000][1], 0., 1e-5);
