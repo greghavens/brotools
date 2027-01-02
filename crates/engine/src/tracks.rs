@@ -6,6 +6,8 @@ use std::{borrow::Cow, collections::BTreeSet};
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrackProps {
+    #[serde(skip_serializing_if = "crate::saturation::Channel::is_plain")]
+    pub saturation: crate::saturation::Channel,
     /// The track is a folder. As an auxiliary it also routes audio.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<Folder>,
@@ -287,6 +289,7 @@ impl TrackProps {
     fn is_silent(&self) -> bool {
         *self
             == Self {
+                saturation: self.saturation,
                 color: self.color,
                 comments: self.comments.clone(),
                 delay: self.delay,
