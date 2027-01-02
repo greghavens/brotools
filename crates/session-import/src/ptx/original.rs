@@ -390,7 +390,12 @@ impl Original {
                 .filter(|e| e.meta == Some(47))
                 .cloned()
                 .ok_or("missing MIDI end")?;
-            end.tick = end.tick.max(events.last().map_or(0, |e| e.tick));
+            // PTX import ends each sheet on its last event. A later tempo
+            // change belongs to the conductor, never to the exchanged take.
+            if end.tick != other.events.iter().rev().nth(1).map_or(0, |e| e.tick) {
+                return Err("a custom MIDI end cannot be exchanged".into());
+            }
+            end.tick = events.last().map_or(0, |e| e.tick);
             events.push(end);
             Ok(Arc::new(events))
         };
