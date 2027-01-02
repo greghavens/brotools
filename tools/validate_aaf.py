@@ -519,12 +519,14 @@ def wide_fixture(root, linked, width, issue=None):
                 if issue == "inner_width" and i == 1:
                     order = order[:2]
                 event["MonoSourceSlotIDs"].value = order
-                if i == 0 and issue in ("inner_silence", "inner_cut", "inner_change"):
+                if i == 0 and issue in ("inner_silence", "inner_cut", "inner_change", "inner_alias"):
                     event.length = 6
                     layer.segment.components.append(event)
                     rest = f.create.Filler("sound", 4)
                     if issue != "inner_silence":
-                        order = ids if issue == "inner_cut" else ids[:2]
+                        order = ids[:2] if issue == "inner_change" else ids
+                        if issue == "inner_alias":
+                            order = [ids[0], ids[1], ids[0]]
                         rest = master.create_source_clip(order[0], start=8, length=4)
                         rest["MonoSourceSlotIDs"].value = order
                     layer.segment.components.append(rest)
@@ -757,7 +759,7 @@ class RoundTrip(unittest.TestCase):
         for issue in ("duplicate", "zero", "conflict", "width", "shared", "stereo", "nine",
                       "file_ids", "file_slots", "nested_same", "nested_fraction", "nested_fragment",
                       "nested_map", "nested_group", "nested_gap", "inner_map", "inner_group", "inner_width",
-                      "inner_silence", "inner_change", "inner_wide"):
+                      "inner_silence", "inner_change", "inner_alias", "inner_wide"):
             with self.subTest(issue=issue), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 source = wide_fixture(root, True, 9 if issue == "nine" else 3, issue)
