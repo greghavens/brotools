@@ -67,7 +67,9 @@ impl Studio {
     pub(super) fn count_field(&mut self, ui: &mut egui::Ui, place: Rect, bars: &Shown) {
         let on = self.count.on;
         let press = ui.interact(place, ui.id().with(TOLD), egui::Sense::click());
-        press.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, TOLD));
+        super::skin::describe(&press, || {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, TOLD)
+        });
         if on {
             let name = Rect::from_min_max(place.min, pos2(place.left() + 60., place.bottom()));
             ui.painter().rect_filled(name, 2., arm::GREEN);
