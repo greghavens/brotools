@@ -250,6 +250,26 @@ fn overwrite_print_keeps_original_and_undo_plays_the_backup() {
     assert_eq!(std::fs::read(file).unwrap(), second);
 }
 #[test]
+fn offline_placement_is_undoable() -> Result<()> {
+    use brotools_engine::audiosuite::Command;
+    for (command, playlist) in [(Command::Reverse, true), (Command::RemoveDc, false)] {
+        let mut rig = Rig::new("trim");
+        let before = rig.studio.doc.clone();
+        rig.select(100..900);
+        rig.studio.print_command(command, playlist)?;
+        rig.wait();
+        assert_eq!(rig.studio.history.done(), 1, "{}", rig.studio.status);
+        let after = rig.studio.doc.as_ref().unwrap();
+        assert_eq!(after.tracks != before.as_ref().unwrap().tracks, playlist);
+        if !playlist {
+            assert_eq!(after.loose.len(), 1);
+        }
+        rig.studio.action(Action::Undo(false));
+        assert_eq!(rig.studio.doc, before);
+    }
+    Ok(())
+}
+#[test]
 fn the_popups_choose_one_long_file() {
     let mut rig = Rig::new("trim");
     rig.select(0..30_000);
