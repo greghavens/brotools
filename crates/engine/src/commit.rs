@@ -83,6 +83,30 @@ impl Track {
             })
     }
 
+    /// A split can isolate a static send. Its separate master output
+    /// stays live on the source and is diverted away during each print.
+    fn simple_split_feed(&self, bus: &Track) -> bool {
+        match self.routing.sends.as_slice() {
+            [] => true,
+            [send] => {
+                self.routing.output.is_none()
+                    && bus.routing.output.is_none()
+                    && send.bus == bus.name
+                    && !send.rides()
+                    && send.surround.is_none()
+                    && send.still.is_none()
+                    && send.suspended.is_empty()
+                    && self.routing.pair.is_none()
+                    && self.take.is_none()
+                    && self.props.groups.is_empty()
+                    && self.props.within.is_none()
+                    && self.props.elastic.is_none()
+                    && self.input.is_none()
+                    && !self.props.input_only.0
+            }
+            _ => false,
+        }
+    }
     /// A strip of its own that keeps what the render left out.
     fn committed(&self, name: String, options: &Commit, inserts: usize, clips: Vec<Clip>) -> Self {
         let mut track = self.clone();
@@ -225,7 +249,7 @@ impl Session {
                     > limit
                 || job.split
                     && (t.kind() != crate::Kind::Audio
-                        || !t.routing.sends.is_empty()
+                        || !t.simple_split_feed(bus)
                         || t.clips.is_empty()
                         || self.source(i).is_err()
                         || self.grouping.saturation.active(t)
@@ -246,7 +270,7 @@ impl Session {
         }
         Some(offsets)
     }
-    /// One complete bus with simple direct inputs. No automatic change to
+    /// One complete bus with simple inputs. No automatic change to
     /// the number of tracks in an ordinary commit.
     fn split_offsets(&self, options: &Commit) -> Option<BTreeSet<i64>> {
         let &i = options.tracks.first()?;
@@ -329,7 +353,7 @@ impl Session {
     ) -> Result<Committed> {
         let offsets = self
             .split_offsets(options)
-            .ok_or("Select a whole static stereo bus with different direct audio input offsets")?;
+            .ok_or("Select a whole static stereo bus with different audio input offsets")?;
         self.commit_jobs(
             project,
             pool,

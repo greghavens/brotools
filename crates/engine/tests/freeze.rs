@@ -2237,6 +2237,87 @@ fn split_commit_keeps_mixed_input_delays_across_loop_turns() -> Result<()> {
 }
 
 #[test]
+fn split_commit_isolates_static_sends_and_keeps_the_master_feed() -> Result<()> {
+    for (pre, mute, offset, other, source) in [
+        (true, true, 100, -50, CommitSource::Mute),
+        (true, false, -75, 100, CommitSource::Inactive),
+        (false, false, 100, 0, CommitSource::HideInactive),
+    ] {
+        let mut b = Bench::new(48000, &[("Dry", 1), ("Direct", 2)])?;
+        let mut feed = send("Bus", 0.63, pre);
+        feed.pan = Some(Pan {
+            left: 0.5,
+            right: None,
+            center: -3.,
+        });
+        let t = &mut b.doc.tracks[0];
+        t.routing.sends.push(feed);
+        t.mute = mute;
+        t.gain = 0.45;
+        t.clips[0].start = 3000;
+        t.props.delay.offset = offset;
+        b.doc.tracks[1].routing.output = Some("Bus".into());
+        b.doc.tracks[1].clips[0].start = 5100;
+        b.doc.tracks[1].props.delay.offset = other;
+        let mut bus = Track::auxiliary("Bus".into());
+        bus.gain = 0.8;
+        b.doc.tracks.push(bus);
+        let options = Commit {
+            source,
+            ..plain([2])
+        };
+        assert_eq!(b.doc.split_commit_count(&options), Some(2));
+        let clean = b.doc.clone();
+        b.doc.tracks[0].routing.sends[0].gain_points = line(&[(0, 0.5), (9600, 1.)]);
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = clean.clone();
+        b.doc.tracks[0].routing.sends[0].trim_points = line(&[(0, 0.5)]);
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = clean.clone();
+        b.doc.tracks[0].routing.sends.push(send("Bus", 1., true));
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = clean.clone();
+        b.doc.tracks[0].props.delay.offset_off = true;
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = clean.clone();
+        b.doc.tracks[0].routing.output = Some("Bus".into());
+        assert_eq!(b.doc.split_commit_count(&options), None);
+        b.doc = clean;
+        let live = b.play(1.2)?;
+        let loops = heard_in_loop(&b)?;
+        let after_seek = |b: &Bench| -> Result<Vec<Frame>> {
+            let mut player = b.doc.prepare(&b.project)?;
+            player.play();
+            player.render(&mut [[0.; 2]; 512]);
+            player.seek(12_345);
+            let late = player.latency();
+            let mut out = vec![[0.; 2]; 1024 + late];
+            player.render(&mut out);
+            Ok(out.split_off(late))
+        };
+        let sought = after_seek(&b)?;
+        assert!(sought.iter().flatten().any(|s| s.abs() > 0.01));
+        // Before the direct track starts, even a muted pre-fader
+        // source must reach the bus with its own pan.
+        assert!(live[3200..4900].iter().any(|x| x[1].abs() > 0.01));
+        let made = b.doc.commit_split_offsets(
+            &b.project,
+            &mut b.pool,
+            &options,
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        assert_eq!(made.tracks.len(), 2);
+        b.doc = serde_json::from_slice(&serde_json::to_vec(&b.doc)?)?;
+        assert!(b.doc.tracks[0].routing.output.is_none());
+        assert_eq!(b.doc.tracks[0].routing.sends.len(), 1);
+        alike(&sought, &after_seek(&b)?);
+        alike(&live, &b.play(1.2)?);
+        alike(&loops, &heard_in_loop(&b)?);
+    }
+    Ok(())
+}
+#[test]
 fn split_commit_refuses_processing_and_partial_selections_before_render() -> Result<()> {
     let mut b = Bench::new(48_000, &[("A", 1), ("B", 1)])?;
     for t in &mut b.doc.tracks {
