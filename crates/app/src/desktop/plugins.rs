@@ -99,7 +99,7 @@ impl HostedEdit {
         player.latency() == self.delay
             && self.effects.iter().all(RetainedEffect::independent)
             && self.pair.as_ref().is_none_or(|pair| {
-                player.repeats().is_none()
+                player.aligned_scalar_path(pair.track, pair.delay)
                     && pair.matches(&pair.running)
                     && pair.matches(&player.controls())
             })
@@ -114,6 +114,7 @@ impl HostedEdit {
 /// the control thread, including the outgoing one after preparation.
 struct ScalarPair {
     track: usize,
+    delay: usize,
     first: usize,
     running: brotools_engine::plugins::Controls,
     settings: [Insert; 2],
@@ -126,7 +127,8 @@ impl ScalarPair {
         else {
             return false;
         };
-        a.fixed_scalar(&self.settings[0]) && b.fixed_scalar(&self.settings[1])
+        a.fixed_scalar_at(&self.settings[0], self.delay)
+            && b.fixed_scalar_at(&self.settings[1], self.delay)
     }
 }
 
@@ -860,7 +862,9 @@ impl Studio {
                     return None;
                 }
                 if old.len() == 2 || old.first().is_some_and(Insert::is_ridden) {
-                    if play.linear_delay != Some(delay)
+                    // A moving Trim's read tick is copied at entry. A pad
+                    // after it would still contain the wrong history.
+                    if (old.len() == 1 && play.linear_delay != Some(delay))
                         || self.looped(self.cursor).is_some()
                         || t.props.automation.mode != brotools_engine::AutomationMode::Read
                         || after.props.automation.mode != brotools_engine::AutomationMode::Read
@@ -874,6 +878,7 @@ impl Studio {
                     if let [a, b] = old {
                         let pair = Box::new(ScalarPair {
                             track: n,
+                            delay,
                             first: count,
                             running: play.inserts.clone(),
                             settings: [a.clone(), b.clone()],
@@ -898,6 +903,11 @@ impl Studio {
                 }
                 changed = true;
             }
+        }
+        // A fixed pair can be on either path. Compare the outgoing
+        // mix with the maximum after checking both hosted prefixes.
+        if chain.pair.is_some() && play.linear_delay != Some(chain.delay) {
+            return None;
         }
         changed.then_some(chain)
     }

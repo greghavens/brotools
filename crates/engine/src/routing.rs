@@ -796,6 +796,29 @@ impl Session {
     }
 }
 impl crate::Player {
+    /// Validate the shorter path on the control thread. The replacement
+    /// warms for the whole mix delay, including this strip's master pad.
+    pub fn aligned_scalar_path(&self, track: usize, input_delay: usize) -> bool {
+        let Some(graph) = &self.graph else {
+            return false;
+        };
+        let Some(node) = graph.nodes.get(track) else {
+            return false;
+        };
+        let Some(pad) = &node.master else {
+            return false;
+        };
+        self.repeat.is_none()
+            && graph.latency > 0
+            && graph.offsets.get(track) == Some(&0)
+            && graph.late.get(track) == Some(&input_delay)
+            && graph.waits.get(track) == Some(&pad.len())
+            && input_delay.checked_add(pad.len()) == Some(graph.latency)
+            && node.entry.is_empty()
+            && node.edges.is_empty()
+            && node.exit.is_none()
+            && node.saturation.is_none()
+    }
     /// On the control thread, select one unchanged read-mode Trim on a
     /// longest path. A downstream delay could already contain audio
     /// processed before the replacement inherits the original read tick.
