@@ -400,6 +400,35 @@ impl AudioSuite {
             self.render_into(&folder, &doc, project, pool, target, progress)
         })
     }
+    /// Keep these prints together so a future overwrite can exchange
+    /// every member at once without moving unrelated session files.
+    pub fn render_set(
+        &self,
+        doc: &Session,
+        project: &Path,
+        pool: &mut MediaPool,
+        target: &Target,
+        progress: &Progress,
+    ) -> Result<(Session, Vec<PathBuf>)> {
+        if project.as_os_str().is_empty()
+            || self.pass != Pass::ClipByClip
+            || self.files != Files::Individual
+        {
+            return Err("Save first, then render individual clips".into());
+        }
+        let doc = prepared(doc, target)?;
+        let folder = tempfile::Builder::new()
+            .prefix("AudioSuite-")
+            .tempdir_in(parent(project).canonicalize()?)?
+            .keep();
+        let result = super::render::whole(None, || {
+            self.render_into(&folder, &doc, project, pool, target, progress)
+        });
+        if !result.as_ref().is_ok_and(|(_, files)| !files.is_empty()) {
+            let _ = std::fs::remove_dir(&folder);
+        }
+        result
+    }
     fn render_into(
         &self,
         folder: &Path,
