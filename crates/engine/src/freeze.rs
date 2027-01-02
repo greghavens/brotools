@@ -256,12 +256,25 @@ impl Session {
             || aux.kind() != Kind::Auxiliary
             || !simple(bus, aux)
             || !aux.routing.sends.is_empty()
-            || aux.routing.output.is_some()
             || aux.pan.is_some_and(|p| p.right.is_none())
             || !aux.clips.is_empty()
             || aux.inserts.iter().any(|s| s.key.is_some())
         {
             return None;
+        }
+        // Both input-only operations leave the selected bus and all its
+        // output processing intact. Its immediate destination can be a
+        // live stereo return as well as the main mix.
+        if let Some(name) = &aux.routing.output {
+            let out = self.tracks.iter().position(|t| &t.name == name)?;
+            let destination = self.source(out).ok()?;
+            if out == bus
+                || destination.kind() != Kind::Auxiliary
+                || !simple(out, destination)
+                || destination.pan.is_some_and(|p| p.right.is_none())
+            {
+                return None;
+            }
         }
         if !self.mixed_offset_buses().contains(&bus) {
             return None;
