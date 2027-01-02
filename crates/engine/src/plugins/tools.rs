@@ -231,9 +231,12 @@ impl Process for Fold {
     // per side: level, mute, invert; output
     fn set(&mut self, p: &[f32]) {
         self.sides = [0, 3].map(|i| {
-            let sign = if p[i + 2] > 0.5 { -1. } else { 1. };
-            let open = if p[i + 1] > 0.5 { 0. } else { sign };
-            gain(f64::from(p[i]) + f64::from(p[6])) * open
+            super::downmix::Trim {
+                level: p[i],
+                mute: p[i + 1] > 0.5,
+                invert: p[i + 2] > 0.5,
+            }
+            .scale(p[6])
         });
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
