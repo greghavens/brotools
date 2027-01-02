@@ -251,7 +251,9 @@ impl What {
             Self::Room(_, Axis::Object) => {
                 return if spot >= 0.5 { "Object" } else { "Bus" }.into();
             }
-            Self::Room(_, Axis::Yaw | Axis::Roll) => return format!("{:.0}°", 360. * spot - 180.),
+            Self::Room(_, Axis::Yaw | Axis::Roll | Axis::Pitch) => {
+                return format!("{:.0}°", 360. * spot - 180.);
+            }
             Self::Room(_, Axis::Front) => return tracks::pan_text(1. - 2. * spot),
             Self::Room(_, a) if a == Axis::Depth || a.channel_offset() => {
                 return format!("{:.0} %", 200. * spot - 100.);
