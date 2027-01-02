@@ -706,13 +706,16 @@ def note_track(name, clips, join=False):
                 midi=dict(format=1, ppq=960, events=events))
 
 
-def side_levels(curve, volume, side):
-    """Multiply two piecewise linear controls only where the result is linear."""
+def side_levels(curve, volume, side, budget=None):
+    """Represent volume times side attenuation on the sample grid."""
     times = sorted({point["frame"] for points in (curve, volume) for point in points})
     pan = level = 0
     out = []
 
     def push(frame, gain, step):
+        if budget is not None:
+            require(budget[0] > 0, "sampled stereo curves exceed 250000 points")
+            budget[0] -= 1
         out.append(dict(frame=frame, gain=gain, step=step))
 
     def value(points, index, key, frame):
@@ -746,8 +749,12 @@ def side_levels(curve, volume, side):
         last = end - 1
         a, b = factors(frame)
         c, d = factors(last)
-        require(last - frame < 2 or a == c or b == d,
-                "print overlapping linear volume and balance ramps before splitting")
+        if last - frame >= 2 and a != c and b != d:
+            require(budget is not None, "overlapping ramps require --sample-balance")
+            require(end - frame <= budget[0], "sampled stereo curves exceed 250000 points")
+            for sample_frame in range(frame, end):
+                push(sample_frame, product(sample_frame), True)
+            continue
         if frame == last or (a == c and b == d):
             push(frame, start, True)
         else:
@@ -757,9 +764,10 @@ def side_levels(curve, volume, side):
     return out
 
 
-def split_sides(tracks):
+def split_sides(tracks, sample_balance=False):
     """Expand a stereo balance into isolated sides without altering the WAV."""
     out, names = [], set()
+    budget = [250000] if sample_balance else None
     for track in tracks:
         if "balance_points" not in track:
             unique(track["name"], names)
@@ -775,8 +783,14 @@ def split_sides(tracks):
                     # Both gains have a corner at the crossing, even when
                     # neither endpoint is centered.
                     frame = prev["frame"] + (point["frame"] - prev["frame"]) * a / (a - b)
-                    require(frame.denominator == 1, "balance crosses center between samples")
-                    curve.append(dict(frame=int(frame), balance=0, step=False))
+                    if frame.denominator == 1:
+                        curve.append(dict(frame=int(frame), balance=0, step=False))
+                    else:
+                        require(sample_balance, "balance crosses center between samples")
+                        for at in (math.floor(frame), math.ceil(frame)):
+                            if prev["frame"] < at < point["frame"]:
+                                ratio = Fraction(at - prev["frame"], point["frame"] - prev["frame"])
+                                curve.append(dict(frame=at, balance=float(a + ratio * (b - a)), step=False))
             curve.append(point)
         for channel, suffix in enumerate((" L", " R")):
             name = track["name"] + suffix
@@ -785,8 +799,9 @@ def split_sides(tracks):
             gain = track["gain"]
             points = [dict(frame=p["frame"], step=p["step"],
                            gain=gain * (1 + min(0, side * p["balance"]))) for p in curve]
-            if "gain_points" in track:
-                points = side_levels(curve, track["gain_points"], side)
+            if "gain_points" in track or sample_balance:
+                volume = track.get("gain_points", [dict(frame=0, gain=gain, step=True)])
+                points = side_levels(curve, volume, side, budget)
             clips = [dict(c, props=dict(channel=channel)) for c in track["clips"]]
             out.append(dict(track, name=name, clips=clips, gain_points=points,
                             gain=gain * (1 + min(0, side * track["balance"])), balance=side))
@@ -832,8 +847,9 @@ def join_panned_tracks(tracks, requested):
 
 
 def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=False,
-           split_balance=False, native_ids=False, join_panners=()):
+           split_balance=False, native_ids=False, join_panners=(), sample_balance=False):
     """Only create a new directory. Never extract archive paths directly."""
+    split_balance = split_balance or sample_balance
     with ZipFile(src) as archive:
         entries = set(archive.namelist())
         require(len(entries) == len(archive.infolist()) <= MAX_TRACKS * (11 if vst3 else 1) + 2, "unexpected entries")
@@ -924,7 +940,7 @@ def unpack(src, dest, timeline=False, join_notes=False, vst3=False, mono_pan=Fal
                 if join_panners:
                     tracks = doc["tracks"] = join_panned_tracks(tracks, join_panners)
                 if split_balance:
-                    doc["tracks"] = split_sides(tracks)
+                    doc["tracks"] = split_sides(tracks, sample_balance)
                 project.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
                 files = [asset[0] for asset in assets.values()] + [project]
             require(not entries, "unexpected media or data")
@@ -954,6 +970,8 @@ if __name__ == "__main__":
                           help="restore instance numbers only from your own unmodified VST3 export")
     timeline.add_argument("--split-balance", action="store_true",
                           help="convert stereo Pan curves into separate left and right gain lanes")
+    timeline.add_argument("--sample-balance", action="store_true",
+                          help="split balance with sample-accurate overlapping volume ramps (250000 points total)")
     timeline.add_argument("--join-panners", action="append", metavar="NAME", default=[],
                           help="join adjacent NAME L and NAME R mono panners into NAME (repeatable)")
     timeline.add_argument("--join-notes", action="store_true",
@@ -977,7 +995,7 @@ if __name__ == "__main__":
             for file in unpack(args.project, args.folder, args.action == "timeline",
                                getattr(args, "join_notes", False), getattr(args, "vst3", False),
                                getattr(args, "mono_pan", False), getattr(args, "split_balance", False), getattr(args, "native_ids", False),
-                               getattr(args, "join_panners", ())):
+                               getattr(args, "join_panners", ()), getattr(args, "sample_balance", False)):
                 print(file)
     except (OSError, ValueError, TypeError, AttributeError, RecursionError, KeyError, ET.ParseError, struct.error, BadZipFile, RuntimeError) as error:
         parser.error(f"cannot transfer these stems ({error})")
