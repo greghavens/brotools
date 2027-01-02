@@ -521,6 +521,12 @@ fn punch_live_pitch() -> Result<()> {
         &Default::default(),
         &Default::default(),
     )?;
+    let stretch = &live.tracks[1].clips[0];
+    let warp = stretch.props.warp.as_ref().unwrap();
+    assert!(warp.live.is_some());
+    assert_eq!(warp.media, source.media);
+    assert_eq!(warp.sha256, source.sha256);
+    assert_eq!(stretch.frames, source.frames + 3000);
     let mut printed = live.clone();
     printed.stretch_live(&tracks, false)?;
     let files = printed.process_clips(
