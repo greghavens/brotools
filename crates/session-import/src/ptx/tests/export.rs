@@ -1783,6 +1783,57 @@ fn instrument_tracks_go_along_in_an_export() {
         let pedal = events.iter().find(|e| e.status >> 4 == 11).unwrap();
         assert_eq!(score.frame_at_tick(pedal.tick).unwrap(), 24_001);
     }
+    // No rate-dependent tempo table is needed for a redundant map.
+    let mut steady = now.clone();
+    steady.tracks[1].clips.clear();
+    let song = Arc::make_mut(steady.song.as_mut().unwrap());
+    song.start = 0;
+    song.events = vec![tempo(0, 500_000), tempo(720, 500_000), tempo(1440, 500_000)];
+    let events = Arc::make_mut(&mut steady.tracks[0].midi.as_mut().unwrap().events);
+    events[5].tick = 1440;
+    events.last_mut().unwrap().tick = 2880;
+    for rate in [44_100, 96_000] {
+        steady.sample_rate = rate;
+        let target = dir.path().join(format!("Default{rate}"));
+        let made =
+            as_built(|| export(&steady, (&project, &MediaPool::default()), &target)).unwrap();
+        assert!(
+            made.missing.iter().any(|(name, issues)| name == "Session"
+                && issues.iter().any(|s| s.contains("Repeated 120 BPM"))),
+            "{:?}",
+            made.missing
+        );
+        let path = made.finish().unwrap();
+        let doc = Document::decode(&fs::read(&path).unwrap()).unwrap();
+        assert!(doc.tempos.is_empty());
+        let back = open(&path, &Choices::default()).unwrap().session;
+        assert_eq!(back.sample_rate, rate);
+        assert_eq!(timed(&back), timed(&steady));
+        let clock = brotools_engine::midi::Score::compile(&back).unwrap();
+        let keys = back.tracks.iter().find(|t| t.name == "Keys").unwrap();
+        let end = keys.midi.as_ref().unwrap().events.last().unwrap();
+        assert_eq!(clock.frame_at_tick(end.tick).unwrap(), 3 * u64::from(rate));
+        assert_eq!(clock.tempo_events(), [(0, 0, 500_000)]);
+    }
+    for reason in ["different tempo", "continuous", "long end", "off grid"] {
+        let mut refused = steady.clone();
+        let events = Arc::make_mut(&mut refused.tracks[0].midi.as_mut().unwrap().events);
+        match reason {
+            "long end" => events.last_mut().unwrap().tick += 3,
+            "off grid" => events[5].tick += 1,
+            _ => {
+                Arc::make_mut(refused.song.as_mut().unwrap()).events[1] = tempo(720, 750_000);
+                if reason == "continuous" {
+                    refused.connect_tempo(0, true).unwrap();
+                }
+            }
+        }
+        let target = dir.path().join(reason);
+        let made = export(&refused, (&project, &MediaPool::default()), &target).unwrap();
+        assert!(made.missing.iter().any(|(name, _)| name == "Keys"));
+        let doc = Document::decode(&fs::read(made.finish().unwrap()).unwrap()).unwrap();
+        assert!(doc.midi_playlists.is_empty() && doc.midi_clips.is_empty());
+    }
     // A tempo map we cannot write would put the notes in the wrong place.
     now.sample_rate = 44_100;
     now.tracks[1].clips.clear();
