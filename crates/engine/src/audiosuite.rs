@@ -36,6 +36,57 @@ pub enum Command {
     RemoveDc,
     Invert,
     Duplicate,
+    Gain {
+        tenths: i16,
+    },
+    Normalize {
+        tenths: i16,
+        rms: bool,
+        linked: bool,
+    },
+}
+/// Magnitudes before any mixer processing. RMS includes selected silence.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Levels {
+    pub peak: f64,
+    squares: f64,
+    count: u64,
+}
+impl Levels {
+    fn add(&mut self, sample: f32) {
+        let x = f64::from(sample);
+        self.peak = self.peak.max(x.abs());
+        self.squares += x * x;
+        self.count += 1;
+    }
+    pub fn rms(self) -> f64 {
+        (self.squares / self.count.max(1) as f64).sqrt()
+    }
+    fn magnitude(self, rms: bool) -> f64 {
+        if rms { self.rms() } else { self.peak }
+    }
+    pub fn measure(
+        doc: &Session,
+        project: &Path,
+        pool: &mut MediaPool,
+        target: &Target,
+        progress: &Progress,
+    ) -> Result<Self> {
+        let job = Command::Duplicate.job();
+        let doc = prepared(doc, target)?;
+        super::render::whole(None, || {
+            let mut work = Work::new(&job, &doc, project, pool, target)?;
+            let lanes = work.lanes(&target.tracks)?;
+            work.measure(
+                &lanes,
+                &Share {
+                    progress,
+                    from: 0.,
+                    size: 1.,
+                },
+            )
+        })
+    }
 }
 impl Command {
     pub fn title(self) -> &'static str {
@@ -43,6 +94,8 @@ impl Command {
             Self::Reverse => "Reverse",
             Self::Invert => "Invert",
             Self::Duplicate => "Duplicate",
+            Self::Gain { .. } => "Gain",
+            Self::Normalize { .. } => "Normalize",
             Self::RemoveDc => "DC Offset Removal",
         }
     }
@@ -53,13 +106,39 @@ impl Command {
             ..AudioSuite::new("trim")
         }
     }
-    fn apply(self, audio: &mut [Frame]) {
+    fn apply(self, audio: &mut [Frame], linked: Option<Levels>) {
         match self {
             Self::Reverse => audio.reverse(),
             Self::Invert => audio
                 .iter_mut()
                 .for_each(|frame| *frame = frame.map(|x| -x)),
             Self::Duplicate => {}
+            Self::Gain { tenths } | Self::Normalize { tenths, .. } => {
+                let target = 10f64.powf(f64::from(tenths) / 200.);
+                let mut scales = [target; 2];
+                if let Self::Normalize { rms, .. } = self {
+                    for (channel, scale) in scales.iter_mut().enumerate() {
+                        let levels = linked.unwrap_or_else(|| {
+                            let mut levels = Levels::default();
+                            for frame in audio.iter() {
+                                levels.add(frame[channel]);
+                            }
+                            levels
+                        });
+                        let measured = levels.magnitude(rms);
+                        *scale = if measured == 0. {
+                            1.
+                        } else {
+                            target / measured
+                        };
+                    }
+                }
+                for frame in audio {
+                    for (x, scale) in frame.iter_mut().zip(scales) {
+                        *x = (f64::from(*x) * scale) as f32;
+                    }
+                }
+            }
             Self::RemoveDc if !audio.is_empty() => {
                 let mut means = [0f64; 2];
                 for frame in audio.iter() {
@@ -199,6 +278,8 @@ struct Room {
 }
 
 struct Work<'a> {
+    measuring: Option<Levels>,
+    linked: Option<Levels>,
     job: &'a AudioSuite,
     doc: &'a Session,
     project: &'a Path,
@@ -314,6 +395,16 @@ impl AudioSuite {
             progress,
             from: 0.,
             size: 1.,
+        };
+        let share = if matches!(
+            self.pass,
+            Pass::Offline(Command::Normalize { linked: true, .. })
+        ) {
+            let levels = work.measure(&lanes, &share.part(0, 2))?;
+            work.linked = Some(levels);
+            share.part(1, 2)
+        } else {
+            share
         };
         let mut next = doc.clone();
         let mut files = Vec::new();
@@ -681,6 +772,8 @@ impl<'a> Work<'a> {
             ring = (rack.tail() * f64::from(doc.sample_rate)).ceil() as u64;
         }
         Ok(Self {
+            measuring: None,
+            linked: None,
             job,
             doc,
             project,
@@ -885,6 +978,23 @@ impl<'a> Work<'a> {
             }
         }
         room
+    }
+    fn measure(&mut self, lanes: &[Lane], share: &Share<'_>) -> Result<Levels> {
+        self.measuring = Some(Levels::default());
+        for (n, lane) in lanes.iter().enumerate() {
+            let pieces = self.pieces(*lane)?;
+            self.together(
+                *lane,
+                &pieces,
+                Path::new(""),
+                &mut Vec::new(),
+                &share.part(n, lanes.len()),
+            )?;
+        }
+        share.at(1.)?;
+        self.measuring
+            .take()
+            .ok_or_else(|| "Missing measurement".into())
     }
     fn lane(
         &mut self,
@@ -1110,6 +1220,16 @@ impl<'a> Work<'a> {
             }
             sum
         };
+        if let Some(levels) = &mut self.measuring {
+            let stereo = matches!(lane, Lane::Pair(_)) || matches!(lane, Lane::Whole(_)) && wide;
+            for frame in sound {
+                levels.add(frame[0]);
+                if stereo {
+                    levels.add(frame[1]);
+                }
+            }
+            return Ok(vec![]);
+        }
         let slices = self.slices(pieces);
         let mut out = Vec::new();
         for (n, (_, side)) in sides.into_iter().enumerate() {
@@ -1183,7 +1303,9 @@ impl<'a> Work<'a> {
             }
         }
         if let Pass::Offline(command) = self.job.pass {
-            command.apply(&mut audio);
+            if self.measuring.is_none() {
+                command.apply(&mut audio, self.linked);
+            }
             share.at(1.)?;
             return Ok(audio);
         }

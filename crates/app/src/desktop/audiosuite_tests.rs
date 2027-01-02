@@ -250,6 +250,24 @@ fn overwrite_print_keeps_original_and_undo_plays_the_backup() {
     assert_eq!(std::fs::read(file).unwrap(), second);
 }
 #[test]
+fn peak_and_rms_search_leaves_the_session_alone() -> Result<()> {
+    let mut rig = Rig::new("trim");
+    rig.select(0..4800);
+    let before = rig.studio.doc.clone();
+    rig.studio.find_levels()?;
+    rig.wait();
+    assert!(
+        rig.studio.status.contains("peak -12.04 dBFS"),
+        "{}",
+        rig.studio.status
+    );
+    assert!(rig.studio.status.contains("RMS"));
+    assert_eq!(rig.studio.doc, before);
+    assert_eq!(rig.files(), ["Voice.wav"]);
+    assert_eq!(rig.studio.history.done(), 0);
+    Ok(())
+}
+#[test]
 fn offline_placement_is_undoable() -> Result<()> {
     use brotools_engine::audiosuite::Command;
     for (command, playlist) in [
