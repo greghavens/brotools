@@ -36,8 +36,44 @@ pub struct Alternate<'a> {
     session: &'a Session,
 }
 
-fn valid(c: &Clip) -> bool {
-    c.props.groups.is_empty() && c.props.warp.is_none() && c.frames > 0
+fn valid_side(c: &Clip, lane: &Track) -> bool {
+    c.props.groups.is_empty()
+        && c.frames > 0
+        && c.right.is_none()
+        && !c.holds_notes()
+        && compatible_warp(c, lane)
+}
+
+// A replacement must still be one editable pair. Matching cuts include
+// every recording that influenced analysis, in the original channel order.
+fn paired_warps([a, b]: [&Clip; 2]) -> bool {
+    match (a.props.warp.as_deref(), b.props.warp.as_deref()) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            a.offset == b.offset
+                && x.right.is_none()
+                && y.right.is_none()
+                && x.how == y.how
+                && x.live == y.live
+                && x.marks == y.marks
+                && x.handles() == y.handles()
+                && x.cents == y.cents
+                && x.formants == y.formants
+                && x.cuts == y.cuts
+                && (!x.cuts.is_empty() || x.media == y.media && x.sha256 == y.sha256)
+        }
+        _ => false,
+    }
+}
+
+fn complete_cuts(w: &Warp) -> bool {
+    if w.cuts.is_empty() {
+        return w.right.is_none();
+    }
+    let mut seen = std::collections::HashSet::new();
+    w.cuts.len() >= 2
+        && w.cut_files().all(|(path, _)| seen.insert(path))
+        && w.files().all(|own| w.cut_files().any(|cut| cut == own))
 }
 
 /// Each warp keeps its own recording and source coordinates.
@@ -45,8 +81,7 @@ fn valid(c: &Clip) -> bool {
 fn compatible_warp(c: &Clip, lane: &Track) -> bool {
     c.props.warp.as_ref().is_none_or(|w| {
         !c.holds_notes()
-            && c.props.groups.is_empty()
-            && w.cuts.is_empty()
+            && complete_cuts(w)
             && lane.props.elastic == Some(w.how)
             && w.live.is_some() == lane.props.real_time
             && (w.live.is_none()
@@ -118,6 +153,9 @@ impl Session {
             .ok_or("the linked tracks disagree on placement")?;
         let target = [left, right];
         let guides = [self.clip((left, at.1))?, self.clip((right, at.1))?];
+        if !paired_warps(guides) {
+            return Err("the linked warp settings or analysis channels disagree".into());
+        }
         for (t, guide) in target.into_iter().zip(guides) {
             let lane = &self.tracks[t];
             lane.thawed()?;
@@ -125,11 +163,9 @@ impl Session {
             if !self.is_shown(t)
                 || lane.kind() != Kind::Audio
                 || lane.take.is_none_or(|p| p.lane != 0)
-                || !valid(guide)
-                || guide.holds_notes()
-                || guide.right.is_some()
+                || !valid_side(guide, lane)
             {
-                return Err("choose a visible ungrouped linked pair on the main playlist without Elastic Audio".into());
+                return Err("choose a visible ungrouped linked pair on the main playlist with compatible Elastic Audio settings".into());
             }
         }
         let families = target.map(|t| self.playlists(t));
@@ -154,9 +190,8 @@ impl Session {
                 let eligible = |side: usize| {
                     let c = clips[side];
                     let guide = guides[side];
-                    valid(c)
-                        && !c.holds_notes()
-                        && c.right.is_none()
+                    valid_side(c, &self.tracks[target[side]])
+                        && c.props.warp.is_some() == guide.props.warp.is_some()
                         && c.frames == guide.frames
                         && rule.origin(guide, c)
                         && (!rule.rating
@@ -168,7 +203,8 @@ impl Session {
                                 .iter()
                                 .any(|p| related(&p.name, &c.listed_name())))
                 };
-                if !eligible(0)
+                if !paired_warps(clips)
+                    || !eligible(0)
                     || !eligible(1)
                     || (0..2).all(|side| clips[side].row() == guides[side].row())
                 {
@@ -361,6 +397,29 @@ impl Alternate<'_> {
                 .any(|c| c.overlaps(&(self.guide.end()..end)))
         {
             return Err("the longer take would overlap another clip".into());
+        }
+
+        // A live warp plays as far as its shortest analysis recording.
+        // Check all members before placing either side, even without fades.
+        if let Some(warp) = next.props.warp.as_deref().filter(|w| !w.cuts.is_empty()) {
+            let mut shortest = u64::MAX;
+            for (file, _) in warp.cut_files() {
+                let (spec, frames) = wav::inspect(&parent(project).join(file))?;
+                shortest = shortest.min(frames_at(
+                    frames,
+                    spec.sample_rate,
+                    self.session.sample_rate,
+                ));
+            }
+            if warp.live.is_some()
+                && next.file_length(shortest)?
+                    < next
+                        .offset
+                        .checked_add(next.frames)
+                        .ok_or("warp source offset overflow")?
+            {
+                return Err("the shared analysis recordings are too short".into());
+            }
         }
 
         if self
