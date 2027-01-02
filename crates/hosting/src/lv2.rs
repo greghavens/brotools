@@ -435,9 +435,24 @@ impl AssetBudget {
         Ok(Some(crate::scan::asset_hash(&mut file, size)?))
     }
 
-    // Only direct manifest declarations. Never follow seeAlso or a link to
-    // discover a sibling asset on behalf of a session. Verify the declaration
-    // before reading the payload, even for a state with a plausible digest.
+    fn metadata(&mut self, parent: &Path, bundle: &str, name: &str) -> Result<Option<String>> {
+        let Some((mut file, size)) = self.open(parent, &format!("{bundle}/{name}"))? else {
+            return Ok(None);
+        };
+        if size > BYTES {
+            return Ok(None);
+        }
+        let mut text = String::new();
+        if (&mut file).take(size).read_to_string(&mut text)? as u64 != size
+            || file.metadata()?.len() != size
+        {
+            return Err("LV2 preset declaration changed during verification".into());
+        }
+        Ok(Some(text))
+    }
+
+    // Only a direct state or one named preset sheet next to the manifest.
+    // The saved session supplies neither a sheet name nor a search path.
     fn sibling(&mut self, root: &Path, uri: &str, key: &str, path: &str) -> Result<Option<String>> {
         use sha2::{Digest, Sha256};
         let Some((bundle, relative)) = path.split_once('/') else {
@@ -452,27 +467,31 @@ impl AssetBudget {
             return Ok(None);
         }
         let parent = root.parent().ok_or("missing LV2 installation")?;
-        let Some((mut file, size)) = self.open(parent, &format!("{bundle}/manifest.ttl"))? else {
+        let Some(text) = self.metadata(parent, bundle, "manifest.ttl")? else {
             return Ok(None);
         };
-        if size > BYTES {
-            return Ok(None);
-        }
-        let mut text = String::new();
-        if (&mut file).take(size).read_to_string(&mut text)? as u64 != size
-            || file.metadata()?.len() != size
-        {
-            return Err("LV2 preset manifest changed during verification".into());
-        }
         let mut facts = Facts::default();
         facts.read("manifest.ttl", &text)?;
+        let mut hash = Sha256::new();
         if !declares(&facts, uri, key, relative) {
-            return Ok(None);
+            let Some((preset, name)) = preset_sheet(&facts, uri) else {
+                return Ok(None);
+            };
+            let Some(sheet) = self.metadata(parent, bundle, &name)? else {
+                return Ok(None);
+            };
+            let mut body = Facts::default();
+            body.read(&name, &sheet)?;
+            if !declares_state(&body, &preset, uri, key, relative, &name) {
+                return Ok(None);
+            }
+            // Leave direct manifest digests byte-compatible with older sessions.
+            hash.update((sheet.len() as u64).to_le_bytes());
+            hash.update(sheet.as_bytes());
         }
         let Some(asset) = self.digest(parent, path)? else {
             return Ok(None);
         };
-        let mut hash = Sha256::new();
         for field in [uri, key, path, &text, &asset] {
             hash.update((field.len() as u64).to_le_bytes());
             hash.update(field.as_bytes());
@@ -482,7 +501,7 @@ impl AssetBudget {
         ))
     }
 
-    /// Paths without a direct declaration and over-budget files remain local.
+    /// Paths without a verified declaration and over-budget files remain local.
     pub fn capture_preset(
         &mut self,
         folder: &Path,
@@ -585,28 +604,67 @@ fn absolute(mut full: PathBuf, relative: &str) -> Result<Vec<u8>> {
     Ok(std::ffi::CString::new(full.to_str().ok_or("invalid LV2 path")?)?.into_bytes_with_nul())
 }
 
-fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
-    fn only<'a>(mut values: impl Iterator<Item = &'a Term>) -> Option<&'a Term> {
-        let value = values.next()?;
-        values.next().is_none().then_some(value)
+const SEE_ALSO: &str = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
+const PRESET: &str = "http://lv2plug.in/ns/ext/presets#Preset";
+const STATE: &str = "http://lv2plug.in/ns/ext/state#state";
+
+fn single(mut values: impl Iterator<Item = &Term>) -> Option<&Term> {
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+fn applies(facts: &Facts, preset: &Term, uri: &str) -> bool {
+    matches!(single(facts.of(preset, &core("appliesTo"))), Some(Term::Name(n)) if &**n == uri)
+}
+
+fn preset_sheet(facts: &Facts, uri: &str) -> Option<(Term, std::sync::Arc<str>)> {
+    let mut candidates = facts
+        .all_of(PRESET)
+        .into_iter()
+        .filter(|subject| applies(facts, subject, uri));
+    let preset = candidates.next()?;
+    if candidates.next().is_some()
+        || !matches!(preset, Term::Name(_))
+        || facts.of(&preset, STATE).next().is_some()
+    {
+        return None;
     }
-    let applies = core("appliesTo");
-    let see = "http://www.w3.org/2000/01/rdf-schema#seeAlso";
-    let state = "http://lv2plug.in/ns/ext/state#state";
-    let presets = facts.all_of("http://lv2plug.in/ns/ext/presets#Preset");
-    presets.into_iter().any(|preset| {
-        if !matches!(only(facts.of(&preset, &applies)), Some(Term::Name(n)) if &**n == uri)
-            || facts.of(&preset, see).next().is_some()
-        {
-            return false;
-        }
-        let Some(node @ Term::Blank(_)) = only(facts.of(&preset, state)) else {
-            return false;
-        };
-        let value = only(facts.of(node, key));
-        matches!(value, Some(Term::Text(name, Literal::LocalPath(doc)))
-            if &**doc == "manifest.ttl" && &**name == path)
-    })
+    let Term::Name(name) = single(facts.of(&preset, SEE_ALSO))? else {
+        return None;
+    };
+    (direct(name, 255, 1)
+        && name.ends_with(".ttl")
+        && &**name != ".ttl"
+        && !name.eq_ignore_ascii_case("manifest.ttl"))
+    .then(|| (preset, name.clone()))
+}
+
+fn declares(facts: &Facts, uri: &str, key: &str, path: &str) -> bool {
+    facts
+        .all_of(PRESET)
+        .iter()
+        .any(|preset| declares_state(facts, preset, uri, key, path, "manifest.ttl"))
+}
+
+fn declares_state(
+    facts: &Facts,
+    preset: &Term,
+    uri: &str,
+    key: &str,
+    path: &str,
+    file: &str,
+) -> bool {
+    if !facts.is_a(preset, PRESET)
+        || !applies(facts, preset, uri)
+        || facts.of(preset, SEE_ALSO).next().is_some()
+    {
+        return false;
+    }
+    let Some(node @ Term::Blank(_)) = single(facts.of(preset, STATE)) else {
+        return false;
+    };
+    matches!(single(facts.of(node, key)), Some(Term::Text(name, Literal::LocalPath(doc)))
+        if &**doc == file && &**name == path)
 }
 
 #[test]
