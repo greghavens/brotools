@@ -206,6 +206,50 @@ fn a_render_is_one_step_and_leaves_the_source() {
     assert_eq!(rig.studio.doc.as_ref(), Some(&before));
 }
 #[test]
+fn overwrite_print_keeps_original_and_undo_plays_the_backup() {
+    let mut rig = Rig::new("trim");
+    rig.own().handle = 0.;
+    rig.studio.selection = Some((0, 0));
+    rig.own().overwrite = true;
+    rig.render();
+    assert_eq!(rig.files(), ["Voice.wav"]);
+    rig.own().overwrite = false;
+    rig.render();
+    let file = rig.dir.path().join("Voice-BroTrim_01.wav");
+    let first = std::fs::read(&file).unwrap();
+    rig.click(pos2(60., 46.));
+    rig.pick("overwrite files");
+    let p = &spec("trim").unwrap().params[0];
+    rig.own().job.insert.set(p, -6.);
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Cancel));
+    rig.render();
+    assert_eq!(std::fs::read(&file).unwrap(), first);
+    assert_eq!(rig.files().len(), 2);
+    assert_eq!(rig.studio.history.done(), 1);
+    picker::ANSWER.set(Some(rfd::MessageDialogResult::Yes));
+    rig.render();
+    let second = std::fs::read(&file).unwrap();
+    assert_ne!(
+        brotools_engine::sha256(&first),
+        brotools_engine::sha256(&second),
+        "{}",
+        rig.studio.status
+    );
+    assert_eq!(rig.files().len(), 3);
+    assert_eq!(rig.studio.history.done(), 2);
+    rig.studio.action(Action::Undo(false));
+    let media = |r: &Rig| {
+        r.dir
+            .path()
+            .join(&r.studio.doc.as_ref().unwrap().tracks[0].clips[0].media)
+    };
+    assert_ne!(media(&rig), file);
+    assert_eq!(std::fs::read(media(&rig)).unwrap(), first);
+    rig.studio.action(Action::Undo(true));
+    assert_eq!(media(&rig), file);
+    assert_eq!(std::fs::read(file).unwrap(), second);
+}
+#[test]
 fn the_popups_choose_one_long_file() {
     let mut rig = Rig::new("trim");
     rig.select(0..30_000);
