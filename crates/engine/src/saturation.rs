@@ -39,13 +39,13 @@ impl Master {
         Ok(())
     }
     pub(super) fn active(self, t: &Track) -> bool {
+        // Post-insert processing follows the remaining live slots.
+        let printed = t.routing.frozen && t.props.saturation.pre;
         self.enabled
             && !self.bypass
             && self.drive != 0
             && !t.props.saturation.bypass
-            // Pre-insert processing is already present in frozen audio.
-            // Post-insert processing follows the remaining live slots.
-            && !(t.routing.frozen && t.props.saturation.pre)
+            && !printed
             && !t.props.inactive
             && t.kind() == Kind::Audio
     }
