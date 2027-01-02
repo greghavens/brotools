@@ -1,6 +1,7 @@
 use super::{
     Frame, Process,
-    filter::{Cut, Line, gain, narrow, settle},
+    filter::{Cut, Line, gain, narrow, pole, settle},
+    harmonic::Noise,
 };
 use std::f64::consts::TAU;
 
@@ -288,8 +289,14 @@ pub struct Crush {
     clip: f64,
     smooth: Cut,
     filtered: bool,
+    follow: f64,
+    power: [f64; 2],
+    amount: f64,
+    seeds: [Noise; 2],
+    noise: [Noise; 2],
 }
 impl Crush {
+    const SEEDS: [Noise; 2] = [Noise::new(0x34f1_58ad), Noise::new(0x7c15_aabc)];
     pub fn new(rate: f64) -> Self {
         Self {
             rate,
@@ -301,11 +308,16 @@ impl Crush {
             clip: 0.,
             smooth: Cut::default(),
             filtered: false,
+            follow: 1. - pole(0.005, rate),
+            power: [0.; 2],
+            amount: 0.,
+            seeds: Self::SEEDS,
+            noise: Self::SEEDS,
         }
     }
 }
 impl Process for Crush {
-    // sample rate, bits, anti-alias, distortion, saturation
+    // sample rate, bits, anti-alias, distortion, saturation, noise
     fn set(&mut self, p: &[f32]) {
         self.step = (f64::from(p[0]) / self.rate).min(1.);
         self.levels = if p[1] >= 24. {
@@ -318,6 +330,8 @@ impl Process for Crush {
             .design(false, f64::from(p[0]) * 0.45, 4, self.rate);
         self.clip = f64::from(p[3]) / 100.;
         self.drive = f64::from(p[4]) / 100.;
+        // Uniform noise over [-1, 1] has a mean square of one third.
+        self.amount = f64::from(p[5]) * 3f64.sqrt() / 100.;
     }
     fn run(&mut self, audio: &mut [Frame], _: Option<&[Frame]>) -> f32 {
         for f in audio {
@@ -328,6 +342,8 @@ impl Process for Crush {
             }
             for (ch, x) in f.iter_mut().enumerate() {
                 let mut y = f64::from(*x);
+                let power = &mut self.power[ch];
+                *power = settle(*power + self.follow * (y * y - *power));
                 if self.filtered {
                     y = self.smooth.run(ch, y);
                 }
@@ -346,6 +362,9 @@ impl Process for Crush {
                     let top = 1. - self.clip * 0.9;
                     y = y.clamp(-top, top) / top;
                 }
+                if self.amount > 0. {
+                    y += self.noise[ch].next() * power.sqrt() * self.amount;
+                }
                 *x = narrow(y);
             }
         }
@@ -355,5 +374,14 @@ impl Process for Crush {
         self.hold = [0.; 2];
         self.clock = 1.;
         self.smooth.reset();
+        self.noise = self.seeds;
+        self.power = [0.; 2];
+    }
+    fn seat(&mut self, pair: usize) {
+        self.seeds = Self::SEEDS.map(|s| s.apart(pair as u32));
+        self.noise = self.seeds;
+    }
+    fn tail(&self) -> f64 {
+        if self.amount > 0. { 0.21 } else { 0. }
     }
 }
