@@ -679,8 +679,7 @@ impl Studio {
                         let first = (view.left() / width) as usize;
                         let end = ((view.right() / width).ceil() as usize).min(video.clips.len());
                         let paint = ui.painter_at(strip);
-                        for i in first..end {
-                            let shot = &video.clips[i];
+                        for (i, shot) in video.clips.iter().enumerate().take(end).skip(first) {
                             let r = Rect::from_min_size(
                                 strip.min + vec2(width * i as f32, 0.),
                                 vec2(width, height),
