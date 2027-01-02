@@ -26,7 +26,10 @@ impl HostedEdit {
             [effect] => {
                 effect.role() == Some(brotools_engine::plugins::Role::Audio)
                     && !effect.bypass
-                    && (effect.moves.is_empty() || (unchanged && effect.can_pass_trim_automation()))
+                    && (effect.moves.is_empty()
+                        || (unchanged
+                            && (effect.can_pass_trim_automation()
+                                || effect.can_pass_balance_automation())))
                     && effect.key.is_none()
                     && effect.foreign.is_none()
                     && effect.hardware.is_none()
@@ -43,7 +46,7 @@ impl HostedEdit {
                     ("trim", "balance") | ("balance", "trim")
                 ) && inserts.iter().all(|i| {
                     i.suspended.is_empty()
-                        && Self::suffix(std::slice::from_ref(i), name, rate, false)
+                        && Self::suffix(std::slice::from_ref(i), name, rate, i.plugin == "balance")
                 })
             }
             _ => false,
@@ -109,7 +112,7 @@ impl HostedEdit {
     }
 }
 
-/// Fixed scalars need no audio history. Validate both actual racks on
+/// These gains need no audio history. Validate both actual racks on
 /// the control thread, including the outgoing one after preparation.
 struct ScalarTail {
     track: usize,
@@ -129,7 +132,7 @@ impl ScalarTail {
         tail.len() == self.settings.len()
             && tail.iter().zip(&self.settings).all(|(slot, setting)| {
                 slot.as_ref()
-                    .is_some_and(|live| live.fixed_scalar_at(setting, self.delay))
+                    .is_some_and(|live| live.unchanged_scalar_at(setting, self.delay))
             })
     }
 }
@@ -858,8 +861,8 @@ impl Studio {
             }
             let delay = chain.retain(plugs, prefix)?;
             if same {
-                // Only a single Trim may carry automation. Balance alone
-                // or paired with Trim must stay fixed on both players.
+                // A moving Trim needs its own tick transfer. Balance can
+                // read Position directly, alone or beside a fixed Trim.
                 let scalar = match old {
                     [] => false,
                     [slot] if slot.plugin == "trim" => false,
