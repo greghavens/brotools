@@ -69,6 +69,8 @@ pub(super) struct Freezer {
     job: Option<Job>,
     /// The choices of the last dialogs.
     commit: Commit,
+    live_bus: Option<(Vec<usize>, usize)>,
+    inputs: bool,
     split_count: Option<usize>,
     split: bool,
     stereo_commit: Option<bool>,
@@ -102,6 +104,8 @@ impl Default for Freezer {
             pending: None,
             commit_selection: BTreeSet::new(),
             job: None,
+            live_bus: None,
+            inputs: false,
             split_count: None,
             split: false,
             stereo_commit: None,
@@ -826,6 +830,8 @@ impl Studio {
         let commit = &mut self.freezer.commit;
         (commit.tracks, commit.up_to) = (tracks, up_to);
         self.freezer.split = false;
+        self.freezer.inputs = false;
+        self.freezer.live_bus = self.doc.as_ref().and_then(|d| d.bus_input_commit(commit));
         self.freezer.split_count = self.doc.as_ref().and_then(|d| d.split_commit_count(commit));
         self.freezer.stereo_commit = self
             .doc
@@ -1094,6 +1100,7 @@ impl Studio {
             Dialog::Commit => self.freezer.commit_form(
                 ui,
                 (range.is_some(), aside, partial),
+                doc,
                 &mut ok,
                 &mut cancel,
             ),
@@ -1130,6 +1137,16 @@ impl Studio {
         let done = match dialog {
             Dialog::Commit if self.freezer.commit_selection != self.chosen() => {
                 Err("Selection changed. Start Commit again.".into())
+            }
+            Dialog::Commit if self.freezer.inputs && !self.freezer.edit => {
+                let options = self.freezer.commit.clone();
+                let Some((inputs, _)) = self.freezer.live_bus.clone() else {
+                    self.status = "Inputs changed. Start Commit again.".into();
+                    return;
+                };
+                self.render("Commit", move |doc, path, pool, reserved, watch| {
+                    doc.commit_bus_inputs(path, pool, &options, &inputs, reserved, watch)
+                })
             }
             Dialog::Commit if self.freezer.split && !self.freezer.edit => {
                 let options = self.freezer.commit.clone();
@@ -1379,6 +1396,7 @@ impl Freezer {
         &mut self,
         ui: &mut egui::Ui,
         (ranged, aside, partial): (bool, bool, bool),
+        doc: Option<&Session>,
         ok: &mut bool,
         cancel: &mut bool,
     ) {
@@ -1405,6 +1423,37 @@ impl Freezer {
                 &WHAT[..1 + usize::from(ranged)],
             );
         });
+        if !self.edit
+            && let (Some((inputs, count)), Some(doc)) = (&self.live_bus, doc)
+        {
+            ui.checkbox(
+                &mut self.inputs,
+                format!("Commit inputs · keep bus live ({count} tracks)"),
+            );
+            if self.inputs {
+                self.split = false;
+                ui.label("Print one stereo track per input offset. The bus keeps its inserts, automation and delay. Undo restores these routes together.");
+                egui::ScrollArea::vertical()
+                    .max_height(116.)
+                    .show(ui, |ui| {
+                        for &i in inputs {
+                            if let Some(t) = doc.tracks.get(i) {
+                                let action = if t.routing.output.is_some() {
+                                    "Make inactive"
+                                } else {
+                                    "Remove bus sends"
+                                };
+                                ui.label(format!("{action} · {}", t.name));
+                            }
+                        }
+                    });
+                offline(ui);
+                finish(ui, "OK", ok, cancel);
+                return;
+            }
+        } else {
+            self.inputs = false;
+        }
         if !self.edit
             && let Some(count) = self.split_count
         {
