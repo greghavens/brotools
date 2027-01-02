@@ -13,11 +13,20 @@ pub struct PrintPatch<'a> {
 const CHANGED: &str = "AudioSuite print set changed or is shared";
 
 fn check(folder: &Path, entries: &[(PathBuf, String)]) -> Result<()> {
-    if !folder.symlink_metadata()?.is_dir() || folder.canonicalize()? != folder {
+    let info = folder.symlink_metadata()?;
+    if !info.is_dir() || info.permissions().readonly() || folder.canonicalize()? != folder {
         return Err(CHANGED.into());
     }
-    let contents = fs::read_dir(folder)?.collect::<std::io::Result<Vec<_>>>()?;
-    if contents.len() != entries.len() {
+    let mut expected = entries
+        .iter()
+        .map(|(name, _)| name.as_os_str())
+        .collect::<BTreeSet<_>>();
+    for child in fs::read_dir(folder)? {
+        if !expected.remove(child?.file_name().as_os_str()) {
+            return Err(CHANGED.into());
+        }
+    }
+    if !expected.is_empty() {
         return Err(CHANGED.into());
     }
     for (name, digest) in entries {
@@ -83,7 +92,15 @@ pub fn replace_print_set(
     identities.sort();
     let digest = assets::sha256(&serde_json::to_vec(&identities)?);
     let backup = folder.with_file_name(format!("{label}-backup-{digest}"));
-    fs::create_dir(&backup).map_err(|e| format!("Cannot create {} ({e})", backup.display()))?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&backup)
+        .map_err(|e| format!("Cannot create {} ({e})", backup.display()))?;
     let mut staged = Vec::new();
     let install = (|| -> Result<()> {
         for (p, (name, _)) in patches.iter().zip(&original) {
@@ -144,7 +161,7 @@ pub fn replace_print_set(
         })();
         if let Err(why) = restore {
             return Err(format!(
-                "{e}. Cannot verify rollback ({why}). Both versions retained, check {} and {}",
+                "{e}. Cannot verify rollback ({why}). No cleanup attempted. Check {} and {}",
                 folder.display(),
                 backup.display()
             )
@@ -190,9 +207,16 @@ mod tests {
         assert_eq!(fs::read(&extra)?, b"keep");
         fs::remove_file(&extra)?;
         unchanged()?;
+        let extra = dir.path().join("outside");
         fs::hard_link(&patches[1].path, &extra)?;
         assert!(replace_print_set(&patches, |_| panic!()).is_err());
         fs::remove_file(&extra)?;
+        fs::rename(&patches[1].path, &extra)?;
+        std::os::unix::fs::symlink(&extra, &patches[1].path)?;
+        assert!(replace_print_set(&patches, |_| panic!()).is_err());
+        fs::remove_file(&patches[1].path)?;
+        fs::rename(&extra, &patches[1].path)?;
+        unchanged()?;
         let mut backup = None;
         let err = replace_print_set(&patches, |updates| {
             for (p, (old, _)) in patches.iter().zip(updates) {
@@ -208,13 +232,30 @@ mod tests {
         let backup = backup.unwrap();
         fs::create_dir(&backup)?;
         assert!(replace_print_set(&patches, |_| panic!()).is_err());
-        fs::remove_dir(backup)?;
+        fs::remove_dir(&backup)?;
         unchanged()?;
         patches[2].at = 4;
         assert!(replace_print_set(&patches, |_| panic!()).is_err());
         assert_eq!(fs::read_dir(dir.path())?.count(), 2);
         for p in &patches {
             assert_eq!(fs::read(&p.path)?, b"12345");
+        }
+        // If something else appears after publication, do not move or
+        // retire it. The complete old set still has its predictable name.
+        patches[2].at = 1;
+        let error = replace_print_set(&patches, |_| {
+            fs::write(folder.join("external"), b"other")?;
+            Err("placement declined".into())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("Cannot verify rollback"));
+        assert_eq!(fs::read(folder.join("external"))?, b"other");
+        for p in &patches {
+            assert_eq!(fs::read(&p.path)?, b"1abc5");
+            assert_eq!(
+                fs::read(backup.join(p.path.file_name().unwrap()))?,
+                b"12345"
+            );
         }
         Ok(())
     }
