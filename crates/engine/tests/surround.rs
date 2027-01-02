@@ -32,6 +32,36 @@ fn chunk<'a>(bytes: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
     }
 }
 #[test]
+fn composite_positions_follow_playback_without_moving_offsets() {
+    let mut pan = Surround::default();
+    pan.keep(Axis::Front, 0, 0.8);
+    pan.keep(Axis::Front, 99, 0.3);
+    pan.keep(Axis::Yaw, 0, 0.5);
+    pan.keep(Axis::Yaw, 99, 0.95);
+    pan.keep(Axis::Roll, 0, 0.625);
+    pan.keep(Axis::Width, 15, 0.25);
+    pan.keep(Axis::LeftY, 12, 0.9);
+    pan.keep(Axis::LeftY, 39, 0.5);
+    pan.suspended.insert(Axis::Width);
+    let original = pan.clone();
+    assert!(pan.composite(Axis::Yaw).is_none());
+    for (side, axes) in [
+        (-1., [Axis::LeftX, Axis::LeftY, Axis::LeftZ]),
+        (1., [Axis::RightX, Axis::RightY, Axis::RightZ]),
+    ] {
+        let mut paths = axes.map(|axis| pan.composite(axis).unwrap());
+        for frame in [0, 20, 39, 77, 101, 5] {
+            let now = pan.now(frame);
+            let point = now.side(now.at, side);
+            assert_eq!(
+                paths.each_mut().map(|path| path(frame)),
+                [(point.x + 1.) / 2., (point.y + 1.) / 2., point.z]
+            );
+        }
+    }
+    assert_eq!(original, pan);
+}
+#[test]
 fn directional_speakers_snap_and_width_leaves_legacy_positions_alone() -> Result<()> {
     for (layout, _) in Layout::ALL {
         for (n, speaker) in layout.speakers().iter().enumerate() {
