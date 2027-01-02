@@ -342,20 +342,7 @@ fn a_save_goes_on_without_one_that_is_off() -> Result<()> {
     assert!(told.contains("last known state"), "{told}");
     Ok(())
 }
-#[test]
-fn a_control_moves_with_its_group_and_undo_moves_it_back() -> Result<()> {
-    let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
-    let hosting = desk.opened(&plugs, 0);
-    let press = egui::Event::PointerButton {
-        pos: pos2(60., 116.),
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: Default::default(),
-    };
-    // The sliders are drawn, and a click on one is an edit of the insert.
-    let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
-    let ctx = egui::Context::default();
-    let mut seen = String::new();
+fn check_slider_shortcuts(ctx: &egui::Context, insert: &mut Insert, plugs: &Plugs, id: u32) {
     let original = insert.clone();
     let mut actions = Vec::new();
     for enable in [false, true] {
@@ -386,22 +373,81 @@ fn a_control_moves_with_its_group_and_undo_moves_it_back() -> Result<()> {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
                         .show(ctx, |ui| {
-                            actions.extend(hosts::slider_controls(
-                                ui,
-                                &mut insert,
-                                Some(&plugs),
-                                true,
-                            ));
+                            actions.extend(hosts::slider_controls(ui, insert, Some(plugs), true));
                         });
                 });
-                assert_eq!(insert, original);
+                assert_eq!(*insert, original);
             }
-            if actions.contains(&(LEVEL, enable)) {
+            if actions.contains(&(id, enable)) {
                 break;
             }
         }
-        assert!(actions.contains(&(LEVEL, enable)));
+        assert!(actions.contains(&(id, enable)));
     }
+}
+
+/// Opt in only with a trusted plug-in folder and locally built helper.
+#[test]
+#[ignore = "requires BROTOOLS_TEST_HELPER_PATH, BROTOOLS_TEST_LV2_FOLDER and BROTOOLS_TEST_LV2_ID"]
+fn external_instrument_slider_shortcuts() -> Result<()> {
+    use brotools_hosting::scan::{Scan, Which};
+    let helper =
+        Helper::new(std::env::var_os("BROTOOLS_TEST_HELPER_PATH").ok_or("missing helper")?);
+    let folder = std::path::PathBuf::from(
+        std::env::var_os("BROTOOLS_TEST_LV2_FOLDER").ok_or("missing LV2 folder")?,
+    );
+    let id = std::env::var("BROTOOLS_TEST_LV2_ID")?;
+    if !folder.is_absolute() || !folder.is_dir() {
+        return Err("choose an absolute LV2 folder".into());
+    }
+    let mut desk = Desk::new()?;
+    let list = Scan {
+        helper: &helper,
+        folders: &[folder],
+        store: &desk.dir.path().join("instruments.json"),
+        limit: Duration::from_secs(20),
+    }
+    .run(Which::New, |_, _, _| true)
+    .map_err(|e| e.to_string())?;
+    let (found, _) = list
+        .found()
+        .find(|(f, _)| f.id == id && f.instrument && f.not.is_none())
+        .ok_or("usable instrument not found")?;
+    let mut insert = echo(&id);
+    let foreign = insert.foreign.as_mut().unwrap();
+    foreign.instrument = true;
+    foreign.name = found.name.clone();
+    foreign.format = "lv2".to_owned();
+    let plugs = Plugs::new(helper, list);
+    desk.studio.hosts.for_tests(plugs.clone());
+    desk.studio.rewire(mix::Wire::Found(0, Box::new(insert)))?;
+    let hosting = desk.opened(&plugs, 0);
+    let knobs = hosting.knobs();
+    let knob = knobs
+        .iter()
+        .find(|k| riding::plugs::offers(k))
+        .ok_or("no automatable control")?;
+    let mut shown = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
+    let before = hosting.value(knob);
+    check_slider_shortcuts(&egui::Context::default(), &mut shown, &plugs, knob.id);
+    assert_eq!(hosting.value(knob), before);
+    Ok(())
+}
+#[test]
+fn a_control_moves_with_its_group_and_undo_moves_it_back() -> Result<()> {
+    let (mut desk, plugs) = Desk::hosting(&["test/half"])?;
+    let hosting = desk.opened(&plugs, 0);
+    let press = egui::Event::PointerButton {
+        pos: pos2(60., 116.),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    };
+    // The sliders are drawn, and a click on one is an edit of the insert.
+    let mut insert = desk.studio.doc.as_ref().unwrap().tracks[0].inserts[0].clone();
+    let ctx = egui::Context::default();
+    let mut seen = String::new();
+    check_slider_shortcuts(&ctx, &mut insert, &plugs, LEVEL);
     for y in 0..40 {
         let place = pos2(30., 20. + 5. * y as f32);
         let click = |pressed| match press.clone() {
