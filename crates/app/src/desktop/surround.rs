@@ -16,6 +16,10 @@ const PANEL: [&str; 14] = [
 
 /// A track by its mark, whatever its place is by now, or one of its sends by the same.
 type Source = (u64, Option<u64>);
+const OFFSETS: [[Axis; 3]; 2] = [
+    [Axis::LeftX, Axis::LeftY, Axis::LeftZ],
+    [Axis::RightX, Axis::RightY, Axis::RightZ],
+];
 struct Delivery {
     output: usize,
     /// None keeps separate objects in ADM.
@@ -210,6 +214,96 @@ fn fine_rear_motion_locks_height_and_leaves_depth_alone() {
     );
 }
 #[test]
+fn linked_offsets_follow_one_axis_on_one_panner() {
+    let mut window = Window::default();
+    let id = (1, None);
+    window.linked.insert(id);
+    let original = Surround {
+        offsets: [[-0.4, 0.1, -0.2], [0.7, -0.3, 0.25]],
+        ..Default::default()
+    };
+    for channel in [0, 1] {
+        window.channel = Some(channel);
+        for (n, axis) in OFFSETS[channel].into_iter().enumerate() {
+            let mut to = original.clone();
+            let mut rides = vec![axis];
+            window.pair_offsets(id, &original, &mut to, &mut rides);
+            assert_eq!(to, original);
+            assert_eq!(rides, [axis]);
+            to.offsets[channel][n] = 0.625;
+            let mut expected = to.clone();
+            window.pair_offsets((1, Some(2)), &original, &mut to, &mut rides);
+            assert_eq!(to, expected);
+            window.pair_offsets(id, &original, &mut to, &mut rides);
+            expected.offsets[1 - channel][n] = if n == 0 { -0.625 } else { 0.625 };
+            assert_eq!(to, expected);
+            assert_eq!(rides, [axis, OFFSETS[1 - channel][n]]);
+        }
+    }
+    window.forget();
+    assert!(window.linked.is_empty());
+}
+
+#[test]
+fn linked_offsets_release_as_one_edit_and_respect_unwritable_partners() -> Result<()> {
+    let mut w = tools::tests::Window::new()?;
+    let mut doc = w.studio.doc.clone().unwrap();
+    doc.mark_tracks();
+    let track = &mut doc.tracks[0];
+    track.pan = Some(brotools_engine::Pan {
+        left: -1.,
+        right: Some(1.),
+        center: -3.,
+    });
+    track.props.surround = Some(Box::default());
+    let source = (track.props.mark.id().unwrap(), None);
+    w.studio.put_curves(doc)?;
+    let before = w.studio.doc.clone();
+    w.studio.surround.channel = Some(0);
+    w.studio.surround.linked.insert(source);
+    let mut current = Surround::default();
+    for x in [-0.75, -0.5] {
+        let mut to = current.clone();
+        to.offsets[0][0] = x;
+        let mut axes = vec![Axis::LeftX];
+        w.studio
+            .surround
+            .pair_offsets(source, &current, &mut to, &mut axes);
+        let rides = axes
+            .into_iter()
+            .map(|a| (a, to.spot(a)))
+            .collect::<Vec<_>>();
+        w.studio.ride_room(source, &rides)?;
+        current = to;
+    }
+    w.studio.rest_mix();
+    w.studio.surround.linked.remove(&source);
+    let pan = w.studio.doc.as_ref().unwrap().tracks[0]
+        .props
+        .surround
+        .as_deref()
+        .unwrap();
+    assert_eq!(pan, &current);
+    w.studio.action(Action::Undo(false));
+    assert_eq!(w.studio.doc, before);
+    let mut next = w.studio.doc.clone().unwrap();
+    next.tracks[0]
+        .props
+        .surround
+        .as_mut()
+        .unwrap()
+        .keep(Axis::RightX, 0, 0.9);
+    w.studio.put_curves(next)?;
+    let locked = w.studio.doc.clone();
+    w.studio.surround.linked.insert(source);
+    w.studio
+        .ride_room(source, &[(Axis::LeftX, 0.3), (Axis::RightX, 0.7)])?;
+    w.studio.rest_mix();
+    assert_eq!(w.studio.doc, locked);
+    Ok(())
+}
+
+#[test]
 fn open_the_requested_surround_track_and_send() -> Result<()> {
     use brotools_engine::{Send, Track};
     let mut w = tools::tests::Window::new()?;
@@ -244,6 +338,7 @@ fn open_the_requested_surround_track_and_send() -> Result<()> {
 pub(super) struct Window {
     view: View,
     channel: Option<usize>,
+    linked: std::collections::BTreeSet<Source>,
     grip: Option<Grip>,
     motion: Option<(Source, Motion, f32)>,
     spin: spin::Spin,
@@ -305,6 +400,34 @@ impl Window {
     /// Another session has other tracks, also where they have the same marks.
     pub fn forget(&mut self) {
         (self.source, self.draft, self.motion) = (None, None, None);
+        self.linked.clear();
+    }
+    /// Only a move changes the other channel. Turning the link on or off
+    /// leaves both positions and their automation intact.
+    fn pair_offsets(
+        &self,
+        source: Source,
+        from: &Surround,
+        to: &mut Surround,
+        rides: &mut Vec<Axis>,
+    ) {
+        let Some(channel) = self.channel.filter(|_| self.linked.contains(&source)) else {
+            return;
+        };
+        let other = 1 - channel;
+        for (n, axis) in OFFSETS[channel].into_iter().enumerate() {
+            if !rides.contains(&axis) {
+                continue;
+            }
+            let value = to.offsets[channel][n];
+            let follow = if n == 0 { -value } else { value };
+            // A stationary drag can hold a matched pair in Touch mode.
+            // It must not move an unmatched partner just from a press.
+            if value != from.offsets[channel][n] || to.offsets[other][n] == follow {
+                to.offsets[other][n] = follow;
+                rides.push(OFFSETS[other][n]);
+            }
+        }
     }
     pub fn listen(&mut self, mixer: Option<&brotools_engine::Mixer>) {
         for (output, strips) in &self.strips {
@@ -431,8 +554,17 @@ impl Studio {
         let doc = self.doc.as_ref().ok_or("open a session")?;
         for (side, slot) in sides(doc, source)? {
             let slot = slot.map(u8::try_from).transpose()?;
+            let linked = self.surround.linked.contains(&source);
+            // In Read, a channel following a line cannot be moved by hand.
+            // Keep its partner in place as well, until both can move.
+            let blocked = linked
+                && rides.iter().any(|&(axis, _)| {
+                    axis.channel_offset() && !self.is_loose(side, riding::What::Room(slot, axis))
+                });
             for &(axis, spot) in rides {
-                self.turn_control(side, riding::What::Room(slot, axis), spot)?;
+                if !blocked || !axis.channel_offset() {
+                    self.turn_control(side, riding::What::Room(slot, axis), spot)?;
+                }
             }
         }
         self.mix();
@@ -722,13 +854,26 @@ impl Window {
                 ui.selectable_value(&mut self.channel, None, "Anchor");
                 ui.selectable_value(&mut self.channel, Some(0), "L");
                 ui.selectable_value(&mut self.channel, Some(1), "R");
+                if self.channel.is_some() {
+                    let mut link = self.linked.contains(&own_id);
+                    if ui
+                        .checkbox(&mut link, "Link L/R")
+                        .on_hover_text("Mirror X and move Y and Z together on this panner.")
+                        .changed()
+                    {
+                        if link {
+                            self.linked.insert(own_id);
+                        } else {
+                            self.linked.remove(&own_id);
+                        }
+                    }
+                }
             } else {
                 self.channel = None;
             }
         });
         let axes = match self.channel {
-            Some(0) => [Axis::LeftX, Axis::LeftY, Axis::LeftZ],
-            Some(_) => [Axis::RightX, Axis::RightY, Axis::RightZ],
+            Some(n) => OFFSETS[n],
             None => [Axis::Front, Axis::Depth, Axis::Height],
         };
         let mut moving = None;
@@ -887,6 +1032,7 @@ impl Window {
         if let Some((motion, delta)) = moving {
             rides.extend(motion.apply(delta, &mut to));
         }
+        self.pair_offsets(own_id, &live, &mut to, &mut rides);
         let rides = rides.into_iter().map(|a| (a, to.spot(a)));
         if plays || off || !own.is_ridden() {
             self.rides = rides.collect();
@@ -922,7 +1068,8 @@ impl Window {
                 "Keeps this place at the cursor. From the first point on, moves while it stands still count at the cursor",
             );
             if point.clicked() {
-                for axis in axes {
+                let other = self.channel.filter(|_| self.linked.contains(&own_id)).map(|n| OFFSETS[1-n]);
+                for axis in axes.into_iter().chain(other.into_iter().flatten()) {
                     if !own.suspended.contains(&axis) { own.keep(axis, cursor, to.spot(axis)); }
                 }
                 settled = true;
