@@ -58,7 +58,11 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
         let Some((old, Ok((new, made)))) = woven.get(i) else {
             continue;
         };
-        let replacement = made.layout.map(|layout| (old, new, layout));
+        let id = doc.tracks[*i]
+            .props
+            .recording_id
+            .filter(|&id| Some(id) == old.props.recorded_on);
+        let replacement = made.layout.map(|layout| (old, new, layout, id));
         changes
             .entry(&old.media)
             .and_modify(|v| *v = None)
@@ -70,7 +74,7 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
         .filter(|t| t.frozen.is_none())
         .flat_map(|t| &mut t.clips);
     for c in clips.chain(&mut doc.loose) {
-        let Some(Some((old, new, layout))) = changes.get(&c.media) else {
+        let Some(Some((old, new, layout, id))) = changes.get(&c.media) else {
             continue;
         };
         if c.props.lock.edit
@@ -122,6 +126,9 @@ pub(super) fn follow(doc: &mut Session, inside: &BTreeSet<usize>, woven: &Woven)
         c.media.clone_from(media);
         c.sha256.clone_from(hash);
         c.props.channel = channel;
+        if c.props.recorded_on != *id {
+            c.props.recorded_on = None;
+        }
         c.right = right.cloned();
     }
 }
@@ -385,7 +392,12 @@ pub(super) fn put(
         next.tracks[*t]
             .clips
             .remove(place.ok_or("the clip is gone")?);
-        clips.push((*t, clip.as_ref().map_err(String::as_str)?.0.clone()));
+        let mut made = clip.as_ref().map_err(String::as_str)?.0.clone();
+        // A punch into material recorded elsewhere has no single origin.
+        if made.props.recorded_on != next.tracks[*t].props.recording_id {
+            made.props.recorded_on = None;
+        }
+        clips.push((*t, made));
     }
     for (t, takes) in new.iter().filter(|(t, _)| tracks.contains(t)) {
         for take in takes {
