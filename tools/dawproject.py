@@ -24,7 +24,7 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def audio(stream, size):
+def audio(stream, size, *, layout=False):
     """Read ordinary RIFF, including the float WAVs from Print Stems."""
     tag, length, kind = struct.unpack("<4sI4s", stream.read(12))
     require((tag, kind, length + 8) == (b"RIFF", b"WAVE", size), "expected a RIFF WAV")
@@ -44,9 +44,12 @@ def audio(stream, size):
             spec = channels, rate
         elif tag == b"data":
             require(spec and frames is None and length and length % block == 0, "invalid WAV data")
+            data_start = stream.tell()
             frames = length // block
         stream.seek(end)
     require(frames, "empty WAV")
+    if layout:
+        return (*spec, frames, data_start, code, block)
     return (*spec, frames)
 
 
@@ -767,6 +770,7 @@ def side_levels(curve, volume, side, budget=None):
 def print_balance_clips(tracks, work):
     """Apply only balance. Volume and mute remain native track controls."""
     printed = []
+    layouts = {}
     remaining = MAX_TOTAL
     for track in tracks:
         curve = track.pop("balance_points", None)
@@ -783,19 +787,11 @@ def print_balance_clips(tracks, work):
             path = work / f"Balance-{len(printed) + 1:04}.wav"
             digest = hashlib.sha256()
             with (work / clip["media"]).open("rb") as source, path.open("xb") as out:
-                channels, rate, total = audio(source, os.fstat(source.fileno()).st_size)
+                if clip["media"] not in layouts:
+                    layouts[clip["media"]] = audio(source, os.fstat(source.fileno()).st_size, layout=True)
+                channels, rate, total, start, kind, stride = layouts[clip["media"]]
                 require(channels == 2 and clip["offset"] + frames <= total, "expected stereo clip")
-                source.seek(12)
-                while True:
-                    tag, length = struct.unpack("<4sI", source.read(8))
-                    if tag == b"fmt ":
-                        kind, _, _, _, stride, bits = struct.unpack("<HHIIHH", source.read(16))
-                        source.seek(length - 16, 1)
-                    elif tag == b"data":
-                        break
-                    else:
-                        source.seek(length + length % 2, 1)
-                source.seek(clip["offset"] * stride, 1)
+                source.seek(start + clip["offset"] * stride)
                 header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + size, b"WAVE",
                                      b"fmt ", 16, 3, 2, rate, rate * 8, 8, 32, b"data", size)
                 out.write(header)
@@ -819,7 +815,7 @@ def print_balance_clips(tracks, work):
                         if kind == 3:
                             left, right = struct.unpack_from("<ff", raw, at)
                             require(math.isfinite(left) and math.isfinite(right), "nonfinite float sample")
-                        elif bits == 16:
+                        elif stride == 4:
                             a, b = struct.unpack_from("<hh", raw, at)
                             left, right = a / 32768, b / 32768
                         else:
