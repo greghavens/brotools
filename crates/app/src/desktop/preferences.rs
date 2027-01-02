@@ -236,6 +236,7 @@ pub(super) struct Draft {
 }
 #[derive(Default)]
 pub(super) struct Preferences {
+    pub match_rules: brotools_engine::MatchCriteria,
     pub recent: Vec<PathBuf>,
     pub libraries: Vec<(String, PathBuf)>,
     pub sound_tags: std::sync::Arc<BTreeMap<PathBuf, String>>,
@@ -301,6 +302,8 @@ impl Preferences {
             return;
         };
         let saved = known(std::str::from_utf8(&bytes).unwrap_or_default(), 3);
+        self.match_rules = serde_json::from_value(saved["editing"]["match_alternates"].clone())
+            .unwrap_or_default();
         self.sound_tags = std::sync::Arc::new(
             serde_json::from_value(saved["workspace"]["tags"].clone()).unwrap_or_default(),
         );
@@ -455,6 +458,10 @@ impl Studio {
             serde_json::json!(rule),
         );
         self.preferences.rename[i] = Some(rule);
+    }
+    pub(super) fn keep_match_rules(&mut self, rules: brotools_engine::MatchCriteria) {
+        self.preferences.match_rules = rules;
+        self.keep_preference("editing", "match_alternates", serde_json::json!(rules));
     }
     pub(super) fn keep_filter(&mut self, filter: input_filter::Filter) {
         self.preferences.filter = filter;
