@@ -342,6 +342,73 @@ impl Session {
         if rating.is_some_and(|v| !(1..=5).contains(&v)) {
             return Err("choose one to five stars".into());
         }
+        self.edit_listed(rows, |clip| clip.props.rating = rating)
+    }
+    fn amp_slot(&self, track: usize) -> Result<usize> {
+        let t = self.tracks.get(track).ok_or("select an audio track")?;
+        t.thawed()?;
+        let mut amps = t
+            .inserts
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.plugin == "amp");
+        let Some((slot, amp)) = amps.next() else {
+            return Err("insert Bro Amp on the selected track".into());
+        };
+        if amps.next().is_some()
+            || amp.bypass
+            || amp.safe
+            || !amp.moves.is_empty()
+            || amp.outside.is_some()
+            || amp.original_state.is_some()
+            || amp.compatibility.is_some()
+        {
+            return Err(
+                "use one active native Bro Amp without automation or automation safe".into(),
+            );
+        }
+        clips::check_amp(&amp.params)?;
+        Ok(slot)
+    }
+    /// None clears only the native snapshot.
+    pub fn store_listed_amp(&mut self, rows: &BTreeSet<Row>, track: Option<usize>) -> Result<()> {
+        if rows.is_empty() || rows.iter().any(|r| r.notes.is_some()) {
+            return Err("select audio clips for Bro Amp".into());
+        }
+        let snapshot = if let Some(i) = track {
+            let slot = self.amp_slot(i)?;
+            Some(std::sync::Arc::new(
+                self.tracks[i].inserts[slot].params.clone(),
+            ))
+        } else {
+            None
+        };
+        self.edit_listed(rows, |clip| clip.props.amp = snapshot.clone())
+    }
+    pub fn recall_listed_amp(&mut self, row: &Row, track: usize) -> Result<()> {
+        let slot = self.amp_slot(track)?;
+        let list = self.clip_list();
+        let entry = list.get(row).ok_or("the clip is no longer listed")?;
+        let snapshot = entry
+            .clip
+            .props
+            .amp
+            .as_deref()
+            .ok_or("the clip has no Bro Amp settings")?;
+        clips::check_amp(snapshot)?;
+        if row.notes.is_some()
+            || entry
+                .places()
+                .map(|&(i, j)| &self.tracks[i].clips[j])
+                .chain(entry.loose.iter().map(|&j| &self.loose[j]))
+                .any(|c| c.props.amp.as_deref() != Some(snapshot))
+        {
+            return Err("choose an audio clip with matching settings at every placement".into());
+        }
+        self.tracks[track].inserts[slot].params = snapshot.clone();
+        Ok(())
+    }
+    fn edit_listed(&mut self, rows: &BTreeSet<Row>, change: impl Fn(&mut Clip)) -> Result<()> {
         let all = self.clip_list();
         let mut next = self.clone();
         for row in rows {
@@ -349,15 +416,15 @@ impl Session {
             for &(i, j) in own.places() {
                 self.tracks[i].thawed()?;
                 self.tracks[i].clips[j].editable()?;
-                next.tracks[i].clips[j].props.rating = rating;
+                change(&mut next.tracks[i].clips[j]);
             }
             for &j in &own.loose {
                 self.loose[j].editable()?;
-                next.loose[j].props.rating = rating;
+                change(&mut next.loose[j]);
             }
         }
         if !next.clip_list().keys().eq(all.keys()) {
-            return Err("the rating would change a stereo pair".into());
+            return Err("this edit would change a stereo pair".into());
         }
         *self = next;
         Ok(())

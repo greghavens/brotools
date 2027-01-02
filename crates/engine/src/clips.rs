@@ -14,6 +14,31 @@ fn read_rating<'de, D: serde::Deserializer<'de>>(
     Ok(rating)
 }
 
+fn read_amp<'de, D: serde::Deserializer<'de>>(
+    reader: D,
+) -> std::result::Result<Option<std::sync::Arc<BTreeMap<String, f32>>>, D::Error> {
+    let settings = Option::<std::sync::Arc<BTreeMap<String, f32>>>::deserialize(reader)?;
+    if let Some(values) = &settings {
+        check_amp(values).map_err(serde::de::Error::custom)?;
+    }
+    Ok(settings)
+}
+
+pub(super) fn check_amp(values: &BTreeMap<String, f32>) -> Result<()> {
+    let spec = plugins::spec("amp").ok_or("Bro Amp unavailable")?;
+    for (name, value) in values {
+        let param = spec
+            .params
+            .iter()
+            .find(|p| p.id == name)
+            .ok_or("unknown Bro Amp control")?;
+        if !value.is_finite() || param.tidy(*value) != *value {
+            return Err("invalid Bro Amp setting".into());
+        }
+    }
+    Ok(())
+}
+
 /// Clips by track and place in it.
 pub type Clips = BTreeSet<(usize, usize)>;
 
@@ -23,6 +48,9 @@ pub const MAX_CLIP_GAIN: f32 = 63.095_734;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClipProps {
+    /// Clip List snapshot, never applied automatically during playback.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_amp")]
+    pub amp: Option<std::sync::Arc<BTreeMap<String, f32>>>,
     /// Native recording track of this take. Never inferred from placement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_on: Option<[u32; 4]>,

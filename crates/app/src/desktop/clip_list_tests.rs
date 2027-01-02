@@ -193,6 +193,69 @@ fn rating_sort_places_unrated_clips_below_one_star() -> Result<()> {
     Ok(())
 }
 #[test]
+fn listed_amp_settings_round_trip_and_undo() -> Result<()> {
+    let mut w = listed()?;
+    let mut amp = brotools_engine::plugins::Insert::new("amp");
+    amp.params.insert("voice".into(), 3.);
+    amp.params.insert("cabinet".into(), 2.);
+    w.studio.arrange("Make amp", |d| {
+        d.tracks[0].inserts.push(amp.clone());
+        Ok(())
+    })?;
+    w.studio.paste_target = Some(0);
+    w.studio.sync_list();
+    let row = doc(&w).loose[0].row();
+    let rows: BTreeSet<_> = [row.clone()].into();
+    w.studio.clip_list.chosen = rows.clone();
+    w.studio.clip_list_do(Do::StoreAmp);
+    let mut saved: Session = serde_json::from_slice(&serde_json::to_vec(doc(&w))?)?;
+    assert_eq!(
+        saved.loose[0].props.amp.as_deref(),
+        Some(&amp.params),
+        "{}",
+        w.studio.status
+    );
+    w.studio.clip_list.sort = By::Amp;
+    w.studio.clip_list.descending = false;
+    w.studio.sync_list();
+    assert!(
+        w.studio
+            .clip_list
+            .rows
+            .last()
+            .unwrap()
+            .label
+            .contains("Bro Amp · Lead")
+    );
+    w.studio.arrange("Reset amp", |d| {
+        d.tracks[0].inserts[0].params.clear();
+        Ok(())
+    })?;
+    w.studio.paste_target = Some(0);
+    w.studio.clip_list.chosen = rows.clone();
+    w.studio.clip_list_do(Do::RecallAmp);
+    assert_eq!(
+        doc(&w).tracks[0].inserts[0].params,
+        amp.params,
+        "{}",
+        w.studio.status
+    );
+    w.studio.run(Action::Undo(false))?;
+    assert!(doc(&w).tracks[0].inserts[0].params.is_empty());
+    saved.tracks[0].inserts.push(amp);
+    assert!(saved.recall_listed_amp(&row, 0).is_err());
+    saved.loose[1].props.lock.edit = true;
+    let all = saved.clip_list().into_keys().collect();
+    assert!(saved.store_listed_amp(&all, None).is_err());
+    assert!(saved.loose[0].props.amp.is_some());
+    saved.store_listed_amp(&rows, None)?;
+    assert!(saved.loose[0].props.amp.is_none());
+    for bad in [r#"{"amp":{"voice":4}}"#, r#"{"amp":{"unknown":0}}"#] {
+        assert!(serde_json::from_str::<brotools_engine::ClipProps>(bad).is_err());
+    }
+    Ok(())
+}
+#[test]
 fn listed_ratings_round_trip_and_undo() -> Result<()> {
     let mut w = listed()?;
     let before = doc(&w).clone();
