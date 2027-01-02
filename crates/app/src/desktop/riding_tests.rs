@@ -123,6 +123,15 @@ fn deferred_trim_preserves_the_main_curve_until_exit_or_a_manual_merge() -> Resu
         assert_eq!(track.gain_points, ramp);
         near(track.level_at(at), expected(at));
         near(track.trim_at(at), 0.5);
+        let trace = room
+            .studio
+            .riding
+            .trace(doc(&room), 0, What::Volume, &Sums::default())
+            .unwrap();
+        let [relative, combined] = trace.trim_levels(at).unwrap();
+        near(relative, mix::throw(0.5));
+        near(combined, mix::throw(track.level_at(at)));
+        near(trace.at(at), mix::throw(level_at((1., &ramp), at)));
         assert_eq!(
             serde_json::from_str::<Session>(&serde_json::to_string(doc(&room))?)?,
             *doc(&room)

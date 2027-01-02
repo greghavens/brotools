@@ -675,7 +675,7 @@ impl Sums {
     }
 }
 /// The curve of a control for a lane, from 0 at its foot to 1 at its top.
-pub(super) struct Trace(Line, Rc<Sum>, bool);
+pub(super) struct Trace(Line, Rc<Sum>, bool, Option<Points>);
 impl Trace {
     pub fn suspended(&self) -> bool {
         self.2
@@ -692,6 +692,15 @@ impl Trace {
     }
     pub fn at(&self, frame: u64) -> f32 {
         self.0.at(frame).map_or(0., Self::part)
+    }
+    /// Visual levels, without applying mute or suspend. The editable points
+    /// always belong to the main trace.
+    pub fn trim_levels(&self, frame: u64) -> Option<[f32; 2]> {
+        let trim = level_at((1., self.3.as_ref()?), frame);
+        let At::Level(base) = self.0.at(frame)? else {
+            return None;
+        };
+        Some([mix::throw(trim), mix::throw(base * trim)])
     }
     pub fn before(&self, frame: u64) -> usize {
         self.0.before(frame)
@@ -1391,7 +1400,15 @@ impl Riding {
     pub fn trace(&self, doc: &Session, i: usize, what: What, sums: &Sums) -> Option<Trace> {
         let line = self.line(doc, i, what)?;
         let sum = sums.of(&line);
-        Some(Trace(line, sum, what.suspended(&doc.tracks[i])))
+        let trim = if matches!(what, What::Volume | What::Send(_)) {
+            match self.pass_line(doc, i, what, true) {
+                Some(Line::Volume((_, points))) if !points.is_empty() => Some(points),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Some(Trace(line, sum, what.suspended(&doc.tracks[i]), trim))
     }
     /// The value that its automation has here, also while that is off.
     pub fn value(&self, doc: &Session, i: usize, what: What, at: u64) -> Option<f32> {
