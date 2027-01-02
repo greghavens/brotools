@@ -658,8 +658,7 @@ impl Plan {
         Ok(plan)
     }
 }
-/// Whether all of these can play on a surround bus: each pair of channels by itself, or
-/// with one detector for all of them.
+/// Whether every insert supports the speaker pairs of a surround bus.
 pub(super) fn check_wide(inserts: &[Insert], bus: &str) -> Result<()> {
     let ours = |i: &Insert| i.foreign.is_none() && i.hardware.is_none();
     let fits = |i: &&Insert| ours(i) && i.spec().is_none_or(|s| s.plays_wide());
