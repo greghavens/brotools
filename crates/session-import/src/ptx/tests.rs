@@ -524,6 +524,7 @@ fn faders_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
             .iter()
             .find(|t| t.origin == master.origin)
             .unwrap();
+        assert!(after.is_master());
         assert_eq!(after.routing, master.routing);
         assert!(!after.mute);
     }
