@@ -10,6 +10,34 @@ use skin::*;
 use window::plate;
 mod tuner;
 
+/// Keep the original client identity across construction of the next player.
+pub(super) struct HostedAppend {
+    host: Arc<brotools_hosting::Hosting>,
+    first: Arc<brotools_hosting::Status>,
+}
+impl HostedAppend {
+    pub(super) fn independent(&self, player: &Player) -> bool {
+        use brotools_engine::plugins::Host;
+        // Hosting::far allocates independent rings and a keeper for a
+        // second player. A seat handed over from a retired player does
+        // not count. Keep serial follow unless both clients are present.
+        let clients = self.host.statuses();
+        let [first, second] = clients.as_slice() else {
+            return false;
+        };
+        Arc::ptr_eq(first, &self.first)
+            && !Arc::ptr_eq(first, second)
+            && clients.iter().all(|s| {
+                s.state() == brotools_hosting::State::Running
+                    && s.missed() == 0
+                    && s.restarts() == 0
+            })
+            && player.latency() == self.host.latency()
+            && !self.host.is_shown()
+            && !self.host.is_outdated()
+    }
+}
+
 /// The strip with the track, the settings and the switches.
 /// With the row of the key input and of what it stands in for.
 const HEADER: egui::Vec2 = vec2(453., 84.);
@@ -647,12 +675,80 @@ impl Studio {
                     }
             })
     }
+    /// A serial structural edit that only appends a native audio effect
+    /// to the sole insert in the session may qualify for aligned overlap.
+    pub(super) fn hosted_append(&self, next: &Session) -> Option<HostedAppend> {
+        use brotools_engine::plugins::{Host, Role};
+        let before = self.doc.as_ref()?;
+        let play = self.playback.as_ref()?;
+        if self.retiring.is_some()
+            || play.stamp != self.hosts.stamp()
+            || !self.ears.is_quiet()
+            || !self.played_tracks().is_empty()
+            || before.grouping.uncompensated
+            || before
+                .tracks
+                .iter()
+                .enumerate()
+                .any(|(n, t)| self.arm.ready(n) || !t.props.outlets.is_empty())
+        {
+            return None;
+        }
+        let mut used = before
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.inserts.is_empty());
+        let (n, t) = used.next()?;
+        let [old] = t.inserts.as_slice() else {
+            return None;
+        };
+        let [kept, added] = next.tracks.get(n)?.inserts.as_slice() else {
+            return None;
+        };
+        let f = old.foreign.as_ref()?;
+        if used.next().is_some()
+            || t.kind() != brotools_engine::Kind::Audio
+            || !self.direct_playback(before, n)
+            || old.bypass
+            || !old.moves.is_empty()
+            || old.key.is_some()
+            || f.instrument
+            || !f.automated.is_empty()
+            || t.props.automation.mode.writes()
+            || self.riding.holds_plugins()
+            || kept.foreign.as_ref()?.instance != f.instance
+            || !Self::otherwise_native(next, kept)
+            || added.role() != Some(Role::Audio)
+            || added.key.is_some()
+        {
+            return None;
+        }
+        let plugs = self.hosts.plugs()?;
+        if !plugs.is_open(f.instance) {
+            return None;
+        }
+        let host = plugs.hosting(f.instance)?;
+        if host.is_shown() || host.is_outdated() || host.accepts_notes() {
+            return None;
+        }
+        let clients = host.statuses();
+        let [first] = clients.as_slice() else {
+            return None;
+        };
+        Some(HostedAppend {
+            host,
+            first: first.clone(),
+        })
+    }
     pub(super) fn timeline_instrument(&self, doc: &Session, track: usize) -> bool {
+        self.direct_playback(doc, track) && self.inputs.thru_off && doc.tracks[track].midi.is_some()
+    }
+    fn direct_playback(&self, doc: &Session, track: usize) -> bool {
         let Some(t) = doc.tracks.get(track) else {
             return false;
         };
-        t.midi.is_some()
-            && t.frozen.is_none()
+        t.frozen.is_none()
             && doc.is_active(track)
             && t.props.outlets.is_empty()
             && !t.props.input_only.0
@@ -663,7 +759,6 @@ impl Studio {
             && t.props.within.is_none()
             && t.take.is_none()
             && !self.arm.ready(track)
-            && self.inputs.thru_off
             && !self.rendering()
             && self.collection.is_none()
             && !self.suites.busy()
