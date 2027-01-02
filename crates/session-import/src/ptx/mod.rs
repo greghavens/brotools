@@ -1482,8 +1482,11 @@ fn without_views(session: &mut Session) -> Result<Vec<String>> {
         }
         !general.timeless
     });
+    let mut ids = false;
+    let report_at = out.len();
     let mut omitted = false;
     for clip in &mut session.loose {
+        ids |= clip.props.recorded_on.take().is_some();
         omitted |= clip.props.effects.take().is_some();
     }
     if omitted {
@@ -1491,7 +1494,9 @@ fn without_views(session: &mut Session) -> Result<Vec<String>> {
     }
     for track in &mut session.tracks {
         let mut omitted = false;
+        ids |= track.props.recording_id.take().is_some();
         for clip in &mut track.clips {
+            ids |= clip.props.recorded_on.take().is_some();
             omitted |= clip.props.effects.take().is_some();
         }
         if omitted {
@@ -1541,6 +1546,9 @@ fn without_views(session: &mut Session) -> Result<Vec<String>> {
     }
     if !std::mem::take(&mut session.grouping.configurations).is_empty() {
         out.push("Window configurations".into());
+    }
+    if ids {
+        out.insert(report_at, "Native recording track IDs".into());
     }
     Ok(out)
 }
