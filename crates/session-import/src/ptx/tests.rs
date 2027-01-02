@@ -568,6 +568,26 @@ fn names_survive_saving(song: &Path, audio: &Path, raw: &[u8]) {
     let (bytes, lost) = saved(raw, audio, &project, &now);
     println!("{} tracks renamed", names.len());
     assert_eq!(lost, Vec::<String>::new());
+    let (mut again, _) = super::open(&bytes, audio, true, &project).unwrap();
+    again.join_sides();
+    for t in now
+        .tracks
+        .iter()
+        .filter(|t| t.props.folder.is_some() && !t.routing.auxiliary)
+    {
+        let after = again.tracks.iter().find(|o| o.origin == t.origin).unwrap();
+        assert_eq!(after.name, t.name);
+        assert_eq!(after.props.folder, t.props.folder);
+        assert_eq!(after.props.within, t.props.within);
+        let members = |doc: &Session| {
+            doc.tracks
+                .iter()
+                .filter(|c| c.props.within == t.props.folder.as_ref().map(|f| f.id))
+                .map(|c| c.origin)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(members(&now), members(&again));
+    }
     let out = tempfile::tempdir().unwrap();
     let again = out.path().join("Again.ptx");
     fs::write(&again, &bytes).unwrap();
