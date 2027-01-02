@@ -1052,9 +1052,10 @@ impl Studio {
                 &mut ok,
                 &mut cancel,
             ),
-            Dialog::Bounce => self
-                .freezer
-                .bounce_form(ui, (rate, &told), &mut ok, &mut cancel),
+            Dialog::Bounce => {
+                self.freezer
+                    .bounce_form(ui, (rate, &told), self.doc.as_ref(), &mut ok, &mut cancel)
+            }
             Dialog::Mix => {
                 ui.set_width(400.);
                 ui.heading("Bounce Mix");
@@ -1392,12 +1393,21 @@ impl Freezer {
         &mut self,
         ui: &mut egui::Ui,
         (rate, told): (u32, &str),
+        doc: Option<&Session>,
         ok: &mut bool,
         cancel: &mut bool,
     ) {
         let options = &mut self.bounce;
         ui.set_width(400.);
         ui.heading("Track Bounce");
+        if options
+            .tracks
+            .iter()
+            .filter_map(|&i| doc?.tracks.get(i))
+            .any(|t| t.routing.wide.is_some())
+        {
+            ui.label("Surround buses print the stereo output of a final active Down Mixer. Unfreeze first and remove any bypass automation. Use Bounce Mix for all channels.");
+        }
         egui::Grid::new("track bounce")
             .num_columns(2)
             .show(ui, |ui| {
