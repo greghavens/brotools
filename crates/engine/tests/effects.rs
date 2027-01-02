@@ -236,7 +236,7 @@ fn mixer_saturation_follows_the_audio_track() -> Result<()> {
         / 256.;
     assert!(change > 0.);
     near(
-        f64::from(player.mixer().saturation(0)),
+        f64::from(player.mixer().take_saturation(0)),
         f64::from(change),
         1e-6,
     );
@@ -255,11 +255,12 @@ fn mixer_saturation_follows_the_audio_track() -> Result<()> {
     );
     assert_eq!(out, block);
     near(
-        f64::from(strips.mixer().saturation(0)),
+        f64::from(strips.mixer().take_saturation(0)),
         f64::from(change),
         1e-6,
     );
 
+    assert_eq!(strips.mixer().take_saturation(0), 0.);
     bench.doc.grouping.saturation.bypass = true;
     assert_eq!(bench.play(48000, 512)?, plain);
     bench.doc.tracks[0].props.saturation.bypass = true;
