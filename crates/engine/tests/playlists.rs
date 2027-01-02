@@ -256,8 +256,114 @@ fn a_name_with_a_number_counts_from_there() -> Result<()> {
     Ok(())
 }
 
+fn shared_warp_alternate(live: bool) -> Result<()> {
+    use brotools_engine::{Elastic, WarpEdit};
+    let mut b = bench()?;
+    b.doc.bind_media(&b.path)?;
+    b.doc.set_elastic(&set([2, 3]), Some(Elastic::Varispeed))?;
+    if live {
+        b.doc.stretch_live(&set([2, 3]), true)?;
+    }
+    let mut make = |doc: &mut Session, to| -> Result<()> {
+        doc.warp_clips(
+            &b.path,
+            &mut b.pool,
+            &[((2, 0), WarpEdit::Move(160, to))],
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        Ok(())
+    };
+    let mut alternate = b.doc.clone();
+    make(&mut alternate, 190)?;
+    make(&mut b.doc, 130)?;
+    b.doc.new_playlists(&set([2]), None, true)?;
+    let other = [2, 3].map(|t| {
+        b.doc
+            .playlists(t)
+            .into_iter()
+            .find(|p| p.lane != t)
+            .unwrap()
+            .lane
+    });
+    for (s, t) in other.into_iter().zip([2, 3]) {
+        b.doc.tracks[s].clips.clone_from(&alternate.tracks[t].clips);
+        assert_eq!(
+            b.doc.tracks[s].clips[0]
+                .props
+                .warp
+                .as_ref()
+                .unwrap()
+                .cuts
+                .len(),
+            2
+        );
+    }
+    let before = b.doc.clone();
+    let heard = b.render()?;
+    let choices = b.doc.matching_alternates((3, 0), Default::default())?;
+    assert_eq!(choices.len(), 1);
+    let pair = choices[0].linked_replacements(&b.path)?;
+    let mut history = History::default();
+    history.record(before.clone());
+    for (t, c) in pair {
+        assert_eq!(c.props.warp, alternate.tracks[t].clips[0].props.warp);
+        b.doc.tracks[t].clips[0] = c;
+    }
+    let output = b.render()?;
+    assert!(output != heard);
+    let save = b.path.with_file_name("Pair.brotools");
+    b.doc.save_new(&save)?;
+    b.doc = Session::load(&save)?;
+    assert!(b.render()? == output);
+    assert!(history.undo(&mut b.doc) && b.doc == before);
+    b.doc.tracks[other[1]].clips[0]
+        .props
+        .warp
+        .as_mut()
+        .unwrap()
+        .cuts
+        .reverse();
+    assert!(
+        b.doc
+            .matching_alternates((2, 0), Default::default())?
+            .is_empty()
+    );
+    for side in other {
+        let w = b.doc.tracks[side].clips[0].props.warp.as_mut().unwrap();
+        w.cuts.retain(|s| s.media == std::path::Path::new("K.wav"));
+    }
+    assert!(
+        b.doc
+            .matching_alternates((3, 0), Default::default())?
+            .is_empty()
+    );
+    // A single unlinked group member can still carry the complete analysis.
+    b.doc = before;
+    for t in [2, 3, other[0], other[1]] {
+        b.doc.tracks[t].take = None;
+        b.doc.tracks[t].props.aside = false;
+    }
+    b.doc.tracks[other[1]].clips.clear();
+    b.doc.group_clips(&set([2, 3]), 0..1000, Some("Shared"))?;
+    let grouped = b.doc.clone();
+    let choices = b.doc.matching_alternates((2, 0), Default::default())?;
+    assert_eq!(choices.len(), 1);
+    b.doc.tracks[2].clips[0] = choices[0].replacement(&b.path)?;
+    assert_eq!(
+        b.doc.tracks[2].clips[0].props.warp,
+        alternate.tracks[2].clips[0].props.warp
+    );
+    assert_eq!(b.doc.tracks[3], grouped.tracks[3]);
+    assert_eq!(b.doc.whole_clips(&[(2, 0)].into())?.len(), 2);
+    b.render()?;
+    Ok(())
+}
+
 #[test]
 fn both_sides_of_a_pair_switch_together() -> Result<()> {
+    shared_warp_alternate(true)?;
+    shared_warp_alternate(false)?;
     let mut b = bench()?;
     let before = b.doc.clone();
     let full = b.render()?;
