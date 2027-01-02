@@ -278,18 +278,16 @@ fn mixer_saturation_follows_the_audio_track() -> Result<()> {
     let source = Session::load(&path)?;
     assert_eq!(source.grouping.saturation, bench.doc.grouping.saturation);
     assert!(source.tracks[0].props.saturation.pre);
-    let refused = bench.doc.freeze_tracks(
+    let colored = bench.play(48000, 512)?;
+    bench.doc.freeze_tracks(
         &path,
         &mut MediaPool::default(),
         &[(0, None)],
         &brotools_engine::Reserved::default(),
         &brotools_engine::Watch::default(),
-    );
-    assert!(
-        refused
-            .err()
-            .is_some_and(|e| e.to_string().contains("Mixer Saturation"))
-    );
+    )?;
+    assert_eq!(bench.play(48000, 512)?, colored);
+    assert!(bench.doc.unfreeze_tracks(&heard));
     assert_eq!(bench.doc, source);
     let mut untouched = original.clone();
     untouched.import_session(
