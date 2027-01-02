@@ -1092,7 +1092,7 @@ fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool
 #[test]
 fn hosted_peer_keeps_its_inverted_trim_during_edits() -> Result<()> {
     verify_hosted_pair(&[2, 1], 0, true, true)?;
-    verify_hosted_pair(&[1, 2], 1, true, true)
+    verify_hosted_pair(&[2, 1], 1, true, true)
 }
 fn verify_hosted_pair(
     counts: &[usize],
@@ -1168,8 +1168,37 @@ fn verify_hosted_pair(
     plugs.still(true);
     assert!(desk.studio.hosted_edit(&append).is_none());
     plugs.still(false);
-    if !peer_trim {
-        assert!(desk.studio.hosted_edit(&append).is_some());
+    assert!(desk.studio.hosted_edit(&append).is_some());
+    if peer_trim {
+        let peer = 1 - target;
+        let mut changed = append.clone();
+        changed.tracks[peer]
+            .inserts
+            .last_mut()
+            .unwrap()
+            .params
+            .clear();
+        assert!(desk.studio.hosted_edit(&changed).is_none());
+        // Keep the peer identical in both mixes. Only one static Trim
+        // after a nonempty hosted prefix is eligible.
+        let original = desk.studio.doc.clone().unwrap();
+        let slots = &original.tracks[peer].inserts;
+        let prefix = &slots[..slots.len() - 1];
+        let mut bypassed = slots.clone();
+        bypassed.last_mut().unwrap().bypass = true;
+        for inserts in [
+            vec![Insert::new("trim")],
+            [prefix, &[Insert::new("eq7")]].concat(),
+            [prefix, &[Insert::new("limiter")]].concat(),
+            [slots.as_slice(), &[Insert::new("trim")]].concat(),
+            bypassed,
+        ] {
+            let mut next = append.clone();
+            next.tracks[peer].inserts = inserts.clone();
+            desk.studio.doc.as_mut().unwrap().tracks[peer].inserts = inserts;
+            assert!(desk.studio.hosted_edit(&next).is_none());
+        }
+        desk.studio.doc = Some(original);
     }
     let mut delayed = append.clone();
     delayed.tracks[target].inserts[count] = Insert::new("limiter");
