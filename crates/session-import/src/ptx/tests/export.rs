@@ -361,6 +361,76 @@ fn a_session_becomes_a_new_ptx_session() {
     }
     assert!(mono == before);
     assert!(fs::read(&file).unwrap() == bytes);
+    // Stereo owns a strip origin and consumes two audio origins.
+    // Reopening either order must leave all three rows independent.
+    for wide in 0..=2 {
+        use super::super::save::{Origin, origin};
+        let mut mixed = mono.clone();
+        mixed.tracks.insert(wide, now.tracks[1].clone());
+        let before = mixed.clone();
+        let target = dir.path().join(format!("Stereo-{wide}"));
+        let made = as_built(|| export(&mixed, (&project, &MediaPool::default()), &target)).unwrap();
+        assert!(
+            made.missing.is_empty(),
+            "stereo row {wide} {:?}",
+            made.missing
+        );
+        let path = made.finish().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        check::indexed(&bytes).unwrap();
+        let doc = Document::decode(&bytes).unwrap();
+        assert_eq!(doc.playlists.len(), 4);
+        let rows = ids(&bytes);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            3
+        );
+        let loaded = open(&path, &Choices::default()).unwrap();
+        let mut edit = loaded.session;
+        assert_eq!(edit.tracks.len(), 3);
+        let mut first = 0;
+        for (at, track) in edit.tracks.iter_mut().enumerate() {
+            let expected = &mixed.tracks[at];
+            let width = if at == wide { 2 } else { 1 };
+            let own = if at == wide {
+                origin(Origin::Strip, at)
+            } else {
+                origin(Origin::Audio, first)
+            };
+            assert_eq!(track.origin, Some(own));
+            assert_eq!(track.name, expected.name);
+            assert_eq!(track.routing, expected.routing);
+            assert_eq!(track.mute, expected.mute);
+            assert_eq!(track.props.comments, expected.props.comments);
+            assert_eq!(track.pan.unwrap().right.is_some(), at == wide);
+            assert_eq!(track.clips.len(), 1);
+            let clip = &mut track.clips[0];
+            let want = &expected.clips[0];
+            assert_eq!(
+                (clip.start, clip.offset, clip.frames, clip.fades),
+                (want.start, want.offset, want.frames, want.fades)
+            );
+            assert_eq!(
+                doc.tracks[at].channels,
+                (first..first + width).collect::<Vec<_>>()
+            );
+            for p in &doc.playlists[first..first + width] {
+                assert_eq!(p.name, track.name);
+            }
+            first += width;
+            clip.start += 250 * (at + 1) as u64;
+        }
+        let saved = loaded.original.unwrap().rewrite(&edit).unwrap();
+        assert!(saved.missing.is_empty(), "{:?}", saved.missing);
+        assert_eq!(ids(&saved.bytes), rows);
+        let other = path.with_file_name("All moved.ptx");
+        fs::write(&other, &saved.bytes).unwrap();
+        let again = open(&other, &Choices::default()).unwrap().session;
+        assert_eq!(again.tracks, edit.tracks);
+        assert!(fs::read(&path).unwrap() == bytes);
+        assert!(before == mixed);
+    }
     let mut input = mono.clone();
     input.tracks[0].input = Some(brotools_engine::Input {
         first: 0,
