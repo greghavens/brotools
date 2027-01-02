@@ -26,7 +26,8 @@ pub enum Act {
     /// Channel, and the sound.
     Program(u8, u8),
     Beat {
-        first: bool,
+        meter: Option<bool>,
+        divisions: u16,
     },
 }
 /// Numbers of the pressure of a channel and of its bend, behind those of all controllers.
