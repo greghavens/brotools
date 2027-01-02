@@ -10,19 +10,28 @@ use skin::*;
 use window::plate;
 mod tuner;
 
-/// Keep the original client identity across construction of the next player.
+/// Keep the original client identities across construction of the next player.
 pub(super) struct HostedAppend {
+    effects: Vec<RetainedEffect>,
+    delay: usize,
+}
+impl HostedAppend {
+    pub(super) fn independent(&self, player: &Player) -> bool {
+        player.latency() == self.delay && self.effects.iter().all(RetainedEffect::independent)
+    }
+}
+
+struct RetainedEffect {
     host: Arc<brotools_hosting::Hosting>,
     first: Arc<brotools_hosting::Status>,
 }
-impl HostedAppend {
+impl RetainedEffect {
     fn healthy(client: &brotools_hosting::Status) -> bool {
         client.state() == brotools_hosting::State::Running
             && client.missed() == 0
             && client.restarts() == 0
     }
-    pub(super) fn independent(&self, player: &Player) -> bool {
-        use brotools_engine::plugins::Host;
+    fn independent(&self) -> bool {
         // Hosting::far allocates independent rings and a keeper for a
         // second player. A seat handed over from a retired player does
         // not count. Keep serial follow unless both clients are present.
@@ -34,7 +43,6 @@ impl HostedAppend {
             && !Arc::ptr_eq(first, second)
             && first.is_processing()
             && clients.iter().all(|s| Self::healthy(s))
-            && player.latency() == self.host.latency()
             && !self.host.is_shown()
             && !self.host.is_outdated()
     }
@@ -677,8 +685,8 @@ impl Studio {
                     }
             })
     }
-    /// A serial structural edit that only appends a native audio effect
-    /// to the sole insert in the session may qualify for aligned overlap.
+    /// Only one direct audio track may have inserts. Every existing
+    /// effect must be hosted, unchanged and in its original position.
     pub(super) fn hosted_append(&self, next: &Session) -> Option<HostedAppend> {
         use brotools_engine::plugins::{Host, Role};
         let before = self.doc.as_ref()?;
@@ -702,49 +710,75 @@ impl Studio {
             .enumerate()
             .filter(|(_, t)| !t.inserts.is_empty());
         let (n, t) = used.next()?;
-        let [old] = t.inserts.as_slice() else {
-            return None;
-        };
-        let [kept, added] = next.tracks.get(n)?.inserts.as_slice() else {
-            return None;
-        };
-        let f = old.foreign.as_ref()?;
+        let (added, kept) = next.tracks.get(n)?.inserts.split_last()?;
         if used.next().is_some()
+            || next
+                .tracks
+                .iter()
+                .enumerate()
+                .any(|(i, t)| i != n && !t.inserts.is_empty())
             || t.kind() != brotools_engine::Kind::Audio
             || !self.direct_playback(before, n)
-            || old.bypass
-            || !old.moves.is_empty()
-            || old.key.is_some()
-            || f.instrument
-            || !f.automated.is_empty()
             || t.props.automation.mode.writes()
             || self.riding.holds_plugins()
-            || kept.foreign.as_ref()?.instance != f.instance
-            || !Self::otherwise_native(next, kept)
+            || kept.len() != t.inserts.len()
+            || kept.len() >= MAX_INSERTS
             || added.role() != Some(Role::Audio)
             || added.key.is_some()
+            || added.foreign.is_some()
+            || added.hardware.is_some()
+            || added.outside.is_some()
         {
             return None;
         }
         let plugs = self.hosts.plugs()?;
-        if !plugs.is_open(f.instance) {
-            return None;
+        let mut effects = Vec::with_capacity(kept.len());
+        let mut delay = 0usize;
+        for (old, current) in t.inserts.iter().zip(kept) {
+            let f = old.foreign.as_ref()?;
+            let saved = current.foreign.as_ref()?;
+            if f.instance != saved.instance
+                || f.format != saved.format
+                || f.id != saved.id
+                || [old, current].iter().any(|i| {
+                    i.bypass
+                        || !i.moves.is_empty()
+                        || i.key.is_some()
+                        || i.hardware.is_some()
+                        || i.outside.is_some()
+                })
+                || f.instrument
+                || saved.instrument
+                || !f.automated.is_empty()
+                || !saved.automated.is_empty()
+                || !plugs.is_open(f.instance)
+            {
+                return None;
+            }
+            let host = plugs.hosting(f.instance)?;
+            if host.is_shown()
+                || host.is_outdated()
+                || host.accepts_notes()
+                || effects
+                    .iter()
+                    .any(|prior: &RetainedEffect| Arc::ptr_eq(&prior.host, &host))
+            {
+                return None;
+            }
+            let clients = host.statuses();
+            let [first] = clients.as_slice() else {
+                return None;
+            };
+            if !first.is_processing() || !RetainedEffect::healthy(first) {
+                return None;
+            }
+            delay = delay.checked_add(host.latency())?;
+            effects.push(RetainedEffect {
+                host,
+                first: first.clone(),
+            });
         }
-        let host = plugs.hosting(f.instance)?;
-        if host.is_shown() || host.is_outdated() || host.accepts_notes() {
-            return None;
-        }
-        let clients = host.statuses();
-        let [first] = clients.as_slice() else {
-            return None;
-        };
-        if !first.is_processing() || !HostedAppend::healthy(first) {
-            return None;
-        }
-        Some(HostedAppend {
-            host,
-            first: first.clone(),
-        })
+        Some(HostedAppend { effects, delay })
     }
     pub(super) fn timeline_instrument(&self, doc: &Session, track: usize) -> bool {
         self.direct_playback(doc, track) && self.inputs.thru_off && doc.tracks[track].midi.is_some()
