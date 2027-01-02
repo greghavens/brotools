@@ -70,6 +70,7 @@ pub(super) struct Freezer {
     bounce: Bounce,
     mix: Mixdown,
     listening: Option<CopyFormat>,
+    artwork: String,
     /// What the mix is made of, and all there is to choose from.
     sources: Vec<Source>,
     offered: Vec<Source>,
@@ -118,6 +119,7 @@ impl Default for Freezer {
                 flac: false,
             },
             listening: None,
+            artwork: String::new(),
             mix: Mixdown {
                 sources: vec![],
                 range: None,
@@ -727,6 +729,7 @@ impl Studio {
         }
         (self.freezer.sources, self.freezer.offered) = (sources, offered);
         self.freezer.listening = None;
+        self.freezer.artwork.clear();
         self.freezer.open = Some(Dialog::Mix);
     }
     pub(super) fn ask_movie_bounce(&mut self) {
@@ -989,6 +992,11 @@ impl Studio {
                 let sources = self.freezer.sources.iter();
                 options.sources = sources.map(|s| s.0.clone()).collect();
                 let listening = self.freezer.listening.filter(|_| !options.flac);
+                let artwork = if matches!(listening, Some(CopyFormat::Mp3 | CopyFormat::Aac)) {
+                    self.freezer.artwork.clone()
+                } else {
+                    String::new()
+                };
                 let import = self.freezer.import && listening.is_none();
                 let (to, from) = std::sync::mpsc::channel();
                 let heard = !self.freezer.offline || self.needs_real_time();
@@ -1008,6 +1016,7 @@ impl Studio {
                     };
                 }
                 let done = self.render("Bounce Mix", move |doc, path, pool, reserved, watch| {
+                    let cover = compressed::artwork(&artwork)?;
                     let device = Device {
                         play: &|pass| Ok(to.send(pass)?),
                         channels,
@@ -1020,7 +1029,7 @@ impl Studio {
                         false => doc.bounce_mix(path, pool, &options, reserved, watch)?,
                     };
                     if let Some(codec) = listening {
-                        codec.append(&mut files, reserved, watch)?;
+                        codec.append(&mut files, cover.as_deref(), reserved, watch)?;
                     }
                     let clips = listed(doc, path, &files, &options.range, import, watch)?;
                     Ok(Committed {
@@ -1333,6 +1342,15 @@ impl Freezer {
             if self.listening.is_some() {
                 ui.label("Uses local FFmpeg for mono or stereo WAV at 44.1 or 48 kHz. A failed encode cancels the bounce.");
             }
+        }
+        if matches!(self.listening, Some(CopyFormat::Mp3 | CopyFormat::Aac)) {
+            ui.label("Optional JPEG cover including its metadata");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.artwork)
+                    .hint_text("Full path to JPEG, up to 8 MiB"),
+            );
+        } else {
+            self.artwork.clear();
         }
         let fits = self.mix.rate.is_none() && !self.mix.flac && self.listening.is_none();
         import_after(ui, &mut self.import, fits);
