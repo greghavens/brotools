@@ -423,6 +423,107 @@ impl Studio {
     }
 }
 
+#[cfg(test)]
+fn spinning_room() -> Result<(hear::tests::Room, Source)> {
+    let mut room = hear::tests::Room::new()?;
+    let mut doc = room.studio.doc.clone().unwrap();
+    let mut aux = brotools_engine::Track::auxiliary("Space".into());
+    aux.routing.wide = Some(Layout::Five);
+    let mut pan = Surround {
+        width: 0.,
+        center: 0.,
+        ..Default::default()
+    };
+    pan.keep(Axis::Yaw, 0, 0.5);
+    pan.keep(Axis::Yaw, 48000, 0.75);
+    doc.tracks[0].routing.output = Some(aux.name.clone());
+    doc.tracks[0].props.surround = Some(Box::new(pan));
+    doc.tracks[1].mute = true;
+    doc.tracks.push(aux);
+    doc.mark_tracks();
+    let id = (doc.tracks[0].props.mark.id().unwrap(), None);
+    room.studio.put_curves(doc)?;
+    room.studio.surround.open = true;
+    room.studio.surround.source = Some(id);
+    room.studio.surround.spin.millis = 320;
+    room.play()?;
+    room.step(6);
+    Ok((room, id))
+}
+#[test]
+fn hold_spin_moves_the_playing_mix_only_and_releases_without_a_write() -> Result<()> {
+    let (mut room, id) = spinning_room()?;
+    let before = room.studio.doc.clone();
+    let revision = room.studio.history.revision();
+    let levels = |samples: Vec<f32>| {
+        let mut sum = [0f32; 2];
+        for (i, s) in samples.iter().enumerate() {
+            sum[i % 2] += s.abs();
+        }
+        sum
+    };
+    let centered = |[l, r]: [f32; 2]| assert!(l > 0.1 && (l - r).abs() < 0.001, "{l}, {r}");
+    centered(levels(room.step(3)));
+    room.studio.hold_spin(Some((id, true)))?;
+    assert!(room.studio.surround.hold.is_some());
+    // 15 blocks of 256 frames advance 80 ms, exactly a quarter turn.
+    room.step(15);
+    room.studio.hold_spin(Some((id, false)))?;
+    let [l, r] = levels(room.step(4));
+    assert!(r > 0.1 && l < r * 0.01, "{l}, {r}");
+    assert_eq!(room.studio.doc, before);
+    assert!(!room.studio.riding.memory.captured());
+    assert!(!room.studio.riding.memory.previewed());
+    assert!(!room.studio.riding.writes_now(|_| true));
+    room.studio.hold_spin(None)?;
+    centered(levels(room.step(4)));
+    assert!(room.studio.surround.hold.is_none());
+    assert_eq!(room.studio.doc, before);
+    assert_eq!(room.studio.history.revision(), revision);
+    Ok(())
+}
+#[test]
+fn hold_spin_rejects_write_modes_and_ends_on_seek_pause_close_and_stop() -> Result<()> {
+    let (mut room, id) = spinning_room()?;
+    let spin = room.studio.surround.spin;
+    let mut copy = room.studio.doc.clone().unwrap();
+    for mode in brotools_engine::AutomationMode::ALL {
+        copy.tracks[0].props.automation.mode = mode.0;
+        assert_eq!(
+            can_hold(&copy, id, spin),
+            mode.0 == brotools_engine::AutomationMode::Read
+        );
+    }
+    let before = room.studio.doc.clone();
+    let engage = |studio: &mut Studio| -> Result<()> {
+        studio.hold_spin(Some((id, true)))?;
+        assert!(studio.surround.hold.is_some());
+        Ok(())
+    };
+    engage(&mut room.studio)?;
+    room.studio.run(Action::Seek(12000))?;
+    room.step(4);
+    room.studio.hold_spin(Some((id, false)))?;
+    assert!(room.studio.surround.hold.is_none());
+    engage(&mut room.studio)?;
+    room.studio.run(Action::Pause)?;
+    assert!(room.studio.surround.hold.is_none());
+    room.step(3);
+    room.studio.run(Action::Pause)?;
+    room.step(4);
+    engage(&mut room.studio)?;
+    room.studio.surround.open = false;
+    room.studio.surround_window(&egui::Context::default(), true);
+    assert!(room.studio.surround.hold.is_none());
+    room.studio.surround.open = true;
+    room.studio.surround.source = Some(id);
+    engage(&mut room.studio)?;
+    room.studio.run(Action::Stop)?;
+    assert!(room.studio.surround.hold.is_none());
+    assert_eq!(room.studio.doc, before);
+    Ok(())
+}
+
 #[test]
 fn spin_crosses_the_wrap_in_one_frame_and_stays_inside_the_range() -> Result<()> {
     let mut w = tools::tests::Window::new()?;
