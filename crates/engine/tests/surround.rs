@@ -1047,7 +1047,7 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
     let mut invalid = inline.clone();
     invalid.tracks[3].inserts.swap(0, 1);
     assert!(invalid.prepare(&project).is_err());
-    for bad in ["limiter", "space", "fold", "drums", "signal"] {
+    for bad in ["space", "fold", "drums", "signal"] {
         let mut invalid = inline.clone();
         invalid.tracks[3].inserts.push(plugins::Insert::new(bad));
         let error = invalid
@@ -1060,6 +1060,54 @@ fn down_mixer_concentrates_the_native_bed_in_the_front_pair() -> Result<()> {
             "{bad}: {error}"
         );
     }
+    // Once the fold has become a stereo rack, delay its output once.
+    // A parallel dry track should null against the separate-return graph
+    // at the same samples, even as the limiter switches to its padded dry path.
+    let mut delayed = inline.clone();
+    delayed.tracks[3].routing.output = None;
+    let mut separate = routed.clone();
+    let mut limiter = plugins::Insert::new("limiter");
+    limiter.params.insert("threshold".into(), -18.);
+    limiter.moves.insert(
+        plugins::BYPASS.into(),
+        vec![GainPoint {
+            frame: 2159,
+            gain: 1.,
+            step: true,
+        }]
+        .into(),
+    );
+    for (session, at) in [(&mut delayed, 3), (&mut separate, 4)] {
+        session.tracks[at].inserts.push(limiter.clone());
+        let mut dry = session.tracks[0].clone();
+        dry.name = "Parallel dry".into();
+        dry.routing.output = None;
+        dry.props.surround = None;
+        session.tracks.push(dry);
+    }
+    let late = separate.prepare(&project)?.latency();
+    assert!(late > 0);
+    assert_eq!(delayed.prepare(&project)?.latency(), late);
+    let expected = play(&separate)?;
+    assert!(expected[late..].iter().flatten().any(|f| f.abs() > 1e-3));
+    assert!(play(&delayed)? == expected);
+    for through in [Some(1), None] {
+        let mut frozen = delayed.clone();
+        frozen.freeze_tracks(
+            &project,
+            &mut MediaPool::default(),
+            &[(3, through)],
+            &Reserved::default(),
+            &Watch::default(),
+        )?;
+        let mut player = frozen.prepare(&project)?;
+        let warm = player.latency();
+        player.play();
+        let mut audio = vec![[0.; 2]; expected.len() - late + warm];
+        player.render(&mut audio);
+        assert!(audio[warm..] == expected[late..], "frozen {through:?}");
+    }
+
     // The external detector sees one pre-fader feed. Compare the
     // actual sum and the key audition independently through the fold.
     let mut keyed = inline.clone();
