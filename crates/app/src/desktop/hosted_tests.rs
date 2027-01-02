@@ -663,6 +663,7 @@ fn hosted_peer_monitor_owns_a_distinct_live_client() -> Result<()> {
         clients.len()
     );
     assert!(clients.iter().any(|c| Arc::ptr_eq(c, &monitor)));
+    assert!(clients.iter().any(|c| !Arc::ptr_eq(c, &monitor)));
     assert!(desk.studio.ears.open(1));
     let mut append = desk.studio.doc.clone().unwrap();
     append.tracks[0].inserts.push(Insert::new("trim"));
