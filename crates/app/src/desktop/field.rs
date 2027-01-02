@@ -1,16 +1,17 @@
 //! Optional external BWF search. Confirm a channel before editing a guide.
 use super::*;
 use brotools_engine::{Clip, FieldMatches, Watch};
-use std::{sync::Arc, thread, time::Duration};
+use std::{ops::Range, sync::Arc, thread, time::Duration};
 
 enum Reply {
     Found(Box<FieldMatches>),
-    Checked(Box<Clip>),
+    Checked(Vec<Clip>),
 }
 type Job = thread::JoinHandle<std::result::Result<Reply, String>>;
 
 pub(super) struct Search {
     target: (usize, usize),
+    range: Range<u64>,
     original: Clip,
     path: PathBuf,
     revision: u64,
@@ -42,6 +43,27 @@ impl Studio {
         Ok(target)
     }
 
+    fn field_guide(&self) -> Result<((usize, usize), Range<u64>)> {
+        if self.tape.live.is_some() {
+            return Err(live::BUSY.into());
+        }
+        if self.in_lane() {
+            return Err("Select audio in the track".into());
+        }
+        let doc = self.doc.as_ref().ok_or("open a session")?;
+        if !self.ranged() {
+            let at = self.one_guide()?;
+            let clip = &doc.tracks[at.0].clips[at.1];
+            return Ok((at, clip.start..clip.start + clip.frames));
+        }
+        let area = self.work()?;
+        let clips = area.touched(doc);
+        if area.tracks.len() != 1 || clips.len() != 1 || doc.whole_clips(&clips)?.len() != 1 {
+            return Err("Select part of one ungrouped guide clip".into());
+        }
+        Ok((*clips.first().ok_or("select one guide")?, area.range))
+    }
+
     pub(super) fn exchange_clip(
         &mut self,
         at: (usize, usize),
@@ -49,11 +71,30 @@ impl Studio {
         clip: Clip,
         message: &str,
     ) -> Result<()> {
+        self.exchange_parts(at, None, original, vec![clip], message)
+    }
+
+    fn exchange_parts(
+        &mut self,
+        at: (usize, usize),
+        range: Option<&Range<u64>>,
+        original: &Clip,
+        parts: Vec<Clip>,
+        message: &str,
+    ) -> Result<()> {
         self.catch_up();
         self.commit_pending_mix();
-        if self.one_guide()? != at {
-            return Err("the selected clip changed".into());
-        }
+        let index = if let Some(range) = range {
+            if self.field_guide()? != (at, range.clone()) {
+                return Err("the selected range changed".into());
+            }
+            usize::from(range.start > original.start)
+        } else {
+            if self.one_guide()? != at {
+                return Err("the selected clip changed".into());
+            }
+            0
+        };
         let before = self.doc.clone().ok_or("open a session")?;
         let mut next = before.clone();
         let old = next
@@ -64,11 +105,11 @@ impl Studio {
         if old != original {
             return Err("the clip changed. Search again".into());
         }
-        edits::may_change(old, &clip, false)?;
-        *old = clip;
+        edits::may_change(old, parts.get(index).ok_or("missing replacement")?, false)?;
+        next.tracks[at.0].clips.splice(at.1..=at.1, parts);
         self.refresh(next, self.path.clone(), self.pool.clone())?;
         self.history.record(before);
-        self.pick_clip(at.0, at.1);
+        self.pick_clip(at.0, at.1 + index);
         self.status = message.into();
         Ok(())
     }
@@ -81,7 +122,8 @@ impl Studio {
     fn start_field(&mut self) -> Result<()> {
         self.catch_up();
         self.commit_pending_mix();
-        let target = self.one_guide()?;
+        let (target, range) = self.field_guide()?;
+        let selection = range.clone();
         let doc = self.doc.as_ref().ok_or("open a session")?;
         let original = doc.tracks[target.0].clips[target.1].clone();
         let Some(folder) = FileDialog::new()
@@ -102,12 +144,13 @@ impl Studio {
             .name("field-recorder".into())
             .spawn(move || {
                 guide
-                    .field_matches(&path, rate, &area, &watch)
+                    .field_matches_in(selection, &path, rate, &area, &watch)
                     .map(|m| Reply::Found(Box::new(m)))
                     .map_err(|e| e.to_string())
             })?;
         self.field_search = Some(Box::new(Search {
             target,
+            range,
             original,
             path: self.path.clone(),
             revision: self.edits,
@@ -142,7 +185,7 @@ impl Search {
         }
         if self.path != studio.path
             || self.revision != studio.edits
-            || studio.one_guide()? != self.target
+            || studio.field_guide()? != (self.target, self.range.clone())
         {
             return Err("the guide changed. Search again".into());
         }
@@ -150,10 +193,11 @@ impl Search {
             match job.join().map_err(|_| "field recorder search stopped")?? {
                 Reply::Found(matches) => self.matches = Some(matches),
                 Reply::Checked(clip) => {
-                    studio.exchange_clip(
+                    studio.exchange_parts(
                         self.target,
+                        Some(&self.range),
                         &self.original,
-                        *clip,
+                        clip,
                         "Replaced field recorder channel",
                     )?;
                     return Ok(false);
@@ -168,7 +212,9 @@ impl Search {
             ui.label(self.folder.display().to_string());
             ui.separator();
             if let Some(found)=self.matches.as_ref(){
-                ui.label("Mono broadcast WAVs covering the guide at its original time. Verify the take before replacing the whole clip.");
+                let from=self.original.start.max(self.range.start);
+                let to=(self.original.start+self.original.frames).min(self.range.end);
+                ui.label(format!("Replace {} samples starting at sample {from}. Verify the take before replacing the selected audio.",to-from));
                 ui.horizontal(|ui|{
                     ui.label("Match first characters of filename");
                     if ui.add(egui::DragValue::new(&mut self.prefix).range(0..=255)).changed(){
@@ -211,18 +257,16 @@ impl Search {
             return Ok(false);
         }
         if choose && let (Some(found), Some(index)) = (self.matches.take(), self.selected) {
-            let mut doc = studio.doc.clone().ok_or("open a session")?;
+            let doc = studio.doc.clone().ok_or("open a session")?;
             let (path, at, watch) = (self.path.clone(), self.target, self.stop.clone());
             self.job = Some(
                 thread::Builder::new()
                     .name("check-field-channel".into())
                     .spawn(move || {
                         found
-                            .replace(&mut doc, &path, at, index, &watch)
-                            .map_err(|e| e.to_string())?;
-                        Ok(Reply::Checked(Box::new(
-                            doc.tracks[at.0].clips[at.1].clone(),
-                        )))
+                            .replacement(&doc, &path, at, index, &watch)
+                            .map(Reply::Checked)
+                            .map_err(|e| e.to_string())
                     })?,
             );
             ctx.request_repaint();
@@ -257,6 +301,29 @@ fn channel_exchange_rechecks_selection_and_undoes_once() -> Result<()> {
             .exchange_clip((0, 0), &before, other, "Channel")
             .is_err()
     );
+    studio.run(Action::Undo(false))?;
+    assert_eq!(studio.doc.as_ref().unwrap().tracks[0].clips[0], before);
+    let range = before.start + 1..before.start + before.frames;
+    studio.selection = None;
+    studio.span = Some(tools::Span::over(0..=0, &range));
+    assert_eq!(studio.field_guide()?, ((0, 0), range.clone()));
+    assert!(studio.one_guide().is_err());
+    let mut left = before.clone();
+    left.frames = 1;
+    let mut right = before.clone();
+    right.start += 1;
+    right.offset += 1;
+    right.frames -= 1;
+    let parts = vec![left, right];
+    let stale = range.start + 1..range.end;
+    assert!(
+        studio
+            .exchange_parts((0, 0), Some(&stale), &before, parts.clone(), "Field")
+            .is_err()
+    );
+    studio.exchange_parts((0, 0), Some(&range), &before, parts, "Field")?;
+    assert_eq!(studio.selection, Some((0, 1)));
+    assert_eq!(studio.history.done(), steps + 1);
     studio.run(Action::Undo(false))?;
     assert_eq!(studio.doc.as_ref().unwrap().tracks[0].clips[0], before);
     Ok(())
