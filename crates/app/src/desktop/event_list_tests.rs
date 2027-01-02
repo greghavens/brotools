@@ -15,7 +15,10 @@ const HIGH: f32 = 460.;
 fn event_markers_follow_properties_even_when_the_notes_do_not_change() -> Result<()> {
     let mut rig = Rig::new(&[note(60, 480, 240)]);
     let played = |rig: &Rig| -> Result<String> {
-        Ok(midi_projection::Values::read(rig.studio.doc.as_ref().unwrap(), 0)?.row(0))
+        let doc = rig.studio.doc.as_ref().unwrap();
+        let (played, _) = doc.as_played()?;
+        let index = Score::compile(&played)?.notes[0][0].on;
+        Ok(midi_projection::Values::read(doc, 0)?.row(index))
     };
     assert!(played(&rig)?.contains("Note 60"));
     assert!(!rig.shows("T"));
