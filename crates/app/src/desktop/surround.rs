@@ -248,6 +248,10 @@ pub(super) struct Window {
     motion: Option<(Source, Motion, f32)>,
     spin: spin::Spin,
     write_spin: Option<Source>,
+    hold: Option<spin::Hold>,
+    can_spin: bool,
+    turns: Option<f64>,
+    press: Option<(Source, bool)>,
     pub open: bool,
     chosen: Option<WideStrips>,
     source: Option<Source>,
@@ -346,6 +350,7 @@ impl Studio {
     /// Returns a key meant for the session.
     pub(super) fn surround_window(&mut self, ctx: &egui::Context, free: bool) -> Option<Action> {
         if !self.surround.open || self.doc.is_none() {
+            self.stop_spin();
             self.surround.open = false;
             self.surround.forget();
             return None;
@@ -356,6 +361,8 @@ impl Studio {
             size: SIZE,
             least: SIZE,
         };
+        self.surround.can_spin = self.spin_ready();
+        self.surround.turns = self.surround.hold.as_ref().and_then(|h| h.turns(self));
         let mut own = std::mem::take(&mut self.surround);
         let (mut done, mut export) = (None, None);
         let (open, key) = window::show(ctx, &shell, |ui| {
@@ -375,8 +382,9 @@ impl Studio {
         let rides = std::mem::take(&mut own.rides);
         let source = own.source;
         let write_spin = own.write_spin.take();
+        let press = own.press.take().filter(|_| open && free);
         self.surround = own;
-        let mut told = Ok(());
+        let mut told = self.hold_spin(press);
         if let Some(source) = source.filter(|_| !rides.is_empty()) {
             told = self.ride_room(source, &rides);
         }
@@ -694,7 +702,10 @@ impl Window {
         };
         let mut own = draft.map_or_else(|| now.clone(), |d| d.1);
         // With its automation off it stands where it was set, and its points rest.
-        let live = if off { own.held() } else { own.now(cursor) };
+        let mut live = if off { own.held() } else { own.now(cursor) };
+        if let (Some(hold), Some(turns)) = (&self.hold, self.turns) {
+            hold.draw(own_id, turns, &mut live);
+        }
         let mut at = live.at;
         let mut offsets = live.offsets;
         let (mut spread, mut depth_scale, mut height_scale) =
@@ -898,8 +909,13 @@ impl Window {
                     self.rides.push((Axis::Object, f32::from(u8::from(object))));
                 }
             }
-            if *stereo && self.spin.menu(ui,!off && !plays){
-                self.write_spin=Some(own_id);
+            if *stereo {
+                let audition = self.can_spin && spin::can_hold(doc, own_id, self.spin);
+                let (write, press) = self.spin.menu(ui, !off && !plays, audition);
+                self.press = press.map(|start| (own_id, start));
+                if write {
+                    self.write_spin = Some(own_id);
+                }
             }
             let point = ui.add_enabled(!off, egui::Button::new("Set Point"));
             let point = point.on_hover_text(
