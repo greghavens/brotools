@@ -1276,6 +1276,15 @@ fn verify_hosted_edits(counts: &[usize], target: usize, replace_and_remove: bool
         let (retiring, _) = desk.studio.retiring.as_ref().unwrap();
         assert!(Arc::ptr_eq(&retiring.ctrl, &old));
         assert!(retiring.ctrl.done.load(Acquire));
+        assert_ne!(new.beats.load(Acquire), 0);
+        let active = desk.studio.playback.as_ref().unwrap();
+        assert!(active.clock().is_none() && !active.failed());
+        assert_eq!(active.stamp, desk.studio.hosts.stamp());
+        if replace_and_remove && !matches!(name, "remove") {
+            let mut remove = desk.studio.doc.clone().unwrap();
+            remove.tracks[target].inserts.pop();
+            assert!(desk.studio.hosted_edit(&remove).is_none());
+        }
         desk.studio.retiring = None;
         desk.studio.open_out(RATE)?.sweep();
         for (host, active) in hosts.iter().zip(&successors) {
