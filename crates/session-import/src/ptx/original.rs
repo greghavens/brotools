@@ -535,32 +535,64 @@ impl Original {
     pub fn rewrite_repaired(&self, session: &Session) -> Result<Rewritten> {
         self.write(session, true)
     }
+    /// A split, clip mute, or edit beyond a trim can leave every event on
+    /// the sheet unchanged. Compare to the windows the sheet itself makes
+    /// so only irreproducible native details keep recovery active.
+    fn omitted_layouts(session: &Session, sheet: &Session) -> Result<Vec<Notice>> {
+        let mut layouts = Vec::new();
+        let rows = session
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.clips.iter().any(|c| c.holds_notes()) || t.props.notes_end.is_some())
+            .collect::<Vec<_>>();
+        if !rows.is_empty() {
+            let mut generated = sheet.clone();
+            for &(at, _) in &rows {
+                generated.tracks[at].props.note_clips = true;
+            }
+            generated.settle_note_clips(None)?;
+            let score = brotools_engine::midi::Score::compile(&generated)?;
+            for (at, track) in rows {
+                let fresh = &mut generated.tracks[at];
+                let mut differs = false;
+                // The first trim or tempo change initializes an otherwise
+                // lazy source identity even on an untouched window.
+                if track.clips.iter().any(|c| c.holds_notes()) {
+                    differs = track.clips.len() != fresh.clips.len();
+                    for (clip, window) in track.clips.iter().zip(&mut fresh.clips) {
+                        if clip != window {
+                            window.props.notes = Some(window.note_window(&score)?);
+                            differs |= clip != window;
+                        }
+                    }
+                }
+                if differs {
+                    layouts.push(Notice::detail(at,&track.name,"Native MIDI clip positions, names or mutes are omitted. Save a native session to keep the clip layout"));
+                }
+                if track.props.notes_end != fresh.props.notes_end {
+                    layouts.push(Notice::detail(at,&track.name,"The original MIDI end before clip extensions is omitted. Save a native session to keep it"));
+                }
+            }
+        }
+        if session.loose.iter().any(|clip| clip.holds_notes()) {
+            layouts.push(Notice::from(
+                "Unplaced MIDI clips are omitted. Save a native session to keep them".to_owned(),
+            ));
+        }
+        Ok(layouts)
+    }
+
     fn write(&self, session: &Session, repair: bool) -> Result<Rewritten> {
         if session.tracks.iter().any(|t| t.has_clip_properties()) {
             return Err("Write or clear MIDI clip properties before saving PTX".into());
         }
         let picked = self.audio.is_some();
-        // Comparing event sheets alone cannot detect a split, a clip mute or
-        // hidden notes in a trimmed window. Count the native layout among
-        // the unsaved edits so a partial PTX save keeps recovery active.
-        let mut layouts = Vec::new();
-        for (at, track) in session.tracks.iter().enumerate() {
-            if track.clips.iter().any(|clip| clip.holds_notes()) || track.props.notes_end.is_some()
-            {
-                layouts.push(Notice::detail(
-                    at,
-                    &track.name,
-                    "MIDI clip layout and clip mutes. Save a native session to keep them",
-                ));
-            }
-        }
-        if session.loose.iter().any(|clip| clip.holds_notes()) {
-            layouts.push(Notice::from(
-                "Unplaced MIDI clips. Save a native session to keep them".to_owned(),
-            ));
-        }
-        // The file gets the notes of a track, and nothing of the clips they lie in.
-        let session = &session.without_note_clips();
+        // The file gets the event sheet, not native clip windows. Merely
+        // displaying that sheet as clips is reproducible on reopening.
+        let sheet = session.without_note_clips();
+        let layouts = Self::omitted_layouts(session, &sheet)?;
+        let session = &sheet;
         let last = match (&self.last, &self.disk) {
             (Some(last), _) => Before::Known(last),
             (None, Some(disk)) if disk != &self.raw => Before::File(disk),
